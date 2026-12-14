@@ -1601,15 +1601,50 @@ function redirectToLogin() {
   location.replace(`/login?next=${encodeURIComponent(next)}`);
 }
 
+function normalizeToastMessage(msg) {
+  if (msg == null) return "";
+  if (typeof msg === "string") return msg;
+  if (msg instanceof Error) return msg.message || msg.name || "";
+  if (typeof msg === "object") {
+    const extracted = msg.message ?? msg.error ?? msg.reason ?? msg.detail;
+    if (typeof extracted === "string" && extracted.trim()) return extracted;
+    if (extracted instanceof Error) return extracted.message || extracted.name || "";
+    if (
+      extracted &&
+      typeof extracted === "object" &&
+      typeof extracted.message === "string" &&
+      extracted.message.trim()
+    ) {
+      return extracted.message;
+    }
+    if (typeof msg.code === "string" && msg.code.trim()) return msg.code;
+    const hasCustomToString = typeof msg.toString === "function" && msg.toString !== Object.prototype.toString;
+    if (hasCustomToString) {
+      const customStr = String(msg).trim();
+      if (customStr && customStr !== "[object Object]") return customStr;
+    }
+    try {
+      const serialized = JSON.stringify(msg);
+      if (serialized && serialized !== "{}" && serialized !== "[]") {
+        return serialized.length > 160 ? `${serialized.slice(0, 157)}...` : serialized;
+      }
+    } catch {}
+    return "";
+  }
+  return String(msg);
+}
+
 function showToast(msg, isError = false) {
   if (authRedirecting) return;
+  const text = normalizeToastMessage(msg).trim();
+  if (!text) return;
   const el = document.getElementById("toast");
   if (!el) return;
-  el.textContent = msg;
-  el.classList.toggle("error", isError);
+  el.textContent = text;
+  el.classList.toggle("error", Boolean(isError));
   el.classList.remove("hidden");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.add("hidden"), 2600);
+  toastTimer = setTimeout(() => el.classList.add("hidden"), isError ? 4200 : 2600);
 }
 
 async function api(url, opts = {}) {
@@ -7231,6 +7266,7 @@ function renderSlot(slotName, container, view, { force = false } = {}) {
     window.WorkbenchAutomationsPanel?.renderInto?.(null);
   }
   window.WorkbenchSelectionComment?.hidePopover?.();
+  window.WorkbenchVoiceInput?.stopIfInside?.(container);
   state.slotKeys[slotName] = nextKey;
   state.liveRenderKeys[slotName] = "";
   _arStructuralKeys[slotName] = "";
@@ -7363,6 +7399,8 @@ function renderWorkspace({ force = false } = {}) {
     if (state.slotKeys.primary === "automations") {
       window.WorkbenchAutomationsPanel?.renderInto?.(null);
     }
+    window.WorkbenchVoiceInput?.stopIfInside?.(primary);
+    window.WorkbenchVoiceInput?.stopIfInside?.(secondary);
     state.splitView = false;
     state.secondaryView = null;
     ws.classList.remove("split-active");
@@ -7394,10 +7432,12 @@ function renderWorkspace({ force = false } = {}) {
       if (typeof saveTimelineScrollState === "function") {
         saveTimelineScrollState(secondary, { slotName: "secondary" });
       }
+      window.WorkbenchVoiceInput?.stopIfInside?.(secondary);
       state.splitView = false;
       ws.classList.remove("split-active");
       secondary.classList.add("hidden");
       renderSlot("primary", primary, state.activeView, { force });
+      window.WorkbenchVoiceInput?.stopIfDetached?.();
       return;
     }
     state.secondaryView = secView;
@@ -7409,12 +7449,14 @@ function renderWorkspace({ force = false } = {}) {
     if (typeof saveTimelineScrollState === "function") {
       saveTimelineScrollState(secondary, { slotName: "secondary" });
     }
+    window.WorkbenchVoiceInput?.stopIfInside?.(secondary);
     ws.classList.remove("split-active");
     secondary.classList.add("hidden");
     state.slotKeys.secondary = "";
     state.liveRenderKeys.secondary = "";
     renderSlot("primary", primary, state.activeView, { force });
   }
+  window.WorkbenchVoiceInput?.stopIfDetached?.();
   if (state.openQueuePopover) {
     const visibleChatIds = new Set();
     if (state.activeView?.kind === "chat" && state.activeView.id) visibleChatIds.add(state.activeView.id);
@@ -12284,24 +12326,23 @@ function bindT3Composer(
     onAbort?.();
   });
 
-  // Voice Dictation button (Web Speech API via window.WorkbenchVoiceInput)
+  // Voice Dictation button (macOS Native Speech Bridge / Web Speech API via window.WorkbenchVoiceInput)
   const voiceBtn = container.querySelector("[data-t3-voice-btn]");
-  if (voiceBtn && window.WorkbenchVoiceInput?.attach) {
-    window.WorkbenchVoiceInput.attach(voiceBtn, input, {
-      lang: "zh-CN",
-      onTranscript: () => {
-        state.drafts.set(draftKey, input.value);
-        autoResizeTextarea(input);
-        syncExpandBtnVisibility();
-        refreshCharMeta();
-        syncT3SendState();
-        onInputChange?.();
-      },
-      onError: (msg) => {
-        if (msg) showToast(String(msg), true);
-      },
-    });
-  }
+  const voiceCtrl =
+    voiceBtn && window.WorkbenchVoiceInput?.attach
+      ? window.WorkbenchVoiceInput.attach(voiceBtn, input, {
+          lang: "zh-CN",
+          showToast,
+          onTranscript: () => {
+            state.drafts.set(draftKey, input.value);
+            autoResizeTextarea(input);
+            syncExpandBtnVisibility();
+            refreshCharMeta();
+            syncT3SendState();
+            onInputChange?.();
+          },
+        })
+      : null;
 
   // Slash Command Palette (dynamic to include loaded extension Prompt templates)
   const getLiveCommands = () => getSlashCommandsForPane(paneKind);
@@ -12435,6 +12476,7 @@ function bindT3Composer(
   document.addEventListener("click", onDocClick);
 
   const handleSubmit = async () => {
+    voiceCtrl?.stop?.();
     const raw = input.value.trim();
     // Intercept parameterized or bare slash commands when submitted
     if (raw.startsWith("/") && onSlashCommand) {
@@ -12597,6 +12639,7 @@ function bindT3Composer(
     refreshAttachments,
     syncExpandBtnVisibility,
     syncSendState: syncT3SendState,
+    stopVoice: () => voiceCtrl?.stop?.(),
     handleSubmit,
   };
 }

@@ -136,6 +136,8 @@ swiftc -O -swift-version 5 \
   -framework Cocoa \
   -framework WebKit \
   -framework Security \
+  -framework AVFoundation \
+  -framework Speech \
   "$SCRIPT_DIR/main.swift" \
   -o "$MACOS_DIR/$APP_NAME"
 
@@ -237,6 +239,10 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
   </dict>
   <key>NSLocalNetworkUsageDescription</key>
   <string>${DISPLAY_NAME} 内置浏览器需要访问本机开发服务与认证组件</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>${DISPLAY_NAME} 需要使用麦克风进行语音听写输入</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>${DISPLAY_NAME} 需要使用系统语音识别将语音转为文字输入</string>
   <key>WorkbenchMode</key>
   <string>${MODE}</string>
   <key>WorkbenchCodeDir</key>

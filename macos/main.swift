@@ -1,6 +1,8 @@
+import AVFoundation
 import Carbon
 import Cocoa
 import Security
+import Speech
 import UserNotifications
 import WebKit
 
@@ -1189,6 +1191,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     private var quickEntryMenuItem: NSMenuItem?
     private var quickEntryToggleHotkeyItem: NSMenuItem?
     private var quickEntryHotkeySubmenu: NSMenu?
+    private var voiceDictationController: NativeVoiceDictationController?
     private var unreadBadgeCount: Int = 0
     private var lastStatusSymbolName: String = "bolt.circle"
     private var lastStatusTooltip: String = ""
@@ -1305,6 +1308,8 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         }
         quickEntryController?.hide()
         quickEntryController = nil
+        voiceDictationController?.stopAll()
+        voiceDictationController = nil
         if let obs = titlebarFrameObserver {
             NotificationCenter.default.removeObserver(obs)
             titlebarFrameObserver = nil
@@ -1320,6 +1325,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         // Hide to menu bar instead of quitting so auto-reply keeps running
+        voiceDictationController?.stop(sessionId: nil, emitEnd: true)
         setForegroundBrowsersPassThrough(false)
         sender.orderOut(nil)
         return false
@@ -1671,6 +1677,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             source: """
             window.__WORKBENCH_NATIVE_BROWSER__ = true;
             window.__WORKBENCH_NATIVE_DESKTOP__ = true;
+            window.__WORKBENCH_NATIVE_VOICE__ = true;
             window.__WORKBENCH_APP_MODE__ = \(isDevMode ? "'dev'" : "'release'");
             window.__WORKBENCH_NATIVE_MAC_TITLEBAR__ = true;
             window.__WORKBENCH_MAC_FULLSCREEN__ = false;
@@ -1867,10 +1874,12 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     @objc private func hideMainWindow() {
+        voiceDictationController?.stop(sessionId: nil, emitEnd: true)
         window?.orderOut(nil)
     }
 
     @objc private func reloadWebView() {
+        voiceDictationController?.stopAll()
         hideBrowserWebView(disableInspect: true)
         if let url = URL(string: adminBaseURL) {
             webView?.load(URLRequest(url: url))
@@ -6212,6 +6221,21 @@ try {
                 }
             }
 
+        case "voiceStart":
+            let sessionId = ((dict["sessionId"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let lang = ((dict["lang"] as? String) ?? "zh-CN").trimmingCharacters(in: .whitespacesAndNewlines)
+            let interimResults = dict["interimResults"] == nil ? true : boolValue(dict["interimResults"])
+            let ctrl = ensureVoiceDictationController()
+            ctrl.start(
+                sessionId: sessionId.isEmpty ? UUID().uuidString : sessionId,
+                lang: lang.isEmpty ? "zh-CN" : lang,
+                interimResults: interimResults
+            )
+
+        case "voiceStop":
+            let sessionId = ((dict["sessionId"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            voiceDictationController?.stop(sessionId: sessionId.isEmpty ? nil : sessionId, emitEnd: true)
+
         case "getDesktopState":
             dispatchNativeDesktopEvent([
                 "type": "desktopState",
@@ -6220,11 +6244,29 @@ try {
                 "quickEntryEnabled": quickEntryEnabled,
                 "quickEntryShortcut": quickEntryHotkey.displayString,
                 "notificationsAuthorized": userNotificationsAuthorized,
+                "nativeVoiceSupported": true,
             ])
 
         default:
             break
         }
+    }
+
+    private func ensureVoiceDictationController() -> NativeVoiceDictationController {
+        if let existing = voiceDictationController {
+            return existing
+        }
+        let ctrl = NativeVoiceDictationController(
+            appDisplayName: appDisplayName,
+            emitEvent: { [weak self] payload in
+                self?.dispatchNativeDesktopEvent(payload)
+            },
+            log: { [weak self] msg in
+                self?.logNativeBrowser(msg)
+            }
+        )
+        voiceDictationController = ctrl
+        return ctrl
     }
 
     private func dispatchNativeDesktopEvent(_ payload: [String: Any]) {
@@ -6610,6 +6652,7 @@ try {
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         if webView === self.webView {
+            voiceDictationController?.stopAll()
             setForegroundBrowsersPassThrough(false)
             hideBrowserWebView(disableInspect: true)
             return
@@ -6673,6 +6716,10 @@ try {
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        if webView === self.webView {
+            voiceDictationController?.stopAll()
+            return
+        }
         guard let slot = anySlot(for: webView) else { return }
         slot.lastError = "网页渲染进程意外终止，请刷新重试"
         slot.hasAgentCursorOverlay = false
@@ -6749,6 +6796,28 @@ try {
             NSWorkspace.shared.open(url)
         }
         return nil
+    }
+
+    @available(macOS 12.0, *)
+    func webView(
+        _ webView: WKWebView,
+        requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+        initiatedByFrame frame: WKFrameInfo,
+        type: WKMediaCaptureType,
+        decisionHandler: @escaping (WKPermissionDecision) -> Void
+    ) {
+        if automationSlot(for: webView) != nil || webView is BackgroundAutomationWebView {
+            decisionHandler(.deny)
+            return
+        }
+        if webView === self.webView {
+            let host = origin.host.lowercased()
+            if host == "127.0.0.1" || host == "localhost" || host == "::1" {
+                decisionHandler(.grant)
+                return
+            }
+        }
+        decisionHandler(.prompt)
     }
 
     func webView(
@@ -6834,6 +6903,434 @@ try {
         alert.accessoryView = input
         let response = alert.runModal()
         completionHandler(response == .alertFirstButtonReturn ? input.stringValue : nil)
+    }
+}
+
+// MARK: - Native macOS Voice Dictation (AVAudioEngine + SFSpeechRecognizer)
+
+private final class NativeVoiceDictationController {
+    private let appDisplayName: String
+    private let emitEvent: ([String: Any]) -> Void
+    private let log: (String) -> Void
+
+    private var activeSessionId: String?
+    private var pipelineGeneration: UInt64 = 0
+    private var activeLang: String = "zh-CN"
+    private var activeInterimResults: Bool = true
+    private var audioEngine: AVAudioEngine?
+    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+    private var recognitionTask: SFSpeechRecognitionTask?
+    private var speechRecognizer: SFSpeechRecognizer?
+    private var configChangeObserver: NSObjectProtocol?
+    private var hasDeliveredTranscript: Bool = false
+    private var didFallbackToServer: Bool = false
+
+    init(
+        appDisplayName: String,
+        emitEvent: @escaping ([String: Any]) -> Void,
+        log: @escaping (String) -> Void
+    ) {
+        self.appDisplayName = appDisplayName
+        self.emitEvent = emitEvent
+        self.log = log
+    }
+
+    deinit {
+        teardownActiveEngineAndTask()
+    }
+
+    func start(sessionId: String, lang: String, interimResults: Bool) {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in
+                self?.start(sessionId: sessionId, lang: lang, interimResults: interimResults)
+            }
+            return
+        }
+
+        teardownActiveEngineAndTask()
+        activeSessionId = sessionId
+        activeLang = lang.isEmpty ? "zh-CN" : lang
+        activeInterimResults = interimResults
+        hasDeliveredTranscript = false
+        didFallbackToServer = false
+
+        // Guard against missing Info.plist TCC usage descriptions (prevents SIGABRT on non-bundled runs)
+        let micUsage = (Bundle.main.object(forInfoDictionaryKey: "NSMicrophoneUsageDescription") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let speechUsage = (Bundle.main.object(forInfoDictionaryKey: "NSSpeechRecognitionUsageDescription") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if micUsage.isEmpty || speechUsage.isEmpty {
+            failSession(
+                sessionId: sessionId,
+                code: "service-not-allowed",
+                message: "当前 macOS 客户端缺少麦克风或语音识别权限声明，请重新构建并重启 \(appDisplayName)"
+            )
+            return
+        }
+
+        let micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+        switch micStatus {
+        case .authorized:
+            ensureSpeechAuthorizationAndBegin(sessionId: sessionId)
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                DispatchQueue.main.async {
+                    guard let self = self, self.activeSessionId == sessionId else { return }
+                    if granted {
+                        self.ensureSpeechAuthorizationAndBegin(sessionId: sessionId)
+                    } else {
+                        self.failSession(
+                            sessionId: sessionId,
+                            code: "microphone-denied",
+                            message: "麦克风权限被拒绝，请在「系统设置 → 隐私与安全性 → 麦克风」中允许 \(self.appDisplayName)"
+                        )
+                    }
+                }
+            }
+        case .denied, .restricted:
+            failSession(
+                sessionId: sessionId,
+                code: "microphone-denied",
+                message: "麦克风权限未开启，请在「系统设置 → 隐私与安全性 → 麦克风」中允许 \(appDisplayName)"
+            )
+        @unknown default:
+            failSession(
+                sessionId: sessionId,
+                code: "microphone-denied",
+                message: "无法获取麦克风权限，请在系统设置中检查权限配置"
+            )
+        }
+    }
+
+    func stop(sessionId: String?, emitEnd: Bool) {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in
+                self?.stop(sessionId: sessionId, emitEnd: emitEnd)
+            }
+            return
+        }
+        guard let currentId = activeSessionId else { return }
+        if let targetId = sessionId, !targetId.isEmpty, targetId != currentId {
+            return
+        }
+        activeSessionId = nil
+        teardownActiveEngineAndTask()
+        log("nativeVoice stopped session=\(currentId)")
+        if emitEnd {
+            emitEvent([
+                "type": "voiceEnd",
+                "sessionId": currentId,
+                "reason": "stopped",
+            ])
+        }
+    }
+
+    func stopAll() {
+        stop(sessionId: nil, emitEnd: false)
+    }
+
+    private func ensureSpeechAuthorizationAndBegin(sessionId: String) {
+        guard activeSessionId == sessionId else { return }
+        let speechStatus = SFSpeechRecognizer.authorizationStatus()
+        switch speechStatus {
+        case .authorized:
+            beginRecognitionPipeline(sessionId: sessionId, preferOnDevice: true)
+        case .notDetermined:
+            SFSpeechRecognizer.requestAuthorization { [weak self] status in
+                DispatchQueue.main.async {
+                    guard let self = self, self.activeSessionId == sessionId else { return }
+                    switch status {
+                    case .authorized:
+                        self.beginRecognitionPipeline(sessionId: sessionId, preferOnDevice: true)
+                    case .denied:
+                        self.failSession(
+                            sessionId: sessionId,
+                            code: "speech-denied",
+                            message: "语音识别权限被拒绝，请在「系统设置 → 隐私与安全性 → 语音识别」中允许 \(self.appDisplayName)"
+                        )
+                    case .restricted:
+                        self.failSession(
+                            sessionId: sessionId,
+                            code: "service-not-allowed",
+                            message: "当前设备限制了系统语音识别服务，请检查系统设置或改用系统听写 (Fn×2)"
+                        )
+                    default:
+                        self.failSession(
+                            sessionId: sessionId,
+                            code: "speech-denied",
+                            message: "未获得语音识别权限，请在「系统设置 → 隐私与安全性 → 语音识别」中允许 \(self.appDisplayName)"
+                        )
+                    }
+                }
+            }
+        case .denied:
+            failSession(
+                sessionId: sessionId,
+                code: "speech-denied",
+                message: "语音识别权限未开启，请在「系统设置 → 隐私与安全性 → 语音识别」中允许 \(appDisplayName)"
+            )
+        case .restricted:
+            failSession(
+                sessionId: sessionId,
+                code: "service-not-allowed",
+                message: "当前设备限制了系统语音识别服务，请检查系统设置或改用系统听写 (Fn×2)"
+            )
+        @unknown default:
+            failSession(
+                sessionId: sessionId,
+                code: "speech-denied",
+                message: "无法获取语音识别权限，请在系统设置中检查权限配置"
+            )
+        }
+    }
+
+    private func beginRecognitionPipeline(sessionId: String, preferOnDevice: Bool) {
+        guard activeSessionId == sessionId else { return }
+
+        pipelineGeneration &+= 1
+        let generation = pipelineGeneration
+
+        let requestedLocale = Locale(identifier: activeLang)
+        guard let recognizer = SFSpeechRecognizer(locale: requestedLocale)
+            ?? SFSpeechRecognizer(locale: Locale(identifier: "zh-CN"))
+            ?? SFSpeechRecognizer() else {
+            failSession(
+                sessionId: sessionId,
+                code: "language-not-supported",
+                message: "当前系统不支持所选听写语言（\(activeLang)）"
+            )
+            return
+        }
+
+        guard recognizer.isAvailable else {
+            failSession(
+                sessionId: sessionId,
+                code: "service-not-allowed",
+                message: "系统语音识别服务当前不可用，请检查网络或系统听写设置"
+            )
+            return
+        }
+
+        let effectiveLang = recognizer.locale.identifier
+        let engine = AVAudioEngine()
+        let inputNode = engine.inputNode
+        let inputFormat = inputNode.outputFormat(forBus: 0)
+        guard inputFormat.sampleRate > 0 && inputFormat.channelCount > 0 else {
+            failSession(
+                sessionId: sessionId,
+                code: "audio-capture",
+                message: "未检测到可用麦克风设备，请检查系统音频输入设置"
+            )
+            return
+        }
+
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = activeInterimResults
+        if #available(macOS 13.0, *) {
+            request.addsPunctuation = true
+        }
+        let useOnDevice = preferOnDevice && recognizer.supportsOnDeviceRecognition
+        if #available(macOS 10.15, *) {
+            request.requiresOnDeviceRecognition = useOnDevice
+        }
+
+        inputNode.removeTap(onBus: 0)
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { buffer, _ in
+            request.append(buffer)
+        }
+
+        configChangeObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self,
+                  self.activeSessionId == sessionId,
+                  self.pipelineGeneration == generation else { return }
+            if self.hasDeliveredTranscript {
+                self.finishSession(sessionId: sessionId, reason: "device-changed")
+            } else {
+                self.failSession(
+                    sessionId: sessionId,
+                    code: "audio-capture",
+                    message: "音频输入设备已变更，请重新点击开始语音听写"
+                )
+            }
+        }
+
+        engine.prepare()
+        do {
+            try engine.start()
+        } catch {
+            inputNode.removeTap(onBus: 0)
+            if let obs = configChangeObserver {
+                NotificationCenter.default.removeObserver(obs)
+                configChangeObserver = nil
+            }
+            failSession(
+                sessionId: sessionId,
+                code: "audio-capture",
+                message: "无法启动麦克风录音：\(error.localizedDescription)"
+            )
+            return
+        }
+
+        audioEngine = engine
+        recognitionRequest = request
+        speechRecognizer = recognizer
+
+        let task = recognizer.recognitionTask(with: request) { [weak self] result, error in
+            DispatchQueue.main.async {
+                guard let self = self,
+                      self.activeSessionId == sessionId,
+                      self.pipelineGeneration == generation else { return }
+                if let result = result {
+                    let text = result.bestTranscription.formattedString
+                    if !text.isEmpty {
+                        self.hasDeliveredTranscript = true
+                        self.emitEvent([
+                            "type": "voiceTranscript",
+                            "sessionId": sessionId,
+                            "transcript": text,
+                            "isFinal": result.isFinal,
+                        ])
+                    }
+                    if result.isFinal {
+                        self.finishSession(sessionId: sessionId, reason: "final")
+                        return
+                    }
+                }
+                if let error = error {
+                    self.handleRecognitionError(
+                        error,
+                        sessionId: sessionId,
+                        generation: generation,
+                        wasOnDevice: useOnDevice
+                    )
+                }
+            }
+        }
+        recognitionTask = task
+        log("nativeVoice started session=\(sessionId) gen=\(generation) lang=\(effectiveLang) requested=\(activeLang) onDevice=\(useOnDevice)")
+        emitEvent([
+            "type": "voiceState",
+            "sessionId": sessionId,
+            "state": "listening",
+            "lang": effectiveLang,
+            "onDevice": useOnDevice,
+        ])
+    }
+
+    private func handleRecognitionError(_ error: Error, sessionId: String, generation: UInt64, wasOnDevice: Bool) {
+        guard activeSessionId == sessionId, pipelineGeneration == generation else { return }
+        let nsErr = error as NSError
+        let code = nsErr.code
+        let desc = nsErr.localizedDescription
+        let lowerDesc = desc.lowercased()
+        log("nativeVoice error session=\(sessionId) domain=\(nsErr.domain) code=\(code) onDevice=\(wasOnDevice) desc=\(desc)")
+
+        // User/system cancellation
+        if code == 216 || code == 301 || lowerDesc.contains("cancel") {
+            finishSession(sessionId: sessionId, reason: "cancelled")
+            return
+        }
+
+        // Silence / no speech detected
+        let isNoSpeech = code == 1110 || code == 203 || lowerDesc.contains("no speech")
+        if isNoSpeech {
+            if hasDeliveredTranscript {
+                finishSession(sessionId: sessionId, reason: "final")
+            } else {
+                failSession(sessionId: sessionId, code: "no-speech", message: "未检测到语音输入，已自动结束")
+            }
+            return
+        }
+
+        // One-time fallback to server recognition if on-device model/asset isn't available yet
+        if wasOnDevice && !didFallbackToServer && !hasDeliveredTranscript {
+            didFallbackToServer = true
+            log("nativeVoice on-device failed before transcript, retrying with server recognition session=\(sessionId)")
+            teardownActiveEngineAndTask()
+            beginRecognitionPipeline(sessionId: sessionId, preferOnDevice: false)
+            return
+        }
+
+        // Avoid flashing a red error toast after text was already captured
+        if hasDeliveredTranscript {
+            finishSession(sessionId: sessionId, reason: "final")
+            return
+        }
+
+        if code == 1101 || code == 1107 || code == 1700 || code == 201 {
+            failSession(
+                sessionId: sessionId,
+                code: "service-not-allowed",
+                message: "系统语音识别服务暂不可用（错误 \(code)），请在「系统设置 → 键盘 → 听写」确认已开启听写，或检查语音识别权限"
+            )
+            return
+        }
+
+        if nsErr.domain == NSURLErrorDomain || lowerDesc.contains("network") || lowerDesc.contains("internet") {
+            failSession(
+                sessionId: sessionId,
+                code: "network",
+                message: "语音识别网络服务暂时不可用，请检查网络连接后重试"
+            )
+            return
+        }
+
+        failSession(
+            sessionId: sessionId,
+            code: "start_failed",
+            message: "语音听写出错：\(desc)"
+        )
+    }
+
+    private func finishSession(sessionId: String, reason: String) {
+        guard activeSessionId == sessionId else { return }
+        activeSessionId = nil
+        teardownActiveEngineAndTask()
+        emitEvent([
+            "type": "voiceEnd",
+            "sessionId": sessionId,
+            "reason": reason,
+        ])
+    }
+
+    private func failSession(sessionId: String, code: String, message: String) {
+        guard activeSessionId == sessionId else { return }
+        activeSessionId = nil
+        teardownActiveEngineAndTask()
+        emitEvent([
+            "type": "voiceError",
+            "sessionId": sessionId,
+            "code": code,
+            "message": message,
+        ])
+    }
+
+    private func teardownActiveEngineAndTask() {
+        pipelineGeneration &+= 1
+        if let obs = configChangeObserver {
+            NotificationCenter.default.removeObserver(obs)
+            configChangeObserver = nil
+        }
+        if let engine = audioEngine {
+            if engine.isRunning {
+                engine.stop()
+            }
+            engine.inputNode.removeTap(onBus: 0)
+            audioEngine = nil
+        }
+        if let req = recognitionRequest {
+            req.endAudio()
+            recognitionRequest = nil
+        }
+        if let task = recognitionTask {
+            task.cancel()
+            recognitionTask = nil
+        }
+        speechRecognizer = nil
     }
 }
 
