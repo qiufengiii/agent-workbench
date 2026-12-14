@@ -54,7 +54,7 @@ const state = {
   logs: [],
   pluginUi: {
     loaded: false,
-    manifest: { plugins: [], navItems: [], scripts: [], styles: [], settingsSections: [] },
+    manifest: { plugins: [], navItems: [], scripts: [], styles: [], settingsSections: [], endpoints: {} },
     loadedStyleUrls: new Set(),
     loadedScriptUrls: new Set(),
     initializedGlobals: new Set(),
@@ -3625,8 +3625,12 @@ async function loadPluginUiManifest() {
     const scripts = Array.isArray(data?.scripts) ? data.scripts.filter((s) => s && s.url) : [];
     const settingsSections = Array.isArray(data?.settingsSections) ? data.settingsSections : [];
     const plugins = Array.isArray(data?.plugins) ? data.plugins : [];
+    const endpoints =
+      data?.endpoints && typeof data.endpoints === "object" && !Array.isArray(data.endpoints)
+        ? { ...data.endpoints }
+        : {};
 
-    state.pluginUi.manifest = { plugins, navItems, scripts, styles, settingsSections };
+    state.pluginUi.manifest = { plugins, navItems, scripts, styles, settingsSections, endpoints };
     state.pluginUi.loaded = true;
 
     for (const styleAsset of styles) {
@@ -3652,6 +3656,12 @@ async function loadPluginUiManifest() {
     renderPluginSettingsSlot();
   }
   return state.pluginUi.manifest;
+}
+
+function resolveChannelEndpoint(kind, fallbackPath) {
+  const fromStatus = state.status?.channelEndpoints?.[kind];
+  const fromManifest = state.pluginUi?.manifest?.endpoints?.[kind];
+  return String(fromStatus || fromManifest || fallbackPath || "").trim();
 }
 
 function mountPluginViewIntoHost(hostEl, navId) {
@@ -18636,12 +18646,6 @@ function bindEvents() {
     });
   });
 
-  const resolveChannelEndpoint = (kind, fallbackPath) => {
-    const fromManifest = state.pluginUi?.manifest?.endpoints?.[kind];
-    const fromStatus = state.status?.channelEndpoints?.[kind];
-    return String(fromManifest || fromStatus || fallbackPath || "").trim();
-  };
-
   const openChannelPicker = async () => {
     openModal("openChannelSessionModal");
     const listEl = document.getElementById("channelModalList");
@@ -18928,15 +18932,36 @@ function bindEvents() {
 
   document.getElementById("btnChannelHostRestart")?.addEventListener("click", async () => {
     if (!confirm("确定重启并重新托管当前通道宿主服务吗？")) return;
+    const btn = document.getElementById("btnChannelHostRestart");
+    const prevText = btn?.textContent || "重启通道宿主";
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "重启中...";
+    }
     try {
       showToast("正在重启通道宿主...");
       const ep = resolveChannelEndpoint("hostRestart", "/api/channel/host-restart");
       const res = await api(ep, { method: "POST" });
-      state.status = res.status;
-      renderStatus();
-      showToast("通道宿主已重新托管");
+      if (res?.status && typeof res.status === "object") {
+        state.status = res.status;
+        renderStatus();
+      }
+      if (res?.status?.running && !res?.status?.connected) {
+        showToast("通道宿主已重启，正在重连通道...");
+      } else {
+        showToast("通道宿主已重新托管");
+      }
     } catch (err) {
+      if (err?.data?.status && typeof err.data.status === "object") {
+        state.status = err.data.status;
+        renderStatus();
+      }
       showToast(`重新托管失败: ${err.message}`, true);
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = prevText;
+      }
     }
   });
 

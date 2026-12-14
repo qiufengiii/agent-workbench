@@ -111,6 +111,39 @@ function normalizeRouteMethods(method) {
   return methods.length > 0 ? [...new Set(methods)] : ["*"];
 }
 
+function normalizeChannelCapabilities(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out = {};
+  for (const [rawKey, val] of Object.entries(raw)) {
+    const key = String(rawKey || "").trim();
+    if (!key || val === undefined || val === null) continue;
+    if (typeof val === "boolean" || typeof val === "string" || typeof val === "number") {
+      out[key] = val;
+    } else {
+      out[key] = Boolean(val);
+    }
+  }
+  return out;
+}
+
+function normalizeChannelEndpoints(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out = {};
+  for (const [rawKey, rawVal] of Object.entries(raw)) {
+    const key = String(rawKey || "").trim();
+    if (!key || typeof rawVal !== "string") continue;
+    const trimmed = rawVal.trim();
+    if (!trimmed || trimmed.includes("\0") || trimmed.includes("\\")) continue;
+    const qIdx = trimmed.indexOf("?");
+    const pathPart = qIdx >= 0 ? trimmed.slice(0, qIdx) : trimmed;
+    const queryPart = qIdx >= 0 ? trimmed.slice(qIdx) : "";
+    const normalizedPath = normalizeRoutePath(pathPart);
+    if (!normalizedPath || normalizedPath.startsWith("//")) continue;
+    out[key] = `${normalizedPath}${queryPart}`;
+  }
+  return out;
+}
+
 function isPluginEnabledByConfig(pluginId, defaultEnabled, pluginsCfg = {}) {
   const disabledRaw = pluginsCfg?.disabled;
   const enabledRaw = pluginsCfg?.enabled;
@@ -386,6 +419,8 @@ export class PluginHost {
           configKey,
           isEnabled: typeof channelDef.isEnabled === "function" ? channelDef.isEnabled : () => true,
           normalizeConfig: typeof channelDef.normalizeConfig === "function" ? channelDef.normalizeConfig : null,
+          capabilities: normalizeChannelCapabilities(channelDef.capabilities),
+          endpoints: normalizeChannelEndpoints(channelDef.endpoints),
           createAdapter: channelDef.createAdapter,
           _order: ++host._regSeq,
         };
@@ -524,6 +559,7 @@ export class PluginHost {
           settingsSections: Array.isArray(uiDef.settingsSections)
             ? uiDef.settingsSections.map((it) => ({ ...it }))
             : [],
+          endpoints: normalizeChannelEndpoints(uiDef.endpoints),
           _order: ++host._regSeq,
         };
         host._uiExtensions.push(entry);
@@ -719,7 +755,51 @@ export class PluginHost {
   }
 
   getChannels() {
-    return this._channels.map((c) => ({ ...c }));
+    return this._channels.map((c) => ({
+      ...c,
+      capabilities: { ...(c.capabilities || {}) },
+      endpoints: { ...(c.endpoints || {}) },
+    }));
+  }
+
+  _isChannelEnabled(ch, config = this.config) {
+    if (!ch) return false;
+    if (typeof ch.isEnabled !== "function") return true;
+    try {
+      return Boolean(ch.isEnabled(config ?? this.config ?? {}));
+    } catch (err) {
+      safeLog(this.logger, "warn", ch.pluginId, `channel "${ch.id}" isEnabled check failed: ${err?.message || err}`);
+      return false;
+    }
+  }
+
+  getChannelCapabilities(config = this.config) {
+    const caps = {};
+    for (const ch of this._channels) {
+      if (!this._isChannelEnabled(ch, config)) continue;
+      for (const [key, val] of Object.entries(ch.capabilities || {})) {
+        if (typeof val === "boolean") {
+          if (val) caps[key] = true;
+          else if (!(key in caps)) caps[key] = false;
+        } else if (val !== undefined && val !== null) {
+          if (!(key in caps)) caps[key] = val;
+        }
+      }
+    }
+    return caps;
+  }
+
+  getChannelEndpoints(config = this.config) {
+    const endpoints = {};
+    for (const ch of this._channels) {
+      if (!this._isChannelEnabled(ch, config)) continue;
+      for (const [key, val] of Object.entries(ch.endpoints || {})) {
+        if (val && !(key in endpoints)) {
+          endpoints[key] = val;
+        }
+      }
+    }
+    return endpoints;
   }
 
   getCodeReviewProviders() {
@@ -883,12 +963,13 @@ export class PluginHost {
     return false;
   }
 
-  getUiManifest() {
+  getUiManifest(config = this.config) {
     const plugins = [];
     const navItems = [];
     const scripts = [];
     const styles = [];
     const settingsSections = [];
+    const endpoints = this.getChannelEndpoints(config);
 
     const encodeAssetUrl = (pluginId, relPath) => {
       const encodedRel = relPath
@@ -934,6 +1015,11 @@ export class PluginHost {
       const pluginSettings = ext.settingsSections.map((it) => ({ ...it, pluginId: ext.pluginId }));
       navItems.push(...pluginNav);
       settingsSections.push(...pluginSettings);
+      for (const [key, val] of Object.entries(ext.endpoints || {})) {
+        if (val && !(key in endpoints)) {
+          endpoints[key] = val;
+        }
+      }
 
       plugins.push({
         pluginId: ext.pluginId,
@@ -952,6 +1038,7 @@ export class PluginHost {
       scripts,
       styles,
       settingsSections,
+      endpoints,
     };
   }
 

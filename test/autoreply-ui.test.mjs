@@ -735,7 +735,7 @@ function loadSettingsAndPluginHostHarness() {
       pendingSearchJump: null,
       pluginUi: {
         loaded: false,
-        manifest: { plugins: [], navItems: [], scripts: [], styles: [], settingsSections: [] },
+        manifest: { plugins: [], navItems: [], scripts: [], styles: [], settingsSections: [], endpoints: {} },
         loadedStyleUrls: new Set(),
         loadedScriptUrls: new Set(),
         initializedGlobals: new Set(),
@@ -743,7 +743,7 @@ function loadSettingsAndPluginHostHarness() {
     },
     fetch: async () => ({
       ok: true,
-      json: async () => ({ ok: true, plugins: [], navItems: [], scripts: [], styles: [], settingsSections: [] }),
+      json: async () => ({ ok: true, plugins: [], navItems: [], scripts: [], styles: [], settingsSections: [], endpoints: {} }),
     }),
     api: async () => ({ ok: true }),
     showToast: () => {},
@@ -911,9 +911,16 @@ test("Dynamic plugin UI host handles empty OSS manifest cleanly and dynamically 
   const { sandbox, head, body, win, getEl, workspaceRenders, sidebarRenders } = loadSettingsAndPluginHostHarness();
 
   // 1. Pure open-source mode: empty manifest hides all plugin slots with zero errors
-  sandbox.state.status = { plugins: {} };
+  sandbox.state.status = { plugins: {}, channelCapabilities: {}, channelEndpoints: {} };
   const emptyManifest = await sandbox.loadPluginUiManifest();
   assert.deepEqual(JSON.parse(JSON.stringify(emptyManifest.navItems)), []);
+  assert.deepEqual(JSON.parse(JSON.stringify(emptyManifest.endpoints)), {});
+  assert.equal(
+    sandbox.resolveChannelEndpoint("hostRestart", "/api/channel/host-restart"),
+    "/api/channel/host-restart",
+  );
+  sandbox.renderStatus();
+  assert.equal(getEl("btnChannelHostRestart").classList.contains("hidden"), true);
   assert.equal(getEl("pluginNavSlot").classList.contains("hidden"), true);
   assert.equal(getEl("pluginNavSlot").innerHTML, "");
   assert.equal(getEl("pluginSettingsSlot").classList.contains("hidden"), true);
@@ -962,6 +969,10 @@ test("Dynamic plugin UI host handles empty OSS manifest cleanly and dynamically 
             navId: "slack",
           },
         ],
+        endpoints: {
+          hostRestart: "/api/demo-bridge/host-restart",
+          sessions: "/api/demo-bridge/sessions",
+        },
       }),
     };
   };
@@ -1004,6 +1015,29 @@ test("Dynamic plugin UI host handles empty OSS manifest cleanly and dynamically 
   assert.equal(manifest.navItems.length, 2);
   assert.equal(manifest.navItems[0].id, "slack", "navItems must be sorted ascending by order");
   assert.equal(manifest.navItems[1].id, "second");
+  assert.deepEqual(JSON.parse(JSON.stringify(manifest.endpoints)), {
+    hostRestart: "/api/demo-bridge/host-restart",
+    sessions: "/api/demo-bridge/sessions",
+  });
+  // resolveChannelEndpoint falls back to manifest.endpoints when status.channelEndpoints is absent
+  assert.equal(
+    sandbox.resolveChannelEndpoint("hostRestart", "/api/channel/host-restart"),
+    "/api/demo-bridge/host-restart",
+  );
+  assert.equal(
+    sandbox.resolveChannelEndpoint("sessions", "/api/channel/sessions"),
+    "/api/demo-bridge/sessions",
+  );
+  // Live status.channelEndpoints takes precedence over startup manifest
+  sandbox.state.status.channelEndpoints = { hostRestart: "/api/live-bridge/host-restart" };
+  assert.equal(
+    sandbox.resolveChannelEndpoint("hostRestart", "/api/channel/host-restart"),
+    "/api/live-bridge/host-restart",
+  );
+  assert.equal(
+    sandbox.resolveChannelEndpoint("sessions", "/api/channel/sessions"),
+    "/api/demo-bridge/sessions",
+  );
 
   assert.equal(head.children.length, 1);
   assert.equal(head.children[0].href, "/api/plugins/slack-bridge/assets/ui/panel.css");

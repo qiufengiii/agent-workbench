@@ -554,3 +554,124 @@ export function register(api) {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("PluginHost aggregates channel capabilities & endpoints, respects isEnabled, and exposes endpoints in getUiManifest()", async () => {
+  const tmpRoot = makeTempDir("workbench-ch-caps-");
+  const codeDir = path.join(tmpRoot, "code");
+  const pluginsDir = path.join(codeDir, "plugins");
+
+  try {
+    // 1. Pure open-source mode (built-in plugins without hostRestart capabilities/endpoints)
+    const ossHost = createPluginHost({
+      codeDir: REPO_ROOT,
+      dataDir: path.join(tmpRoot, "oss-data"),
+      disableLocalPlugins: true,
+      logger: createSilentLogger(),
+    });
+    await ossHost.loadAll();
+    assert.deepEqual(ossHost.getChannelCapabilities({}), {});
+    assert.deepEqual(ossHost.getChannelEndpoints({}), {});
+    assert.deepEqual(ossHost.getUiManifest({}).endpoints, {});
+
+    // 2. Multiple channel plugins with capabilities & endpoints (including disabled & malformed entries)
+    writePlugin(
+      pluginsDir,
+      "desktop-bridge",
+      { id: "desktop-bridge", name: "Desktop Bridge", version: "1.0.0", entry: "index.mjs", capabilities: ["channel", "route"], defaultEnabled: true },
+      `
+export function register(api) {
+  api.registerChannel({
+    id: "desktop-bridge",
+    name: "Desktop Bridge",
+    configKey: "desktopBridge",
+    capabilities: { hostRestart: true, streaming: true },
+    endpoints: {
+      hostRestart: "/api/desktop/host-restart/",
+      sessions: "api/desktop/sessions",
+      unsafe: "//evil.example/steal",
+      empty: "   ",
+    },
+    isEnabled(cfg = {}) {
+      return cfg?.desktopBridge?.enabled !== false;
+    },
+    createAdapter() {
+      return { isConnected: () => false, getStatus: () => ({ connected: false }) };
+    },
+  });
+}
+`,
+    );
+
+    writePlugin(
+      pluginsDir,
+      "secondary-channel",
+      { id: "secondary-channel", name: "Secondary", version: "1.0.0", entry: "index.mjs", capabilities: ["channel"], defaultEnabled: true },
+      `
+export function register(api) {
+  api.registerChannel({
+    id: "secondary-channel",
+    name: "Secondary Channel",
+    configKey: "secondaryChannel",
+    capabilities: { hostRestart: false, mentions: true },
+    endpoints: {
+      hostRestart: "/api/secondary/host-restart",
+      health: "/api/secondary/health",
+    },
+    isEnabled(cfg = {}) {
+      return Boolean(cfg?.secondaryChannel?.enabled);
+    },
+    createAdapter() {
+      return { isConnected: () => false, getStatus: () => ({ connected: false }) };
+    },
+  });
+}
+`,
+    );
+
+    const host = createPluginHost({
+      codeDir,
+      dataDir: path.join(tmpRoot, "data"),
+      disableLocalPlugins: true,
+      config: { desktopBridge: { enabled: true }, secondaryChannel: { enabled: true } },
+      logger: createSilentLogger(),
+    });
+    await host.loadAll();
+
+    // Mutation-safe copies on getChannels()
+    const channels = host.getChannels();
+    const primary = channels.find((c) => c.id === "desktop-bridge");
+    assert.ok(primary);
+    assert.deepEqual(primary.capabilities, { hostRestart: true, streaming: true });
+    assert.deepEqual(primary.endpoints, {
+      hostRestart: "/api/desktop/host-restart",
+      sessions: "/api/desktop/sessions",
+    });
+    primary.capabilities.hostRestart = false;
+    primary.endpoints.hostRestart = "/mutated";
+    assert.equal(host.getChannels().find((c) => c.id === "desktop-bridge").capabilities.hostRestart, true);
+
+    // Aggregated capabilities: true from desktop-bridge is NOT clobbered by false from secondary-channel
+    const capsBoth = host.getChannelCapabilities({ desktopBridge: { enabled: true }, secondaryChannel: { enabled: true } });
+    assert.deepEqual(capsBoth, { hostRestart: true, streaming: true, mentions: true });
+
+    // Aggregated endpoints: first enabled channel wins per key, unsafe/empty rejected
+    const epsBoth = host.getChannelEndpoints({ desktopBridge: { enabled: true }, secondaryChannel: { enabled: true } });
+    assert.deepEqual(epsBoth, {
+      hostRestart: "/api/desktop/host-restart",
+      sessions: "/api/desktop/sessions",
+      health: "/api/secondary/health",
+    });
+
+    // getUiManifest(cfg) exposes aggregated endpoints for enabled channels
+    const manifestBoth = host.getUiManifest({ desktopBridge: { enabled: true }, secondaryChannel: { enabled: true } });
+    assert.deepEqual(manifestBoth.endpoints, epsBoth);
+
+    // When desktop-bridge is disabled via live config, its capabilities and endpoints drop out
+    const disabledCfg = { desktopBridge: { enabled: false }, secondaryChannel: { enabled: false } };
+    assert.deepEqual(host.getChannelCapabilities(disabledCfg), {});
+    assert.deepEqual(host.getChannelEndpoints(disabledCfg), {});
+    assert.deepEqual(host.getUiManifest(disabledCfg).endpoints, {});
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

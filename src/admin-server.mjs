@@ -2,6 +2,7 @@
 import http from "node:http";
 import https from "node:https";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import { promisify } from "node:util";
@@ -1983,10 +1984,42 @@ function stopStandaloneBridgeIfRunning(rootDir, logger) {
   return false;
 }
 
+export function buildAugmentedCommandEnv(extraEnv = null, baseEnv = process.env) {
+  const merged = { ...(baseEnv || {}), ...(extraEnv || {}) };
+  const pathKey = Object.keys(merged).find((k) => k.toLowerCase() === "path") || "PATH";
+  const existingDirs = String(merged[pathKey] || "")
+    .split(path.delimiter)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  const home = os.homedir();
+  const fallbackDirs = [
+    process.execPath ? path.dirname(process.execPath) : "",
+    path.join(home, ".local", "bin"),
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    path.join(home, ".npm-global", "bin"),
+    path.join(home, ".cargo", "bin"),
+    "/usr/bin",
+    "/bin",
+    "/usr/sbin",
+    "/sbin",
+  ].filter(Boolean);
+  const seen = new Set(existingDirs);
+  const outDirs = [...existingDirs];
+  for (const dir of fallbackDirs) {
+    if (!seen.has(dir)) {
+      seen.add(dir);
+      outDirs.push(dir);
+    }
+  }
+  merged[pathKey] = outDirs.join(path.delimiter);
+  return merged;
+}
+
 function runCommandAsync(cmd, args, { env, timeoutMs = 45000 } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, {
-      env: { ...process.env, ...(env || {}) },
+      env: buildAugmentedCommandEnv(env),
       stdio: ["ignore", "pipe", "pipe"],
     });
     let stdout = "";
@@ -3037,6 +3070,49 @@ export function createAdminServer(options = {}) {
     return aliases;
   };
 
+  const execCommandAsync =
+    typeof options.runCommandAsync === "function" ? options.runCommandAsync : runCommandAsync;
+
+  const buildPluginChannelMetadata = (cfg = rawConfig) => {
+    if (
+      typeof pluginHost.getChannelCapabilities === "function" &&
+      typeof pluginHost.getChannelEndpoints === "function"
+    ) {
+      return {
+        channelCapabilities: pluginHost.getChannelCapabilities(cfg),
+        channelEndpoints: pluginHost.getChannelEndpoints(cfg),
+      };
+    }
+    const channelCapabilities = {};
+    const channelEndpoints = {};
+    const defs = pluginHost.getChannels?.() || [];
+    for (const chDef of defs) {
+      let enabled = true;
+      if (typeof chDef?.isEnabled === "function") {
+        try {
+          enabled = Boolean(chDef.isEnabled(cfg));
+        } catch {
+          enabled = false;
+        }
+      }
+      if (!enabled) continue;
+      for (const [k, v] of Object.entries(chDef?.capabilities || {})) {
+        if (typeof v === "boolean") {
+          if (v) channelCapabilities[k] = true;
+          else if (!(k in channelCapabilities)) channelCapabilities[k] = false;
+        } else if (v !== undefined && v !== null && !(k in channelCapabilities)) {
+          channelCapabilities[k] = v;
+        }
+      }
+      for (const [k, v] of Object.entries(chDef?.endpoints || {})) {
+        if (typeof v === "string" && v.trim() && !(k in channelEndpoints)) {
+          channelEndpoints[k] = v.trim();
+        }
+      }
+    }
+    return { channelCapabilities, channelEndpoints };
+  };
+
   const getCombinedStatus = (customBridgeStatus = null) => {
     let inboxSummary = { total: 0 };
     try {
@@ -3046,9 +3122,12 @@ export function createAdminServer(options = {}) {
       // Non-fatal
     }
     const bridgeStatus = customBridgeStatus || bridge.getStatus();
+    const { channelCapabilities, channelEndpoints } = buildPluginChannelMetadata(rawConfig);
     return {
       ...bridgeStatus,
       ...buildPluginChannelStatusAliases(bridgeStatus),
+      channelCapabilities,
+      channelEndpoints,
       plugins: pluginHost.getPluginList?.() || [],
       collab: collabChats.getSummary(),
       workspaceCount: workspaceStore.count(),
@@ -3089,6 +3168,9 @@ export function createAdminServer(options = {}) {
         cachedModelsAt = 0;
 
         rawConfig = normalizeConfigWithPlugins(rawConfig, profile, pluginHost);
+        if (pluginHost && typeof pluginHost === "object") {
+          pluginHost.config = rawConfig;
+        }
         const normalizedBridgeCfg = normalizeBridgeConfig(rawConfig, rootDir, profile, pluginHost);
         bridge.config = normalizedBridgeCfg;
         if (typeof bridge._syncPluginChannels === "function") {
@@ -3144,6 +3226,9 @@ export function createAdminServer(options = {}) {
     }
     normalizedNext = normalizeConfigWithPlugins(normalizedNext, profile, pluginHost);
     rawConfig = normalizedNext;
+    if (pluginHost && typeof pluginHost === "object") {
+      pluginHost.config = rawConfig;
+    }
     persistRawConfigAtomic(rawConfig);
     remoteAuth.applyConfig(rawConfig.remoteAccess || {});
     if (serverStarted && typeof syncTunnelListenerRef === "function") {
@@ -3509,7 +3594,7 @@ export function createAdminServer(options = {}) {
     if (method === "GET" && pathname === "/api/plugins/ui-manifest") {
       return sendJson(res, 200, {
         ok: true,
-        ...pluginHost.getUiManifest(),
+        ...pluginHost.getUiManifest(rawConfig),
       });
     }
 
@@ -6284,8 +6369,9 @@ export function createAdminServer(options = {}) {
         }
         return rawConfig;
       },
-      runCommandAsync,
+      runCommandAsync: execCommandAsync,
       refreshChannelSessions,
+      emitStatusNow,
       syncSessionTitles: syncSessionTitlesFromBindings,
       profile,
       logger,

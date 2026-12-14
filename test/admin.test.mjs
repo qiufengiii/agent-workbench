@@ -5,7 +5,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 
-import { createAdminServer } from "../src/admin-server.mjs";
+import { buildAugmentedCommandEnv, createAdminServer } from "../src/admin-server.mjs";
 import { createPluginHost } from "../src/plugin-host.mjs";
 import { AgentBridge } from "../src/bridge.mjs";
 import { AgentRunner } from "../src/agent-runner.mjs";
@@ -579,6 +579,12 @@ test("Admin HTTP API pure open-source mode (disableLocalPlugins: true): built-in
     assert.deepEqual(manifestRes.navItems, []);
     assert.deepEqual(manifestRes.scripts, []);
     assert.deepEqual(manifestRes.styles, []);
+    assert.deepEqual(manifestRes.endpoints, {});
+
+    const pureStatusRes = await (await fetch(`${pureBase}/api/status`)).json();
+    assert.equal(pureStatusRes.ok, true);
+    assert.deepEqual(pureStatusRes.status.channelCapabilities, {});
+    assert.deepEqual(pureStatusRes.status.channelEndpoints, {});
 
     // Built-in review-github plugin matches GitHub PR URLs
     const ghMatch = pureOssAdmin.pluginHost.matchCodeReviewUrl("Please check https://github.com/acme/demo/pull/42");
@@ -984,4 +990,176 @@ test("Admin server supports static asset ETag/304, br/gzip compression, immutabl
     fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(uiDir, { recursive: true, force: true });
   }
+});
+
+test("Admin HTTP API aggregates channelCapabilities & channelEndpoints into /api/status & /api/plugins/ui-manifest and forwards getCombinedStatus to plugin routes", async () => {
+  const dir = makeTempDir("wb-admin-ch-caps-");
+  const extraPluginsRoot = path.join(dir, "extra-plugins");
+  const pluginDir = path.join(extraPluginsRoot, "demo-host-channel");
+  fs.mkdirSync(pluginDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(pluginDir, "plugin.json"),
+    JSON.stringify({
+      id: "demo-host-channel",
+      name: "Demo Host Channel",
+      version: "1.0.0",
+      entry: "index.mjs",
+      capabilities: ["channel", "route"],
+      defaultEnabled: true,
+    }),
+    "utf8",
+  );
+  fs.writeFileSync(
+    path.join(pluginDir, "index.mjs"),
+    `
+export function register(api) {
+  api.registerChannel({
+    id: "demo-host-channel",
+    name: "Demo Host Channel",
+    configKey: "demoHost",
+    capabilities: { hostRestart: true },
+    endpoints: {
+      hostRestart: "/api/demo-host/restart",
+      sessions: "/api/demo-host/sessions",
+    },
+    isEnabled(cfg = {}) {
+      return cfg?.demoHost?.enabled !== false;
+    },
+    createAdapter() {
+      let connected = false;
+      return {
+        isConnected: () => connected,
+        async start() { connected = true; },
+        async stop() { connected = false; },
+        async getSessions() { return [{ id: "s_1", title: "Demo Room", type: "group" }]; },
+        getStatus: () => ({ id: "demo-host-channel", connected }),
+      };
+    },
+  });
+
+  api.registerRoute({
+    id: "demo-host-restart",
+    method: "POST",
+    path: "/api/demo-host/restart",
+    async handler(_req, res, ctx) {
+      const cmdRes = await ctx.runCommandAsync("demo-cli", ["host", "restart"], { timeoutMs: 5000 });
+      if (cmdRes.code !== 0) {
+        return ctx.sendJson(res, 500, { ok: false, error: cmdRes.stderr || "failed" });
+      }
+      const combined = ctx.getCombinedStatus();
+      return ctx.sendJson(res, 200, { ok: true, output: cmdRes.stdout, status: combined });
+    },
+  });
+
+  api.registerRoute({
+    id: "demo-host-sessions",
+    method: "GET",
+    path: "/api/demo-host/sessions",
+    async handler(_req, res, ctx) {
+      const sessions = await ctx.refreshChannelSessions(50);
+      return ctx.sendJson(res, 200, { ok: true, sessions });
+    },
+  });
+}
+`,
+    "utf8",
+  );
+
+  const cfgPath = path.join(dir, "config.json");
+  const initialConfig = { allowAllSessions: false, startPaused: true, demoHost: { enabled: true } };
+  fs.writeFileSync(cfgPath, JSON.stringify(initialConfig, null, 2), "utf8");
+
+  const host = createPluginHost({
+    codeDir: dir,
+    dataDir: dir,
+    homeDir: dir,
+    config: initialConfig,
+    disableLocalPlugins: false,
+    extraDirs: [extraPluginsRoot],
+    env: {},
+  });
+
+  const invokedCmds = [];
+  const admin = createAdminServer({
+    rootDir: dir,
+    configPath: cfgPath,
+    port: 0,
+    initialConfig,
+    pluginHost: host,
+    autoStartBridge: false,
+    autoStartMrPolling: false,
+    takeOverStandalone: false,
+    notifyMacOs: false,
+    runCommandAsync: async (cmd, args, opts) => {
+      invokedCmds.push({ cmd, args, opts });
+      return { code: 0, stdout: "restarted ok", stderr: "" };
+    },
+  });
+
+  const started = await admin.start();
+  const base = `http://${started.host}:${started.port}`;
+
+  try {
+    // 1. /api/status exposes aggregated channelCapabilities & channelEndpoints
+    const statusRes = await (await fetch(`${base}/api/status`)).json();
+    assert.equal(statusRes.ok, true);
+    assert.equal(statusRes.status.channelCapabilities?.hostRestart, true);
+    assert.deepEqual(statusRes.status.channelEndpoints, {
+      hostRestart: "/api/demo-host/restart",
+      sessions: "/api/demo-host/sessions",
+    });
+
+    // 2. /api/plugins/ui-manifest exposes aggregated endpoints
+    const manifestRes = await (await fetch(`${base}/api/plugins/ui-manifest`)).json();
+    assert.equal(manifestRes.ok, true);
+    assert.deepEqual(manifestRes.endpoints, {
+      hostRestart: "/api/demo-host/restart",
+      sessions: "/api/demo-host/sessions",
+    });
+
+    // 3. Plugin route receives getCombinedStatus & runCommandAsync and returns full combined status
+    const restartRes = await (
+      await fetch(`${base}/api/demo-host/restart`, { method: "POST" })
+    ).json();
+    assert.equal(restartRes.ok, true);
+    assert.equal(invokedCmds.length, 1);
+    assert.equal(invokedCmds[0].cmd, "demo-cli");
+    assert.equal(restartRes.status.channelCapabilities?.hostRestart, true);
+    assert.equal(restartRes.status.channelEndpoints?.hostRestart, "/api/demo-host/restart");
+    assert.ok(Array.isArray(restartRes.status.plugins));
+    assert.ok(restartRes.status.runtime && typeof restartRes.status.runtime === "object");
+
+    // 4. Hot-reloading config to disable the channel removes its capability & endpoints
+    const putRes = await (
+      await fetch(`${base}/api/config`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ config: { ...initialConfig, demoHost: { enabled: false } } }),
+      })
+    ).json();
+    assert.equal(putRes.ok, true);
+    assert.deepEqual(putRes.status.channelCapabilities, {});
+    assert.deepEqual(putRes.status.channelEndpoints, {});
+
+    const manifestAfterDisable = await (await fetch(`${base}/api/plugins/ui-manifest`)).json();
+    assert.deepEqual(manifestAfterDisable.endpoints, {});
+  } finally {
+    await admin.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("buildAugmentedCommandEnv preserves existing PATH first and appends common tool bin directories", () => {
+  const augmented = buildAugmentedCommandEnv(
+    { CUSTOM_FLAG: "1" },
+    { PATH: "/custom/first:/usr/bin:/bin" },
+  );
+  const dirs = augmented.PATH.split(path.delimiter);
+  assert.equal(augmented.CUSTOM_FLAG, "1");
+  assert.equal(dirs[0], "/custom/first");
+  assert.ok(dirs.includes(path.dirname(process.execPath)), "must include active Node bin dir");
+  assert.ok(dirs.includes(path.join(os.homedir(), ".local", "bin")), "must include ~/.local/bin");
+  assert.ok(dirs.includes("/opt/homebrew/bin"), "must include /opt/homebrew/bin");
+  assert.ok(dirs.includes("/usr/local/bin"), "must include /usr/local/bin");
+  assert.equal(new Set(dirs).size, dirs.length, "PATH entries must be deduplicated");
 });
