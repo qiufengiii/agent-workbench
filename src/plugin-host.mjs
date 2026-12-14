@@ -463,6 +463,11 @@ export class PluginHost {
           roles: extDef.roles ?? [],
           groupActions: extDef.groupActions ?? [],
           buildPromptHints: typeof extDef.buildPromptHints === "function" ? extDef.buildPromptHints : null,
+          buildRoleRules: typeof extDef.buildRoleRules === "function" ? extDef.buildRoleRules : null,
+          getRepoRoleRules: typeof extDef.getRepoRoleRules === "function" ? extDef.getRepoRoleRules : null,
+          repoRoleRules: Array.isArray(extDef.repoRoleRules)
+            ? extDef.repoRoleRules.filter((r) => r && typeof r === "object").map((r) => ({ ...r }))
+            : [],
           onChatEvent: typeof extDef.onChatEvent === "function" ? extDef.onChatEvent : null,
           _order: ++host._regSeq,
         };
@@ -778,7 +783,39 @@ export class PluginHost {
   }
 
   getCollabExtensions() {
-    return this._collabExtensions.map((ext) => ({ ...ext }));
+    return this._collabExtensions.map((ext) => ({
+      ...ext,
+      repoRoleRules: Array.isArray(ext.repoRoleRules) ? ext.repoRoleRules.map((r) => ({ ...r })) : [],
+    }));
+  }
+
+  getRepoRoleRules(ctx = {}) {
+    const out = [];
+    for (const ext of this._collabExtensions) {
+      if (Array.isArray(ext.repoRoleRules)) {
+        for (const r of ext.repoRoleRules) {
+          if (r && typeof r === "object") out.push({ ...r, pluginId: ext.pluginId });
+        }
+      }
+      if (typeof ext.getRepoRoleRules === "function") {
+        try {
+          const dynamicRules = ext.getRepoRoleRules(ctx);
+          if (Array.isArray(dynamicRules)) {
+            for (const r of dynamicRules) {
+              if (r && typeof r === "object") out.push({ ...r, pluginId: ext.pluginId });
+            }
+          }
+        } catch (err) {
+          safeLog(
+            this.logger,
+            "warn",
+            ext.pluginId,
+            `collabExtension "${ext.id}" getRepoRoleRules failed: ${err?.message || err}`,
+          );
+        }
+      }
+    }
+    return out;
   }
 
   getRoutes() {

@@ -395,6 +395,8 @@ export async function register(api) {
     roles: [{ id: "auditor", label: "Auditor" }],
     groupActions: ["audit_check"],
     buildPromptHints() { return "Use audit_check for security reviews."; },
+    buildRoleRules({ role }) { return role === "dev" ? "Follow strict audit checklist." : ""; },
+    repoRoleRules: [{ id: "rich-repo-rule", repos: ["sample-repo"], skillDir: "~/.codex/skills/sample", roles: { dev: { entry: "SKILL.md" } } }],
   });
   api.registerRoute({
     id: "prefix-route",
@@ -501,6 +503,9 @@ export function register(api) {
     // Collab extensions & model presets
     assert.equal(host.getCollabExtensions().length, 1);
     assert.equal(host.getCollabExtensions()[0].id, "rich-collab");
+    assert.equal(typeof host.getCollabExtensions()[0].buildRoleRules, "function");
+    assert.equal(host.getRepoRoleRules().length, 1);
+    assert.equal(host.getRepoRoleRules()[0].id, "rich-repo-rule");
     assert.equal(host.getModelPresetExtensions().length, 1);
     assert.equal(host.getModelPresetExtensions()[0].models[0].id, "custom-model-v1");
 

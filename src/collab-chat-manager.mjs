@@ -47,6 +47,7 @@ import {
   normalizeAskUserQuestionPayload,
   summarizeAskUserQuestion,
 } from "./ask-user-question.mjs";
+import { resolveRepoRoleRules } from "./repo-role-rules.mjs";
 
 export const ACTIVE_MR_STATUSES = new Set(["queued", "preparing", "reviewing", "fixing", "merging"]);
 
@@ -192,10 +193,19 @@ function buildCanonicalReviewUrl(meta = {}, pluginHost = null) {
   return String(meta?.fallbackUrl || meta?.url || meta?.mrUrl || "").trim();
 }
 
-function buildDefaultPeerReviewRulesPrompt({ previewPolicyLine = "" } = {}) {
+function buildDefaultPeerReviewRulesPrompt({ previewPolicyLine = "", hasExternalRoleRules = false } = {}) {
   const effectivePreviewPolicy =
     String(previewPolicyLine || "").trim() ||
     "严禁直接运行仓库默认的 `pnpm run dev` / `yarn dev`（会与全局域名冲突）；启动隔离预览服务时，必须监听独立空闲端口并通过 `bind_preview_port` 或 `start_preview_server` 绑定到本对话专属域名。";
+  if (hasExternalRoleRules) {
+    return [
+      "【Workbench 只读评审工具与执行闭环】",
+      "1. **隔离验证与预览**：需要实跑验证或预览时，请在 `state/worktrees/` 隔离 Worktree 中执行（" +
+        effectivePreviewPolicy +
+        "），并使用 `$WORKBENCH_BROWSER_CTL` 排查控制台/网络与截屏留证。",
+      "2. **只读安全红线**：允许在隔离 Worktree 内只读排查与跑验证；严禁修改主仓库工作区，严禁提交/推送代码或代为合并/关闭他人 PR/MR。",
+    ].join("\n");
+  }
   return [
     "【独立只读代码评审协议（通用 PR/MR 审查）】",
     "1. **前置快检与基线冻结**：核对 PR/MR 状态（开启、非草稿、无冲突）、作者回避（严禁评审或核准本人提交）、完整变更文件与所有评论分页；使用只读 `git fetch` 与 `git merge-tree` 冻结基线与合入树 SHA。",
@@ -1321,7 +1331,11 @@ export function extractGroupActionsFromText(text) {
   return { cleanText, actions, parseErrors, hadActionFence };
 }
 
-export function buildRoleSystemPrompt(chat, member, { workspace = null, pluginHost = null, config = null } = {}) {
+export function buildRoleSystemPrompt(
+  chat,
+  member,
+  { workspace = null, pluginHost = null, config = null, homeDir = undefined, env = undefined } = {},
+) {
   const previewDomain = String(chat?.previewDomain || "").trim();
   const previewUrl = previewDomain ? `https://${previewDomain}` : "";
   const defaultPreviewCmd = String(workspace?.defaultPreviewCommand || "").trim();
@@ -1333,6 +1347,13 @@ export function buildRoleSystemPrompt(chat, member, { workspace = null, pluginHo
   const workspaceInstructionsBlock = workspaceInstructions
     ? `\n【工作区项目指令${workspace?.name ? `（${workspace.name}）` : ""}】\n${workspaceInstructions}`
     : "";
+  const effectiveRole = String(member?.role || "").trim();
+  const effectiveReviewMode =
+    effectiveRole === "mr_review" || effectiveRole === "code_review"
+      ? member?.engine === "agy"
+        ? "peer_review"
+        : String(member?.mrReviewMode || "author_gateway").trim().toLowerCase() || "author_gateway"
+      : "";
   const effectivePermMode = normalizePermissionMode(
     member?.permissionMode ||
       ((member?.role === "mr_review" || member?.role === "code_review") && member?.engine === "agy"
@@ -1347,30 +1368,65 @@ export function buildRoleSystemPrompt(chat, member, { workspace = null, pluginHo
         ? "\n【当前权限模式：安全自动模式 (safe_auto)】允许在当前工作区内执行常规读写与测试，涉及跨工作区修改或高危命令需谨慎并遵守权限审批。"
         : "";
 
+  const repoRuleResolution = resolveRepoRoleRules({
+    role: effectiveRole,
+    reviewMode: effectiveReviewMode,
+    member,
+    chat,
+    workspace,
+    config: config || {},
+    pluginHost,
+    ...(homeDir !== undefined ? { homeDir } : {}),
+    ...(env !== undefined ? { env } : {}),
+  });
+  const externalRoleRulesBlock = repoRuleResolution.matched ? `\n${repoRuleResolution.promptText}` : "";
+
   const pluginHints = [];
+  const pluginRoleRules = [];
   if (pluginHost && typeof pluginHost.getCollabExtensions === "function") {
+    const extCtx = {
+      role: effectiveRole,
+      reviewMode: effectiveReviewMode,
+      member,
+      chat,
+      workspace,
+      config: config || {},
+      previewPolicyLine,
+      hasExternalRoleRules: repoRuleResolution.matched,
+      externalRoleRules: repoRuleResolution.matches,
+    };
     for (const ext of pluginHost.getCollabExtensions()) {
-      if (typeof ext?.buildPromptHints !== "function") continue;
-      try {
-        const hint = ext.buildPromptHints({
-          role: member?.role || "",
-          member,
-          chat,
-          config: config || {},
-          previewPolicyLine,
-        });
-        if (typeof hint === "string" && hint.trim()) {
-          pluginHints.push(hint.trim());
-        } else if (Array.isArray(hint)) {
-          for (const line of hint) {
-            if (typeof line === "string" && line.trim()) pluginHints.push(line.trim());
+      if (typeof ext?.buildPromptHints === "function") {
+        try {
+          const hint = ext.buildPromptHints(extCtx);
+          if (typeof hint === "string" && hint.trim()) {
+            pluginHints.push(hint.trim());
+          } else if (Array.isArray(hint)) {
+            for (const line of hint) {
+              if (typeof line === "string" && line.trim()) pluginHints.push(line.trim());
+            }
           }
+        } catch {
+          // Ignore faulty plugin prompt hint provider
         }
-      } catch {
-        // Ignore faulty plugin prompt hint provider
+      }
+      if (typeof ext?.buildRoleRules === "function") {
+        try {
+          const ruleText = ext.buildRoleRules(extCtx);
+          if (typeof ruleText === "string" && ruleText.trim()) {
+            pluginRoleRules.push(ruleText.trim());
+          } else if (Array.isArray(ruleText)) {
+            for (const line of ruleText) {
+              if (typeof line === "string" && line.trim()) pluginRoleRules.push(line.trim());
+            }
+          }
+        } catch {
+          // Ignore faulty plugin role rules provider
+        }
       }
     }
   }
+  const pluginRoleRulesBlock = pluginRoleRules.length > 0 ? `\n${pluginRoleRules.join("\n\n")}` : "";
 
   const protocolBlock = [
     "【群内协作动作协议】",
@@ -1434,13 +1490,17 @@ export function buildRoleSystemPrompt(chat, member, { workspace = null, pluginHo
       `5. 预览服务隔离纪律：${previewPolicyLine}`,
       "6. 跨对话引用与历史查阅：若主人消息中已附带 `[跨对话引用上下文]`，请直接基于其中的摘要、资源与关键消息推进（如需更深细节可用 `lookup_chat` 或按附带文件路径 `read_file`）；若主人口头提及历史或已归档协作对话但未显式附加，严禁猜测，请主动使用 `lookup_chat`（或 `$WORKBENCH_BRIDGE_URL/api/search?q=...&kind=collab&includeArchived=true` 与 `/api/chats/<chatId>/reference-context`）查阅后再作答。",
       "7. **完工自检纪律**：结束本轮回复前，核对正文与 `group-actions` 完全一致——凡宣称已拉入、派发或交接某角色，必须附带合法完整的 `group-actions` JSON 块，严禁只说不派或输出残缺 JSON。",
+      externalRoleRulesBlock,
+      pluginRoleRulesBlock,
       "",
       ...browserBlock,
       "",
       ...protocolBlock,
       "- 回发结果到外部会话（主管理或他人 PR/MR 评审员可用）：{\"type\":\"send_external_reply\",\"text\":\"回复正文\",\"sessionId\":\"可选，默认回发本群关联外部会话\",\"refMsgId\":\"可选，传auto自动引用最近触发消息\",\"mentionSender\":true,\"mentions\":[{\"uid\":\"可选目标uid\",\"name\":\"目标名称\"}]}",
       "- 更新本群信息：{\"type\":\"update_chat\",\"title\":\"新标题\",\"defaultCwd\":\"可选目录\",\"autoReplyOnComplete\":false}",
-    ].join("\n");
+    ]
+      .filter(Boolean)
+      .join("\n");
   }
 
   if (member.role === "dev") {
@@ -1464,6 +1524,8 @@ export function buildRoleSystemPrompt(chat, member, { workspace = null, pluginHo
       `8. 产出重要技术设计文档、测试报告、截图/录屏佐证时，可用 \`register_resource\` 登记到右侧资源面板。${previewPolicyLine}`,
       "9. 实时进度可视化：执行多步骤研发任务时，建议主动调用 `update_steps` 维护实时步骤清单，便于主管理与主人直观查看当前进度与剩余步骤。",
       "10. **完工自检纪律**：结束本轮前核对改动已真实落盘、必要校验/单测已通过、`update_steps` 已全部标记完成（若受外部阻塞需在正文明确说明），且回复与 `group-actions` JSON 完整无截断。",
+      externalRoleRulesBlock,
+      pluginRoleRulesBlock,
       member.systemPrompt ? `\n【补充角色设定】\n${member.systemPrompt}` : "",
       "",
       ...browserBlock,
@@ -1488,6 +1550,8 @@ export function buildRoleSystemPrompt(chat, member, { workspace = null, pluginHo
       `4. 产出关键技术文档、测试结果报告或截图/录屏佐证时，可用 \`register_resource\` 上报到右侧资源面板。${previewPolicyLine}`,
       "5. 实时进度可视化：执行多步骤验证任务时，建议主动调用 `update_steps` 维护实时步骤清单，便于主管理与主人实时查看验收进展与剩余步骤。",
       "6. **完工自检纪律**：提交验收结论前核对实测证据完整、问题定位清晰、`update_steps` 已全部收口，且如需交接修复已附带合法完整的 `group-actions`。",
+      externalRoleRulesBlock,
+      pluginRoleRulesBlock,
       member.systemPrompt ? `\n【补充角色设定】\n${member.systemPrompt}` : "",
       "",
       ...browserBlock,
@@ -1515,10 +1579,13 @@ export function buildRoleSystemPrompt(chat, member, { workspace = null, pluginHo
           primaryReview.getCollabRolePrompt({
             chat,
             member,
+            workspace,
             reviewMode: "peer_review",
             config: config || {},
             account: config?.account || {},
             previewPolicyLine,
+            hasExternalRoleRules: repoRuleResolution.matched,
+            externalRoleRules: repoRuleResolution.matches,
           }) || "",
         ).trim();
       } catch {
@@ -1527,29 +1594,48 @@ export function buildRoleSystemPrompt(chat, member, { workspace = null, pluginHo
     }
     if (!reviewBodyPrompt && primaryReview && typeof primaryReview.getPeerReviewRulesPrompt === "function") {
       try {
-        reviewBodyPrompt = String(primaryReview.getPeerReviewRulesPrompt({ previewPolicyLine }) || "").trim();
+        reviewBodyPrompt = String(
+          primaryReview.getPeerReviewRulesPrompt({
+            chat,
+            member,
+            workspace,
+            config: config || {},
+            previewPolicyLine,
+            hasExternalRoleRules: repoRuleResolution.matched,
+            externalRoleRules: repoRuleResolution.matches,
+          }) || "",
+        ).trim();
       } catch {
         reviewBodyPrompt = "";
       }
     }
     if (!reviewBodyPrompt) {
-      reviewBodyPrompt = buildDefaultPeerReviewRulesPrompt({ previewPolicyLine });
+      reviewBodyPrompt = buildDefaultPeerReviewRulesPrompt({
+        previewPolicyLine,
+        hasExternalRoleRules: repoRuleResolution.matched,
+      });
     }
 
-    const introHeader = reviewBodyPrompt.includes(chat.title || "")
-      ? ""
-      : `你是协作对话群「${chat.title}」中的「${member.label}（代码评审 · 他人 PR/MR 审查专家）」，负责以客观严谨的工程标准执行独立只读代码评审，必要时在隔离 Worktree 中运行定向测试或预览 E2E 验收，并输出结构化评审结论。`;
+    const hasChatTitle = Boolean(String(chat?.title || "").trim());
+    const introHeader =
+      reviewBodyPrompt.startsWith("你是协作对话群") || (hasChatTitle && reviewBodyPrompt.includes(chat.title))
+        ? ""
+        : `你是协作对话群「${chat.title}」中的「${member.label}（代码评审 · 他人 PR/MR 审查专家）」，负责以客观严谨的工程标准执行独立只读代码评审，必要时在隔离 Worktree 中运行定向测试或预览 E2E 验收，并输出结构化评审结论。`;
 
     return [
       introHeader,
       introHeader ? mrIntro : "",
       introHeader ? requesterIntro : "",
-      workspaceInstructionsBlock,
-      permissionPolicyBlock,
+      introHeader ? workspaceInstructionsBlock : "",
+      introHeader ? permissionPolicyBlock : "",
       "",
       reviewBodyPrompt,
-      "6. **实时进度可视化**：执行多步骤评审或 E2E 验收时，建议主动调用 `update_steps` 维护实时步骤清单，便于主管理与主人直观查看当前审查进度与剩余步骤。",
-      "7. **完工自检纪律**：结束前核对审查证据完整、结论明确、`update_steps` 已闭环，且发往外部会话或群内交接的 `group-actions` JSON 完整有效。",
+      introHeader ? "" : workspaceInstructionsBlock,
+      introHeader ? "" : permissionPolicyBlock,
+      externalRoleRulesBlock,
+      pluginRoleRulesBlock,
+      "- **实时进度可视化**：执行多步骤评审或 E2E 验收时，建议主动调用 `update_steps` 维护实时步骤清单，便于主管理与主人直观查看当前审查进度与剩余步骤。",
+      "- **完工自检纪律**：结束前核对审查证据完整、结论明确、`update_steps` 已闭环，且发往外部会话或群内交接的 `group-actions` JSON 完整有效。",
       member.systemPrompt ? `\n【补充角色设定】\n${member.systemPrompt}` : "",
       "",
       ...browserBlock,
@@ -1561,12 +1647,58 @@ export function buildRoleSystemPrompt(chat, member, { workspace = null, pluginHo
       .join("\n");
   }
 
+  if (member.role === "mr_review" || member.role === "code_review") {
+    const primaryReview = pluginHost?.getPrimaryCodeReview?.() || null;
+    let gatewayBodyPrompt = "";
+    if (primaryReview && typeof primaryReview.getCollabRolePrompt === "function") {
+      try {
+        gatewayBodyPrompt = String(
+          primaryReview.getCollabRolePrompt({
+            chat,
+            member,
+            workspace,
+            reviewMode: effectiveReviewMode || "author_gateway",
+            config: config || {},
+            account: config?.account || {},
+            previewPolicyLine,
+            hasExternalRoleRules: repoRuleResolution.matched,
+            externalRoleRules: repoRuleResolution.matches,
+          }) || "",
+        ).trim();
+      } catch {
+        gatewayBodyPrompt = "";
+      }
+    }
+    const mr = member.mr || {};
+    const mrIntro = mr.mrId
+      ? `当前跟踪 PR/MR：${mr.repoName || ""} !${mr.mrId}${mr.title ? `（${mr.title}）` : ""}${mr.sourceBranch ? ` | 分支：${mr.sourceBranch} → ${mr.targetBranch || "master"}` : ""}${mr.mrUrl ? ` | 链接：${mr.mrUrl}` : ""}`
+      : "";
+
+    return [
+      `你是协作对话群「${chat.title}」中的「${member.label}（${member.roleTag || "MR 评审"}）」。`,
+      mrIntro,
+      memberScopeBlock,
+      workspaceInstructionsBlock,
+      permissionPolicyBlock,
+      externalRoleRulesBlock,
+      gatewayBodyPrompt,
+      pluginRoleRulesBlock,
+      member.systemPrompt ? `\n【专属角色设定】\n${member.systemPrompt}` : "",
+      "",
+      ...protocolBlock,
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+
   return [
     `你是协作对话群「${chat.title}」中的「${member.label}（${member.roleTag || "自定义角色"}）」。`,
     memberScopeBlock,
     workspaceInstructionsBlock,
     permissionPolicyBlock,
     "【完工自检纪律】结束本轮前请核对任务结果完整、步骤清单已闭环，且附带的 `group-actions` JSON 合法无截断。",
+    externalRoleRulesBlock,
+    pluginRoleRulesBlock,
     member.systemPrompt ? `\n【专属角色设定】\n${member.systemPrompt}` : "",
     "",
     ...protocolBlock,

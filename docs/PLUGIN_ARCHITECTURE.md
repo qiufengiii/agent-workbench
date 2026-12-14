@@ -201,8 +201,18 @@ api.registerCollabExtension({
       },
     },
   ],
-  buildPromptHints({ role, member, chat }) {
+  buildPromptHints({ role, member, chat, workspace, config, previewPolicyLine }) {
     return role === "moderator" ? "You may emit post_status_update actions." : "";
+  },
+  buildRoleRules({ role, member, chat, workspace, config, previewPolicyLine }) {
+    return ""; // optional role-specific engineering/review rules injected near core role discipline
+  },
+  repoRoleRules: [
+    // optional declarative external Skill / rule pointers matched by repository & role
+    // { id: "my-repo-rules", repos: ["my-repo"], skillDir: "~/.codex/skills/my-rules", roles: { dev: { entry: "SKILL.md", refs: [] } } }
+  ],
+  getRepoRoleRules(ctx) {
+    return []; // optional dynamic declarative rule pointers
   },
   onChatEvent(event, ctx) {
     // Optional observer for collaboration chat events

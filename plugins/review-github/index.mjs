@@ -244,10 +244,25 @@ export function parseCodeReviewInput(input) {
   return null;
 }
 
-export function buildGenericPeerReviewRulesPrompt({ previewPolicyLine = "" } = {}) {
+export function buildGenericPeerReviewRulesPrompt({
+  previewPolicyLine = "",
+  hasExternalRoleRules = false,
+} = {}) {
   const effectivePreviewPolicy =
     String(previewPolicyLine || "").trim() ||
     "Start any isolated preview server on a dedicated free port bound to the conversation preview domain; never override global development routes.";
+
+  if (hasExternalRoleRules) {
+    return [
+      "[Workbench Tooling & Read-Only Execution Loop (GitHub PR / GitLab MR)]",
+      "1. Evidence collection CLI:",
+      "   - GitHub PR: `gh pr view <url>` / `gh pr diff <url>`; GitLab MR: `glab mr view <id> --comments` / `glab mr diff <id>`.",
+      "2. Isolated verification & preview:",
+      `   - ${effectivePreviewPolicy}`,
+      "   - Run targeted tests inside an isolated detached worktree (`state/worktrees/`) and never modify the main repository working tree.",
+      "3. Read-only safety boundary: never commit, push, merge, or close someone else's PR/MR.",
+    ].join("\n");
+  }
 
   const ruleLines = GENERIC_REVIEW_CORE_RULES.flatMap((rule) => [
     `${rule.id}. **${rule.title}**:`,
@@ -298,7 +313,10 @@ export function buildGenericCollabRolePrompt(ctx = {}) {
       "- Do not merge until required approvals and status checks pass.",
     ].join("\n");
   }
-  return buildGenericPeerReviewRulesPrompt({ previewPolicyLine: ctx?.previewPolicyLine || "" });
+  return buildGenericPeerReviewRulesPrompt({
+    previewPolicyLine: ctx?.previewPolicyLine || "",
+    hasExternalRoleRules: Boolean(ctx?.hasExternalRoleRules),
+  });
 }
 
 export function register(api) {
