@@ -1,0 +1,18 @@
+{
+  "name": "Agent Workbench",
+  "short_name": "Workbench",
+  "description": "Agent Workbench — 多角色 AI 编程协作与自动回复工作台",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0a0a0a",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

@@ -1,0 +1,877 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+import { fileURLToPath } from "node:url";
+import { computeMemberProgress } from "../src/member-progress.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const UI_DIR = path.resolve(__dirname, "..", "src", "ui");
+
+function readUi(name) {
+  return fs.readFileSync(path.join(UI_DIR, name), "utf8");
+}
+
+function loadLiveWorkLogHarness() {
+  const appSrc = readUi("app.js");
+
+  const escStart = appSrc.indexOf("function esc(");
+  const escEnd = appSrc.indexOf("function fmtTime(", escStart);
+  assert.ok(escStart >= 0 && escEnd > escStart, "esc helper not found");
+  const escChunk = appSrc.slice(escStart, escEnd);
+
+  const wlStart = appSrc.indexOf("// ==================== T3 Code Signature WorkLog Renderer ====================");
+  const wlEnd = appSrc.indexOf("// ==================== Retroactive Conversation Trace Loader ====================", wlStart);
+  assert.ok(wlStart >= 0 && wlEnd > wlStart, "WorkLog Renderer section not found");
+  const wlChunk = appSrc.slice(wlStart, wlEnd);
+
+  const keyStart = appSrc.indexOf("function computeViewRenderKey(");
+  const keyEnd = appSrc.indexOf("function renderNewChatPane(", keyStart);
+  assert.ok(keyStart >= 0 && keyEnd > keyStart, "computeViewRenderKey not found");
+  const keyChunk = appSrc.slice(keyStart, keyEnd);
+
+  const liveStart = appSrc.indexOf("function renderLiveMemberBubbleHtml(");
+  const liveEnd = appSrc.indexOf("// ==================== Multi-Role Collaboration Chat Helpers ====================", liveStart);
+  assert.ok(liveStart >= 0 && liveEnd > liveStart, "renderLiveMemberBubbleHtml / updateLiveAreaForSlot section not found");
+  const liveChunk = appSrc.slice(liveStart, liveEnd);
+
+  const arStart = appSrc.indexOf("// ==================== Pane 2: Independent Auto-Reply Channel Session ====================");
+  const arEnd = appSrc.indexOf("// ==================== Settings Modal: Audit, Logs, Config ====================", arStart);
+  assert.ok(arStart >= 0 && arEnd > arStart, "renderAutoReplyPane section not found");
+  const arChunk = appSrc.slice(arStart, arEnd);
+
+  const chStart = appSrc.indexOf("function getLinkedSession(");
+  const chEnd = appSrc.indexOf("// ==================== Dynamic Plugin UI Host ====================", chStart);
+  assert.ok(chStart >= 0 && chEnd > chStart, "channel helper functions not found");
+  const chChunk = appSrc.slice(chStart, chEnd);
+
+  const avatarStart = appSrc.indexOf("function renderRoleAvatar(");
+  const avatarEnd = appSrc.indexOf("function allocModeLabel(", avatarStart);
+  assert.ok(avatarStart >= 0 && avatarEnd > avatarStart, "renderRoleAvatar not found");
+  const avatarChunk = appSrc.slice(avatarStart, avatarEnd);
+
+  const mdStart = appSrc.indexOf("// ==================== Safe Markdown Renderer ====================");
+  const mdEnd = appSrc.indexOf("function extractPlainSummaryText(", mdStart);
+  assert.ok(mdStart >= 0 && mdEnd > mdStart, "Safe Markdown Renderer not found");
+  const mdChunk = appSrc.slice(mdStart, mdEnd);
+
+  const sandbox = {
+    window: {},
+    state: {
+      chats: [],
+      workspaces: [],
+      models: [],
+      newChat: { roles: new Set(), submitting: false },
+      splitView: false,
+      expandTraces: false,
+      forceExpandAllRows: false,
+      chatStreamMode: "focus",
+      groupMembersOpen: false,
+      chatMemberFilter: new Map(),
+      chatEditingMember: new Map(),
+      chatReplyTo: new Map(),
+      workGroupState: new Map(),
+      workRowState: new Map(),
+      liveRenderKeys: { primary: "", secondary: "" },
+      liveStepsExpanded: new Set(),
+      liveBarExpanded: new Set(),
+      liveLastPercent: new Map(),
+      openQueuePopover: null,
+      autoReplyComposerMode: "direct",
+      autoReplyThreadsOpen: new Set(),
+      autoReplyDispatchOpen: new Set(),
+      composerExpanded: new Set(),
+      inlineAuditTraceOpen: new Set(),
+      conversationTraces: new Map(),
+      drafts: new Map(),
+      mergedAutoReplyChats: [],
+    },
+    SVG: new Proxy({}, { get: (_t, k) => `<svg class="${k === "chevronDown" ? "chevron" : ""}" data-icon="${String(k)}"></svg>` }),
+    CSS: { escape: (s) => String(s) },
+    fmtDuration: (ms) => `${ms}ms`,
+    fmtTime: (ts) => `FULL:${ts}`,
+    fmtTimeShort: (ts) => `SHORT:${ts}`,
+    fmtGroupDividerTime: (ts) => `DIV:${ts}`,
+    fmtAgo: (ts) => `AGO:${ts}`,
+    renderDiffStatHtml: (d) => (d && (d.added || d.removed) ? `<span class="diff-stat">+${d.added || 0}/-${d.removed || 0}</span>` : ""),
+    getOwnerAvatarText: () => "我",
+    getMemberInstanceBadge: () => "",
+    getMemberTooltip: (m) => m.label || "",
+    shouldShowRoleBadge: () => true,
+    renderOwnedPathsHtml: () => "",
+    renderLiveProgressBlockHtml: () => "",
+    getSortedBusyMembers: (chat, { activeFilter = "" } = {}) =>
+      (chat.members || []).filter((m) => (m.runtime?.busy || m.runtime?.inTurn) && (!activeFilter || m.id === activeFilter)),
+    computePendingJobsSig: () => "",
+    computeMemberProgressSig: () => "",
+    normalizeMemberProgress: () => null,
+    formatCompactRemainingHint: () => "",
+    normalizeMemberVerification: () => null,
+    bindMemberInterruptButtons: () => {},
+    bindLiveProgressInteractions: () => {},
+    bindQueuePopoverTriggers: () => {},
+    syncQueuePopoverForContainer: () => {},
+    shouldSuppressTimelineAutoScroll: () => false,
+    bindWorkbenchChatLinks: () => {},
+    focusMemberInChat: () => {},
+    resolveChatWorkspace: () => null,
+    computeChatRecoverySig: () => "",
+    getEffectiveNewChatSettings: () => ({ workspace: null, workspaceId: "", cwd: "", model: "", effort: "", mode: "" }),
+    getMergedAutoReplyChats: () => sandbox.state.mergedAutoReplyChats,
+    captureComposerState: () => ({}),
+    restoreComposerState: () => {},
+    hydrateCollapsibleProse: () => {},
+    observeCollabProseResize: () => {},
+    renderMobileNavBtnHtml: () => "",
+    renderSidebarExpandBtnHtml: () => "",
+    renderStatusIndicator: () => "",
+    autoReplyDotColor: () => "green",
+    reasonText: (r) => r || "",
+    statusTag: (e) => `<span class="tag">${e.status}</span>`,
+    renderCollapsibleProseHtml: ({ innerHtml }) => `<div>${innerHtml}</div>`,
+    aggregateWorkLogMeta: () => ({ diffStats: null }),
+    autoResizeTextarea: () => {},
+    renderWorkspace: () => {},
+    renderSidebar: () => {},
+    showToast: () => {},
+    toggleSplitView: () => {},
+    loadAutoReplyChats: async () => {},
+    ensureConversationTrace: async () => {},
+    upsertChatInState: () => {},
+    navigateTo: () => {},
+    api: async () => ({}),
+    confirm: () => true,
+    Date,
+    Math,
+    RegExp,
+    Object,
+    Array,
+    Set,
+    Map,
+    String,
+    Number,
+    Boolean,
+  };
+
+  vm.runInNewContext(
+    `${escChunk}\n${mdChunk}\n${avatarChunk}\n${chChunk}\n${wlChunk}\n${keyChunk}\n${liveChunk}\n${arChunk}`,
+    sandbox,
+    { filename: "live-worklog-ui-harness.js" },
+  );
+
+  return sandbox;
+}
+
+test("formatLiveWorkLogSummary generates natural Chinese single-line summaries without step counts", () => {
+  const sb = loadLiveWorkLogHarness();
+  const fmt = (wl, opts) => sb.formatLiveWorkLogSummary(wl, opts);
+
+  // Thinking: running with content / empty / done
+  assert.equal(
+    fmt([{ kind: "thinking", state: "running", text: "## 分析前端实时渲染逻辑（共 3 步）\n详细内容" }]),
+    "正在思考：分析前端实时渲染逻辑",
+  );
+  assert.equal(fmt([{ kind: "thinking", state: "running", text: "" }]), "正在思考中…");
+  assert.equal(
+    fmt([{ kind: "thinking", state: "done", text: "确认需要改造实时气泡折叠态" }]),
+    "已完成思考：确认需要改造实时气泡折叠态，继续处理中",
+  );
+  assert.equal(fmt([{ kind: "thinking", state: "done", text: "" }]), "已完成思考，正在继续处理…");
+
+  // File read / edit / write
+  assert.equal(
+    fmt([{ kind: "tool", state: "running", toolName: "read_file", verb: "Read", target: "/Users/me/agent-workbench/src/ui/app.js (L1840-2000)" }]),
+    "正在读取 src/ui/app.js",
+  );
+  assert.equal(
+    fmt([{ kind: "tool", state: "done", toolName: "read_file", verb: "Read", target: "src/ui/app.js" }]),
+    "已读取 src/ui/app.js，继续处理中",
+  );
+  assert.equal(
+    fmt([{ kind: "tool", state: "error", toolName: "read_file", verb: "Read", target: "src/ui/missing.js" }]),
+    "读取失败 src/ui/missing.js，正在处理中",
+  );
+  assert.equal(
+    fmt([{ kind: "tool", state: "running", toolName: "edit_file", verb: "Edited", target: "src/ui/styles.css" }]),
+    "正在编辑 src/ui/styles.css",
+  );
+  assert.equal(
+    fmt([{ kind: "tool", state: "running", toolName: "apply_edits", verb: "Called", target: "apply_edits", paramsPreview: '{"path":"src/ui/mobile.css"}' }]),
+    "正在编辑 src/ui/mobile.css",
+  );
+  assert.equal(
+    fmt([{ kind: "tool", state: "running", toolName: "write_file", verb: "Wrote", target: "test/live-worklog-ui.test.mjs" }]),
+    "正在写入 test/live-worklog-ui.test.mjs",
+  );
+
+  // Search / grep / glob / find
+  assert.equal(
+    fmt([{ kind: "tool", state: "running", toolName: "grep_search", verb: "Searched", target: "renderWorkLogGroup in /Users/me/repo/src/ui" }]),
+    "正在搜索 renderWorkLogGroup（repo/src/ui）",
+  );
+  assert.equal(
+    fmt([{
+      kind: "tool",
+      state: "running",
+      toolName: "mcp_agy-fast_fast_batch_search",
+      verb: "Called",
+      target: "mcp_agy-fast_fast_batch_search",
+      paramsPreview: JSON.stringify({ queries: [{ type: "regex", pattern: "isLive|compactDefault" }] }),
+    }]),
+    "正在搜索 isLive|compactDefault",
+  );
+  assert.equal(
+    fmt([{ kind: "tool", state: "running", toolName: "glob", verb: "Search", target: "" }]),
+    "正在搜索代码…",
+  );
+
+  // Command / bash / shell
+  assert.equal(
+    fmt([{ kind: "tool", state: "running", toolName: "run_command", verb: "Running", target: "cd /Users/me/repo && node --test test/autoreply-ui.test.mjs" }]),
+    "正在执行命令：node --test test/autoreply-ui.test.mjs",
+  );
+  assert.equal(
+    fmt([{ kind: "tool", state: "done", toolName: "bash", verb: "Ran", target: "git status --short" }]),
+    "已执行命令：git status --short，继续处理中",
+  );
+
+  // Outline / read_slices
+  assert.equal(
+    fmt([{
+      kind: "tool",
+      state: "running",
+      toolName: "mcp_agy-fast_fast_quick_outline",
+      verb: "Called",
+      target: "mcp_agy-fast_fast_quick_outline",
+      paramsPreview: JSON.stringify({ paths: ["src/ui/app.js"] }),
+    }]),
+    "正在查看代码结构 src/ui/app.js",
+  );
+  assert.equal(
+    fmt([{ kind: "tool", state: "running", toolName: "read_slices", verb: "Outline", target: "src/ui/styles.css:1840-1960" }]),
+    "正在查看代码结构 src/ui/styles.css",
+  );
+  assert.equal(
+    fmt([{
+      kind: "tool",
+      state: "running",
+      toolName: "mcp_agy-fast_fast_batch_search",
+      verb: "Called",
+      target: "mcp_agy-fast_fast_batch_search",
+      paramsPreview: JSON.stringify({ queries: [{ type: "glob", path: "src/ui", pattern: "*" }] }),
+    }]),
+    "正在搜索 src/ui",
+  );
+
+  // Web / browser / fetch
+  assert.equal(
+    fmt([{ kind: "tool", state: "running", toolName: "search_web", verb: "Searched", target: "WKWebView text-overflow ellipsis" }]),
+    "正在检索网页：WKWebView text-overflow ellipsis",
+  );
+  assert.equal(
+    fmt([{ kind: "tool", state: "running", toolName: "call_mcp_tool", verb: "MCP", target: "cua-driver/browser_navigate", paramsPreview: '{"url":"https://example.com/docs"}' }]),
+    "正在访问网页：example.com/docs",
+  );
+
+  // Plan steps strips (done/total) counters
+  assert.equal(
+    fmt([{ kind: "tool", state: "done", toolName: "update_steps", verb: "Plan", target: "改造前端脚本 (2/5)" }]),
+    "已更新进度：改造前端脚本，继续处理中",
+  );
+
+  // Generic / MCP tool strips mechanical prefixes
+  assert.equal(
+    fmt([{ kind: "tool", state: "running", toolName: "mcp_custom_jira_get_issue", verb: "Called", target: "mcp_custom_jira_get_issue" }]),
+    "正在调用 custom jira get issue",
+  );
+  assert.equal(
+    fmt([{
+      kind: "tool",
+      state: "running",
+      toolName: "call_mcp_tool",
+      verb: "MCP",
+      target: "git/list_mrs",
+      paramsPreview: '{"toolSummary":"查询待评审列表"}',
+    }]),
+    "正在调用 查询待评审列表",
+  );
+
+  // Priority: latest running beats trailing done; fallbackActivity normalizes backend summary; default fallback
+  assert.equal(
+    fmt([
+      { kind: "tool", state: "done", toolName: "read_file", verb: "Read", target: "a.js" },
+      { kind: "tool", state: "running", toolName: "edit_file", verb: "Edited", target: "b.js" },
+      { kind: "tool", state: "done", toolName: "read_file", verb: "Read", target: "c.js" },
+    ]),
+    "正在编辑 b.js",
+  );
+  assert.equal(
+    fmt([], { fallbackActivity: "执行 read_file: src/ui/app.js" }),
+    "正在读取 src/ui/app.js",
+  );
+  assert.equal(
+    fmt([], { fallbackActivity: "完成 edit_file: src/ui/styles.css" }),
+    "已编辑 src/ui/styles.css，继续处理中",
+  );
+  assert.equal(fmt([], { fallbackActivity: "" }), "正在思考与执行...");
+
+  // Ensure none of the summaries ever leak step count strings like "（3 步）" or "共 3 步"
+  const multiSummary = fmt([
+    { kind: "thinking", state: "done", text: "第一步" },
+    { kind: "tool", state: "done", toolName: "read_file", verb: "Read", target: "a.js" },
+    { kind: "tool", state: "running", toolName: "run_command", verb: "Running", target: "npm test" },
+  ]);
+  assert.equal(multiSummary, "正在执行命令：npm test");
+  assert.doesNotMatch(multiSummary, /共\s*\d+\s*步|[（(]\s*\d+\s*步\s*[）)]/);
+});
+
+test("renderWorkLogGroup defaults live groups to collapsed single-line summary and preserves manual expand/collapse state across rerenders", () => {
+  const sb = loadLiveWorkLogHarness();
+  const gid = "live:chat:c1:m1";
+  const wl1 = [
+    { id: "think_1", kind: "thinking", state: "done", text: "先查看样式文件" },
+    { id: "tool_2", kind: "tool", state: "running", toolName: "read_file", verb: "Read", target: "src/ui/styles.css", diffStats: { added: 12, removed: 3 } },
+  ];
+
+  // 1. Default live render is collapsed, single-line Chinese, no step count, keeps shimmer & diffStats
+  const html1 = sb.renderWorkLogGroup(wl1, { groupId: gid, isLive: true });
+  assert.match(html1, /class="worklog-group is-live collapsed" data-wl-group="live:chat:c1:m1"/);
+  assert.match(html1, /class="worklog-summary-btn is-live" data-toggle-workgroup="live:chat:c1:m1" aria-expanded="false"/);
+  assert.match(html1, /data-icon="chevronDown"/);
+  assert.match(html1, /<span class="worklog-summary-text shimmer-text">正在读取 src\/ui\/styles\.css<\/span>/);
+  assert.match(html1, /\+12\/-3/);
+  assert.doesNotMatch(html1, /（\d+\s*步）|共\s*\d+\s*步/);
+
+  // 2. Simulate user clicking summary button via bindWorkLogInteractions -> opens group & persists to state.workGroupState
+  let isCollapsed = true;
+  const groupEl = {
+    classList: {
+      toggle(cls) {
+        if (cls === "collapsed") isCollapsed = !isCollapsed;
+        return isCollapsed;
+      },
+    },
+  };
+  let ariaExpanded = "false";
+  let onClick = null;
+  const btn = {
+    dataset: {},
+    getAttribute(attr) {
+      return attr === "data-toggle-workgroup" ? gid : "";
+    },
+    setAttribute(attr, val) {
+      if (attr === "aria-expanded") ariaExpanded = val;
+    },
+    closest(sel) {
+      return sel === ".worklog-group" ? groupEl : null;
+    },
+    addEventListener(ev, fn) {
+      if (ev === "click") onClick = fn;
+    },
+  };
+  const fakeRoot = {
+    querySelectorAll(sel) {
+      if (sel === "[data-toggle-workgroup]") return [btn];
+      return [];
+    },
+  };
+  sb.bindWorkLogInteractions(fakeRoot);
+  assert.equal(typeof onClick, "function");
+
+  // Click to expand
+  onClick();
+  assert.equal(isCollapsed, false);
+  assert.equal(ariaExpanded, "true");
+  assert.equal(sb.state.workGroupState.get(gid), true);
+
+  // 3. Subsequent live update rerenders with expanded state preserved and updated summary
+  const wl2 = [
+    ...wl1.map((x) => ({ ...x, state: "done" })),
+    { id: "tool_3", kind: "tool", state: "running", toolName: "edit_file", verb: "Edited", target: "src/ui/app.js" },
+  ];
+  const html2 = sb.renderWorkLogGroup(wl2, { groupId: gid, isLive: true });
+  assert.match(html2, /class="worklog-group is-live " data-wl-group="live:chat:c1:m1"/);
+  assert.match(html2, /aria-expanded="true"/);
+  assert.match(html2, /正在编辑 src\/ui\/app\.js/);
+  assert.match(html2, /data-wl-row="live:chat:c1:m1:tool_3"/);
+
+  // 4. Click again to manually collapse -> subsequent rerender stays collapsed
+  onClick();
+  assert.equal(isCollapsed, true);
+  assert.equal(ariaExpanded, "false");
+  assert.equal(sb.state.workGroupState.get(gid), false);
+
+  const html3 = sb.renderWorkLogGroup(wl2, { groupId: gid, isLive: true });
+  assert.match(html3, /class="worklog-group is-live collapsed"/);
+  assert.match(html3, /aria-expanded="false"/);
+
+  // 5. Historical (non-live) messages continue to obey compactDefault: !state.expandTraces
+  sb.state.expandTraces = false;
+  const histCollapsed = sb.renderWorkLogGroup(wl2, { groupId: "chat:c1:msg1", isLive: false, compactDefault: !sb.state.expandTraces });
+  assert.match(histCollapsed, /class="worklog-group collapsed"/);
+  assert.match(histCollapsed, /思考 1 次 · 工具 2 次/);
+
+  sb.state.expandTraces = true;
+  const histExpanded = sb.renderWorkLogGroup(wl2, { groupId: "chat:c1:msg2", isLive: false, compactDefault: !sb.state.expandTraces });
+  assert.match(histExpanded, /class="worklog-group "/);
+});
+
+test("both collab live bubble and auto-reply live bubble default to collapsed single-line Chinese summaries and refresh signatures on in-place updates", () => {
+  const sb = loadLiveWorkLogHarness();
+
+  // 1. Collab live bubble with liveWorkLog
+  const member = {
+    id: "m_dev",
+    role: "dev",
+    label: "研发·前端",
+    runtime: {
+      busy: true,
+      inTurn: true,
+      startedAt: Date.now() - 3000,
+      lastActivity: "执行 read_file: src/ui/app.js",
+      diffStats: { added: 8, removed: 2 },
+      liveWorkLog: [
+        { id: "think_1", kind: "thinking", state: "done", text: "梳理实时渲染" },
+        { id: "tool_2", kind: "tool", state: "running", toolName: "read_file", verb: "Read", target: "src/ui/app.js" },
+      ],
+    },
+  };
+  const chat = { id: "chat_1", members: [member] };
+  const liveBubbleHtml = sb.renderLiveMemberBubbleHtml(chat, member);
+  assert.match(liveBubbleHtml, /class="worklog-group is-live collapsed" data-wl-group="live:chat:chat_1:m_dev"/);
+  assert.match(liveBubbleHtml, /正在读取 src\/ui\/app\.js/);
+  assert.match(liveBubbleHtml, /\+8\/-2/);
+  assert.doesNotMatch(liveBubbleHtml, /（\d+\s*步）/);
+
+  // Collab live bubble with empty liveWorkLog normalizes backend lastActivity
+  const memberTyping = {
+    id: "m_typing",
+    role: "dev",
+    label: "研发·前端",
+    runtime: { busy: true, liveWorkLog: [], lastActivity: "执行 run_command: npm test" },
+  };
+  const typingHtml = sb.renderLiveMemberBubbleHtml(chat, memberTyping);
+  assert.match(typingHtml, /class="gc-typing-line"/);
+  assert.match(typingHtml, /正在执行命令：npm test/);
+
+  // 2. updateLiveAreaForSlot refreshes when liveWorkLog length is unchanged but content/state changes, and clears fold state when member becomes idle
+  sb.state.chats = [chat];
+  const slotEl = {
+    innerHTML: "",
+    classList: { add() {}, remove() {}, toggle() {} },
+    getAttribute(attr) { return attr === "data-live-member-slot" ? "m_dev" : ""; },
+    querySelectorAll() { return []; },
+  };
+  const container = {
+    querySelector() { return null; },
+    querySelectorAll(sel) {
+      if (sel === "[data-live-member-slot]") return [slotEl];
+      return [];
+    },
+  };
+
+  sb.updateLiveAreaForSlot("primary", container, { kind: "chat", id: "chat_1" });
+  assert.match(slotEl.innerHTML, /正在读取 src\/ui\/app\.js/);
+
+  // User expands manually
+  sb.state.workGroupState.set("live:chat:chat_1:m_dev", true);
+
+  // Same workLog length (2), but item 2 transitions from running -> done (and changes target)
+  member.runtime.liveWorkLog = [
+    { id: "think_1", kind: "thinking", state: "done", text: "梳理实时渲染" },
+    { id: "tool_2", kind: "tool", state: "done", toolName: "read_file", verb: "Read", target: "src/ui/app.js", outputPreview: "ok" },
+  ];
+  sb.updateLiveAreaForSlot("primary", container, { kind: "chat", id: "chat_1" });
+  assert.match(slotEl.innerHTML, /已读取 src\/ui\/app\.js，继续处理中/);
+  assert.match(slotEl.innerHTML, /class="worklog-group is-live " data-wl-group="live:chat:chat_1:m_dev"/);
+
+  // Member finishes turn -> idle clears old live fold state so next turn starts collapsed again
+  member.runtime.busy = false;
+  member.runtime.inTurn = false;
+  sb.updateLiveAreaForSlot("primary", container, { kind: "chat", id: "chat_1" });
+  assert.equal(sb.state.workGroupState.has("live:chat:chat_1:m_dev"), false);
+
+  // 3. Auto-reply live bubble + computeViewRenderKey processingSig refresh on same-length content change
+  const arEntry = {
+    id: "e_live_1",
+    senderName: "同事A",
+    reason: "group_mentioned",
+    status: "processing",
+    receivedAt: 1770000000000,
+    updatedAt: 1770000001000,
+    text: "帮我查一下接口",
+    liveActivity: "执行 grep_search: /api/chat",
+    liveWorkLog: [
+      { id: "think_1", kind: "thinking", state: "running", text: "先定位接口定义" },
+    ],
+  };
+  const arChat = {
+    sessionId: "4_group_live",
+    sessionTitle: "研发群",
+    chatType: "group",
+    repliedCount: 0,
+    skippedCount: 0,
+    pausedCount: 0,
+    errorCount: 0,
+    processingCount: 1,
+    threadInfo: { conversations: [] },
+    entries: [arEntry],
+  };
+  sb.state.mergedAutoReplyChats = [arChat];
+
+  const arKey1 = sb.computeViewRenderKey({ kind: "autoreply", id: "4_group_live" });
+  const noopEl = {
+    value: "",
+    disabled: false,
+    textContent: "",
+    innerHTML: "",
+    title: "",
+    scrollHeight: 40,
+    classList: { add() {}, remove() {}, toggle() { return false; }, contains() { return false; } },
+    setAttribute() {},
+    getAttribute() { return ""; },
+    focus() {},
+    closest() { return null; },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+  };
+  const arContainer = {
+    innerHTML: "",
+    _gcProseResizeCleanup: null,
+    querySelector: () => noopEl,
+    querySelectorAll: () => [],
+  };
+  sb.renderAutoReplyPane(arContainer, arChat);
+  assert.match(arContainer.innerHTML, /class="worklog-group is-live collapsed" data-wl-group="live:ar:e_live_1"/);
+  assert.match(arContainer.innerHTML, /正在思考：先定位接口定义/);
+  assert.doesNotMatch(arContainer.innerHTML, /（\d+\s*步）/);
+
+  // Same liveWorkLog length (1) and same updatedAt, but thinking text streams forward -> renderKey MUST change
+  arEntry.liveWorkLog = [
+    { id: "think_1", kind: "thinking", state: "running", text: "先定位接口定义并检查鉴权逻辑" },
+  ];
+  const arKey2 = sb.computeViewRenderKey({ kind: "autoreply", id: "4_group_live" });
+  assert.notEqual(arKey2, arKey1, "autoreply renderKey must change when liveWorkLog summary changes even with same length");
+
+  // Preserves expanded state across autoreply rerender
+  sb.state.workGroupState.set("live:ar:e_live_1", true);
+  sb.renderAutoReplyPane(arContainer, arChat);
+  assert.match(arContainer.innerHTML, /class="worklog-group is-live " data-wl-group="live:ar:e_live_1"/);
+  assert.match(arContainer.innerHTML, /正在思考：先定位接口定义并检查鉴权逻辑/);
+});
+
+test("static audit: all isLive renderWorkLogGroup call sites default to compactDefault: true and CSS enforces single-line ellipsis", () => {
+  const appSrc = readUi("app.js");
+  const stylesCss = readUi("styles.css");
+  const mobileCss = readUi("mobile.css");
+
+  // Every isLive: true call must pair with compactDefault: true (none with compactDefault: false)
+  const liveCallMatches = [...appSrc.matchAll(/renderWorkLogGroup\([\s\S]{0,420}?isLive:\s*true[\s\S]{0,240}?\}\)/g)];
+  assert.ok(liveCallMatches.length >= 2, "expected at least 2 isLive: true renderWorkLogGroup call sites");
+  for (const m of liveCallMatches) {
+    assert.match(m[0], /compactDefault:\s*true/, `isLive call must set compactDefault: true:\n${m[0]}`);
+    assert.doesNotMatch(m[0], /compactDefault:\s*false/);
+  }
+
+  // CSS single-line ellipsis & non-overflow protections on desktop and mobile
+  assert.match(stylesCss, /\.worklog-summary-btn\.is-live\s*\{[\s\S]*?width:\s*100%/);
+  assert.match(stylesCss, /\.worklog-summary-text\s*\{[\s\S]*?overflow:\s*hidden[\s\S]*?text-overflow:\s*ellipsis[\s\S]*?white-space:\s*nowrap/);
+  assert.match(stylesCss, /\.worklog-summary-text\.shimmer-text\s*\{[\s\S]*?-webkit-text-fill-color:\s*transparent/);
+  assert.match(stylesCss, /\.gc-typing-line \.shimmer-text\s*\{[\s\S]*?text-overflow:\s*ellipsis[\s\S]*?white-space:\s*nowrap/);
+  assert.match(mobileCss, /\.gc-bubble-live\s*\{[\s\S]*?min-width:\s*0/);
+  assert.match(mobileCss, /\.worklog-summary-btn\.is-live\s*\{/);
+});
+
+function loadMemberProgressUiHarness() {
+  const appSrc = readUi("app.js");
+
+  const escStart = appSrc.indexOf("function esc(");
+  const escEnd = appSrc.indexOf("function fmtTime(", escStart);
+  assert.ok(escStart >= 0 && escEnd > escStart, "esc helper not found");
+  const escChunk = appSrc.slice(escStart, escEnd);
+
+  const mdStart = appSrc.indexOf("// ==================== Safe Markdown Renderer ====================");
+  const mdEnd = appSrc.indexOf("function extractPlainSummaryText(", mdStart);
+  assert.ok(mdStart >= 0 && mdEnd > mdStart, "Safe Markdown Renderer not found");
+  const mdChunk = appSrc.slice(mdStart, mdEnd);
+
+  const avatarStart = appSrc.indexOf("function renderRoleAvatar(");
+  const avatarEnd = appSrc.indexOf("function allocModeLabel(", avatarStart);
+  assert.ok(avatarStart >= 0 && avatarEnd > avatarStart, "renderRoleAvatar not found");
+  const avatarChunk = appSrc.slice(avatarStart, avatarEnd);
+
+  const wlStart = appSrc.indexOf("// ==================== T3 Code Signature WorkLog Renderer ====================");
+  const wlEnd = appSrc.indexOf("// ==================== Retroactive Conversation Trace Loader ====================", wlStart);
+  assert.ok(wlStart >= 0 && wlEnd > wlStart, "WorkLog Renderer section not found");
+  const wlChunk = appSrc.slice(wlStart, wlEnd);
+
+  const progStart = appSrc.indexOf("// ==================== Member Progress & Completion Verification Helpers ====================");
+  const progEnd = appSrc.indexOf("// ==================== Multi-Role Collaboration Chat Helpers ====================", progStart);
+  assert.ok(progStart >= 0 && progEnd > progStart, "Member Progress & live rendering section not found");
+  const progAndLiveChunk = appSrc.slice(progStart, progEnd);
+
+  const tipStart = appSrc.indexOf("function getMemberTooltip(");
+  const tipEnd = appSrc.indexOf("function focusMemberInChat(", tipStart);
+  assert.ok(tipStart >= 0 && tipEnd > tipStart, "getMemberTooltip not found");
+  const tipChunk = appSrc.slice(tipStart, tipEnd);
+
+  const sandbox = {
+    window: {},
+    state: {
+      chats: [],
+      expandTraces: false,
+      forceExpandAllRows: false,
+      chatMemberFilter: new Map(),
+      workGroupState: new Map(),
+      workRowState: new Map(),
+      liveRenderKeys: { primary: "", secondary: "" },
+      liveStepsExpanded: new Set(),
+      drawerStepsExpanded: new Set(),
+      liveBarExpanded: new Set(),
+      liveLastPercent: new Map(),
+      openQueuePopover: null,
+    },
+    SVG: new Proxy({}, { get: (_t, k) => `<svg class="${k === "chevronDown" ? "chevron" : ""}" data-icon="${String(k)}"></svg>` }),
+    CSS: { escape: (s) => String(s) },
+    fmtDuration: (ms) => `${ms}ms`,
+    fmtTime: (ts) => `FULL:${ts}`,
+    fmtTimeShort: (ts) => `SHORT:${ts}`,
+    renderDiffStatHtml: (d) => (d && (d.added || d.removed) ? `<span class="diff-stat">+${d.added || 0}/-${d.removed || 0}</span>` : ""),
+    getOwnerAvatarText: () => "我",
+    getMemberInstanceBadge: () => "",
+    shouldShowRoleBadge: () => true,
+    normalizeChatRecovery: () => null,
+    getSortedBusyMembers: (chat, { activeFilter = "" } = {}) =>
+      (chat.members || []).filter((m) => (m.runtime?.busy || m.runtime?.inTurn) && (!activeFilter || m.id === activeFilter)),
+    computePendingJobsSig: () => "",
+    bindMemberInterruptButtons: () => {},
+    bindQueuePopoverTriggers: () => {},
+    syncQueuePopoverForContainer: () => {},
+    syncPermissionDockForContainer: () => false,
+    syncContextMeterForContainer: () => {},
+    shouldSuppressTimelineAutoScroll: () => false,
+    bindWorkbenchChatLinks: () => {},
+    focusMemberInChat: () => {},
+    upsertChatInState: () => {},
+    api: async () => ({}),
+    showToast: () => {},
+    Date,
+    Math,
+    RegExp,
+    Object,
+    Array,
+    Set,
+    Map,
+    String,
+    Number,
+    Boolean,
+  };
+
+  vm.runInNewContext(
+    `${escChunk}\n${mdChunk}\n${avatarChunk}\n${wlChunk}\n${progAndLiveChunk}\n${tipChunk}`,
+    sandbox,
+    { filename: "member-progress-ui-harness.js" },
+  );
+
+  return sandbox;
+}
+
+test("moderator activity-only progress preserves percent=null, skips live progress card, and renders natural drawer/bar/tooltip without 0% or fixed steps", () => {
+  const sb = loadMemberProgressUiHarness();
+
+  // 1. Moderator running without update_steps -> source="activity", percent=null, steps=[]
+  const modRunProg = computeMemberProgress({
+    role: "moderator",
+    busy: true,
+    lastActivity: "执行 read_file: src/ui/app.js",
+    workLog: [{ id: "w1", kind: "tool", state: "running", toolName: "read_file", verb: "Read", target: "src/ui/app.js" }],
+  });
+  const modRunning = {
+    id: "m_mod",
+    role: "moderator",
+    roleTag: "主管理",
+    label: "主管理",
+    runtime: {
+      busy: true,
+      inTurn: true,
+      startedAt: Date.now() - 2000,
+      lastActivity: "执行 read_file: src/ui/app.js",
+      liveWorkLog: [{ id: "w1", kind: "tool", state: "running", toolName: "read_file", verb: "Read", target: "src/ui/app.js" }],
+      progress: modRunProg,
+    },
+  };
+  const chat = { id: "chat_mod_1", members: [modRunning] };
+
+  // normalizeMemberProgress MUST preserve percent: null (never coerce Number(null) -> 0)
+  const norm = sb.normalizeMemberProgress(modRunning);
+  assert.equal(norm.source, "activity");
+  assert.equal(norm.percent, null);
+  assert.deepEqual(norm.steps, []);
+  assert.equal(sb.formatMemberStepHeadline(norm), "正在读取 src/ui/app.js");
+  assert.equal(sb.formatCompactRemainingHint(norm), "");
+
+  // Live progress card is completely omitted for activity-only moderator (clean live bubble)
+  assert.equal(sb.renderLiveProgressBlockHtml(chat, modRunning), "");
+  const liveBubbleHtml = sb.renderLiveMemberBubbleHtml(chat, modRunning);
+  assert.doesNotMatch(liveBubbleHtml, /gc-live-progress|理解诉求|方案勘察|统筹调度|汇总回复|0%|NaN%/);
+  assert.match(liveBubbleHtml, /正在读取 src\/ui\/app\.js/);
+
+  // Drawer card renders natural live activity with no percentage, no progress bar, and no 0/0 step list
+  const drawerRunningHtml = sb.renderMemberDrawerProgressHtml(chat, modRunning);
+  assert.match(drawerRunningHtml, /正在读取 src\/ui\/app\.js/);
+  assert.doesNotMatch(drawerRunningHtml, /0%|NaN%|gc-prog-track|步骤清单/);
+
+  // Tooltip renders natural live activity with no 0% or hardcoded phases
+  const tipRunning = sb.getMemberTooltip(modRunning);
+  assert.match(tipRunning, /实时状态: 正在读取 src\/ui\/app\.js/);
+  assert.doesNotMatch(tipRunning, /0%|NaN%|理解诉求|第\d+\/\d+步/);
+
+  // Bottom attached-bar falls through to natural liveWorkLog summary without pct badge
+  const barEl = {
+    innerHTML: "",
+    classList: { add() {}, remove() {}, toggle() {} },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  };
+  const slotEl = {
+    innerHTML: "",
+    classList: { add() {}, remove() {}, toggle() {} },
+    getAttribute(attr) { return attr === "data-live-member-slot" ? "m_mod" : ""; },
+    querySelectorAll() { return []; },
+  };
+  const container = {
+    querySelector(sel) {
+      if (sel === "[data-attached-bar]") return barEl;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel === "[data-live-member-slot]") return [slotEl];
+      return [];
+    },
+  };
+  sb.state.chats = [chat];
+  sb.updateLiveAreaForSlot("primary", container, { kind: "chat", id: "chat_mod_1" });
+  assert.match(barEl.innerHTML, /正在读取 src\/ui\/app\.js/);
+  assert.doesNotMatch(barEl.innerHTML, /gc-live-bar-pct|0%|NaN%|理解诉求/);
+  assert.doesNotMatch(slotEl.innerHTML, /gc-live-progress/);
+
+  // 2. Moderator done / queued / aborted / error without update_steps -> clean drawer & tooltip, no 0%/100%/NaN%/步骤清单
+  const modDone = {
+    ...modRunning,
+    runtime: {
+      busy: false,
+      inTurn: false,
+      progress: computeMemberProgress({ role: "moderator", busy: false, terminalState: "done" }),
+    },
+  };
+  const drawerDoneHtml = sb.renderMemberDrawerProgressHtml(chat, modDone);
+  assert.match(drawerDoneHtml, />已完成</);
+  assert.doesNotMatch(drawerDoneHtml, /100%|0%|NaN%|gc-prog-track|步骤清单/);
+  assert.doesNotMatch(sb.getMemberTooltip(modDone), /100%|0%|NaN%|步骤清单/);
+
+  const modQueued = {
+    ...modRunning,
+    runtime: {
+      busy: false,
+      inTurn: false,
+      pendingCount: 2,
+      progress: computeMemberProgress({ role: "moderator", busy: false, pendingCount: 2 }),
+    },
+  };
+  const drawerQueuedHtml = sb.renderMemberDrawerProgressHtml(chat, modQueued);
+  assert.match(drawerQueuedHtml, /排队等待中 \(2\)/);
+  assert.doesNotMatch(drawerQueuedHtml, /0%|NaN%|gc-prog-track|步骤清单/);
+
+  const modAborted = {
+    ...modRunning,
+    runtime: {
+      busy: false,
+      inTurn: false,
+      progress: computeMemberProgress({ role: "moderator", busy: false, terminalState: "aborted", detail: "用户手动中止" }),
+    },
+  };
+  const drawerAbortedHtml = sb.renderMemberDrawerProgressHtml(chat, modAborted);
+  assert.match(drawerAbortedHtml, /已中止 · 用户手动中止/);
+  assert.doesNotMatch(drawerAbortedHtml, /停在|0%|NaN%|gc-prog-track|步骤清单/);
+
+  const modError = {
+    ...modRunning,
+    status: "error",
+    runtime: {
+      busy: false,
+      inTurn: false,
+      progress: computeMemberProgress({ role: "moderator", busy: false, terminalState: "error", detail: "模型超时" }),
+    },
+  };
+  const drawerErrorHtml = sb.renderMemberDrawerProgressHtml(chat, modError);
+  assert.match(drawerErrorHtml, /执行异常 · 模型超时/);
+  assert.doesNotMatch(drawerErrorHtml, /停在|0%|NaN%|gc-prog-track|步骤清单/);
+
+  // 3. Moderator WITH explicit update_steps still renders live progress card & checklist normally
+  const modStepsProg = computeMemberProgress({
+    role: "moderator",
+    busy: true,
+    lastActivity: "正在调度前后端研发",
+    planSteps: [
+      { title: "拆解需求", status: "done" },
+      { title: "分派并行研发", status: "in_progress" },
+      { title: "验收汇总", status: "pending" },
+    ],
+  });
+  const modWithSteps = {
+    ...modRunning,
+    runtime: {
+      ...modRunning.runtime,
+      progress: modStepsProg,
+    },
+  };
+  const stepsLiveHtml = sb.renderLiveProgressBlockHtml(chat, modWithSteps);
+  assert.match(stepsLiveHtml, /class="gc-live-progress"/);
+  assert.match(stepsLiveHtml, /2\/3 · 48%/);
+  assert.match(stepsLiveHtml, /分派并行研发/);
+  assert.match(stepsLiveHtml, /还差 1 步：验收汇总/);
+  assert.match(stepsLiveHtml, /data-toggle-live-steps="chat_mod_1:m_mod"/);
+
+  const stepsDrawerHtml = sb.renderMemberDrawerProgressHtml(chat, modWithSteps);
+  assert.match(stepsDrawerHtml, /48%/);
+  assert.match(stepsDrawerHtml, /gc-prog-track/);
+  assert.match(stepsDrawerHtml, /步骤清单 \(1\/3\)/);
+
+  // 4. Moderator without steps but with active verification still renders verification banner without 0%/NaN%
+  const modVerifyOnly = {
+    ...modRunning,
+    runtime: {
+      ...modRunning.runtime,
+      verification: { status: "retrying", attempts: 1, maxAttempts: 2, summary: "补救协作动作", issues: ["缺少验收结论"] },
+    },
+  };
+  const verLiveHtml = sb.renderLiveProgressBlockHtml(chat, modVerifyOnly);
+  assert.match(verLiveHtml, /class="gc-live-progress"/);
+  assert.match(verLiveHtml, /自检 1\/2/);
+  assert.doesNotMatch(verLiveHtml, /0%|NaN%|data-toggle-live-steps/);
+
+  // 5. Dev phase progress continues to render normally without regression
+  const devMember = {
+    id: "m_dev",
+    role: "dev",
+    roleTag: "研发",
+    label: "研发",
+    runtime: {
+      busy: true,
+      inTurn: true,
+      startedAt: Date.now() - 4000,
+      lastActivity: "正在读取 src/member-progress.mjs",
+      progress: computeMemberProgress({
+        role: "dev",
+        busy: true,
+        workLog: [{ kind: "tool", toolName: "read_file", target: "src/member-progress.mjs", state: "done" }],
+      }),
+    },
+  };
+  const devLiveHtml = sb.renderLiveProgressBlockHtml(chat, devMember);
+  assert.match(devLiveHtml, /class="gc-live-progress"/);
+  assert.match(devLiveHtml, /2\/5 · \d+%/);
+  assert.match(devLiveHtml, /勘察代码/);
+});

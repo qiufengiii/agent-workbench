@@ -1,0 +1,9 @@
+{
+  "id": "review-github",
+  "name": "GitHub PR & GitLab MR Code Review",
+  "version": "1.0.0",
+  "description": "Generic code review provider supporting GitHub Pull Requests and GitLab Merge Requests with independent read-only review principles.",
+  "entry": "index.mjs",
+  "capabilities": ["code-review"],
+  "defaultEnabled": true
+}

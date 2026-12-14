@@ -1,0 +1,698 @@
+/* ==========================================================================
+   Agent Workbench — AskUserQuestion Minimal Dock & Timeline Styles
+   Flat, borderless ChatGPT + Antigravity aesthetic · Light & Dark themes
+   ========================================================================== */
+
+.auq-dock-host {
+  width: 100%;
+  margin-bottom: 8px;
+  position: relative;
+  z-index: 6;
+}
+.auq-dock-host.hidden {
+  display: none !important;
+}
+.auq-dock-host.is-collapsed {
+  margin-bottom: 6px;
+}
+
+@keyframes auqSlideUp {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes auqSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* ==================== Expanded Minimal Card (Single Outer Border) ==================== */
+
+.auq-card {
+  display: flex;
+  flex-direction: column;
+  border-radius: 12px;
+  border: 1px solid rgba(24, 24, 27, 0.085);
+  background: var(--surface);
+  box-shadow: 0 2px 10px -2px rgba(15, 23, 42, 0.05), 0 1px 2px rgba(15, 23, 42, 0.025);
+  overflow: hidden;
+  color: var(--text);
+}
+html.dark .auq-card {
+  border-color: rgba(255, 255, 255, 0.085);
+  background: #17171c;
+  box-shadow: 0 4px 16px -4px rgba(0, 0, 0, 0.36);
+}
+.auq-card.auq-animate-in {
+  animation: auqSlideUp 150ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.auq-card.is-busy {
+  opacity: 0.88;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .auq-card.auq-animate-in {
+    animation: none;
+  }
+}
+
+/* Top Question Row — Direct Question Text + Borderless Controls */
+
+.auq-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 10px 6px 14px;
+}
+
+.auq-question-heading {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.auq-question-text {
+  font-size: 13.8px;
+  font-weight: 560;
+  line-height: 1.45;
+  color: var(--text);
+  word-break: break-word;
+}
+
+.auq-inline-hint {
+  font-size: 11.8px;
+  font-weight: 450;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+/* Borderless Queue Counter (only when multiple prompts queued) */
+
+.auq-queue-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  font-size: 11.6px;
+  color: var(--text-muted);
+  opacity: 0.78;
+  white-space: nowrap;
+}
+.auq-queue-inline:hover {
+  opacity: 1;
+}
+
+.auq-mini-nav {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.auq-mini-nav:hover:not(:disabled) {
+  background: var(--topbar-hover);
+  color: var(--text);
+}
+.auq-mini-nav:disabled {
+  opacity: 0.3;
+  cursor: not-allowed;
+}
+
+.auq-queue-count {
+  font-variant-numeric: tabular-nums;
+  padding: 0 2px;
+}
+
+/* Top-Right Controls: ChatGPT-style Step Pager + Ghost Collapse/Close Icons */
+
+.auq-top-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  margin-top: -1px;
+}
+
+.auq-step-pager {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  margin-right: 4px;
+}
+
+.auq-pager-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  opacity: 0.65;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, opacity 0.12s ease;
+}
+.auq-pager-btn:hover:not(:disabled) {
+  opacity: 1;
+  background: var(--topbar-hover);
+  color: var(--text);
+}
+.auq-pager-btn:disabled {
+  opacity: 0.24;
+  cursor: not-allowed;
+}
+
+.auq-pager-count {
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  padding: 0 3px;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.auq-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  opacity: 0.48;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, opacity 0.12s ease;
+}
+html.dark .auq-icon-btn {
+  opacity: 0.58;
+}
+.auq-icon-btn:hover:not(:disabled) {
+  opacity: 1;
+  background: var(--topbar-hover);
+  color: var(--text);
+}
+.auq-icon-btn-close:hover:not(:disabled) {
+  opacity: 1;
+  background: var(--topbar-hover);
+  color: var(--text);
+}
+.auq-icon-btn:disabled {
+  opacity: 0.24;
+  cursor: not-allowed;
+}
+
+/* ==================== Flat Borderless Option List ==================== */
+
+.auq-body {
+  padding: 2px 6px 4px;
+  max-height: min(44vh, 340px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.auq-options {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.auq-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: 100%;
+  padding: 7px 10px 7px 8px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.auq-option:hover:not(:disabled),
+.auq-option.is-focused {
+  background: rgba(24, 24, 27, 0.042);
+}
+html.dark .auq-option:hover:not(:disabled),
+html.dark .auq-option.is-focused {
+  background: rgba(255, 255, 255, 0.055);
+}
+.auq-option.is-selected {
+  background: rgba(24, 24, 27, 0.068);
+}
+html.dark .auq-option.is-selected {
+  background: rgba(255, 255, 255, 0.088);
+}
+.auq-option:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.auq-opt-lead {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 20px;
+  flex-shrink: 0;
+}
+
+/* Single-select plain number index (no <kbd>, no radio circle) */
+
+.auq-opt-num {
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  line-height: 1;
+  user-select: none;
+}
+.auq-option.is-selected .auq-opt-num {
+  color: var(--text);
+  font-weight: 600;
+}
+
+/* Multi-select minimal 15px checkbox (no adjacent key cap) */
+
+.auq-checkbox {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  border-radius: 4px;
+  border: 1.25px solid rgba(24, 24, 27, 0.24);
+  background: transparent;
+  color: var(--ink-inverse);
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+html.dark .auq-checkbox {
+  border-color: rgba(255, 255, 255, 0.24);
+}
+.auq-option.is-selected .auq-checkbox {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--ink-inverse);
+}
+
+.auq-opt-main {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.auq-option-label {
+  font-size: 13.2px;
+  font-weight: 460;
+  line-height: 1.5;
+  color: var(--text);
+  word-break: break-word;
+}
+.auq-option.is-selected .auq-option-label {
+  font-weight: 540;
+}
+
+/* Borderless muted "推荐" text tag */
+
+.auq-rec-tag {
+  font-size: 11.4px;
+  font-weight: 450;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+/* Single-select trailing minimal checkmark */
+
+.auq-opt-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 20px;
+  color: var(--text);
+  flex-shrink: 0;
+}
+
+/* Inline Borderless Custom "Other" Row (Zero Nested Boxes) */
+
+.auq-option-other {
+  cursor: text;
+}
+
+.auq-other-lead {
+  padding: 0;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+}
+.auq-other-lead:disabled {
+  cursor: not-allowed;
+}
+
+.auq-other-input {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  padding: 0;
+  margin: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 13.2px;
+  font-weight: 460;
+  line-height: 1.5;
+  outline: none;
+  box-shadow: none;
+}
+.auq-option-other.is-selected .auq-other-input {
+  font-weight: 500;
+}
+.auq-option-other:not(.is-selected) .auq-other-input {
+  color: var(--text-muted);
+}
+.auq-other-input::placeholder {
+  color: var(--text-muted);
+  opacity: 0.76;
+  font-weight: 420;
+}
+.auq-other-input:disabled {
+  cursor: not-allowed;
+}
+
+/* Inline Error Banner (Preserves Red Alert Semantics in Light & Dark) */
+
+.auq-error-bar {
+  margin: 2px 14px 4px;
+  padding: 5px 9px;
+  border-radius: 7px;
+  background: var(--red-soft);
+  color: var(--red-fg);
+  font-size: 11.8px;
+  line-height: 1.4;
+}
+
+/* ==================== Minimal Action Footer (No Divider, No Hint Clutter) ==================== */
+
+.auq-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 4px 12px 10px 14px;
+}
+
+.auq-btn-text {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12.4px;
+  font-weight: 480;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease, color 0.12s ease, opacity 0.12s ease;
+}
+.auq-btn-text:hover:not(:disabled) {
+  background: var(--topbar-hover);
+  color: var(--text);
+}
+.auq-btn-text:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.auq-btn-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 13px;
+  border: none;
+  border-radius: 8px;
+  background: var(--ink);
+  color: var(--ink-inverse);
+  font: inherit;
+  font-size: 12.4px;
+  font-weight: 560;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: opacity 0.12s ease;
+}
+.auq-btn-primary:hover:not(:disabled) {
+  opacity: 0.88;
+}
+.auq-btn-primary:disabled {
+  opacity: 0.28;
+  cursor: not-allowed;
+}
+
+.auq-spinner {
+  width: 11px;
+  height: 11px;
+  border-radius: 999px;
+  border: 1.6px solid rgba(128, 128, 128, 0.35);
+  border-top-color: currentColor;
+  animation: auqSpin 0.65s linear infinite;
+}
+
+/* ==================== Collapsed Single-Line Compact Bar ==================== */
+
+.auq-collapsed-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px 6px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(24, 24, 27, 0.085);
+  background: var(--surface);
+  color: var(--text);
+}
+html.dark .auq-collapsed-bar {
+  border-color: rgba(255, 255, 255, 0.085);
+  background: #17171c;
+}
+
+.auq-collapsed-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  padding: 2px 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.auq-collapsed-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--accent);
+  flex-shrink: 0;
+}
+html.dark .auq-collapsed-dot {
+  background: var(--blue);
+}
+
+.auq-collapsed-title {
+  font-size: 12.8px;
+  font-weight: 500;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.auq-collapsed-meta {
+  font-size: 11.6px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.auq-collapsed-expand {
+  margin-left: auto;
+  padding-left: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: color 0.12s ease;
+}
+.auq-collapsed-main:hover .auq-collapsed-expand {
+  color: var(--text);
+}
+
+/* ==================== Timeline Answered Compact Summary (No Nested Boxes) ==================== */
+
+.gc-bubble-owner.gc-bubble-auq-response {
+  padding: 9px 13px;
+  min-width: min(260px, 100%);
+}
+
+.auq-answered-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.auq-ans-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.8px;
+  color: var(--text-muted);
+}
+
+.auq-ans-icon {
+  display: inline-flex;
+  align-items: center;
+  color: var(--green);
+  flex-shrink: 0;
+}
+.auq-ans-icon svg {
+  width: 12px;
+  height: 12px;
+}
+
+.auq-ans-title {
+  font-weight: 560;
+  color: var(--text-secondary);
+}
+
+.auq-ans-target {
+  margin-left: auto;
+  font-size: 11.4px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.auq-ans-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.auq-ans-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  line-height: 1.46;
+}
+
+.auq-ans-q {
+  font-size: 12px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+  max-width: 46%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.auq-ans-a {
+  font-size: 12.8px;
+  font-weight: 520;
+  color: var(--text);
+  word-break: break-word;
+  min-width: 0;
+  flex: 1;
+}
+
+.auq-ans-sep {
+  color: var(--text-muted);
+  font-weight: 400;
+}
+
+.auq-ans-empty {
+  color: var(--text-muted);
+  font-weight: 400;
+}
+
+.auq-ans-note {
+  font-size: 11.8px;
+  color: var(--text-muted);
+  padding-top: 2px;
+}
+
+/* ==================== Sidebar Pending-Question Badge ==================== */
+
+.sidebar-role-pill.ask-pending {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: var(--accent-surface);
+  color: var(--accent);
+  font-weight: 600;
+}
+.sidebar-role-pill.ask-pending::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--accent);
+  flex-shrink: 0;
+}
+html.dark .sidebar-role-pill.ask-pending {
+  background: rgba(52, 107, 241, 0.22);
+  color: #93c5fd;
+}
+html.dark .sidebar-role-pill.ask-pending::before {
+  background: #60a5fa;
+}
+
+.thread-item.has-pending-question .thread-row-preview {
+  color: var(--text-secondary);
+}
+
+/* ==================== Split-View Narrow Pane Adaptation ==================== */
+
+.workspace-main.split-active .auq-body {
+  max-height: min(38vh, 300px);
+}

@@ -1,0 +1,1903 @@
+/* ==========================================================================
+   Agent Workbench — Mobile / iPad Responsive Layout, Touch Ergonomics & Remote UI
+   Desktop (> 900px) with (hover: hover) and (pointer: fine) remains untouched.
+   ========================================================================== */
+
+/* ==================== Desktop-Hidden Mobile Helpers ==================== */
+.mobile-nav-btn,
+.mobile-only-btn,
+.wb-mobile-back-btn,
+.sidebar-backdrop {
+  display: none;
+}
+
+.sidebar-backdrop.hidden {
+  display: none !important;
+}
+
+/* ==================== SSE Reconnect Status Banner ==================== */
+.sse-reconnect-banner {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 185;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: calc(7px + env(safe-area-inset-top, 0px)) 14px 7px;
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+  border-bottom: none;
+  font-size: 12px;
+  font-weight: 550;
+  box-shadow: var(--shadow-sm);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+
+html.dark .sse-reconnect-banner {
+  background: rgba(22, 22, 26, 0.94);
+  color: var(--text-secondary);
+}
+
+.sse-reconnect-banner.is-error {
+  background: var(--surface-subtle);
+  color: var(--red-fg);
+}
+
+html.dark .sse-reconnect-banner.is-error {
+  background: rgba(22, 22, 26, 0.94);
+  color: var(--red-fg);
+}
+
+.sse-reconnect-banner.hidden {
+  display: none !important;
+}
+
+.sse-reconnect-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0.75;
+  flex-shrink: 0;
+}
+
+.sse-reconnect-btn {
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: none;
+  background: rgba(128, 128, 128, 0.14);
+  color: inherit;
+  font: inherit;
+  font-size: 11.4px;
+  font-weight: 560;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.12s ease;
+}
+.sse-reconnect-btn:hover {
+  background: rgba(128, 128, 128, 0.24);
+}
+
+/* ==================== Remote Access Settings Panel ==================== */
+.remote-status-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 13px 15px;
+  border-radius: 12px;
+  border: none;
+  background: var(--surface-card);
+}
+
+.remote-status-left {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.remote-status-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.remote-status-meta {
+  font-size: 11.6px;
+  color: var(--text-muted);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.remote-restart-banner {
+  padding: 10px 13px;
+  border-radius: 10px;
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+  border: none;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.remote-restart-banner.hidden {
+  display: none !important;
+}
+
+.remote-inline-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.remote-inline-row .input {
+  flex: 1;
+  min-width: 0;
+}
+
+.remote-lan-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.remote-lan-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: none;
+  background: var(--surface-card);
+}
+.remote-lan-row.is-selected {
+  background: rgba(24, 24, 27, 0.075);
+}
+html.dark .remote-lan-row.is-selected {
+  background: rgba(255, 255, 255, 0.09);
+}
+
+.remote-lan-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.remote-lan-url {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.remote-lan-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.remote-pair-box {
+  margin-top: 12px;
+  padding: 16px;
+  border-radius: 12px;
+  border: none;
+  background: var(--surface-card);
+  display: flex;
+  align-items: flex-start;
+  gap: 18px;
+  flex-wrap: wrap;
+}
+.remote-pair-box.hidden {
+  display: none !important;
+}
+.remote-pair-box.is-expired .remote-pair-qr {
+  opacity: 0.28;
+  filter: grayscale(1);
+}
+
+.remote-pair-qr {
+  width: 196px;
+  height: 196px;
+  padding: 12px;
+  border-radius: 12px;
+  background: #ffffff;
+  border: none;
+  box-shadow: var(--shadow-sm);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: opacity 0.2s ease;
+}
+.remote-pair-qr svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.remote-pair-info {
+  flex: 1;
+  min-width: 210px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.remote-pair-countdown {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.2px;
+  font-weight: 560;
+  color: var(--text-secondary);
+}
+.remote-pair-countdown.is-expired {
+  color: var(--red-fg);
+}
+
+.remote-pair-url-box {
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--code-bg);
+  border: none;
+  font-family: var(--font-mono);
+  font-size: 11.4px;
+  color: var(--text-secondary);
+  word-break: break-all;
+  line-height: 1.45;
+}
+
+.remote-session-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.remote-session-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: none;
+  background: var(--surface-card);
+}
+
+.remote-session-main {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.remote-session-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12.4px;
+  font-weight: 560;
+  color: var(--text);
+}
+
+.remote-session-meta {
+  font-size: 11.2px;
+  color: var(--text-muted);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.remote-logout-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 13px 15px;
+  border-radius: 12px;
+  border: none;
+  background: var(--surface-card);
+}
+.remote-logout-bar.hidden {
+  display: none !important;
+}
+
+.footer-logout-btn.hidden {
+  display: none !important;
+}
+
+/* ==========================================================================
+   All Touch & iPad Devices (Portrait & Landscape, Finger or Magic Keyboard)
+   Edge-to-Edge Fixed Shell (avoids iOS 26 100dvh bottom chin gap) + Safe Area
+   ========================================================================== */
+@media (any-pointer: coarse), (pointer: coarse) {
+  html,
+  body {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    overscroll-behavior: none;
+    background: var(--canvas);
+  }
+
+  .app-shell {
+    position: fixed;
+    top: var(--app-offset-top, 0px);
+    left: 0;
+    right: 0;
+    bottom: auto;
+    width: 100%;
+    height: var(--app-height, 100%);
+    background: var(--canvas);
+    grid-template-columns: calc(256px + env(safe-area-inset-left, 0px)) minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+    overflow: hidden;
+  }
+
+  .sidebar {
+    height: 100%;
+    min-height: 0;
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    padding-left: env(safe-area-inset-left, 0px);
+  }
+
+  .workspace-main {
+    grid-template-rows: minmax(0, 1fr);
+    height: 100%;
+    min-height: 0;
+    overflow: hidden;
+    padding-right: env(safe-area-inset-right, 0px);
+  }
+
+  .pane-slot {
+    height: 100%;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .wb-shell {
+    height: 100%;
+    min-height: 0;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  .wb-overview-card {
+    max-height: calc(100% - 190px);
+  }
+
+  /* Standalone PWA & status-bar top safe-area clearance */
+  .chat-topbar,
+  .wb-tabbar {
+    height: auto;
+    min-height: calc(48px + env(safe-area-inset-top, 0px));
+    padding-top: env(safe-area-inset-top, 0px);
+    position: relative;
+    z-index: 2;
+  }
+
+  .composer-dock {
+    padding-bottom: max(10px, env(safe-area-inset-bottom, 0px));
+  }
+
+  .t3-dock {
+    padding-bottom: max(8px, env(safe-area-inset-bottom, 0px));
+  }
+
+  html.keyboard-open .composer-dock,
+  html.keyboard-open .t3-dock {
+    padding-bottom: 6px;
+  }
+
+  .new-chat-composer-wrap .t3-dock {
+    padding-bottom: 0;
+  }
+
+  .chat-pane.new-chat-pane,
+  .new-chat-pane {
+    padding: 0;
+    overflow: hidden;
+  }
+
+  .new-chat-body {
+    padding-bottom: max(24px, env(safe-area-inset-bottom, 0px));
+  }
+
+  .toast {
+    bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+    right: calc(22px + env(safe-area-inset-right, 0px));
+  }
+
+  .modal-backdrop {
+    top: var(--app-offset-top, 0px);
+    bottom: auto;
+    height: var(--app-height, 100%);
+    padding:
+      max(20px, env(safe-area-inset-top, 0px))
+      max(20px, env(safe-area-inset-right, 0px))
+      max(20px, env(safe-area-inset-bottom, 0px))
+      max(20px, env(safe-area-inset-left, 0px));
+  }
+
+  .modal-sheet {
+    max-height: 90%;
+  }
+
+  .modal-settings {
+    height: min(800px, 88%);
+  }
+
+  .audit-modal-grid {
+    height: calc(100% - 140px);
+  }
+}
+
+/* Fixed right Workbench overlay safe-area between 901px and 960px on touch devices */
+@media (max-width: 960px) and (any-pointer: coarse), (max-width: 960px) and (pointer: coarse) {
+  .wb-shell {
+    padding-right: env(safe-area-inset-right, 0px);
+  }
+}
+
+/* Keep comfortable chat column alongside Workbench on 1024px-1120px iPad layouts */
+@media (min-width: 961px) and (max-width: 1120px) and (any-pointer: coarse),
+  (min-width: 961px) and (max-width: 1120px) and (pointer: coarse) {
+  .workspace-main.workbench-active {
+    grid-template-columns: minmax(0, 1fr) min(var(--wb-width, 400px), 48vw);
+  }
+}
+
+/* ==========================================================================
+   Hover-Less Devices (iPhone & Finger-Only iPad) — Reveal Hover-Only Actions
+   ========================================================================== */
+@media (hover: none) {
+  .gc-hover-actions {
+    display: none;
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .gc-msg-more-btn {
+    display: inline-flex;
+  }
+
+  .gc-row.actions-open .gc-hover-actions,
+  .gc-row.has-dispatch-open .gc-hover-actions {
+    display: inline-flex;
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .gc-member-ops {
+    opacity: 0.92;
+  }
+
+  .t3-expand-btn:not(.hidden) {
+    opacity: 0.78;
+  }
+
+  .wb-tab-close {
+    opacity: 0.82;
+  }
+
+  .wl-chevron {
+    opacity: 0.82;
+  }
+
+  .ws-actions {
+    opacity: 0.88;
+    pointer-events: auto;
+    max-width: none;
+    overflow: visible;
+    flex-shrink: 0;
+    gap: 2px;
+  }
+
+  .ws-group:not(.ws-ungrouped) .ws-folder-badge,
+  .ws-group:not(.ws-ungrouped) .ws-meta-right {
+    display: none;
+  }
+
+  .thread-row-action {
+    display: none !important;
+  }
+}
+
+/* ==========================================================================
+   Touch-Primary Devices (iPhone & Finger-Only iPad Portrait/Landscape)
+   16px Input Anti-Zoom, Touch Tap Targets & Momentum Scrolling
+   (Mac Desktop & iPad with Magic Keyboard/Trackpad keep desktop precision)
+   ========================================================================== */
+@media (hover: none) and (pointer: coarse) {
+  /* Prevent iOS / iPadOS Safari auto-zoom on focus across all viewport widths */
+  textarea,
+  input[type="text"],
+  input[type="password"],
+  input[type="search"],
+  input[type="number"],
+  input[type="url"],
+  select,
+  .composer-textarea,
+  .new-chat-pane textarea,
+  .new-chat-pane .composer-textarea,
+  .input,
+  .textarea,
+  .gs-input,
+  .cref-input {
+    font-size: 16px !important;
+  }
+
+  /* Smooth momentum scrolling across all scrollable panes */
+  .sidebar-scroll,
+  .chat-scroll,
+  .new-chat-pane,
+  .new-chat-body,
+  .new-chat-stage,
+  .gc-drawer-scroll,
+  .gc-member-filter-bar,
+  .t3-bar-left,
+  .modal-body,
+  .audit-list,
+  .audit-detail,
+  .settings-nav,
+  .wb-body,
+  .wb-tabs-scroll,
+  .prose pre,
+  .prose .md-table-wrap,
+  .prose table,
+  .t3-popover,
+  .t3-mc-list,
+  .t3-slash-popover,
+  .gc-mention-popover,
+  .gc-queue-pop-list {
+    -webkit-overflow-scrolling: touch;
+  }
+
+  /* Touch-friendly tap targets */
+  .sidebar-head,
+  .sidebar-footer {
+    height: auto;
+    min-height: 48px;
+  }
+
+  .sidebar-footer {
+    padding: 4px 10px;
+  }
+
+  .chat-topbar,
+  .wb-tabbar {
+    min-height: calc(48px + env(safe-area-inset-top, 0px));
+  }
+
+  .icon-btn {
+    min-width: 36px;
+    min-height: 36px;
+  }
+
+  .sidebar-new-chat-btn,
+  .sidebar-search-trigger,
+  .footer-status,
+  .footer-settings-btn,
+  .topbar-actions .tb-btn,
+  .settings-nav-item,
+  .wb-tab {
+    min-height: 36px;
+  }
+
+  .thread-row {
+    padding: 9px 10px;
+  }
+
+  .thread-row-action {
+    display: none !important;
+  }
+
+  .ws-header {
+    min-height: 36px;
+    gap: 4px;
+  }
+
+  .ws-actions {
+    max-width: none;
+    overflow: visible;
+    flex-shrink: 0;
+    gap: 2px;
+  }
+
+  .ws-act-btn {
+    width: 28px;
+    height: 28px;
+  }
+
+  .gc-topbar-members-pill {
+    min-height: 32px;
+  }
+
+  .gc-act-btn {
+    min-height: 28px;
+    padding: 0 9px;
+    font-size: 11.5px;
+  }
+
+  .tb-more-item,
+  .tb-more-check-item {
+    min-height: 36px;
+    font-size: 13px;
+  }
+
+  .t3-mc-item {
+    min-height: 36px;
+    padding: 7px 10px;
+  }
+
+  .t3-mc-opt {
+    min-height: 26px;
+    padding: 0 7px;
+  }
+
+  .gc-view-seg,
+  .gc-expand-all-btn,
+  .gc-prose-toggle-btn {
+    min-height: 28px;
+  }
+
+  .gc-mini-op {
+    min-width: 32px;
+    min-height: 32px;
+    width: 32px;
+    height: 32px;
+  }
+
+  .composer-textarea {
+    min-height: 48px;
+    max-height: 32dvh;
+    line-height: 1.45;
+  }
+
+  .new-chat-pane .composer-textarea {
+    min-height: 62px;
+  }
+
+  .t3-textarea-wrap .composer-textarea {
+    padding-right: 14px;
+  }
+  .t3-textarea-wrap.has-expand-btn .composer-textarea {
+    padding-right: 42px;
+  }
+
+  .t3-expand-btn {
+    width: 32px;
+    height: 32px;
+  }
+
+  .gc-msg-more-btn {
+    width: 28px;
+    height: 28px;
+  }
+
+  .t3-mode-badge {
+    min-height: 26px;
+    padding: 0 8px;
+    font-size: 11px;
+  }
+
+  .t3-bar-left {
+    flex: 1;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding-right: 4px;
+  }
+  .t3-bar-left::-webkit-scrollbar {
+    display: none;
+  }
+
+  .t3-icon-chip {
+    min-width: 36px;
+    min-height: 36px;
+    width: 36px;
+    height: 36px;
+    border-radius: 10px;
+  }
+
+  .t3-pill,
+  .ctrl-chip {
+    min-height: 36px;
+    padding: 0 10px;
+    font-size: 12.2px;
+  }
+
+  .ar-mode-seg {
+    height: auto;
+  }
+  .ar-mode-btn {
+    min-height: 30px;
+    padding: 0 10px;
+    font-size: 12px;
+  }
+  .ar-trace-btn {
+    min-height: 32px;
+    padding: 0 11px;
+    font-size: 12px;
+  }
+  .ar-dispatch-input {
+    height: 36px;
+  }
+  .ar-dispatch-bar .btn {
+    min-height: 34px;
+  }
+
+  .send-circle-btn {
+    min-width: 36px;
+    min-height: 36px;
+    width: 36px;
+    height: 36px;
+    border-radius: 10px;
+    flex-shrink: 0;
+  }
+  .send-circle-btn svg {
+    width: 15px;
+    height: 15px;
+  }
+
+  .t3-inline-stop {
+    min-width: 36px;
+    min-height: 36px;
+    width: 36px;
+    height: 36px;
+    border-radius: 10px;
+  }
+
+  .wb-tab-close {
+    width: 24px;
+    height: 24px;
+  }
+
+  /* Mouse-only resizer & hardware keyboard shortcut hints hidden on finger-only touch */
+  .wb-resizer {
+    display: none;
+  }
+
+  .t3-subfooter-right,
+  .kbd-hint,
+  .sidebar-shortcut-kbd {
+    display: none !important;
+  }
+}
+
+/* ==========================================================================
+   Mobile & Tablet Portrait Drawer Breakpoint (<= 900px, incl. 11" iPad 834px)
+   ========================================================================== */
+@media (max-width: 900px) {
+  html,
+  body {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    max-width: 100vw;
+    overflow: hidden;
+    overscroll-behavior: none;
+    background: var(--canvas);
+  }
+
+  /* Single-column shell pinned edge-to-edge (avoids iOS 26 100dvh chin gap) */
+  .app-shell {
+    position: fixed;
+    top: var(--app-offset-top, 0px);
+    left: 0;
+    right: 0;
+    bottom: auto;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+    height: var(--app-height, 100%);
+    width: 100%;
+    max-width: 100vw;
+    overflow: hidden;
+    background: var(--canvas);
+  }
+
+  .workspace-main {
+    grid-template-rows: minmax(0, 1fr);
+    height: 100%;
+    min-height: 0;
+    max-width: 100vw;
+    overflow: hidden;
+    padding-left: env(safe-area-inset-left, 0px);
+    padding-right: env(safe-area-inset-right, 0px);
+  }
+
+  .pane-slot {
+    height: 100%;
+    min-height: 0;
+    max-width: 100vw;
+    overflow: hidden;
+  }
+
+  /* Disable split view on narrow viewports */
+  .workspace-main.split-active {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .pane-slot.split-secondary,
+  [data-toggle-split],
+  [data-close-split] {
+    display: none !important;
+  }
+
+  /* Off-canvas Slide-Over Sidebar Drawer */
+  .sidebar {
+    position: fixed;
+    top: var(--app-offset-top, 0px);
+    left: 0;
+    bottom: auto;
+    width: min(86vw, 304px);
+    height: var(--app-height, 100%);
+    z-index: 120;
+    transform: translateX(-100%);
+    transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+    box-shadow: none;
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    padding-left: env(safe-area-inset-left, 0px);
+    will-change: transform;
+  }
+
+  .app-shell.mobile-drawer-open .sidebar,
+  .sidebar.mobile-drawer-open {
+    transform: translateX(0);
+    box-shadow: var(--shadow-lg);
+  }
+
+  html.dark .sidebar {
+    background: #101014;
+  }
+
+  html.dark .sidebar-head {
+    background: #101014;
+  }
+
+  html.dark .app-shell.mobile-drawer-open .sidebar,
+  html.dark .sidebar.mobile-drawer-open {
+    box-shadow: 16px 0 44px rgba(0, 0, 0, 0.72), inset -1px 0 0 rgba(255, 255, 255, 0.06);
+  }
+
+  .sidebar-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 110;
+    background: rgba(0, 0, 0, 0.34);
+    backdrop-filter: blur(2px);
+    -webkit-backdrop-filter: blur(2px);
+  }
+
+  html.dark .sidebar-backdrop {
+    background: rgba(0, 0, 0, 0.56);
+  }
+
+  .mobile-only-btn {
+    display: inline-flex;
+  }
+
+  .sidebar-toggle-btn,
+  .sidebar-expand-btn {
+    display: none !important;
+  }
+
+  .sidebar-shortcut-kbd {
+    display: none !important;
+  }
+
+  /* Never apply macOS traffic-light clearance or desktop collapse hiding on mobile */
+  html.sidebar-collapsed .app-shell {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  html.sidebar-collapsed .sidebar {
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+  }
+
+  .sidebar-head,
+  html.native-mac-titlebar:not(.native-mac-fullscreen) .sidebar-head {
+    height: 48px;
+    padding: 0 10px;
+  }
+
+  html.native-mac-titlebar:not(.native-mac-fullscreen) .sidebar-head-spacer {
+    order: 1;
+  }
+
+  .sidebar-new-chat-btn,
+  .sidebar-search-trigger {
+    min-height: 38px;
+  }
+
+  .thread-row {
+    padding: 9px 10px;
+  }
+
+  .thread-row-action {
+    display: none !important;
+  }
+
+  .ws-header {
+    min-height: 36px;
+    gap: 4px;
+  }
+
+  .ws-group:not(.ws-ungrouped) .ws-folder-badge,
+  .ws-group:not(.ws-ungrouped) .ws-meta-right {
+    display: none;
+  }
+
+  .ws-actions {
+    opacity: 0.9;
+    pointer-events: auto;
+    max-width: none;
+    overflow: visible;
+    flex-shrink: 0;
+    gap: 2px;
+  }
+
+  .ws-act-btn {
+    width: 28px;
+    height: 28px;
+  }
+
+  .sidebar-footer {
+    min-height: 48px;
+    padding: 4px 10px;
+  }
+
+  /* Topbar Hamburger Menu Button with Unread Badge */
+  .mobile-nav-btn {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 36px;
+    height: 36px;
+    border-radius: 10px;
+    border: none;
+    background: var(--surface-subtle);
+    color: var(--text);
+    cursor: pointer;
+    flex-shrink: 0;
+    padding: 0;
+    -webkit-tap-highlight-color: transparent;
+    transition: background 0.12s ease;
+  }
+  .mobile-nav-btn:active {
+    background: var(--topbar-active);
+  }
+
+  .mobile-nav-badge {
+    position: absolute;
+    top: -4px;
+    right: -4px;
+    min-width: 16px;
+    height: 16px;
+    padding: 0 4px;
+    border-radius: 999px;
+    background: var(--ink);
+    color: var(--ink-inverse);
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 16px;
+    text-align: center;
+    border: 1.5px solid var(--toolbar);
+    font-variant-numeric: tabular-nums;
+  }
+  .mobile-nav-badge.is-dot {
+    min-width: 8px;
+    width: 8px;
+    height: 8px;
+    padding: 0;
+    top: 2px;
+    right: 2px;
+  }
+  .mobile-nav-badge.hidden {
+    display: none !important;
+  }
+
+  /* New Chat Pane Mobile Layout */
+  .chat-pane.new-chat-pane,
+  .new-chat-pane {
+    justify-content: flex-start;
+    padding: 0;
+    overflow: hidden;
+  }
+
+  .new-chat-mobile-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .new-chat-body {
+    flex: 1;
+    width: 100%;
+    min-height: 0;
+    padding: 18px 12px calc(16px + env(safe-area-inset-bottom, 0px));
+    overflow-y: auto;
+  }
+
+  .new-chat-stage {
+    width: 100%;
+    margin: auto 0;
+    gap: 18px;
+  }
+
+  .new-chat-title {
+    font-size: 19px;
+  }
+
+  /* Compact Chat Topbar on Mobile (never apply macOS traffic-light clearance) */
+  .chat-topbar,
+  html.sidebar-collapsed.native-mac-titlebar:not(.native-mac-fullscreen) #primaryPane .chat-topbar {
+    height: auto;
+    min-height: calc(48px + env(safe-area-inset-top, 0px));
+    padding: env(safe-area-inset-top, 0px) 10px 0;
+    gap: 6px;
+  }
+
+  .topbar-left {
+    gap: 6px;
+    min-width: 0;
+    flex: 1;
+    overflow: hidden;
+  }
+
+  .topbar-title {
+    font-size: 13.5px;
+    min-width: 60px;
+    flex: 0 1 auto;
+  }
+
+  .chat-topbar .branch-pill,
+  .chat-topbar .ar-topbar-stat,
+  .chat-topbar .ar-type-tag,
+  .chat-topbar .gc-workspace-wrap,
+  .chat-topbar .gc-linked-channel-pill,
+  .chat-topbar .gc-topbar-members-pill .gc-avatar-stack,
+  .chat-topbar .topbar-actions [data-pin-overview],
+  .chat-topbar .topbar-actions [data-toggle-split] {
+    display: none !important;
+  }
+
+  .chat-topbar .gc-topbar-members-pill .gc-members-icon {
+    display: inline-flex;
+  }
+
+  .topbar-actions {
+    gap: 4px;
+  }
+
+  .topbar-actions .tb-btn {
+    min-height: 36px;
+    padding: 0 9px;
+    font-size: 12px;
+  }
+  .topbar-actions .tb-wb-btn {
+    position: relative;
+    width: 36px;
+    min-width: 36px;
+    padding: 0;
+    justify-content: center;
+  }
+  .topbar-actions .tb-wb-btn .tb-wb-label {
+    display: none;
+  }
+  .topbar-actions .tb-wb-btn .tb-wb-badge {
+    position: absolute;
+    top: 1px;
+    right: 1px;
+    min-width: 15px;
+    height: 15px;
+    padding: 0 4px;
+    font-size: 9.5px;
+    font-weight: 600;
+    border: none;
+    box-shadow: 0 0 0 1.5px var(--toolbar);
+    background: var(--ink);
+    color: var(--ink-inverse);
+  }
+  .topbar-actions .ar-escalate-btn,
+  .topbar-actions .ar-threads-btn {
+    position: relative;
+    width: 36px;
+    min-width: 36px;
+    padding: 0;
+    justify-content: center;
+  }
+  .topbar-actions .ar-escalate-btn .ar-btn-label,
+  .topbar-actions .ar-threads-btn .ar-btn-label {
+    display: none;
+  }
+  .topbar-actions .ar-threads-btn .tb-wb-badge {
+    position: absolute;
+    top: 1px;
+    right: 1px;
+    min-width: 15px;
+    height: 15px;
+    padding: 0 4px;
+    font-size: 9.5px;
+    font-weight: 600;
+    border: none;
+    box-shadow: 0 0 0 1.5px var(--toolbar);
+    background: var(--ink);
+    color: var(--ink-inverse);
+  }
+  .topbar-actions .ar-cooldown-btn {
+    padding: 0 8px;
+  }
+  .topbar-actions .tb-more-trigger {
+    width: 36px;
+    padding: 0;
+  }
+
+  .gc-topbar-members-pill {
+    height: 28px;
+    padding: 0 7px;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  /* Horizontal scrollable single-row control bar on mobile without colliding with Expand All */
+  .gc-member-filter-bar {
+    padding: 6px 10px;
+    gap: 6px;
+    flex-wrap: nowrap;
+    overflow: hidden;
+  }
+  .gc-view-switch {
+    height: 28px;
+    border-radius: 8px;
+  }
+  .gc-view-seg {
+    height: 24px;
+    padding: 0 7px;
+    font-size: 11px;
+  }
+  .gc-filter-chips-scroll {
+    flex: 1 1 0;
+    min-width: 0;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+  .gc-filter-chip {
+    flex-shrink: 0;
+    height: 28px;
+    min-height: 28px;
+    border-radius: 8px;
+  }
+  .gc-system-pill {
+    max-width: 94%;
+  }
+
+  .chat-subbar {
+    padding: 6px 10px;
+    gap: 6px;
+  }
+
+  /* Message Stream Mobile Ergonomics */
+  .chat-scroll {
+    padding: 12px 10px 16px;
+  }
+
+  .chat-column,
+  .gc-column {
+    padding: 0;
+  }
+
+  .gc-av-md {
+    width: 28px;
+    height: 28px;
+  }
+  .gc-avatar-spacer {
+    width: 28px;
+  }
+
+  .gc-row-worker-card {
+    padding-left: 0;
+  }
+
+  .gc-worker-card-preview {
+    padding: 0 11px 8px 11px;
+  }
+
+  .gc-worker-card-head {
+    padding: 7px 9px;
+  }
+
+  .gc-sys-group-hint {
+    display: none;
+  }
+
+  .gc-bubble-member {
+    max-width: 100%;
+  }
+
+  .gc-bubble-live {
+    min-width: 0;
+  }
+
+  .gc-live-card-body {
+    padding: 7px 10px 9px;
+  }
+
+  .worklog-summary-btn.is-live {
+    min-height: 30px;
+    padding: 6px 9px 6px 7px;
+  }
+
+  .gc-bubble-moderator {
+    padding: 2px 0 4px;
+  }
+
+  .gc-bubble-owner {
+    max-width: 92%;
+  }
+
+  .ar-bubble-peer {
+    max-width: 100%;
+  }
+
+  .ar-reason-meta {
+    max-width: 160px;
+  }
+
+  .ar-dispatch-bar {
+    max-width: 100%;
+  }
+
+  .ar-threads-drawer {
+    width: 100%;
+  }
+
+  .prose pre,
+  .chat-column pre {
+    max-width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .prose .md-table-wrap {
+    max-width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  /* Hide desktop floating overview card on mobile (use Workbench button in topbar) */
+  .wb-overview-host {
+    display: none !important;
+  }
+
+  /* Narrow-Viewport Composer Spacing */
+  .composer-dock,
+  .t3-dock {
+    padding: 6px 10px max(8px, env(safe-area-inset-bottom, 0px));
+  }
+
+  html.keyboard-open .composer-dock,
+  html.keyboard-open .t3-dock {
+    padding-top: 4px;
+    padding-bottom: 6px;
+  }
+
+  html.keyboard-open .composer-textarea {
+    max-height: 22vh;
+  }
+
+  .new-chat-composer-wrap .t3-dock {
+    padding: 0;
+  }
+
+  .composer-textarea {
+    padding: 10px 12px 6px 12px;
+    min-height: 44px;
+    max-height: 30vh;
+    line-height: 1.45;
+  }
+
+  .new-chat-pane .composer-textarea {
+    min-height: 56px;
+    padding: 11px 12px 8px 12px;
+  }
+
+  .t3-textarea-wrap.has-expand-btn .composer-textarea,
+  .new-chat-pane .t3-textarea-wrap.has-expand-btn .composer-textarea {
+    padding-right: 42px;
+  }
+
+  .t3-composer-bar,
+  .composer-bar {
+    padding: 4px 8px 8px;
+    gap: 6px;
+  }
+
+  .t3-bar-left {
+    flex: 1;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    padding-right: 4px;
+  }
+  .t3-bar-left::-webkit-scrollbar {
+    display: none;
+  }
+
+  .t3-pill {
+    max-width: 195px;
+  }
+
+  .t3-subfooter-right,
+  .kbd-hint {
+    display: none !important;
+  }
+
+  .t3-subfooter {
+    padding: 5px 2px 0;
+    gap: 6px;
+  }
+
+  /* Popovers & Mention Menus Fit Within 100vw Without Overflow */
+  .t3-popover,
+  .t3-slash-popover,
+  .gc-mention-popover {
+    left: 0;
+    right: 0;
+    width: auto;
+    max-width: calc(100vw - 20px);
+    max-height: 48dvh;
+    overflow-y: auto;
+  }
+
+  .t3-popover.is-model-popover,
+  .new-chat-composer-container .t3-popover.is-model-popover {
+    left: 0;
+    right: auto;
+    width: min(264px, calc(100vw - 24px));
+    max-width: calc(100vw - 24px);
+    max-height: min(62dvh, 380px);
+    overflow: hidden;
+  }
+
+  .t3-popover.is-model-popover .t3-mc-list {
+    max-height: min(36dvh, 220px);
+  }
+
+  .gc-queue-popover {
+    left: 0;
+    right: 0;
+    width: auto;
+    max-width: calc(100vw - 20px);
+    max-height: 52dvh;
+    overflow: hidden;
+  }
+
+  .gc-queue-pop-list {
+    max-height: calc(52dvh - 44px);
+  }
+
+  /* Full-Screen Overlay Sheet for Workbench & Member Drawer */
+  .workspace-main.workbench-active {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  #workbenchPane.wb-shell,
+  .wb-shell {
+    position: fixed;
+    top: var(--app-offset-top, 0px);
+    right: 0;
+    bottom: auto;
+    left: 0;
+    width: 100% !important;
+    max-width: 100vw !important;
+    min-width: 0 !important;
+    height: var(--app-height, 100%);
+    border-left: none;
+    z-index: 130;
+    padding-right: env(safe-area-inset-right, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    padding-left: env(safe-area-inset-left, 0px);
+  }
+
+  .wb-resizer {
+    display: none !important;
+  }
+
+  .wb-tabbar {
+    position: sticky;
+    top: 0;
+    z-index: 5;
+    height: auto;
+    min-height: calc(48px + env(safe-area-inset-top, 0px));
+    padding: env(safe-area-inset-top, 0px) 8px 0;
+    gap: 6px;
+  }
+
+  .wb-mobile-back-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 36px;
+    min-height: 36px;
+    padding: 0 10px 0 7px;
+    border-radius: 10px;
+    border: none;
+    background: var(--surface-subtle);
+    color: var(--text);
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 560;
+    cursor: pointer;
+    flex-shrink: 0;
+    white-space: nowrap;
+    -webkit-tap-highlight-color: transparent;
+    transition: background 0.12s ease;
+  }
+  .wb-mobile-back-btn:active {
+    background: var(--topbar-active);
+  }
+
+  .wb-tab {
+    min-height: 36px;
+    font-size: 12.2px;
+  }
+
+  .wb-subbar {
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 8px 10px;
+  }
+
+  .gc-members-drawer {
+    position: fixed;
+    top: var(--app-offset-top, 0px);
+    right: 0;
+    bottom: auto;
+    left: 0;
+    width: 100%;
+    max-width: 100vw;
+    height: var(--app-height, 100%);
+    border-left: none;
+    z-index: 130;
+    padding-right: env(safe-area-inset-right, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    padding-left: env(safe-area-inset-left, 0px);
+  }
+
+  .gc-drawer-head {
+    position: sticky;
+    top: 0;
+    z-index: 5;
+    height: auto;
+    min-height: calc(48px + env(safe-area-inset-top, 0px));
+    padding: env(safe-area-inset-top, 0px) 12px 0;
+    background: var(--toolbar);
+  }
+
+  /* Toast safe-area placement */
+  .toast {
+    bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+    right: calc(12px + env(safe-area-inset-right, 0px));
+    max-width: calc(100vw - 24px);
+    text-align: center;
+  }
+
+  /* Monochrome & Borderless Hygiene on Mobile Inputs, Buttons & Drawers */
+  .sidebar,
+  .wb-shell,
+  .gc-members-drawer,
+  .ar-threads-drawer,
+  .modal-sheet {
+    border: none;
+  }
+
+  .input,
+  .textarea,
+  .modal-sheet select,
+  .gc-drawer-inline-form select,
+  .search-input,
+  .ar-dispatch-input {
+    border: none;
+  }
+
+  .input:focus,
+  .textarea:focus,
+  .modal-sheet select:focus,
+  .gc-drawer-inline-form select:focus,
+  .search-input:focus,
+  .ar-dispatch-input:focus {
+    outline: none;
+    border-color: transparent;
+    box-shadow: 0 1px 6px rgba(15, 23, 42, 0.07), 0 0 0 1px rgba(24, 24, 27, 0.1);
+  }
+
+  html.dark .input:focus,
+  html.dark .textarea:focus,
+  html.dark .modal-sheet select:focus,
+  html.dark .gc-drawer-inline-form select:focus,
+  html.dark .search-input:focus,
+  html.dark .ar-dispatch-input:focus {
+    box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12);
+  }
+
+  .btn:focus-visible,
+  .icon-btn:focus-visible,
+  .sidebar-new-chat-btn:focus-visible,
+  .sidebar-search-trigger:focus-visible,
+  .new-chat-role-pill:focus-visible,
+  .mobile-nav-btn:focus-visible,
+  .wb-mobile-back-btn:focus-visible {
+    outline: none;
+    box-shadow: 0 0 0 1.5px rgba(24, 24, 27, 0.2);
+  }
+
+  html.dark .btn:focus-visible,
+  html.dark .icon-btn:focus-visible,
+  html.dark .sidebar-new-chat-btn:focus-visible,
+  html.dark .sidebar-search-trigger:focus-visible,
+  html.dark .new-chat-role-pill:focus-visible,
+  html.dark .mobile-nav-btn:focus-visible,
+  html.dark .wb-mobile-back-btn:focus-visible {
+    box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.22);
+  }
+
+  .composer-box:focus-within,
+  .new-chat-pane .t3-composer-box:focus-within,
+  .new-chat-pane .t3-composer-box.is-plan-mode,
+  .new-chat-pane .t3-composer-box.is-plan-mode:focus-within,
+  .new-chat-pane .t3-composer-box.is-dragover,
+  .new-chat-pane .t3-composer-box.is-dragover:focus-within,
+  .ar-composer-box.is-agent-mode,
+  .ar-composer-box.is-agent-mode:focus-within {
+    border-color: transparent;
+    box-shadow: var(--shadow-composer), 0 0 0 1px rgba(24, 24, 27, 0.08);
+  }
+
+  html.dark .composer-box:focus-within,
+  html.dark .new-chat-pane .t3-composer-box:focus-within,
+  html.dark .new-chat-pane .t3-composer-box.is-plan-mode,
+  html.dark .new-chat-pane .t3-composer-box.is-plan-mode:focus-within,
+  html.dark .new-chat-pane .t3-composer-box.is-dragover,
+  html.dark .new-chat-pane .t3-composer-box.is-dragover:focus-within,
+  html.dark .ar-composer-box.is-agent-mode,
+  html.dark .ar-composer-box.is-agent-mode:focus-within {
+    border-color: transparent;
+    box-shadow: var(--shadow-composer), 0 0 0 1px rgba(255, 255, 255, 0.1);
+  }
+
+  /* AskUserQuestion Dock — Mobile & Narrow Viewport Ergonomics */
+  .auq-dock-host {
+    margin-bottom: 6px;
+  }
+
+  .auq-top {
+    padding: 10px 10px 5px 12px;
+  }
+
+  .auq-body {
+    padding: 2px 4px 4px;
+    max-height: min(38dvh, 280px);
+  }
+
+  html.keyboard-open .auq-body {
+    max-height: 24dvh;
+  }
+
+  .auq-option {
+    min-height: 42px;
+    padding: 9px 10px 9px 8px;
+  }
+
+  .auq-other-input {
+    font-size: 16px;
+  }
+
+  .auq-footer {
+    padding: 4px 10px 10px 12px;
+  }
+
+  .auq-btn-text,
+  .auq-btn-primary {
+    min-height: 34px;
+  }
+
+  .auq-btn-primary {
+    padding: 0 14px;
+  }
+
+  .auq-ans-row {
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .auq-ans-q {
+    max-width: 100%;
+  }
+
+  .gc-bubble-owner.gc-bubble-auq-response {
+    min-width: 0;
+    max-width: 100%;
+  }
+}
+
+/* ==========================================================================
+   Settings & Dialog Full-Screen Mobile/Tablet Sheets (<= 840px, incl. 834px iPad)
+   ========================================================================== */
+@media (max-width: 840px) {
+  .modal-backdrop {
+    padding: 0;
+    align-items: flex-end;
+  }
+
+  .modal-sheet.modal-settings {
+    width: 100%;
+    max-width: 100vw;
+    height: 100%;
+    max-height: 100%;
+    border-radius: 0;
+    border: none;
+    flex-direction: column;
+  }
+
+  .settings-nav {
+    width: 100%;
+    flex-direction: row;
+    align-items: center;
+    gap: 4px;
+    padding: calc(8px + env(safe-area-inset-top, 0px)) 10px 8px;
+    border-right: none;
+    border-bottom: none;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+  .settings-nav::-webkit-scrollbar {
+    display: none;
+  }
+
+  .settings-nav-title {
+    display: none;
+  }
+
+  .settings-nav-item {
+    width: auto;
+    flex-shrink: 0;
+    white-space: nowrap;
+    height: 36px;
+    padding: 0 11px;
+    font-size: 12.6px;
+  }
+
+  .settings-content-header,
+  .modal-header {
+    height: 48px;
+    padding: 0 14px;
+  }
+
+  .modal-body {
+    padding: 14px 14px calc(22px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .modal-footer {
+    padding: 10px 14px calc(12px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .modal-sheet.modal-md,
+  .modal-sheet.modal-sm {
+    width: 100%;
+    max-width: 100vw;
+    max-height: 92%;
+    border-radius: 16px 16px 0 0;
+    border: none;
+  }
+
+  .ws-form-top-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .ws-manual-add-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  #globalSearchModal.modal-backdrop,
+  .cref-modal-backdrop {
+    padding: 0;
+    align-items: stretch;
+  }
+
+  .modal-sheet.modal-search,
+  .cref-sheet {
+    width: 100%;
+    max-width: 100vw;
+    height: 100%;
+    max-height: 100%;
+    border-radius: 0;
+    border: none;
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  .gs-root {
+    max-height: none;
+  }
+
+  .form-row-2,
+  .form-row-3 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .audit-modal-grid {
+    grid-template-columns: minmax(0, 1fr);
+    height: auto;
+    min-height: 0;
+  }
+
+  .audit-list {
+    max-height: 34dvh;
+    border-right: none;
+    border-bottom: none;
+  }
+
+  .search-input {
+    width: 100%;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .remote-pair-box {
+    flex-direction: column;
+    align-items: center;
+  }
+
+  .remote-pair-info {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .remote-inline-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .remote-lan-row,
+  .remote-session-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .remote-lan-actions {
+    justify-content: flex-end;
+  }
+
+  /* Dynamic Multi-Role Allocation Mobile Ergonomics */
+  .gc-topbar-busy-count {
+    display: none;
+  }
+
+  .gc-specialty-pill {
+    max-width: 104px;
+  }
+
+  .gc-live-bar-row {
+    gap: 6px;
+  }
+
+  .gc-queue-pill {
+    padding: 2.5px 9px;
+  }
+
+  .gc-queue-act-btn {
+    min-height: 28px;
+    padding: 4px 10px;
+  }
+
+  .gc-alloc-card {
+    padding: 8px;
+  }
+
+  .gc-alloc-worker-top {
+    gap: 4px;
+  }
+
+  .gc-path-chip {
+    max-width: 140px;
+  }
+
+  .gc-team-summary-controls {
+    align-items: flex-start;
+  }
+
+  .gc-live-prog-summary {
+    flex-wrap: wrap;
+    row-gap: 2px;
+  }
+
+  .gc-live-prog-rem {
+    flex-basis: 100%;
+    white-space: normal;
+  }
+}
+
+/* AskUserQuestion Dock — Touch Devices: Soften Default Keyboard Highlight */
+@media (hover: none), (pointer: coarse) {
+  .auq-option.is-focused:not(.is-selected) {
+    background: transparent;
+  }
+
+  html.dark .auq-option.is-focused:not(.is-selected) {
+    background: transparent;
+  }
+
+  .auq-option.is-focused:not(.is-selected):focus-visible {
+    background: rgba(24, 24, 27, 0.042);
+  }
+
+  html.dark .auq-option.is-focused:not(.is-selected):focus-visible {
+    background: rgba(255, 255, 255, 0.055);
+  }
+
+  .auq-icon-btn {
+    opacity: 0.64;
+  }
+}
+
+/* Wave 2 Mobile & Narrow Viewport Ergonomics */
+@media (max-width: 768px) {
+  .gc-governance-bar {
+    gap: 6px;
+  }
+
+  .gc-perm-switch {
+    max-width: 100%;
+    overflow-x: auto;
+  }
+
+  .gc-perm-seg {
+    min-height: 24px;
+    padding: 0 8px;
+  }
+
+  .gc-ctx-meter-host {
+    margin-left: 0;
+  }
+
+  .rewind-cp-card {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .rewind-cp-actions {
+    display: flex;
+    justify-content: flex-end;
+  }
+}
+

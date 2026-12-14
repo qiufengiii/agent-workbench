@@ -1,0 +1,9 @@
+{
+  "id": "channel-webhook",
+  "name": "Generic Webhook Channel",
+  "version": "1.0.0",
+  "description": "Generic HTTP Webhook channel plugin for bidirectional message integration with external chat systems and automation pipelines.",
+  "entry": "index.mjs",
+  "capabilities": ["channel", "route", "config"],
+  "defaultEnabled": true
+}

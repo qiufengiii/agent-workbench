@@ -1,0 +1,383 @@
+/* ==========================================================================
+   Agent Workbench — Permission Approval Dock Styles
+   Aligned with AskUserQuestion Dock (Flat, Calm Monochrome · Light & Dark)
+   ========================================================================== */
+
+.perm-dock-host {
+  width: 100%;
+  margin-bottom: 8px;
+  position: relative;
+  z-index: 7;
+}
+.perm-dock-host.hidden {
+  display: none !important;
+}
+.perm-dock-host.is-collapsed {
+  margin-bottom: 6px;
+}
+
+@keyframes permSlideUp {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* ==================== Expanded Minimal Card (Single Neutral Border) ==================== */
+
+.perm-card {
+  display: flex;
+  flex-direction: column;
+  border-radius: 12px;
+  border: 1px solid rgba(24, 24, 27, 0.085);
+  background: var(--surface);
+  box-shadow: 0 2px 10px -2px rgba(15, 23, 42, 0.05), 0 1px 2px rgba(15, 23, 42, 0.025);
+  overflow: hidden;
+  color: var(--text);
+}
+html.dark .perm-card {
+  border-color: rgba(255, 255, 255, 0.085);
+  background: #17171c;
+  box-shadow: 0 4px 16px -4px rgba(0, 0, 0, 0.36);
+}
+.perm-card.perm-animate-in {
+  animation: permSlideUp 150ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.perm-card.is-busy {
+  opacity: 0.88;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .perm-card.perm-animate-in {
+    animation: none;
+  }
+}
+
+/* Top Heading Row — Clean Plain Text + Borderless Controls */
+
+.perm-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 10px 6px 14px;
+}
+
+.perm-heading {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+
+.perm-title {
+  font-size: 13.6px;
+  font-weight: 560;
+  line-height: 1.45;
+  color: var(--text);
+  word-break: break-word;
+}
+
+.perm-risk-label {
+  font-size: 11.6px;
+  font-weight: 500;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.perm-risk-label.risk-critical {
+  color: var(--red-fg);
+}
+.perm-risk-label.risk-high {
+  color: var(--amber-fg);
+}
+
+.perm-member-tag {
+  font-size: 11.6px;
+  font-weight: 450;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.perm-top-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  margin-top: -1px;
+}
+
+.perm-queue-pager {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  font-size: 11.6px;
+  color: var(--text-muted);
+  margin-right: 4px;
+}
+
+.perm-mini-nav,
+.perm-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  opacity: 0.54;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, opacity 0.12s ease;
+}
+.perm-mini-nav {
+  width: 20px;
+  height: 20px;
+}
+.perm-mini-nav:hover:not(:disabled),
+.perm-icon-btn:hover:not(:disabled) {
+  opacity: 1;
+  background: var(--topbar-hover);
+  color: var(--text);
+}
+.perm-mini-nav:disabled,
+.perm-icon-btn:disabled {
+  opacity: 0.24;
+  cursor: not-allowed;
+}
+
+.perm-queue-count {
+  font-variant-numeric: tabular-nums;
+  padding: 0 3px;
+}
+
+/* Body & Borderless Command Surface */
+
+.perm-body {
+  padding: 2px 14px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.perm-reason {
+  font-size: 12.4px;
+  line-height: 1.48;
+  color: var(--text-muted);
+  word-break: break-word;
+}
+
+.perm-detail-box {
+  border-radius: 8px;
+  border: none;
+  background: var(--code-bg);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+html.dark .perm-detail-box {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.perm-detail-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.perm-meta-sep {
+  opacity: 0.5;
+}
+
+.perm-tool-tag {
+  font-weight: 540;
+  color: var(--text-secondary);
+}
+
+.perm-path-tag {
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.perm-detail-code {
+  max-height: 84px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.perm-code-text {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.48;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+/* Error Banner (Preserves Red Alert Semantics in Light & Dark) */
+
+.perm-error-bar {
+  margin: 0 14px 6px;
+  padding: 5px 9px;
+  border-radius: 7px;
+  background: var(--red-soft);
+  color: var(--red-fg);
+  font-size: 11.8px;
+  line-height: 1.4;
+}
+
+/* Minimal Action Footer (Aligned with auq-footer) */
+
+.perm-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 4px 12px 10px 14px;
+}
+
+.perm-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 7px;
+  font: inherit;
+  font-size: 12.4px;
+  font-weight: 480;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease, color 0.12s ease, opacity 0.12s ease;
+}
+.perm-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.perm-btn-deny {
+  background: transparent;
+  color: var(--text-muted);
+  margin-right: auto;
+  padding: 0 8px;
+}
+.perm-btn-deny:hover:not(:disabled) {
+  background: var(--red-soft);
+  color: var(--red-fg);
+}
+
+.perm-btn-session {
+  background: transparent;
+  color: var(--text-secondary);
+}
+.perm-btn-session:hover:not(:disabled) {
+  background: var(--topbar-hover);
+  color: var(--text);
+}
+
+.perm-btn-primary {
+  border-radius: 8px;
+  background: var(--ink);
+  color: var(--ink-inverse);
+  font-weight: 560;
+  padding: 0 13px;
+}
+.perm-btn-primary:hover:not(:disabled) {
+  opacity: 0.88;
+}
+
+/* ==================== Collapsed Single-Line Bar (Neutral Border) ==================== */
+
+.perm-collapsed-bar {
+  display: flex;
+  align-items: center;
+  padding: 6px 10px 6px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(24, 24, 27, 0.085);
+  background: var(--surface);
+  color: var(--text);
+}
+html.dark .perm-collapsed-bar {
+  border-color: rgba(255, 255, 255, 0.085);
+  background: #17171c;
+}
+
+.perm-collapsed-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  padding: 2px 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.perm-collapsed-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--text-muted);
+  flex-shrink: 0;
+}
+.perm-collapsed-dot.risk-critical {
+  background: var(--red);
+  opacity: 0.88;
+}
+.perm-collapsed-dot.risk-high {
+  background: var(--amber);
+  opacity: 0.88;
+}
+
+.perm-collapsed-title {
+  font-size: 12.6px;
+  font-weight: 500;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.perm-collapsed-meta {
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.perm-collapsed-expand {
+  margin-left: auto;
+  padding-left: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: color 0.12s ease;
+}
+.perm-collapsed-main:hover .perm-collapsed-expand {
+  color: var(--text);
+}

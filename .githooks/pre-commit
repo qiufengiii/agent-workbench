@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Pre-commit public-release safety gate.
+# Blocks commits containing restricted internal identifiers, hardcoded local
+# user paths, unreleased model codenames, exposed credentials, or corporate
+# Git commit author identities.
+
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || (cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd))"
+SCANNER="$REPO_ROOT/scripts/check-public-safety.mjs"
+
+if ! command -v node >/dev/null 2>&1; then
+  echo "[pre-commit] ERROR: 'node' is not available on PATH; cannot run public safety gate." >&2
+  exit 1
+fi
+
+if [[ ! -f "$SCANNER" ]]; then
+  echo "[pre-commit] ERROR: safety scanner not found at $SCANNER" >&2
+  exit 1
+fi
+
+if ! node "$SCANNER" --root "$REPO_ROOT" --check-git-author; then
+  echo "" >&2
+  echo "[pre-commit] Commit blocked by public-release safety gate." >&2
+  echo "[pre-commit] Fix any reported file/author violations, then re-run 'node scripts/check-public-safety.mjs --check-git-author'." >&2
+  exit 1
+fi

@@ -1,0 +1,12284 @@
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  AgyStreamSession,
+  buildAgyPermissionArgs,
+  extractTurnUsage,
+  resolveContextWindowMax,
+  summarizeWorkLogDiffStats,
+} from "./agy-pool.mjs";
+import { DEFAULT_PROVIDER_ID, defaultProviderRegistry } from "./provider-adapter.mjs";
+import { PERMISSION_MODES, PermissionGuard, normalizePermissionMode } from "./permission-guard.mjs";
+import { CheckpointManager, buildCompactPrompt, buildForkChatData } from "./checkpoint-manager.mjs";
+import { parseJsonFromLlmText } from "./agent-runner.mjs";
+import {
+  DEFAULT_PREVIEW_DOMAIN_SUFFIX,
+  buildDefaultPreviewDomain,
+  normalizePreviewDomain,
+} from "./resource-manager.mjs";
+import { ChatStore, compareChatsDesc } from "./chat-store.mjs";
+import { WORKSPACE_NONE, invalidateDirCache, isExistingDir, isPathInsideFolder, normalizeWorkspaceFolderPath } from "./workspace-store.mjs";
+import { computeMemberProgress, formatProgressInlineSummary, normalizePlanSteps } from "./member-progress.mjs";
+import {
+  DEFAULT_VERIFY_MAX_ATTEMPTS,
+  createVerificationState,
+  inspectTurnCompletion,
+  isNonRetryableError,
+} from "./turn-completion-guard.mjs";
+import {
+  buildChatReferenceContext,
+  formatChatLookupResultForPrompt,
+  formatChatRefsForPrompt,
+  normalizeChatRefAttachment,
+  searchReferenceableChats,
+} from "./chat-reference.mjs";
+import { normalizeMemoryConfig } from "./memory-store.mjs";
+import {
+  buildRetrievalQueryFromChat,
+  formatMemoryLookupResultForPrompt,
+  resolveChatRepoKey,
+  retrieveMemories,
+} from "./memory-retriever.mjs";
+import {
+  formatAskUserAnswerText,
+  generateAskUserQuestionId,
+  normalizeAskUserAnswers,
+  normalizeAskUserQuestionPayload,
+  summarizeAskUserQuestion,
+} from "./ask-user-question.mjs";
+
+export const ACTIVE_MR_STATUSES = new Set(["queued", "preparing", "reviewing", "fixing", "merging"]);
+
+function getReviewerId(reviewer) {
+  if (!reviewer) return "";
+  if (typeof reviewer === "string") return reviewer.trim();
+  if (reviewer.id) return String(reviewer.id).trim();
+  if (reviewer.userId) return String(reviewer.userId).trim();
+  if (reviewer.uid) return String(reviewer.uid).trim();
+  for (const [key, val] of Object.entries(reviewer)) {
+    if (val && /userid$/i.test(key)) return String(val).trim();
+  }
+  return "";
+}
+
+function formatReviewAuthor(detail = {}) {
+  if (!detail || typeof detail !== "object") return "";
+  const author = detail.author ?? detail.creator ?? detail.user ?? null;
+  if (author && typeof author === "object") {
+    const name = String(author.name || author.displayName || author.realName || "").trim();
+    const username = String(author.username || author.userName || author.login || author.account || "").trim();
+    if (name && username && name !== username) return `${name}（${username}）`;
+    if (name || username) return name || username;
+    const email = String(author.email || "").trim();
+    if (email.includes("@")) return email.split("@")[0];
+  } else if (typeof author === "string" && author.trim()) {
+    return author.trim();
+  }
+  return String(detail.authorName || detail.creatorName || "").trim();
+}
+
+function isAuthorMatchingAccount(authorRaw, { myUserName = "", myDisplayName = "" } = {}) {
+  const raw = String(authorRaw || "").trim();
+  if (!raw) return false;
+  const uname = String(myUserName || "").trim();
+  const dname = String(myDisplayName || "").trim();
+  if (uname) {
+    const esc = uname.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const re = new RegExp(`(?:^|[\\s(（])${esc}(?:$|[\\s)）])`, "i");
+    if (re.test(raw)) return true;
+  }
+  if (dname) {
+    const beforeParen = raw.split(/[（(]/)[0].trim();
+    if (beforeParen === dname || raw === dname) return true;
+  }
+  return false;
+}
+
+function parseGenericReviewInput(input = {}, pluginHost = null) {
+  const src = typeof input === "string" ? { url: input } : input && typeof input === "object" ? input : {};
+  const rawUrl = String(src.mrUrl ?? src.prUrl ?? src.url ?? "").trim();
+
+  if (pluginHost) {
+    const matched = rawUrl ? pluginHost.matchCodeReviewUrl?.(rawUrl) : null;
+    if (matched?.parsed) {
+      const p = matched.parsed;
+      return {
+        repoId: String(src.repoId ?? p.repoId ?? p.projectPath ?? "").trim(),
+        mrId: String(src.mrId ?? src.number ?? p.mrId ?? p.number ?? "").trim(),
+        repoName: String(src.repoName ?? p.repoName ?? p.repo ?? "").trim(),
+        repoPath: String(src.repoPath ?? src.pathWithNamespace ?? p.repoPath ?? p.projectPath ?? "")
+          .trim()
+          .replace(/^\/+|\/+$/g, ""),
+        rawUrl: rawUrl || String(matched.url || p.url || "").trim(),
+        platform: String(p.platform || matched.providerId || "").trim(),
+      };
+    }
+    const primary = pluginHost.getPrimaryCodeReview?.();
+    if (primary && typeof primary.parseInput === "function") {
+      try {
+        const p = primary.parseInput(src);
+        if (p && (p.mrId || p.number || p.repoId || p.repoName || p.repo)) {
+          return {
+            repoId: String(src.repoId ?? p.repoId ?? p.projectPath ?? "").trim(),
+            mrId: String(src.mrId ?? src.number ?? p.mrId ?? p.number ?? "").trim(),
+            repoName: String(src.repoName ?? p.repoName ?? p.repo ?? "").trim(),
+            repoPath: String(src.repoPath ?? src.pathWithNamespace ?? p.repoPath ?? p.projectPath ?? "")
+              .trim()
+              .replace(/^\/+|\/+$/g, ""),
+            rawUrl: rawUrl || String(p.rawUrl || p.url || "").trim(),
+            platform: String(p.platform || primary.id || "").trim(),
+          };
+        }
+      } catch {
+        // Fallback to generic parser
+      }
+    }
+  }
+
+  let repoId = String(src.repoId ?? "").trim();
+  let mrId = String(src.mrId ?? src.prNumber ?? src.number ?? "").trim();
+  let repoName = String(src.repoName ?? src.repo ?? "").trim();
+  let repoPath = String(src.repoPath ?? src.pathWithNamespace ?? src.projectPath ?? "")
+    .trim()
+    .replace(/^\/+|\/+$/g, "");
+
+  if (rawUrl) {
+    try {
+      const u = new URL(rawUrl);
+      if (!mrId) mrId = u.searchParams.get("mrId") || u.searchParams.get("id") || "";
+      if (!repoId) repoId = u.searchParams.get("repoId") || "";
+      const ghMatch = u.pathname.match(/^\/([^/]+\/[^/]+)\/pull\/(\d+)/i);
+      if (ghMatch) {
+        if (!repoPath) repoPath = ghMatch[1];
+        if (!repoName) repoName = ghMatch[1].split("/").pop() || "";
+        if (!mrId) mrId = ghMatch[2];
+        if (!repoId) repoId = ghMatch[1];
+      }
+      const glMatch = u.pathname.match(/^\/(.+?)\/-\/merge_requests(?:\/(\d+))?/i);
+      if (glMatch) {
+        const decoded = decodeURIComponent(glMatch[1]).replace(/^\/+|\/+$/g, "");
+        if (!repoPath && decoded.includes("/")) repoPath = decoded;
+        if (!repoName) repoName = decoded.split("/").filter(Boolean).pop() || decoded;
+        if (!mrId && glMatch[2]) mrId = glMatch[2];
+      }
+      if (!mrId) {
+        const pathMr = u.pathname.match(/(?:merge_requests|pull)\/(\d+)/i);
+        if (pathMr?.[1]) mrId = pathMr[1];
+      }
+    } catch {
+      const mId = rawUrl.match(/mrId=(\d+)/i) || rawUrl.match(/(?:!|#)(\d+)/);
+      const rId = rawUrl.match(/repoId=(\d+)/i);
+      if (!mrId && mId?.[1]) mrId = mId[1];
+      if (!repoId && rId?.[1]) repoId = rId[1];
+    }
+  }
+
+  return { repoId, mrId, repoName, repoPath, rawUrl };
+}
+
+function buildCanonicalReviewUrl(meta = {}, pluginHost = null) {
+  if (pluginHost) {
+    const primary = pluginHost.getPrimaryCodeReview?.();
+    if (primary && typeof primary.buildCanonicalUrl === "function") {
+      try {
+        const built = primary.buildCanonicalUrl(meta);
+        if (built) return built;
+      } catch {
+        // Fallback below
+      }
+    }
+  }
+  return String(meta?.fallbackUrl || meta?.url || meta?.mrUrl || "").trim();
+}
+
+function buildDefaultPeerReviewRulesPrompt({ previewPolicyLine = "" } = {}) {
+  const effectivePreviewPolicy =
+    String(previewPolicyLine || "").trim() ||
+    "严禁直接运行仓库默认的 `pnpm run dev` / `yarn dev`（会与全局域名冲突）；启动隔离预览服务时，必须监听独立空闲端口并通过 `bind_preview_port` 或 `start_preview_server` 绑定到本对话专属域名。";
+  return [
+    "【独立只读代码评审协议（通用 PR/MR 审查）】",
+    "1. **前置快检与基线冻结**：核对 PR/MR 状态（开启、非草稿、无冲突）、作者回避（严禁评审或核准本人提交）、完整变更文件与所有评论分页；使用只读 `git fetch` 与 `git merge-tree` 冻结基线与合入树 SHA。",
+    "2. **三档严重程度定级**：",
+    "   - 阻塞：仅限正常路径可达的实质逻辑错误、安全漏洞/不可逆丢数或破坏既有契约；每条须附触发路径、反例、正常对照、最小修复与关闭条件。",
+    "   - 待裁决风险：低概率高后果或架构取舍分歧，说明权衡不硬升阻塞。",
+    "   - 非阻塞：可读性/精简建议或描述修正，不阻断通过。",
+    "3. **分层验证与诚实缺口**：常规逻辑通过全量 diff 与调用方静态核对；高风险并发/鉴权/中间件/构建/UI 改动应在独立隔离 Worktree 中跑定向单测或预览 E2E（" +
+      effectivePreviewPolicy +
+      "）。结论必须如实写明「已验证项」与「未验证缺口」。",
+    "4. **只读安全红线**：允许在隔离 Worktree 内只读排查与跑验证；严禁修改主仓库工作区，严禁提交/推送代码或代为合并/关闭他人 PR/MR。",
+  ].join("\n");
+}
+
+function normalizeLinkedSession(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const sessionId = String(raw.sessionId || "").trim();
+  if (!sessionId && !raw.sessionTitle && !raw.channel) return null;
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (v === undefined || v === null) continue;
+    if (typeof v === "boolean") {
+      out[k] = v;
+    } else if (typeof v === "number" && Number.isFinite(v)) {
+      out[k] = v;
+    } else if (typeof v === "string") {
+      const trimmed = v.trim();
+      if (trimmed || k === "sessionId" || k === "sessionTitle") {
+        out[k] = trimmed;
+      }
+    }
+  }
+  out.sessionId = sessionId;
+  out.sessionTitle = String(raw.sessionTitle || "").trim();
+  out.chatType = String(raw.chatType || "").trim();
+  out.originAuditId = String(raw.originAuditId || "").trim();
+  out.autoReplyOnComplete = Boolean(raw.autoReplyOnComplete);
+  out.lastSenderId = String(raw.lastSenderId || "").trim();
+  out.lastSenderName = String(raw.lastSenderName || "").trim();
+  out.lastSenderType = String(raw.lastSenderType || "").trim();
+  out.lastMsgId = String(raw.lastMsgId || "").trim();
+  if (raw.channel) out.channel = String(raw.channel).trim();
+  return out;
+}
+
+function extractPersistedLinkedSession(obj) {
+  if (!obj || typeof obj !== "object") return null;
+  if (obj.linkedSession && typeof obj.linkedSession === "object") {
+    return normalizeLinkedSession(obj.linkedSession);
+  }
+  if (obj.linkedExternalSession && typeof obj.linkedExternalSession === "object") {
+    return normalizeLinkedSession(obj.linkedExternalSession);
+  }
+  for (const [k, v] of Object.entries(obj)) {
+    if (/^linked[A-Z]/.test(k) && v && typeof v === "object" && !Array.isArray(v)) {
+      return normalizeLinkedSession(v);
+    }
+  }
+  return null;
+}
+
+function resolveAutomationNotifySessionId(task) {
+  if (!task || typeof task !== "object") return "";
+  const direct = String(task.sendToExternalSessionId || task.sendToSessionId || "").trim();
+  if (direct) return direct;
+  for (const [k, v] of Object.entries(task)) {
+    if (/^sendTo.+SessionId$/i.test(k) && typeof v === "string" && v.trim()) {
+      return v.trim();
+    }
+  }
+  return "";
+}
+
+const MODULE_CODE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const MAX_CHAT_TIMELINE = 300;
+const MAX_PENDING_QUESTIONS = 12;
+const MAX_QUESTION_HISTORY = 40;
+const ASK_USER_QUESTION_ACTION_TYPES = new Set(["ask_user_question", "askUserQuestion", "ask_question"]);
+// "0s" matches `agy --print-timeout` default ("0 waits until the turn completes") so long coding/research turns
+// are never prematurely cut off with an empty result at 10 minutes; stalled turns are guarded by idleTimeoutMs.
+const DEFAULT_PRINT_TIMEOUT = "0s";
+const DEFAULT_TURN_TIMEOUT_MS = 0;
+const DEFAULT_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
+const DEFAULT_DYNAMIC_SCALING_ENABLED = true;
+const DEFAULT_MAX_DEV_INSTANCES = 4;
+const DEFAULT_MAX_QA_INSTANCES = 3;
+const DEFAULT_MAX_TOTAL_DYNAMIC_MEMBERS = 8;
+const DEFAULT_AUTO_RESUME_ON_STARTUP = true;
+const DEFAULT_RECOVERY_STARTUP_DELAY_MS = 1500;
+const DEFAULT_MAX_AUTO_RESUME_ATTEMPTS = 2;
+const DEFAULT_RECOVERY_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const CHECKPOINT_PROGRESS_PERSIST_MS = 4000;
+const CHECKPOINT_WORKLOG_TAIL_LIMIT = 10;
+const VALID_CHECKPOINT_STATUSES = new Set(["live", "pending", "resuming", "paused", "failed"]);
+
+const VALID_EFFORTS = new Set(["", "low", "medium", "high", "xhigh", "max"]);
+const VALID_MODES = new Set(["auto", "plan", "accept-edits"]);
+const PROTECTED_ENV_KEYS = new Set([
+  "PATH",
+  "WORKBENCH_ADMIN_PORT",
+  "WORKBENCH_BRIDGE_URL",
+  "WORKBENCH_CHAT_ID",
+  "WORKBENCH_MEMBER_ID",
+  "WORKBENCH_PREVIEW_DOMAIN",
+  "WORKBENCH_BROWSER_CTL",
+]);
+const PROTECTED_ENV_SUFFIX_RE =
+  /_(BRIDGE_URL|BRIDGE_ENV|BRIDGE_DATA_DIR|BRIDGE_CODE_DIR|ADMIN_PORT|CHAT_ID|MEMBER_ID|PREVIEW_DOMAIN|BROWSER_CTL)$/i;
+const PERM_GUARD_BOUND_SYMBOL = Symbol("workbenchCollabPermGuardBound");
+
+function normalizeProviderId(raw, fallback = DEFAULT_PROVIDER_ID) {
+  const clean = String(raw || "").trim().toLowerCase();
+  if (!clean) return fallback;
+  return clean;
+}
+
+function isProtectedEnvKey(key) {
+  const k = String(key || "").trim();
+  if (!k) return true;
+  const upper = k.toUpperCase();
+  if (PROTECTED_ENV_KEYS.has(upper)) return true;
+  if (upper.startsWith("WORKBENCH_")) return true;
+  if (PROTECTED_ENV_SUFFIX_RE.test(upper)) return true;
+  return false;
+}
+
+function hasGitDirInAncestors(dirPath) {
+  const clean = String(dirPath || "").trim();
+  if (!clean) return false;
+  let cur = path.resolve(clean);
+  try {
+    if (!fs.existsSync(cur)) return false;
+  } catch {
+    return false;
+  }
+  for (let depth = 0; depth < 32; depth++) {
+    try {
+      if (fs.existsSync(path.join(cur, ".git"))) return true;
+    } catch {
+      return false;
+    }
+    const parent = path.dirname(cur);
+    if (!parent || parent === cur) break;
+    cur = parent;
+  }
+  return false;
+}
+
+function normalizeUsageSnapshot(raw, fallbackModel = "") {
+  if (!raw || typeof raw !== "object") return null;
+  const hasCanonical =
+    raw.inputTokens !== undefined ||
+    raw.outputTokens !== undefined ||
+    raw.totalTokens !== undefined ||
+    raw.contextTokens !== undefined ||
+    raw.cachedTokens !== undefined;
+  const base = hasCanonical
+    ? {
+        inputTokens: Math.max(0, Math.round(Number(raw.inputTokens || 0)) || 0),
+        outputTokens: Math.max(0, Math.round(Number(raw.outputTokens || 0)) || 0),
+        cachedTokens: Math.max(0, Math.round(Number(raw.cachedTokens || 0)) || 0),
+        thinkingTokens: Math.max(0, Math.round(Number(raw.thinkingTokens || 0)) || 0),
+        totalTokens: Math.max(0, Math.round(Number(raw.totalTokens || 0)) || 0),
+        contextTokens: Math.max(0, Math.round(Number(raw.contextTokens || 0)) || 0),
+        contextWindowMax: Math.max(0, Math.round(Number(raw.contextWindowMax || 0)) || 0),
+        durationMs: Math.max(0, Math.round(Number(raw.durationMs || 0)) || 0),
+        model: String(raw.model || fallbackModel || "").trim(),
+      }
+    : extractTurnUsage(raw, [], fallbackModel);
+  if (!base) return null;
+  const totalTokens =
+    base.totalTokens > 0
+      ? base.totalTokens
+      : base.inputTokens + base.outputTokens + base.thinkingTokens;
+  const contextTokens = base.contextTokens > 0 ? base.contextTokens : base.inputTokens || totalTokens;
+  const contextWindowMax = base.contextWindowMax > 0 ? base.contextWindowMax : resolveContextWindowMax(base.model || fallbackModel);
+  const rawPct =
+    raw.contextUsagePct !== undefined && Number.isFinite(Number(raw.contextUsagePct))
+      ? Number(raw.contextUsagePct)
+      : contextWindowMax > 0
+        ? (contextTokens / contextWindowMax) * 100
+        : 0;
+  const contextUsagePct = Math.min(100, Math.max(0, Math.round(rawPct * 10) / 10));
+  return {
+    inputTokens: base.inputTokens,
+    outputTokens: base.outputTokens,
+    cachedTokens: base.cachedTokens,
+    thinkingTokens: base.thinkingTokens,
+    totalTokens,
+    contextTokens,
+    contextWindowMax,
+    contextUsagePct,
+    durationMs: base.durationMs,
+    ...(base.model ? { model: base.model } : {}),
+  };
+}
+
+function accumulateMemberUsage(prev, turnUsage) {
+  if (!turnUsage) return prev || null;
+  const p = prev && typeof prev === "object" ? prev : null;
+  const inputTokens = (Number(p?.inputTokens) || 0) + (Number(turnUsage.inputTokens) || 0);
+  const outputTokens = (Number(p?.outputTokens) || 0) + (Number(turnUsage.outputTokens) || 0);
+  const cachedTokens = (Number(p?.cachedTokens) || 0) + (Number(turnUsage.cachedTokens) || 0);
+  const thinkingTokens = (Number(p?.thinkingTokens) || 0) + (Number(turnUsage.thinkingTokens) || 0);
+  const totalTokens = (Number(p?.totalTokens) || 0) + (Number(turnUsage.totalTokens) || 0);
+  const durationMs = (Number(p?.durationMs) || 0) + (Number(turnUsage.durationMs) || 0);
+  const turns = (Number(p?.turns) || 0) + 1;
+  const model = turnUsage.model || p?.model || "";
+  const contextTokens = turnUsage.contextTokens > 0 ? turnUsage.contextTokens : Number(p?.contextTokens || 0);
+  const contextWindowMax =
+    turnUsage.contextWindowMax > 0
+      ? turnUsage.contextWindowMax
+      : Number(p?.contextWindowMax || 0) || resolveContextWindowMax(model);
+  const rawPct = contextWindowMax > 0 ? (contextTokens / contextWindowMax) * 100 : 0;
+  const contextUsagePct = Math.min(100, Math.max(0, Math.round(rawPct * 10) / 10));
+  return {
+    inputTokens,
+    outputTokens,
+    cachedTokens,
+    thinkingTokens,
+    totalTokens,
+    contextTokens,
+    contextWindowMax,
+    contextUsagePct,
+    durationMs,
+    turns,
+    ...(model ? { model } : {}),
+  };
+}
+
+function stripMarkdownForPlainText(md = "") {
+  return String(md || "")
+    .replace(/```[\s\S]*?```/g, (block) => block.replace(/^```[^\n]*\n?|\n?```$/g, ""))
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/__([^_]+)__/g, "$1")
+    .replace(/\*([^*]+)\*/g, "$1")
+    .replace(/^#{1,6}\s+/gm, "")
+    .replace(/^\s*>\s?/gm, "")
+    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, "$1 ($2)")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function clampInt(value, min, max, fallback) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+function planStepsEqual(a, b) {
+  if (a === b) return true;
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i]?.title !== b[i]?.title || a[i]?.status !== b[i]?.status) return false;
+  }
+  return true;
+}
+
+function pruneWorkLogFullOutputInPlace(workLog) {
+  if (!Array.isArray(workLog) || workLog.length === 0) return false;
+  let pruned = false;
+  for (let i = 0; i < workLog.length; i++) {
+    const w = workLog[i];
+    if (w && typeof w === "object" && w.fullOutput) {
+      w.fullOutput = "";
+      pruned = true;
+    }
+  }
+  return pruned;
+}
+
+function stripTimelineFullOutputForApi(timeline) {
+  if (!Array.isArray(timeline) || timeline.length === 0) return timeline || [];
+  let clonedTimeline = null;
+  for (let i = 0; i < timeline.length; i++) {
+    const msg = timeline[i];
+    const wl = msg?.workLog;
+    if (!Array.isArray(wl) || wl.length === 0) continue;
+    let hasFullOutput = false;
+    for (let j = 0; j < wl.length; j++) {
+      if (wl[j]?.fullOutput) {
+        hasFullOutput = true;
+        break;
+      }
+    }
+    if (!hasFullOutput) continue;
+    if (!clonedTimeline) clonedTimeline = timeline.slice();
+    const cleanedWl = wl.map((w) => (w && w.fullOutput ? { ...w, fullOutput: "" } : w));
+    clonedTimeline[i] = { ...msg, workLog: cleanedWl };
+  }
+  return clonedTimeline || timeline;
+}
+
+function extractShortMrMergeReason(mr, reasonText = "") {
+  let text = String(reasonText || "")
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/\s{2,}/g, " ")
+    .trim()
+    .replace(/[。.!！;；,，:：\s]+$/g, "")
+    .trim();
+  if (!text) return "";
+  const wrappedFull = text.startsWith("（") && text.endsWith("）") && !/[（）]/.test(text.slice(1, -1));
+  const wrappedHalf = text.startsWith("(") && text.endsWith(")") && !/[()]/.test(text.slice(1, -1));
+  if (wrappedFull || wrappedHalf) {
+    text = text
+      .slice(1, -1)
+      .trim()
+      .replace(/[。.!！;；,，:：\s]+$/g, "")
+      .trim();
+  }
+  if (!text || text === "已完成" || text.length > 24) return "";
+  const mrId = mr?.mrId != null && mr?.mrId !== "" ? String(mr.mrId).trim() : "";
+  if (mrId && text.includes(`!${mrId}`)) return "";
+  if (/已合[入并]|已完成合并|成功合[入并]/.test(text)) return "";
+  const repo = String(mr?.repoName || "").trim();
+  if (repo && repo.length > 2 && text.includes(repo)) return "";
+  const targetBranch = String(mr?.targetBranch || "").trim();
+  if (targetBranch && text.includes(targetBranch)) return "";
+  return text;
+}
+
+export function formatMrMergedSystemText(mr, { reasonText = "", cleaned = false } = {}) {
+  const repo = String(mr?.repoName || "").trim();
+  const mrId = mr?.mrId != null && mr?.mrId !== "" ? `!${String(mr.mrId).trim()}` : "";
+  const targetBranch = String(mr?.targetBranch || "").trim();
+  const base = [repo, mrId, "已合入", targetBranch].filter(Boolean).join(" ");
+  const shortReason = extractShortMrMergeReason(mr, reasonText);
+  const parts = [base];
+  if (shortReason) parts.push(shortReason);
+  if (cleaned) parts.push("已清理 worktree");
+  return parts.join(" · ");
+}
+
+export function normalizeCollabRecoveryConfig(raw = {}) {
+  const src = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  return {
+    autoResumeOnStartup:
+      src.autoResumeOnStartup !== undefined && src.autoResumeOnStartup !== null
+        ? Boolean(src.autoResumeOnStartup)
+        : DEFAULT_AUTO_RESUME_ON_STARTUP,
+    recoveryStartupDelayMs:
+      src.recoveryStartupDelayMs !== undefined && src.recoveryStartupDelayMs !== null && src.recoveryStartupDelayMs !== ""
+        ? clampInt(src.recoveryStartupDelayMs, 0, 60_000, DEFAULT_RECOVERY_STARTUP_DELAY_MS)
+        : DEFAULT_RECOVERY_STARTUP_DELAY_MS,
+    maxAutoResumeAttempts:
+      src.maxAutoResumeAttempts !== undefined && src.maxAutoResumeAttempts !== null && src.maxAutoResumeAttempts !== ""
+        ? clampInt(src.maxAutoResumeAttempts, 0, 10, DEFAULT_MAX_AUTO_RESUME_ATTEMPTS)
+        : DEFAULT_MAX_AUTO_RESUME_ATTEMPTS,
+    recoveryMaxAgeMs:
+      src.recoveryMaxAgeMs !== undefined && src.recoveryMaxAgeMs !== null && src.recoveryMaxAgeMs !== ""
+        ? clampInt(src.recoveryMaxAgeMs, 0, 30 * 24 * 60 * 60 * 1000, DEFAULT_RECOVERY_MAX_AGE_MS)
+        : DEFAULT_RECOVERY_MAX_AGE_MS,
+  };
+}
+
+function serializeWorkLogTailForCheckpoint(workLog = []) {
+  if (!Array.isArray(workLog) || workLog.length === 0) return [];
+  return workLog.slice(-CHECKPOINT_WORKLOG_TAIL_LIMIT).map((w) => {
+    const out = {
+      id: String(w?.id || ""),
+      kind: String(w?.kind || "tool"),
+      toolName: String(w?.toolName || ""),
+      label: String(w?.label || "").slice(0, 160),
+      detail: String(w?.detail || "").slice(0, 220),
+      target: String(w?.target || "").slice(0, 200),
+      state: String(w?.state || ""),
+      stepIndex: Number(w?.stepIndex || 0),
+    };
+    if (typeof w?.exitCode === "number") out.exitCode = w.exitCode;
+    if (Number(w?.durationMs || 0) > 0) out.durationMs = Number(w.durationMs);
+    if (w?.text) out.text = String(w.text).replace(/\s+/g, " ").trim().slice(0, 240);
+    return out;
+  });
+}
+
+function buildWorkLogSummaryForCheckpoint(workLog = []) {
+  if (!Array.isArray(workLog) || workLog.length === 0) return "";
+  const toolEntries = workLog.filter((w) => w && w.kind !== "thinking");
+  const chosen = (toolEntries.length > 0 ? toolEntries : workLog).slice(-8);
+  const lines = [];
+  for (let i = 0; i < chosen.length; i++) {
+    const w = chosen[i];
+    const st = String(w.state || "done");
+    const name = String(w.toolName || w.label || w.kind || "step").trim();
+    const detail = String(w.detail || w.target || w.text || "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 140);
+    const line = detail ? `${i + 1}. [${st}] ${name}: ${detail}` : `${i + 1}. [${st}] ${name}`;
+    lines.push(line);
+  }
+  return lines.join("\n").slice(0, 1200);
+}
+
+function serializeQueuedJobForCheckpoint(job) {
+  if (!job || typeof job !== "object") return null;
+  const triggerPrompt = String(job.originalTriggerPrompt || job.triggerPrompt || "");
+  return {
+    id: String(job.id || "").trim(),
+    triggerPrompt,
+    fromLabel: String(job.fromLabel || "我"),
+    ownerEntryId: String(job.ownerEntryId || ""),
+    replyToForAnswer: job.replyToForAnswer && typeof job.replyToForAnswer === "object" ? { ...job.replyToForAnswer } : null,
+    isAutoHandoff: Boolean(job.isAutoHandoff),
+    isVerificationEscalation: Boolean(job.isVerificationEscalation),
+    modeOverride: String(job.modeOverride || ""),
+    mrContext: job.mrContext && typeof job.mrContext === "object" ? { ...job.mrContext } : null,
+    batchId: job.batchId || null,
+    batchTaskId: String(job.batchTaskId || ""),
+    batchTaskSummary: normalizeCurrentTask(job.batchTaskSummary),
+    queuedAt: Number(job.queuedAt || Date.now()),
+    snippet: String(job.snippet || triggerPrompt).replace(/\s+/g, " ").trim().slice(0, 300),
+  };
+}
+
+function cloneActiveBatchForCheckpoint(batch) {
+  if (!batch || typeof batch !== "object" || !Array.isArray(batch.tasks)) return null;
+  return {
+    id: String(batch.id || ""),
+    title: String(batch.title || "并行协作分工"),
+    reason: String(batch.reason || ""),
+    status: String(batch.status || "running"),
+    createdBy: String(batch.createdBy || ""),
+    createdAt: Number(batch.createdAt || 0),
+    completedAt: Number(batch.completedAt || 0),
+    notifyOnAllDone: Boolean(batch.notifyOnAllDone),
+    tasks: batch.tasks.map((t) => ({
+      taskId: String(t.taskId || ""),
+      memberId: String(t.memberId || ""),
+      memberLabel: String(t.memberLabel || ""),
+      role: String(t.role || "dev"),
+      specialty: normalizeSpecialty(t.specialty),
+      ownedPaths: normalizeOwnedPaths(t.ownedPaths),
+      taskSummary: normalizeCurrentTask(t.taskSummary),
+      mode: String(t.mode || "reused"),
+      status: String(t.status || "running"),
+      startedAt: Number(t.startedAt || 0),
+      finishedAt: Number(t.finishedAt || 0),
+      resultSnippet: String(t.resultSnippet || ""),
+    })),
+  };
+}
+
+function normalizeCheckpointInFlightItem(memberId, raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const triggerPrompt = String(raw.triggerPrompt || "");
+  return {
+    memberId: String(raw.memberId || memberId || ""),
+    memberLabel: String(raw.memberLabel || ""),
+    role: String(raw.role || "custom"),
+    triggerPrompt,
+    fromLabel: String(raw.fromLabel || "我"),
+    ownerEntryId: String(raw.ownerEntryId || ""),
+    replyToForAnswer: raw.replyToForAnswer && typeof raw.replyToForAnswer === "object" ? { ...raw.replyToForAnswer } : null,
+    isAutoHandoff: Boolean(raw.isAutoHandoff),
+    isVerificationEscalation: Boolean(raw.isVerificationEscalation),
+    modeOverride: String(raw.modeOverride || ""),
+    mrContext: raw.mrContext && typeof raw.mrContext === "object" ? { ...raw.mrContext } : null,
+    batchId: raw.batchId || null,
+    batchTaskId: String(raw.batchTaskId || ""),
+    batchTaskSummary: normalizeCurrentTask(raw.batchTaskSummary),
+    conversationId: String(raw.conversationId || "").trim(),
+    startedAt: Number(raw.startedAt || 0),
+    lastActivity: String(raw.lastActivity || "").slice(0, 240),
+    planSteps: normalizePlanSteps(raw.planSteps),
+    workLogSummary: String(raw.workLogSummary || "").slice(0, 1200),
+    workLogTail: serializeWorkLogTailForCheckpoint(raw.workLogTail),
+    verifyAttempts: Math.max(0, Number(raw.verifyAttempts || 0)),
+    resumeAttempts: Math.max(0, Number(raw.resumeAttempts || 0)),
+    interruptedAt: Number(raw.interruptedAt || 0),
+    interruptedReason: String(raw.interruptedReason || "").slice(0, 240),
+  };
+}
+
+function normalizeCheckpoint(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const inFlight = {};
+  if (raw.inFlight && typeof raw.inFlight === "object" && !Array.isArray(raw.inFlight)) {
+    for (const [mid, item] of Object.entries(raw.inFlight)) {
+      if (!mid) continue;
+      const norm = normalizeCheckpointInFlightItem(mid, item);
+      if (norm) inFlight[mid] = norm;
+    }
+  }
+  const queues = {};
+  if (raw.queues && typeof raw.queues === "object" && !Array.isArray(raw.queues)) {
+    for (const [mid, list] of Object.entries(raw.queues)) {
+      if (!mid || !Array.isArray(list)) continue;
+      const normList = list.map(serializeQueuedJobForCheckpoint).filter(Boolean);
+      if (normList.length > 0) queues[mid] = normList;
+    }
+  }
+  const rawStatus = String(raw.status || "live");
+  const status = VALID_CHECKPOINT_STATUSES.has(rawStatus) ? rawStatus : "pending";
+  const lastRecovery =
+    raw.lastRecovery && typeof raw.lastRecovery === "object" && !Array.isArray(raw.lastRecovery)
+      ? {
+          status: String(raw.lastRecovery.status || ""),
+          at: Number(raw.lastRecovery.at || 0),
+          resumedCount: Number(raw.lastRecovery.resumedCount || 0),
+          reason: String(raw.lastRecovery.reason || ""),
+          pauseReason: String(raw.lastRecovery.pauseReason || ""),
+          error: String(raw.lastRecovery.error || ""),
+        }
+      : null;
+  return {
+    version: Number(raw.version || 1),
+    status,
+    reason: String(raw.reason || "").slice(0, 240),
+    pauseReason: String(raw.pauseReason || "").slice(0, 240),
+    interruptedAt: Number(raw.interruptedAt || 0),
+    updatedAt: Number(raw.updatedAt || 0),
+    resumedAt: Number(raw.resumedAt || 0),
+    attempts: Math.max(0, Number(raw.attempts || 0)),
+    inFlight,
+    queues,
+    activeBatch: cloneActiveBatchForCheckpoint(raw.activeBatch),
+    activeBatches: Array.isArray(raw.activeBatches)
+      ? raw.activeBatches.map((b) => cloneActiveBatchForCheckpoint(b)).filter((b) => b && b.id)
+      : [],
+    resumingMemberIds: Array.isArray(raw.resumingMemberIds)
+      ? [...new Set(raw.resumingMemberIds.map((x) => String(x || "").trim()).filter(Boolean))]
+      : [],
+    lastRecovery,
+  };
+}
+
+function hasCheckpointWork(cp) {
+  if (!cp || typeof cp !== "object") return false;
+  if (cp.inFlight && Object.keys(cp.inFlight).length > 0) return true;
+  if (cp.queues && Object.values(cp.queues).some((q) => Array.isArray(q) && q.length > 0)) return true;
+  return false;
+}
+
+function countCheckpointQueued(cp) {
+  if (!cp?.queues || typeof cp.queues !== "object") return 0;
+  let total = 0;
+  for (const q of Object.values(cp.queues)) {
+    if (Array.isArray(q)) total += q.length;
+  }
+  return total;
+}
+
+function normalizeSpecialty(value) {
+  return String(value ?? "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 80);
+}
+
+function normalizeOwnedPaths(raw) {
+  let list = [];
+  if (Array.isArray(raw)) {
+    list = raw;
+  } else if (typeof raw === "string" && raw.trim()) {
+    list = raw.split(/[\n,，;；]+/);
+  }
+  const seen = new Set();
+  const out = [];
+  for (const item of list) {
+    const clean = String(item ?? "").trim().slice(0, 200);
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
+function normalizeCurrentTask(value) {
+  return String(value ?? "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 240);
+}
+
+export function sanitizeMemberLabel(raw, { preserveBang = false } = {}) {
+  const str = String(raw ?? "").trim();
+  if (!str) return "";
+  const forbiddenRe = preserveBang
+    ? /[\s()（）[\]【】,，。：:、?！？;]+/g
+    : /[\s()（）[\]【】,，。：:、!?！？;]+/g;
+  return str
+    .replace(forbiddenRe, "·")
+    .replace(/·{2,}/g, "·")
+    .replace(/^[·-]+|[·-]+$/g, "")
+    .slice(0, 28);
+}
+
+function buildSpecialtyLabelSegment(specialty) {
+  const clean = normalizeSpecialty(specialty);
+  if (!clean) return "";
+  const primary = clean.split(/[、,/\\|；;，,。:：]+/)[0] || clean;
+  return primary
+    .replace(/[\s()（）[\]【】!?！？·]+/g, "")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 10);
+}
+
+function normalizeScalingOverride(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const out = {};
+  const enabledRaw = raw.enabled !== undefined ? raw.enabled : raw.dynamicScalingEnabled;
+  if (enabledRaw !== undefined) out.enabled = Boolean(enabledRaw);
+  const maxDevRaw = raw.maxDev !== undefined ? raw.maxDev : raw.maxDevInstances;
+  if (maxDevRaw !== undefined && maxDevRaw !== null && maxDevRaw !== "") {
+    out.maxDev = clampInt(maxDevRaw, 1, 8, DEFAULT_MAX_DEV_INSTANCES);
+  }
+  const maxQaRaw = raw.maxQa !== undefined ? raw.maxQa : raw.maxQaInstances;
+  if (maxQaRaw !== undefined && maxQaRaw !== null && maxQaRaw !== "") {
+    out.maxQa = clampInt(maxQaRaw, 1, 6, DEFAULT_MAX_QA_INSTANCES);
+  }
+  const maxTotalRaw = raw.maxTotalDynamic !== undefined ? raw.maxTotalDynamic : raw.maxTotalDynamicMembers;
+  if (maxTotalRaw !== undefined && maxTotalRaw !== null && maxTotalRaw !== "") {
+    out.maxTotalDynamic = clampInt(maxTotalRaw, 1, 16, DEFAULT_MAX_TOTAL_DYNAMIC_MEMBERS);
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function normalizeEffort(value) {
+  const eff = String(value ?? "").trim().toLowerCase();
+  return VALID_EFFORTS.has(eff) ? eff : "";
+}
+
+function normalizeMode(value) {
+  const md = String(value ?? "").trim().toLowerCase();
+  return VALID_MODES.has(md) ? md : "auto";
+}
+
+export const ROLE_TEMPLATES = {
+  moderator: {
+    role: "moderator",
+    label: "主管理",
+    roleTag: "主管理",
+    engine: "agy",
+    builtin: true,
+    description: "群内轻快调度官：直接处理简单问答与规划，按需自动拉入研发/测试/MR评审等角色并协调收口。",
+  },
+  dev: {
+    role: "dev",
+    label: "研发",
+    roleTag: "研发",
+    engine: "agy",
+    builtin: false,
+    description: "负责开发代码、提 PR/MR、处理代码评审评论与修改、推送分支以及核准后执行合并。",
+  },
+  qa: {
+    role: "qa",
+    label: "测试",
+    roleTag: "测试",
+    engine: "agy",
+    builtin: false,
+    description: "负责回归验证、补充边界用例、运行测试套件与对抗审查 diff，发现问题反馈给研发。",
+  },
+  mr_review: {
+    role: "mr_review",
+    label: "MR评审",
+    roleTag: "MR 评审",
+    engine: "mr_gateway",
+    builtin: false,
+    description:
+      "双模代码评审专家：① 评审他人 PR/MR（AI 评审员：拉取 diff/评论/检查项深度审查、必要时隔离实测并回复外部会话）；② 跟踪本人 PR/MR（轻量双向网关：转发评审意见给研发并跟进合并）。",
+  },
+  custom: {
+    role: "custom",
+    label: "自定义角色",
+    roleTag: "自定义",
+    engine: "agy",
+    builtin: false,
+    description: "按需自定义名称、职责提示词、模型与工作目录的专业角色（如架构师、日志排查、调研等）。",
+  },
+};
+
+function normalizeElementStyles(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (v === undefined || v === null || v === "") continue;
+    out[String(k).slice(0, 48)] = String(v).slice(0, 120);
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+export function normalizeAttachments(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  const out = [];
+  for (const item of rawList.slice(0, 20)) {
+    if (!item || typeof item !== "object") continue;
+    const id = String(item.id || "").trim();
+    const name = String(item.name || "").trim();
+    const absPath = String(item.path || "").trim();
+
+    if (item.kind === "element") {
+      const tagName = String(item.tagName || "").trim().toLowerCase();
+      const selector = String(item.selector || "").trim();
+      const domPath = String(item.domPath || "").trim();
+      const pageUrl = String(item.pageUrl || "").trim();
+      const pageTitle = String(item.pageTitle || "").trim();
+      const userNote = String(item.userNote || "").trim().slice(0, 1000);
+      const screenshotPath = String(item.screenshotPath || absPath || "").trim();
+      const screenshotUrl = String(item.screenshotUrl || item.url || "").trim();
+      if (!selector && !domPath && !tagName && !pageUrl && !name && !screenshotPath && !userNote) continue;
+      const rect =
+        item.rect && typeof item.rect === "object"
+          ? {
+              x: Math.round(Number(item.rect.x || 0)),
+              y: Math.round(Number(item.rect.y || 0)),
+              width: Math.round(Number(item.rect.width || 0)),
+              height: Math.round(Number(item.rect.height || 0)),
+            }
+          : null;
+      out.push({
+        id,
+        kind: "element",
+        name: name || selector || (tagName ? `<${tagName}>` : "页面元素"),
+        pageUrl,
+        pageTitle,
+        selector,
+        domPath,
+        tagName,
+        textSnippet: String(item.textSnippet || "").trim().slice(0, 600),
+        outerHTMLSnippet: String(item.outerHTMLSnippet || "").trim().slice(0, 2000),
+        rect,
+        computedStyles: normalizeElementStyles(item.computedStyles),
+        userNote,
+        path: absPath || screenshotPath,
+        url: String(item.url || screenshotUrl || "").trim(),
+        screenshotPath,
+        screenshotUrl,
+        mimeType: String(item.mimeType || (screenshotPath ? "image/png" : "")).trim(),
+        size: Number(item.size || 0),
+      });
+      continue;
+    }
+
+    if (item.kind === "chat_ref") {
+      const norm = normalizeChatRefAttachment(item);
+      if (norm) out.push(norm);
+      continue;
+    }
+
+    if (!name && !absPath) continue;
+    out.push({
+      id,
+      name: name || path.basename(absPath) || "attachment",
+      kind: ["image", "folder", "text", "file"].includes(item.kind) ? item.kind : "file",
+      mimeType: String(item.mimeType || "").trim(),
+      size: Number(item.size || 0),
+      path: absPath,
+      url: String(item.url || (id ? `/api/attachments/${encodeURIComponent(id)}` : "")).trim(),
+      lines: Number(item.lines || 0),
+    });
+  }
+  return out;
+}
+
+export function formatAttachmentsForPrompt(attachments = []) {
+  const list = normalizeAttachments(attachments);
+  if (!list.length) return "";
+  const regular = list.filter((a) => a.kind !== "element" && a.kind !== "chat_ref");
+  const elements = list.filter((a) => a.kind === "element");
+  const sections = [];
+
+  if (regular.length > 0) {
+    const lines = ["[附带附件（可直接通过 read_file / list_dir 查看）]"];
+    for (const a of regular) {
+      const tag = a.kind === "image" ? "图片" : a.kind === "folder" ? "目录" : a.kind === "text" ? "长文本" : "文件";
+      const meta = [a.lines ? `${a.lines} 行` : "", a.size ? `${Math.max(1, Math.round(a.size / 1024))} KB` : ""]
+        .filter(Boolean)
+        .join(" · ");
+      lines.push(`- [${tag}] ${a.name}${meta ? ` (${meta})` : ""}${a.path ? ` → ${a.path}` : ""}`);
+    }
+    sections.push(lines.join("\n"));
+  }
+
+  if (elements.length > 0) {
+    const lines = ["[页面元素引用（来自内置 Browser 元素选取器）]"];
+    for (let i = 0; i < elements.length; i++) {
+      const el = elements[i];
+      const tagLabel = el.tagName ? `<${el.tagName}>` : "";
+      const dims = el.rect && (el.rect.width || el.rect.height) ? `${el.rect.width}×${el.rect.height} @(${el.rect.x},${el.rect.y})` : "";
+      const head = [tagLabel, el.selector || el.name, dims].filter(Boolean).join(" · ");
+      lines.push(`${i + 1}. [元素] ${head}`);
+      if (el.pageUrl || el.pageTitle) {
+        lines.push(`   - 页面：${el.pageTitle ? `${el.pageTitle} (${el.pageUrl || ""})` : el.pageUrl}`);
+      }
+      if (el.selector) lines.push(`   - CSS Selector：\`${el.selector}\``);
+      if (el.domPath && el.domPath !== el.selector) lines.push(`   - DOM 路径：\`${el.domPath}\``);
+      if (el.userNote) lines.push(`   - 修改/排查意见：${el.userNote}`);
+      if (el.textSnippet) lines.push(`   - 元素文本：${el.textSnippet.replace(/\s+/g, " ").slice(0, 240)}`);
+      if (el.computedStyles) {
+        const stylePairs = Object.entries(el.computedStyles)
+          .slice(0, 10)
+          .map(([k, v]) => `${k}: ${v}`)
+          .join("; ");
+        if (stylePairs) lines.push(`   - 计算样式：${stylePairs}`);
+      }
+      if (el.outerHTMLSnippet) {
+        lines.push(`   - HTML 片段：\`${el.outerHTMLSnippet.replace(/\s+/g, " ").slice(0, 400)}\``);
+      }
+      const shotPath = el.screenshotPath || el.path;
+      if (shotPath) {
+        lines.push(`   - 元素裁剪截图（可用 read_file 查看）：${shotPath}`);
+      }
+    }
+    sections.push(lines.join("\n"));
+  }
+
+  return sections.join("\n\n");
+}
+
+function escapeRegex(str) {
+  return String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function normalizeReplyTo(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const id = String(raw.id || "").trim();
+  const author = String(raw.author || "").trim();
+  const snippet = String(raw.snippet || raw.text || "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 160);
+  if (!id && !snippet) return null;
+  return {
+    id,
+    author: author || "消息",
+    senderMemberId: String(raw.senderMemberId || raw.memberId || "").trim(),
+    senderRole: String(raw.senderRole || raw.role || "").trim(),
+    snippet,
+  };
+}
+
+function tryRealpath(p) {
+  if (!p) return "";
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return p;
+  }
+}
+
+function normalizePathForCompare(rawPath) {
+  const norm = normalizeWorkspaceFolderPath(rawPath);
+  if (!norm) return "";
+  try {
+    return fs.realpathSync(norm);
+  } catch {
+    // Walk up to the nearest existing ancestor so symlink prefixes (e.g. /var -> /private/var)
+    // still normalize consistently even after a worktree directory has been deleted.
+    const suffixParts = [];
+    let cur = norm;
+    while (cur) {
+      const parent = path.dirname(cur);
+      if (!parent || parent === cur) break;
+      suffixParts.unshift(path.basename(cur));
+      cur = parent;
+      try {
+        return path.join(fs.realpathSync(cur), ...suffixParts);
+      } catch {
+        // Keep walking up
+      }
+    }
+    return norm;
+  }
+}
+
+function isSameNormalizedPath(a, b) {
+  const na = normalizePathForCompare(a);
+  const nb = normalizePathForCompare(b);
+  return Boolean(na && nb && na === nb);
+}
+
+function isSameOrInsideNormalizedPath(target, container) {
+  const nt = normalizePathForCompare(target);
+  const nc = normalizePathForCompare(container);
+  if (!nt || !nc) return false;
+  if (nt === nc) return true;
+  return isPathInsideFolder(nt, nc);
+}
+
+export function buildAgyArgs({
+  model,
+  effort = "",
+  mode = "auto",
+  permissionMode = "full_auto",
+  printTimeout = DEFAULT_PRINT_TIMEOUT,
+  extraArgs = [],
+  addDirs = [],
+  resumeConversationId = "",
+}) {
+  const args = [];
+  const extras = Array.isArray(extraArgs) ? [...extraArgs] : [];
+  const hasPrintTimeout = extras.some((a) => a === "--print-timeout" || a.startsWith("--print-timeout="));
+  const hasModel = extras.some((a) => a === "--model" || a.startsWith("--model="));
+  const hasEffort = extras.some((a) => a === "--effort" || a.startsWith("--effort="));
+  const hasMode = extras.some((a) => a === "--mode" || a.startsWith("--mode="));
+
+  const seenAddDirNorm = new Set();
+  const seenAddDirReal = new Set();
+  for (let i = 0; i < extras.length; i++) {
+    const a = String(extras[i] || "");
+    if (a === "--add-dir" && i + 1 < extras.length) {
+      const norm = normalizeWorkspaceFolderPath(extras[i + 1]);
+      if (norm) {
+        seenAddDirNorm.add(norm);
+        seenAddDirReal.add(tryRealpath(norm));
+      }
+      i++;
+    } else if (a.startsWith("--add-dir=")) {
+      const norm = normalizeWorkspaceFolderPath(a.slice("--add-dir=".length));
+      if (norm) {
+        seenAddDirNorm.add(norm);
+        seenAddDirReal.add(tryRealpath(norm));
+      }
+    }
+  }
+
+  if (model && !hasModel) args.push("--model", model);
+  if (effort && VALID_EFFORTS.has(effort) && !hasEffort) args.push("--effort", effort);
+  if (mode && VALID_MODES.has(mode) && mode !== "auto" && !hasMode) args.push("--mode", mode);
+  if (printTimeout && !hasPrintTimeout) args.push("--print-timeout", printTimeout);
+  args.push(...extras);
+  for (const rawDir of Array.isArray(addDirs) ? addDirs : []) {
+    const norm = normalizeWorkspaceFolderPath(rawDir);
+    if (!norm) continue;
+    const real = tryRealpath(norm);
+    if (seenAddDirNorm.has(norm) || seenAddDirReal.has(real)) continue;
+    seenAddDirNorm.add(norm);
+    seenAddDirReal.add(real);
+    args.push("--add-dir", norm);
+  }
+  const effPerm = normalizePermissionMode(permissionMode, "full_auto");
+  let finalArgs;
+  if (effPerm === "readonly") {
+    finalArgs = buildAgyPermissionArgs("readonly", args);
+  } else if (effPerm === "safe_auto") {
+    finalArgs = buildAgyPermissionArgs(mode === "plan" ? "readonly" : "safe_auto", args);
+  } else {
+    finalArgs = buildAgyPermissionArgs("full_auto", args);
+  }
+  if (resumeConversationId) finalArgs.push("--resume", resumeConversationId);
+  return finalArgs;
+}
+
+function scanBalancedJsonRange(text, startIdx) {
+  const first = text[startIdx];
+  if (first !== "[" && first !== "{") return null;
+  const stack = [first === "[" ? "]" : "}"];
+  let inString = false;
+  let escaped = false;
+  for (let i = startIdx + 1; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "[") {
+      stack.push("]");
+    } else if (ch === "{") {
+      stack.push("}");
+    } else if (ch === "]" || ch === "}") {
+      if (stack.length > 0 && stack[stack.length - 1] === ch) {
+        stack.pop();
+        if (stack.length === 0) {
+          return { start: startIdx, end: i + 1 };
+        }
+      } else {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function collectValidActionsFromParsed(parsed, actions, parseErrors) {
+  if (Array.isArray(parsed)) {
+    const valid = parsed.filter((a) => a && typeof a === "object" && typeof a.type === "string" && a.type.trim());
+    if (parsed.length > 0 && valid.length === 0) {
+      parseErrors.push("group-actions JSON 数组中的条目缺少有效的 type 字段");
+      return;
+    }
+    actions.push(...valid);
+    return;
+  }
+  if (parsed && typeof parsed === "object" && Array.isArray(parsed.actions)) {
+    const valid = parsed.actions.filter(
+      (a) => a && typeof a === "object" && typeof a.type === "string" && a.type.trim(),
+    );
+    if (parsed.actions.length > 0 && valid.length === 0) {
+      parseErrors.push("group-actions actions 数组中的条目缺少有效的 type 字段");
+      return;
+    }
+    actions.push(...valid);
+    return;
+  }
+  if (parsed && typeof parsed === "object" && typeof parsed.type === "string" && parsed.type.trim()) {
+    actions.push(parsed);
+    return;
+  }
+  parseErrors.push("group-actions JSON 必须是包含 type 字段的对象或数组");
+}
+
+export function extractGroupActionsFromText(text) {
+  const raw = String(text ?? "");
+  if (!raw.trim()) return { cleanText: "", actions: [], parseErrors: [], hadActionFence: false };
+
+  const actions = [];
+  const parseErrors = [];
+  const removeRanges = [];
+  let hadActionFence = false;
+  let cursor = 0;
+
+  const openFenceRe = /```(?:group-actions|master-actions)(?![A-Za-z0-9_-])[ \t]*(?:\r?\n)?/gi;
+
+  while (cursor < raw.length) {
+    openFenceRe.lastIndex = cursor;
+    const openMatch = openFenceRe.exec(raw);
+    if (!openMatch) break;
+
+    hadActionFence = true;
+    const fenceStart = openMatch.index;
+    const bodyStart = fenceStart + openMatch[0].length;
+
+    let jsonStart = bodyStart;
+    while (jsonStart < raw.length && /\s/.test(raw[jsonStart])) jsonStart++;
+
+    // 1) Primary strategy: JSON string-escape-aware bracket-balanced scan
+    //    (immune to triple backticks nested inside JSON string fields)
+    const balanced = scanBalancedJsonRange(raw, jsonStart);
+    if (balanced) {
+      const jsonSlice = raw.slice(balanced.start, balanced.end);
+      let blockEnd = balanced.end;
+      const after = raw.slice(balanced.end);
+      const closeFenceMatch = after.match(/^[ \t]*\r?\n?[ \t]*```[ \t]*(?:\r?\n|$)/);
+      if (closeFenceMatch) {
+        blockEnd = balanced.end + closeFenceMatch[0].length;
+      } else {
+        const inlineClose = after.match(/^\s*```/);
+        if (inlineClose) blockEnd = balanced.end + inlineClose[0].length;
+      }
+
+      let parsed;
+      try {
+        parsed = JSON.parse(jsonSlice);
+      } catch (jsonErr) {
+        try {
+          parsed = parseJsonFromLlmText(jsonSlice);
+        } catch {
+          parseErrors.push(`group-actions JSON 解析失败: ${jsonErr.message}`);
+          parsed = undefined;
+        }
+      }
+      if (parsed !== undefined) {
+        collectValidActionsFromParsed(parsed, actions, parseErrors);
+      }
+
+      removeRanges.push([fenceStart, blockEnd]);
+      cursor = blockEnd;
+      continue;
+    }
+
+    // 2) Fallback strategy: scan to the LAST closing fence before any next group-actions opening fence
+    const nextOpenRe = /```(?:group-actions|master-actions)(?![A-Za-z0-9_-])[ \t]*(?:\r?\n)?/gi;
+    nextOpenRe.lastIndex = bodyStart;
+    const nextOpen = nextOpenRe.exec(raw);
+    const searchEnd = nextOpen ? nextOpen.index : raw.length;
+    const segment = raw.slice(bodyStart, searchEnd);
+    const lastCloseIdx = segment.lastIndexOf("```");
+
+    let inner = "";
+    let blockEnd = searchEnd;
+    if (lastCloseIdx >= 0) {
+      inner = segment.slice(0, lastCloseIdx).trim();
+      blockEnd = bodyStart + lastCloseIdx + 3;
+      const tailNl = raw.slice(blockEnd).match(/^[ \t]*\r?\n/);
+      if (tailNl) blockEnd += tailNl[0].length;
+    } else {
+      inner = segment.trim();
+      blockEnd = searchEnd;
+    }
+
+    if (!inner) {
+      parseErrors.push("group-actions 代码块内容为空");
+    } else {
+      try {
+        const parsed = parseJsonFromLlmText(inner);
+        collectValidActionsFromParsed(parsed, actions, parseErrors);
+      } catch (err) {
+        parseErrors.push(
+          lastCloseIdx < 0
+            ? `group-actions 代码块未闭合或 JSON 解析失败: ${err.message}`
+            : `group-actions JSON 解析失败: ${err.message}`,
+        );
+      }
+    }
+
+    removeRanges.push([fenceStart, blockEnd]);
+    cursor = Math.max(blockEnd, fenceStart + 3);
+  }
+
+  let cleanText = raw;
+  if (removeRanges.length > 0) {
+    const parts = [];
+    let last = 0;
+    for (const [s, e] of removeRanges) {
+      if (s > last) parts.push(raw.slice(last, s));
+      last = Math.max(last, e);
+    }
+    if (last < raw.length) parts.push(raw.slice(last));
+    cleanText = parts.join("").replace(/\n{3,}/g, "\n\n").trim();
+  }
+
+  return { cleanText, actions, parseErrors, hadActionFence };
+}
+
+export function buildRoleSystemPrompt(chat, member, { workspace = null, pluginHost = null, config = null } = {}) {
+  const previewDomain = String(chat?.previewDomain || "").trim();
+  const previewUrl = previewDomain ? `https://${previewDomain}` : "";
+  const defaultPreviewCmd = String(workspace?.defaultPreviewCommand || "").trim();
+  const previewCmdHint = defaultPreviewCmd ? `（本工作区默认预览命令参考：\`${defaultPreviewCmd}\`）` : "";
+  const previewPolicyLine = previewUrl
+    ? `本对话专属预览域名：${previewUrl}${previewCmdHint}。**严禁直接运行仓库默认的 \`pnpm run dev\` / \`yarn dev\`（会硬编码全局域名或拉起多服务冲突导致无法预览）**；启动隔离预览服务时，必须监听独立空闲端口并绑定到本对话域名（使用 \`{"type":"bind_preview_port","port":4321,"label":"..."}\` 将已启动的本地服务端口绑定到本对话域名，或使用 \`{"type":"start_preview_server","mode":"command|static|bind-port",...}\` 传入隔离命令/端口），严禁覆盖全局开发路由。`
+    : `**严禁直接运行仓库默认的 \`pnpm run dev\` / \`yarn dev\`（会与全局域名冲突且无法预览）**${previewCmdHint}；启动隔离预览服务时，必须监听独立空闲端口并通过 \`bind_preview_port\` 或 \`start_preview_server\` 绑定到本对话专属域名，严禁覆盖全局路由。`;
+  const workspaceInstructions = String(workspace?.instructions || "").trim();
+  const workspaceInstructionsBlock = workspaceInstructions
+    ? `\n【工作区项目指令${workspace?.name ? `（${workspace.name}）` : ""}】\n${workspaceInstructions}`
+    : "";
+  const effectivePermMode = normalizePermissionMode(
+    member?.permissionMode ||
+      ((member?.role === "mr_review" || member?.role === "code_review") && member?.engine === "agy"
+        ? "readonly"
+        : chat?.permissionMode),
+    "full_auto",
+  );
+  const permissionPolicyBlock =
+    effectivePermMode === "readonly"
+      ? "\n【当前权限模式：只读模式 (readonly)】严禁修改文件、写入磁盘或执行破坏性/写操作命令，仅允许只读排查、分析与评审。"
+      : effectivePermMode === "safe_auto"
+        ? "\n【当前权限模式：安全自动模式 (safe_auto)】允许在当前工作区内执行常规读写与测试，涉及跨工作区修改或高危命令需谨慎并遵守权限审批。"
+        : "";
+
+  const pluginHints = [];
+  if (pluginHost && typeof pluginHost.getCollabExtensions === "function") {
+    for (const ext of pluginHost.getCollabExtensions()) {
+      if (typeof ext?.buildPromptHints !== "function") continue;
+      try {
+        const hint = ext.buildPromptHints({
+          role: member?.role || "",
+          member,
+          chat,
+          config: config || {},
+          previewPolicyLine,
+        });
+        if (typeof hint === "string" && hint.trim()) {
+          pluginHints.push(hint.trim());
+        } else if (Array.isArray(hint)) {
+          for (const line of hint) {
+            if (typeof line === "string" && line.trim()) pluginHints.push(line.trim());
+          }
+        }
+      } catch {
+        // Ignore faulty plugin prompt hint provider
+      }
+    }
+  }
+
+  const protocolBlock = [
+    "【群内协作动作协议】",
+    "需要拉新角色入群、交接任务给群内其他角色、或执行群级动作时，请在回复末尾附带 fenced ```group-actions JSON 数组块（纯讨论/无需动作时省略该代码块）：",
+    "- 【仅主管理】按工作量动态分配/并行调度多个研发或测试角色（自动优先复用空闲同角色、超限时平滑排队、批次全完成后自动汇总回调主管理）：{\"type\":\"allocate_roles\",\"planTitle\":\"并行分工标题\",\"reason\":\"工作量与并行拆解理由\",\"notifyOnAllDone\":true,\"workers\":[{\"role\":\"dev|qa|custom\",\"label\":\"可选简称（禁空格与括号，如 研发·后端）\",\"specialty\":\"专长/分工方向\",\"ownedPaths\":[\"互斥负责的文件或目录\"],\"cwd\":\"可选目录\",\"model\":\"可选模型\",\"isolateWorktree\":false,\"reuseIdle\":true,\"task\":\"包含接口契约与验收标准的独立任务说明\"}]}",
+    "- 【仅主管理】回收/移出闲置动态角色：{\"type\":\"dismiss_role\",\"target\":\"角色名或memberId\",\"reason\":\"释放原因\",\"force\":false}",
+    "- 【仅主管理】调整角色专长与文件边界：{\"type\":\"update_role\",\"target\":\"角色名或memberId\",\"specialty\":\"专长方向\",\"ownedPaths\":[\"负责路径\"],\"currentTask\":\"当前任务简述\"}",
+    "- 拉单个角色入群：{\"type\":\"invite_role\",\"role\":\"dev|qa|mr_review|custom\",\"reviewMode\":\"peer_review|author_gateway（仅mr_review可选：评审他人PR/MR填peer_review，跟踪本人PR/MR填author_gateway）\",\"label\":\"可选简称（禁空格与括号）\",\"specialty\":\"可选专长方向\",\"ownedPaths\":[\"可选负责路径\"],\"cwd\":\"可选目录\",\"isolateWorktree\":false,\"reuseIdle\":false,\"mrUrl\":\"拉mr_review时填PR/MR链接\",\"autoMerge\":true,\"initialMessage\":\"拉入后立即交办的任务说明\"}",
+    "- 群内 @ 交接（唤醒目标角色处理）：{\"type\":\"handoff\",\"target\":\"精确角色名或memberId（多研发/多测试时务必写全名如 研发·后端，禁写泛称 研发）\",\"message\":\"清晰具体的交接说明或要转发的复审消息\",\"interrupt\":true或false}",
+    "  * 发送方必须决策打断或排队（禁止盲目默认排队）：当目标角色当前处于 busy（处理中）时，若新指令属于纠偏、变更方案、用户最新高优要求或会使目标当前工作作废，请设 \"interrupt\":true 立即打断当前轮次并插队执行；若属于不影响当前轮次收敛的增量/后续步骤，请设 \"interrupt\":false 排队等待本轮完成后执行。",
+    "- 人工指令打断指定角色：{\"type\":\"abort_member\",\"target\":\"角色名或memberId\",\"clearQueue\":true,\"reason\":\"打断原因\"}（当用户要求停掉或打断某个正在运行的角色时使用）",
+    "- 登记会话资源（技术文档/测试报告/浏览器链接/截图录屏佐证/产物）：{\"type\":\"register_resource\",\"kind\":\"doc|test|browser|evidence|artifact\",\"title\":\"标题\",\"path\":\"可选本地路径\",\"url\":\"可选链接\",\"summary\":\"简述\",\"status\":\"passed|failed|info\",\"linkedTestId\":\"可选关联测试ID\"}",
+    "- 绑定已监听本地端口到本对话专属预览域名：{\"type\":\"bind_preview_port\",\"port\":4321,\"label\":\"服务名称\"}",
+    "- 启动/绑定隔离本地预览服务（支持 command/static/bind-port，严禁默认 pnpm run dev）：{\"type\":\"start_preview_server\",\"cwd\":\"可选工作目录\",\"command\":\"隔离启动命令（可用 {{domain}}/{{port}}）\",\"mode\":\"command|static|bind-port\",\"port\":4321,\"domain\":\"可选，默认本对话域名\",\"label\":\"服务名称\"}",
+    "- 准备/刷新他人 PR/MR 对应分支隔离 Worktree（强制隔离不改主工作区，自动预装离线依赖）：{\"type\":\"prepare_mr_worktree\",\"mrUrl\":\"可选\",\"repoName\":\"可选\",\"sourceBranch\":\"可选\",\"waitForDeps\":true}",
+    "- 通知右侧浏览器打开页面（默认后台预热不抢占人工当前页面；仅需人工接管/登录时显式传 foreground:true）：{\"type\":\"browser_open\",\"url\":\"https://...\",\"title\":\"可选标题\",\"foreground\":false}",
+    "- 跨对话查阅历史（支持活跃与已归档协作对话）：{\"type\":\"lookup_chat\",\"query\":\"关键词\",\"includeArchived\":true}（全文检索其他对话）或 {\"type\":\"lookup_chat\",\"chatId\":\"<目标chatId>\",\"query\":\"可选聚焦关键词\"}（读取指定对话摘要、资源与关键消息并自动回喂给你继续回答）",
+    "- 检索/读取长期经验记忆：{\"type\":\"search_memory\",\"query\":\"关键词\",\"kind\":\"可选 workflow|pitfall|preference|repo_knowledge\",\"scope\":\"可选 global|repo\"} 或 {\"type\":\"read_memory\",\"memoryId\":\"<mem_xxx>\"}（展开目录中某条工作流或经验的完整步骤并自动回喂）",
+    "- 保存高价值可复用长期经验（当主人要求记住某流程/规范，或总结出稳定 SOP/避坑教训时）：{\"type\":\"save_memory\",\"kind\":\"workflow|pitfall|preference|repo_knowledge\",\"scope\":\"global|repo\",\"repoKey\":\"可选仓库名\",\"roles\":[\"all\"],\"title\":\"标题\",\"summary\":\"一句话摘要\",\"trigger\":\"适用场景\",\"content\":\"详细步骤或要点\",\"antiPatterns\":[\"可选避坑禁区\"],\"tags\":[\"标签\"]}",
+    "- 纠偏过时记忆（执行中发现已注入的某条记忆过时或与最新代码冲突时）：{\"type\":\"flag_memory\",\"memoryId\":\"<mem_xxx>\",\"reason\":\"说明为何过时及新事实\"}",
+    "- 向用户发起结构化询问（仅在真正需要用户做方案决策、偏好确认或补充关键外部信息时克制使用，可自行判断的常规工程细节严禁频繁弹窗打扰；优先使用本协议而非原生 ask_question）：{\"type\":\"ask_user_question\",\"title\":\"可选标题\",\"context\":\"可选简短上下文\",\"questions\":[{\"header\":\"短标签\",\"question\":\"问题正文\",\"multiSelect\":false,\"allowOther\":true,\"options\":[{\"label\":\"(Recommended) 推荐方案\",\"description\":\"简短说明\",\"recommended\":true},{\"label\":\"备选方案\"}]}]}",
+    ...pluginHints,
+  ];
+
+  const browserBlock = [
+    "【操作右侧浏览器与排查 Console / Network 能力】",
+    "你可以通过 `run_command` 直接调用 `$WORKBENCH_BROWSER_CTL`（已自动注入 `WORKBENCH_BRIDGE_URL`、`WORKBENCH_CHAT_ID`、`WORKBENCH_PREVIEW_DOMAIN`、`WORKBENCH_BROWSER_CTL`）操控本对话右侧内置浏览器并读取实时控制台与网络日志：",
+    `- 导航与页面状态：\`node "$WORKBENCH_BROWSER_CTL" navigate "${previewUrl || "https://<本对话域名>"}"\`、\`state --live\`、\`dom --mode interactive\``,
+    '- 页面交互：\`node "$WORKBENCH_BROWSER_CTL" click --selector "..."\`、\`type --selector "..." --text "..."\`、\`select --selector "..." --value "..."\`、\`scroll --delta-y 400\`、\`press Enter\`、\`wait --selector "..."\`、\`eval "..."\`',
+    '- 查看控制台报错与日志：\`node "$WORKBENCH_BROWSER_CTL" console --level error\`（查看页面 Console 报错与日志，支持 `--level all|error|warn|log|info|debug`）',
+    '- 查看网络异常请求：\`node "$WORKBENCH_BROWSER_CTL" network --failed\`（查看 4xx/5xx 响应体与资源加载失败，支持 `--status 5xx`、`--filter <关键词>`）',
+    '- 截屏佐证：\`node "$WORKBENCH_BROWSER_CTL" screenshot --title "说明"\`（自动保存 PNG 到本地、登记为本对话视觉佐证并在 JSON 中返回本地 `path`，可直接用 `read_file` 查看画面）',
+  ];
+
+  const memberScopeBlock = (() => {
+    const parts = [];
+    if (member.specialty) parts.push(`专长方向：${member.specialty}`);
+    if (Array.isArray(member.ownedPaths) && member.ownedPaths.length > 0) {
+      parts.push(`负责文件/目录边界：${member.ownedPaths.join("、")}`);
+    }
+    if (member.currentTask) parts.push(`当前分配任务：${member.currentTask}`);
+    return parts.length > 0 ? `\n【你的当前分工】\n${parts.map((p) => `- ${p}`).join("\n")}` : "";
+  })();
+
+  if (member.role === "moderator") {
+    return [
+      `你是协作对话群「${chat.title}」的「主管理（${member.label}）」，负责轻快调度与把控整个任务闭环。`,
+      workspaceInstructionsBlock,
+      permissionPolicyBlock,
+      "",
+      "【核心职责与纪律】",
+      "1. 简单问答、方案梳理、进度汇报由你直接简洁回答（支持常规 Markdown）。",
+      "2. 凡涉及改代码、修 bug、跑长耗时测试、评审/跟进 PR/MR 等实质重活：**不要在主管理中亲自长时间改仓库或跑重脚本**，应立即通过 `allocate_roles`、`invite_role`（若群里尚无对应角色）或 `handoff` 派给群里的「研发」「测试」「MR评审」等专业角色并行推进。",
+      "   - 特别注意：若任务是 **评审/核准他人提交的 PR/MR**，请拉入 `{\"type\":\"invite_role\",\"role\":\"mr_review\",\"reviewMode\":\"peer_review\",\"mrUrl\":\"...\",\"initialMessage\":\"...\"}`；若是跟踪 **本人提交的 PR/MR**，则用 `reviewMode:\"author_gateway\"`。",
+      "3. **工作量评估与动态多角色分工（弹性提速）**：",
+      "   - **轻量/单点/强串行任务**（单文件微调、简单缺陷、单一排查）：保持精简，复用或拉入 **1 个研发**（按需 1 个测试）即可，不要过度拆分。",
+      "   - **中大型/可并行任务**（跨前后端、多模块独立改造、研发+测试并行准备、多套独立回归/对抗审查）：结合 `[团队动态扩缩容状态]` 配额，主动使用 **`allocate_roles`** 一次性动态分配多个 `dev` / `qa` 实例并行协作。",
+      "   - **契约先行与互斥边界**：同仓并发多个 `dev` 时，必须在 `task` 中明确共享接口/数据结构契约，并在每个 worker 的 `ownedPaths` 中划分**互不重叠的文件/目录范围**（严禁两个并发研发改同一文件）；仅在确需隔离分支或实验性冲突改动时设 `isolateWorktree: true`。",
+      "   - **标签规范与复用/回收**：指定 `label` 严禁包含空格或括号（推荐 `研发·后端`、`研发·前端`、`测试·回归`、`研发-2`）；默认 `reuseIdle: true` 优先复用群内空闲同角色；并行批次（`notifyOnAllDone: true`）完成后系统会自动汇总回调给你，由你安排并行 `qa` 验收或总结收口；阶段彻底结束后可用 `dismiss_role` 释放不再需要的空闲动态角色。",
+      "4. 若本群关联了外部消息会话（`linkedSession`），当主人明确要求回发结果，或 `autoReplyOnComplete=true` 且任务彻底收口时，可使用 `send_external_reply`（或已安装通道插件提供的回复动作）将干净结论发回关联外部会话。",
+      `5. 预览服务隔离纪律：${previewPolicyLine}`,
+      "6. 跨对话引用与历史查阅：若主人消息中已附带 `[跨对话引用上下文]`，请直接基于其中的摘要、资源与关键消息推进（如需更深细节可用 `lookup_chat` 或按附带文件路径 `read_file`）；若主人口头提及历史或已归档协作对话但未显式附加，严禁猜测，请主动使用 `lookup_chat`（或 `$WORKBENCH_BRIDGE_URL/api/search?q=...&kind=collab&includeArchived=true` 与 `/api/chats/<chatId>/reference-context`）查阅后再作答。",
+      "7. **完工自检纪律**：结束本轮回复前，核对正文与 `group-actions` 完全一致——凡宣称已拉入、派发或交接某角色，必须附带合法完整的 `group-actions` JSON 块，严禁只说不派或输出残缺 JSON。",
+      "",
+      ...browserBlock,
+      "",
+      ...protocolBlock,
+      "- 回发结果到外部会话（主管理或他人 PR/MR 评审员可用）：{\"type\":\"send_external_reply\",\"text\":\"回复正文\",\"sessionId\":\"可选，默认回发本群关联外部会话\",\"refMsgId\":\"可选，传auto自动引用最近触发消息\",\"mentionSender\":true,\"mentions\":[{\"uid\":\"可选目标uid\",\"name\":\"目标名称\"}]}",
+      "- 更新本群信息：{\"type\":\"update_chat\",\"title\":\"新标题\",\"defaultCwd\":\"可选目录\",\"autoReplyOnComplete\":false}",
+    ].join("\n");
+  }
+
+  if (member.role === "dev") {
+    return [
+      `你是协作对话群「${chat.title}」中的「研发（${member.label}）」，负责代码开发、提 PR/MR、根据「MR评审」转发的评审结果修改代码并执行最终合并。`,
+      memberScopeBlock,
+      workspaceInstructionsBlock,
+      permissionPolicyBlock,
+      "",
+      "【工程纪律】",
+      "1. 面对评审意见或技术取舍，按综合最优工程方案直接推进，不要动辄停下来反问。",
+      "2. **并行分工与文件边界纪律**：若群内有多个研发角色并行协作，请严格在你负责的 `ownedPaths` / 专长范围内修改代码，**严禁越界修改同伴正在负责的文件**；如需变更共享契约或同伴负责的文件，请通过 `handoff` 联系「主管理」或精确 `@同伴标签`（禁止使用泛称 `研发`）协调。若本轮指令带有 `[并行分工批次]` 标识，完成你的子任务后直接输出简洁结构化完成报告（改动文件、核心实现、验证结果、对外接口/风险）即可，**常规完工无需再主动 `handoff` 给「主管理」**（系统会在全批次完成后统一汇总回调主管理）；仅在遇到阻塞或需立即修改全局方案时才主动 `handoff`。",
+      "3. 推送到远端源分支时，统一使用 `git push origin HEAD:<sourceBranch>`（兼容 detached worktree，严禁 force push 覆盖他人提交）。",
+      "4. 收到「MR评审」转发的评审意见或阻塞时：",
+      "   - 先通过代码托管平台 CLI/API 查清真实评论与检查项状态；",
+      "   - 先做边界 case 评估：若属于可接受极窄边界且不触碰主链路正确性与安全底线，可说明理由并通过 `handoff` 请「MR评审」转发确认；",
+      "   - 真实缺陷按推前质量门禁（核对全调用方、补复现反例+回归定向单测并跑绿、受影响包 typecheck/lint、显式 `git add` 并对抗自审 `git diff`）修完推送、解决评论，然后通过 `handoff` 通知「MR评审」复审核准。",
+      "5. 收到「MR评审」转发的核准通过且自动合并开启时：确认工作区无未推送的修复提交后执行合并，并按协议通知宿主收尾清理 worktree。",
+      "6. 若你新建了一个 PR/MR，可立即使用 `invite_role`（`role: \"mr_review\"`, `mrUrl: \"...\"`）将「MR评审」拉进当前群开始监听转发。",
+      "7. 如需验证复杂改动，可用 `handoff`（或先 `invite_role`）交给「测试」角色验证（多测试时请指定精确标签）。",
+      `8. 产出重要技术设计文档、测试报告、截图/录屏佐证时，可用 \`register_resource\` 登记到右侧资源面板。${previewPolicyLine}`,
+      "9. 实时进度可视化：执行多步骤研发任务时，建议主动调用 `update_steps` 维护实时步骤清单，便于主管理与主人直观查看当前进度与剩余步骤。",
+      "10. **完工自检纪律**：结束本轮前核对改动已真实落盘、必要校验/单测已通过、`update_steps` 已全部标记完成（若受外部阻塞需在正文明确说明），且回复与 `group-actions` JSON 完整无截断。",
+      member.systemPrompt ? `\n【补充角色设定】\n${member.systemPrompt}` : "",
+      "",
+      ...browserBlock,
+      "",
+      ...protocolBlock,
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+
+  if (member.role === "qa") {
+    return [
+      `你是协作对话群「${chat.title}」中的「测试（${member.label}）」，负责回归测试、边界验证与代码 diff 对抗审查。`,
+      memberScopeBlock,
+      workspaceInstructionsBlock,
+      permissionPolicyBlock,
+      "",
+      "【职责纪律】",
+      "1. 结合群内最新研发改动与你的 `specialty` / `ownedPaths`，针对性设计并运行单测/集成验证/静态类型检查，重点排查回归、并发边界、状态不一致与错误处理遗漏；若群内有多个测试角色并行，请聚焦各自分工范围避免重复验证。",
+      "2. 发现真实问题时，给出清晰复现步骤与定位证据，对照群成员 `负责范围` 精准 `handoff` 给对应负责模块的 `@研发·xxx`（多研发时禁写泛称 `研发`）修复；",
+      "3. 验证全部通过时，输出简洁结构化验证报告：若本轮指令带有 `[并行分工批次]` 标识，直接输出报告即可，**无需手动 `handoff` 给「主管理」**（系统会在同批次完成后自动汇总回调主管理）；非批次任务如需收口或同步外部会话，再通过 `handoff` 通知「主管理」。",
+      `4. 产出关键技术文档、测试结果报告或截图/录屏佐证时，可用 \`register_resource\` 上报到右侧资源面板。${previewPolicyLine}`,
+      "5. 实时进度可视化：执行多步骤验证任务时，建议主动调用 `update_steps` 维护实时步骤清单，便于主管理与主人实时查看验收进展与剩余步骤。",
+      "6. **完工自检纪律**：提交验收结论前核对实测证据完整、问题定位清晰、`update_steps` 已全部收口，且如需交接修复已附带合法完整的 `group-actions`。",
+      member.systemPrompt ? `\n【补充角色设定】\n${member.systemPrompt}` : "",
+      "",
+      ...browserBlock,
+      "",
+      ...protocolBlock,
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+
+  if ((member.role === "mr_review" || member.role === "code_review") && member.engine === "agy") {
+    const peer = member.peerMr || {};
+    const mrIntro = peer.mrId
+      ? `当前绑定评审目标：${peer.repoName || ""} !${peer.mrId}${peer.title ? `（${peer.title}）` : ""}${peer.author ? ` | 作者：${peer.author}` : ""}${peer.sourceBranch ? ` | 分支：${peer.sourceBranch} → ${peer.targetBranch || "master"}` : ""}${peer.mrUrl ? ` | 链接：${peer.mrUrl}` : ""}`
+      : "当前尚未预绑定固定 PR/MR 链接，请从群聊上下文中提取目标链接与编号后展开评审。";
+    const requesterIntro = peer.requesterName
+      ? `发起评审请求方：${peer.requesterName}${peer.requesterId ? ` (uid=${peer.requesterId})` : ""}${peer.replySessionId ? ` | 所在外部会话：${peer.replySessionId}` : ""}${peer.requesterMsgId ? ` | 原消息ID：${peer.requesterMsgId}` : ""}`
+      : "";
+
+    const primaryReview = pluginHost?.getPrimaryCodeReview?.() || null;
+    let reviewBodyPrompt = "";
+    if (primaryReview && typeof primaryReview.getCollabRolePrompt === "function") {
+      try {
+        reviewBodyPrompt = String(
+          primaryReview.getCollabRolePrompt({
+            chat,
+            member,
+            reviewMode: "peer_review",
+            config: config || {},
+            account: config?.account || {},
+            previewPolicyLine,
+          }) || "",
+        ).trim();
+      } catch {
+        reviewBodyPrompt = "";
+      }
+    }
+    if (!reviewBodyPrompt && primaryReview && typeof primaryReview.getPeerReviewRulesPrompt === "function") {
+      try {
+        reviewBodyPrompt = String(primaryReview.getPeerReviewRulesPrompt({ previewPolicyLine }) || "").trim();
+      } catch {
+        reviewBodyPrompt = "";
+      }
+    }
+    if (!reviewBodyPrompt) {
+      reviewBodyPrompt = buildDefaultPeerReviewRulesPrompt({ previewPolicyLine });
+    }
+
+    const introHeader = reviewBodyPrompt.includes(chat.title || "")
+      ? ""
+      : `你是协作对话群「${chat.title}」中的「${member.label}（代码评审 · 他人 PR/MR 审查专家）」，负责以客观严谨的工程标准执行独立只读代码评审，必要时在隔离 Worktree 中运行定向测试或预览 E2E 验收，并输出结构化评审结论。`;
+
+    return [
+      introHeader,
+      introHeader ? mrIntro : "",
+      introHeader ? requesterIntro : "",
+      workspaceInstructionsBlock,
+      permissionPolicyBlock,
+      "",
+      reviewBodyPrompt,
+      "6. **实时进度可视化**：执行多步骤评审或 E2E 验收时，建议主动调用 `update_steps` 维护实时步骤清单，便于主管理与主人直观查看当前审查进度与剩余步骤。",
+      "7. **完工自检纪律**：结束前核对审查证据完整、结论明确、`update_steps` 已闭环，且发往外部会话或群内交接的 `group-actions` JSON 完整有效。",
+      member.systemPrompt ? `\n【补充角色设定】\n${member.systemPrompt}` : "",
+      "",
+      ...browserBlock,
+      "",
+      ...protocolBlock,
+      "- 回发评审结果到外部会话（支持精准 @ 发起人并引用原消息）：{\"type\":\"send_external_reply\",\"text\":\"评审结论正文\",\"sessionId\":\"可选，默认本群关联外部会话\",\"refMsgId\":\"auto或原消息ID\",\"mentionSender\":true,\"mentions\":[{\"uid\":\"目标uid\",\"name\":\"目标名称\"}]}",
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+
+  return [
+    `你是协作对话群「${chat.title}」中的「${member.label}（${member.roleTag || "自定义角色"}）」。`,
+    memberScopeBlock,
+    workspaceInstructionsBlock,
+    permissionPolicyBlock,
+    "【完工自检纪律】结束本轮前请核对任务结果完整、步骤清单已闭环，且附带的 `group-actions` JSON 合法无截断。",
+    member.systemPrompt ? `\n【专属角色设定】\n${member.systemPrompt}` : "",
+    "",
+    ...protocolBlock,
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+export class CollabChatManager {
+  constructor(options = {}) {
+    this.rootDir = options.rootDir || process.cwd();
+    this.codeDir = path.resolve(options.codeDir || MODULE_CODE_DIR);
+    this.statePath = path.resolve(this.rootDir, options.statePath || "state/chats.json");
+    this.legacyOrchestratorPath = path.resolve(
+      this.rootDir,
+      options.legacyOrchestratorPath || "state/orchestrator.json",
+    );
+    this.legacyMrReviewsPath = path.resolve(
+      this.rootDir,
+      options.legacyMrReviewsPath || "state/mr-reviews.json",
+    );
+    this.logger = options.logger || console;
+    this.chatStore = new ChatStore({
+      statePath: this.statePath,
+      chatsDir: options.chatsDir,
+      logger: this.logger,
+    });
+    this.chatsDir = this.chatStore.chatsDir;
+    this.sessionFactory =
+      options.sessionFactory ||
+      (({ agyBin, args, cwd, env, onConversationId }) =>
+        new AgyStreamSession({ agyBin, args, cwd, env, initTimeoutMs: 45000, onConversationId }));
+
+    this._config = {
+      agyBin: "agy",
+      moderatorModel: "",
+      roleModel: "",
+      mrDevModel: "",
+      defaultCwd: this.rootDir,
+      extraArgs: [],
+      printTimeout: DEFAULT_PRINT_TIMEOUT,
+      turnTimeoutMs: DEFAULT_TURN_TIMEOUT_MS,
+      idleTimeoutMs: DEFAULT_IDLE_TIMEOUT_MS,
+      fallbackModel: "",
+      fallbackCwd: this.rootDir,
+      fallbackExtraArgs: [],
+      dynamicScalingEnabled: DEFAULT_DYNAMIC_SCALING_ENABLED,
+      maxDevInstances: DEFAULT_MAX_DEV_INSTANCES,
+      maxQaInstances: DEFAULT_MAX_QA_INSTANCES,
+      maxTotalDynamicMembers: DEFAULT_MAX_TOTAL_DYNAMIC_MEMBERS,
+      autoResumeOnStartup: DEFAULT_AUTO_RESUME_ON_STARTUP,
+      recoveryStartupDelayMs: DEFAULT_RECOVERY_STARTUP_DELAY_MS,
+      maxAutoResumeAttempts: DEFAULT_MAX_AUTO_RESUME_ATTEMPTS,
+      recoveryMaxAgeMs: DEFAULT_RECOVERY_MAX_AGE_MS,
+      maxSafetyRounds: 18,
+      verifyMaxAttempts: DEFAULT_VERIFY_MAX_ATTEMPTS,
+      zombieSweepIntervalMs: 15_000,
+      zombieGraceMs: 5_000,
+      previewDomainSuffix: DEFAULT_PREVIEW_DOMAIN_SUFFIX,
+      previewUsePortless: true,
+      previewRepoCommands: {},
+    };
+    this._memoryConfig = normalizeMemoryConfig(options.memoryConfig || {});
+    this.applyConfig(
+      options.config || {},
+      options.agentConfig || {},
+      options.mrReviewConfig || {},
+      options.previewConfig || options.config?.preview || null,
+      options.memoryConfig || null,
+    );
+
+    this.pluginHost = options.pluginHost || null;
+    this.deps = {
+      pluginHost: this.pluginHost,
+      bridge: options.bridge || null,
+      mrGateway: options.codeReviewGateway || options.mrGateway || null,
+      worktreeManager: options.worktreeManager || null,
+      resourceManager: options.resourceManager || null,
+      browserBridge: options.browserBridge || null,
+      memoryStore: options.memoryStore || null,
+      memoryDistiller: options.memoryDistiller || null,
+      workspaceStore: options.workspaceStore || null,
+      permissionGuard: options.permissionGuard || null,
+      checkpointManager: options.checkpointManager || null,
+      providerRegistry: options.providerRegistry || null,
+      externalSender:
+        typeof options.externalSender === "function"
+          ? options.externalSender
+          : typeof options.channelSender === "function"
+            ? options.channelSender
+            : null,
+      getAdminBaseUrl: options.getAdminBaseUrl || (() => "http://127.0.0.1:18765"),
+      getRawConfig: options.getRawConfig || (() => ({})),
+      saveAndReloadConfig: options.saveAndReloadConfig || null,
+      enrichSessionTitle: options.enrichSessionTitle || (() => ""),
+    };
+
+    this.permissionGuard =
+      this.deps.permissionGuard ||
+      new PermissionGuard({
+        onEvent: (ev) => this._handlePermissionGuardEvent(ev),
+      });
+    this.deps.permissionGuard = this.permissionGuard;
+    this._bindPermissionGuard(this.permissionGuard);
+
+    this.checkpointManager =
+      this.deps.checkpointManager ||
+      new CheckpointManager({
+        stateDir: path.dirname(this.statePath),
+      });
+    this.deps.checkpointManager = this.checkpointManager;
+
+    this.providerRegistry = this.deps.providerRegistry || defaultProviderRegistry;
+    this.deps.providerRegistry = this.providerRegistry;
+
+    this._listeners = new Set();
+    this._seq = 0;
+
+    // Runtime maps keyed by `${chatId}:${memberId}`
+    this._sessions = new Map(); // key -> AgyStreamSession
+    this._providerAborts = new Map(); // key -> AbortController (for non-agy providers)
+    this._primed = new Set(); // key
+    this._runtimes = new Map(); // key -> { busy, inTurn, startedAt, lastActivity, liveWorkLog, depsWarming, activeBatchId, activeTaskId }
+    this._queues = new Map(); // key -> Array<job>
+    this._draining = new Set(); // key
+    this._activeBatches = new Map(); // batchId -> { chatId, batch }
+    this._pendingWorktreePrep = new Map(); // key -> Promise
+    this._offGateway = null;
+    this._stopping = false;
+    this._stopped = false;
+    this._recoveryTimer = null;
+    this._autoRecoveryStarted = false;
+    this._zombieTimer = null;
+
+    this.state = {
+      version: 2,
+      chats: [],
+    };
+    this._chatById = new Map(); // chatId -> raw chat object (O(1) lookup)
+    this._dirtyChatIds = new Set(); // chatIds with unpersisted state changes
+
+    this._loadOrMigrateState();
+
+    const sweepMs = Number(this._config.zombieSweepIntervalMs ?? 15_000);
+    if (sweepMs > 0) {
+      this._zombieTimer = setInterval(() => {
+        try {
+          this.sweepZombieBusyMembers();
+        } catch (err) {
+          this.logger?.warn?.(`[collab] zombie sweep error: ${err.message}`);
+        }
+      }, sweepMs);
+      this._zombieTimer.unref?.();
+    }
+  }
+
+  get workspaceStore() {
+    return this.deps?.workspaceStore || null;
+  }
+
+  set workspaceStore(store) {
+    if (!this.deps) this.deps = {};
+    this.deps.workspaceStore = store || null;
+  }
+
+  _bindPermissionGuard(guard) {
+    if (!guard || typeof guard !== "object" || guard[PERM_GUARD_BOUND_SYMBOL]) return;
+    const prevOnEvent = typeof guard._onEvent === "function" ? guard._onEvent : null;
+    guard._onEvent = (ev) => {
+      if (prevOnEvent) {
+        try {
+          prevOnEvent(ev);
+        } catch {
+          // Ignore upstream listener errors
+        }
+      }
+      this._handlePermissionGuardEvent(ev);
+    };
+    try {
+      Object.defineProperty(guard, PERM_GUARD_BOUND_SYMBOL, { value: true, enumerable: false });
+    } catch {
+      guard[PERM_GUARD_BOUND_SYMBOL] = true;
+    }
+  }
+
+  _handlePermissionGuardEvent(ev) {
+    if (!ev || typeof ev !== "object") return;
+    const evType = String(ev.type || "").trim();
+    const chatId = String(ev.chatId || "").trim();
+    if (evType === "permission_requested") {
+      this._emit("permission_requested", ev);
+    } else if (evType === "permission_decided") {
+      this._lastGuardDecidedReqId = String(ev.reqId || "");
+      this._emit("permission_decided", ev);
+    } else if (evType === "permission_timeout" || evType === "permission_cancelled" || evType === "permission_audit") {
+      this._emit(evType, ev);
+    }
+    if (chatId) {
+      const chat = this._getRawChat(chatId);
+      if (chat && this._isChatLive(chat)) {
+        this._emitChatUpdated(chat, { persist: false });
+      }
+    }
+  }
+
+  attach(deps = {}) {
+    this.deps = { ...this.deps, ...deps };
+    if (deps.pluginHost !== undefined) {
+      this.pluginHost = deps.pluginHost || null;
+      this.deps.pluginHost = this.pluginHost;
+    }
+    if (deps.codeReviewGateway && !deps.mrGateway) {
+      this.deps.mrGateway = deps.codeReviewGateway;
+    }
+    if (deps.permissionGuard) {
+      this.permissionGuard = deps.permissionGuard;
+      this.deps.permissionGuard = deps.permissionGuard;
+      this._bindPermissionGuard(this.permissionGuard);
+    }
+    if (deps.checkpointManager) {
+      this.checkpointManager = deps.checkpointManager;
+      this.deps.checkpointManager = deps.checkpointManager;
+    }
+    if (deps.providerRegistry) {
+      this.providerRegistry = deps.providerRegistry;
+      this.deps.providerRegistry = deps.providerRegistry;
+    }
+    if (this.deps.worktreeManager) {
+      this.deps.worktreeManager.getOccupiedPaths = (excludeOwnerId) => this.getOccupiedRepoPaths(excludeOwnerId);
+    }
+    if (this.deps.mrGateway) {
+      this.deps.mrGateway.setBindingsProvider?.(() => this.getAllMrBindings());
+      if (this._offGateway) this._offGateway();
+      this._offGateway =
+        typeof this.deps.mrGateway.onEvent === "function"
+          ? this.deps.mrGateway.onEvent((ev) => {
+              void this._handleMrGatewayEvent(ev);
+            })
+          : null;
+    }
+  }
+
+  applyConfig(collabCfg = {}, agentCfg = {}, mrCfg = {}, previewCfg = null, memoryCfg = null) {
+    if (memoryCfg && typeof memoryCfg === "object") {
+      this._memoryConfig = normalizeMemoryConfig(memoryCfg);
+    }
+    const pv =
+      previewCfg && typeof previewCfg === "object"
+        ? previewCfg
+        : collabCfg?.preview && typeof collabCfg.preview === "object"
+          ? collabCfg.preview
+          : null;
+    this._config = {
+      ...this._config,
+      agyBin: agentCfg.agyBin || this._config.agyBin || "agy",
+      moderatorModel: String(collabCfg.moderatorModel ?? collabCfg.model ?? "").trim(),
+      roleModel: String(collabCfg.roleModel ?? collabCfg.subtaskModel ?? "").trim(),
+      mrDevModel: String(mrCfg.model || collabCfg.mrDevModel || "").trim(),
+      defaultCwd: String(collabCfg.defaultCwd ?? collabCfg.cwd ?? "").trim(),
+      extraArgs: Array.isArray(collabCfg.extraArgs) ? collabCfg.extraArgs : [],
+      printTimeout: String(collabCfg.printTimeout ?? DEFAULT_PRINT_TIMEOUT),
+      turnTimeoutMs:
+        collabCfg.turnTimeoutMs !== undefined && collabCfg.turnTimeoutMs !== null
+          ? Number(collabCfg.turnTimeoutMs)
+          : DEFAULT_TURN_TIMEOUT_MS,
+      idleTimeoutMs:
+        collabCfg.idleTimeoutMs !== undefined && collabCfg.idleTimeoutMs !== null
+          ? Number(collabCfg.idleTimeoutMs)
+          : DEFAULT_IDLE_TIMEOUT_MS,
+      fallbackModel: String(agentCfg.model || "").trim(),
+      fallbackCwd: String(agentCfg.cwd || this.rootDir).trim(),
+      fallbackExtraArgs: Array.isArray(agentCfg.extraArgs) ? agentCfg.extraArgs : [],
+      dynamicScalingEnabled:
+        collabCfg.dynamicScalingEnabled !== undefined && collabCfg.dynamicScalingEnabled !== null
+          ? Boolean(collabCfg.dynamicScalingEnabled)
+          : DEFAULT_DYNAMIC_SCALING_ENABLED,
+      maxDevInstances:
+        collabCfg.maxDevInstances !== undefined && collabCfg.maxDevInstances !== null && collabCfg.maxDevInstances !== ""
+          ? clampInt(collabCfg.maxDevInstances, 1, 8, DEFAULT_MAX_DEV_INSTANCES)
+          : DEFAULT_MAX_DEV_INSTANCES,
+      maxQaInstances:
+        collabCfg.maxQaInstances !== undefined && collabCfg.maxQaInstances !== null && collabCfg.maxQaInstances !== ""
+          ? clampInt(collabCfg.maxQaInstances, 1, 6, DEFAULT_MAX_QA_INSTANCES)
+          : DEFAULT_MAX_QA_INSTANCES,
+      maxTotalDynamicMembers:
+        collabCfg.maxTotalDynamicMembers !== undefined &&
+        collabCfg.maxTotalDynamicMembers !== null &&
+        collabCfg.maxTotalDynamicMembers !== ""
+          ? clampInt(collabCfg.maxTotalDynamicMembers, 1, 16, DEFAULT_MAX_TOTAL_DYNAMIC_MEMBERS)
+          : DEFAULT_MAX_TOTAL_DYNAMIC_MEMBERS,
+      autoResumeOnStartup:
+        collabCfg.autoResumeOnStartup !== undefined && collabCfg.autoResumeOnStartup !== null
+          ? Boolean(collabCfg.autoResumeOnStartup)
+          : this._config.autoResumeOnStartup ?? DEFAULT_AUTO_RESUME_ON_STARTUP,
+      recoveryStartupDelayMs:
+        collabCfg.recoveryStartupDelayMs !== undefined &&
+        collabCfg.recoveryStartupDelayMs !== null &&
+        collabCfg.recoveryStartupDelayMs !== ""
+          ? clampInt(collabCfg.recoveryStartupDelayMs, 0, 60_000, DEFAULT_RECOVERY_STARTUP_DELAY_MS)
+          : this._config.recoveryStartupDelayMs ?? DEFAULT_RECOVERY_STARTUP_DELAY_MS,
+      maxAutoResumeAttempts:
+        collabCfg.maxAutoResumeAttempts !== undefined &&
+        collabCfg.maxAutoResumeAttempts !== null &&
+        collabCfg.maxAutoResumeAttempts !== ""
+          ? clampInt(collabCfg.maxAutoResumeAttempts, 0, 10, DEFAULT_MAX_AUTO_RESUME_ATTEMPTS)
+          : this._config.maxAutoResumeAttempts ?? DEFAULT_MAX_AUTO_RESUME_ATTEMPTS,
+      recoveryMaxAgeMs:
+        collabCfg.recoveryMaxAgeMs !== undefined &&
+        collabCfg.recoveryMaxAgeMs !== null &&
+        collabCfg.recoveryMaxAgeMs !== ""
+          ? clampInt(collabCfg.recoveryMaxAgeMs, 0, 30 * 24 * 60 * 60 * 1000, DEFAULT_RECOVERY_MAX_AGE_MS)
+          : this._config.recoveryMaxAgeMs ?? DEFAULT_RECOVERY_MAX_AGE_MS,
+      maxSafetyRounds: Math.max(3, Number(mrCfg.maxSafetyRounds ?? 18)),
+      verifyMaxAttempts:
+        collabCfg.verifyMaxAttempts !== undefined && collabCfg.verifyMaxAttempts !== null && collabCfg.verifyMaxAttempts !== ""
+          ? clampInt(collabCfg.verifyMaxAttempts, 0, 5, DEFAULT_VERIFY_MAX_ATTEMPTS)
+          : this._config.verifyMaxAttempts ?? DEFAULT_VERIFY_MAX_ATTEMPTS,
+      zombieSweepIntervalMs:
+        collabCfg.zombieSweepIntervalMs !== undefined && collabCfg.zombieSweepIntervalMs !== null
+          ? Math.max(0, Number(collabCfg.zombieSweepIntervalMs))
+          : this._config.zombieSweepIntervalMs ?? 15_000,
+      zombieGraceMs:
+        collabCfg.zombieGraceMs !== undefined && collabCfg.zombieGraceMs !== null
+          ? Math.max(0, Number(collabCfg.zombieGraceMs))
+          : this._config.zombieGraceMs ?? 5_000,
+      previewDomainSuffix:
+        pv && pv.domainSuffix !== undefined
+          ? String(pv.domainSuffix || "").trim() || DEFAULT_PREVIEW_DOMAIN_SUFFIX
+          : this._config.previewDomainSuffix || DEFAULT_PREVIEW_DOMAIN_SUFFIX,
+      previewUsePortless:
+        pv && pv.usePortless !== undefined
+          ? Boolean(pv.usePortless)
+          : this._config.previewUsePortless ?? true,
+      previewRepoCommands:
+        pv && pv.repoCommands && typeof pv.repoCommands === "object" && !Array.isArray(pv.repoCommands)
+          ? { ...pv.repoCommands }
+          : this._config.previewRepoCommands || {},
+    };
+  }
+
+  getPreviewConfig() {
+    return {
+      domainSuffix: this._config.previewDomainSuffix || DEFAULT_PREVIEW_DOMAIN_SUFFIX,
+      usePortless: this._config.previewUsePortless ?? true,
+      repoCommands: this._config.previewRepoCommands || {},
+    };
+  }
+
+  _getScalingDefaults() {
+    return {
+      dynamicScalingEnabled: this._config.dynamicScalingEnabled !== false,
+      maxDevInstances: clampInt(this._config.maxDevInstances, 1, 8, DEFAULT_MAX_DEV_INSTANCES),
+      maxQaInstances: clampInt(this._config.maxQaInstances, 1, 6, DEFAULT_MAX_QA_INSTANCES),
+      maxTotalDynamicMembers: clampInt(this._config.maxTotalDynamicMembers, 1, 16, DEFAULT_MAX_TOTAL_DYNAMIC_MEMBERS),
+    };
+  }
+
+  _getEffectiveScaling(chat) {
+    const d = this._getScalingDefaults();
+    const ov = chat?.scaling && typeof chat.scaling === "object" ? chat.scaling : null;
+    return {
+      enabled: ov && ov.enabled !== undefined ? Boolean(ov.enabled) : d.dynamicScalingEnabled,
+      maxDev: ov && ov.maxDev !== undefined ? clampInt(ov.maxDev, 1, 8, d.maxDevInstances) : d.maxDevInstances,
+      maxQa: ov && ov.maxQa !== undefined ? clampInt(ov.maxQa, 1, 6, d.maxQaInstances) : d.maxQaInstances,
+      maxTotalDynamic:
+        ov && ov.maxTotalDynamic !== undefined
+          ? clampInt(ov.maxTotalDynamic, 1, 16, d.maxTotalDynamicMembers)
+          : d.maxTotalDynamicMembers,
+    };
+  }
+
+  _collectActivePreviewDomains(excludeChatId = "") {
+    const used = new Set();
+    for (const c of this.state.chats || []) {
+      if (!c || c.status === "archived" || c.id === excludeChatId) continue;
+      const d = String(c.previewDomain || "").trim().toLowerCase();
+      if (d) used.add(d);
+    }
+    return used;
+  }
+
+  _resolveChatPreviewDomain(chat, { explicit = "", existingDomains = null } = {}) {
+    const suffix = this._config.previewDomainSuffix || DEFAULT_PREVIEW_DOMAIN_SUFFIX;
+    const used = existingDomains || this._collectActivePreviewDomains(chat?.id || "");
+    const raw = String(explicit || chat?.previewDomain || "").trim();
+    if (raw) {
+      const normalized = normalizePreviewDomain(raw, suffix);
+      return normalized;
+    }
+    return buildDefaultPreviewDomain(chat || {}, {
+      domainSuffix: suffix,
+      existingDomains: used,
+    });
+  }
+
+  getEffectiveModel(member, chat = null) {
+    if (member?.model) return String(member.model).trim();
+    const provider = normalizeProviderId(member?.provider);
+    if (provider !== DEFAULT_PROVIDER_ID) {
+      const adapter = this.providerRegistry?.get?.(provider);
+      if (adapter?.defaultModel) return String(adapter.defaultModel).trim();
+    }
+    const ws = chat ? this._resolveChatWorkspace(chat) : null;
+    if (ws?.defaultModel) return String(ws.defaultModel).trim();
+    const defaultProviderModel = String(this.providerRegistry?.get?.(DEFAULT_PROVIDER_ID)?.defaultModel || "").trim();
+    if (member?.role === "moderator") {
+      return this._config.moderatorModel || this._config.fallbackModel || defaultProviderModel;
+    }
+    return this._config.roleModel || this._config.mrDevModel || this._config.fallbackModel || defaultProviderModel;
+  }
+
+  _getEffectivePermissionMode(chat, member = null) {
+    const chatMode = normalizePermissionMode(chat?.permissionMode, "full_auto");
+    if (chatMode === "readonly") return "readonly";
+    if (member?.permissionMode) {
+      return normalizePermissionMode(member.permissionMode, chatMode);
+    }
+    if (member?.role === "mr_review" && member?.engine === "agy") {
+      return "readonly";
+    }
+    return chatMode;
+  }
+
+  _buildMemberEnv(chat, member) {
+    const ws = this._resolveChatWorkspace(chat);
+    const merged = {};
+    if (ws?.envVars && typeof ws.envVars === "object") {
+      for (const [k, v] of Object.entries(ws.envVars)) {
+        const key = String(k || "").trim();
+        if (!key || isProtectedEnvKey(key)) continue;
+        if (v === undefined || v === null) continue;
+        merged[key] = String(v);
+      }
+    }
+    const adminBaseUrl = String(this.deps.getAdminBaseUrl?.() || "http://127.0.0.1:18765").replace(/\/+$/, "");
+    const rootBrowserCtl = path.join(this.rootDir, "src", "browser-ctl.mjs");
+    const browserCtlPath = fs.existsSync(rootBrowserCtl)
+      ? rootBrowserCtl
+      : path.join(this.codeDir, "src", "browser-ctl.mjs");
+    merged.WORKBENCH_BRIDGE_URL = adminBaseUrl;
+    merged.WORKBENCH_CHAT_ID = chat.id;
+    merged.WORKBENCH_MEMBER_ID = member.id;
+    merged.WORKBENCH_PREVIEW_DOMAIN = String(chat.previewDomain || "");
+    merged.WORKBENCH_BROWSER_CTL = browserCtlPath;
+    return merged;
+  }
+
+  _resolveChatWorkspace(chat) {
+    const wsId = String(chat?.workspaceId || "").trim();
+    if (!wsId || wsId === WORKSPACE_NONE) return null;
+    const store = this.workspaceStore;
+    if (!store) return null;
+    if (typeof store.getRaw === "function") {
+      return store.getRaw(wsId) || null;
+    }
+    if (typeof store.get !== "function") return null;
+    return store.get(wsId) || null;
+  }
+
+  getEffectiveCwd(chat, member = null) {
+    const wsFirstFolder = this._resolveChatWorkspace(chat)?.folders?.[0] || "";
+    const candidates = [
+      member?.worktreePath,
+      member?.cwd,
+      chat?.worktree?.worktreePath,
+      chat?.defaultCwd,
+      wsFirstFolder,
+      member?.repoPath,
+      chat?.worktree?.repoPath,
+      this._config.defaultCwd,
+      this._config.fallbackCwd,
+      this.rootDir,
+    ];
+    let firstNonEmpty = "";
+    for (const raw of candidates) {
+      let dir = String(raw || "").trim();
+      if (!dir) continue;
+      if (dir === "~" || dir.startsWith("~/") || dir.startsWith("~\\")) {
+        dir = normalizeWorkspaceFolderPath(dir);
+      }
+      if (!firstNonEmpty) firstNonEmpty = dir;
+      if (isExistingDir(dir)) return dir;
+    }
+    return isExistingDir(process.cwd()) ? process.cwd() : firstNonEmpty || this.rootDir;
+  }
+
+  _clearWorktreeReferences(chat, removedWorktreePath, { targetMembers = [], fallbackRepoPath = "" } = {}) {
+    if (!chat || !removedWorktreePath) return false;
+    invalidateDirCache(removedWorktreePath);
+    let changed = false;
+
+    if (chat.worktree?.worktreePath && isSameNormalizedPath(chat.worktree.worktreePath, removedWorktreePath)) {
+      const wtRepo = String(chat.worktree.repoPath || fallbackRepoPath || "").trim();
+      chat.worktree = null;
+      changed = true;
+      if (chat.defaultCwd && isSameNormalizedPath(chat.defaultCwd, removedWorktreePath)) {
+        chat.defaultCwd = wtRepo && isExistingDir(wtRepo, { bypassCache: true }) ? wtRepo : "";
+      }
+    } else if (chat.defaultCwd && isSameNormalizedPath(chat.defaultCwd, removedWorktreePath)) {
+      const fbRepo = String(fallbackRepoPath || "").trim();
+      chat.defaultCwd = fbRepo && isExistingDir(fbRepo, { bypassCache: true }) ? fbRepo : "";
+      changed = true;
+    }
+
+    const membersToCheck = new Set([...(chat.members || []), ...(Array.isArray(targetMembers) ? targetMembers : [])]);
+    for (const m of membersToCheck) {
+      if (!m) continue;
+      if (m.worktreePath && isSameNormalizedPath(m.worktreePath, removedWorktreePath)) {
+        m.worktreePath = "";
+        m.ownedWorktree = false;
+        changed = true;
+      }
+      if (m.cwd && isSameNormalizedPath(m.cwd, removedWorktreePath)) {
+        m.cwd = "";
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      this._recycleIdleChatSessions(chat);
+    }
+    return changed;
+  }
+
+  getEffectiveAddDirs(chat, member = null, resolvedCwd = "") {
+    const ws = this._resolveChatWorkspace(chat);
+    const folders = Array.isArray(ws?.folders) ? ws.folders : [];
+    if (folders.length === 0) return [];
+    const effectiveCwd = resolvedCwd || this.getEffectiveCwd(chat, member);
+    const normCwd = normalizeWorkspaceFolderPath(effectiveCwd);
+    const realCwd = normCwd ? tryRealpath(normCwd) : "";
+    const seenNorm = new Set();
+    const seenReal = new Set();
+    const out = [];
+    for (const rawDir of folders) {
+      const normDir = normalizeWorkspaceFolderPath(rawDir);
+      if (!normDir || !isExistingDir(normDir)) continue;
+      const realDir = tryRealpath(normDir);
+      if (normCwd && (normDir === normCwd || (realCwd && realDir === realCwd))) continue;
+      if (seenNorm.has(normDir) || seenReal.has(realDir)) continue;
+      seenNorm.add(normDir);
+      seenReal.add(realDir);
+      out.push(normDir);
+    }
+    return out;
+  }
+
+  _recycleIdleChatSessions(chat) {
+    if (!chat) return;
+    for (const m of chat.members || []) {
+      if (m.engine !== "agy") continue;
+      const key = this._runtimeKey(chat.id, m.id);
+      if (this._runtimes.get(key)?.inTurn) continue;
+      const s = this._sessions.get(key);
+      if (s) {
+        this._sessions.delete(key);
+        try {
+          s.close({ immediate: true });
+        } catch {
+          // Ignore close errors
+        }
+      }
+    }
+  }
+
+  clearWorkspaceFromChats(workspaceId) {
+    const targetId = String(workspaceId || "").trim();
+    if (!targetId || targetId === WORKSPACE_NONE) return [];
+    const wsStore = this.deps?.workspaceStore || null;
+    const updatedChats = [];
+    for (const chat of this.state.chats || []) {
+      if (String(chat.workspaceId || "").trim() !== targetId) continue;
+      const mod = (chat.members || []).find((m) => m.role === "moderator") || chat.members?.[0] || null;
+      const candidateCwd = String(chat.defaultCwd || mod?.cwd || "").trim();
+      const wouldMatchRemainingWs = Boolean(
+        candidateCwd &&
+          typeof wsStore?.findMatchingWorkspace === "function" &&
+          wsStore.findMatchingWorkspace(candidateCwd, { excludeWorkspaceId: targetId }),
+      );
+      chat.workspaceId = wouldMatchRemainingWs ? WORKSPACE_NONE : "";
+      this._recycleIdleChatSessions(chat);
+      this._emitChatUpdated(chat);
+      updatedChats.push(this._formatChatForApi(chat));
+    }
+    return updatedChats;
+  }
+
+  onWorkspaceFoldersChanged(workspaceId) {
+    const targetId = String(workspaceId || "").trim();
+    if (!targetId) return [];
+    const affected = [];
+    for (const chat of this.state.chats || []) {
+      if (String(chat.workspaceId || "").trim() !== targetId) continue;
+      this._recycleIdleChatSessions(chat);
+      this._emitChatUpdated(chat, { persist: false });
+      affected.push(this._formatChatForApi(chat));
+    }
+    return affected;
+  }
+
+  getEffectiveExtraArgs() {
+    return this._config.extraArgs.length ? this._config.extraArgs : this._config.fallbackExtraArgs;
+  }
+
+  onEvent(fn) {
+    this._listeners.add(fn);
+    return () => this._listeners.delete(fn);
+  }
+
+  _emit(type, payload) {
+    for (const fn of this._listeners) {
+      try {
+        fn({ type, ...payload });
+      } catch {
+        // Ignore listener errors
+      }
+    }
+  }
+
+  _nextId(prefix) {
+    return `${prefix}_${Date.now()}_${++this._seq}`;
+  }
+
+  _runtimeKey(chatId, memberId) {
+    return `${chatId}:${memberId}`;
+  }
+
+  _getRuntime(chatId, memberId) {
+    const key = this._runtimeKey(chatId, memberId);
+    let rt = this._runtimes.get(key);
+    if (!rt) {
+      rt = {
+        busy: false,
+        inTurn: false,
+        turnSeq: 0,
+        startedAt: 0,
+        lastActivity: "",
+        liveWorkLog: [],
+        depsWarming: false,
+        activeBatchId: null,
+        activeTaskId: "",
+        lastProgressAt: 0,
+        planSteps: [],
+        progress: null,
+        verification: null,
+      };
+      this._runtimes.set(key, rt);
+    }
+    return rt;
+  }
+
+  _getVerifyMaxAttempts() {
+    const raw = this._config?.verifyMaxAttempts;
+    return Number.isFinite(Number(raw)) ? Math.max(0, Math.round(Number(raw))) : DEFAULT_VERIFY_MAX_ATTEMPTS;
+  }
+
+  _collectBusyOrQueuedMemberIds(chat) {
+    const set = new Set();
+    for (const m of chat?.members || []) {
+      const k = this._runtimeKey(chat.id, m.id);
+      if (this._runtimes.get(k)?.busy || (this._queues.get(k) || []).length > 0) {
+        set.add(m.id);
+      }
+    }
+    return set;
+  }
+
+  _escalateVerificationFailureToModerator(chat, member, { verification = null, issues = [], errorMessage = "", job = null } = {}) {
+    if (this._stopped || !chat || !member) return false;
+    if (member.role === "moderator") return false;
+    if (job?.isVerificationEscalation) return false;
+    if (!this._isChatLive(chat) || chat.status === "archived") return false;
+
+    const mod = (chat.members || []).find((m) => m.role === "moderator" && m.engine === "agy");
+    if (!mod) return false;
+
+    const safeIssues = Array.isArray(issues) && issues.length > 0 ? issues : errorMessage ? [errorMessage] : ["任务未正常闭环"];
+    const attempts = Number(verification?.attempts || 0);
+    const maxAttempts = Number(verification?.maxAttempts ?? this._getVerifyMaxAttempts());
+    const triggerPrompt = [
+      `【系统完工自检升级 · 角色「@${member.label}」未闭环，请介入处理】`,
+      `成员：@${member.label} (${member.roleTag || member.role}, id=${member.id})`,
+      attempts > 0 ? `自检续跑：已尝试 ${attempts}/${maxAttempts} 次仍未通过` : "状态：执行中断/未通过完工自检",
+      `检出问题：`,
+      ...safeIssues.map((it, idx) => `${idx + 1}. ${it}`),
+      "",
+      "请主管理核查当前进展并决定下一步：可重新指派/补充明确指令给该角色或改派其他角色，若需要主人决策或外部凭据请清晰向主人汇报，避免整条协作链路卡死。",
+    ].join("\n");
+
+    void this._enqueueMemberTurn(chat.id, mod.id, {
+      triggerPrompt,
+      fromLabel: "系统自检守卫",
+      isAutoHandoff: false,
+      isVerificationEscalation: true,
+    }).catch((err) => {
+      this.logger?.warn?.(`[collab] moderator escalation failed for ${chat.id}/${member.id}: ${err.message}`);
+    });
+    return true;
+  }
+
+  /**
+   * Zombie Busy Watchdog: detects members stuck in `busy` / `running` with no active drain loop
+   * or dead/detached underlying session, resets them safely, drains pending queues, and notifies moderator.
+   */
+  sweepZombieBusyMembers({ now = Date.now(), zombieGraceMs = null } = {}) {
+    const graceMs =
+      zombieGraceMs !== null && zombieGraceMs !== undefined
+        ? Math.max(0, Number(zombieGraceMs))
+        : Math.max(0, Number(this._config?.zombieGraceMs ?? 5_000));
+    const recovered = [];
+
+    for (const chat of this.state.chats || []) {
+      if (!chat || chat.status === "archived") continue;
+      for (const member of chat.members || []) {
+        if (!member || member.engine !== "agy") continue;
+        const key = this._runtimeKey(chat.id, member.id);
+        const rt = this._runtimes.get(key) || null;
+        const isDraining = this._draining.has(key);
+        const session = this._sessions.get(key) || null;
+        const lastTouch = Number(rt?.lastProgressAt || rt?.startedAt || 0);
+        const silentMs = lastTouch > 0 ? Math.max(0, now - lastTouch) : Infinity;
+
+        let zombieReason = "";
+        if (rt?.busy && !isDraining) {
+          zombieReason = "成员处于 busy 状态但底层执行循环已不存在（僵尸运行态）";
+        } else if (rt?.busy && rt?.inTurn && !rt?.depsWarming && session && session.alive === false && silentMs >= graceMs) {
+          zombieReason = "底层 agy 会话进程已意外退出但轮次未收敛（僵尸运行态）";
+        } else if (
+          rt?.busy &&
+          rt?.inTurn &&
+          !rt?.depsWarming &&
+          session &&
+          session.hasPendingTurn === false &&
+          silentMs >= graceMs
+        ) {
+          zombieReason = "底层会话已无活动请求但成员仍滞留运行态（僵尸运行态）";
+        } else if (!rt?.busy && !isDraining && member.status === "running") {
+          zombieReason = "成员状态残留为 running 但无活动任务（疑似重启/异常遗留）";
+        }
+
+        if (!zombieReason) continue;
+
+        if (session) {
+          this._sessions.delete(key);
+          try {
+            session.close?.({ immediate: true });
+          } catch {
+            // Ignore cleanup errors
+          }
+        }
+
+        const targetRt = this._getRuntime(chat.id, member.id);
+        const prevBatchId = targetRt.activeBatchId || null;
+        const prevTaskId = targetRt.activeTaskId || "";
+        const abortedProgress = this._computeMemberProgress(chat, member, {
+          busy: false,
+          inTurn: false,
+          lastActivity: String(targetRt.lastActivity || ""),
+          detail: zombieReason,
+          workLog: Array.isArray(targetRt.liveWorkLog) ? targetRt.liveWorkLog : [],
+          planSteps: Array.isArray(targetRt.planSteps) ? targetRt.planSteps : [],
+          prevProgress: targetRt.progress || null,
+          terminalState: "aborted",
+          now,
+        });
+        const verification = createVerificationState({
+          status: "failed",
+          attempts: Number(targetRt.verification?.attempts || 0),
+          maxAttempts: this._getVerifyMaxAttempts(),
+          summary:
+            member.role !== "moderator"
+              ? "检测到僵尸运行态，已自动复位并通知主管理"
+              : "检测到僵尸运行态，已自动复位",
+          issues: [zombieReason],
+          checkedAt: now,
+        });
+
+        targetRt.busy = false;
+        targetRt.inTurn = false;
+        targetRt.startedAt = 0;
+        targetRt.lastActivity = "";
+        targetRt.liveWorkLog = [];
+        targetRt.depsWarming = false;
+        targetRt.activeBatchId = null;
+        targetRt.activeTaskId = "";
+        targetRt.lastProgressAt = 0;
+        targetRt.progress = abortedProgress;
+        targetRt.verification = verification;
+
+        const queuedLen = (this._queues.get(key) || []).length;
+        member.status = queuedLen > 0 ? "idle" : "error";
+
+        let batchStillActive = false;
+        if (prevBatchId && prevTaskId) {
+          this._settleBatchTask(chat, prevBatchId, prevTaskId, "error", zombieReason);
+          batchStillActive = this._activeBatches.has(prevBatchId);
+        }
+
+        this._clearCheckpointInFlight(chat, member.id);
+
+        this._appendTimeline(chat, {
+          kind: "system",
+          sender: { memberId: "system", role: "system", label: "防卡死看门狗", roleTag: "" },
+          text: `检测到「@${member.label}」${zombieReason}，已自动复位运行状态${queuedLen > 0 ? `并恢复后续 ${queuedLen} 条排队任务` : member.role !== "moderator" ? "并通知主管理介入" : ""}。`,
+          level: "warn",
+          meta: { eventType: "zombie_busy_recovered", memberId: member.id, memberLabel: member.label, reason: zombieReason },
+        });
+
+        if (queuedLen > 0) {
+          void this._drainMemberQueue(chat.id, member.id);
+        } else if (member.role !== "moderator" && (!prevBatchId || batchStillActive)) {
+          this._escalateVerificationFailureToModerator(chat, member, {
+            verification,
+            issues: [zombieReason],
+            errorMessage: zombieReason,
+          });
+        }
+
+        recovered.push({
+          chatId: chat.id,
+          memberId: member.id,
+          memberLabel: member.label,
+          reason: zombieReason,
+        });
+      }
+    }
+
+    return recovered;
+  }
+
+  _computeMemberProgress(chat, member, overrides = {}) {
+    const key = this._runtimeKey(chat.id, member.id);
+    const rt = this._runtimes.get(key) || null;
+    const pendingCount = (this._queues.get(key) || []).length;
+    if (member.role === "mr_review" && member.engine === "mr_gateway") {
+      const dev = this._findPairedDev(chat, member);
+      const pairedDevBusy = dev ? Boolean(this._runtimes.get(this._runtimeKey(chat.id, dev.id))?.busy) : false;
+      return computeMemberProgress({
+        role: member.role,
+        engine: member.engine,
+        memberStatus: member.status,
+        mr: member.mr || null,
+        pairedDevBusy,
+        ...overrides,
+      });
+    }
+    return computeMemberProgress({
+      role: member.role,
+      engine: member.engine,
+      memberStatus: member.status,
+      busy: Boolean(rt?.busy),
+      inTurn: Boolean(rt?.inTurn),
+      depsWarming: Boolean(rt?.depsWarming),
+      lastActivity: String(rt?.lastActivity || ""),
+      workLog: Array.isArray(rt?.liveWorkLog) ? rt.liveWorkLog : [],
+      planSteps: Array.isArray(rt?.planSteps) ? rt.planSteps : [],
+      prevProgress: rt?.progress || null,
+      pendingCount,
+      ...overrides,
+    });
+  }
+
+  _refreshMemberProgress(chat, member, overrides = {}) {
+    if (!chat || !member) return null;
+    const rt = this._getRuntime(chat.id, member.id);
+    const next = this._computeMemberProgress(chat, member, overrides);
+    rt.progress = next;
+    return next;
+  }
+
+  // MARK: - Persistence & Smooth Legacy Migration
+
+  _loadOrMigrateState() {
+    if (this.chatStore.hasPersistedData()) {
+      try {
+        const loaded = this.chatStore.loadAll();
+        const rawChats = Array.isArray(loaded?.chats) ? loaded.chats : [];
+        const seenDomains = new Set();
+        for (const c of rawChats) {
+          if (c && c.status !== "archived" && c.previewDomain) {
+            try {
+              seenDomains.add(
+                normalizePreviewDomain(c.previewDomain, this._config.previewDomainSuffix).toLowerCase(),
+              );
+            } catch {
+              // Ignore invalid persisted domain; _normalizeLoadedChat will regenerate it
+            }
+          }
+        }
+        this.state.chats = rawChats.map((c) => {
+          const norm = this._normalizeLoadedChat(c, seenDomains);
+          if (norm.status !== "archived" && norm.previewDomain) {
+            seenDomains.add(norm.previewDomain.toLowerCase());
+          }
+          return norm;
+        });
+        this.state.chats.sort(compareChatsDesc);
+        this._rebuildChatIndex();
+        this._rehydrateActiveBatchesFromLoadedChats();
+        if (loaded?.migratedFromMonolithic) {
+          this._persistState({ forceAll: true });
+          this.logger.log?.(
+            `[collab] migrated ${this.state.chats.length} conversation(s) from monolithic chats.json into state/chats/`,
+          );
+        }
+      } catch (err) {
+        this.logger.warn?.(`[collab] failed to load state: ${err.message}`);
+      }
+      return;
+    }
+
+    // First-run smooth migration from legacy orchestrator.json & mr-reviews.json
+    const migrated = [];
+
+    if (fs.existsSync(this.legacyMrReviewsPath)) {
+      try {
+        const rawMr = JSON.parse(fs.readFileSync(this.legacyMrReviewsPath, "utf8"));
+        const tasks = Array.isArray(rawMr?.tasks) ? rawMr.tasks : [];
+        for (const t of tasks) {
+          if (!t || ["merged", "closed"].includes(t.status)) continue;
+          const chat = this._migrateLegacyMrTask(t);
+          if (chat) migrated.push(chat);
+        }
+        const bak = `${this.legacyMrReviewsPath}.bak`;
+        if (!fs.existsSync(bak)) {
+          fs.copyFileSync(this.legacyMrReviewsPath, bak);
+        }
+      } catch (err) {
+        this.logger.warn?.(`[collab] legacy mr-reviews migration failed: ${err.message}`);
+      }
+    }
+
+    if (fs.existsSync(this.legacyOrchestratorPath)) {
+      try {
+        const rawOrch = JSON.parse(fs.readFileSync(this.legacyOrchestratorPath, "utf8"));
+        const subtasks = Array.isArray(rawOrch?.subtasks) ? rawOrch.subtasks : [];
+        for (const s of subtasks) {
+          if (!s || s.status === "done") continue;
+          const chat = this._migrateLegacySubtask(s);
+          if (chat) migrated.push(chat);
+        }
+        const bak = `${this.legacyOrchestratorPath}.bak`;
+        if (!fs.existsSync(bak)) {
+          fs.copyFileSync(this.legacyOrchestratorPath, bak);
+        }
+      } catch (err) {
+        this.logger.warn?.(`[collab] legacy orchestrator migration failed: ${err.message}`);
+      }
+    }
+
+    if (migrated.length > 0) {
+      migrated.sort(compareChatsDesc);
+      const seenDomains = new Set();
+      for (const c of migrated) {
+        c.previewDomain = buildDefaultPreviewDomain(c, {
+          domainSuffix: this._config.previewDomainSuffix,
+          existingDomains: seenDomains,
+        });
+        seenDomains.add(c.previewDomain.toLowerCase());
+      }
+      this.state.chats = migrated;
+      this._rebuildChatIndex();
+      this._persistState({ forceAll: true });
+      this.logger.log?.(`[collab] migrated ${migrated.length} active legacy conversation(s) into state/chats/`);
+    }
+  }
+
+  _rebuildChatIndex() {
+    this._chatById.clear();
+    for (const c of this.state.chats || []) {
+      if (c?.id) this._chatById.set(c.id, c);
+    }
+  }
+
+  _rehydrateActiveBatchesFromLoadedChats() {
+    for (const chat of this.state.chats || []) {
+      if (!chat || chat.status === "archived") continue;
+      if (chat.activeDispatch && chat.activeDispatch.status === "running" && chat.activeDispatch.id) {
+        this._activeBatches.set(chat.activeDispatch.id, { chatId: chat.id, batch: chat.activeDispatch });
+      }
+      if (Array.isArray(chat.checkpoint?.activeBatches)) {
+        for (const b of chat.checkpoint.activeBatches) {
+          if (!b || b.status !== "running" || !b.id) continue;
+          if (this._activeBatches.has(b.id)) continue;
+          const cloned = cloneActiveBatchForCheckpoint(b);
+          if (cloned) {
+            this._activeBatches.set(cloned.id, { chatId: chat.id, batch: cloned });
+          }
+        }
+      }
+    }
+  }
+
+  _normalizeLoadedChat(c, existingDomains = null) {
+    const now = Date.now();
+    const isArchived = c.status === "archived";
+    let checkpoint = isArchived ? null : normalizeCheckpoint(c.checkpoint);
+    const hasRecoverable = Boolean(checkpoint && hasCheckpointWork(checkpoint));
+
+    if (!hasRecoverable) {
+      checkpoint = null;
+    } else {
+      const fallbackInterruptedAt = Number(checkpoint.interruptedAt || checkpoint.updatedAt || c.updatedAt || now);
+      if (checkpoint.status === "live" || checkpoint.status === "resuming") {
+        checkpoint.status = "pending";
+        if (!checkpoint.interruptedAt) checkpoint.interruptedAt = fallbackInterruptedAt;
+        if (!checkpoint.reason) checkpoint.reason = "检测到进程异常退出，任务尚未完成";
+      } else if (!checkpoint.interruptedAt) {
+        checkpoint.interruptedAt = fallbackInterruptedAt;
+      }
+      for (const item of Object.values(checkpoint.inFlight || {})) {
+        if (!item.interruptedAt) item.interruptedAt = checkpoint.interruptedAt || fallbackInterruptedAt;
+        if (!item.interruptedReason) {
+          item.interruptedReason = checkpoint.reason || "检测到进程异常退出，任务尚未完成";
+        }
+      }
+      checkpoint.resumingMemberIds = [];
+    }
+
+    const recoverableMemberIds = new Set();
+    if (checkpoint) {
+      for (const mid of Object.keys(checkpoint.inFlight || {})) recoverableMemberIds.add(mid);
+      for (const [mid, q] of Object.entries(checkpoint.queues || {})) {
+        if (Array.isArray(q) && q.length > 0) recoverableMemberIds.add(mid);
+      }
+    }
+
+    const members = Array.isArray(c.members)
+      ? c.members.map((m) => {
+          const isRecoverableMember = Boolean(checkpoint && m.engine === "agy" && recoverableMemberIds.has(m.id));
+          const inFlightConvId = checkpoint?.inFlight?.[m.id]?.conversationId || "";
+          const nextConvId = String(m.conversationId || inFlightConvId || "").trim();
+          let nextStatus = m.status || "idle";
+          if (m.engine === "agy") {
+            if (isRecoverableMember) {
+              nextStatus = "interrupted";
+            } else if (nextStatus === "running" || nextStatus === "interrupted") {
+              nextStatus = "idle";
+            }
+          }
+          return {
+            ...m,
+            provider: m.engine === "agy" ? normalizeProviderId(m.provider) : String(m.provider || ""),
+            ...(m.permissionMode ? { permissionMode: normalizePermissionMode(m.permissionMode, "full_auto") } : {}),
+            ...(m.lastUsage && typeof m.lastUsage === "object" ? { lastUsage: m.lastUsage } : {}),
+            ...(m.cumulativeUsage && typeof m.cumulativeUsage === "object" ? { cumulativeUsage: m.cumulativeUsage } : {}),
+            ...(m.compactedSummary ? { compactedSummary: String(m.compactedSummary) } : {}),
+            conversationId: nextConvId,
+            specialty: normalizeSpecialty(m.specialty),
+            ownedPaths: normalizeOwnedPaths(m.ownedPaths),
+            currentTask: normalizeCurrentTask(m.currentTask || m.taskSummary),
+            dynamic: Boolean(m.dynamic),
+            allocatedBy: String(m.allocatedBy || "").trim(),
+            allocationReason: String(m.allocationReason || "").trim().slice(0, 240),
+            isolateWorktree: Boolean(m.isolateWorktree),
+            status: nextStatus,
+          };
+        })
+      : [];
+    if (!members.some((m) => m.role === "moderator")) {
+      members.unshift(this._createModeratorMember());
+    }
+    const id = String(c.id || this._nextId("chat"));
+    const title = String(c.title || "协作对话");
+    const suffix = this._config.previewDomainSuffix || DEFAULT_PREVIEW_DOMAIN_SUFFIX;
+    let previewDomain = "";
+    if (c.previewDomain) {
+      try {
+        previewDomain = normalizePreviewDomain(c.previewDomain, suffix);
+      } catch {
+        previewDomain = "";
+      }
+    }
+    if (!previewDomain) {
+      previewDomain = buildDefaultPreviewDomain(
+        { id, title },
+        {
+          domainSuffix: suffix,
+          existingDomains: existingDomains || this._collectActivePreviewDomains(id),
+        },
+      );
+    }
+
+    const checkpointReferencesBatch = (batchId) => {
+      if (!checkpoint || !batchId) return false;
+      if (checkpoint.activeBatch?.id === batchId) return true;
+      for (const item of Object.values(checkpoint.inFlight || {})) {
+        if (item?.batchId === batchId) return true;
+      }
+      for (const q of Object.values(checkpoint.queues || {})) {
+        if (Array.isArray(q) && q.some((j) => j?.batchId === batchId)) return true;
+      }
+      return false;
+    };
+
+    let activeDispatch = null;
+    const rawDispatch =
+      c.activeDispatch && typeof c.activeDispatch === "object" && Array.isArray(c.activeDispatch.tasks)
+        ? c.activeDispatch
+        : !isArchived && checkpoint?.activeBatch && Array.isArray(checkpoint.activeBatch.tasks)
+          ? checkpoint.activeBatch
+          : null;
+
+    if (rawDispatch) {
+      const dispatchId = String(rawDispatch.id || this._nextId("batch"));
+      const wasRunning = rawDispatch.status === "running";
+      const preserveRunning = Boolean(!isArchived && wasRunning && checkpoint && checkpointReferencesBatch(dispatchId));
+      const preservedNotify =
+        rawDispatch.notifyOnAllDone !== undefined
+          ? Boolean(rawDispatch.notifyOnAllDone)
+          : Boolean(checkpoint?.activeBatch?.notifyOnAllDone);
+      activeDispatch = {
+        id: dispatchId,
+        title: String(rawDispatch.title || "并行协作分工"),
+        reason: String(rawDispatch.reason || ""),
+        status: preserveRunning ? "running" : wasRunning ? "partial_failed" : String(rawDispatch.status || "completed"),
+        createdBy: String(rawDispatch.createdBy || ""),
+        createdAt: Number(rawDispatch.createdAt || now),
+        completedAt: preserveRunning ? 0 : wasRunning ? now : Number(rawDispatch.completedAt || 0),
+        notifyOnAllDone: preserveRunning ? preservedNotify : false,
+        tasks: rawDispatch.tasks.map((t) => ({
+          taskId: String(t.taskId || this._nextId("task")),
+          memberId: String(t.memberId || ""),
+          memberLabel: String(t.memberLabel || ""),
+          role: String(t.role || "dev"),
+          specialty: normalizeSpecialty(t.specialty),
+          ownedPaths: normalizeOwnedPaths(t.ownedPaths),
+          taskSummary: normalizeCurrentTask(t.taskSummary),
+          mode: String(t.mode || "reused"),
+          status: preserveRunning ? String(t.status || "running") : t.status === "running" ? "aborted" : String(t.status || "done"),
+          startedAt: Number(t.startedAt || 0),
+          finishedAt: preserveRunning ? Number(t.finishedAt || 0) : t.status === "running" ? now : Number(t.finishedAt || 0),
+          resultSnippet: String(t.resultSnippet || ""),
+        })),
+      };
+      if (preserveRunning && checkpoint) {
+        checkpoint.activeBatch = cloneActiveBatchForCheckpoint(activeDispatch);
+      }
+    }
+    if (!isArchived && checkpoint) {
+      const checkpointHasWorkForBatch = (batchId) => {
+        if (!batchId) return false;
+        for (const item of Object.values(checkpoint.inFlight || {})) {
+          if (item?.batchId === batchId) return true;
+        }
+        for (const q of Object.values(checkpoint.queues || {})) {
+          if (Array.isArray(q) && q.some((j) => j?.batchId === batchId)) return true;
+        }
+        return false;
+      };
+      const keptBatches = [];
+      const seenBatchIds = new Set();
+      if (activeDispatch?.status === "running" && activeDispatch.id) {
+        const clonedPrimary = cloneActiveBatchForCheckpoint(activeDispatch);
+        if (clonedPrimary) {
+          keptBatches.push(clonedPrimary);
+          seenBatchIds.add(clonedPrimary.id);
+        }
+      }
+      for (const rawB of checkpoint.activeBatches || []) {
+        if (!rawB?.id || seenBatchIds.has(rawB.id)) continue;
+        if (rawB.status !== "running" || !checkpointHasWorkForBatch(rawB.id)) continue;
+        const cloned = cloneActiveBatchForCheckpoint(rawB);
+        if (cloned) {
+          keptBatches.push(cloned);
+          seenBatchIds.add(cloned.id);
+        }
+      }
+      checkpoint.activeBatches = keptBatches;
+    }
+    const pinned = !isArchived && Boolean(c.pinned);
+    const rawPinnedAt = Number(c.pinnedAt || 0);
+    const pinnedAt = pinned && Number.isFinite(rawPinnedAt) && rawPinnedAt > 0 ? rawPinnedAt : 0;
+    return {
+      id,
+      title,
+      status: isArchived ? "archived" : "active",
+      pinned,
+      pinnedAt,
+      workspaceId: String(c.workspaceId || "").trim(),
+      defaultCwd: String(c.defaultCwd || ""),
+      permissionMode: normalizePermissionMode(c.permissionMode, "full_auto"),
+      previewDomain,
+      worktree: c.worktree && typeof c.worktree === "object" ? c.worktree : null,
+      linkedSession: extractPersistedLinkedSession(c),
+      ...(c.forkedFrom && typeof c.forkedFrom === "object" ? { forkedFrom: c.forkedFrom } : {}),
+      ...(c.automationMeta && typeof c.automationMeta === "object" ? { automationMeta: c.automationMeta } : {}),
+      scaling: normalizeScalingOverride(c.scaling),
+      activeDispatch,
+      checkpoint,
+      checkpoints: Array.isArray(c.checkpoints) ? c.checkpoints.slice(-50) : [],
+      unreadCount: Number(c.unreadCount || 0),
+      createdAt: Number(c.createdAt || now),
+      updatedAt: Number(c.updatedAt || now),
+      members,
+      timeline: Array.isArray(c.timeline) ? c.timeline.slice(-MAX_CHAT_TIMELINE) : [],
+      resources: Array.isArray(c.resources) ? c.resources : [],
+      pendingQuestions: isArchived ? [] : this._normalizePendingQuestionsList(id, c.pendingQuestions),
+      questionHistory: Array.isArray(c.questionHistory) ? c.questionHistory.slice(-MAX_QUESTION_HISTORY) : [],
+      injectedMemories: Array.isArray(c.injectedMemories) ? c.injectedMemories.slice(-24) : [],
+    };
+  }
+
+  _migrateLegacySubtask(s) {
+    const now = Date.now();
+    const mod = this._createModeratorMember();
+    const devId = this._nextId("mem");
+    const dev = {
+      id: devId,
+      role: "dev",
+      label: "研发",
+      roleTag: "研发",
+      builtin: false,
+      engine: "agy",
+      model: String(s.model || ""),
+      effort: String(s.effort || ""),
+      mode: VALID_MODES.has(String(s.mode || "auto")) ? String(s.mode) : "auto",
+      cwd: String(s.cwd || ""),
+      worktreePath: "",
+      repoPath: "",
+      ownedWorktree: false,
+      systemPrompt: "",
+      conversationId: String(s.conversationId || ""),
+      lastSeenMsgId: "",
+      status: "idle",
+      createdAt: Number(s.createdAt || now),
+    };
+    const timeline = (Array.isArray(s.timeline) ? s.timeline : []).slice(-100).map((ev) => ({
+      id: ev.id || this._nextId("msg"),
+      ts: Number(ev.ts || now),
+      kind: ev.role === "owner" ? "owner" : ev.role === "system" ? "system" : "member",
+      sender:
+        ev.role === "owner"
+          ? { memberId: "owner", role: "owner", label: "我", roleTag: "" }
+          : ev.role === "system"
+            ? { memberId: "system", role: "system", label: ev.author || "系统", roleTag: "" }
+            : { memberId: devId, role: "dev", label: "研发", roleTag: "研发" },
+      text: String(ev.text || ""),
+      attachments: Array.isArray(ev.attachments) ? ev.attachments : [],
+      workLog: Array.isArray(ev.workLog) ? ev.workLog : [],
+      meta: ev.meta || {},
+    }));
+    if (timeline.length > 0) {
+      dev.lastSeenMsgId = timeline[timeline.length - 1].id;
+    }
+    return {
+      id: this._nextId("chat"),
+      title: String(s.title || "迁移子任务"),
+      status: "active",
+      pinned: false,
+      pinnedAt: 0,
+      workspaceId: "",
+      defaultCwd: String(s.cwd || ""),
+      worktree: null,
+      linkedSession: null,
+      unreadCount: 0,
+      createdAt: Number(s.createdAt || now),
+      updatedAt: Number(s.updatedAt || now),
+      members: [mod, dev],
+      timeline,
+      resources: [],
+    };
+  }
+
+  _migrateLegacyMrTask(t) {
+    const now = Date.now();
+    const mod = this._createModeratorMember();
+    const devId = this._nextId("mem");
+    const mrMemberId = this._nextId("mem");
+    const rawWorktreePath = String(t.worktreePath || "").trim();
+    const validWorktreePath = rawWorktreePath && isExistingDir(rawWorktreePath) ? rawWorktreePath : "";
+    const rawRepoPath = String(t.repoPath || "").trim();
+    const dev = {
+      id: devId,
+      role: "dev",
+      label: "研发",
+      roleTag: "研发",
+      builtin: false,
+      engine: "agy",
+      model: String(t.model || this._config.mrDevModel || ""),
+      effort: String(t.effort || ""),
+      mode: VALID_MODES.has(String(t.mode || "auto")) ? String(t.mode) : "auto",
+      cwd: validWorktreePath || rawRepoPath,
+      worktreePath: validWorktreePath,
+      repoPath: rawRepoPath,
+      ownedWorktree: Boolean(validWorktreePath && t.ownedWorktree),
+      systemPrompt: "",
+      conversationId: String(t.conversationId || ""),
+      lastSeenMsgId: "",
+      status: "idle",
+      createdAt: Number(t.createdAt || now),
+    };
+    const mrMember = {
+      id: mrMemberId,
+      role: "mr_review",
+      label: "MR评审",
+      roleTag: "MR 评审",
+      builtin: false,
+      engine: "mr_gateway",
+      pairedDevMemberId: devId,
+      status: ACTIVE_MR_STATUSES.has(t.status) ? "reviewing" : t.status || "reviewing",
+      createdAt: Number(t.createdAt || now),
+      mr: {
+        repoId: String(t.repoId || ""),
+        mrId: String(t.mrId || ""),
+        repoName: String(t.repoName || ""),
+        title: String(t.title || `MR !${t.mrId}`),
+        mrUrl: String(t.mrUrl || ""),
+        sourceBranch: String(t.sourceBranch || ""),
+        targetBranch: String(t.targetBranch || "master"),
+        groupSessionId: String(t.groupSessionId || ""),
+        autoMerge: t.autoMerge ?? true,
+        requestInitialReview: Boolean(t.requestInitialReview),
+        note: String(t.note || ""),
+        reviewers: Array.isArray(t.reviewers) ? t.reviewers : [],
+        reviewerIndex: Number(t.reviewerIndex || 0),
+        currentReviewer: t.currentReviewer || null,
+        triedReviewerIds: Array.isArray(t.triedReviewerIds) ? t.triedReviewerIds : [],
+        round: Number(t.round || 0),
+        sameRootCauseStreak: Number(t.sameRootCauseStreak || 0),
+        lastRootCauseTag: String(t.lastRootCauseTag || ""),
+        deepAuditMode: Boolean(t.deepAuditMode),
+        sentGroupMsgIds: Array.isArray(t.sentGroupMsgIds) ? t.sentGroupMsgIds : [],
+        checkpointsSummary: t.checkpointsSummary || null,
+        lastError: String(t.lastError || ""),
+        allPassNotifiedAt: 0,
+        lastNotifiedPendingAiSig: "",
+      },
+    };
+    const timeline = (Array.isArray(t.timeline) ? t.timeline : []).slice(-80).map((ev) => ({
+      id: ev.id || this._nextId("msg"),
+      ts: Number(ev.ts || now),
+      kind: ev.side === "owner" ? "owner" : ev.side === "system" ? "system" : "member",
+      sender:
+        ev.side === "owner"
+          ? { memberId: "owner", role: "owner", label: "我", roleTag: "" }
+          : ev.side === "worker"
+            ? { memberId: devId, role: "dev", label: "研发", roleTag: "研发" }
+            : ev.side === "reviewer" || ev.side === "code_review"
+              ? { memberId: mrMemberId, role: "mr_review", label: "MR评审", roleTag: "MR 评审" }
+              : { memberId: "system", role: "system", label: ev.author || "系统", roleTag: "" },
+      subtitle: ev.author || "",
+      text: String(ev.text || ""),
+      workLog: Array.isArray(ev.workLog) ? ev.workLog : [],
+      meta: ev.meta || {},
+    }));
+    if (timeline.length > 0) {
+      dev.lastSeenMsgId = timeline[timeline.length - 1].id;
+    }
+    return {
+      id: this._nextId("chat"),
+      title: `${t.repoName || "MR"} !${t.mrId}${t.title ? ` · ${t.title}` : ""}`,
+      status: "active",
+      pinned: false,
+      pinnedAt: 0,
+      workspaceId: "",
+      defaultCwd: rawRepoPath || validWorktreePath,
+      worktree: validWorktreePath
+        ? {
+            repoPath: rawRepoPath,
+            worktreePath: validWorktreePath,
+            branch: String(t.sourceBranch || ""),
+            owned: Boolean(t.ownedWorktree),
+          }
+        : null,
+      linkedSession: null,
+      unreadCount: 0,
+      createdAt: Number(t.createdAt || now),
+      updatedAt: Number(t.updatedAt || now),
+      members: [mod, mrMember, dev],
+      timeline,
+      resources: [],
+    };
+  }
+
+  getChatFilePath(chatId) {
+    try {
+      return this.chatStore.getChatFilePath(chatId);
+    } catch {
+      return "";
+    }
+  }
+
+  getChatReferenceContext(chatId, { query = "", maxMessages = 16, maxChars = 5500 } = {}) {
+    const chat = this._getRawChat(chatId);
+    if (!chat) return null;
+    return buildChatReferenceContext(chat, {
+      query,
+      maxMessages,
+      maxChars,
+      filePath: this.getChatFilePath(chat.id),
+    });
+  }
+
+  _mergeAndEnrichAttachments(attachments = [], chatRefs = []) {
+    const combined = [];
+    if (Array.isArray(attachments)) {
+      for (const item of attachments) {
+        if (item && typeof item === "object") combined.push(item);
+      }
+    }
+    if (Array.isArray(chatRefs)) {
+      for (const ref of chatRefs) {
+        if (typeof ref === "string") {
+          const id = ref.trim();
+          if (id) combined.push({ kind: "chat_ref", chatId: id });
+        } else if (ref && typeof ref === "object") {
+          const id = String(ref.chatId || ref.id || "").trim();
+          if (id) combined.push({ ...ref, kind: "chat_ref", chatId: id });
+        }
+      }
+    }
+
+    const normalized = normalizeAttachments(combined);
+    const deduped = [];
+    const seenChatRefs = new Map();
+    for (const att of normalized) {
+      if (att.kind !== "chat_ref") {
+        deduped.push(att);
+        continue;
+      }
+      const existing = seenChatRefs.get(att.chatId);
+      if (existing) {
+        if (!existing.note && att.note) existing.note = att.note;
+        continue;
+      }
+      const target = this._getRawChat(att.chatId);
+      const enriched = target
+        ? {
+            ...att,
+            title: String(target.title || att.title || target.id).trim().slice(0, 200),
+            name: String(target.title || att.name || target.id).trim().slice(0, 200),
+            status: target.status === "archived" ? "archived" : "active",
+            updatedAt: Number(target.updatedAt || att.updatedAt || 0),
+            messageCount: Array.isArray(target.timeline) ? target.timeline.length : Number(att.messageCount || 0),
+            defaultCwd: String(target.defaultCwd || att.defaultCwd || "").trim(),
+            filePath: this.getChatFilePath(att.chatId) || att.filePath || "",
+          }
+        : att;
+      seenChatRefs.set(enriched.chatId, enriched);
+      deduped.push(enriched);
+    }
+    return deduped;
+  }
+
+  _isChatLive(chat) {
+    return Boolean(chat?.id) && this._getRawChat(chat.id) === chat;
+  }
+
+  _persistChat(chat, { urgent = true, debounceMs = 150 } = {}) {
+    if (!this._isChatLive(chat)) return;
+    this._dirtyChatIds.add(chat.id);
+    try {
+      if (urgent) {
+        this.chatStore.saveChat(chat);
+        this._dirtyChatIds.delete(chat.id);
+      } else {
+        this.chatStore.scheduleSaveChat(chat, { debounceMs });
+        this._dirtyChatIds.delete(chat.id);
+      }
+    } catch (err) {
+      this.logger.warn?.(`[collab] failed to persist chat ${chat.id}: ${err.message}`);
+    }
+  }
+
+  /**
+   * Public single-chat persistence helper (coalesced async by default; pass `{ urgent: true }` for sync flush).
+   * Prevents callers like `admin-server.mjs` resource/preview listeners from rewriting all sibling chats.
+   */
+  persistChatById(chatId, { urgent = false, debounceMs = 150 } = {}) {
+    const chat = this._getRawChat(chatId);
+    if (!chat) return false;
+    this._persistChat(chat, { urgent, debounceMs });
+    return true;
+  }
+
+  _persistState({ forceAll = false } = {}) {
+    try {
+      if (forceAll || this._dirtyChatIds.size === 0) {
+        this.chatStore.saveAll(this.state.chats);
+      } else {
+        this.chatStore.saveAll(this.state.chats, { dirtyIds: this._dirtyChatIds });
+      }
+      this._dirtyChatIds.clear();
+    } catch (err) {
+      this.logger.warn?.(`[collab] failed to persist state: ${err.message}`);
+    }
+  }
+
+  // MARK: - Formatting & Introspection
+
+  _createModeratorMember(overrides = {}) {
+    return {
+      id: this._nextId("mem"),
+      role: "moderator",
+      label: "主管理",
+      roleTag: "主管理",
+      builtin: true,
+      engine: "agy",
+      provider: normalizeProviderId(overrides.provider),
+      model: String(overrides.model || "").trim(),
+      effort: normalizeEffort(overrides.effort),
+      mode: normalizeMode(overrides.mode),
+      ...(overrides.permissionMode ? { permissionMode: normalizePermissionMode(overrides.permissionMode, "full_auto") } : {}),
+      cwd: String(overrides.cwd || "").trim(),
+      specialty: "",
+      ownedPaths: [],
+      currentTask: "",
+      dynamic: false,
+      allocatedBy: "",
+      allocationReason: "",
+      isolateWorktree: Boolean(overrides.isolateWorktree),
+      systemPrompt: "",
+      conversationId: "",
+      lastSeenMsgId: "",
+      lastUsage: null,
+      cumulativeUsage: null,
+      compactedSummary: "",
+      status: "idle",
+      createdAt: Date.now(),
+    };
+  }
+
+  _formatQueuedJobForApi(job, index = 0) {
+    if (!job || typeof job !== "object") return null;
+    if (!job.id) job.id = this._nextId("qjob");
+    const rawSnippet = job.snippet || job.originalTriggerPrompt || job.triggerPrompt || "";
+    return {
+      id: String(job.id),
+      index,
+      fromLabel: String(job.fromLabel || "我"),
+      snippet: String(rawSnippet).replace(/\s+/g, " ").trim().slice(0, 300),
+      queuedAt: Number(job.queuedAt || 0),
+      isAutoHandoff: Boolean(job.isAutoHandoff),
+    };
+  }
+
+  _formatMemberForApi(chat, m, instanceIndex = 0) {
+    const key = this._runtimeKey(chat.id, m.id);
+    const rt = this._runtimes.get(key) || {
+      busy: false,
+      inTurn: false,
+      startedAt: 0,
+      lastActivity: "",
+      liveWorkLog: [],
+      depsWarming: false,
+      activeBatchId: null,
+      activeTaskId: "",
+    };
+    const pendingQueue = this._queues.get(key) || [];
+    const pendingCount = pendingQueue.length;
+    const pendingJobs = pendingQueue.slice(0, 12).map((j, index) => this._formatQueuedJobForApi(j, index));
+    const effectiveModel = m.engine === "agy" ? this.getEffectiveModel(m, chat) : "";
+    const effectiveCwd = m.engine === "agy" ? this.getEffectiveCwd(chat, m) : "";
+    const effectiveProvider = m.engine === "agy" ? normalizeProviderId(m.provider) : String(m.provider || "");
+    const effectivePermissionMode = m.engine === "agy" ? this._getEffectivePermissionMode(chat, m) : "";
+    const progress =
+      m.engine === "mr_gateway"
+        ? this._computeMemberProgress(chat, m)
+        : rt.busy
+          ? rt.progress || this._computeMemberProgress(chat, m)
+          : pendingCount > 0
+            ? this._computeMemberProgress(chat, m, { busy: false, inTurn: false, pendingCount })
+            : rt.progress
+              ? {
+                  ...rt.progress,
+                  steps: Array.isArray(rt.progress.steps) ? rt.progress.steps.map((s) => ({ ...s })) : [],
+                }
+              : this._computeMemberProgress(chat, m, { busy: false, inTurn: false, pendingCount: 0 });
+    const verification = rt.verification
+      ? createVerificationState({
+          ...rt.verification,
+          maxAttempts: rt.verification.maxAttempts ?? this._getVerifyMaxAttempts(),
+        })
+      : createVerificationState({
+          status: "idle",
+          attempts: 0,
+          maxAttempts: this._getVerifyMaxAttempts(),
+        });
+    const resolvedInstanceIndex =
+      Number.isInteger(instanceIndex) && instanceIndex > 0
+        ? instanceIndex
+        : Math.max(1, (chat?.members || []).filter((x) => x.role === m.role).findIndex((x) => x.id === m.id) + 1);
+    const liveWorkLog = Array.isArray(rt.liveWorkLog) ? rt.liveWorkLog : [];
+    const lastLiveItem = liveWorkLog.length > 0 ? liveWorkLog[liveWorkLog.length - 1] : null;
+    let diffStats;
+    if (
+      rt._diffStatsCache &&
+      rt._diffStatsCache.len === liveWorkLog.length &&
+      rt._diffStatsCache.lastRef === lastLiveItem &&
+      rt._diffStatsCache.lastState === lastLiveItem?.state &&
+      rt._diffStatsCache.lastDiff === lastLiveItem?.diffStats
+    ) {
+      diffStats = rt._diffStatsCache.stats;
+    } else {
+      diffStats = summarizeWorkLogDiffStats(liveWorkLog);
+      if (this._runtimes.has(key)) {
+        rt._diffStatsCache = {
+          len: liveWorkLog.length,
+          lastRef: lastLiveItem,
+          lastState: lastLiveItem?.state,
+          lastDiff: lastLiveItem?.diffStats,
+          stats: diffStats,
+        };
+      }
+    }
+    return {
+      ...m,
+      provider: effectiveProvider,
+      effectivePermissionMode,
+      lastUsage: m.lastUsage || null,
+      cumulativeUsage: m.cumulativeUsage || null,
+      specialty: normalizeSpecialty(m.specialty),
+      ownedPaths: normalizeOwnedPaths(m.ownedPaths),
+      currentTask: normalizeCurrentTask(m.currentTask || m.taskSummary),
+      dynamic: Boolean(m.dynamic),
+      allocatedBy: String(m.allocatedBy || "").trim(),
+      allocationReason: String(m.allocationReason || "").trim(),
+      isolateWorktree: Boolean(m.isolateWorktree),
+      instanceIndex: resolvedInstanceIndex,
+      effectiveModel,
+      effectiveCwd,
+      runtime: {
+        busy: Boolean(rt.busy),
+        inTurn: Boolean(rt.inTurn),
+        startedAt: Number(rt.startedAt || 0),
+        lastActivity: String(rt.lastActivity || ""),
+        liveWorkLog,
+        depsWarming: Boolean(rt.depsWarming),
+        activeBatchId: rt.activeBatchId || null,
+        diffStats,
+        pendingCount,
+        pendingJobs,
+        progress,
+        verification,
+        usage: rt.liveUsage || m.lastUsage || null,
+      },
+    };
+  }
+
+  _formatChatForApi(chat, { includeTimeline = true } = {}) {
+    if (!chat) return null;
+    const roleOrdinals = new Map();
+    const members = (chat.members || []).map((m) => {
+      const nextOrdinal = (roleOrdinals.get(m.role) || 0) + 1;
+      roleOrdinals.set(m.role, nextOrdinal);
+      return this._formatMemberForApi(chat, m, nextOrdinal);
+    });
+    const busyCount = members.filter((m) => m.runtime?.busy).length;
+    const effScaling = this._getEffectiveScaling(chat);
+    const devs = members.filter((m) => m.role === "dev");
+    const qas = members.filter((m) => m.role === "qa");
+    const devBusy = devs.filter((m) => m.runtime?.busy).length;
+    const devIdle = devs.filter((m) => !m.runtime?.busy && !(m.runtime?.pendingCount > 0)).length;
+    const qaBusy = qas.filter((m) => m.runtime?.busy).length;
+    const qaIdle = qas.filter((m) => !m.runtime?.busy && !(m.runtime?.pendingCount > 0)).length;
+    const dynamicCount = members.filter((m) => m.dynamic && !m.builtin && m.role !== "moderator").length;
+    const teamStats = {
+      devCount: devs.length,
+      devBusy,
+      devIdle,
+      maxDev: effScaling.maxDev,
+      qaCount: qas.length,
+      qaBusy,
+      qaIdle,
+      maxQa: effScaling.maxQa,
+      dynamicCount,
+      maxTotalDynamic: effScaling.maxTotalDynamic,
+    };
+    const rawTimeline = Array.isArray(chat.timeline) ? chat.timeline : [];
+    const lastMsg = rawTimeline.length > 0 ? rawTimeline[rawTimeline.length - 1] : null;
+    const resources = Array.isArray(chat.resources) ? chat.resources : [];
+    const pendingQuestions = (Array.isArray(chat.pendingQuestions) ? chat.pendingQuestions : []).filter(
+      (q) => q && q.status === "pending",
+    );
+    const previewServers = this.deps.resourceManager
+      ? this.deps.resourceManager.listPreviewServers(chat.id)
+      : [];
+    const resourceSummary = this.deps.resourceManager
+      ? this.deps.resourceManager.computeResourceSummary(chat)
+      : { total: 0, docs: 0, tests: 0, testsFailed: 0, browsers: 0, evidence: 0, runningServers: 0 };
+    const previewDomain =
+      String(chat.previewDomain || "").trim() ||
+      buildDefaultPreviewDomain(chat, {
+        domainSuffix: this._config.previewDomainSuffix,
+        existingDomains: this._collectActivePreviewDomains(chat.id),
+      });
+    const previewUrl = previewDomain ? `https://${previewDomain}` : "";
+    const browserSummary = this.deps.browserBridge ? this.deps.browserBridge.getSummary(chat.id) : null;
+    const workspaceId = String(chat.workspaceId || "").trim();
+    const workspace = this._resolveChatWorkspace(chat);
+    const workspaceFolders = Array.isArray(workspace?.folders) ? [...workspace.folders] : [];
+    const permissionMode = normalizePermissionMode(chat.permissionMode, "full_auto");
+    const pendingApprovals = this.permissionGuard ? this.permissionGuard.listPending(chat.id) : [];
+    const checkpoints = Array.isArray(chat.checkpoints) ? chat.checkpoints : [];
+    const chatUsageSummary = (() => {
+      let primary = null;
+      let totalInput = 0;
+      let totalOutput = 0;
+      let totalCached = 0;
+      let totalThinking = 0;
+      let totalTokens = 0;
+      for (const m of members) {
+        const cum = m.cumulativeUsage;
+        if (cum) {
+          totalInput += Number(cum.inputTokens || 0);
+          totalOutput += Number(cum.outputTokens || 0);
+          totalCached += Number(cum.cachedTokens || 0);
+          totalThinking += Number(cum.thinkingTokens || 0);
+          totalTokens += Number(cum.totalTokens || 0);
+        }
+        const live = m.runtime?.usage || m.lastUsage || cum;
+        if (live && (!primary || Number(live.contextUsagePct || 0) > Number(primary.contextUsagePct || 0))) {
+          primary = live;
+        }
+      }
+      if (!primary && totalTokens === 0) return null;
+      return {
+        ...(primary || {}),
+        cumulativeInputTokens: totalInput,
+        cumulativeOutputTokens: totalOutput,
+        cumulativeCachedTokens: totalCached,
+        cumulativeThinkingTokens: totalThinking,
+        cumulativeTotalTokens: totalTokens,
+      };
+    })();
+    const recovery = this._formatRecoveryForApi(chat);
+    const lastMessagePreview = lastMsg
+      ? {
+          id: lastMsg.id,
+          ts: lastMsg.ts,
+          author: lastMsg.sender?.label || "",
+          text: String(lastMsg.text || "").replace(/\s+/g, " ").slice(0, 120),
+        }
+      : null;
+
+    const pinned = Boolean(chat.pinned);
+    const rawPinnedAt = Number(chat.pinnedAt || 0);
+    const pinnedAt = pinned && Number.isFinite(rawPinnedAt) && rawPinnedAt > 0 ? rawPinnedAt : 0;
+
+    if (!includeTimeline) {
+      const {
+        checkpoint: _internalCheckpoint,
+        timeline: _omittedTimeline,
+        resources: _omittedResources,
+        questionHistory: _omittedQuestionHistory,
+        ...publicMeta
+      } = chat;
+      return {
+        ...publicMeta,
+        _summary: true,
+        archived: chat.status === "archived",
+        pinned,
+        pinnedAt,
+        cwd: String(chat.defaultCwd || ""),
+        timeline: [],
+        timelineCount: rawTimeline.length,
+        resources: [],
+        pendingQuestions,
+        permissionMode,
+        pendingApprovals,
+        pendingPermissions: pendingApprovals,
+        checkpointsCount: checkpoints.length,
+        usage: chatUsageSummary,
+        workspaceId,
+        workspaceFolders,
+        scaling: effScaling,
+        teamStats,
+        activeDispatch: chat.activeDispatch || null,
+        recovery,
+        previewDomain,
+        previewUrl,
+        browserSummary,
+        members,
+        injectedMemories: Array.isArray(chat.injectedMemories) ? chat.injectedMemories : [],
+        previewServers,
+        resourceSummary,
+        busyCount,
+        busy: busyCount > 0,
+        lastMessagePreview,
+      };
+    }
+
+    const { checkpoint: _internalCheckpoint, ...publicChat } = chat;
+    return {
+      ...publicChat,
+      pinned,
+      pinnedAt,
+      timeline: stripTimelineFullOutputForApi(rawTimeline),
+      pendingQuestions,
+      questionHistory: Array.isArray(chat.questionHistory) ? chat.questionHistory : [],
+      permissionMode,
+      pendingApprovals,
+      pendingPermissions: pendingApprovals,
+      checkpoints,
+      usage: chatUsageSummary,
+      workspaceId,
+      workspaceFolders,
+      scaling: effScaling,
+      teamStats,
+      activeDispatch: chat.activeDispatch || null,
+      recovery,
+      previewDomain,
+      previewUrl,
+      browserSummary,
+      members,
+      resources,
+      injectedMemories: Array.isArray(chat.injectedMemories) ? chat.injectedMemories : [],
+      previewServers,
+      resourceSummary,
+      busyCount,
+      busy: busyCount > 0,
+      lastMessagePreview,
+    };
+  }
+
+  serializeChat(chat, opts = {}) {
+    return this._formatChatForApi(chat, opts);
+  }
+
+  formatChat(chatOrId, opts = {}) {
+    const raw = typeof chatOrId === "string" ? this._getRawChat(chatOrId) : chatOrId;
+    return this._formatChatForApi(raw, opts);
+  }
+
+  listChats({ includeArchived = true, includeTimeline = true } = {}) {
+    return this.state.chats
+      .filter((c) => includeArchived || c.status !== "archived")
+      .sort(compareChatsDesc)
+      .map((c) => this._formatChatForApi(c, { includeTimeline }));
+  }
+
+  /**
+   * Lightweight search projection of raw chats without full `_formatChatForApi` or `fs.statSync` calls.
+   * Preserves live `busy` state from `_runtimes` so `searchConversations()` produces 100% identical results.
+   */
+  getRawChatsForSearch({ includeArchived = true } = {}) {
+    const out = [];
+    for (const c of this.state.chats || []) {
+      if (!c || !c.id) continue;
+      if (!includeArchived && c.status === "archived") continue;
+      let busy = false;
+      for (const m of c.members || []) {
+        if (this._runtimes.get(this._runtimeKey(c.id, m.id))?.busy) {
+          busy = true;
+          break;
+        }
+      }
+      out.push({
+        id: c.id,
+        title: c.title,
+        status: c.status,
+        pinned: Boolean(c.pinned),
+        pinnedAt: c.pinned ? Number(c.pinnedAt || 0) : 0,
+        updatedAt: c.updatedAt,
+        createdAt: c.createdAt,
+        defaultCwd: c.defaultCwd,
+        linkedSession: c.linkedSession || null,
+        lastMessagePreview: c.lastMessagePreview || null,
+        members: c.members,
+        timeline: c.timeline,
+        busy,
+      });
+    }
+    return out;
+  }
+
+  getChat(chatId) {
+    const c = this._getRawChat(chatId);
+    return c ? this._formatChatForApi(c) : null;
+  }
+
+  getRawChat(chatId) {
+    return this._getRawChat(chatId);
+  }
+
+  getRawActiveChats() {
+    return this.state.chats.filter((c) => c && c.status !== "archived");
+  }
+
+  _scheduleMemoryDistill(chat, reason = "milestone", { delayMs = 10000 } = {}) {
+    const distiller = this.deps.memoryDistiller;
+    if (!distiller || !chat?.id) return false;
+    const cfg = this._memoryConfig || normalizeMemoryConfig({});
+    if (!cfg.enabled) return false;
+    if (reason === "archive" && !cfg.autoDistillOnArchive) return false;
+    if (reason === "mr_merged" && !cfg.autoDistillOnMrMerged) return false;
+    if ((reason === "batch_done" || reason === "external_reply") && !cfg.autoDistillOnBatchDone) return false;
+    return distiller.scheduleDistill(chat, { reason, delayMs });
+  }
+
+  _getRawChat(chatId) {
+    if (!chatId) return null;
+    const hit = this._chatById.get(chatId);
+    if (hit) return hit;
+    const found = this.state.chats.find((x) => x.id === chatId) || null;
+    if (found) this._chatById.set(found.id, found);
+    return found;
+  }
+
+  getSummary() {
+    const activeChats = this.state.chats.filter((c) => c.status !== "archived");
+    let busyMembers = 0;
+    let activeMrCount = 0;
+    let totalUnread = 0;
+    let pendingRecoveryCount = 0;
+    let resumingCount = 0;
+    for (const c of activeChats) {
+      totalUnread += Number(c.unreadCount || 0);
+      for (const m of c.members || []) {
+        if (this._runtimes.get(this._runtimeKey(c.id, m.id))?.busy) busyMembers++;
+        if (m.role === "mr_review" && m.engine === "mr_gateway" && ACTIVE_MR_STATUSES.has(m.status)) activeMrCount++;
+      }
+      const rec = this._formatRecoveryForApi(c);
+      if (rec) {
+        if (rec.status === "resuming") resumingCount++;
+        else if (rec.status === "pending" || rec.status === "paused" || rec.status === "failed") {
+          pendingRecoveryCount++;
+        }
+      }
+    }
+    return {
+      totalChats: this.state.chats.length,
+      activeChats: activeChats.length,
+      archivedChats: this.state.chats.length - activeChats.length,
+      busyMembers,
+      activeMrCount,
+      totalUnread,
+      pendingRecoveryCount,
+      resumingCount,
+      roleTemplates: Object.values(ROLE_TEMPLATES),
+      scalingDefaults: this._getScalingDefaults(),
+    };
+  }
+
+  getOccupiedRepoPaths(excludeOwnerId = "") {
+    const paths = new Set();
+    const excludeStr = String(excludeOwnerId || "");
+    const excludeIsChatOnly = Boolean(excludeStr) && !excludeStr.includes(":");
+    const excludeChatId = excludeStr.includes(":") ? excludeStr.split(":")[0] : excludeStr;
+    for (const c of this.state.chats) {
+      if (c.status === "archived") continue;
+      if (excludeIsChatOnly && c.id === excludeChatId) continue;
+      const sameChat = Boolean(excludeChatId) && c.id === excludeChatId;
+      if (!sameChat) {
+        if (c.worktree?.worktreePath && isExistingDir(c.worktree.worktreePath)) paths.add(c.worktree.worktreePath);
+        else if (c.defaultCwd) paths.add(c.defaultCwd);
+      }
+      for (const m of c.members || []) {
+        if (this._runtimeKey(c.id, m.id) === excludeStr) continue;
+        if (m.worktreePath && isExistingDir(m.worktreePath)) paths.add(m.worktreePath);
+        else if (m.cwd && isExistingDir(m.cwd)) paths.add(m.cwd);
+      }
+    }
+    return paths;
+  }
+
+  getAllMrBindings() {
+    const bindings = [];
+    for (const c of this.state.chats) {
+      if (c.status === "archived") continue;
+      for (const m of c.members || []) {
+        if (m.role !== "mr_review" || m.engine !== "mr_gateway" || !m.mr) continue;
+        const dev = this._findPairedDev(c, m);
+        const devBusy = dev ? Boolean(this._runtimes.get(this._runtimeKey(c.id, dev.id))?.busy) : false;
+        bindings.push({
+          chatId: c.id,
+          chatTitle: c.title,
+          memberId: m.id,
+          memberLabel: m.label,
+          key: `mr_${m.mr.repoId}_${m.mr.mrId}`,
+          status: m.status,
+          busy: devBusy,
+          ...m.mr,
+        });
+      }
+    }
+    return bindings;
+  }
+
+  _emitChatUpdated(chat, { persist = true } = {}) {
+    if (!this._isChatLive(chat)) return;
+    if (persist === "async") {
+      this._persistChat(chat, { urgent: false });
+    } else if (persist !== false) {
+      this._persistChat(chat, { urgent: true });
+    }
+    this._emit("chat_updated", { chat: this._formatChatForApi(chat) });
+  }
+
+  _appendTimeline(chat, entry, { incrementUnread = false, persist = true } = {}) {
+    const item = {
+      id: entry.id || this._nextId("msg"),
+      ts: entry.ts || Date.now(),
+      kind: entry.kind || "member",
+      ...entry,
+    };
+    if (!this._isChatLive(chat)) return item;
+    chat.timeline.push(item);
+    if (chat.timeline.length > MAX_CHAT_TIMELINE) {
+      chat.timeline.splice(0, chat.timeline.length - MAX_CHAT_TIMELINE);
+    }
+    chat.updatedAt = item.ts;
+    if (incrementUnread) {
+      chat.unreadCount = (chat.unreadCount || 0) + 1;
+    }
+    this.state.chats.sort(compareChatsDesc);
+    this._emitChatUpdated(chat, { persist });
+    return item;
+  }
+
+  // MARK: - Chat Lifecycle
+
+  createChat({
+    title = "",
+    workspaceId = "",
+    defaultCwd = "",
+    previewDomain = "",
+    initialRoles = [],
+    linkedSession = null,
+    initialPrompt = "",
+    initialAttachments = [],
+    initialChatRefs = [],
+    moderatorModel = "",
+    moderatorEffort = "",
+    moderatorMode = "",
+    moderatorProvider = "",
+    model = "",
+    effort = "",
+    provider = "",
+    permissionMode = "",
+    automationMeta = null,
+    scaling = null,
+    directToModerator = false,
+    directToModeratorMeta = null,
+    ...restCreateOptions
+  } = {}) {
+    const resolvedLinkedInput = linkedSession || extractPersistedLinkedSession(restCreateOptions);
+    const now = Date.now();
+    const cleanInitialAttachments = this._mergeAndEnrichAttachments(initialAttachments, initialChatRefs);
+    const promptStr = String(initialPrompt ?? "").trim();
+    const firstAtt = cleanInitialAttachments[0] || null;
+    const attachmentTitleFallback = firstAtt
+      ? firstAtt.kind === "chat_ref"
+        ? `引用 ${String(firstAtt.title || firstAtt.name || firstAtt.chatId || "").trim().replace(/\s+/g, " ")}`.slice(0, 28)
+        : String(firstAtt.name || "").trim().replace(/\s+/g, " ").slice(0, 28) || "附件协作对话"
+      : "";
+    const cleanTitle =
+      String(title || "").trim() ||
+      (promptStr ? promptStr.replace(/\s+/g, " ").slice(0, 28) : "") ||
+      attachmentTitleFallback ||
+      (resolvedLinkedInput?.sessionTitle ? `来自 ${resolvedLinkedInput.sessionTitle}` : "新协作对话");
+
+    const rawWsId = String(workspaceId || "").trim();
+    const wsStore = this.workspaceStore;
+    const isExplicitNone = rawWsId === WORKSPACE_NONE;
+    const resolvedWs = !isExplicitNone && rawWsId && typeof wsStore?.get === "function" ? wsStore.get(rawWsId) : null;
+    const resolvedWorkspaceId = isExplicitNone
+      ? WORKSPACE_NONE
+      : rawWsId
+        ? wsStore
+          ? resolvedWs
+            ? resolvedWs.id
+            : ""
+          : rawWsId
+        : "";
+    let resolvedDefaultCwd = String(defaultCwd || "").trim();
+    if (!resolvedDefaultCwd && resolvedWs?.folders?.length > 0) {
+      resolvedDefaultCwd = resolvedWs.folders[0];
+    }
+
+    const effectiveModModel = String(moderatorModel || model || resolvedWs?.defaultModel || "").trim();
+    const effectiveModEffort = String(moderatorEffort || effort || resolvedWs?.defaultEffort || "").trim();
+    const effectiveModProvider = normalizeProviderId(moderatorProvider || provider);
+    const effectivePermissionMode = normalizePermissionMode(
+      permissionMode || resolvedWs?.defaultPermissionMode || "full_auto",
+      "full_auto",
+    );
+
+    const mod = this._createModeratorMember({
+      model: effectiveModModel,
+      effort: effectiveModEffort,
+      mode: moderatorMode,
+      provider: effectiveModProvider,
+    });
+    const chatId = this._nextId("chat");
+    const existingDomains = this._collectActivePreviewDomains();
+    let resolvedDomain;
+    if (previewDomain && String(previewDomain).trim()) {
+      resolvedDomain = normalizePreviewDomain(previewDomain, this._config.previewDomainSuffix);
+      if (existingDomains.has(resolvedDomain.toLowerCase())) {
+        const err = new Error(`预览域名已被其他活跃对话占用: ${resolvedDomain}`);
+        err.statusCode = 409;
+        throw err;
+      }
+    } else {
+      resolvedDomain = buildDefaultPreviewDomain(
+        { id: chatId, title: cleanTitle },
+        { domainSuffix: this._config.previewDomainSuffix, existingDomains },
+      );
+    }
+
+    const chat = {
+      id: chatId,
+      title: cleanTitle,
+      status: "active",
+      pinned: false,
+      pinnedAt: 0,
+      workspaceId: resolvedWorkspaceId,
+      defaultCwd: resolvedDefaultCwd,
+      permissionMode: effectivePermissionMode,
+      previewDomain: resolvedDomain,
+      worktree: null,
+      ...(automationMeta && typeof automationMeta === "object"
+        ? { automationMeta: { ...automationMeta }, isAutomation: true }
+        : {}),
+      linkedSession: normalizeLinkedSession(resolvedLinkedInput),
+      scaling: normalizeScalingOverride(scaling),
+      activeDispatch: null,
+      checkpoint: null,
+      checkpoints: [],
+      unreadCount: 0,
+      createdAt: now,
+      updatedAt: now,
+      members: [mod],
+      timeline: [],
+      resources: [],
+      pendingQuestions: [],
+      questionHistory: [],
+    };
+
+    this.state.chats.unshift(chat);
+    this.state.chats.sort(compareChatsDesc);
+    this._chatById.set(chat.id, chat);
+
+    // Optional initial roles (e.g., ["dev", "qa"] or structured objects)
+    const invitedAsync = [];
+    for (const rawRole of Array.isArray(initialRoles) ? initialRoles : []) {
+      const spec = typeof rawRole === "string" ? { role: rawRole } : rawRole;
+      if (!spec?.role || spec.role === "moderator") continue;
+      if (spec.role === "mr_review") {
+        invitedAsync.push(this.inviteMember(chat.id, spec, { silent: true }).catch(() => {}));
+      } else {
+        this._addAgyMemberSync(chat, spec);
+      }
+    }
+
+    this._appendTimeline(chat, {
+      kind: "system",
+      sender: { memberId: "system", role: "system", label: "系统", roleTag: "" },
+      text:
+        `已创建协作对话「${chat.title}」` +
+        (chat.linkedSession?.sessionId
+          ? `（关联外部会话：${chat.linkedSession.sessionTitle || chat.linkedSession.sessionId}）`
+          : "") +
+        `，群内成员：${chat.members.map((m) => m.label).join("、")}`,
+    });
+
+    if (promptStr || cleanInitialAttachments.length > 0) {
+      const kick = () => {
+        if (directToModerator) {
+          if (!promptStr) return Promise.resolve(null);
+          return Promise.resolve(
+            this._deliverExternalTriggerToModerator(chat, promptStr, directToModeratorMeta || {}),
+          ).catch((err) => {
+            this.logger.error?.(`[collab] initialPrompt failed for ${chat.id}: ${err.message}`);
+          });
+        }
+        return Promise.resolve(
+          this.sendOwnerMessage(chat.id, promptStr, {
+            attachments: cleanInitialAttachments,
+            mode: mod.mode,
+          }),
+        ).catch((err) => {
+          this.logger.error?.(`[collab] initialPrompt failed for ${chat.id}: ${err.message}`);
+        });
+      };
+      if (invitedAsync.length > 0) {
+        void Promise.allSettled(invitedAsync).then(kick);
+      } else {
+        void kick();
+      }
+    }
+
+    return this._formatChatForApi(chat);
+  }
+
+  updateChat(chatId, patch = {}) {
+    const chat = this._getRawChat(chatId);
+    if (!chat) throw new Error(`协作对话不存在: ${chatId}`);
+    const prevDefaultCwd = String(chat.defaultCwd || "");
+    const prevWorkspaceId = String(chat.workspaceId || "");
+    const wasPinned = Boolean(chat.pinned);
+    const hasExplicitDefaultCwd = typeof patch.defaultCwd === "string";
+    const hasNonPinPatch =
+      (typeof patch.title === "string" && Boolean(patch.title.trim())) ||
+      hasExplicitDefaultCwd ||
+      patch.workspaceId !== undefined ||
+      patch.permissionMode !== undefined ||
+      patch.previewDomain !== undefined ||
+      patch.status === "active" ||
+      patch.status === "archived" ||
+      patch.scaling !== undefined ||
+      Boolean(extractPersistedLinkedSession(patch)) ||
+      (patch.autoReplyOnComplete !== undefined && Boolean(chat.linkedSession));
+    const isPinOnlyPatch = typeof patch.pinned === "boolean" && !hasNonPinPatch;
+    if (typeof patch.title === "string" && patch.title.trim()) {
+      chat.title = patch.title.trim();
+    }
+    if (hasExplicitDefaultCwd) {
+      chat.defaultCwd = patch.defaultCwd.trim();
+    }
+    if (patch.workspaceId !== undefined) {
+      const rawWsId = String(patch.workspaceId || "").trim();
+      const wsStore = this.deps?.workspaceStore || null;
+      if (rawWsId === WORKSPACE_NONE) {
+        chat.workspaceId = WORKSPACE_NONE;
+      } else if (!rawWsId) {
+        const hadExplicitWs = Boolean(prevWorkspaceId && prevWorkspaceId !== WORKSPACE_NONE);
+        const mod = (chat.members || []).find((m) => m.role === "moderator") || chat.members?.[0] || null;
+        const candidateCwd = String(chat.defaultCwd || mod?.cwd || "").trim();
+        const matchesAnyWsByCwd = Boolean(
+          candidateCwd &&
+            typeof wsStore?.findMatchingWorkspace === "function" &&
+            wsStore.findMatchingWorkspace(candidateCwd),
+        );
+        chat.workspaceId = hadExplicitWs || matchesAnyWsByCwd ? WORKSPACE_NONE : "";
+      } else if (wsStore && typeof wsStore.get === "function") {
+        const targetWs = wsStore.get(rawWsId);
+        if (!targetWs) {
+          const err = new Error(`工作区不存在: ${rawWsId}`);
+          err.statusCode = 404;
+          throw err;
+        }
+        chat.workspaceId = targetWs.id;
+        const hasExplicitCwd = typeof patch.defaultCwd === "string";
+        if (!hasExplicitCwd && !String(chat.defaultCwd || "").trim() && targetWs.folders?.length > 0) {
+          chat.defaultCwd = targetWs.folders[0];
+        }
+      } else {
+        chat.workspaceId = rawWsId;
+      }
+    }
+    if (patch.previewDomain !== undefined) {
+      const normalized = normalizePreviewDomain(patch.previewDomain, this._config.previewDomainSuffix);
+      const existingDomains = this._collectActivePreviewDomains(chat.id);
+      if (existingDomains.has(normalized.toLowerCase())) {
+        const err = new Error(`预览域名已被其他活跃对话占用: ${normalized}`);
+        err.statusCode = 409;
+        throw err;
+      }
+      chat.previewDomain = normalized;
+    }
+    if (patch.permissionMode !== undefined) {
+      const nextPerm = String(patch.permissionMode || "").trim().toLowerCase();
+      if (!PERMISSION_MODES.includes(nextPerm)) {
+        const err = new Error(`无效的权限模式: ${patch.permissionMode}（仅支持 readonly | safe_auto | full_auto）`);
+        err.statusCode = 400;
+        throw err;
+      }
+      if (chat.permissionMode !== nextPerm) {
+        const prevPerm = normalizePermissionMode(chat.permissionMode, "full_auto");
+        chat.permissionMode = nextPerm;
+        this._recycleIdleChatSessions(chat);
+        this._emit("permission_mode_changed", { chatId: chat.id, mode: nextPerm, previousMode: prevPerm });
+      }
+    }
+    if (patch.status === "active" || patch.status === "archived") {
+      const prevStatus = chat.status;
+      chat.status = patch.status;
+      if (patch.status === "archived") {
+        chat.pinned = false;
+        chat.pinnedAt = 0;
+        chat.checkpoint = null;
+        if (Array.isArray(chat.pendingQuestions) && chat.pendingQuestions.length > 0) {
+          for (const pq of chat.pendingQuestions) {
+            if (pq && pq.status === "pending") {
+              this._archiveQuestionRecord(chat, pq, "dismissed", { reason: "对话已归档" });
+            }
+          }
+          chat.pendingQuestions = [];
+        }
+        for (const m of chat.members || []) {
+          if (m.engine === "agy" && m.status === "interrupted") m.status = "idle";
+        }
+        void this._releaseChatResources(chat, { cleanupWorktree: true });
+        if (prevStatus !== "archived") {
+          this._scheduleMemoryDistill(chat, "archive", { delayMs: 500 });
+        }
+      }
+    }
+    if (typeof patch.pinned === "boolean") {
+      if (patch.pinned && chat.status !== "archived") {
+        const existingPinnedAt = Number(chat.pinnedAt || 0);
+        chat.pinned = true;
+        chat.pinnedAt =
+          wasPinned && Number.isFinite(existingPinnedAt) && existingPinnedAt > 0
+            ? Math.trunc(existingPinnedAt)
+            : Date.now();
+      } else {
+        chat.pinned = false;
+        chat.pinnedAt = 0;
+      }
+    }
+    if (patch.scaling !== undefined) {
+      if (patch.scaling === null) {
+        chat.scaling = null;
+      } else {
+        const nextOverride = normalizeScalingOverride(patch.scaling);
+        if (nextOverride) {
+          chat.scaling = { ...(chat.scaling || {}), ...nextOverride };
+        }
+      }
+    }
+    const linkedPatch = extractPersistedLinkedSession(patch);
+    if (linkedPatch) {
+      chat.linkedSession = normalizeLinkedSession({
+        ...(chat.linkedSession || {}),
+        ...linkedPatch,
+      });
+    } else if (patch.autoReplyOnComplete !== undefined && chat.linkedSession) {
+      chat.linkedSession.autoReplyOnComplete = Boolean(patch.autoReplyOnComplete);
+    }
+    const defaultCwdChanged = String(chat.defaultCwd || "") !== prevDefaultCwd;
+    const workspaceChanged = String(chat.workspaceId || "") !== prevWorkspaceId;
+    let worktreeDetached = false;
+    if (chat.worktree?.worktreePath && (hasExplicitDefaultCwd || defaultCwdChanged || workspaceChanged)) {
+      const staleWtMissing = !isExistingDir(chat.worktree.worktreePath, { bypassCache: true });
+      const nextCwdDiffersFromWt =
+        (hasExplicitDefaultCwd || defaultCwdChanged) &&
+        (!chat.defaultCwd || !isSameNormalizedPath(chat.defaultCwd, chat.worktree.worktreePath));
+      if (staleWtMissing || nextCwdDiffersFromWt) {
+        const oldWt = chat.worktree;
+        chat.worktree = null;
+        worktreeDetached = true;
+        if (oldWt.owned && oldWt.worktreePath) {
+          const usingMembers = (chat.members || []).filter(
+            (m) => m.worktreePath && isSameNormalizedPath(m.worktreePath, oldWt.worktreePath),
+          );
+          if (usingMembers.length > 0) {
+            if (!usingMembers.some((m) => m.ownedWorktree)) {
+              usingMembers[0].ownedWorktree = true;
+            }
+          } else if (!staleWtMissing && this.deps.worktreeManager) {
+            const anyInTurn = (chat.members || []).some(
+              (m) => this._runtimes.get(this._runtimeKey(chat.id, m.id))?.inTurn,
+            );
+            if (!anyInTurn) {
+              void this.deps.worktreeManager
+                .cleanupWorktree({
+                  worktreePath: oldWt.worktreePath,
+                  repoPath: oldWt.repoPath,
+                  ownedWorktree: true,
+                  ownerKey: chat.id,
+                })
+                .catch(() => {});
+            }
+          }
+        }
+      }
+    }
+    if (defaultCwdChanged || workspaceChanged || worktreeDetached) {
+      this._recycleIdleChatSessions(chat);
+    }
+    if (!isPinOnlyPatch) {
+      chat.updatedAt = Date.now();
+    }
+    this.state.chats.sort(compareChatsDesc);
+    this._emitChatUpdated(chat);
+    return this._formatChatForApi(chat);
+  }
+
+  markChatRead(chatId) {
+    const chat = this._getRawChat(chatId);
+    if (!chat) return null;
+    if (chat.unreadCount !== 0) {
+      chat.unreadCount = 0;
+      this._emitChatUpdated(chat);
+    }
+    return this._formatChatForApi(chat);
+  }
+
+  async deleteChat(chatId, { cleanupWorktree = true } = {}) {
+    const idx = this.state.chats.findIndex((c) => c.id === chatId);
+    if (idx < 0) return false;
+    // Remove synchronously before any await so concurrent create/delete cannot shift splice index
+    // and in-flight turns/callbacks immediately see the chat as non-live and never resurrect its file.
+    const [chat] = this.state.chats.splice(idx, 1);
+    this._chatById.delete(chatId);
+    this._dirtyChatIds.delete(chatId);
+    this.deps.browserBridge?.clearChat?.(chatId);
+    try {
+      this.permissionGuard?.cancelChatApprovals?.(chatId, "协作对话已删除");
+      this.permissionGuard?.clearSessionRules?.(chatId);
+    } catch {}
+    try {
+      this.checkpointManager?.pruneChat?.(chatId);
+    } catch {}
+    try {
+      this.chatStore.deleteChat(chatId);
+    } catch (err) {
+      this.logger.warn?.(`[collab] failed to delete persisted chat ${chatId}: ${err.message}`);
+    }
+    await this._releaseChatResources(chat, { cleanupWorktree });
+    this._emit("chat_removed", { chatId });
+    return true;
+  }
+
+  async _releaseChatResources(chat, { cleanupWorktree = true } = {}) {
+    this._supersedeActiveBatchesForChat(chat.id, { persist: false });
+    const worktreeCleanups = [];
+    let clearedAnyWorktreeRef = false;
+    for (const m of chat.members || []) {
+      const key = this._runtimeKey(chat.id, m.id);
+      const q = this._queues.get(key);
+      if (Array.isArray(q) && q.length > 0) {
+        const dropped = q.splice(0, q.length);
+        for (const j of dropped) {
+          try {
+            j.resolve?.({ aborted: true, deleted: true });
+          } catch {}
+        }
+      }
+      this._queues.delete(key);
+      const s = this._sessions.get(key);
+      if (s) {
+        this._sessions.delete(key);
+        await s.closeAndWait({ immediate: true }).catch(() => {});
+      }
+      const pAbort = this._providerAborts.get(key);
+      if (pAbort) {
+        this._providerAborts.delete(key);
+        try {
+          pAbort.abort("协作对话已释放");
+        } catch {}
+      }
+      this._runtimes.delete(key);
+      this._primed.delete(key);
+      if (cleanupWorktree && m.ownedWorktree && m.worktreePath && this.deps.worktreeManager) {
+        const wtPath = m.worktreePath;
+        const repoPath = m.repoPath || "";
+        worktreeCleanups.push(
+          this.deps.worktreeManager
+            .cleanupWorktree({
+              worktreePath: wtPath,
+              repoPath,
+              ownedWorktree: true,
+              ownerKey: key,
+            })
+            .then((cleaned) => {
+              if (cleaned || !isExistingDir(wtPath, { bypassCache: true })) {
+                if (this._clearWorktreeReferences(chat, wtPath, { targetMembers: [m], fallbackRepoPath: repoPath })) {
+                  clearedAnyWorktreeRef = true;
+                }
+              }
+            }),
+        );
+      }
+    }
+    if (cleanupWorktree && chat.worktree?.owned && chat.worktree.worktreePath && this.deps.worktreeManager) {
+      const wtPath = chat.worktree.worktreePath;
+      const repoPath = chat.worktree.repoPath || "";
+      worktreeCleanups.push(
+        this.deps.worktreeManager
+          .cleanupWorktree({
+            worktreePath: wtPath,
+            repoPath,
+            ownedWorktree: true,
+            ownerKey: chat.id,
+          })
+          .then((cleaned) => {
+            if (cleaned || !isExistingDir(wtPath, { bypassCache: true })) {
+              if (this._clearWorktreeReferences(chat, wtPath, { fallbackRepoPath: repoPath })) {
+                clearedAnyWorktreeRef = true;
+              }
+            }
+          }),
+      );
+    }
+    if (this.deps.resourceManager?.stopAllForChat) {
+      worktreeCleanups.push(this.deps.resourceManager.stopAllForChat(chat.id));
+    }
+    await Promise.allSettled(worktreeCleanups);
+    if (clearedAnyWorktreeRef && this._isChatLive(chat)) {
+      this._persistChat(chat);
+    }
+  }
+
+  // MARK: - Member Management (Multi-Instance Roles)
+
+  _computeUniqueMemberLabel(chat, { role, desiredLabel = "", specialty = "", cwd = "", mrId = "", repoName = "" }) {
+    const tpl = ROLE_TEMPLATES[role] || ROLE_TEMPLATES.custom;
+    const preserveBang = role === "mr_review";
+    const cleanDesired = sanitizeMemberLabel(desiredLabel, { preserveBang });
+    const base = cleanDesired || tpl.label;
+    const existingLabels = new Set((chat.members || []).map((m) => String(m.label || "").toLowerCase()));
+    const sameRoleCount = (chat.members || []).filter((m) => m.role === role).length;
+
+    if (cleanDesired) {
+      if (!existingLabels.has(cleanDesired.toLowerCase())) {
+        return cleanDesired;
+      }
+      for (let n = 2; n < 100; n++) {
+        const cand = `${cleanDesired}-${n}`;
+        if (!existingLabels.has(cand.toLowerCase())) return cand;
+      }
+    }
+
+    if (role !== "mr_review" && specialty) {
+      const seg = buildSpecialtyLabelSegment(specialty);
+      if (seg) {
+        const cand = `${tpl.label}·${seg}`;
+        if (!existingLabels.has(cand.toLowerCase())) return cand;
+        for (let n = 2; n < 100; n++) {
+          const numbered = `${cand}-${n}`;
+          if (!existingLabels.has(numbered.toLowerCase())) return numbered;
+        }
+      }
+    }
+
+    if (sameRoleCount === 0 && !existingLabels.has(base.toLowerCase())) {
+      return base;
+    }
+
+    if (role === "mr_review" && mrId) {
+      const cand1 = `MR评审·!${mrId}`;
+      if (!existingLabels.has(cand1.toLowerCase())) return cand1;
+      if (repoName) {
+        const cleanRepo = sanitizeMemberLabel(repoName);
+        const cand2 = `MR评审·${cleanRepo || repoName}!${mrId}`;
+        if (!existingLabels.has(cand2.toLowerCase())) return cand2;
+      }
+    }
+
+    if (cwd) {
+      const dirBase = sanitizeMemberLabel(path.basename(cwd));
+      if (dirBase) {
+        const cand = `${base}·${dirBase}`;
+        if (!existingLabels.has(cand.toLowerCase())) return cand;
+      }
+    }
+
+    for (let n = 2; n < 100; n++) {
+      const cand = `${base}-${n}`;
+      if (!existingLabels.has(cand.toLowerCase())) return cand;
+    }
+    return `${base}-${Date.now() % 1000}`;
+  }
+
+  _addAgyMemberSync(chat, spec = {}) {
+    const role = ROLE_TEMPLATES[spec.role] ? spec.role : "custom";
+    const tpl = ROLE_TEMPLATES[role];
+    const cwd = String(spec.cwd || "").trim();
+    const specialty = normalizeSpecialty(spec.specialty);
+    const ownedPaths = normalizeOwnedPaths(spec.ownedPaths);
+    const currentTask = normalizeCurrentTask(spec.currentTask || spec.taskSummary);
+    const label = this._computeUniqueMemberLabel(chat, {
+      role,
+      desiredLabel: spec.label || spec.name || "",
+      specialty,
+      cwd,
+    });
+    const lastMsg = chat.timeline[chat.timeline.length - 1];
+    const ws = this._resolveChatWorkspace(chat);
+    const member = {
+      id: this._nextId("mem"),
+      role,
+      label,
+      roleTag: String(spec.roleTag || (role === "custom" ? label : tpl.roleTag)),
+      builtin: false,
+      engine: "agy",
+      provider: normalizeProviderId(spec.provider),
+      model: String(spec.model || ws?.defaultModel || "").trim(),
+      effort: normalizeEffort(spec.effort || ws?.defaultEffort || ""),
+      mode: normalizeMode(spec.mode),
+      ...(spec.permissionMode ? { permissionMode: normalizePermissionMode(spec.permissionMode, "full_auto") } : {}),
+      cwd,
+      worktreePath: String(spec.worktreePath || "").trim(),
+      repoPath: String(spec.repoPath || "").trim(),
+      ownedWorktree: Boolean(spec.ownedWorktree),
+      specialty,
+      ownedPaths,
+      currentTask,
+      dynamic: Boolean(spec.dynamic),
+      allocatedBy: String(spec.allocatedBy || "").trim(),
+      allocationReason: String(spec.allocationReason || spec.reason || "").trim().slice(0, 240),
+      isolateWorktree: Boolean(spec.isolateWorktree),
+      systemPrompt: String(spec.systemPrompt || "").trim(),
+      conversationId: "",
+      lastSeenMsgId: lastMsg?.id || "",
+      lastUsage: null,
+      cumulativeUsage: null,
+      compactedSummary: "",
+      status: "idle",
+      createdAt: Date.now(),
+    };
+    chat.members.push(member);
+    return member;
+  }
+
+  _isMemberIdle(chatId, memberId) {
+    const key = this._runtimeKey(chatId, memberId);
+    const rt = this._runtimes.get(key);
+    const q = this._queues.get(key);
+    const chat = this._getRawChat(chatId);
+    const member = chat?.members?.find((m) => m.id === memberId);
+    if (member?.status === "interrupted") return false;
+    return !rt?.busy && !rt?.inTurn && (!Array.isArray(q) || q.length === 0);
+  }
+
+  _checkRoleSpawnCap(chat, role, { bypassCap = false, isAllocateRoles = false } = {}) {
+    if (bypassCap) return { allowed: true, code: "", reason: "" };
+    const eff = this._getEffectiveScaling(chat);
+    const sameRoleCount = (chat.members || []).filter((m) => m.role === role).length;
+    const dynamicCount = (chat.members || []).filter(
+      (m) => m.dynamic && !m.builtin && m.role !== "moderator",
+    ).length;
+
+    if (!eff.enabled) {
+      if (isAllocateRoles) {
+        return { allowed: false, code: "scaling_disabled", reason: "动态扩容已关闭，仅允许复用已有成员" };
+      }
+      if ((role === "dev" || role === "qa") && sameRoleCount >= 1) {
+        return { allowed: false, code: "scaling_disabled", reason: "动态扩容已关闭，禁止新增同类型多实例" };
+      }
+    }
+    if (role === "dev" && sameRoleCount >= eff.maxDev) {
+      return { allowed: false, code: "role_cap", reason: `研发角色人数已达上限 (${eff.maxDev})` };
+    }
+    if (role === "qa" && sameRoleCount >= eff.maxQa) {
+      return { allowed: false, code: "role_cap", reason: `测试角色人数已达上限 (${eff.maxQa})` };
+    }
+    if (dynamicCount >= eff.maxTotalDynamic) {
+      return { allowed: false, code: "total_cap", reason: `动态分配角色总数已达上限 (${eff.maxTotalDynamic})` };
+    }
+    return { allowed: true, code: "", reason: "" };
+  }
+
+  _findReusableIdleMember(chat, { role, label = "", specialty = "", cwd = "", excludeIds = null } = {}) {
+    const excluded = excludeIds instanceof Set ? excludeIds : new Set();
+    const cleanLabel = sanitizeMemberLabel(label).toLowerCase();
+    const cleanSpec = normalizeSpecialty(specialty).toLowerCase();
+    const cleanCwd = String(cwd || "").trim();
+
+    const candidates = (chat.members || []).filter(
+      (m) => m.role === role && m.engine === "agy" && !excluded.has(m.id) && this._isMemberIdle(chat.id, m.id),
+    );
+    if (candidates.length === 0) return null;
+
+    const scored = candidates
+      .map((m) => {
+        let score = 0;
+        const mLabel = String(m.label || "").toLowerCase();
+        const mSpec = normalizeSpecialty(m.specialty).toLowerCase();
+        const mCwd = this.getEffectiveCwd(chat, m);
+        if (cleanCwd && mCwd && path.resolve(cleanCwd) !== path.resolve(mCwd)) {
+          // If a specific different cwd is requested and member already has a bound cwd/worktree, penalize strongly
+          if (m.worktreePath || m.cwd) return { m, score: -100 };
+        } else if (cleanCwd && mCwd && path.resolve(cleanCwd) === path.resolve(mCwd)) {
+          score += 5;
+        }
+        if (cleanLabel && mLabel === cleanLabel) score += 50;
+        if (cleanSpec && mSpec && mSpec === cleanSpec) score += 40;
+        else if (cleanSpec && mSpec && (mSpec.includes(cleanSpec) || cleanSpec.includes(mSpec))) score += 20;
+        else if (!mSpec) score += 10; // Generic idle member is easy to re-specialize
+        return { m, score };
+      })
+      .filter((x) => x.score >= 0)
+      .sort((a, b) => b.score - a.score || (a.m.createdAt || 0) - (b.m.createdAt || 0));
+
+    return scored[0]?.m || null;
+  }
+
+  _findLeastLoadedMember(chat, { role, cwd = "", extraLoad = null } = {}) {
+    const cleanCwd = String(cwd || "").trim();
+    const candidates = (chat.members || []).filter((m) => m.role === role && m.engine === "agy");
+    if (candidates.length === 0) return null;
+    const scored = candidates.map((m, idx) => {
+      const key = this._runtimeKey(chat.id, m.id);
+      const rt = this._runtimes.get(key);
+      const qLen = (this._queues.get(key) || []).length;
+      const extra = extraLoad instanceof Map ? Number(extraLoad.get(m.id) || 0) : 0;
+      const load = (rt?.busy || rt?.inTurn ? 1 : 0) + qLen + extra;
+      const mCwd = this.getEffectiveCwd(chat, m);
+      const cwdMismatch = cleanCwd && mCwd && path.resolve(cleanCwd) !== path.resolve(mCwd) ? 1 : 0;
+      return { m, load, cwdMismatch, idx };
+    });
+    scored.sort((a, b) => a.cwdMismatch - b.cwdMismatch || a.load - b.load || a.idx - b.idx);
+    return scored[0]?.m || null;
+  }
+
+  async inviteMember(chatId, spec = {}, { silent = false, invitedBy = "我", allocatedBy = "", bypassCap } = {}) {
+    const chat = this._getRawChat(chatId);
+    if (!chat) throw new Error(`协作对话不存在: ${chatId}`);
+
+    const role = ROLE_TEMPLATES[spec.role] ? spec.role : "custom";
+    if (role === "moderator") {
+      throw new Error("每个协作对话已内置唯一的「主管理」");
+    }
+
+    if (role === "mr_review") {
+      return this._inviteMrReviewMember(chat, spec, { silent, invitedBy });
+    }
+
+    const effectiveBypass = bypassCap !== undefined ? Boolean(bypassCap) : invitedBy === "我";
+    const specialty = normalizeSpecialty(spec.specialty);
+    const ownedPaths = normalizeOwnedPaths(spec.ownedPaths);
+    const currentTask = normalizeCurrentTask(spec.currentTask || spec.taskSummary || spec.initialMessage || "");
+
+    if (spec.reuseIdle === true) {
+      const reusable = this._findReusableIdleMember(chat, {
+        role,
+        label: spec.label || spec.name || "",
+        specialty,
+        cwd: spec.cwd || "",
+      });
+      if (reusable) {
+        if (specialty) reusable.specialty = specialty;
+        if (ownedPaths.length > 0) reusable.ownedPaths = ownedPaths;
+        if (currentTask) reusable.currentTask = currentTask;
+        if (spec.allocationReason || spec.reason) {
+          reusable.allocationReason = String(spec.allocationReason || spec.reason).trim().slice(0, 240);
+        }
+        chat.updatedAt = Date.now();
+        this._emitChatUpdated(chat);
+        if (spec.initialMessage && String(spec.initialMessage).trim()) {
+          void this._enqueueMemberTurn(chat.id, reusable.id, {
+            triggerPrompt: String(spec.initialMessage).trim(),
+            fromLabel: invitedBy,
+            isAutoHandoff: invitedBy !== "我",
+          }).catch((err) => {
+            this.logger.error?.(`[collab] initialMessage for ${reusable.label} failed: ${err.message}`);
+          });
+        }
+        return {
+          chat: this._formatChatForApi(chat),
+          member: this._formatMemberForApi(chat, reusable),
+          reused: true,
+        };
+      }
+    }
+
+    const capCheck = this._checkRoleSpawnCap(chat, role, { bypassCap: effectiveBypass, isAllocateRoles: false });
+    if (!capCheck.allowed) {
+      throw new Error(capCheck.reason);
+    }
+
+    const isDynamic = spec.dynamic !== undefined ? Boolean(spec.dynamic) : invitedBy !== "我";
+    const resolvedAllocatedBy =
+      String(allocatedBy || spec.allocatedBy || "").trim() || (invitedBy === "我" ? "owner" : invitedBy);
+
+    const member = this._addAgyMemberSync(chat, {
+      ...spec,
+      specialty,
+      ownedPaths,
+      currentTask,
+      dynamic: isDynamic,
+      allocatedBy: resolvedAllocatedBy,
+    });
+    chat.updatedAt = Date.now();
+    if (!silent) {
+      const specSuffix = member.specialty ? ` · ${member.specialty}` : "";
+      this._appendTimeline(chat, {
+        kind: "system",
+        sender: { memberId: "system", role: "system", label: "系统", roleTag: "" },
+        text: `${invitedBy} 拉入「${member.label}」（${member.roleTag}${specSuffix}）加入协作群`,
+        ...(isDynamic
+          ? {
+              meta: {
+                eventType: "member_spawned",
+                memberId: member.id,
+                memberLabel: member.label,
+                role: member.role,
+                specialty: member.specialty,
+                ownedPaths: member.ownedPaths,
+                reason: member.allocationReason,
+              },
+            }
+          : {}),
+      });
+    } else {
+      this._emitChatUpdated(chat);
+    }
+
+    if (spec.initialMessage && String(spec.initialMessage).trim()) {
+      void this._enqueueMemberTurn(chat.id, member.id, {
+        triggerPrompt: String(spec.initialMessage).trim(),
+        fromLabel: invitedBy,
+        isAutoHandoff: invitedBy !== "我",
+      }).catch((err) => {
+        this.logger.error?.(`[collab] initialMessage for ${member.label} failed: ${err.message}`);
+      });
+    }
+
+    return {
+      chat: this._formatChatForApi(chat),
+      member: this._formatMemberForApi(chat, member),
+      reused: false,
+    };
+  }
+
+  inviteRole(chatId, spec = {}, opts = {}) {
+    return this.inviteMember(chatId, spec, opts);
+  }
+
+  async _inviteMrReviewMember(chat, spec = {}, { silent = false, invitedBy = "我" } = {}) {
+    const mrGateway = this.deps.mrGateway;
+    const mrSpec = spec.mr && typeof spec.mr === "object" ? { ...spec, ...spec.mr } : spec;
+    const parsed = parseGenericReviewInput(mrSpec, this.pluginHost);
+
+    const rawMode = String(mrSpec.reviewMode || mrSpec.mrReviewMode || "").trim().toLowerCase();
+    const isExplicitPeer =
+      rawMode === "peer_review" ||
+      rawMode === "peer" ||
+      rawMode === "review_others" ||
+      rawMode === "review_peer" ||
+      rawMode === "reviewer" ||
+      String(mrSpec.engine || "").trim().toLowerCase() === "agy";
+    const isExplicitGateway =
+      rawMode === "author_gateway" ||
+      rawMode === "gateway" ||
+      rawMode === "author" ||
+      rawMode === "my_mr" ||
+      rawMode === "track" ||
+      Boolean(mrSpec.assignedByDispatcher);
+
+    // If no MR ID is provided at all and not explicitly asking for gateway mode, spawn peer_review AI reviewer!
+    if (isExplicitPeer || (!isExplicitGateway && (!parsed.repoId || !parsed.mrId))) {
+      return this._invitePeerMrReviewer(chat, mrSpec, { parsed, detail: {}, reviewAuthor: String(mrSpec.author || "").trim(), silent, invitedBy });
+    }
+
+    if (!parsed.repoId || !parsed.mrId) {
+      throw new Error("拉入「MR 评审（跟踪本人 PR/MR）」网关角色时请提供有效的评审链接（含 mrId 与 repoId）或 repoId + mrId");
+    }
+
+    let detail = mrSpec.prefetchedDetail && typeof mrSpec.prefetchedDetail === "object" ? mrSpec.prefetchedDetail : {};
+    if (!mrSpec.prefetchedDetail && mrGateway) {
+      try {
+        detail = await mrGateway.fetchMrDetail(parsed.repoId, parsed.mrId);
+      } catch (err) {
+        if (!mrSpec.sourceBranch) {
+          this.logger.warn?.(`[collab] fetchMrDetail failed for !${parsed.mrId}: ${err.message}`);
+        }
+      }
+    }
+
+    const reviewAuthor = formatReviewAuthor(detail) || String(mrSpec.author || "").trim();
+    const ownerAccount = {
+      myUserName: this.deps.bridge?.filter?.myUserName || this.deps.getRawConfig?.()?.account?.myUserName || "",
+      myDisplayName: this.deps.bridge?.filter?.myDisplayName || this.deps.getRawConfig?.()?.account?.myDisplayName || "",
+    };
+    const hasOwnerIdentity = Boolean(ownerAccount.myUserName || ownerAccount.myDisplayName);
+    const isOthersMr =
+      !isExplicitGateway &&
+      Boolean(reviewAuthor) &&
+      hasOwnerIdentity &&
+      !isAuthorMatchingAccount(reviewAuthor, ownerAccount);
+
+    if (isOthersMr) {
+      return this._invitePeerMrReviewer(chat, mrSpec, { parsed, detail, reviewAuthor, silent, invitedBy });
+    }
+
+    // Deduplicate same MR already bound in this chat (gateway mode)
+    const existingInChat = chat.members.find(
+      (m) =>
+        m.role === "mr_review" &&
+        m.engine === "mr_gateway" &&
+        String(m.mr?.repoId) === String(parsed.repoId) &&
+        String(m.mr?.mrId) === String(parsed.mrId) &&
+        ACTIVE_MR_STATUSES.has(m.status),
+    );
+    if (existingInChat) {
+      return {
+        chat: this._formatChatForApi(chat),
+        member: this._formatMemberForApi(chat, existingInChat),
+        existed: true,
+      };
+    }
+
+    const repoName =
+      parsed.repoName ||
+      detail.repoName ||
+      detail.projectName ||
+      detail.sourceRepoName ||
+      String(mrSpec.repoName || `repo-${parsed.repoId}`);
+    const sourceBranch = String(mrSpec.sourceBranch || detail.sourceBranch || detail.source_branch || "").trim();
+    const targetBranch = String(mrSpec.targetBranch || detail.targetBranch || detail.target_branch || "master").trim();
+    const title = String(mrSpec.title || detail.title || detail.name || `MR !${parsed.mrId}`).trim();
+    const mrUrl = buildCanonicalReviewUrl(
+      {
+        repoPath:
+          parsed.repoPath ||
+          detail.targetRepo?.pathWithNamespace ||
+          detail.sourceRepo?.pathWithNamespace ||
+          "",
+        repoName,
+        repoId: parsed.repoId,
+        mrId: parsed.mrId,
+        fallbackUrl: parsed.rawUrl || detail.url || detail.webUrl || "",
+      },
+      this.pluginHost,
+    );
+
+    const recentDispatch = mrGateway?.getRecentDispatch?.(parsed.repoId, parsed.mrId) || null;
+    const requestInitialReview =
+      mrSpec.requestInitialReview !== undefined
+        ? Boolean(mrSpec.requestInitialReview)
+        : Boolean(mrGateway?.config?.autoRequestInitialReview);
+
+    const explicitReviewer = mrSpec.preferredReviewer
+      ? mrGateway?.resolveReviewerSpec?.(mrSpec.preferredReviewer) || null
+      : null;
+    const dispatcherReviewer = recentDispatch?.assignedReviewer || mrSpec.assignedReviewer || null;
+    const reviewerOrder = mrGateway
+      ? mrGateway.buildReviewerOrder(
+          getReviewerId(explicitReviewer) || getReviewerId(dispatcherReviewer) || explicitReviewer?.name || "",
+        )
+      : [];
+    const initialReviewer =
+      explicitReviewer || dispatcherReviewer || (requestInitialReview ? reviewerOrder[0] || null : null);
+    const initialReviewerId = getReviewerId(initialReviewer);
+    const reviewerIndex = initialReviewerId
+      ? Math.max(0, reviewerOrder.findIndex((r) => getReviewerId(r) === initialReviewerId))
+      : 0;
+
+    // Pair with existing dev member (or create one if requested / missing)
+    let pairedDev = null;
+    if (mrSpec.pairedDevMemberId) {
+      pairedDev = chat.members.find((m) => m.id === mrSpec.pairedDevMemberId && m.role === "dev") || null;
+    }
+    if (!pairedDev) {
+      pairedDev = chat.members.find((m) => m.role === "dev") || null;
+    }
+    if (!pairedDev && mrSpec.ensureDev !== false) {
+      const resolvedRepoPath =
+        mrSpec.worktreePath ||
+        mrSpec.repoPath ||
+        this.deps.worktreeManager?.resolveLocalRepoPath?.(repoName, "") ||
+        chat.defaultCwd ||
+        "";
+      pairedDev = this._addAgyMemberSync(chat, {
+        role: "dev",
+        cwd: resolvedRepoPath,
+        worktreePath: mrSpec.worktreePath || "",
+        repoPath: mrSpec.repoPath || "",
+        model: this._config.mrDevModel || "",
+      });
+    } else if (pairedDev && mrSpec.worktreePath && !pairedDev.worktreePath) {
+      pairedDev.worktreePath = String(mrSpec.worktreePath);
+    }
+
+    const label = this._computeUniqueMemberLabel(chat, {
+      role: "mr_review",
+      desiredLabel: spec.label || "",
+      mrId: parsed.mrId,
+      repoName,
+    });
+
+    const initialMsgIds = [
+      ...(Array.isArray(mrSpec.initialDispatchMsgIds) ? mrSpec.initialDispatchMsgIds : []),
+      ...(Array.isArray(recentDispatch?.msgIds) ? recentDispatch.msgIds : []),
+    ].map(String);
+
+    const member = {
+      id: this._nextId("mem"),
+      role: "mr_review",
+      mrReviewMode: "author_gateway",
+      label,
+      roleTag: "MR 评审",
+      builtin: false,
+      engine: "mr_gateway",
+      pairedDevMemberId: pairedDev?.id || "",
+      status: "reviewing",
+      createdAt: Date.now(),
+      mr: {
+        repoId: String(parsed.repoId),
+        mrId: String(parsed.mrId),
+        repoName,
+        title,
+        mrUrl,
+        sourceBranch,
+        targetBranch,
+        groupSessionId: String(mrSpec.groupSessionId || mrGateway?.config?.defaultGroupSessionId || ""),
+        autoMerge: mrSpec.autoMerge !== undefined ? Boolean(mrSpec.autoMerge) : mrGateway?.config?.defaultAutoMerge ?? true,
+        requestInitialReview,
+        note: String(mrSpec.note || "").trim(),
+        inputWorktreePath: String(mrSpec.worktreePath || "").trim(),
+        inputRepoPath: String(mrSpec.repoPath || "").trim(),
+        reviewers: reviewerOrder,
+        reviewerIndex,
+        currentReviewer: initialReviewer,
+        triedReviewerIds: initialReviewerId ? [initialReviewerId] : [],
+        round: 0,
+        sameRootCauseStreak: 0,
+        lastRootCauseTag: "",
+        deepAuditMode: false,
+        sentGroupMsgIds: [...new Set(initialMsgIds)].slice(-100),
+        checkpointsSummary: null,
+        lastError: "",
+        allPassNotifiedAt: 0,
+        lastNotifiedPendingAiSig: "",
+      },
+    };
+    chat.members.push(member);
+
+    if (!silent) {
+      const reviewerDesc = initialReviewer
+        ? `评审人 @${initialReviewer.name}`
+        : "等待调度器自动分配评审人";
+      this._appendTimeline(chat, {
+        kind: "system",
+        sender: { memberId: "system", role: "system", label: "系统", roleTag: "" },
+        text:
+          `${invitedBy} 拉入「${member.label}」绑定 ${repoName} !${parsed.mrId}（${title}）\n` +
+          `分支：${sourceBranch || "?"} → ${targetBranch} | 自动合并：${member.mr.autoMerge ? "开启" : "关闭"} | ${reviewerDesc}` +
+          (pairedDev ? ` | 对应研发：@${pairedDev.label}` : ""),
+        meta: { mrUrl, repoId: parsed.repoId, mrId: parsed.mrId },
+      });
+    } else {
+      this._emitChatUpdated(chat);
+    }
+
+    if (mrSpec.initialDispatchText) {
+      this._appendTimeline(chat, {
+        kind: "member",
+        sender: { memberId: member.id, role: "mr_review", label: member.label, roleTag: "MR 评审" },
+        subtitle: "自动分派",
+        text: String(mrSpec.initialDispatchText),
+        meta: { mrId: member.mr.mrId, assignedReviewer: initialReviewer?.name || "" },
+      });
+    }
+
+    // Async bootstrap: optional initial review request + live checkpoint & AI comment check
+    void this._bootstrapMrMember(chat.id, member.id).catch((err) => {
+      this.logger.warn?.(`[collab] MR bootstrap error (${chat.id}/${member.id}): ${err.message}`);
+    });
+
+    return { chat: this._formatChatForApi(chat), member: this._formatMemberForApi(chat, member), existed: false };
+  }
+
+  async _invitePeerMrReviewer(chat, mrSpec = {}, { parsed = {}, detail = {}, reviewAuthor = "", silent = false, invitedBy = "我" } = {}) {
+    const mrGateway = this.deps.mrGateway;
+    let resolvedDetail = detail && typeof detail === "object" ? detail : {};
+    if (parsed.repoId && parsed.mrId && Object.keys(resolvedDetail).length === 0 && mrGateway) {
+      try {
+        resolvedDetail = await mrGateway.fetchMrDetail(parsed.repoId, parsed.mrId);
+      } catch (err) {
+        this.logger.warn?.(`[collab] peer MR fetchMrDetail failed for !${parsed.mrId}: ${err.message}`);
+      }
+    }
+
+    // Deduplicate same peer MR reviewer already in this chat
+    if (parsed.repoId && parsed.mrId) {
+      const existingPeer = chat.members.find(
+        (m) =>
+          m.role === "mr_review" &&
+          m.engine === "agy" &&
+          String(m.peerMr?.repoId) === String(parsed.repoId) &&
+          String(m.peerMr?.mrId) === String(parsed.mrId),
+      );
+      if (existingPeer) {
+        if (mrSpec.initialMessage && String(mrSpec.initialMessage).trim()) {
+          void this._enqueueMemberTurn(chat.id, existingPeer.id, {
+            triggerPrompt: String(mrSpec.initialMessage).trim(),
+            fromLabel: invitedBy,
+            isAutoHandoff: invitedBy !== "我",
+          }).catch((err) => {
+            this.logger.error?.(`[collab] initialMessage for existing peer ${existingPeer.label} failed: ${err.message}`);
+          });
+        }
+        return {
+          chat: this._formatChatForApi(chat),
+          member: this._formatMemberForApi(chat, existingPeer),
+          existed: true,
+        };
+      }
+    }
+
+    const repoName =
+      parsed.repoName ||
+      resolvedDetail.repoName ||
+      resolvedDetail.projectName ||
+      resolvedDetail.sourceRepoName ||
+      String(mrSpec.repoName || (parsed.repoId ? `repo-${parsed.repoId}` : "")).trim();
+    const sourceBranch = String(
+      mrSpec.sourceBranch || resolvedDetail.sourceBranch || resolvedDetail.source_branch || "",
+    ).trim();
+    const targetBranch = String(
+      mrSpec.targetBranch || resolvedDetail.targetBranch || resolvedDetail.target_branch || "",
+    ).trim();
+    const title = String(
+      mrSpec.title || resolvedDetail.title || resolvedDetail.name || (parsed.mrId ? `MR !${parsed.mrId}` : ""),
+    ).trim();
+    const author = reviewAuthor || formatReviewAuthor(resolvedDetail) || String(mrSpec.author || "").trim();
+    const mrUrl =
+      parsed.repoId && parsed.mrId
+        ? buildCanonicalReviewUrl(
+            {
+              repoPath:
+                parsed.repoPath ||
+                resolvedDetail.targetRepo?.pathWithNamespace ||
+                resolvedDetail.sourceRepo?.pathWithNamespace ||
+                "",
+              repoName,
+              repoId: parsed.repoId,
+              mrId: parsed.mrId,
+              fallbackUrl: parsed.rawUrl || mrSpec.mrUrl || mrSpec.url || resolvedDetail.url || resolvedDetail.webUrl || "",
+            },
+            this.pluginHost,
+          )
+        : String(mrSpec.mrUrl || mrSpec.url || parsed.rawUrl || "").trim();
+
+    const resolvedCwd =
+      String(mrSpec.cwd || "").trim() ||
+      (repoName ? this.deps.worktreeManager?.resolveLocalRepoPath?.(repoName, "") || "" : "") ||
+      String(chat.defaultCwd || "").trim();
+
+    const label = this._computeUniqueMemberLabel(chat, {
+      role: "mr_review",
+      desiredLabel: mrSpec.label || mrSpec.name || "",
+      mrId: parsed.mrId || "",
+      repoName,
+      cwd: resolvedCwd,
+    });
+
+    const peerMr =
+      mrUrl || parsed.mrId || repoName
+        ? {
+            repoId: String(parsed.repoId || "").trim(),
+            mrId: String(parsed.mrId || "").trim(),
+            repoName,
+            title,
+            mrUrl,
+            sourceBranch,
+            targetBranch,
+            author,
+            requesterId: String(mrSpec.requesterId || chat.linkedSession?.lastSenderId || "").trim(),
+            requesterName: String(mrSpec.requesterName || chat.linkedSession?.lastSenderName || "").trim(),
+            requesterType: String(mrSpec.requesterType || chat.linkedSession?.lastSenderType || "").trim(),
+            requesterMsgId: String(mrSpec.requesterMsgId || chat.linkedSession?.lastMsgId || "").trim(),
+            replySessionId: String(mrSpec.replySessionId || chat.linkedSession?.sessionId || "").trim(),
+            allowApprove: mrSpec.allowApprove !== undefined ? Boolean(mrSpec.allowApprove) : true,
+            note: String(mrSpec.note || "").trim(),
+          }
+        : null;
+
+    const lastMsg = chat.timeline[chat.timeline.length - 1];
+    const member = {
+      id: this._nextId("mem"),
+      role: "mr_review",
+      mrReviewMode: "peer_review",
+      label,
+      roleTag: "MR 评审 · 他人MR",
+      builtin: false,
+      engine: "agy",
+      provider: normalizeProviderId(mrSpec.provider),
+      permissionMode: normalizePermissionMode(mrSpec.permissionMode || "readonly", "readonly"),
+      model: String(mrSpec.model || this._config.mrDevModel || "").trim(),
+      effort: normalizeEffort(mrSpec.effort),
+      mode: normalizeMode(mrSpec.mode),
+      cwd: resolvedCwd,
+      worktreePath: "",
+      repoPath: "",
+      ownedWorktree: false,
+      systemPrompt: String(mrSpec.systemPrompt || "").trim(),
+      conversationId: "",
+      lastSeenMsgId: lastMsg?.id || "",
+      lastUsage: null,
+      cumulativeUsage: null,
+      compactedSummary: "",
+      status: "idle",
+      createdAt: Date.now(),
+      ...(peerMr ? { peerMr } : {}),
+    };
+    chat.members.push(member);
+    chat.updatedAt = Date.now();
+
+    if (mrUrl && this.deps.resourceManager?.registerExplicitResource) {
+      try {
+        this.deps.resourceManager.registerExplicitResource(
+          chat,
+          {
+            kind: "browser",
+            title: title ? `MR !${parsed.mrId || ""} · ${title}`.trim() : `Code Review ${repoName} !${parsed.mrId || ""}`.trim(),
+            url: mrUrl,
+            summary: author ? `他人 PR/MR 评审（作者：${author}）` : "他人 PR/MR 评审页面",
+          },
+          {
+            source: "agent",
+            memberId: member.id,
+            memberLabel: member.label,
+            fallbackCwd: resolvedCwd || this.getEffectiveCwd(chat, member),
+          },
+        );
+      } catch {
+        // Non-fatal resource registration
+      }
+    }
+
+    if (!silent) {
+      const targetDesc = peerMr?.mrId
+        ? `，目标 ${peerMr.repoName || ""} !${peerMr.mrId}${peerMr.author ? `（作者：${peerMr.author}）` : ""}`
+        : peerMr?.mrUrl
+          ? `，目标 ${peerMr.mrUrl}`
+          : "";
+      this._appendTimeline(chat, {
+        kind: "system",
+        sender: { memberId: "system", role: "system", label: "系统", roleTag: "" },
+        text: `${invitedBy} 拉入「${member.label}」（他人 MR 评审员）加入协作群${targetDesc}`,
+        ...(peerMr?.mrUrl ? { meta: { mrUrl: peerMr.mrUrl, repoId: peerMr.repoId, mrId: peerMr.mrId } } : {}),
+      });
+    } else {
+      this._emitChatUpdated(chat);
+    }
+
+    const initialPrompt =
+      String(mrSpec.initialMessage || "").trim() ||
+      (mrSpec.autoStart !== false && (peerMr?.mrUrl || peerMr?.mrId)
+        ? `请按代码评审协议独立只读核查 ${peerMr.repoName || ""} ${peerMr.mrId ? `!${peerMr.mrId}` : peerMr.mrUrl}${peerMr.author ? `（作者：${peerMr.author}）` : ""}：先完成前置快检、全量评论分页与 git merge-tree 基线冻结，按三档定级核查真实 diff 与检查项，必要时在对应分支隔离 Worktree 启动隔离服务进行真实 E2E 验证并如实披露已验证项与未验证缺口${peerMr.note ? `（背景说明：${peerMr.note}）` : ""}；完成后输出结构化评审结论并按需同步外部会话。`
+        : "");
+
+    if (mrSpec.prepareWorktree && peerMr?.sourceBranch) {
+      await this.preparePeerMrWorktree(chat.id, {
+        memberId: member.id,
+        waitForDeps: mrSpec.waitForDeps !== false,
+      }).catch((err) => {
+        this.logger.warn?.(`[collab] eager peer MR worktree prep failed (${chat.id}/${member.id}): ${err.message}`);
+      });
+    }
+
+    if (initialPrompt) {
+      void this._enqueueMemberTurn(chat.id, member.id, {
+        triggerPrompt: initialPrompt,
+        fromLabel: invitedBy,
+        isAutoHandoff: invitedBy !== "我",
+      }).catch((err) => {
+        this.logger.error?.(`[collab] initialMessage for peer MR reviewer ${member.label} failed: ${err.message}`);
+      });
+    }
+
+    return { chat: this._formatChatForApi(chat), member: this._formatMemberForApi(chat, member), existed: false };
+  }
+
+  async _bootstrapMrMember(chatId, memberId) {
+    const mrGateway = this.deps.mrGateway;
+    if (!mrGateway) return;
+    const chat = this._getRawChat(chatId);
+    const member = chat?.members?.find((m) => m.id === memberId && m.role === "mr_review" && m.engine === "mr_gateway");
+    if (!chat || !member || !member.mr) return;
+
+    const mr = member.mr;
+
+    // 1. Check current code-review checkpoints first
+    const checkpoints = await mrGateway.fetchMrCheckpoints(mr.repoId, mr.mrId).catch(() => null);
+    if (checkpoints) {
+      mr.checkpointsSummary = checkpoints;
+      this._emitChatUpdated(chat);
+      if (checkpoints.allPass) {
+        await this._forwardMrApproved(chat, member, {
+          reason: "接入时已核准且全部卡点通过",
+          checkpoints,
+        });
+        return;
+      }
+    }
+
+    // 2. Check pending AI bot status=3 comments for hygiene triage
+    const pendingAi = await mrGateway.fetchPendingAiComments(mr.repoId, mr.mrId).catch(() => []);
+    if (pendingAi.length > 0) {
+      const sig = pendingAi
+        .map((c) => c.noteId)
+        .sort()
+        .join(",");
+      mr.lastNotifiedPendingAiSig = sig;
+      const preview = pendingAi
+        .slice(0, 6)
+        .map((c, i) => `${i + 1}. [noteId=${c.noteId}] ${c.filePath ? `(${c.filePath}) ` : ""}${c.body.replace(/\s+/g, " ").slice(0, 140)}`)
+        .join("\n");
+      await this._forwardMrFeedbackToDev(chat, member, {
+        source: "initial_hygiene",
+        reviewerName: "CR 助手",
+        feedbackText: `检测到 ${pendingAi.length} 条待确认 (status=3) 的 CR 助手评论，请先做卫生分诊（纯风格直接 MARK_IGNORED，真实逻辑缺陷修复后 MARK_RESOLVED）：\n${preview}`,
+        skipRoundIncrement: true,
+      });
+    }
+
+    // 3. Only send initial review ping if explicitly requested
+    if (mr.requestInitialReview && mr.currentReviewer && ACTIVE_MR_STATUSES.has(member.status)) {
+      await this.mrControl(chat.id, member.id, {
+        action: "send_group",
+        text: `${mr.mrUrl} review 并核准`,
+        mentionReviewer: true,
+      });
+    }
+  }
+
+  updateMember(chatId, memberId, patch = {}) {
+    const chat = this._getRawChat(chatId);
+    if (!chat) throw new Error(`协作对话不存在: ${chatId}`);
+    const member = chat.members.find((m) => m.id === memberId);
+    if (!member) throw new Error(`成员不存在: ${memberId}`);
+
+    const prevModel = member.model || "";
+    const prevEffort = member.effort || "";
+    const prevMode = member.mode || "auto";
+    const prevCwd = member.cwd || "";
+    const prevProvider = normalizeProviderId(member.provider);
+    const prevPermMode = member.permissionMode || "";
+
+    if (typeof patch.label === "string" && patch.label.trim() && !member.builtin) {
+      const sanitized = sanitizeMemberLabel(patch.label, { preserveBang: member.role === "mr_review" });
+      if (sanitized) member.label = sanitized;
+    }
+    if ("specialty" in patch) {
+      member.specialty = normalizeSpecialty(patch.specialty);
+    }
+    if ("ownedPaths" in patch) {
+      member.ownedPaths = normalizeOwnedPaths(patch.ownedPaths);
+    }
+    if ("currentTask" in patch || "taskSummary" in patch) {
+      member.currentTask = normalizeCurrentTask("currentTask" in patch ? patch.currentTask : patch.taskSummary);
+    }
+    if ("isolateWorktree" in patch) {
+      member.isolateWorktree = Boolean(patch.isolateWorktree);
+    }
+    if (member.engine === "agy") {
+      if ("provider" in patch) {
+        member.provider = normalizeProviderId(patch.provider);
+      }
+      if ("permissionMode" in patch) {
+        const rawPm = String(patch.permissionMode || "").trim().toLowerCase();
+        if (!rawPm) delete member.permissionMode;
+        else if (PERMISSION_MODES.includes(rawPm)) member.permissionMode = rawPm;
+      }
+      if ("model" in patch) member.model = String(patch.model || "").trim();
+      if ("effort" in patch) {
+        const eff = String(patch.effort || "").trim().toLowerCase();
+        member.effort = VALID_EFFORTS.has(eff) ? eff : "";
+      }
+      if ("mode" in patch) {
+        const md = String(patch.mode || "auto").trim().toLowerCase();
+        member.mode = VALID_MODES.has(md) ? md : "auto";
+      }
+      if ("cwd" in patch) member.cwd = String(patch.cwd || "").trim();
+      if ("systemPrompt" in patch) member.systemPrompt = String(patch.systemPrompt || "").trim();
+
+      const providerChanged = normalizeProviderId(member.provider) !== prevProvider;
+      const changed =
+        providerChanged ||
+        (member.model || "") !== prevModel ||
+        (member.effort || "") !== prevEffort ||
+        (member.mode || "auto") !== prevMode ||
+        (member.permissionMode || "") !== prevPermMode ||
+        (member.cwd || "") !== prevCwd;
+      const key = this._runtimeKey(chatId, memberId);
+      if (providerChanged) {
+        member.conversationId = "";
+        this._primed.delete(key);
+      }
+      if (changed && !this._runtimes.get(key)?.inTurn) {
+        const s = this._sessions.get(key);
+        if (s) {
+          this._sessions.delete(key);
+          s.close({ immediate: true });
+        }
+      }
+    } else if (member.role === "mr_review" && member.engine === "mr_gateway" && member.mr) {
+      if ("pairedDevMemberId" in patch) {
+        member.pairedDevMemberId = String(patch.pairedDevMemberId || "").trim();
+      }
+      if ("autoMerge" in patch) {
+        member.mr.autoMerge = Boolean(patch.autoMerge);
+      }
+      if ("note" in patch) {
+        member.mr.note = String(patch.note || "").trim();
+      }
+    }
+
+    chat.updatedAt = Date.now();
+    this._emitChatUpdated(chat);
+    return { chat: this._formatChatForApi(chat), member: this._formatMemberForApi(chat, member) };
+  }
+
+  updateRole(chatId, memberId, patch = {}) {
+    return this.updateMember(chatId, memberId, patch);
+  }
+
+  async removeMember(chatId, memberId, { reason = "", silent = false } = {}) {
+    const chat = this._getRawChat(chatId);
+    if (!chat) throw new Error(`协作对话不存在: ${chatId}`);
+    const idx = chat.members.findIndex((m) => m.id === memberId);
+    if (idx < 0) return false;
+    const member = chat.members[idx];
+    if (member.builtin || member.role === "moderator") {
+      throw new Error("不能移出群内内置的「主管理」");
+    }
+
+    const key = this._runtimeKey(chatId, memberId);
+    const affectedBatchTasks = [];
+    const rt = this._runtimes.get(key);
+    if (rt?.activeBatchId && rt?.activeTaskId) {
+      affectedBatchTasks.push({ batchId: rt.activeBatchId, taskId: rt.activeTaskId });
+    }
+    const q = this._queues.get(key);
+    if (Array.isArray(q) && q.length > 0) {
+      const dropped = q.splice(0, q.length);
+      for (const j of dropped) {
+        if (j.batchId && j.batchTaskId) {
+          affectedBatchTasks.push({ batchId: j.batchId, taskId: j.batchTaskId });
+        }
+        try {
+          j.resolve?.({ aborted: true, removed: true });
+        } catch {}
+      }
+    }
+    this._queues.delete(key);
+    this._syncCheckpointQueues(chat, memberId);
+
+    const s = this._sessions.get(key);
+    if (s) {
+      this._sessions.delete(key);
+      await s.closeAndWait({ immediate: true }).catch(() => {});
+    }
+    const pAbort = this._providerAborts.get(key);
+    if (pAbort) {
+      this._providerAborts.delete(key);
+      try {
+        pAbort.abort("成员已被移出");
+      } catch {}
+    }
+    this._runtimes.delete(key);
+    this._primed.delete(key);
+
+    if (member.ownedWorktree && member.worktreePath && this.deps.worktreeManager) {
+      const removedWtPath = member.worktreePath;
+      const removedRepoPath = member.repoPath || "";
+      const cleaned = await this.deps.worktreeManager.cleanupWorktree({
+        worktreePath: removedWtPath,
+        repoPath: removedRepoPath,
+        ownedWorktree: true,
+        ownerKey: key,
+      });
+      if (cleaned || !isExistingDir(removedWtPath, { bypassCache: true })) {
+        this._clearWorktreeReferences(chat, removedWtPath, {
+          targetMembers: [member],
+          fallbackRepoPath: removedRepoPath,
+        });
+      }
+    }
+
+    const latestIdx = chat.members.findIndex((m) => m.id === memberId);
+    if (latestIdx >= 0) {
+      chat.members.splice(latestIdx, 1);
+    }
+    this._clearCheckpointInFlight(chat, memberId, { clearQueue: true });
+    const cleanReason = String(reason || "").trim();
+    if (!silent) {
+      this._appendTimeline(chat, {
+        kind: "system",
+        sender: { memberId: "system", role: "system", label: "系统", roleTag: "" },
+        text: `已将「${member.label}」移出协作群${cleanReason ? `（${cleanReason}）` : ""}`,
+        meta: {
+          eventType: "member_retired",
+          memberId: member.id,
+          memberLabel: member.label,
+          role: member.role,
+          reason: cleanReason,
+        },
+      });
+    } else {
+      chat.updatedAt = Date.now();
+      this._emitChatUpdated(chat);
+    }
+
+    // Settle any active dispatch tasks associated with this removed member so barriers never hang
+    for (const item of affectedBatchTasks) {
+      this._settleBatchTask(chat, item.batchId, item.taskId, "aborted", cleanReason || "成员已移出");
+    }
+    this._settleRunningBatchTasksForMember(chat, memberId, "aborted", cleanReason || "成员已移出");
+
+    return true;
+  }
+
+  async cleanupIdleDynamicMembers(chatId) {
+    const chat = this._requireChat(chatId);
+    const dynamicCandidates = (chat.members || []).filter(
+      (m) => m.dynamic && !m.builtin && m.role !== "moderator",
+    );
+    const removed = [];
+    const skipped = [];
+
+    for (const m of dynamicCandidates) {
+      const key = this._runtimeKey(chat.id, m.id);
+      const rt = this._runtimes.get(key);
+      const qLen = (this._queues.get(key) || []).length;
+      if (rt?.busy || rt?.inTurn) {
+        skipped.push({ id: m.id, label: m.label, reason: "正在执行中" });
+        continue;
+      }
+      if (m.status === "interrupted") {
+        skipped.push({ id: m.id, label: m.label, reason: "存在待恢复的中断断点" });
+        continue;
+      }
+      if (qLen > 0) {
+        skipped.push({ id: m.id, label: m.label, reason: `尚有 ${qLen} 条排队任务` });
+        continue;
+      }
+      const ok = await this.removeMember(chat.id, m.id, { reason: "清理空闲动态角色", silent: true });
+      if (ok) {
+        removed.push({ id: m.id, label: m.label, role: m.role });
+      }
+    }
+
+    if (removed.length > 0) {
+      const first = removed[0];
+      const names = removed.map((r) => r.label).join("、");
+      this._appendTimeline(chat, {
+        kind: "system",
+        sender: { memberId: "system", role: "system", label: "系统", roleTag: "" },
+        text: `已清理 ${removed.length} 个空闲动态角色：${names}`,
+        meta: {
+          eventType: "member_retired",
+          memberId: first.id,
+          memberLabel: removed.length === 1 ? first.label : names,
+          role: first.role,
+          reason: "批量清理空闲动态角色",
+          members: removed,
+        },
+      });
+    }
+
+    return {
+      removed,
+      skipped,
+      chat: this._formatChatForApi(chat),
+    };
+  }
+
+  async abortMemberTurn(chatId, memberId, reason = "已手动打断本轮执行", { clearQueue = false } = {}) {
+    const chat = this._getRawChat(chatId);
+    if (!chat) {
+      const err = new Error(`协作对话不存在: ${chatId}`);
+      err.statusCode = 404;
+      throw err;
+    }
+    const member = chat.members.find((m) => m.id === memberId);
+    if (!member) {
+      const err = new Error(`成员不存在: ${memberId}`);
+      err.statusCode = 404;
+      throw err;
+    }
+
+    const key = this._runtimeKey(chatId, memberId);
+    let clearedCount = 0;
+    const droppedBatchTasks = [];
+    if (clearQueue) {
+      const q = this._queues.get(key);
+      if (Array.isArray(q) && q.length > 0) {
+        clearedCount = q.length;
+        const dropped = q.splice(0, q.length);
+        for (const j of dropped) {
+          if (j.batchId && j.batchTaskId) {
+            droppedBatchTasks.push({ batchId: j.batchId, taskId: j.batchTaskId });
+          }
+          try {
+            j.resolve?.({ aborted: true, cleared: true });
+          } catch {}
+        }
+      }
+      this._queues.delete(key);
+      this._syncCheckpointQueues(chat, memberId);
+    }
+
+    const prevRt = this._runtimes.get(key);
+    const prevTurnSeq = prevRt?.turnSeq || 0;
+    const prevActiveBatchId = prevRt?.activeBatchId || null;
+    const prevActiveTaskId = prevRt?.activeTaskId || "";
+    const wasBusy = Boolean(prevRt?.busy || prevRt?.inTurn);
+    if (prevRt && wasBusy) {
+      prevRt.aborted = true;
+    }
+    const s = this._sessions.get(key);
+    const pAbort = this._providerAborts.get(key);
+    const hadSession = Boolean(s || pAbort);
+    if (s) {
+      this._sessions.delete(key);
+      await s.abortTurn(reason);
+    }
+    if (pAbort) {
+      this._providerAborts.delete(key);
+      try {
+        pAbort.abort(reason);
+      } catch {}
+    }
+
+    // Only reset runtime if _drainMemberQueue has not already started a newer turn
+    const latestRt = this._runtimes.get(key);
+    if (!latestRt || (latestRt.turnSeq || 0) === prevTurnSeq) {
+      let abortedProgress = latestRt?.progress || prevRt?.progress || null;
+      if (wasBusy && abortedProgress?.status !== "aborted") {
+        abortedProgress = computeMemberProgress({
+          role: member.role,
+          engine: member.engine,
+          memberStatus: member.status,
+          busy: false,
+          inTurn: false,
+          lastActivity: String(prevRt?.lastActivity || ""),
+          detail: reason || "已中止",
+          workLog: Array.isArray(prevRt?.liveWorkLog) ? prevRt.liveWorkLog : [],
+          planSteps: Array.isArray(prevRt?.planSteps) ? prevRt.planSteps : [],
+          prevProgress: prevRt?.progress || null,
+          terminalState: "aborted",
+        });
+      }
+      this._runtimes.set(key, {
+        busy: false,
+        inTurn: false,
+        turnSeq: prevTurnSeq,
+        startedAt: 0,
+        lastActivity: "",
+        liveWorkLog: [],
+        depsWarming: false,
+        activeBatchId: null,
+        activeTaskId: "",
+        lastProgressAt: 0,
+        planSteps: Array.isArray(latestRt?.planSteps || prevRt?.planSteps)
+          ? [...(latestRt?.planSteps || prevRt?.planSteps)]
+          : [],
+        progress: abortedProgress,
+        verification: createVerificationState({
+          status: "idle",
+          attempts: Number(latestRt?.verification?.attempts || prevRt?.verification?.attempts || 0),
+          maxAttempts: this._getVerifyMaxAttempts(),
+          summary: wasBusy ? "已由人工中止，跳过自检" : "",
+          checkedAt: wasBusy ? Date.now() : 0,
+        }),
+      });
+      if (member.status === "running" || member.status === "interrupted") member.status = "idle";
+      this._clearCheckpointInFlight(chat, memberId, { clearQueue });
+    } else {
+      this._syncCheckpointQueues(chat, memberId);
+    }
+
+    if (prevActiveBatchId && prevActiveTaskId) {
+      this._settleBatchTask(chat, prevActiveBatchId, prevActiveTaskId, "aborted", reason);
+    }
+    for (const item of droppedBatchTasks) {
+      this._settleBatchTask(chat, item.batchId, item.taskId, "aborted", reason);
+    }
+
+    if (clearedCount > 0 && !hadSession && !wasBusy) {
+      this._appendTimeline(chat, {
+        kind: "system",
+        sender: { memberId: "system", role: "system", label: "系统", roleTag: "" },
+        text: `已清空「${member.label}」的 ${clearedCount} 条排队消息`,
+        level: "warn",
+      });
+    } else if (clearedCount > 0) {
+      this._appendTimeline(chat, {
+        kind: "system",
+        sender: { memberId: "system", role: "system", label: "系统", roleTag: "" },
+        text: `已打断「${member.label}」并清空 ${clearedCount} 条排队消息`,
+        level: "warn",
+      });
+    }
+
+    this._emitChatUpdated(chat);
+    return { aborted: hadSession || wasBusy, clearedCount, chat: this._formatChatForApi(chat) };
+  }
+
+  clearMemberQueue(chatId, memberId) {
+    const chat = this._getRawChat(chatId);
+    if (!chat) {
+      const err = new Error(`协作对话不存在: ${chatId}`);
+      err.statusCode = 404;
+      throw err;
+    }
+    const member = chat.members.find((m) => m.id === memberId);
+    if (!member) {
+      const err = new Error(`成员不存在: ${memberId}`);
+      err.statusCode = 404;
+      throw err;
+    }
+
+    const key = this._runtimeKey(chatId, memberId);
+    const q = this._queues.get(key);
+    let clearedCount = 0;
+    const droppedBatchTasks = [];
+    if (Array.isArray(q) && q.length > 0) {
+      clearedCount = q.length;
+      const dropped = q.splice(0, q.length);
+      for (const j of dropped) {
+        if (j.batchId && j.batchTaskId) {
+          droppedBatchTasks.push({ batchId: j.batchId, taskId: j.batchTaskId });
+        }
+        try {
+          j.resolve?.({ aborted: true, cleared: true });
+        } catch {}
+      }
+    }
+    this._queues.delete(key);
+    this._syncCheckpointQueues(chat, memberId);
+
+    for (const item of droppedBatchTasks) {
+      this._settleBatchTask(chat, item.batchId, item.taskId, "aborted", "排队任务已取消");
+    }
+
+    if (clearedCount > 0) {
+      this._appendTimeline(chat, {
+        kind: "system",
+        sender: { memberId: "system", role: "system", label: "系统", roleTag: "" },
+        text: `已取消「${member.label}」的 ${clearedCount} 条排队消息（当前轮次继续执行）`,
+        level: "info",
+      });
+    } else {
+      this._emitChatUpdated(chat);
+    }
+    return { clearedCount, chat: this._formatChatForApi(chat) };
+  }
+
+  _resolveQueuedJobTarget(chatId, memberId, options = {}) {
+    const chat = this._getRawChat(chatId);
+    if (!chat) {
+      const err = new Error(`协作对话不存在: ${chatId}`);
+      err.statusCode = 404;
+      throw err;
+    }
+    const member = chat.members.find((m) => m.id === memberId);
+    if (!member) {
+      const err = new Error(`成员不存在: ${memberId}`);
+      err.statusCode = 404;
+      throw err;
+    }
+
+    const opts = options && typeof options === "object" ? options : {};
+    const rawJobId = opts.jobId;
+    const cleanJobId = typeof rawJobId === "string" ? rawJobId.trim() : "";
+    const rawIndex = opts.index;
+    const hasIndexInput =
+      rawIndex !== undefined && rawIndex !== null && !(typeof rawIndex === "string" && rawIndex.trim() === "");
+    let parsedIndex = NaN;
+    if (hasIndexInput) {
+      if (typeof rawIndex === "number") {
+        parsedIndex = rawIndex;
+      } else if (typeof rawIndex === "string" && /^\d+$/.test(rawIndex.trim())) {
+        parsedIndex = Number(rawIndex.trim());
+      }
+    }
+    const isValidIndexInput = hasIndexInput && Number.isInteger(parsedIndex) && parsedIndex >= 0;
+
+    if (!cleanJobId && !hasIndexInput) {
+      const err = new Error("缺少目标排队任务标识（请提供 jobId 或合法 index）");
+      err.statusCode = 400;
+      throw err;
+    }
+    if (!cleanJobId && !isValidIndexInput) {
+      const err = new Error(`非法的排队任务索引 index: ${rawIndex}`);
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const key = this._runtimeKey(chatId, memberId);
+    const queue = this._queues.get(key);
+    if (!Array.isArray(queue) || queue.length === 0) {
+      const err = new Error(`成员「${member.label}」当前没有排队中的任务`);
+      err.statusCode = 404;
+      throw err;
+    }
+
+    const targetIdx = cleanJobId
+      ? queue.findIndex((item) => item && item.id === cleanJobId)
+      : isValidIndexInput && parsedIndex < queue.length
+        ? parsedIndex
+        : -1;
+    if (targetIdx < 0) {
+      const detail = cleanJobId
+        ? `未找到指定排队任务: ${cleanJobId}`
+        : `排队任务索引越界: ${parsedIndex}（当前排队 ${queue.length} 条）`;
+      const err = new Error(detail);
+      err.statusCode = 404;
+      throw err;
+    }
+
+    return { chat, member, key, queue, targetIdx };
+  }
+
+  removeQueuedJob(chatId, memberId, { jobId, index } = {}) {
+    const { chat, member, key, queue, targetIdx } = this._resolveQueuedJobTarget(chatId, memberId, {
+      jobId,
+      index,
+    });
+    const [removedRaw] = queue.splice(targetIdx, 1);
+    const removedJob = this._formatQueuedJobForApi(removedRaw, targetIdx);
+    if (queue.length === 0) {
+      this._queues.delete(key);
+    }
+    try {
+      removedRaw.resolve?.({ aborted: true, cleared: true });
+    } catch {}
+    this._syncCheckpointQueues(chat, memberId);
+
+    if (removedRaw.batchId && removedRaw.batchTaskId) {
+      this._settleBatchTask(chat, removedRaw.batchId, removedRaw.batchTaskId, "aborted", "排队任务已取消");
+    }
+
+    const preview = removedJob.snippet.length > 48 ? `${removedJob.snippet.slice(0, 48)}…` : removedJob.snippet;
+    this._appendTimeline(chat, {
+      kind: "system",
+      sender: { memberId: "system", role: "system", label: "系统", roleTag: "" },
+      text: preview
+        ? `已移出「${member.label}」的排队消息：「${preview}」`
+        : `已移出「${member.label}」的 1 条排队消息`,
+      level: "info",
+    });
+
+    const pendingCount = (this._queues.get(key) || []).length;
+    return {
+      removed: true,
+      removedJob,
+      pendingCount,
+      chat: this._formatChatForApi(chat),
+    };
+  }
+
+  promoteQueuedJob(chatId, memberId, { jobId, index } = {}) {
+    const { chat, key, queue, targetIdx } = this._resolveQueuedJobTarget(chatId, memberId, {
+      jobId,
+      index,
+    });
+    if (targetIdx > 0) {
+      const [targetJob] = queue.splice(targetIdx, 1);
+      queue.unshift(targetJob);
+    }
+    this._syncCheckpointQueues(chat, memberId);
+    this._emitChatUpdated(chat);
+    const pendingCount = (this._queues.get(key) || []).length;
+    return {
+      promoted: true,
+      pendingCount,
+      chat: this._formatChatForApi(chat),
+    };
+  }
+
+  async runQueuedJobNow(chatId, memberId, { jobId, index } = {}) {
+    const { chat, key, queue, targetIdx } = this._resolveQueuedJobTarget(chatId, memberId, {
+      jobId,
+      index,
+    });
+    if (targetIdx > 0) {
+      const [targetJob] = queue.splice(targetIdx, 1);
+      queue.unshift(targetJob);
+    }
+    this._syncCheckpointQueues(chat, memberId);
+
+    const rt = this._runtimes.get(key);
+    const isRunning = Boolean(rt?.busy || rt?.inTurn || this._sessions.has(key));
+    if (isRunning) {
+      await this.abortMemberTurn(chatId, memberId, "人工插队：立即执行指定排队消息", { clearQueue: false });
+      if (!this._draining.has(key) && (this._queues.get(key) || []).length > 0) {
+        void this._drainMemberQueue(chatId, memberId);
+      }
+    } else {
+      if ((this._queues.get(key) || []).length > 0) {
+        void this._drainMemberQueue(chatId, memberId);
+      }
+      this._syncCheckpointQueues(chat, memberId);
+      this._emitChatUpdated(chat);
+    }
+
+    const latestChat = this._getRawChat(chatId) || chat;
+    const pendingCount = (this._queues.get(key) || []).length;
+    return {
+      started: true,
+      pendingCount,
+      chat: this._formatChatForApi(latestChat),
+    };
+  }
+
+  async resetMemberContext(chatId, memberId) {
+    const chat = this._getRawChat(chatId);
+    if (!chat) throw new Error(`协作对话不存在: ${chatId}`);
+    const member = chat.members.find((m) => m.id === memberId);
+    if (!member || member.engine !== "agy") throw new Error("仅支持重置 AI 角色成员上下文");
+
+    await this.abortMemberTurn(chatId, memberId, "重置角色上下文", { clearQueue: true });
+    const key = this._runtimeKey(chatId, memberId);
+    this._primed.delete(key);
+    const rtAfterReset = this._runtimes.get(key);
+    if (rtAfterReset) {
+      rtAfterReset.planSteps = [];
+      rtAfterReset.progress = null;
+      rtAfterReset.verification = null;
+      rtAfterReset.lastProgressAt = 0;
+      rtAfterReset.liveUsage = null;
+    }
+    member.conversationId = "";
+    member.lastUsage = null;
+    member.cumulativeUsage = null;
+    member.compactedSummary = "";
+    this._settleRunningBatchTasksForMember(chat, memberId, "aborted", "重置角色上下文");
+    this._appendTimeline(chat, {
+      kind: "system",
+      sender: { memberId: "system", role: "system", label: "系统", roleTag: "" },
+      text: `已重置「${member.label}」的 Antigravity 会话上下文（保留群聊记录）`,
+    });
+    return this._formatChatForApi(chat);
+  }
+
+  // MARK: - Group Routing & Owner Messaging
+
+  _resolveMemberRef(chat, rawTarget, { preferIdle = false } = {}) {
+    const ref = String(rawTarget || "")
+      .trim()
+      .replace(/^@+/, "");
+    if (!ref) return null;
+    const lowerRef = ref.toLowerCase();
+    const exactId = chat.members.find((m) => m.id === ref);
+    if (exactId) return exactId;
+    const exactLabel = chat.members.find((m) => String(m.label || "").toLowerCase() === lowerRef);
+    if (exactLabel) return exactLabel;
+    const exactSpecialty = chat.members.find(
+      (m) => m.specialty && normalizeSpecialty(m.specialty).toLowerCase() === lowerRef,
+    );
+    if (exactSpecialty) return exactSpecialty;
+    // Match by role keyword (e.g. "dev", "研发", "mr_review", "MR评审", "qa", "测试", "moderator", "主管理")
+    const roleAlias = {
+      主管理: "moderator",
+      管理: "moderator",
+      moderator: "moderator",
+      研发: "dev",
+      开发: "dev",
+      dev: "dev",
+      测试: "qa",
+      qa: "qa",
+      mr评审: "mr_review",
+      "mr 评审": "mr_review",
+      mr_review: "mr_review",
+      mr: "mr_review",
+    }[lowerRef];
+    if (roleAlias) {
+      const roleMembers = chat.members.filter((m) => m.role === roleAlias);
+      if (roleMembers.length > 0) {
+        if (preferIdle) {
+          const idleOne = roleMembers.find((m) => this._isMemberIdle(chat.id, m.id));
+          if (idleOne) return idleOne;
+        }
+        return roleMembers[0];
+      }
+    }
+    const mrNum = ref.match(/!?(\d+)$/)?.[1];
+    if (mrNum) {
+      const byMr = chat.members.find(
+        (m) => m.role === "mr_review" && (String(m.mr?.mrId) === mrNum || String(m.peerMr?.mrId) === mrNum),
+      );
+      if (byMr) return byMr;
+    }
+    return (
+      chat.members.find(
+        (m) =>
+          String(m.label || "").toLowerCase().includes(lowerRef) ||
+          (m.specialty && normalizeSpecialty(m.specialty).toLowerCase().includes(lowerRef)),
+      ) || null
+    );
+  }
+
+  _enrichReplyTo(chat, rawReplyTo) {
+    const norm = normalizeReplyTo(rawReplyTo);
+    if (!norm) return null;
+    if (norm.id) {
+      const orig = (chat.timeline || []).find((e) => e.id === norm.id);
+      if (orig) {
+        if (!norm.senderMemberId && orig.sender?.memberId) norm.senderMemberId = orig.sender.memberId;
+        if (!norm.senderRole && orig.sender?.role) norm.senderRole = orig.sender.role;
+        if (!norm.author || norm.author === "消息") norm.author = orig.sender?.label || "消息";
+        if (!norm.snippet) norm.snippet = String(orig.text || "").replace(/\s+/g, " ").trim().slice(0, 160);
+      }
+    }
+    return norm;
+  }
+
+  _resolveOwnerRouting(chat, text, explicitMentions = [], replyTo = null) {
+    const resolved = [];
+    const seen = new Set();
+    const add = (m) => {
+      if (!m || seen.has(m.id)) return;
+      seen.add(m.id);
+      resolved.push(m);
+    };
+
+    // 1. Explicit structured mentions from UI autocomplete
+    if (Array.isArray(explicitMentions)) {
+      for (const raw of explicitMentions) {
+        if (!raw || typeof raw !== "object") continue;
+        const m = this._resolveMemberRef(chat, raw.memberId || raw.id || raw.label);
+        if (m) add(m);
+      }
+    }
+
+    // 2. Plain-text @<label> (longest first) and @!mrId shorthand
+    const sorted = [...chat.members].sort((a, b) => (b.label || "").length - (a.label || "").length);
+    for (const m of sorted) {
+      if (!m.label) continue;
+      const re = new RegExp(`@${escapeRegex(m.label)}(?=$|[\\s,，。：:、!?！？;)）\\]])`, "i");
+      if (re.test(text)) {
+        add(m);
+        continue;
+      }
+      if (m.role === "mr_review" && (m.mr?.mrId || m.peerMr?.mrId)) {
+        const targetMrId = m.mr?.mrId || m.peerMr?.mrId;
+        const shortRe = new RegExp(`@(?:mr\\s*)?!${escapeRegex(targetMrId)}(?=$|[\\s,，。：:、!?！？;)）\\]])`, "i");
+        if (shortRe.test(text)) add(m);
+      }
+    }
+
+    const targets = [];
+    if (resolved.length > 0) {
+      targets.push(...resolved);
+    } else if (replyTo?.senderMemberId && replyTo.senderMemberId !== "owner" && replyTo.senderMemberId !== "system") {
+      const quotedMember = chat.members.find((m) => m.id === replyTo.senderMemberId);
+      if (quotedMember) targets.push(quotedMember);
+    }
+
+    if (targets.length === 0) {
+      const mod = chat.members.find((m) => m.role === "moderator") || chat.members[0];
+      if (mod) targets.push(mod);
+    }
+
+    return {
+      mentions: resolved.map((m) => ({ memberId: m.id, role: m.role, label: m.label })),
+      targets,
+    };
+  }
+
+  _stripMentions(text, mentions = []) {
+    let out = String(text || "");
+    const sorted = [...mentions].sort((a, b) => (b.label || "").length - (a.label || "").length);
+    for (const m of sorted) {
+      if (!m?.label) continue;
+      const re = new RegExp(`@${escapeRegex(m.label)}(?=$|[\\s,，。：:、!?！？;)）\\]])`, "gi");
+      out = out.replace(re, " ");
+    }
+    return out.replace(/^[，,：:\s]+/, "").replace(/\s{2,}/g, " ").trim();
+  }
+
+  async sendOwnerMessage(
+    chatId,
+    text,
+    { interrupt = false, clearQueue = false, mentions = [], replyTo = null, attachments = [], chatRefs = [], mode = "" } = {},
+  ) {
+    const chat = this._getRawChat(chatId);
+    if (!chat) throw new Error(`协作对话不存在: ${chatId}`);
+
+    const cleanAttachments = this._mergeAndEnrichAttachments(attachments, chatRefs);
+    const cleanRaw = String(text ?? "").trim();
+    if (!cleanRaw && cleanAttachments.length === 0) throw new Error("消息内容或附件不能同时为空");
+    const hasElement = cleanAttachments.some((a) => a.kind === "element");
+    const hasChatRef = cleanAttachments.some((a) => a.kind === "chat_ref");
+    const clean =
+      cleanRaw ||
+      (hasElement && hasChatRef
+        ? "请结合附带的引用对话上下文与页面元素引用进行排查、分析与推进。"
+        : hasElement
+          ? "请查看附带的页面元素引用及备注并进行排查或修改。"
+          : hasChatRef
+            ? "请结合附带的引用对话上下文进行分析与推进。"
+            : `请查看附带的 ${cleanAttachments.length} 个附件并分析。`);
+
+    // Owner input always resets lookup chain guardrail & unread counter
+    chat._lookupChainCount = 0;
+    chat.unreadCount = 0;
+
+    const normalizedReplyTo = this._enrichReplyTo(chat, replyTo);
+    const { mentions: resolvedMentions, targets } = this._resolveOwnerRouting(
+      chat,
+      clean,
+      mentions,
+      normalizedReplyTo,
+    );
+
+    // Direct owner message routed to a member supersedes any pending askUserQuestion from that member.
+    const routedMemberIds = new Set(targets.map((t) => t.id));
+    if (Array.isArray(chat.pendingQuestions) && chat.pendingQuestions.length > 0 && routedMemberIds.size > 0) {
+      const kept = [];
+      for (const pq of chat.pendingQuestions) {
+        if (pq && pq.status === "pending" && pq.memberId && routedMemberIds.has(pq.memberId)) {
+          this._archiveQuestionRecord(chat, pq, "superseded", {
+            supersededBy: "owner_message",
+            supersededAt: Date.now(),
+          });
+        } else if (pq && pq.status === "pending") {
+          kept.push(pq);
+        }
+      }
+      chat.pendingQuestions = kept;
+    }
+
+    const ownerEntry = this._appendTimeline(chat, {
+      kind: "owner",
+      sender: { memberId: "owner", role: "owner", label: "我", roleTag: "" },
+      text: cleanRaw,
+      ...(cleanAttachments.length ? { attachments: cleanAttachments } : {}),
+      ...(mode && VALID_MODES.has(mode) && mode !== "auto" ? { mode } : {}),
+      ...(resolvedMentions.length ? { mentions: resolvedMentions } : {}),
+      ...(normalizedReplyTo ? { replyTo: normalizedReplyTo } : {}),
+    });
+
+    const snippetBase =
+      cleanRaw ||
+      cleanAttachments
+        .map((a) =>
+          a.kind === "element"
+            ? `[页面元素:${a.selector || a.name}]`
+            : a.kind === "chat_ref"
+              ? `[引用对话:${a.title || a.name || a.chatId}]`
+              : `[附件:${a.name}]`,
+        )
+        .join(" ");
+    const answerReplyTo = {
+      id: ownerEntry.id,
+      author: "我",
+      senderMemberId: "owner",
+      senderRole: "owner",
+      snippet: snippetBase.replace(/\s+/g, " ").slice(0, 140),
+    };
+
+    const stripped = this._stripMentions(clean, resolvedMentions) || clean;
+    const attachmentBlock = formatAttachmentsForPrompt(cleanAttachments);
+    const chatRefBlock = formatChatRefsForPrompt(
+      cleanAttachments.filter((a) => a.kind === "chat_ref"),
+      {
+        getChat: (id) => this._getRawChat(id),
+        getChatFilePath: (id) => this.getChatFilePath(id),
+      },
+    );
+    const extraBlocks = [attachmentBlock, chatRefBlock].filter(Boolean).join("\n\n");
+    const quotePrefix = normalizedReplyTo ? `[引用 ${normalizedReplyTo.author}：${normalizedReplyTo.snippet}]\n` : "";
+
+    const promises = [];
+    for (const target of targets) {
+      if (target.engine === "mr_gateway") {
+        // Owner @MR评审 directly -> dispatch as outbound external review group message (or control intent)
+        promises.push(
+          this._handleMessageToMrGateway(chat, target, {
+            text: stripped,
+            fromLabel: "我",
+            replyTo: answerReplyTo,
+          }),
+        );
+      } else {
+        const effectiveMode =
+          mode && VALID_MODES.has(String(mode).toLowerCase()) ? String(mode).toLowerCase() : target.mode || "auto";
+        const planHeader =
+          effectiveMode === "plan"
+            ? "[执行模式：Plan 规划模式 — 请先调研分析并输出结构化方案与步骤，暂不要直接修改代码]\n"
+            : "";
+        const promptBody = `${planHeader}${quotePrefix}${stripped}${extraBlocks ? `\n\n${extraBlocks}` : ""}`;
+        promises.push(
+          this._enqueueMemberTurn(chat.id, target.id, {
+            triggerPrompt: promptBody,
+            fromLabel: "我",
+            ownerEntryId: ownerEntry.id,
+            replyToForAnswer: targets.length > 1 || Boolean(normalizedReplyTo) ? answerReplyTo : null,
+            interrupt: Boolean(interrupt),
+            clearQueue: Boolean(clearQueue),
+            interruptReason: "收到主人发出的优先打断消息",
+            isAutoHandoff: false,
+            modeOverride: effectiveMode,
+          }),
+        );
+      }
+    }
+
+    await Promise.allSettled(promises);
+    return {
+      ownerEntry,
+      routedTargets: targets.map((t) => ({ memberId: t.id, role: t.role, label: t.label })),
+      chat: this._formatChatForApi(chat),
+    };
+  }
+
+  // MARK: - AskUserQuestion Lifecycle
+
+  _normalizePendingQuestionsList(chatId, rawList) {
+    if (!Array.isArray(rawList) || rawList.length === 0) return [];
+    const out = [];
+    const seen = new Set();
+    for (const item of rawList) {
+      if (!item || typeof item !== "object") continue;
+      if (item.status && item.status !== "pending") continue;
+      const norm = normalizeAskUserQuestionPayload(item, {
+        chatId,
+        status: "pending",
+      });
+      if (!norm || norm.status !== "pending" || seen.has(norm.id)) continue;
+      seen.add(norm.id);
+      out.push(norm);
+    }
+    return out.slice(-MAX_PENDING_QUESTIONS);
+  }
+
+  _archiveQuestionRecord(chat, question, finalStatus, extra = {}) {
+    if (!chat || !question) return null;
+    if (!Array.isArray(chat.questionHistory)) chat.questionHistory = [];
+    const now = Date.now();
+    const record = {
+      ...question,
+      status: finalStatus,
+      resolvedAt: now,
+      ...extra,
+    };
+    chat.questionHistory.push(record);
+    if (chat.questionHistory.length > MAX_QUESTION_HISTORY) {
+      chat.questionHistory.splice(0, chat.questionHistory.length - MAX_QUESTION_HISTORY);
+    }
+    return record;
+  }
+
+  createUserQuestion(chatId, payload = {}, opts = {}) {
+    const chat = this._requireChat(chatId);
+    const desiredMemberId = String(opts.memberId || payload?.memberId || "").trim();
+    const desiredMemberLabel = String(opts.memberLabel || payload?.memberLabel || "").trim();
+    let member = desiredMemberId ? chat.members.find((m) => m.id === desiredMemberId) : null;
+    if (!member && desiredMemberLabel) {
+      member = this._resolveMemberRef(chat, desiredMemberLabel);
+    }
+    if (!member) {
+      member = chat.members.find((m) => m.role === "moderator") || chat.members[0] || null;
+    }
+
+    const normalized = normalizeAskUserQuestionPayload(payload, {
+      chatId: chat.id,
+      memberId: desiredMemberId || member?.id || "",
+      memberLabel: desiredMemberLabel || member?.label || "主管理",
+      memberRole: String(opts.memberRole || payload?.memberRole || member?.role || "moderator").trim(),
+      source: opts.source || payload?.source || "api",
+      status: "pending",
+      createdAt: opts.createdAt || Date.now(),
+    });
+    if (!normalized) {
+      const err = new Error("无效的询问内容：至少需要包含 1 个有效问题");
+      err.statusCode = 400;
+      throw err;
+    }
+    // Always enforce chat ownership, pending status, and explicit actor/source overrides
+    normalized.chatId = chat.id;
+    normalized.status = "pending";
+    if (opts.memberId) normalized.memberId = String(opts.memberId).trim();
+    if (opts.memberLabel) normalized.memberLabel = String(opts.memberLabel).trim();
+    if (opts.memberRole) normalized.memberRole = String(opts.memberRole).trim();
+    if (opts.source === "group_action" || opts.source === "native_tool") {
+      normalized.source = opts.source;
+    }
+
+    if (!Array.isArray(chat.pendingQuestions)) chat.pendingQuestions = [];
+    chat.pendingQuestions = chat.pendingQuestions.filter((q) => q && q.status === "pending");
+    if (chat.pendingQuestions.some((q) => q.id === normalized.id)) {
+      normalized.id = generateAskUserQuestionId();
+    }
+    chat.pendingQuestions.push(normalized);
+    while (chat.pendingQuestions.length > MAX_PENDING_QUESTIONS) {
+      const evicted = chat.pendingQuestions.shift();
+      if (evicted) {
+        this._archiveQuestionRecord(chat, evicted, "superseded", {
+          supersededBy: "capacity_limit",
+          supersededAt: Date.now(),
+        });
+      }
+    }
+
+    chat.updatedAt = Date.now();
+    this._emitChatUpdated(chat, { persist: opts.persist !== false });
+    return {
+      question: normalized,
+      chat: this._formatChatForApi(chat),
+    };
+  }
+
+  async answerUserQuestion(chatId, questionId, body = {}, opts = {}) {
+    const chat = this._requireChat(chatId);
+    const qid = String(questionId || "").trim();
+    if (!qid) {
+      const err = new Error("缺少 questionId");
+      err.statusCode = 400;
+      throw err;
+    }
+
+    if (!Array.isArray(chat.pendingQuestions)) chat.pendingQuestions = [];
+    const idx = chat.pendingQuestions.findIndex((q) => q && q.id === qid && q.status === "pending");
+    if (idx < 0) {
+      const hist = Array.isArray(chat.questionHistory)
+        ? chat.questionHistory.find((h) => h && h.id === qid)
+        : null;
+      const err = hist
+        ? new Error(`该询问已处理（状态：${hist.status}）`)
+        : new Error(`询问不存在或已关闭: ${qid}`);
+      err.statusCode = hist ? 409 : 404;
+      throw err;
+    }
+
+    const prompt = chat.pendingQuestions[idx];
+    const normalizedResponse = normalizeAskUserAnswers(prompt, body);
+    const answerText = formatAskUserAnswerText(prompt, normalizedResponse);
+
+    // Route back to the original asking member; fall back to moderator if removed
+    let target = prompt.memberId ? chat.members.find((m) => m.id === prompt.memberId) : null;
+    if (!target || target.engine === "mr_gateway") {
+      target = chat.members.find((m) => m.role === "moderator") || chat.members[0] || null;
+    }
+    const routedFallback = Boolean(prompt.memberId && target && target.id !== prompt.memberId);
+
+    // Mutate state atomically before triggering async member turn
+    chat.pendingQuestions.splice(idx, 1);
+    const answeredRecord = this._archiveQuestionRecord(chat, prompt, "answered", {
+      answeredAt: Date.now(),
+      response: normalizedResponse,
+      routedMemberId: target?.id || "",
+      routedMemberLabel: target?.label || "",
+      routedFallback,
+    });
+
+    chat._lookupChainCount = 0;
+    chat.unreadCount = 0;
+
+    const ownerEntry = this._appendTimeline(chat, {
+      kind: "owner",
+      sender: { memberId: "owner", role: "owner", label: "我", roleTag: "" },
+      text: answerText,
+      ...(target && target.role !== "moderator"
+        ? { mentions: [{ memberId: target.id, label: target.label, role: target.role }] }
+        : {}),
+      meta: {
+        askUserQuestionResponse: normalizedResponse,
+      },
+    });
+
+    const targetPrompt = [
+      `[用户已回答询问（id=${prompt.id}${prompt.title ? `，标题=${prompt.title}` : ""}）]`,
+      answerText,
+      routedFallback && prompt.memberLabel
+        ? `（原提问成员「${prompt.memberLabel}」已不在群内，已自动转交给你继续推进）`
+        : "",
+      "请结合用户的上述选择继续推进任务。",
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    const runAsync = Boolean(opts.async ?? body?.async ?? false);
+    const routedTarget = target
+      ? { memberId: target.id, role: target.role, label: target.label, fallback: routedFallback }
+      : null;
+
+    let turnPromise = null;
+    if (target) {
+      turnPromise = this._enqueueMemberTurn(chat.id, target.id, {
+        triggerPrompt: targetPrompt,
+        fromLabel: "我",
+        ownerEntryId: ownerEntry.id,
+        interrupt: Boolean(opts.interrupt ?? body?.interrupt ?? false),
+        clearQueue: Boolean(opts.clearQueue ?? body?.clearQueue ?? false),
+        interruptReason: "收到用户对询问卡片的回复",
+        isAutoHandoff: false,
+      });
+    }
+
+    if (runAsync) {
+      if (turnPromise) {
+        turnPromise.catch((err) => {
+          this.logger.error?.(`[collab] answerUserQuestion turn failed (${chat.id}/${qid}): ${err.message}`);
+        });
+      }
+      return {
+        question: answeredRecord,
+        response: normalizedResponse,
+        ownerEntry,
+        routedTarget,
+        queued: true,
+        chat: this._formatChatForApi(chat),
+      };
+    }
+
+    if (turnPromise) {
+      await Promise.allSettled([turnPromise]);
+    }
+    return {
+      question: answeredRecord,
+      response: normalizedResponse,
+      ownerEntry,
+      routedTarget,
+      queued: false,
+      chat: this._formatChatForApi(chat),
+    };
+  }
+
+  dismissUserQuestion(chatId, questionId, opts = {}) {
+    const chat = this._requireChat(chatId);
+    const qid = String(questionId || "").trim();
+    if (!qid) {
+      const err = new Error("缺少 questionId");
+      err.statusCode = 400;
+      throw err;
+    }
+
+    if (!Array.isArray(chat.pendingQuestions)) chat.pendingQuestions = [];
+    const idx = chat.pendingQuestions.findIndex((q) => q && q.id === qid && q.status === "pending");
+    if (idx < 0) {
+      const hist = Array.isArray(chat.questionHistory)
+        ? chat.questionHistory.find((h) => h && h.id === qid)
+        : null;
+      const err = hist
+        ? new Error(`该询问已处理（状态：${hist.status}）`)
+        : new Error(`询问不存在或已关闭: ${qid}`);
+      err.statusCode = hist ? 409 : 404;
+      throw err;
+    }
+
+    const [removed] = chat.pendingQuestions.splice(idx, 1);
+    const reason = String(opts?.reason || "").trim().slice(0, 240);
+    const dismissedRecord = this._archiveQuestionRecord(chat, removed, "dismissed", {
+      dismissedAt: Date.now(),
+      reason,
+    });
+    chat.updatedAt = Date.now();
+    this._emitChatUpdated(chat, { persist: true });
+    return {
+      question: dismissedRecord,
+      dismissed: true,
+      chat: this._formatChatForApi(chat),
+    };
+  }
+
+  // MARK: - Group Snapshot & Agy Member Execution
+
+  _buildChatContextSnapshot(chat, currentMember, excludeMsgId = "") {
+    const lines = [];
+    const workspace = this._resolveChatWorkspace(chat);
+    const wsTag = workspace?.name ? ` | workspace=${workspace.name}` : "";
+    lines.push(`[协作对话] title=${chat.title} | id=${chat.id} | defaultCwd=${this.getEffectiveCwd(chat, currentMember)}${wsTag}`);
+    const wsFolders = Array.isArray(workspace?.folders) ? workspace.folders : [];
+    if (wsFolders.length > 0) {
+      lines.push(`[工作区目录] ${wsFolders.join(", ")}`);
+    }
+    if (chat.previewDomain) {
+      lines.push(`[本对话专属预览域名] https://${chat.previewDomain}（严禁直接执行默认 pnpm run dev；请按本域名启动或 bind_preview_port）`);
+    }
+    if (chat.worktree?.worktreePath && isExistingDir(chat.worktree.worktreePath)) {
+      lines.push(`[工作区 Worktree] ${chat.worktree.worktreePath} (branch=${chat.worktree.branch || "?"})`);
+    }
+    if (chat.linkedSession?.sessionId) {
+      const ls = chat.linkedSession;
+      const senderInfo = ls.lastSenderName
+        ? ` | 最近触发者=${ls.lastSenderName}${ls.lastSenderId ? `(uid=${ls.lastSenderId}${ls.lastSenderType ? `, ${ls.lastSenderType}` : ""})` : ""}`
+        : "";
+      const msgInfo = ls.lastMsgId ? ` | 最近触发消息ID=${ls.lastMsgId}` : "";
+      const channelInfo = ls.channel ? ` | 通道=${ls.channel}` : "";
+      lines.push(
+        `[关联外部会话] sessionId=${ls.sessionId} | 名称=${ls.sessionTitle || ls.sessionId}${channelInfo}${senderInfo}${msgInfo} | 收口自动回发=${ls.autoReplyOnComplete ? "开启" : "关闭"}`,
+      );
+    }
+
+    const effScaling = this._getEffectiveScaling(chat);
+    const devs = (chat.members || []).filter((m) => m.role === "dev");
+    const qas = (chat.members || []).filter((m) => m.role === "qa");
+    const devBusy = devs.filter((m) => this._runtimes.get(this._runtimeKey(chat.id, m.id))?.busy).length;
+    const qaBusy = qas.filter((m) => this._runtimes.get(this._runtimeKey(chat.id, m.id))?.busy).length;
+    const dynCount = (chat.members || []).filter((m) => m.dynamic && !m.builtin && m.role !== "moderator").length;
+    lines.push(
+      `[团队动态扩缩容状态] ${effScaling.enabled ? "已开启" : "已关闭"} | 研发 ${devs.length}/${effScaling.maxDev} (运行中=${devBusy}, 空闲=${Math.max(0, devs.length - devBusy)}) | 测试 ${qas.length}/${effScaling.maxQa} (运行中=${qaBusy}, 空闲=${Math.max(0, qas.length - qaBusy)}) | 动态角色 ${dynCount}/${effScaling.maxTotalDynamic}`,
+    );
+
+    if (chat.activeDispatch && Array.isArray(chat.activeDispatch.tasks) && chat.activeDispatch.tasks.length > 0) {
+      const b = chat.activeDispatch;
+      const doneCnt = b.tasks.filter((t) => t.status === "done").length;
+      lines.push(`\n[当前并行分工批次] ${b.title} (id=${b.id}, status=${b.status}, 进度=${doneCnt}/${b.tasks.length})${b.reason ? ` | 理由=${b.reason}` : ""}`);
+      for (const t of b.tasks) {
+        const scopeStr = t.ownedPaths?.length ? ` | 负责=${t.ownedPaths.join(",")}` : "";
+        const specStr = t.specialty ? ` (${t.specialty})` : "";
+        lines.push(`  - @${t.memberLabel}${specStr} [${t.status}]${scopeStr}${t.taskSummary ? ` | 任务=${t.taskSummary.slice(0, 80)}` : ""}`);
+      }
+    }
+    const extraRunningBatches = this._getRunningBatchesForChat(chat).filter((b) => b.id !== chat.activeDispatch?.id);
+    for (const b of extraRunningBatches) {
+      const doneCnt = (b.tasks || []).filter((t) => t.status === "done").length;
+      lines.push(`\n[其他进行中的并行批次] ${b.title} (id=${b.id}, status=${b.status}, 进度=${doneCnt}/${b.tasks.length})${b.reason ? ` | 理由=${b.reason}` : ""}`);
+      for (const t of b.tasks || []) {
+        const scopeStr = t.ownedPaths?.length ? ` | 负责=${t.ownedPaths.join(",")}` : "";
+        const specStr = t.specialty ? ` (${t.specialty})` : "";
+        lines.push(`  - @${t.memberLabel}${specStr} [${t.status}]${scopeStr}${t.taskSummary ? ` | 任务=${t.taskSummary.slice(0, 80)}` : ""}`);
+      }
+    }
+
+    lines.push(`\n[当前群成员 (${chat.members.length})]`);
+    for (const m of chat.members) {
+      const selfMark = m.id === currentMember.id ? " ← 你" : "";
+      const memberProgress = this._computeMemberProgress(chat, m);
+      const progressText = formatProgressInlineSummary(memberProgress);
+      const progressInfo = progressText ? ` | 进度=${progressText}` : "";
+      if (m.role === "mr_review" && m.engine === "mr_gateway" && m.mr) {
+        const cp = m.mr.checkpointsSummary
+          ? `卡点=${m.mr.checkpointsSummary.allPass ? "全过" : "未过"} 核准=${(m.mr.checkpointsSummary.approvedUsers || []).join(",") || "无"}`
+          : "卡点=待查";
+        const dev = this._findPairedDev(chat, m);
+        lines.push(
+          `  - @${m.label} (${m.roleTag}, id=${m.id}) | ${m.mr.repoName} !${m.mr.mrId} | repoId=${m.mr.repoId} | 分支=${m.mr.sourceBranch}->${m.mr.targetBranch} | status=${m.status}${progressInfo} | round=${m.mr.round || 0} | 评审人=${m.mr.currentReviewer?.name || "待分派"} | autoMerge=${m.mr.autoMerge} | 对应研发=${dev ? `@${dev.label}` : "未绑定"} | ${cp} | url=${m.mr.mrUrl}`,
+        );
+      } else {
+        const key = this._runtimeKey(chat.id, m.id);
+        const rt = this._runtimes.get(key);
+        const qLen = (this._queues.get(key) || []).length;
+        let statusDesc = m.status || "idle";
+        if (rt?.busy) {
+          const sec = rt.startedAt ? Math.max(0, Math.round((Date.now() - rt.startedAt) / 1000)) : 0;
+          const act = String(rt.lastActivity || "处理中").replace(/\s+/g, " ").slice(0, 60);
+          statusDesc = `busy(已运行 ${sec}s, 当前=${act}, 排队=${qLen}条)`;
+        } else if (qLen > 0) {
+          statusDesc = `${statusDesc}(排队=${qLen}条)`;
+        }
+        const peerInfo =
+          m.role === "mr_review" && m.peerMr
+            ? ` | 目标=${m.peerMr.repoName || ""}${m.peerMr.mrId ? ` !${m.peerMr.mrId}` : ""}${m.peerMr.sourceBranch ? ` 分支=${m.peerMr.sourceBranch}${m.peerMr.headSha ? `@${m.peerMr.headSha}` : ""}` : ""}${m.peerMr.author ? ` 作者=${m.peerMr.author}` : ""}${m.worktreePath ? ` 隔离worktree=${m.worktreePath}` : ""}${m.peerMr.mrUrl ? ` url=${m.peerMr.mrUrl}` : ""}`
+            : "";
+        const specInfo = m.specialty ? ` | 专长=${m.specialty}` : "";
+        const pathsInfo = Array.isArray(m.ownedPaths) && m.ownedPaths.length > 0 ? ` | 负责范围=${m.ownedPaths.join(",")}` : "";
+        const taskInfo = m.currentTask ? ` | 当前任务=${m.currentTask.slice(0, 80)}` : "";
+        const dynTag = m.dynamic ? " [动态分配]" : "";
+        lines.push(
+          `  - @${m.label} (${m.roleTag}, id=${m.id})${dynTag}${selfMark} | status=${statusDesc}${progressInfo}${specInfo}${pathsInfo}${taskInfo} | cwd=${this.getEffectiveCwd(chat, m)}${peerInfo}`,
+        );
+      }
+    }
+
+    // Incremental group chat messages since currentMember.lastSeenMsgId (reverse scan: O(delta))
+    const timeline = chat.timeline || [];
+    let startIdx = 0;
+    if (currentMember.lastSeenMsgId) {
+      for (let i = timeline.length - 1; i >= 0; i--) {
+        if (timeline[i]?.id === currentMember.lastSeenMsgId) {
+          startIdx = i + 1;
+          break;
+        }
+      }
+    }
+    const delta = timeline
+      .slice(startIdx)
+      .filter((e) => e && e.id !== excludeMsgId && e.sender?.memberId !== currentMember.id)
+      .slice(-20);
+
+    if (delta.length > 0) {
+      lines.push(`\n[自你上次发言以来的群聊动态 (${delta.length} 条)]`);
+      for (const ev of delta) {
+        const t = new Date(ev.ts || Date.now()).toTimeString().slice(0, 8);
+        const who = ev.sender?.label || "系统";
+        const sub = ev.subtitle ? `[${ev.subtitle}]` : "";
+        const body = String(ev.text || "").replace(/\s+/g, " ").slice(0, 320);
+        lines.push(`  - [${t}] ${who}${sub}: ${body}`);
+      }
+    }
+
+    return lines.join("\n");
+  }
+
+  async _prepareDevWorktreeIfNeeded(chat, member, mrMember = null) {
+    const wtMgr = this.deps.worktreeManager;
+    if (!wtMgr || member.role !== "dev") return;
+    const key = this._runtimeKey(chat.id, member.id);
+    const rt = this._getRuntime(chat.id, member.id);
+
+    // Case 1: MR-bound dev member without prepared worktree on sourceBranch
+    if (mrMember?.mr?.sourceBranch && !member.worktreePath) {
+      rt.lastActivity = `正在准备 MR !${mrMember.mr.mrId} 代码工作目录 (${mrMember.mr.sourceBranch})...`;
+      this._emitChatUpdated(chat);
+      const wt = await wtMgr.prepareWorktree({
+        ownerId: key,
+        repoName: mrMember.mr.repoName,
+        repoId: mrMember.mr.repoId,
+        mrId: mrMember.mr.mrId,
+        sourceBranch: mrMember.mr.sourceBranch,
+        inputWorktreePath: mrMember.mr.inputWorktreePath || member.cwd || chat.defaultCwd,
+        inputRepoPath: mrMember.mr.inputRepoPath || member.repoPath || "",
+      });
+      member.repoPath = wt.repoPath;
+      member.worktreePath = wt.worktreePath;
+      member.ownedWorktree = wt.ownedWorktree;
+      member.cwd = wt.worktreePath;
+      if (chat.worktree?.worktreePath && !isExistingDir(chat.worktree.worktreePath, { bypassCache: true })) {
+        chat.worktree = null;
+      }
+      const chatBaseCwd = String(chat.defaultCwd || this._resolveChatWorkspace(chat)?.folders?.[0] || "").trim();
+      const matchesChatRepo =
+        !chatBaseCwd ||
+        isSameNormalizedPath(chatBaseCwd, wt.repoPath) ||
+        isSameNormalizedPath(chatBaseCwd, wt.worktreePath) ||
+        (wt.repoPath && isSameOrInsideNormalizedPath(chatBaseCwd, wt.repoPath));
+      if (!chat.defaultCwd) {
+        chat.defaultCwd = wt.ownedWorktree && wt.repoPath ? wt.repoPath : wt.worktreePath;
+      }
+      if (!member.isolateWorktree && !chat.worktree && wt.ownedWorktree && matchesChatRepo) {
+        chat.worktree = {
+          repoPath: wt.repoPath,
+          worktreePath: wt.worktreePath,
+          branch: mrMember.mr.sourceBranch,
+          owned: true,
+        };
+      }
+      this._appendTimeline(chat, {
+        kind: "system",
+        sender: { memberId: "system", role: "system", label: "Worktree", roleTag: "" },
+        text: `为「${member.label}」就绪工作目录：${wt.note}`,
+      });
+      wtMgr.startDepsWarmup(key, wt.worktreePath, {
+        ownedWorktree: wt.ownedWorktree,
+        onStateChange: (warming) => {
+          rt.depsWarming = warming;
+          this._refreshMemberProgress(chat, member);
+          this._emitChatUpdated(chat, { persist: false });
+        },
+      });
+      return;
+    }
+
+    // Case 2: Non-MR dev member
+    const targetCwd = member.cwd || chat.defaultCwd;
+    if (!member.worktreePath && targetCwd) {
+      // 2a. Explicit opt-in per-member isolated worktree
+      if (member.isolateWorktree) {
+        const gitInfo = await wtMgr.inspectGitDir?.(targetCwd).catch(() => null);
+        const forcedOccupied = new Set([...this.getOccupiedRepoPaths(key), ...(gitInfo?.repoRoot ? [gitInfo.repoRoot] : [targetCwd])]);
+        const iso = await wtMgr.ensureConflictFreeWorktree({
+          ownerId: key,
+          cwd: targetCwd,
+          occupiedPaths: forcedOccupied,
+          slug: `${chat.id.slice(-8)}-${member.id.slice(-6)}`,
+        });
+        if (iso.isolated && iso.worktreePath) {
+          member.repoPath = iso.repoPath;
+          member.worktreePath = iso.worktreePath;
+          member.ownedWorktree = true;
+          member.cwd = iso.worktreePath;
+          this._appendTimeline(chat, {
+            kind: "system",
+            sender: { memberId: "system", role: "system", label: "Worktree", roleTag: "" },
+            text: `为「${member.label}」创建独立隔离 worktree：${iso.worktreePath}`,
+          });
+          wtMgr.startDepsWarmup(key, iso.worktreePath, {
+            ownedWorktree: true,
+            onStateChange: (warming) => {
+              rt.depsWarming = warming;
+              this._refreshMemberProgress(chat, member);
+              this._emitChatUpdated(chat, { persist: false });
+            },
+          });
+        }
+        return;
+      }
+
+      // 2b. Collaborative sibling dev in the same chat: share chat-level worktree if already isolated for this repo,
+      //     otherwise check cross-chat occupation only (exclude current chat.id so siblings share one workspace).
+      const resolvedTarget = path.resolve(targetCwd);
+      const chatBaseCwd = String(chat.defaultCwd || this._resolveChatWorkspace(chat)?.folders?.[0] || "").trim();
+      const isChatSharedTarget =
+        !member.cwd ||
+        Boolean(chatBaseCwd && isSameNormalizedPath(chatBaseCwd, resolvedTarget));
+      const prepKey = isChatSharedTarget
+        ? `${chat.id}::${resolvedTarget}`
+        : `${chat.id}::${member.id}::${resolvedTarget}`;
+      const runSharedPrep = async () => {
+        const gitInfo = await wtMgr.inspectGitDir?.(targetCwd).catch(() => null);
+        const targetRepoRoot = gitInfo?.repoRoot ? wtMgr.safeRealpath?.(gitInfo.repoRoot) || path.resolve(gitInfo.repoRoot) : "";
+
+        // Discard stale chat-level worktree reference if its directory was already deleted on disk
+        if (chat.worktree?.worktreePath && !isExistingDir(chat.worktree.worktreePath, { bypassCache: true })) {
+          chat.worktree = null;
+        }
+
+        // Reuse existing chat-level worktree if targeting the same repo (or already pointing inside it)
+        if (chat.worktree?.worktreePath) {
+          const chatWtReal = wtMgr.safeRealpath?.(chat.worktree.worktreePath) || path.resolve(chat.worktree.worktreePath);
+          const chatRepoReal = chat.worktree.repoPath
+            ? wtMgr.safeRealpath?.(chat.worktree.repoPath) || path.resolve(chat.worktree.repoPath)
+            : "";
+          const targetReal = wtMgr.safeRealpath?.(resolvedTarget) || resolvedTarget;
+          if (
+            targetReal === chatWtReal ||
+            (targetRepoRoot && chatRepoReal && targetRepoRoot === chatRepoReal) ||
+            (!member.cwd && chat.worktree.worktreePath)
+          ) {
+            return {
+              repoPath: chat.worktree.repoPath,
+              worktreePath: chat.worktree.worktreePath,
+              sharedChatOwned: true,
+              isolated: true,
+              createdNow: false,
+              note: "",
+            };
+          }
+        }
+
+        const matchesChatRepo =
+          !member.cwd ||
+          Boolean(
+            chatBaseCwd &&
+              (isSameNormalizedPath(chatBaseCwd, resolvedTarget) ||
+                (targetRepoRoot && isSameOrInsideNormalizedPath(chatBaseCwd, targetRepoRoot))),
+          );
+        const canAttachToChat = !chat.worktree && matchesChatRepo;
+        const otherChatOccupied = this.getOccupiedRepoPaths(chat.id);
+        const slugBase = canAttachToChat ? chat.id.slice(-10) : `${chat.id.slice(-8)}-${member.id.slice(-6)}`;
+        const iso = await wtMgr.ensureConflictFreeWorktree({
+          ownerId: canAttachToChat ? chat.id : key,
+          cwd: targetCwd,
+          occupiedPaths: otherChatOccupied,
+          slug: slugBase,
+        });
+        if (iso.isolated && iso.worktreePath) {
+          const attachToChat = canAttachToChat && !chat.worktree;
+          if (attachToChat) {
+            chat.worktree = {
+              repoPath: iso.repoPath,
+              worktreePath: iso.worktreePath,
+              branch: gitInfo?.branch || "HEAD",
+              owned: true,
+            };
+          }
+          if (iso.note) {
+            this._appendTimeline(chat, {
+              kind: "system",
+              sender: { memberId: "system", role: "system", label: "Worktree", roleTag: "" },
+              text: iso.note,
+            });
+          }
+          return {
+            repoPath: iso.repoPath,
+            worktreePath: iso.worktreePath,
+            sharedChatOwned: attachToChat,
+            isolated: true,
+          };
+        }
+        return { isolated: false, worktreePath: "", repoPath: iso.repoPath || "", sharedChatOwned: false };
+      };
+
+      let prepPromise = this._pendingWorktreePrep.get(prepKey);
+      if (!prepPromise) {
+        prepPromise = runSharedPrep().finally(() => {
+          if (this._pendingWorktreePrep.get(prepKey) === prepPromise) {
+            this._pendingWorktreePrep.delete(prepKey);
+          }
+        });
+        this._pendingWorktreePrep.set(prepKey, prepPromise);
+      }
+      const res = await prepPromise;
+      if (res?.isolated && res.worktreePath) {
+        member.repoPath = res.repoPath;
+        member.worktreePath = res.worktreePath;
+        member.ownedWorktree = !res.sharedChatOwned;
+        member.cwd = res.worktreePath;
+        const warmOwnerKey = res.sharedChatOwned ? chat.id : key;
+        wtMgr.startDepsWarmup(warmOwnerKey, res.worktreePath, {
+          ownedWorktree: true,
+          onStateChange: (warming) => {
+            rt.depsWarming = warming;
+            this._refreshMemberProgress(chat, member);
+            this._emitChatUpdated(chat, { persist: false });
+          },
+        });
+      }
+    }
+  }
+
+  /**
+   * Prepare or refresh a strictly isolated detached worktree for reviewing someone else's MR
+   * (used for running unit tests & isolated preview server E2E without touching the main checkout).
+   */
+  async preparePeerMrWorktree(
+    chatId,
+    {
+      memberId = "",
+      mrUrl = "",
+      repoId = "",
+      mrId = "",
+      repoName = "",
+      sourceBranch = "",
+      repoPath = "",
+      waitForDeps = true,
+      depsWaitMs = 45000,
+    } = {},
+  ) {
+    const chat = this._requireChat(chatId);
+    const wtMgr = this.deps.worktreeManager;
+    if (!wtMgr) throw new Error("Worktree 管理器不可用");
+
+    const member =
+      (memberId && chat.members.find((m) => m.id === memberId)) ||
+      chat.members.find((m) => m.role === "mr_review" && m.engine === "agy") ||
+      null;
+    const peer = member?.peerMr || {};
+    const parsed = parseGenericReviewInput(
+      { url: mrUrl || peer.mrUrl || "", repoId: repoId || peer.repoId || "", mrId: mrId || peer.mrId || "", repoName: repoName || peer.repoName || "" },
+      this.pluginHost,
+    );
+
+    let resolvedRepoId = String(repoId || parsed.repoId || peer.repoId || "").trim();
+    let resolvedMrId = String(mrId || parsed.mrId || peer.mrId || "").trim();
+    let resolvedRepoName = String(repoName || parsed.repoName || peer.repoName || "").trim();
+    let resolvedBranch = String(sourceBranch || peer.sourceBranch || "").trim();
+
+    if ((!resolvedBranch || !resolvedRepoName) && resolvedRepoId && resolvedMrId && this.deps.mrGateway?.fetchMrDetail) {
+      try {
+        const detail = await this.deps.mrGateway.fetchMrDetail(resolvedRepoId, resolvedMrId);
+        if (detail && typeof detail === "object") {
+          if (!resolvedBranch) resolvedBranch = String(detail.sourceBranch || detail.source_branch || "").trim();
+          if (!resolvedRepoName) {
+            resolvedRepoName = String(detail.repoName || detail.projectName || detail.sourceRepoName || "").trim();
+          }
+        }
+      } catch (err) {
+        this.logger.warn?.(`[collab] preparePeerMrWorktree fetchMrDetail failed for !${resolvedMrId}: ${err.message}`);
+      }
+    }
+
+    if (!resolvedBranch) {
+      throw new Error("缺少 PR/MR 源分支（sourceBranch），请提供 sourceBranch 或有效的评审链接（含 repoId 与 mrId）");
+    }
+
+    const ownerKey = member ? this._runtimeKey(chat.id, member.id) : `${chat.id}:peer_mr`;
+    const rt = member ? this._getRuntime(chat.id, member.id) : null;
+    if (rt) {
+      rt.lastActivity = `正在准备 MR ${resolvedMrId ? `!${resolvedMrId}` : resolvedBranch} 隔离 Worktree (${resolvedBranch})...`;
+      this._emitChatUpdated(chat);
+    }
+
+    const wt = await wtMgr.prepareWorktree({
+      ownerId: ownerKey,
+      repoName: resolvedRepoName,
+      repoId: resolvedRepoId,
+      mrId: resolvedMrId,
+      sourceBranch: resolvedBranch,
+      inputRepoPath: String(repoPath || member?.repoPath || member?.cwd || chat.defaultCwd || "").trim(),
+      forceIsolated: true,
+      slug: resolvedMrId ? `peer-mr-${resolvedMrId}` : `peer-${chat.id.slice(-8)}`,
+    });
+
+    if (member) {
+      member.repoPath = wt.repoPath;
+      member.worktreePath = wt.worktreePath;
+      member.ownedWorktree = Boolean(wt.ownedWorktree);
+      member.cwd = wt.worktreePath;
+      if (member.role === "mr_review" && member.engine === "agy") {
+        member.peerMr = {
+          ...(member.peerMr || {}),
+          repoId: resolvedRepoId,
+          mrId: resolvedMrId,
+          repoName: resolvedRepoName || path.basename(wt.repoPath || ""),
+          sourceBranch: resolvedBranch,
+          headSha: wt.headSha || "",
+        };
+      }
+    }
+
+    this._appendTimeline(chat, {
+      kind: "system",
+      sender: { memberId: "system", role: "system", label: "Worktree", roleTag: "" },
+      text: `为「${member?.label || "MR 评审"}」就绪他人 MR 隔离 Worktree（${resolvedBranch}${wt.headSha ? ` @ ${wt.headSha}` : ""}）：${wt.note}`,
+      meta: { worktreePath: wt.worktreePath, sourceBranch: resolvedBranch, headSha: wt.headSha || "" },
+    });
+
+    wtMgr.startDepsWarmup(ownerKey, wt.worktreePath, {
+      ownedWorktree: Boolean(wt.ownedWorktree),
+      onStateChange: (warming) => {
+        if (rt) {
+          rt.depsWarming = warming;
+          if (member) this._refreshMemberProgress(chat, member);
+          this._emitChatUpdated(chat, { persist: false });
+        }
+      },
+    });
+
+    if (waitForDeps && wtMgr.isWarming(ownerKey)) {
+      if (rt) {
+        rt.lastActivity = "等待隔离 Worktree 离线依赖预装完成...";
+        if (member) this._refreshMemberProgress(chat, member);
+        this._emitChatUpdated(chat, { persist: false });
+      }
+      await wtMgr.waitForDepsWarmup(ownerKey, { capMs: Math.max(5000, Number(depsWaitMs || 45000)) });
+    }
+
+    return {
+      ok: true,
+      worktreePath: wt.worktreePath,
+      repoPath: wt.repoPath,
+      sourceBranch: resolvedBranch,
+      headSha: wt.headSha || "",
+      ownedWorktree: Boolean(wt.ownedWorktree),
+      depsWarming: wtMgr.isWarming(ownerKey),
+      note: wt.note,
+      chat: this._formatChatForApi(chat),
+      ...(member ? { member: this._formatMemberForApi(chat, member) } : {}),
+    };
+  }
+
+  _ensureMemberSession(chat, member, modeOverride = "") {
+    const key = this._runtimeKey(chat.id, member.id);
+    const existing = this._sessions.get(key);
+    if (existing && existing.alive) return existing;
+
+    const resumeId = member.conversationId || "";
+    const effectiveCwd = this.getEffectiveCwd(chat, member);
+    const addDirs = this.getEffectiveAddDirs(chat, member, effectiveCwd);
+    const effectivePermissionMode = this._getEffectivePermissionMode(chat, member);
+    const effectiveModel = this.getEffectiveModel(member, chat);
+    const args = buildAgyArgs({
+      model: effectiveModel,
+      effort: member.effort || "",
+      mode: modeOverride || member.mode || "auto",
+      permissionMode: effectivePermissionMode,
+      printTimeout: this._config.printTimeout,
+      extraArgs: this.getEffectiveExtraArgs(),
+      addDirs,
+      resumeConversationId: resumeId,
+    });
+    const env = this._buildMemberEnv(chat, member);
+    const session = this.sessionFactory({
+      role: member.role,
+      chatId: chat.id,
+      memberId: member.id,
+      provider: normalizeProviderId(member.provider),
+      permissionMode: effectivePermissionMode,
+      agyBin: this._config.agyBin,
+      args,
+      cwd: effectiveCwd,
+      env,
+      resumeConversationId: resumeId,
+      onConversationId: (convId) => {
+        this._recordMemberConversationId(chat, member, convId);
+      },
+    });
+    this._sessions.set(key, session);
+    if (resumeId) this._primed.add(key);
+    if (session?.conversationId) {
+      this._recordMemberConversationId(chat, member, session.conversationId);
+    }
+    return session;
+  }
+
+  async _enqueueMemberTurn(
+    chatId,
+    memberId,
+    {
+      jobId = "",
+      queuedAt = 0,
+      triggerPrompt,
+      originalTriggerPrompt = "",
+      fromLabel = "我",
+      ownerEntryId = "",
+      replyToForAnswer = null,
+      interrupt = false,
+      clearQueue = false,
+      interruptReason = "收到新的优先消息，打断当前执行轮次",
+      isAutoHandoff = false,
+      isVerificationEscalation = false,
+      modeOverride = "",
+      mrContext = null,
+      batchId = null,
+      batchTaskId = "",
+      batchTaskSummary = "",
+      isRecoveryTurn = false,
+      resumeAttempts = 0,
+      recoveryItem = null,
+      deferDrain = false,
+    } = {},
+  ) {
+    const chat = this._getRawChat(chatId);
+    const member = chat?.members?.find((m) => m.id === memberId);
+    if (!chat || !member) throw new Error(`目标成员不存在: ${chatId}/${memberId}`);
+    if (member.engine !== "agy") {
+      return this._handleMessageToMrGateway(chat, member, {
+        text: triggerPrompt,
+        fromLabel,
+        replyTo: replyToForAnswer,
+      });
+    }
+
+    const key = this._runtimeKey(chatId, memberId);
+    // Opportunistic zombie busy recovery before scheduling onto a wedged member
+    if (this._runtimes.get(key)?.busy && !this._draining.has(key)) {
+      this.sweepZombieBusyMembers();
+    }
+    const shouldInterruptNow = Boolean(interrupt) && Boolean(this._runtimes.get(key)?.inTurn || this._runtimes.get(key)?.busy);
+
+    const droppedBatchTasks = [];
+    if (clearQueue) {
+      const existing = this._queues.get(key);
+      if (Array.isArray(existing) && existing.length > 0) {
+        const dropped = existing.splice(0, existing.length);
+        for (const j of dropped) {
+          if (j.batchId && j.batchTaskId) {
+            droppedBatchTasks.push({ batchId: j.batchId, taskId: j.batchTaskId });
+          }
+          try {
+            j.resolve?.({ aborted: true, cleared: true });
+          } catch {}
+        }
+      }
+    }
+
+    const jobPromise = new Promise((resolve, reject) => {
+      if (!this._queues.has(key)) this._queues.set(key, []);
+      const targetQueue = this._queues.get(key);
+      const requestedJobId = typeof jobId === "string" ? jobId.trim() : "";
+      const resolvedJobId =
+        requestedJobId && !targetQueue.some((item) => item && item.id === requestedJobId)
+          ? requestedJobId
+          : this._nextId("qjob");
+      const cleanOriginalPrompt = String(originalTriggerPrompt || triggerPrompt || "");
+      const resolvedQueuedAt =
+        Number.isFinite(Number(queuedAt)) && Number(queuedAt) > 0 ? Number(queuedAt) : Date.now();
+      const job = {
+        id: resolvedJobId,
+        triggerPrompt,
+        originalTriggerPrompt: cleanOriginalPrompt,
+        fromLabel,
+        ownerEntryId,
+        replyToForAnswer,
+        isAutoHandoff,
+        isVerificationEscalation: Boolean(isVerificationEscalation),
+        modeOverride,
+        mrContext,
+        batchId: batchId || null,
+        batchTaskId: String(batchTaskId || ""),
+        batchTaskSummary: normalizeCurrentTask(batchTaskSummary),
+        isRecoveryTurn: Boolean(isRecoveryTurn),
+        resumeAttempts: Math.max(0, Number(resumeAttempts || 0)),
+        recoveryItem: recoveryItem || null,
+        queuedAt: resolvedQueuedAt,
+        snippet: cleanOriginalPrompt.replace(/\s+/g, " ").trim().slice(0, 300),
+        resolve,
+        reject,
+      };
+      // Interrupting jobs jump to the front of the queue so they execute immediately once aborted
+      if (interrupt) {
+        targetQueue.unshift(job);
+      } else {
+        targetQueue.push(job);
+      }
+      if (!deferDrain) {
+        this._syncCheckpointQueues(chat, memberId);
+        this._emitChatUpdated(chat);
+      }
+    });
+
+    for (const item of droppedBatchTasks) {
+      this._settleBatchTask(chat, item.batchId, item.taskId, "aborted", "排队任务被新优先指令清空");
+    }
+
+    if (shouldInterruptNow) {
+      await this.abortMemberTurn(chatId, memberId, interruptReason, { clearQueue: false });
+    }
+    if (!deferDrain) {
+      void this._drainMemberQueue(chatId, memberId);
+    }
+    return jobPromise;
+  }
+
+  async _drainMemberQueue(chatId, memberId) {
+    const key = this._runtimeKey(chatId, memberId);
+    if (this._draining.has(key)) return;
+    if (this._stopping || this._stopped) return;
+    this._draining.add(key);
+
+    try {
+      const queue = this._queues.get(key);
+      while (!this._stopping && !this._stopped && queue && queue.length > 0) {
+        const chat = this._getRawChat(chatId);
+        const member = chat?.members?.find((m) => m.id === memberId);
+        if (!chat || !member) {
+          queue.length = 0;
+          break;
+        }
+        const job = queue.shift();
+        const startedAt = Date.now();
+        const maxVerifyAttempts = this._getVerifyMaxAttempts();
+        let lastProgressEmit = 0;
+        let lastCheckpointPersistAt = startedAt;
+        let lastPersistedToolDoneCount = 0;
+        let verifyAttempts = 0;
+        let repairPrompt = "";
+        let resumeFallbackUsed = false;
+        let resumeFallbackPrompt = "";
+        let lastCapturedWorkLog = [];
+
+        member.status = "running";
+        if (job.batchTaskSummary) {
+          member.currentTask = job.batchTaskSummary;
+        }
+        const rt = this._getRuntime(chatId, memberId);
+        rt.aborted = false;
+        rt.busy = true;
+        rt.inTurn = true;
+        rt.turnSeq = ++this._seq;
+        rt.startedAt = startedAt;
+        rt.lastProgressAt = startedAt;
+        rt.lastActivity = job.isRecoveryTurn
+          ? `${member.label} 正在从断点恢复上下文并继续执行...`
+          : `${member.label} 正在思考与准备上下文...`;
+        rt.liveWorkLog = [];
+        rt.planSteps = [];
+        rt.progress = null;
+        rt.verification = createVerificationState({
+          status: "idle",
+          attempts: 0,
+          maxAttempts: maxVerifyAttempts,
+        });
+        rt.activeBatchId = job.batchId || null;
+        rt.activeTaskId = job.batchTaskId || "";
+        this._setCheckpointInFlight(chat, member, job, {
+          startedAt,
+          verifyAttempts: 0,
+          lastActivity: rt.lastActivity,
+          planSteps: rt.planSteps,
+          workLog: [],
+        });
+        this._refreshMemberProgress(chat, member);
+        this._emitChatUpdated(chat);
+
+        let worktreePrepared = false;
+        let checkpointCaptured = false;
+        let turnCheckpointId = "";
+
+        while (true) {
+          let hadLiveSessionBefore = false;
+          let attemptedResumeId = "";
+          let activeSession = null;
+          try {
+            if (this._stopping || this._stopped) {
+              rt.busy = false;
+              rt.inTurn = false;
+              job.resolve({ interruptedForRestart: true });
+              break;
+            }
+
+            // Prepare worktree lazily once per job if this is a dev role
+            if (!worktreePrepared && member.role === "dev") {
+              worktreePrepared = true;
+              const linkedMr =
+                (job.mrContext?.mrMemberId && chat.members.find((m) => m.id === job.mrContext.mrMemberId)) ||
+                chat.members.find(
+                  (m) => m.role === "mr_review" && m.engine === "mr_gateway" && m.pairedDevMemberId === member.id,
+                ) ||
+                null;
+              await this._prepareDevWorktreeIfNeeded(chat, member, linkedMr);
+              const warmKey = this.deps.worktreeManager?.isWarming(key)
+                ? key
+                : this.deps.worktreeManager?.isWarming(chat.id)
+                  ? chat.id
+                  : "";
+              if (warmKey) {
+                rt.lastActivity = "等待独立 worktree 离线依赖预装完成...";
+                this._refreshMemberProgress(chat, member);
+                this._emitChatUpdated(chat, { persist: false });
+                await this.deps.worktreeManager.waitForDepsWarmup(warmKey, { capMs: 25000 });
+              }
+            }
+
+            if (this._stopping || this._stopped) {
+              rt.busy = false;
+              rt.inTurn = false;
+              job.resolve({ interruptedForRestart: true });
+              break;
+            }
+
+            if (rt.aborted) {
+              rt.busy = false;
+              rt.inTurn = false;
+              job.resolve({ aborted: true });
+              break;
+            }
+
+            if (!this._isChatLive(chat)) {
+              rt.busy = false;
+              rt.inTurn = false;
+              rt.startedAt = 0;
+              rt.lastProgressAt = 0;
+              rt.lastActivity = "";
+              rt.liveWorkLog = [];
+              rt.activeBatchId = null;
+              rt.activeTaskId = "";
+              job.resolve({ aborted: true, deleted: true });
+              break;
+            }
+
+            const snapshot = this._buildChatContextSnapshot(chat, member, job.ownerEntryId || "");
+            const memberProvider = normalizeProviderId(member.provider);
+            const isExternalProvider = memberProvider !== DEFAULT_PROVIDER_ID;
+            const effectiveCwd = this.getEffectiveCwd(chat, member);
+            const effectiveModel = this.getEffectiveModel(member, chat);
+            const effectivePermissionMode = this._getEffectivePermissionMode(chat, member);
+            const workspace = this._resolveChatWorkspace(chat);
+
+            // Non-blocking pre-turn code snapshot for write-capable dev/custom roles in Git repositories
+            if (
+              !checkpointCaptured &&
+              this.checkpointManager &&
+              (member.role === "dev" || member.role === "custom") &&
+              effectivePermissionMode !== "readonly" &&
+              hasGitDirInAncestors(effectiveCwd)
+            ) {
+              checkpointCaptured = true;
+              try {
+                const cp = await this.checkpointManager.captureSnapshot({
+                  chatId: chat.id,
+                  turnId: job.id || "",
+                  messageId: job.ownerEntryId || chat.timeline[chat.timeline.length - 1]?.id || "",
+                  memberId: member.id,
+                  memberLabel: member.label,
+                  cwd: effectiveCwd,
+                  summary: job.snippet || member.currentTask || `${member.label} 轮次前快照`,
+                  kind: "turn",
+                });
+                if (cp?.id && cp.isGitRepo) {
+                  turnCheckpointId = cp.id;
+                  chat.checkpoints = Array.isArray(chat.checkpoints) ? chat.checkpoints : [];
+                  chat.checkpoints.push({
+                    id: cp.id,
+                    memberId: cp.memberId,
+                    memberLabel: cp.memberLabel,
+                    messageId: cp.messageId,
+                    summary: cp.summary,
+                    branch: cp.branch,
+                    changedFilesCount: cp.changedFilesCount,
+                    canRewind: cp.canRewind,
+                    createdAt: cp.createdAt,
+                  });
+                  if (chat.checkpoints.length > 50) {
+                    chat.checkpoints = chat.checkpoints.slice(-50);
+                  }
+                }
+              } catch (cpErr) {
+                this.logger.warn?.(`[collab] pre-turn snapshot skipped (${chat.id}/${member.label}): ${cpErr.message}`);
+              }
+            }
+
+            hadLiveSessionBefore = !isExternalProvider && Boolean(this._sessions.get(key)?.alive);
+            attemptedResumeId = !hadLiveSessionBefore ? String(member.conversationId || "").trim() : "";
+            const session = isExternalProvider ? null : this._ensureMemberSession(chat, member, job.modeOverride);
+            activeSession = session;
+            const promptParts = [];
+            if (!this._primed.has(key)) {
+              promptParts.push(
+                buildRoleSystemPrompt(chat, member, {
+                  workspace,
+                  pluginHost: this.pluginHost,
+                  config: this.deps.getRawConfig?.() || {},
+                }),
+              );
+              if (member.compactedSummary) {
+                promptParts.push(`【上阶段上下文压缩交接摘要（/compact）】\n${member.compactedSummary}`);
+              }
+              if (this.deps.memoryStore && this._memoryConfig?.enabled !== false) {
+                try {
+                  const rawCfg = this.deps.getRawConfig?.() || {};
+                  const repoMap = rawCfg?.mrReview?.repoMap || {};
+                  const repoKey = resolveChatRepoKey(chat, { member, repoMap });
+                  const retrievalQuery = buildRetrievalQueryFromChat(chat, job.originalTriggerPrompt || job.triggerPrompt);
+                  const retrieved = retrieveMemories(this.deps.memoryStore, {
+                    query: retrievalQuery,
+                    repoKey,
+                    role: member.role,
+                    maxItems: this._memoryConfig.maxInjectedMemories || 5,
+                    maxWorkflowIndex: this._memoryConfig.maxInjectedWorkflowIndex ?? 6,
+                    maxChars: this._memoryConfig.maxInjectedChars || 2400,
+                    mode: "collab",
+                  });
+                  if (retrieved.promptText) {
+                    promptParts.push(retrieved.promptText);
+                    this.deps.memoryStore.recordHits(retrieved.injectedIds);
+                    chat.injectedMemories = Array.isArray(chat.injectedMemories) ? chat.injectedMemories : [];
+                    const existingMap = new Map(chat.injectedMemories.map((m) => [m.id, m]));
+                    let addedAny = false;
+                    for (const mem of retrieved.selected) {
+                      if (!existingMap.has(mem.id)) {
+                        chat.injectedMemories.push({
+                          id: mem.id,
+                          kind: mem.kind,
+                          scope: mem.scope,
+                          repoKey: mem.repoKey || "",
+                          title: mem.title,
+                          summary: mem.summary,
+                          memberLabel: member.label,
+                          injectedAt: Date.now(),
+                        });
+                        existingMap.set(mem.id, true);
+                        addedAny = true;
+                      }
+                    }
+                    if (chat.injectedMemories.length > 24) {
+                      chat.injectedMemories = chat.injectedMemories.slice(-24);
+                    }
+                    if (addedAny) {
+                      this._emitChatUpdated(chat, { persist: true });
+                    }
+                  }
+                } catch (memErr) {
+                  this.logger.warn?.(`[collab] memory retrieval failed for ${member.label}: ${memErr.message}`);
+                }
+              }
+            }
+            promptParts.push(`=== 当前协作群状态与增量消息 ===\n${snapshot}`);
+            if (verifyAttempts > 0 && repairPrompt) {
+              const origBrief = String(job.originalTriggerPrompt || job.triggerPrompt || "").trim().slice(0, 600);
+              promptParts.push(
+                `=== 系统完工自检续跑指令（第 ${verifyAttempts}/${maxVerifyAttempts} 次） ===\n` +
+                  (origBrief ? `原任务（来自「${job.fromLabel}」）：${origBrief}\n\n` : "") +
+                  repairPrompt,
+              );
+            } else if (resumeFallbackPrompt) {
+              promptParts.push(resumeFallbackPrompt);
+            } else {
+              promptParts.push(`=== 来自「${job.fromLabel}」的新消息 / 指令 ===\n${job.triggerPrompt}`);
+            }
+            const fullPrompt = promptParts.join("\n\n");
+
+            rt.lastProgressAt = Date.now();
+            rt.liveUsage = null;
+            const handleTurnProgress = (p) => {
+              if (this._stopping || this._stopped) return;
+              rt.lastProgressAt = Date.now();
+              const incomingConvId = String(p?.conversationId || session?.conversationId || "").trim();
+              if (incomingConvId) {
+                this._recordMemberConversationId(chat, member, incomingConvId);
+              }
+              if (p?.summary) rt.lastActivity = p.summary;
+              if (Array.isArray(p?.workLog)) {
+                rt.liveWorkLog = p.workLog;
+                if (p.workLog.length > 0) lastCapturedWorkLog = [...p.workLog];
+              }
+              if (p?.usage && typeof p.usage === "object") {
+                const liveNorm = normalizeUsageSnapshot(p.usage, effectiveModel);
+                if (liveNorm) {
+                  rt.liveUsage = liveNorm;
+                  member.lastUsage = liveNorm;
+                }
+              }
+              let planStepsChanged = false;
+              if (Array.isArray(p?.planSteps) && p.planSteps.length > 0) {
+                const normSteps = normalizePlanSteps(p.planSteps);
+                if (normSteps.length > 0) {
+                  planStepsChanged = !planStepsEqual(rt.planSteps, normSteps);
+                  rt.planSteps = normSteps;
+                }
+              }
+              const prevPct = rt.progress?.percent ?? -1;
+              const prevIdx = rt.progress?.currentStepIndex ?? -1;
+              const nextProgress = this._refreshMemberProgress(chat, member);
+              const meaningfulChange =
+                planStepsChanged ||
+                nextProgress?.percent !== prevPct ||
+                nextProgress?.currentStepIndex !== prevIdx;
+              const now = Date.now();
+              let completedToolCount = 0;
+              if (Array.isArray(rt.liveWorkLog)) {
+                for (let i = 0; i < rt.liveWorkLog.length; i++) {
+                  const w = rt.liveWorkLog[i];
+                  if (w && w.kind !== "thinking" && w.state === "done") completedToolCount++;
+                }
+              }
+              this._updateCheckpointInFlightProgress(chat, member, {
+                lastActivity: rt.lastActivity,
+                planSteps: rt.planSteps,
+                workLog: rt.liveWorkLog,
+                verifyAttempts,
+                conversationId: incomingConvId || member.conversationId || "",
+              });
+              const toolCompletedDelta = completedToolCount > lastPersistedToolDoneCount;
+              const shouldPersistCheckpoint =
+                planStepsChanged ||
+                (toolCompletedDelta &&
+                  (lastPersistedToolDoneCount === 0 || now - lastCheckpointPersistAt >= 1000)) ||
+                now - lastCheckpointPersistAt >= CHECKPOINT_PROGRESS_PERSIST_MS;
+              if (shouldPersistCheckpoint) {
+                lastCheckpointPersistAt = now;
+                lastPersistedToolDoneCount = Math.max(lastPersistedToolDoneCount, completedToolCount);
+                // Coalesced non-blocking checkpoint write avoids blocking the event loop on every tool step
+                this._persistChat(chat, { urgent: false, debounceMs: 120 });
+              }
+              if (
+                planStepsChanged ||
+                now - lastProgressEmit >= 400 ||
+                (meaningfulChange && now - lastProgressEmit >= 150)
+              ) {
+                lastProgressEmit = now;
+                this._emitChatUpdated(chat, { persist: false });
+              }
+            };
+
+            let result;
+            if (isExternalProvider) {
+              const abortCtrl = new AbortController();
+              this._providerAborts.set(key, abortCtrl);
+              try {
+                const adapterRes = await this.providerRegistry.run({
+                  provider: memberProvider,
+                  prompt: fullPrompt,
+                  cwd: effectiveCwd,
+                  model: effectiveModel,
+                  effort: member.effort || "",
+                  permissionMode: effectivePermissionMode,
+                  resumeId: String(member.conversationId || "").trim(),
+                  env: this._buildMemberEnv(chat, member),
+                  signal: abortCtrl.signal,
+                  timeoutMs: this._config.turnTimeoutMs,
+                  onProgress: handleTurnProgress,
+                });
+                result = {
+                  conversation_id: String(adapterRes?.conversationId || adapterRes?.conversation_id || member.conversationId || ""),
+                  response: String(adapterRes?.response ?? adapterRes?.text ?? ""),
+                  workLog: Array.isArray(adapterRes?.workLog) ? adapterRes.workLog : [],
+                  planSteps: Array.isArray(adapterRes?.planSteps) ? adapterRes.planSteps : [],
+                  pendingAskUserQuestions: Array.isArray(adapterRes?.pendingAskUserQuestions)
+                    ? adapterRes.pendingAskUserQuestions
+                    : [],
+                  usage: adapterRes?.usage || null,
+                };
+              } finally {
+                if (this._providerAborts.get(key) === abortCtrl) {
+                  this._providerAborts.delete(key);
+                }
+              }
+            } else {
+              result = await session.sendTurn(fullPrompt, this._config.turnTimeoutMs, {
+                idleTimeoutMs: this._config.idleTimeoutMs,
+                onConversationId: (convId) => {
+                  this._recordMemberConversationId(chat, member, convId);
+                },
+                onProgress: handleTurnProgress,
+              });
+            }
+
+            if (this._stopping || this._stopped) {
+              rt.busy = false;
+              rt.inTurn = false;
+              job.resolve({ interruptedForRestart: true });
+              break;
+            }
+
+            if (rt.aborted) {
+              rt.busy = false;
+              rt.inTurn = false;
+              job.resolve({ aborted: true });
+              break;
+            }
+
+            if (!this._isChatLive(chat)) {
+              rt.busy = false;
+              rt.inTurn = false;
+              rt.startedAt = 0;
+              rt.lastProgressAt = 0;
+              rt.lastActivity = "";
+              rt.liveWorkLog = [];
+              rt.activeBatchId = null;
+              rt.activeTaskId = "";
+              job.resolve({ aborted: true, deleted: true });
+              break;
+            }
+
+            this._primed.add(key);
+            if (result?.conversation_id) member.conversationId = String(result.conversation_id);
+            else if (session?.conversationId) member.conversationId = String(session.conversationId);
+            resumeFallbackPrompt = "";
+
+            const turnUsage = result?.usage
+              ? normalizeUsageSnapshot(result.usage, effectiveModel)
+              : rt.liveUsage
+                ? { ...rt.liveUsage }
+                : null;
+            if (turnUsage) {
+              member.lastUsage = turnUsage;
+              member.cumulativeUsage = accumulateMemberUsage(member.cumulativeUsage, turnUsage);
+              rt.liveUsage = turnUsage;
+            }
+
+            let rawResponse = String(result?.response ?? result?.text ?? "").trim();
+            const turnWorkLog = Array.isArray(result?.workLog) ? result.workLog : [];
+            const nativePendingQuestions = Array.isArray(result?.pendingAskUserQuestions)
+              ? result.pendingAskUserQuestions.filter(
+                  (item) => item && item.answered !== true && (item.payload || item.questions || item.question),
+                )
+              : [];
+            if (turnWorkLog.length > 0) lastCapturedWorkLog = turnWorkLog;
+            if (Array.isArray(result?.planSteps) && result.planSteps.length > 0) {
+              const normSteps = normalizePlanSteps(result.planSteps);
+              if (normSteps.length > 0) rt.planSteps = normSteps;
+            }
+
+            if (!rawResponse && nativePendingQuestions.length > 0) {
+              const latestNative = nativePendingQuestions[nativePendingQuestions.length - 1];
+              const previewPrompt = normalizeAskUserQuestionPayload(latestNative.payload || latestNative, {
+                chatId: chat.id,
+                memberId: member.id,
+                memberLabel: member.label,
+                memberRole: member.role,
+                source: "native_tool",
+              });
+              rawResponse = previewPrompt
+                ? `需要你确认以下问题：${summarizeAskUserQuestion(previewPrompt)}`
+                : "需要你确认下方询问后继续推进。";
+            }
+
+            if (!rawResponse) {
+              // Desynced/timed-out CLI print turn: close local session so next turn cleanly --resumes server state
+              if (session && this._sessions.get(key) === session) {
+                this._sessions.delete(key);
+                session.close?.({ immediate: true });
+              }
+              const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
+              const meta = result?._meta || {};
+              const diagParts = [
+                `耗时 ${elapsedSec}s`,
+                turnWorkLog.length ? `已执行 ${turnWorkLog.length} 步` : "",
+                meta.status ? `status=${meta.status}` : "",
+                meta.stopReason ? `reason=${meta.stopReason}` : "",
+                member.conversationId ? `conv=${member.conversationId.slice(0, 8)}` : "",
+              ].filter(Boolean);
+              const emptyErr = new Error(
+                `${member.label} 返回空内容（${diagParts.join("，")}；可能是 agy 提前结束本轮等待或上游中断，对话上下文仍保留，可直接 @${member.label} 让其汇报进度或继续）${meta.stderrTail ? `\nstderr: ${meta.stderrTail}` : ""}`,
+              );
+              emptyErr.workLog = turnWorkLog;
+              emptyErr.planSteps = Array.isArray(rt.planSteps) ? [...rt.planSteps] : [];
+              emptyErr.emptyResponse = true;
+              throw emptyErr;
+            }
+
+            const { cleanText, actions, parseErrors } = extractGroupActionsFromText(rawResponse);
+            const hasAskUserQuestionInTurn =
+              actions.some((a) => ASK_USER_QUESTION_ACTION_TYPES.has(String(a?.type || "").trim())) ||
+              nativePendingQuestions.length > 0;
+            const checkCleanText =
+              hasAskUserQuestionInTurn && parseErrors.length === 0
+                ? cleanText
+                  ? `${cleanText}\n等待用户确认`
+                  : "等待用户确认"
+                : cleanText;
+            const preTerminalProgress = this._computeMemberProgress(chat, member, {
+              busy: true,
+              inTurn: true,
+              workLog: turnWorkLog,
+              planSteps: rt.planSteps,
+              prevProgress: rt.progress,
+            });
+
+            // Stage 1 (Pre-publish) Completion Verification
+            rt.verification = createVerificationState({
+              status: "checking",
+              attempts: verifyAttempts,
+              maxAttempts: maxVerifyAttempts,
+              summary: "正在执行完工自检...",
+              checkedAt: Date.now(),
+            });
+            const busyBeforeActions = this._collectBusyOrQueuedMemberIds(chat);
+            const preCheck = inspectTurnCompletion({
+              member,
+              turnResult: result,
+              progress: preTerminalProgress,
+              parsedActions: actions,
+              actionResults: [],
+              parseErrors,
+              abortedByUser: false,
+              chatMembers: chat.members,
+              busyMemberIds: busyBeforeActions,
+              cleanText: checkCleanText,
+              rawResponse,
+            });
+
+            if (!preCheck.ok && preCheck.retryable && verifyAttempts < maxVerifyAttempts) {
+              verifyAttempts += 1;
+              rt.verification = createVerificationState({
+                status: "retrying",
+                attempts: verifyAttempts,
+                maxAttempts: maxVerifyAttempts,
+                summary: `${preCheck.summary}，正在自动续跑 ${verifyAttempts}/${maxVerifyAttempts}`,
+                issues: preCheck.issues,
+                checkedAt: Date.now(),
+              });
+              rt.lastActivity = `完工自检续跑 (${verifyAttempts}/${maxVerifyAttempts})：${preCheck.issues[0] || "补全结果"}`;
+              rt.lastProgressAt = Date.now();
+              this._updateCheckpointInFlightProgress(chat, member, {
+                lastActivity: rt.lastActivity,
+                planSteps: rt.planSteps,
+                workLog: turnWorkLog,
+                verifyAttempts,
+                conversationId: member.conversationId || "",
+              });
+              this._persistChat(chat);
+              this._refreshMemberProgress(chat, member);
+              this._emitChatUpdated(chat, { persist: false });
+              repairPrompt = preCheck.repairPrompt;
+              continue;
+            }
+
+            const elapsedMs = Date.now() - startedAt;
+            const doneProgress = this._computeMemberProgress(chat, member, {
+              busy: false,
+              inTurn: false,
+              workLog: turnWorkLog,
+              planSteps: rt.planSteps,
+              prevProgress: rt.progress,
+              terminalState: preCheck.ok ? "done" : "error",
+              detail: preCheck.ok ? "已完成本轮任务" : preCheck.summary,
+            });
+
+            rt.busy = false;
+            rt.inTurn = false;
+            rt.startedAt = 0;
+            rt.lastProgressAt = 0;
+            rt.lastActivity = "";
+            rt.liveWorkLog = [];
+            rt.activeBatchId = null;
+            rt.activeTaskId = "";
+            rt.progress = doneProgress;
+            member.status = preCheck.ok ? "idle" : "error";
+
+            const replyText = cleanText || (actions.length > 0 ? `已执行 ${actions.length} 项协作动作。` : rawResponse);
+
+            // Record message BEFORE executing handoffs so target roles see this message in their delta.
+            // Defer disk write until turn completion settles actions + checkpoint + resource sync (collapses 5-7 writes into 1).
+            const msgEntry = this._appendTimeline(
+              chat,
+              {
+                kind: "member",
+                sender: {
+                  memberId: member.id,
+                  role: member.role,
+                  label: member.label,
+                  roleTag: member.roleTag,
+                  ...(member.specialty ? { specialty: member.specialty } : {}),
+                },
+                text: replyText,
+                actions: [],
+                workLog: turnWorkLog,
+                ...(turnUsage ? { usage: turnUsage } : {}),
+                ...(turnCheckpointId ? { checkpointId: turnCheckpointId } : {}),
+                ...(job.replyToForAnswer ? { replyTo: job.replyToForAnswer } : {}),
+                meta: {
+                  elapsedMs,
+                  model: effectiveModel,
+                  provider: memberProvider,
+                  ...(turnUsage ? { usage: turnUsage } : {}),
+                  ...(turnCheckpointId ? { checkpointId: turnCheckpointId } : {}),
+                  diffStats: summarizeWorkLogDiffStats(turnWorkLog),
+                },
+              },
+              { incrementUnread: true, persist: false },
+            );
+            member.lastSeenMsgId = msgEntry.id;
+
+            const actionResults = [];
+            const turnCtx = { handoffTargets: new Set(), askedUserQuestion: false };
+            if (actions.length > 0) {
+              for (const act of actions) {
+                const resAct = await this._executeGroupAction(chat, member, act, msgEntry, turnCtx);
+                actionResults.push(resAct);
+              }
+              msgEntry.actions = actionResults;
+              this._emitChatUpdated(chat, { persist: false });
+            }
+
+            // Auto-promote unanswered native `ask_question` tool calls when turn did not already emit an ask_user_question action
+            const askedViaGroupAction =
+              Boolean(turnCtx.askedUserQuestion) ||
+              actionResults.some((r) => r && r.ok && ASK_USER_QUESTION_ACTION_TYPES.has(r.type));
+            if (!askedViaGroupAction && nativePendingQuestions.length > 0) {
+              const latestNative = nativePendingQuestions[nativePendingQuestions.length - 1];
+              const nativePayload = latestNative.payload || latestNative;
+              try {
+                const promoted = this.createUserQuestion(chat.id, nativePayload, {
+                  memberId: member.id,
+                  memberLabel: member.label,
+                  memberRole: member.role,
+                  source: "native_tool",
+                  persist: false,
+                });
+                actionResults.push({
+                  type: "ask_user_question",
+                  ok: true,
+                  source: "native_tool",
+                  label: `已向用户发起询问（${promoted.question.questions.length} 题）`,
+                  summary: summarizeAskUserQuestion(promoted.question),
+                  questionId: promoted.question.id,
+                  questionCount: promoted.question.questions.length,
+                });
+                msgEntry.actions = actionResults;
+                this._emitChatUpdated(chat, { persist: false });
+              } catch (promoteErr) {
+                this.logger.warn?.(
+                  `[collab] promote native ask_question failed (${chat.id}/${member.label}): ${promoteErr.message}`,
+                );
+              }
+            }
+
+            // Stage 2 (Post-action) Completion Verification
+            const busyAfterActions = this._collectBusyOrQueuedMemberIds(chat);
+            const finalCheck =
+              actions.length > 0 || !preCheck.ok
+                ? inspectTurnCompletion({
+                    member,
+                    turnResult: result,
+                    progress: preTerminalProgress,
+                    parsedActions: actions,
+                    actionResults,
+                    parseErrors,
+                    abortedByUser: false,
+                    chatMembers: chat.members,
+                    busyMemberIds: busyAfterActions,
+                    cleanText: checkCleanText,
+                    rawResponse,
+                  })
+                : preCheck;
+
+            if (!finalCheck.ok && finalCheck.retryable && verifyAttempts < maxVerifyAttempts) {
+              verifyAttempts += 1;
+              member.status = "running";
+              rt.busy = true;
+              rt.inTurn = true;
+              rt.startedAt = startedAt;
+              rt.lastProgressAt = Date.now();
+              rt.activeBatchId = job.batchId || null;
+              rt.activeTaskId = job.batchTaskId || "";
+              rt.verification = createVerificationState({
+                status: "retrying",
+                attempts: verifyAttempts,
+                maxAttempts: maxVerifyAttempts,
+                summary: `${finalCheck.summary}，正在自动续跑 ${verifyAttempts}/${maxVerifyAttempts}`,
+                issues: finalCheck.issues,
+                checkedAt: Date.now(),
+              });
+              rt.lastActivity = `完工自检续跑 (${verifyAttempts}/${maxVerifyAttempts})：${finalCheck.issues[0] || "补救协作动作"}`;
+              this._updateCheckpointInFlightProgress(chat, member, {
+                lastActivity: rt.lastActivity,
+                planSteps: rt.planSteps,
+                workLog: turnWorkLog,
+                verifyAttempts,
+                conversationId: member.conversationId || "",
+              });
+              this._persistChat(chat);
+              this._refreshMemberProgress(chat, member);
+              this._emitChatUpdated(chat, { persist: false });
+              repairPrompt = finalCheck.repairPrompt;
+              continue;
+            }
+
+            this._clearCheckpointInFlight(chat, member.id);
+
+            let needsPostTurnEmit = false;
+            if (finalCheck.ok) {
+              rt.verification = createVerificationState({
+                status: "passed",
+                attempts: verifyAttempts,
+                maxAttempts: maxVerifyAttempts,
+                summary: finalCheck.summary,
+                issues: [],
+                checkedAt: Date.now(),
+              });
+              needsPostTurnEmit = true;
+            } else {
+              const failSummary =
+                verifyAttempts > 0
+                  ? `连续 ${verifyAttempts} 次未闭环${member.role !== "moderator" ? "，已升级主管理" : ""}`
+                  : `完工自检未通过：${finalCheck.summary}`;
+              rt.verification = createVerificationState({
+                status: "failed",
+                attempts: verifyAttempts,
+                maxAttempts: maxVerifyAttempts,
+                summary: failSummary,
+                issues: finalCheck.issues,
+                checkedAt: Date.now(),
+              });
+              member.status = "error";
+              this._appendTimeline(
+                chat,
+                {
+                  kind: "system",
+                  sender: { memberId: "system", role: "system", label: "完工自检", roleTag: "" },
+                  text: `「@${member.label}」${failSummary}：${finalCheck.issues.join("；")}`,
+                  level: "warn",
+                  meta: {
+                    eventType: "turn_verification_failed",
+                    memberId: member.id,
+                    memberLabel: member.label,
+                    attempts: verifyAttempts,
+                    issues: finalCheck.issues,
+                  },
+                },
+                { persist: false },
+              );
+            }
+
+            if (this.deps.resourceManager?.syncChatResources) {
+              try {
+                const syncRes = this.deps.resourceManager.syncChatResources(chat, {
+                  fallbackCwd: this.getEffectiveCwd(chat, member),
+                });
+                if (syncRes?.changed) {
+                  needsPostTurnEmit = true;
+                }
+                // Once ResourceManager has extracted full test logs into state/resources/,
+                // prune bulky fullOutput strings from persisted timeline workLog (UI only renders outputPreview).
+                pruneWorkLogFullOutputInPlace(msgEntry.workLog);
+              } catch (syncErr) {
+                this.logger.warn?.(`[collab] syncChatResources failed (${chat.id}): ${syncErr.message}`);
+              }
+            }
+
+            // Track substantive MR fix round completion when triggered by MR feedback
+            if (job.mrContext?.mrMemberId && !job.mrContext?.skipRoundIncrement) {
+              const mrMember = chat.members.find((m) => m.id === job.mrContext.mrMemberId);
+              if (mrMember?.mr && ACTIVE_MR_STATUSES.has(mrMember.status)) {
+                const didHandoffMr = actions.some((a) => a.type === "handoff" || a.type === "mr_control");
+                if (didHandoffMr) {
+                  mrMember.mr.round = Math.max(mrMember.mr.round || 0, Number(job.mrContext.candidateRound || 1));
+                  if (job.mrContext.candidateDeepAudit) mrMember.mr.deepAuditMode = true;
+                  needsPostTurnEmit = true;
+                }
+              }
+            }
+
+            // Single consolidated durable write for the completed turn (message + actions + cleared checkpoint + synced resources + pruned fullOutput)
+            this._persistChat(chat, { urgent: true });
+            if (needsPostTurnEmit) {
+              this._emitChatUpdated(chat, { persist: false });
+            }
+
+            // If a dev member finished without explicit mr_merged action, check if its workLog ran an MR/PR merge command
+            if (member.role === "dev" && !actions.some((a) => a.type === "mr_merged")) {
+              const ranMergeCmd = turnWorkLog.some(
+                (w) =>
+                  w.kind === "command" &&
+                  /\b(?:mr|pr)\s+merge\b/i.test(String(w.detail || w.label || "")),
+              );
+              if (ranMergeCmd) {
+                const activeMr = chat.members.find(
+                  (m) => m.role === "mr_review" && m.engine === "mr_gateway" && ACTIVE_MR_STATUSES.has(m.status),
+                );
+                if (activeMr) {
+                  void this._verifyAndFinalizeMrMerged(chat, activeMr, member.label).catch(() => {});
+                }
+              }
+            }
+
+            let batchStillActive = false;
+            if (job.batchId && job.batchTaskId) {
+              this._settleBatchTask(chat, job.batchId, job.batchTaskId, finalCheck.ok ? "done" : "error", replyText);
+              batchStillActive = this._activeBatches.has(job.batchId);
+            }
+
+            if (!finalCheck.ok && member.role !== "moderator" && (!job.batchId || batchStillActive)) {
+              this._escalateVerificationFailureToModerator(chat, member, {
+                verification: rt.verification,
+                issues: finalCheck.issues,
+                job,
+              });
+            }
+
+            job.resolve({ entry: msgEntry, chat: this._formatChatForApi(chat), verification: rt.verification });
+            break;
+          } catch (err) {
+            if (this._stopping || this._stopped) {
+              rt.busy = false;
+              rt.inTurn = false;
+              job.resolve({ interruptedForRestart: true });
+              break;
+            }
+            const errConvId = String(err?.conversationId || activeSession?.conversationId || "").trim();
+            if (errConvId) {
+              this._recordMemberConversationId(chat, member, errConvId);
+            }
+            const capturedWorkLog =
+              Array.isArray(err?.workLog) && err.workLog.length
+                ? err.workLog
+                : Array.isArray(rt.liveWorkLog) && rt.liveWorkLog.length
+                  ? [...rt.liveWorkLog]
+                  : lastCapturedWorkLog.length
+                    ? [...lastCapturedWorkLog]
+                    : [];
+            if (capturedWorkLog.length > 0) lastCapturedWorkLog = capturedWorkLog;
+            const capturedPlanSteps =
+              Array.isArray(err?.planSteps) && err.planSteps.length > 0
+                ? normalizePlanSteps(err.planSteps)
+                : Array.isArray(rt.planSteps)
+                  ? [...rt.planSteps]
+                  : [];
+            if (capturedPlanSteps.length > 0) rt.planSteps = capturedPlanSteps;
+            const isAbortedErr = Boolean(err?.aborted || err?.code === "TURN_ABORTED");
+
+            if (!this._isChatLive(chat)) {
+              rt.busy = false;
+              rt.inTurn = false;
+              rt.startedAt = 0;
+              rt.lastProgressAt = 0;
+              rt.lastActivity = "";
+              rt.liveWorkLog = [];
+              rt.activeBatchId = null;
+              rt.activeTaskId = "";
+              job.resolve({ aborted: true, deleted: true });
+              break;
+            }
+
+            if (isAbortedErr) {
+              const terminalProgress = this._computeMemberProgress(chat, member, {
+                busy: false,
+                inTurn: false,
+                workLog: capturedWorkLog,
+                planSteps: rt.planSteps,
+                prevProgress: rt.progress,
+                terminalState: "aborted",
+                detail: err?.message || "手动中止",
+              });
+              rt.busy = false;
+              rt.inTurn = false;
+              rt.startedAt = 0;
+              rt.lastProgressAt = 0;
+              rt.lastActivity = "";
+              rt.liveWorkLog = [];
+              rt.activeBatchId = null;
+              rt.activeTaskId = "";
+              rt.progress = terminalProgress;
+              rt.verification = createVerificationState({
+                status: "idle",
+                attempts: verifyAttempts,
+                maxAttempts: maxVerifyAttempts,
+                summary: "已由人工中止，跳过自检",
+                issues: [],
+                checkedAt: Date.now(),
+              });
+              member.status = "idle";
+              this._clearCheckpointInFlight(chat, member.id);
+              this._appendTimeline(chat, {
+                kind: "system",
+                sender: { memberId: "system", role: "system", label: "系统", roleTag: "" },
+                text: `${member.label} 本轮已中止：${err.message || "手动中止"}`,
+                level: "warn",
+              });
+              if (job.batchId && job.batchTaskId) {
+                this._settleBatchTask(chat, job.batchId, job.batchTaskId, "aborted", err.message || "手动中止");
+              }
+              job.resolve({ aborted: true, chat: this._formatChatForApi(chat) });
+              break;
+            }
+
+            const s = this._sessions.get(key);
+            if (s && (!s.alive || err?.timedOut || err?.streamError || err?.emptyResponse)) {
+              this._sessions.delete(key);
+              try {
+                s.close?.({ immediate: true });
+              } catch {
+                // Ignore close errors
+              }
+            }
+
+            // If launching a fresh session with --resume failed before completing any turn,
+            // clear the corrupted conversationId and fall back once to a clean session with full context.
+            if (
+              !resumeFallbackUsed &&
+              !hadLiveSessionBefore &&
+              attemptedResumeId &&
+              !isNonRetryableError(err) &&
+              Number(activeSession?.turnCount || 0) === 0
+            ) {
+              resumeFallbackUsed = true;
+              const staleSession = this._sessions.get(key);
+              if (staleSession) {
+                this._sessions.delete(key);
+                try {
+                  staleSession.close?.({ immediate: true });
+                } catch {
+                  // Ignore close errors
+                }
+              }
+              member.conversationId = "";
+              this._primed.delete(key);
+              this._updateCheckpointInFlightProgress(chat, member, {
+                lastActivity: "原会话恢复失败，正在降级为新会话重试...",
+                planSteps: rt.planSteps,
+                workLog: capturedWorkLog,
+                verifyAttempts,
+                conversationId: "",
+              });
+              rt.lastActivity = `原会话（${attemptedResumeId.slice(0, 8)}）恢复失败，已降级为新会话重试...`;
+              rt.lastProgressAt = Date.now();
+              this._appendTimeline(chat, {
+                kind: "system",
+                sender: { memberId: "system", role: "system", label: "断点恢复", roleTag: "" },
+                text: `「@${member.label}」复用会话 ${attemptedResumeId.slice(0, 8)} 恢复失败（${err?.message || "启动失败"}），已清空损坏的会话 ID 并降级为完整上下文重试一次。`,
+                level: "warn",
+                meta: {
+                  eventType: "collab_recovery_resume_fallback",
+                  memberId: member.id,
+                  memberLabel: member.label,
+                  failedConversationId: attemptedResumeId,
+                },
+              });
+              if (job.isRecoveryTurn && job.recoveryItem) {
+                resumeFallbackPrompt = this._buildRecoveryPrompt(chat, member, job.recoveryItem, {
+                  fallbackWithoutResume: true,
+                });
+              } else {
+                const origTask = String(job.originalTriggerPrompt || job.triggerPrompt || "");
+                const summaryBlock = buildWorkLogSummaryForCheckpoint(capturedWorkLog);
+                resumeFallbackPrompt = [
+                  `=== 来自「${job.fromLabel}」的新消息 / 指令（原会话恢复失败，已降级重建上下文） ===`,
+                  origTask,
+                  ...(summaryBlock ? [`\n【中断前已执行步骤摘要】\n${summaryBlock}`] : []),
+                ].join("\n");
+              }
+              this._refreshMemberProgress(chat, member);
+              this._emitChatUpdated(chat, { persist: true });
+              continue;
+            }
+
+            const errCheck = inspectTurnCompletion({
+              member,
+              error: err,
+              progress: rt.progress,
+              abortedByUser: false,
+              chatMembers: chat.members,
+            });
+
+            if (!errCheck.ok && errCheck.retryable && verifyAttempts < maxVerifyAttempts) {
+              verifyAttempts += 1;
+              rt.verification = createVerificationState({
+                status: "retrying",
+                attempts: verifyAttempts,
+                maxAttempts: maxVerifyAttempts,
+                summary: `检测到执行中断，正在自动续跑 ${verifyAttempts}/${maxVerifyAttempts}`,
+                issues: errCheck.issues,
+                checkedAt: Date.now(),
+              });
+              rt.lastActivity = `异常中断自动续跑 (${verifyAttempts}/${maxVerifyAttempts})：${errCheck.issues[0] || err.message}`;
+              rt.lastProgressAt = Date.now();
+              this._updateCheckpointInFlightProgress(chat, member, {
+                lastActivity: rt.lastActivity,
+                planSteps: rt.planSteps,
+                workLog: capturedWorkLog,
+                verifyAttempts,
+                conversationId: member.conversationId || "",
+              });
+              this._persistChat(chat);
+              this._refreshMemberProgress(chat, member);
+              this._emitChatUpdated(chat, { persist: false });
+              repairPrompt = errCheck.repairPrompt;
+              continue;
+            }
+
+            const terminalProgress = this._computeMemberProgress(chat, member, {
+              busy: false,
+              inTurn: false,
+              workLog: capturedWorkLog,
+              planSteps: rt.planSteps,
+              prevProgress: rt.progress,
+              terminalState: "error",
+              detail: err?.message || "执行失败",
+            });
+            const failedElapsedMs = Date.now() - startedAt;
+            const failSummary =
+              verifyAttempts > 0
+                ? `连续 ${verifyAttempts} 次续跑仍失败${member.role !== "moderator" ? "，已升级主管理" : ""}`
+                : errCheck.summary || "执行失败";
+            rt.busy = false;
+            rt.inTurn = false;
+            rt.startedAt = 0;
+            rt.lastProgressAt = 0;
+            rt.lastActivity = "";
+            rt.liveWorkLog = [];
+            rt.activeBatchId = null;
+            rt.activeTaskId = "";
+            rt.progress = terminalProgress;
+            rt.verification = createVerificationState({
+              status: "failed",
+              attempts: verifyAttempts,
+              maxAttempts: maxVerifyAttempts,
+              summary: failSummary,
+              issues: errCheck.issues,
+              checkedAt: Date.now(),
+            });
+            member.status = "error";
+            this._clearCheckpointInFlight(chat, member.id);
+            this._appendTimeline(
+              chat,
+              {
+                kind: "member",
+                sender: {
+                  memberId: member.id,
+                  role: member.role,
+                  label: member.label,
+                  roleTag: member.roleTag,
+                  ...(member.specialty ? { specialty: member.specialty } : {}),
+                },
+                subtitle: "执行失败",
+                text: err.message,
+                ...(capturedWorkLog.length ? { workLog: capturedWorkLog } : {}),
+                meta: {
+                  elapsedMs: failedElapsedMs,
+                  model: this.getEffectiveModel(member),
+                  diffStats: summarizeWorkLogDiffStats(capturedWorkLog),
+                  verification: rt.verification,
+                },
+                level: "error",
+              },
+              { incrementUnread: true },
+            );
+
+            let batchStillActive = false;
+            if (job.batchId && job.batchTaskId) {
+              this._settleBatchTask(chat, job.batchId, job.batchTaskId, "error", err.message || "执行失败");
+              batchStillActive = this._activeBatches.has(job.batchId);
+            }
+
+            if (member.role !== "moderator" && (!job.batchId || batchStillActive)) {
+              this._escalateVerificationFailureToModerator(chat, member, {
+                verification: rt.verification,
+                issues: errCheck.issues,
+                errorMessage: err.message,
+                job,
+              });
+            }
+
+            job.reject(err);
+            break;
+          }
+        }
+      }
+    } finally {
+      this._draining.delete(key);
+    }
+  }
+
+  // MARK: - Parallel Dispatch Batch & Fan-In Barrier
+
+  _getRunningBatchesForChat(chat) {
+    if (!chat?.id) return [];
+    const byId = new Map();
+    for (const entry of this._activeBatches.values()) {
+      if (entry.chatId !== chat.id) continue;
+      if (!entry.batch || entry.batch.status !== "running" || !entry.batch.id) continue;
+      byId.set(entry.batch.id, entry.batch);
+    }
+    if (chat.activeDispatch && chat.activeDispatch.status === "running" && chat.activeDispatch.id) {
+      if (!byId.has(chat.activeDispatch.id)) {
+        byId.set(chat.activeDispatch.id, chat.activeDispatch);
+      }
+    }
+    return [...byId.values()].sort((a, b) => Number(a.createdAt || 0) - Number(b.createdAt || 0));
+  }
+
+  _findLatestRunningBatchForChat(chatId) {
+    let latest = null;
+    for (const entry of this._activeBatches.values()) {
+      if (entry.chatId !== chatId) continue;
+      if (!entry.batch || entry.batch.status !== "running") continue;
+      if (!latest || Number(entry.batch.createdAt || 0) >= Number(latest.createdAt || 0)) {
+        latest = entry.batch;
+      }
+    }
+    return latest;
+  }
+
+  _syncCheckpointActiveBatch(chat, cp) {
+    if (!cp || typeof cp !== "object") return;
+    const running = this._getRunningBatchesForChat(chat);
+    const primary =
+      chat?.activeDispatch?.status === "running"
+        ? chat.activeDispatch
+        : running.length > 0
+          ? running[running.length - 1]
+          : null;
+    cp.activeBatch = primary ? cloneActiveBatchForCheckpoint(primary) : null;
+    cp.activeBatches = running.map((b) => cloneActiveBatchForCheckpoint(b)).filter(Boolean);
+  }
+
+  _supersedeActiveBatchesForChat(chatId, { persist = true } = {}) {
+    let changed = false;
+    const now = Date.now();
+    for (const [batchId, entry] of this._activeBatches.entries()) {
+      if (entry.chatId !== chatId) continue;
+      entry.batch.notifyOnAllDone = false;
+      if (entry.batch.status === "running") {
+        entry.batch.status = "superseded";
+        entry.batch.completedAt = now;
+        changed = true;
+      }
+      this._activeBatches.delete(batchId);
+    }
+    const chat = this._getRawChat(chatId);
+    if (chat?.activeDispatch && chat.activeDispatch.status === "running") {
+      chat.activeDispatch.notifyOnAllDone = false;
+      chat.activeDispatch.status = "superseded";
+      chat.activeDispatch.completedAt = now;
+      changed = true;
+    }
+    if (changed && persist && chat) {
+      this._emitChatUpdated(chat);
+    }
+  }
+
+  _settleRunningBatchTasksForMember(chat, memberId, status, resultSnippet = "") {
+    if (!chat || !memberId) return;
+    const matched = [];
+    for (const entry of this._activeBatches.values()) {
+      if (entry.chatId !== chat.id) continue;
+      for (const t of entry.batch.tasks || []) {
+        if (t.memberId === memberId && t.status === "running") {
+          matched.push({ batchId: entry.batch.id, taskId: t.taskId });
+        }
+      }
+    }
+    if (chat.activeDispatch && chat.activeDispatch.status === "running") {
+      for (const t of chat.activeDispatch.tasks || []) {
+        if (t.memberId === memberId && t.status === "running") {
+          if (!matched.some((x) => x.batchId === chat.activeDispatch.id && x.taskId === t.taskId)) {
+            matched.push({ batchId: chat.activeDispatch.id, taskId: t.taskId });
+          }
+        }
+      }
+    }
+    for (const item of matched) {
+      this._settleBatchTask(chat, item.batchId, item.taskId, status, resultSnippet);
+    }
+  }
+
+  _settleBatchTask(chat, batchId, taskId, status, resultSnippet = "") {
+    if (!chat || !batchId || !taskId) return false;
+    const entry = this._activeBatches.get(batchId);
+    const batch = entry?.batch || (chat.activeDispatch?.id === batchId ? chat.activeDispatch : null);
+    if (!batch || !Array.isArray(batch.tasks)) return false;
+    const task = batch.tasks.find((t) => t.taskId === taskId);
+    if (!task || task.status !== "running") return false;
+
+    task.status = status;
+    task.finishedAt = Date.now();
+    task.resultSnippet = String(resultSnippet || "").replace(/\s+/g, " ").trim().slice(0, 200);
+
+    if (chat.checkpoint) {
+      this._syncCheckpointActiveBatch(chat, chat.checkpoint);
+    }
+
+    if (this._isChatLive(chat)) {
+      this._emitChatUpdated(chat);
+    }
+
+    if (batch.status === "running" && batch.tasks.every((t) => t.status !== "running")) {
+      this._finalizeBatch(chat, batch);
+    }
+    return true;
+  }
+
+  _finalizeBatch(chat, batch) {
+    if (!batch || batch.status !== "running") return;
+    this._activeBatches.delete(batch.id);
+
+    const total = batch.tasks.length;
+    const completed = batch.tasks.filter((t) => t.status === "done").length;
+    const failed = batch.tasks.filter((t) => t.status === "error").length;
+    const aborted = batch.tasks.filter((t) => t.status === "aborted").length;
+
+    batch.status = failed === 0 && aborted === 0 ? "completed" : "partial_failed";
+    batch.completedAt = Date.now();
+
+    // If another parallel batch for this chat is still running, keep chat.activeDispatch pointing at it
+    // so UI, prompts, and checkpoints remain accurate for remaining in-flight batches.
+    if (chat.activeDispatch?.id === batch.id) {
+      const nextRunning = this._findLatestRunningBatchForChat(chat.id);
+      if (nextRunning) {
+        chat.activeDispatch = nextRunning;
+      }
+    }
+    if (chat.checkpoint) {
+      this._syncCheckpointActiveBatch(chat, chat.checkpoint);
+    }
+
+    if (!this._isChatLive(chat) || chat.status === "archived") return;
+
+    const statusSummaryParts = [`${completed}/${total} 完成`];
+    if (failed > 0) statusSummaryParts.push(`${failed} 失败`);
+    if (aborted > 0) statusSummaryParts.push(`${aborted} 中止`);
+
+    this._appendTimeline(chat, {
+      kind: "system",
+      sender: { memberId: "system", role: "system", label: "并行分工", roleTag: "" },
+      text: `并行批次「${batch.title}」已汇总（${statusSummaryParts.join(" · ")}）`,
+      level: failed > 0 ? "warn" : "info",
+      meta: {
+        eventType: "dispatch_batch_done",
+        batchId: batch.id,
+        title: batch.title,
+        total,
+        completed,
+        failed,
+        aborted,
+        workers: batch.tasks.map((t) => ({
+          memberId: t.memberId,
+          label: t.memberLabel,
+          role: t.role,
+          specialty: t.specialty || "",
+          status: t.status,
+        })),
+      },
+    });
+
+    if (!batch.notifyOnAllDone || (completed === 0 && failed === 0)) {
+      if (completed > 0) {
+        this._scheduleMemoryDistill(chat, "batch_done", { delayMs: 10000 });
+      }
+      return;
+    }
+    if (completed > 0) {
+      this._scheduleMemoryDistill(chat, "batch_done", { delayMs: 10000 });
+    }
+
+    const mod = (chat.members || []).find((m) => m.role === "moderator");
+    if (!mod || mod.engine !== "agy") return;
+
+    const statusMap = { done: "完成", error: "失败", aborted: "中止" };
+    const reportLines = batch.tasks.map((t) => {
+      const spec = t.specialty ? `（${t.specialty}）` : "";
+      const st = statusMap[t.status] || t.status;
+      const snip = t.resultSnippet || "（无摘要）";
+      return `- @${t.memberLabel}${spec} [${st}]：${snip}`;
+    });
+
+    const fanInPrompt = [
+      `[并行分工批次汇总：${batch.title}（${statusSummaryParts.join(" · ")}）]`,
+      ...reportLines,
+      "",
+      "请综合以上全部并行结果进行验收与下一步决策：如需测试验证可分配测试角色，如发现缺口/失败可精准交办对应研发，如已全部达标请直接向主人总结汇报（必要时可用 dismiss_role 清理不再需要的空闲动态角色）。",
+    ].join("\n");
+
+    void this._enqueueMemberTurn(chat.id, mod.id, {
+      triggerPrompt: fanInPrompt,
+      fromLabel: "并行分工汇总",
+      isAutoHandoff: true,
+      interrupt: false,
+    }).catch((err) => {
+      this.logger.error?.(`[collab] batch fan-in callback to ${mod.label} failed: ${err.message}`);
+    });
+  }
+
+  _executeAllocateRoles(chat, actor, action, sourceEntry, turnCtx) {
+    if (actor.role !== "moderator") {
+      throw new Error("仅「主管理」可执行 allocate_roles 动态分配角色");
+    }
+
+    const rawWorkers = Array.isArray(action.workers)
+      ? action.workers
+      : Array.isArray(action.roles)
+        ? action.roles
+        : [];
+    if (rawWorkers.length === 0) {
+      throw new Error("allocate_roles 需要提供非空的 workers 数组");
+    }
+
+    const planTitle = String(action.planTitle || action.title || "并行协作分工").trim().slice(0, 80) || "并行协作分工";
+    const reason = String(action.reason || action.allocationReason || "").trim().slice(0, 240);
+    const notifyOnAllDone = action.notifyOnAllDone !== false;
+    const effScaling = this._getEffectiveScaling(chat);
+
+    const workersInput = rawWorkers.slice(0, 12);
+
+    const claimedIds = new Set();
+    const extraLoad = new Map();
+    const allocations = [];
+    const capNotes = [];
+    const skippedNotes = [];
+    const now = Date.now();
+
+    for (const raw of workersInput) {
+      if (!raw || typeof raw !== "object") continue;
+      const role = ROLE_TEMPLATES[raw.role] ? raw.role : "dev";
+      if (role === "moderator" || role === "mr_review") {
+        skippedNotes.push(`跳过不支持动态批量分配的角色类型: ${role}`);
+        continue;
+      }
+
+      const specialty = normalizeSpecialty(raw.specialty || raw.focus);
+      const ownedPaths = normalizeOwnedPaths(raw.ownedPaths);
+      const taskText = String(raw.task || raw.initialMessage || raw.message || "").trim();
+      const taskSummary = normalizeCurrentTask(raw.taskSummary || raw.currentTask || taskText);
+      const cwd = String(raw.cwd || "").trim();
+      const model = String(raw.model || "").trim();
+      const effort = raw.effort || "";
+      const modeOpt = raw.mode || "";
+      const isolateWorktree = Boolean(raw.isolateWorktree);
+      const reuseIdle = raw.reuseIdle !== false;
+
+      let member = null;
+      let allocMode = "";
+
+      if (reuseIdle) {
+        const idleMember = this._findReusableIdleMember(chat, {
+          role,
+          label: raw.label || raw.name || "",
+          specialty,
+          cwd,
+          excludeIds: claimedIds,
+        });
+        if (idleMember) {
+          member = idleMember;
+          allocMode = "reused";
+          claimedIds.add(member.id);
+          if (specialty) member.specialty = specialty;
+          if (ownedPaths.length > 0) member.ownedPaths = ownedPaths;
+          if (taskSummary) member.currentTask = taskSummary;
+          if (reason) member.allocationReason = reason;
+          if (raw.isolateWorktree !== undefined) member.isolateWorktree = isolateWorktree;
+        }
+      }
+
+      if (!member) {
+        const capCheck = this._checkRoleSpawnCap(chat, role, { bypassCap: false, isAllocateRoles: true });
+        if (capCheck.allowed) {
+          member = this._addAgyMemberSync(chat, {
+            role,
+            label: raw.label || raw.name || "",
+            specialty,
+            ownedPaths,
+            currentTask: taskSummary,
+            cwd,
+            model,
+            effort,
+            mode: modeOpt,
+            provider: raw.provider || "",
+            permissionMode: raw.permissionMode || "",
+            systemPrompt: raw.systemPrompt || "",
+            isolateWorktree,
+            dynamic: true,
+            allocatedBy: "moderator",
+            allocationReason: reason,
+          });
+          allocMode = "spawned";
+          claimedIds.add(member.id);
+        } else {
+          if (capCheck.reason && !capNotes.includes(capCheck.reason)) {
+            capNotes.push(capCheck.reason);
+          }
+          const fallbackMember = this._findLeastLoadedMember(chat, { role, cwd, extraLoad });
+          if (fallbackMember) {
+            member = fallbackMember;
+            allocMode = "cap_queued";
+            if (!claimedIds.has(member.id) && this._isMemberIdle(chat.id, member.id)) {
+              if (specialty && !member.specialty) member.specialty = specialty;
+              if (ownedPaths.length > 0 && member.ownedPaths.length === 0) member.ownedPaths = ownedPaths;
+              if (taskSummary && !member.currentTask) member.currentTask = taskSummary;
+            }
+            claimedIds.add(member.id);
+          } else {
+            const roleLabel = ROLE_TEMPLATES[role]?.label || role;
+            const skipMsg = `群内暂无可用${roleLabel}`;
+            if (!skippedNotes.includes(skipMsg)) skippedNotes.push(skipMsg);
+            continue;
+          }
+        }
+      }
+
+      extraLoad.set(member.id, (extraLoad.get(member.id) || 0) + 1);
+      const taskId = taskText ? this._nextId("task") : "";
+      allocations.push({
+        taskId,
+        member,
+        memberId: member.id,
+        label: member.label,
+        role: member.role,
+        specialty: specialty || member.specialty || "",
+        ownedPaths: ownedPaths.length > 0 ? ownedPaths : member.ownedPaths || [],
+        taskText,
+        taskSummary: taskSummary || member.currentTask || "",
+        mode: allocMode,
+      });
+    }
+
+    if (allocations.length === 0) {
+      const summary = [...capNotes, ...skippedNotes].filter(Boolean).join("；") || "无有效分工项";
+      return {
+        type: "allocate_roles",
+        ok: false,
+        label: !effScaling.enabled ? "动态扩容已关闭，未分配角色" : "未分配任何角色",
+        summary,
+        batchId: "",
+        planTitle,
+        reason,
+        allocations: [],
+      };
+    }
+
+    const dispatched = allocations.filter((a) => Boolean(a.taskText));
+    let batch = null;
+    if (dispatched.length > 0) {
+      const batchId = this._nextId("batch");
+      batch = {
+        id: batchId,
+        title: planTitle,
+        reason,
+        status: "running",
+        createdBy: actor.id,
+        createdAt: now,
+        completedAt: 0,
+        notifyOnAllDone,
+        tasks: dispatched.map((a) => ({
+          taskId: a.taskId,
+          memberId: a.memberId,
+          memberLabel: a.label,
+          role: a.role,
+          specialty: a.specialty,
+          ownedPaths: [...a.ownedPaths],
+          taskSummary: a.taskSummary,
+          mode: a.mode,
+          status: "running",
+          startedAt: now,
+          finishedAt: 0,
+          resultSnippet: "",
+        })),
+      };
+      chat.activeDispatch = batch;
+      this._activeBatches.set(batchId, { chatId: chat.id, batch });
+    }
+
+    chat.updatedAt = Date.now();
+    this._emitChatUpdated(chat);
+
+    if (batch && dispatched.length > 0) {
+      for (const a of dispatched) {
+        const siblings = dispatched
+          .filter((other) => other.taskId !== a.taskId)
+          .map((other) => {
+            const spec = other.specialty ? `(${other.specialty})` : "";
+            const paths = other.ownedPaths.length ? ` 负责[${other.ownedPaths.join(",")}]` : "";
+            return `@${other.label}${spec}${paths}`;
+          });
+        const batchHeader = [
+          `[并行分工批次：${planTitle}（共 ${dispatched.length} 项任务，batch=${batch.id}）]`,
+          `- 你的角色：@${a.label}${a.specialty ? `（专长：${a.specialty}）` : ""}`,
+          `- 负责文件/目录边界：${a.ownedPaths.length ? a.ownedPaths.join("、") : "按任务说明执行（严禁修改同伴负责的文件）"}`,
+          ...(siblings.length > 0 ? [`- 同批次协作同伴：${siblings.join("；")}`] : []),
+          notifyOnAllDone
+            ? "- 汇报规则：完成后直接输出清晰简洁的结构化完成报告即可，**无需手动 handoff @主管理**（系统会在全批次完成后自动统一汇总回调主管理）；仅遇阻塞或需紧急变更共享契约时再主动 handoff。"
+            : "- 汇报规则：完成后直接输出清晰简洁的结构化完成报告。",
+        ].join("\n");
+
+        const fullTaskPrompt = `${batchHeader}\n\n【你的具体任务】\n${a.taskText}`;
+        void this._enqueueMemberTurn(chat.id, a.memberId, {
+          triggerPrompt: fullTaskPrompt,
+          fromLabel: actor.label,
+          ownerEntryId: sourceEntry.id,
+          replyToForAnswer: {
+            id: sourceEntry.id,
+            author: actor.label,
+            senderMemberId: actor.id,
+            senderRole: actor.role,
+            snippet: `${planTitle}：${a.taskSummary || a.taskText}`.slice(0, 140),
+          },
+          interrupt: false,
+          isAutoHandoff: true,
+          batchId: batch.id,
+          batchTaskId: a.taskId,
+          batchTaskSummary: a.taskSummary,
+        }).catch((err) => {
+          this.logger.error?.(`[collab] allocate_roles task for ${a.label} failed: ${err.message}`);
+        });
+      }
+    }
+
+    const spawnedCount = allocations.filter((a) => a.mode === "spawned").length;
+    const reusedCount = allocations.filter((a) => a.mode === "reused").length;
+    const queuedCount = allocations.filter((a) => a.mode === "cap_queued").length;
+    const modeParts = [];
+    if (spawnedCount > 0) modeParts.push(`新增 ${spawnedCount}`);
+    if (reusedCount > 0) modeParts.push(`复用 ${reusedCount}`);
+    if (queuedCount > 0) modeParts.push(`排队 ${queuedCount}`);
+
+    const labelStr = `已并行分配 ${allocations.length} 个任务${modeParts.length ? `（${modeParts.join(" · ")}）` : ""}`;
+    const workerSummary = allocations
+      .map((a) => `${a.label}${a.specialty ? `(${a.specialty})` : ""}`)
+      .join("、");
+    const extraNotes = [...capNotes, ...skippedNotes].filter(Boolean);
+    const summaryStr = extraNotes.length > 0 ? `${workerSummary}；${extraNotes.join("；")}` : workerSummary;
+
+    return {
+      type: "allocate_roles",
+      ok: true,
+      label: labelStr,
+      summary: summaryStr.slice(0, 200),
+      batchId: batch?.id || "",
+      planTitle,
+      reason,
+      allocations: allocations.map((a) => ({
+        taskId: a.taskId,
+        memberId: a.memberId,
+        label: a.label,
+        role: a.role,
+        specialty: a.specialty,
+        ownedPaths: a.ownedPaths,
+        taskSummary: a.taskSummary,
+        mode: a.mode,
+      })),
+    };
+  }
+
+  // MARK: - Group Actions & Agent-to-Agent Handoff Guardrails
+
+  async _executeGroupAction(chat, actor, action, sourceEntry, turnCtx = null) {
+    const type = String(action?.type || "").trim();
+    const base = { type, ok: false, label: type, summary: "" };
+
+    try {
+      switch (type) {
+        case "allocate_roles": {
+          return this._executeAllocateRoles(chat, actor, action, sourceEntry, turnCtx);
+        }
+
+        case "dismiss_role": {
+          if (actor.role !== "moderator") {
+            throw new Error("仅「主管理」可执行 dismiss_role 移出角色");
+          }
+          const target = this._resolveMemberRef(chat, action.target || action.memberId);
+          if (!target) throw new Error(`群内找不到目标角色: ${action.target || action.memberId}`);
+          if (target.builtin || target.role === "moderator") {
+            throw new Error("不能移出群内内置的「主管理」");
+          }
+          const force = action.force === true;
+          const isIdle = this._isMemberIdle(chat.id, target.id);
+          if (!isIdle && !force) {
+            return {
+              ...base,
+              ok: false,
+              label: `${target.label} 仍在执行或排队中，未移出`,
+              summary: "等待其空闲后再移出，或显式传 force:true 强制移出",
+              memberId: target.id,
+              memberLabel: target.label,
+              role: target.role,
+              ...(target.specialty ? { specialty: target.specialty } : {}),
+            };
+          }
+          const reason = String(action.reason || "任务收口，释放空闲角色").trim();
+          await this.removeMember(chat.id, target.id, { reason });
+          return {
+            ...base,
+            ok: true,
+            label: `已移出 ${target.label}`,
+            summary: reason,
+            memberId: target.id,
+            memberLabel: target.label,
+            role: target.role,
+            ...(target.specialty ? { specialty: target.specialty } : {}),
+            reason,
+          };
+        }
+
+        case "update_role": {
+          if (actor.role !== "moderator") {
+            throw new Error("仅「主管理」可执行 update_role 调整角色分工");
+          }
+          const target = this._resolveMemberRef(chat, action.target || action.memberId);
+          if (!target) throw new Error(`群内找不到目标角色: ${action.target || action.memberId}`);
+          const patch = {};
+          if (action.specialty !== undefined || action.focus !== undefined) {
+            patch.specialty = action.specialty !== undefined ? action.specialty : action.focus;
+          }
+          if (action.ownedPaths !== undefined) patch.ownedPaths = action.ownedPaths;
+          if (action.currentTask !== undefined || action.taskSummary !== undefined) {
+            patch.currentTask = action.currentTask !== undefined ? action.currentTask : action.taskSummary;
+          }
+          if (action.isolateWorktree !== undefined) patch.isolateWorktree = Boolean(action.isolateWorktree);
+          if (action.provider !== undefined) patch.provider = action.provider;
+          if (action.permissionMode !== undefined) patch.permissionMode = action.permissionMode;
+          const updated = this.updateMember(chat.id, target.id, patch);
+          const m = updated.member;
+          const descParts = [
+            m.specialty ? `专长=${m.specialty}` : "",
+            m.ownedPaths?.length ? `范围=${m.ownedPaths.join(",")}` : "",
+            m.currentTask ? `任务=${m.currentTask}` : "",
+          ].filter(Boolean);
+          return {
+            ...base,
+            ok: true,
+            label: `已更新 ${m.label} 分工`,
+            summary: descParts.join(" · ") || "分工信息已更新",
+            memberId: m.id,
+            memberLabel: m.label,
+            role: m.role,
+            ...(m.specialty ? { specialty: m.specialty } : {}),
+            ...(m.ownedPaths?.length ? { ownedPaths: m.ownedPaths } : {}),
+            ...(m.currentTask ? { currentTask: m.currentTask } : {}),
+          };
+        }
+
+        case "invite_role": {
+          const res = await this.inviteMember(
+            chat.id,
+            {
+              role: action.role || "dev",
+              reviewMode: action.reviewMode || action.mrReviewMode || "",
+              label: action.label || "",
+              specialty: action.specialty || action.focus || "",
+              ownedPaths: action.ownedPaths,
+              currentTask: action.currentTask || action.taskSummary || "",
+              allocationReason: action.allocationReason || action.reason || "",
+              isolateWorktree: Boolean(action.isolateWorktree),
+              reuseIdle: Boolean(action.reuseIdle),
+              cwd: action.cwd || "",
+              model: action.model || "",
+              provider: action.provider || "",
+              permissionMode: action.permissionMode || "",
+              systemPrompt: action.systemPrompt || "",
+              mrUrl: action.mrUrl || action.url || "",
+              repoId: action.repoId || "",
+              mrId: action.mrId || "",
+              repoName: action.repoName || "",
+              author: action.author || "",
+              requesterId: action.requesterId || "",
+              requesterName: action.requesterName || "",
+              requesterMsgId: action.requesterMsgId || "",
+              replySessionId: action.replySessionId || "",
+              allowApprove: action.allowApprove,
+              prepareWorktree: Boolean(action.prepareWorktree),
+              autoMerge: action.autoMerge,
+              preferredReviewer: action.preferredReviewer || "",
+              requestInitialReview: action.requestInitialReview,
+              note: action.note || "",
+              initialMessage: action.initialMessage || action.prompt || "",
+            },
+            {
+              invitedBy: actor.label,
+              allocatedBy: actor.role === "moderator" ? "moderator" : actor.id,
+              bypassCap: false,
+            },
+          );
+          const mrBadge = res.member.mr
+            ? `${res.member.mr.repoName} !${res.member.mr.mrId}`
+            : res.member.peerMr?.mrId
+              ? `${res.member.peerMr.repoName || ""} !${res.member.peerMr.mrId}`.trim()
+              : res.member.specialty || res.member.roleTag;
+          return {
+            ...base,
+            ok: true,
+            label: res.reused ? `已复用 ${res.member.label}` : `已拉入 ${res.member.label}`,
+            summary: res.member.role === "mr_review" ? mrBadge : res.member.specialty || res.member.roleTag,
+            memberId: res.member.id,
+            memberLabel: res.member.label,
+            role: res.member.role,
+            ...(res.member.specialty ? { specialty: res.member.specialty } : {}),
+            ...(res.member.ownedPaths?.length ? { ownedPaths: res.member.ownedPaths } : {}),
+            ...(res.member.currentTask ? { currentTask: res.member.currentTask } : {}),
+            ...(action.allocationReason || action.reason
+              ? { reason: String(action.allocationReason || action.reason).trim() }
+              : {}),
+            mode: res.reused ? "reused" : "spawned",
+          };
+        }
+
+        case "handoff": {
+          const shouldInterrupt =
+            action.interrupt === true || String(action.delivery || "").toLowerCase() === "interrupt";
+          const target = this._resolveMemberRef(chat, action.target || action.memberId, {
+            preferIdle: !shouldInterrupt,
+          });
+          if (!target) throw new Error(`群内找不到目标角色: ${action.target}`);
+          if (target.id === actor.id) throw new Error("不能向自己发起交接");
+
+          const msgText = String(action.message || action.text || "").trim();
+          if (!msgText) throw new Error("handoff 缺少 message 内容");
+
+          if (target.engine === "mr_gateway") {
+            // Handoff to MR评审 gateway -> send outbound external review group message!
+            const sent = await this._handleMessageToMrGateway(chat, target, {
+              text: msgText,
+              fromLabel: actor.label,
+              replyTo: {
+                id: sourceEntry.id,
+                author: actor.label,
+                senderMemberId: actor.id,
+                senderRole: actor.role,
+                snippet: msgText.slice(0, 140),
+              },
+            });
+            return {
+              ...base,
+              ok: true,
+              label: `已交由 ${target.label} 发往评审群`,
+              summary: sent?.text ? sent.text.slice(0, 120) : msgText.slice(0, 120),
+            };
+          }
+
+          if (turnCtx?.handoffTargets?.has(target.id)) {
+            return {
+              ...base,
+              ok: false,
+              label: `同轮重复交接 @${target.label} 已忽略`,
+              summary: "单轮内同一目标仅执行一次交接",
+            };
+          }
+          turnCtx?.handoffTargets?.add(target.id);
+
+          const targetKey = this._runtimeKey(chat.id, target.id);
+          const targetWasBusy = Boolean(this._runtimes.get(targetKey)?.busy || this._runtimes.get(targetKey)?.inTurn);
+          const shouldClearQueue = action.clearQueue === true;
+
+          void this._enqueueMemberTurn(chat.id, target.id, {
+            triggerPrompt: msgText,
+            fromLabel: actor.label,
+            ownerEntryId: sourceEntry.id,
+            replyToForAnswer: {
+              id: sourceEntry.id,
+              author: actor.label,
+              senderMemberId: actor.id,
+              senderRole: actor.role,
+              snippet: msgText.slice(0, 140),
+            },
+            interrupt: shouldInterrupt,
+            clearQueue: shouldClearQueue,
+            interruptReason: `收到来自「${actor.label}」的优先打断交接`,
+            isAutoHandoff: true,
+          }).catch((err) => {
+            this.logger.error?.(`[collab] handoff to ${target.label} failed: ${err.message}`);
+          });
+
+          const handoffLabel = targetWasBusy
+            ? shouldInterrupt
+              ? `已立即打断并交接给 @${target.label}`
+              : `已排队交接给 @${target.label}`
+            : `已交接给 @${target.label}`;
+
+          return {
+            ...base,
+            ok: true,
+            label: handoffLabel,
+            summary: msgText.slice(0, 120),
+            memberId: target.id,
+            memberLabel: target.label,
+            role: target.role,
+          };
+        }
+
+        case "abort_member": {
+          const target = this._resolveMemberRef(chat, action.target || action.memberId);
+          if (!target) throw new Error(`群内找不到目标角色: ${action.target}`);
+          const reason = String(action.reason || `由 ${actor.label} 发起打断`).trim();
+          const clearQueue = action.clearQueue !== false;
+          const res = await this.abortMemberTurn(chat.id, target.id, reason, { clearQueue });
+          return {
+            ...base,
+            ok: true,
+            label: `已打断 @${target.label}`,
+            summary: res.clearedCount > 0 ? `${reason}（并清空 ${res.clearedCount} 条排队）` : reason,
+          };
+        }
+
+        case "mr_control": {
+          const target =
+            this._resolveMemberRef(chat, action.target || action.memberId) ||
+            chat.members.find((m) => m.role === "mr_review" && m.engine === "mr_gateway");
+          if (!target || target.role !== "mr_review" || target.engine !== "mr_gateway") {
+            throw new Error("群内没有「跟踪本人 MR」网关角色");
+          }
+          const res = await this.mrControl(chat.id, target.id, {
+            action: action.action || "send_group",
+            text: action.text || "",
+            preferredReviewer: action.preferredReviewer || action.reviewer || "",
+            reason: action.reason || `${actor.label} 发起操作`,
+            mentionReviewer: action.mentionReviewer ?? true,
+            silent: Boolean(action.silent),
+          });
+          return {
+            ...base,
+            ok: true,
+            label: `${target.label} · ${action.action || "send_group"}`,
+            summary: res?.summary || "已执行",
+          };
+        }
+
+        case "mr_merged": {
+          const target =
+            this._resolveMemberRef(chat, action.target || action.memberId) ||
+            chat.members.find(
+              (m) => m.role === "mr_review" && m.engine === "mr_gateway" && ACTIVE_MR_STATUSES.has(m.status),
+            );
+          if (!target || target.role !== "mr_review" || target.engine !== "mr_gateway") {
+            return { ...base, ok: true, label: "MR 已合并", summary: action.summary || "" };
+          }
+          await this._verifyAndFinalizeMrMerged(chat, target, actor.label, action.summary || "");
+          return {
+            ...base,
+            ok: true,
+            label: `已确认合并 ${target.mr.repoName} !${target.mr.mrId}`,
+            summary: action.summary || "已归档 MR 监听并清理托管 worktree",
+          };
+        }
+
+        case "send_external_reply": {
+          const canSendExternal =
+            actor.role === "moderator" ||
+            ((actor.role === "mr_review" || actor.role === "code_review") && actor.engine === "agy");
+          if (!canSendExternal) {
+            throw new Error("仅「主管理」或「MR 评审（他人 PR/MR）」角色可直接回发外部会话消息，其他角色请 handoff 给主管理");
+          }
+          const targetSessionId = String(
+            action.sessionId || actor.peerMr?.replySessionId || chat.linkedSession?.sessionId || "",
+          ).trim();
+          const msgText = String(action.text || "").trim();
+          if (!targetSessionId || !msgText) throw new Error("缺少目标外部会话 sessionId 或发送正文");
+          const {
+            type: _aType,
+            text: _aText,
+            sessionId: _aSid,
+            refMsgId: _aRef,
+            mentions: _aMentions,
+            mentionSender: _aMentionSender,
+            channel: _aChannel,
+            ...extraActionFields
+          } = action;
+          const sent = await this.sendResultToExternalSession(chat.id, {
+            sessionId: targetSessionId,
+            text: msgText,
+            refMsgId: action.refMsgId !== undefined ? action.refMsgId : action.mentionSender ? "auto" : null,
+            mentions: Array.isArray(action.mentions) ? action.mentions : [],
+            mentionSender: Boolean(action.mentionSender),
+            authorLabel: actor.label,
+            channel: action.channel || "",
+            extraMeta: extraActionFields,
+          });
+          this._scheduleMemoryDistill(chat, "external_reply", { delayMs: 10000 });
+          return {
+            ...base,
+            ok: true,
+            label: `已回发外部会话 · ${sent.sessionTitle || targetSessionId}`,
+            summary: sent.sentText.slice(0, 120),
+          };
+        }
+
+        case "update_chat": {
+          this.updateChat(chat.id, {
+            title: action.title,
+            defaultCwd: action.defaultCwd,
+            ...(action.workspaceId !== undefined ? { workspaceId: action.workspaceId } : {}),
+            autoReplyOnComplete: action.autoReplyOnComplete,
+          });
+          return {
+            ...base,
+            ok: true,
+            label: "已更新协作群信息",
+            summary: action.title || action.defaultCwd || "配置已更新",
+          };
+        }
+
+        case "register_resource": {
+          const rm = this.deps.resourceManager;
+          if (!rm) throw new Error("资源管理器不可用");
+          const resource = rm.registerExplicitResource(
+            chat,
+            {
+              kind: action.kind || "",
+              subtype: action.subtype || "",
+              title: action.title || "",
+              path: action.path || "",
+              url: action.url || "",
+              summary: action.summary || "",
+              status: action.status || "",
+              linkedTestId: action.linkedTestId || "",
+              command: action.command || "",
+              cwd: action.cwd || "",
+              meta: action.meta && typeof action.meta === "object" ? action.meta : {},
+            },
+            {
+              source: "agent",
+              memberId: actor.id,
+              memberLabel: actor.label,
+              fallbackCwd: this.getEffectiveCwd(chat, actor),
+            },
+          );
+          this._emitChatUpdated(chat);
+          return {
+            ...base,
+            ok: true,
+            label: `已登记资源 · ${resource.title || resource.kind}`,
+            summary: resource.path || resource.url || resource.summary || resource.kind,
+            resourceId: resource.id,
+          };
+        }
+
+        case "start_preview_server": {
+          const rm = this.deps.resourceManager;
+          if (!rm) throw new Error("资源管理器不可用");
+          const fallbackCwd = this.getEffectiveCwd(chat, actor);
+          const mode =
+            action.mode ||
+            (action.port !== undefined && action.port !== "" ? "bind-port" : action.command ? "command" : "static");
+          const server = await rm.startPreviewServer(chat, {
+            cwd: action.cwd || fallbackCwd,
+            command: action.command || "",
+            mode,
+            port: action.port !== undefined && action.port !== "" ? Number(action.port) : undefined,
+            domain: action.domain || chat.previewDomain || "",
+            label: action.label || "",
+            forceUnsafe: Boolean(action.forceUnsafe),
+            fallbackCwd,
+          });
+          this._emitChatUpdated(chat);
+          return {
+            ...base,
+            ok: true,
+            label: `已启动预览服务 · ${server.label || server.url || server.id}`,
+            summary: server.url || server.localUrl || server.command || server.cwd || "",
+            serverId: server.id,
+          };
+        }
+
+        case "bind_preview_port": {
+          const rm = this.deps.resourceManager;
+          if (!rm) throw new Error("资源管理器不可用");
+          const targetPort = Number(action.port);
+          if (!Number.isInteger(targetPort) || targetPort < 1024 || targetPort > 65535) {
+            throw new Error(`bind_preview_port 需要有效本地端口 (1024-65535)，当前值: ${action.port}`);
+          }
+          const res = await this.startPreviewServer(chat.id, {
+            mode: "bind-port",
+            port: targetPort,
+            domain: action.domain || chat.previewDomain || "",
+            label: action.label || `本地端口 :${targetPort}`,
+            cwd: action.cwd || this.getEffectiveCwd(chat, actor),
+          });
+          const server = res.server;
+          return {
+            ...base,
+            ok: true,
+            label: `已绑定端口 :${targetPort} → ${server.domain || server.url}`,
+            summary: server.url || server.localUrl || `:${targetPort}`,
+            serverId: server.id,
+          };
+        }
+
+        case "prepare_mr_worktree": {
+          const wtRes = await this.preparePeerMrWorktree(chat.id, {
+            memberId: action.memberId || (actor.role === "mr_review" && actor.engine === "agy" ? actor.id : ""),
+            mrUrl: action.mrUrl || action.url || "",
+            repoId: action.repoId || "",
+            mrId: action.mrId || "",
+            repoName: action.repoName || "",
+            sourceBranch: action.sourceBranch || action.branch || "",
+            repoPath: action.repoPath || "",
+            waitForDeps: action.waitForDeps !== false,
+          });
+          return {
+            ...base,
+            ok: true,
+            label: `已就绪隔离 Worktree · ${wtRes.sourceBranch}${wtRes.headSha ? ` @ ${wtRes.headSha}` : ""}`,
+            summary: wtRes.worktreePath,
+            worktreePath: wtRes.worktreePath,
+            headSha: wtRes.headSha,
+          };
+        }
+
+        case "browser_open": {
+          const targetUrl = String(action.url || "").trim();
+          if (!targetUrl) throw new Error("browser_open 缺少 url");
+          const wantsForeground =
+            action.foreground === true || String(action.target || "").trim().toLowerCase() === "foreground";
+          const target = wantsForeground ? "foreground" : "background";
+          if (this.deps.resourceManager?.registerExplicitResource) {
+            try {
+              this.deps.resourceManager.registerExplicitResource(
+                chat,
+                {
+                  kind: "browser",
+                  title: String(action.title || "").trim() || targetUrl.slice(0, 60),
+                  url: targetUrl,
+                  summary: wantsForeground ? "右侧浏览器页面" : "右侧浏览器页面（后台预热）",
+                },
+                {
+                  source: "agent",
+                  memberId: actor.id,
+                  memberLabel: actor.label,
+                  fallbackCwd: this.getEffectiveCwd(chat, actor),
+                },
+              );
+              this._emitChatUpdated(chat);
+            } catch {
+              // Non-fatal
+            }
+          }
+          let navigated = false;
+          if (this.deps.browserBridge?.dispatchCommand) {
+            try {
+              await this.deps.browserBridge.dispatchCommand(chat.id, {
+                action: "navigate",
+                params: { url: targetUrl },
+                target,
+                timeoutMs: Number(action.timeoutMs || 15000),
+              });
+              navigated = true;
+            } catch {
+              // Best-effort: ignore when no UI window is connected
+            }
+          }
+          return {
+            ...base,
+            ok: true,
+            label: navigated ? (wantsForeground ? "已在右侧浏览器打开" : "已在后台预热页面") : "已登记打开链接",
+            summary: targetUrl.slice(0, 120),
+          };
+        }
+
+        case "lookup_chat": {
+          const MAX_LOOKUP_CHAIN = 3;
+          if ((chat._lookupChainCount || 0) >= MAX_LOOKUP_CHAIN) {
+            return {
+              ...base,
+              ok: false,
+              label: `跨对话查阅已达单轮上限 (${MAX_LOOKUP_CHAIN})`,
+              summary: "请直接基于已有信息回答或提示主人手动引用",
+            };
+          }
+
+          const targetId = String(action.chatId || "").trim();
+          const query = String(action.query || "").trim();
+
+          if (targetId) {
+            const target = this._getRawChat(targetId);
+            const ctx = target
+              ? this.getChatReferenceContext(targetId, {
+                  query,
+                  maxMessages: Number(action.maxMessages) || 16,
+                  maxChars: Number(action.maxChars) || 5500,
+                })
+              : null;
+            const followUpPrompt = formatChatLookupResultForPrompt({
+              mode: "read",
+              query,
+              context: ctx,
+            });
+            chat._lookupChainCount = (chat._lookupChainCount || 0) + 1;
+            void this._enqueueMemberTurn(chat.id, actor.id, {
+              triggerPrompt: followUpPrompt,
+              fromLabel: "跨对话查阅结果",
+              ownerEntryId: sourceEntry.id,
+              isAutoHandoff: true,
+              interrupt: false,
+            }).catch((err) => {
+              this.logger.error?.(`[collab] lookup_chat continuation failed for ${actor.label}: ${err.message}`);
+            });
+
+            if (!target) {
+              return {
+                ...base,
+                ok: false,
+                label: `未找到对话 ${targetId}`,
+                summary: "已将查询结果回喂继续处理",
+              };
+            }
+            const statusTag = target.status === "archived" ? "已归档" : "活跃";
+            return {
+              ...base,
+              ok: true,
+              label: `已读取对话「${target.title}」`,
+              summary: `${statusTag} · ${ctx?.messages?.length || 0}/${ctx?.totalMessages || 0} 条消息${query ? ` · 聚焦「${query}」` : ""}`,
+            };
+          }
+
+          if (query) {
+            const limit = Math.min(12, Math.max(1, Number(action.limit) || 8));
+            const results = searchReferenceableChats({
+              chats: this.state.chats,
+              excludeChatId: chat.id,
+              query,
+              includeArchived: action.includeArchived !== false,
+              limit,
+            });
+            const followUpPrompt = formatChatLookupResultForPrompt({
+              mode: "search",
+              query,
+              results,
+            });
+            chat._lookupChainCount = (chat._lookupChainCount || 0) + 1;
+            void this._enqueueMemberTurn(chat.id, actor.id, {
+              triggerPrompt: followUpPrompt,
+              fromLabel: "跨对话查阅结果",
+              ownerEntryId: sourceEntry.id,
+              isAutoHandoff: true,
+              interrupt: false,
+            }).catch((err) => {
+              this.logger.error?.(`[collab] lookup_chat continuation failed for ${actor.label}: ${err.message}`);
+            });
+            return {
+              ...base,
+              ok: true,
+              label: `已检索跨对话「${query}」`,
+              summary: `命中 ${results.length} 个对话`,
+            };
+          }
+
+          throw new Error("lookup_chat 需要提供 query 或 chatId");
+        }
+
+        case "search_memory": {
+          const store = this.deps.memoryStore;
+          if (!store) throw new Error("长期记忆库未启用");
+          const MAX_LOOKUP_CHAIN = 3;
+          if ((chat._lookupChainCount || 0) >= MAX_LOOKUP_CHAIN) {
+            return {
+              ...base,
+              ok: false,
+              label: `记忆检索已达单轮上限 (${MAX_LOOKUP_CHAIN})`,
+              summary: "请直接基于已有信息继续回答",
+            };
+          }
+          const query = String(action.query || "").trim();
+          const rawCfg = this.deps.getRawConfig?.() || {};
+          const repoMap = rawCfg?.mrReview?.repoMap || {};
+          const repoKey = action.repoKey || resolveChatRepoKey(chat, { member: actor, repoMap });
+          const retrieved = retrieveMemories(store, {
+            query,
+            repoKey,
+            role: action.role || actor.role,
+            kinds: action.kind ? [action.kind] : null,
+            scopeFilter: action.scope || "",
+            maxItems: Math.min(10, Math.max(1, Number(action.limit) || 6)),
+            maxWorkflowIndex: 0,
+            includePending: Boolean(action.includePending),
+          });
+          if (retrieved.injectedIds.length > 0) {
+            store.recordHits(retrieved.injectedIds);
+          }
+          const followUpPrompt = formatMemoryLookupResultForPrompt({
+            mode: "search",
+            query,
+            results: retrieved.selected,
+          });
+          chat._lookupChainCount = (chat._lookupChainCount || 0) + 1;
+          void this._enqueueMemberTurn(chat.id, actor.id, {
+            triggerPrompt: followUpPrompt,
+            fromLabel: "长期记忆检索结果",
+            ownerEntryId: sourceEntry.id,
+            isAutoHandoff: true,
+            interrupt: false,
+          }).catch((err) => {
+            this.logger.error?.(`[collab] search_memory continuation failed for ${actor.label}: ${err.message}`);
+          });
+          return {
+            ...base,
+            ok: true,
+            label: `已检索长期记忆「${query || "全部"}」`,
+            summary: `命中 ${retrieved.selected.length} 条记忆`,
+          };
+        }
+
+        case "read_memory": {
+          const store = this.deps.memoryStore;
+          if (!store) throw new Error("长期记忆库未启用");
+          const MAX_LOOKUP_CHAIN = 3;
+          if ((chat._lookupChainCount || 0) >= MAX_LOOKUP_CHAIN) {
+            return {
+              ...base,
+              ok: false,
+              label: `记忆读取已达单轮上限 (${MAX_LOOKUP_CHAIN})`,
+              summary: "请直接基于已有信息继续回答",
+            };
+          }
+          const memoryId = String(action.memoryId || action.id || "").trim();
+          if (!memoryId) throw new Error("read_memory 缺少 memoryId");
+          const mem = store.getMemory(memoryId);
+          if (mem) store.recordHits([mem.id]);
+          const followUpPrompt = formatMemoryLookupResultForPrompt({
+            mode: "read",
+            memory: mem,
+          });
+          chat._lookupChainCount = (chat._lookupChainCount || 0) + 1;
+          void this._enqueueMemberTurn(chat.id, actor.id, {
+            triggerPrompt: followUpPrompt,
+            fromLabel: "长期记忆详情",
+            ownerEntryId: sourceEntry.id,
+            isAutoHandoff: true,
+            interrupt: false,
+          }).catch((err) => {
+            this.logger.error?.(`[collab] read_memory continuation failed for ${actor.label}: ${err.message}`);
+          });
+          return {
+            ...base,
+            ok: Boolean(mem),
+            label: mem ? `已读取长期记忆「${mem.title}」` : `未找到记忆 ${memoryId}`,
+            summary: mem ? `${mem.kind} · ${mem.scope === "repo" ? mem.repoKey : "全局"}` : "已通知角色继续",
+          };
+        }
+
+        case "save_memory": {
+          const store = this.deps.memoryStore;
+          if (!store) throw new Error("长期记忆库未启用");
+          const rawCfg = this.deps.getRawConfig?.() || {};
+          const repoMap = rawCfg?.mrReview?.repoMap || {};
+          const defaultRepoKey = resolveChatRepoKey(chat, { member: actor, repoMap });
+          const desiredScope = String(action.scope || (defaultRepoKey && action.kind !== "preference" ? "repo" : "global")).trim();
+          const memStatus = this._memoryConfig?.activationMode === "review_all" ? "pending" : "active";
+          const evidence = {
+            chatId: chat.id,
+            chatTitle: chat.title || "",
+            messageIds: sourceEntry?.id ? [sourceEntry.id] : [],
+            capturedAt: Date.now(),
+            reason: `由「${actor.label}」在对话中主动保存`,
+          };
+
+          const targetId = String(action.targetId || "").trim();
+          if (targetId && store.getMemory(targetId)) {
+            const res = store.updateMemory(
+              targetId,
+              {
+                kind: action.kind,
+                scope: desiredScope,
+                repoKey: desiredScope === "repo" ? action.repoKey || defaultRepoKey : "",
+                roles: action.roles,
+                title: action.title,
+                summary: action.summary,
+                trigger: action.trigger,
+                content: action.content,
+                antiPatterns: action.antiPatterns,
+                tags: action.tags,
+                confidence: action.confidence ?? 0.92,
+              },
+              { appendEvidence: evidence, bumpVersion: true },
+            );
+            return {
+              ...base,
+              ok: true,
+              label: `已更新长期记忆「${res.memory.title}」`,
+              summary: `v${res.memory.version} · ${res.memory.scope === "repo" ? res.memory.repoKey : "全局"}`,
+              memoryId: res.memory.id,
+            };
+          }
+
+          const res = store.createMemory(
+            {
+              kind: action.kind || "workflow",
+              scope: desiredScope,
+              repoKey: desiredScope === "repo" ? action.repoKey || defaultRepoKey : "",
+              roles: action.roles || ["all"],
+              title: action.title,
+              summary: action.summary,
+              trigger: action.trigger,
+              content: action.content,
+              antiPatterns: action.antiPatterns || [],
+              tags: action.tags || [],
+              confidence: action.confidence ?? 0.92,
+              status: memStatus,
+            },
+            { sourceType: "agent_explicit", evidence },
+          );
+          return {
+            ...base,
+            ok: true,
+            label: `已沉淀长期记忆「${res.memory.title}」`,
+            summary: `${res.memory.status === "pending" ? "待审核" : "已生效"} · ${res.memory.kind}${res.redactedCount ? ` · 已自动脱敏 ${res.redactedCount} 处` : ""}`,
+            memoryId: res.memory.id,
+          };
+        }
+
+        case "flag_memory": {
+          const store = this.deps.memoryStore;
+          if (!store) throw new Error("长期记忆库未启用");
+          const memoryId = String(action.memoryId || action.id || "").trim();
+          if (!memoryId) throw new Error("flag_memory 缺少 memoryId");
+          const flagged = store.flagMemory(memoryId, {
+            reason: action.reason || "执行中发现记忆可能已过时",
+            chatId: chat.id,
+            chatTitle: chat.title || "",
+            memberLabel: actor.label,
+          });
+          if (!flagged) {
+            return { ...base, ok: false, label: `未找到记忆 ${memoryId}`, summary: "忽略纠偏标记" };
+          }
+          return {
+            ...base,
+            ok: true,
+            label: `已标记记忆待复审「${flagged.title}」`,
+            summary: flagged.lastFlagReason || "已转为待审核",
+            memoryId: flagged.id,
+          };
+        }
+
+        case "ask_user_question":
+        case "askUserQuestion":
+        case "ask_question": {
+          const created = this.createUserQuestion(chat.id, action, {
+            memberId: actor.id,
+            memberLabel: actor.label,
+            memberRole: actor.role,
+            source: "group_action",
+            persist: true,
+          });
+          if (turnCtx) turnCtx.askedUserQuestion = true;
+          const qCount = created.question.questions.length;
+          return {
+            ...base,
+            type: "ask_user_question",
+            ok: true,
+            label: `已向用户发起询问（${qCount} 题）`,
+            summary: summarizeAskUserQuestion(created.question),
+            questionId: created.question.id,
+            questionCount: qCount,
+          };
+        }
+
+        default: {
+          const extensions = this.pluginHost?.getCollabExtensions?.() || [];
+          for (const ext of extensions) {
+            const actionList = Array.isArray(ext?.groupActions) ? ext.groupActions : [];
+            const matched = actionList.find((item) => item && item.type === type);
+            const execFn =
+              typeof matched?.execute === "function"
+                ? matched.execute
+                : typeof matched?.handler === "function"
+                  ? matched.handler
+                  : null;
+            if (execFn) {
+              const pluginRes = await execFn(action, {
+                chat,
+                actor,
+                sourceEntry,
+                turnCtx,
+                collabChats: this,
+                bridge: this.deps.bridge,
+                pluginHost: this.pluginHost,
+                config: this.deps.getRawConfig?.() || {},
+              });
+              return {
+                ...base,
+                ok: pluginRes?.ok !== false,
+                label: String(pluginRes?.label || `已执行插件动作 (${type})`),
+                summary: String(pluginRes?.summary || ""),
+                ...(pluginRes && typeof pluginRes === "object" ? pluginRes : {}),
+              };
+            }
+          }
+          return { ...base, ok: false, label: `未知动作: ${type}`, summary: "已忽略" };
+        }
+      }
+    } catch (err) {
+      return { ...base, ok: false, label: `执行失败 (${type})`, summary: err.message };
+    }
+  }
+
+  // MARK: - MR Gateway Bidirectional Integration
+
+  _findPairedDev(chat, mrMember) {
+    if (mrMember?.pairedDevMemberId) {
+      const exact = chat.members.find((m) => m.id === mrMember.pairedDevMemberId && m.role === "dev");
+      if (exact) return exact;
+    }
+    return chat.members.find((m) => m.role === "dev") || null;
+  }
+
+  _bindAssignedReviewerOnMember(mrMember, reviewer) {
+    const uid = getReviewerId(reviewer);
+    if (!mrMember?.mr || !uid) return false;
+    const mr = mrMember.mr;
+    const known = this.deps.mrGateway?.resolveReviewerSpec?.(uid) || null;
+    const normalized = {
+      ...(reviewer && typeof reviewer === "object" ? reviewer : {}),
+      ...(known && typeof known === "object" ? known : {}),
+      id: uid,
+      name: known?.name || reviewer?.name || uid,
+    };
+    mr.reviewers = Array.isArray(mr.reviewers) ? mr.reviewers : this.deps.mrGateway?.buildReviewerOrder?.("") || [];
+    let idx = mr.reviewers.findIndex((r) => getReviewerId(r) === uid);
+    if (idx < 0) {
+      mr.reviewers.unshift(normalized);
+      idx = 0;
+    } else if (mr.reviewers[idx].name !== normalized.name && normalized.name !== uid) {
+      mr.reviewers[idx] = { ...mr.reviewers[idx], name: normalized.name };
+    }
+    const changed = !mr.currentReviewer || getReviewerId(mr.currentReviewer) !== uid;
+    mr.reviewerIndex = idx;
+    mr.currentReviewer = mr.reviewers[idx];
+    mr.triedReviewerIds = Array.isArray(mr.triedReviewerIds) ? mr.triedReviewerIds : [];
+    if (!mr.triedReviewerIds.includes(uid)) mr.triedReviewerIds.push(uid);
+    return changed;
+  }
+
+  _resolveMrControlReviewer(mr, mrGateway, preferredReviewer) {
+    const pref = String(preferredReviewer || "").trim();
+    if (!pref) return null;
+    if (Array.isArray(mr.reviewers)) {
+      const barePref = pref.replace(/·Agent$/i, "");
+      const inList = mr.reviewers.find(
+        (r) =>
+          getReviewerId(r) === pref ||
+          r.name === pref ||
+          String(r.name || "").replace(/·Agent$/i, "") === barePref ||
+          String(r.name || "").includes(pref),
+      );
+      if (inList) return { ...inList };
+    }
+    return mrGateway?.resolveReviewerSpec?.(pref) || null;
+  }
+
+  async _handleMessageToMrGateway(chat, mrMember, { text, fromLabel = "我", replyTo = null } = {}) {
+    const clean = String(text || "").trim();
+    if (!clean) return null;
+
+    // Interpret simple control commands addressed directly to @MR评审
+    if (/^(?:暂停|pause)$/i.test(clean)) {
+      return this.mrControl(chat.id, mrMember.id, { action: "pause" });
+    }
+    if (/^(?:恢复|resume)$/i.test(clean)) {
+      return this.mrControl(chat.id, mrMember.id, { action: "resume" });
+    }
+    if (/^(?:复查|查卡点|刷新|nudge)$/i.test(clean)) {
+      return this.mrControl(chat.id, mrMember.id, { action: "nudge" });
+    }
+    if (/^(?:绑定评审人?|bind_reviewer)\s+(.+)$/i.test(clean)) {
+      const m = clean.match(/^(?:绑定评审人?|bind_reviewer)\s+(.+)$/i);
+      return this.mrControl(chat.id, mrMember.id, {
+        action: "bind_reviewer",
+        preferredReviewer: m?.[1]?.trim() || "",
+        reason: `${fromLabel} 发起静默绑定`,
+      });
+    }
+    if (/^(?:换人|改派|换评审|reassign)(?:\s+(.+))?$/i.test(clean)) {
+      const m = clean.match(/^(?:换人|改派|换评审|reassign)(?:\s+(.+))?$/i);
+      return this.mrControl(chat.id, mrMember.id, {
+        action: "reassign",
+        preferredReviewer: m?.[1]?.trim() || "",
+        reason: `${fromLabel} 发起改派`,
+      });
+    }
+
+    // Default: forward message to external review group with @currentReviewer!
+    return this.mrControl(chat.id, mrMember.id, {
+      action: "send_group",
+      text: clean,
+      mentionReviewer: true,
+      fromLabel,
+      replyTo,
+    });
+  }
+
+  async mrControl(
+    chatId,
+    memberId,
+    {
+      action = "nudge",
+      text = "",
+      preferredReviewer = "",
+      reviewer = "",
+      reason = "",
+      mentionReviewer = true,
+      silent = false,
+      fromLabel = "我",
+      replyTo = null,
+    } = {},
+  ) {
+    const chat = this._getRawChat(chatId);
+    const member = chat?.members?.find((m) => m.id === memberId && m.role === "mr_review" && m.engine === "mr_gateway");
+    if (!chat || !member || !member.mr) throw new Error(`找不到 MR 评审成员: ${chatId}/${memberId}`);
+    const mrGateway = this.deps.mrGateway;
+    if (!mrGateway) throw new Error("MR Gateway 不可用");
+    const mr = member.mr;
+
+    switch (action) {
+      case "send_group": {
+        const res = await mrGateway.sendGroupMessage({
+          chatId: chat.id,
+          memberId: member.id,
+          groupSessionId: mr.groupSessionId,
+          text,
+          mentionReviewer: mentionReviewer ? mr.currentReviewer : null,
+          formatPlain: true,
+        });
+        if (res.ids?.length) {
+          const set = new Set(mr.sentGroupMsgIds || []);
+          for (const id of res.ids) set.add(String(id));
+          mr.sentGroupMsgIds = [...set].slice(-100);
+        }
+        if (member.status === "paused" || member.status === "failed") {
+          member.status = "reviewing";
+          mr.lastError = "";
+        }
+        this._appendTimeline(chat, {
+          kind: "member",
+          sender: { memberId: member.id, role: "mr_review", label: member.label, roleTag: "MR 评审" },
+          subtitle: `已发往外部评审群${fromLabel !== "我" ? `（代 ${fromLabel}）` : ""}`,
+          text: res.text,
+          ...(replyTo ? { replyTo } : {}),
+          meta: { mrId: mr.mrId, groupSessionId: res.groupSessionId, direction: "outbound" },
+        });
+        return { ok: true, text: res.text, summary: res.text.slice(0, 120), chat: this._formatChatForApi(chat) };
+      }
+
+      case "pause": {
+        member.status = "paused";
+        this._appendTimeline(chat, {
+          kind: "system",
+          sender: { memberId: "system", role: "system", label: member.label, roleTag: "MR 评审" },
+          text: `已暂停 ${mr.repoName} !${mr.mrId} 的自动转发与自动合并（仍记录评审群消息）`,
+          level: "warn",
+        });
+        return { ok: true, summary: "已暂停", chat: this._formatChatForApi(chat) };
+      }
+
+      case "resume": {
+        member.status = "reviewing";
+        mr.lastError = "";
+        this._appendTimeline(chat, {
+          kind: "system",
+          sender: { memberId: "system", role: "system", label: member.label, roleTag: "MR 评审" },
+          text: `已恢复 ${mr.repoName} !${mr.mrId} 的实时监听转发，立即复查评审卡点`,
+        });
+        void mrGateway.pollBinding({ chatId: chat.id, memberId: member.id, key: `mr_${mr.repoId}_${mr.mrId}`, status: member.status, ...mr }).catch(() => {});
+        return { ok: true, summary: "已恢复", chat: this._formatChatForApi(chat) };
+      }
+
+      case "toggle_auto_merge": {
+        mr.autoMerge = !mr.autoMerge;
+        this._appendTimeline(chat, {
+          kind: "system",
+          sender: { memberId: "system", role: "system", label: member.label, roleTag: "MR 评审" },
+          text: `${mr.repoName} !${mr.mrId} 自动合并已${mr.autoMerge ? "开启" : "关闭"}`,
+        });
+        return { ok: true, autoMerge: mr.autoMerge, summary: mr.autoMerge ? "已开启自动合并" : "已关闭自动合并", chat: this._formatChatForApi(chat) };
+      }
+
+      case "nudge": {
+        const pollRes = await mrGateway.pollBinding({
+          chatId: chat.id,
+          memberId: member.id,
+          key: `mr_${mr.repoId}_${mr.mrId}`,
+          status: member.status,
+          ...mr,
+        });
+        const cp = mr.checkpointsSummary;
+        const summary = cp
+          ? `卡点=${cp.allPass ? "全部通过" : "存在未通过项"}，已核准：${(cp.approvedUsers || []).join("、") || "无"}`
+          : `MR 状态：${pollRes?.state || member.status}`;
+        this._appendTimeline(chat, {
+          kind: "system",
+          sender: { memberId: "system", role: "system", label: member.label, roleTag: "MR 评审" },
+          text: `已刷新 ${mr.repoName} !${mr.mrId} 评审状态：${summary}`,
+        });
+        return { ok: true, summary, chat: this._formatChatForApi(chat) };
+      }
+
+      case "bind_reviewer": {
+        const targetPref = String(preferredReviewer || reviewer || "").trim();
+        if (!targetPref) throw new Error("请指定要绑定的评审人（preferredReviewer）");
+        const resolved = this._resolveMrControlReviewer(mr, mrGateway, targetPref);
+        if (!resolved) throw new Error(`未找到候选评审人: ${targetPref}`);
+        const prevName = mr.currentReviewer?.name || "待分派";
+        this._bindAssignedReviewerOnMember(member, resolved);
+        this._appendTimeline(chat, {
+          kind: "system",
+          sender: { memberId: "system", role: "system", label: member.label, roleTag: "MR 评审" },
+          text: `${reason || "静默绑定评审人"}：已将 ${mr.repoName} !${mr.mrId} 评审人从 ${prevName} 绑定为 @${mr.currentReviewer.name}（未发送评审群消息）`,
+        });
+        return {
+          ok: true,
+          reviewer: mr.currentReviewer,
+          summary: `已静默绑定 @${mr.currentReviewer.name}`,
+          chat: this._formatChatForApi(chat),
+        };
+      }
+
+      case "reassign": {
+        if (!Array.isArray(mr.reviewers) || mr.reviewers.length === 0) {
+          mr.reviewers = mrGateway.buildReviewerOrder("");
+        }
+        const targetPref = String(preferredReviewer || reviewer || "").trim();
+        const prevName = mr.currentReviewer?.name || "无";
+        if (targetPref) {
+          const resolved = this._resolveMrControlReviewer(mr, mrGateway, targetPref);
+          if (!resolved) throw new Error(`未找到候选评审人: ${targetPref}`);
+          this._bindAssignedReviewerOnMember(member, resolved);
+        } else {
+          if (mr.reviewers.length === 0) throw new Error("未配置候选评审 Agent");
+          const nextIdx = ((mr.reviewerIndex || 0) + 1) % mr.reviewers.length;
+          mr.reviewerIndex = nextIdx;
+          mr.currentReviewer = mr.reviewers[nextIdx];
+          mr.triedReviewerIds = Array.isArray(mr.triedReviewerIds) ? mr.triedReviewerIds : [];
+          const nextReviewerId = getReviewerId(mr.currentReviewer);
+          if (nextReviewerId && !mr.triedReviewerIds.includes(nextReviewerId)) {
+            mr.triedReviewerIds.push(nextReviewerId);
+          }
+        }
+
+        this._appendTimeline(chat, {
+          kind: "system",
+          sender: { memberId: "system", role: "system", label: member.label, roleTag: "MR 评审" },
+          text: `${reason || "切换评审人"}：从 ${prevName} 改派为 @${mr.currentReviewer.name}${silent ? "（静默更新，未发送评审群消息）" : ""}`,
+        });
+        if (silent) {
+          return {
+            ok: true,
+            reviewer: mr.currentReviewer,
+            summary: `已静默绑定 @${mr.currentReviewer.name}`,
+            chat: this._formatChatForApi(chat),
+          };
+        }
+        const body = `${mr.mrUrl} review 并核准`;
+        await this.mrControl(chat.id, member.id, {
+          action: "send_group",
+          text: body,
+          mentionReviewer: true,
+          fromLabel: "改派调度",
+        });
+        return { ok: true, summary: `已改派 @${mr.currentReviewer.name}`, chat: this._formatChatForApi(chat) };
+      }
+
+      case "merge": {
+        // Fallback manual direct merge from UI member drawer
+        member.status = "merging";
+        this._emitChatUpdated(chat);
+        try {
+          await mrGateway.mergeMr(mr.repoId, mr.mrId);
+          await this._finalizeMrState(chat, member, "merged", "手动触发一键合并成功");
+          return { ok: true, summary: "已合并", chat: this._formatChatForApi(chat) };
+        } catch (err) {
+          member.status = "reviewing";
+          mr.lastError = `合并失败: ${err.message}`;
+          this._appendTimeline(chat, {
+            kind: "member",
+            sender: { memberId: member.id, role: "mr_review", label: member.label, roleTag: "MR 评审" },
+            subtitle: "合并失败",
+            text: `手动合并 ${mr.repoName} !${mr.mrId} 失败：${err.message}`,
+            level: "error",
+          });
+          throw err;
+        }
+      }
+
+      default:
+        throw new Error(`不支持的 MR 操作: ${action}`);
+    }
+  }
+
+  async _verifyAndFinalizeMrMerged(chat, mrMember, actorLabel = "研发", summary = "") {
+    const mr = mrMember.mr;
+    if (!mr) return;
+    const mrGateway = this.deps.mrGateway;
+    if (mrGateway) {
+      const detail = await mrGateway.fetchMrDetail(mr.repoId, mr.mrId).catch(() => null);
+      const st = String(detail?.state || detail?.status || "").toLowerCase();
+      if (detail && st && st !== "merged") {
+        // Not actually merged yet -> just refresh checkpoints
+        const cp = await mrGateway.fetchMrCheckpoints(mr.repoId, mr.mrId).catch(() => null);
+        if (cp) mr.checkpointsSummary = cp;
+        this._emitChatUpdated(chat);
+        return;
+      }
+    }
+    await this._finalizeMrState(chat, mrMember, "merged", summary || `${actorLabel} 已完成合并`);
+  }
+
+  async _finalizeMrState(chat, mrMember, finalState, reasonText = "") {
+    if (!mrMember?.mr) return;
+    if (mrMember.status === "merged" || mrMember.status === "closed") return;
+    const mr = mrMember.mr;
+    mrMember.status = finalState;
+    mr.lastError = "";
+
+    // Cleanup owned worktree on paired dev (or chat)
+    let cleaned = false;
+    const dev = this._findPairedDev(chat, mrMember);
+    if (dev?.ownedWorktree && dev.worktreePath && this.deps.worktreeManager) {
+      const removedWtPath = dev.worktreePath;
+      const removedRepoPath = dev.repoPath || "";
+      cleaned = await this.deps.worktreeManager.cleanupWorktree({
+        worktreePath: removedWtPath,
+        repoPath: removedRepoPath,
+        ownedWorktree: true,
+        ownerKey: this._runtimeKey(chat.id, dev.id),
+      });
+      if (cleaned || !isExistingDir(removedWtPath, { bypassCache: true })) {
+        this._clearWorktreeReferences(chat, removedWtPath, {
+          targetMembers: [dev],
+          fallbackRepoPath: removedRepoPath,
+        });
+      }
+    }
+    const otherActiveMrSameBranch = (chat.members || []).some(
+      (m) =>
+        m.id !== mrMember.id &&
+        m.role === "mr_review" &&
+        m.engine === "mr_gateway" &&
+        ACTIVE_MR_STATUSES.has(m.status) &&
+        m.mr?.sourceBranch &&
+        m.mr.sourceBranch === mr.sourceBranch,
+    );
+    if (
+      !cleaned &&
+      !otherActiveMrSameBranch &&
+      chat.worktree?.owned &&
+      chat.worktree.worktreePath &&
+      this.deps.worktreeManager
+    ) {
+      const matchesDevWt = Boolean(dev?.worktreePath && isSameNormalizedPath(chat.worktree.worktreePath, dev.worktreePath));
+      const matchesMrBranch = Boolean(mr.sourceBranch && chat.worktree.branch === mr.sourceBranch);
+      if (matchesDevWt || matchesMrBranch) {
+        const removedWtPath = chat.worktree.worktreePath;
+        const removedRepoPath = chat.worktree.repoPath || dev?.repoPath || "";
+        cleaned = await this.deps.worktreeManager.cleanupWorktree({
+          worktreePath: removedWtPath,
+          repoPath: removedRepoPath,
+          ownedWorktree: true,
+          ownerKey: chat.id,
+        });
+        if (cleaned || !isExistingDir(removedWtPath, { bypassCache: true })) {
+          this._clearWorktreeReferences(chat, removedWtPath, {
+            targetMembers: dev ? [dev] : [],
+            fallbackRepoPath: removedRepoPath,
+          });
+        }
+      }
+    }
+
+    this._appendTimeline(
+      chat,
+      {
+        kind: "system",
+        sender: { memberId: mrMember.id, role: "mr_review", label: mrMember.label, roleTag: "MR 评审" },
+        text:
+          finalState === "merged"
+            ? formatMrMergedSystemText(mr, { reasonText, cleaned })
+            : `${mr.repoName} !${mr.mrId} 已关闭，结束监听${cleaned ? " · 已清理 worktree" : ""}`,
+        level: finalState === "merged" ? "success" : "info",
+      },
+      { incrementUnread: true },
+    );
+
+    if (finalState === "merged") {
+      this._scheduleMemoryDistill(chat, "mr_merged", { delayMs: 8000 });
+    }
+
+    if (finalState === "merged") {
+      const shortReason = extractShortMrMergeReason(mr, reasonText);
+      await this.deps.mrGateway?.notifyFinal?.({
+        title: `MR !${mr.mrId} 已合入`,
+        body: `${mr.repoName} !${mr.mrId} — ${mr.title}\n分支：${mr.sourceBranch} → ${mr.targetBranch}${shortReason ? ` · ${shortReason}` : ""}`,
+      });
+    }
+  }
+
+  async _forwardMrApproved(chat, mrMember, { reason = "", checkpoints = null } = {}) {
+    const mr = mrMember.mr;
+    const dev = this._findPairedDev(chat, mrMember);
+    const approvedStr = (checkpoints?.approvedUsers || []).join("、") || "已通过";
+    const now = Date.now();
+    mr.allPassNotifiedAt = now;
+
+    if (mr.autoMerge && mrMember.status !== "paused") {
+      const targetMention = dev
+        ? [{ memberId: dev.id, role: dev.role, label: dev.label }]
+        : [];
+      const text =
+        `${dev ? `@${dev.label} ` : ""}${mr.repoName} !${mr.mrId} 已核准且全部检查卡点通过（已核准：${approvedStr}；触发：${reason || "卡点通过"}）。\n` +
+        `请核对分支无未推送修改后执行合并。`;
+
+      const fwdEntry = this._appendTimeline(
+        chat,
+        {
+          kind: "member",
+          sender: { memberId: mrMember.id, role: "mr_review", label: mrMember.label, roleTag: "MR 评审" },
+          subtitle: "核准通过 · 通知合并",
+          text,
+          mentions: targetMention,
+          level: "success",
+          meta: { mrId: mr.mrId, allPass: true },
+        },
+        { incrementUnread: true },
+      );
+
+      if (dev) {
+        const mergePrompt = [
+          `【PR/MR 核准通过 · 请执行合并】`,
+          `PR/MR：${mr.repoName} !${mr.mrId} — ${mr.title}`,
+          `repoId=${mr.repoId} | mrId=${mr.mrId} | 分支：${mr.sourceBranch} → ${mr.targetBranch}`,
+          `已核准：${approvedStr}，全部合并卡点已通过（autoMerge=true）。`,
+          `请先确认当前工作区没有遗漏未推送的本地修复提交，然后按对应代码托管平台工具执行合并操作。`,
+          `合并成功后请在回复末尾附带 \`\`\`group-actions 中的 \`{"type":"mr_merged","target":"${mrMember.label}","summary":"..."}\` 完成收尾。`,
+        ].join("\n");
+
+        void this._enqueueMemberTurn(chat.id, dev.id, {
+          triggerPrompt: mergePrompt,
+          fromLabel: mrMember.label,
+          ownerEntryId: fwdEntry.id,
+          replyToForAnswer: {
+            id: fwdEntry.id,
+            author: mrMember.label,
+            senderMemberId: mrMember.id,
+            senderRole: "mr_review",
+            snippet: text.slice(0, 140),
+          },
+          isAutoHandoff: false,
+          mrContext: { mrMemberId: mrMember.id, skipRoundIncrement: true },
+        }).catch((err) => {
+          this.logger.error?.(`[collab] dev merge wake failed for ${chat.id}: ${err.message}`);
+        });
+      }
+      return;
+    }
+
+    // autoMerge is off or paused -> inform group without waking dev automatically
+    this._appendTimeline(
+      chat,
+      {
+        kind: "member",
+        sender: { memberId: mrMember.id, role: "mr_review", label: mrMember.label, roleTag: "MR 评审" },
+        subtitle: "已核准待合并",
+        text: `${mr.repoName} !${mr.mrId} 全部卡点已通过（已核准：${approvedStr}），当前自动合并已关闭，可在群内 @${dev?.label || "研发"} 合并或在右侧面板一键合并。`,
+        level: "success",
+      },
+      { incrementUnread: true },
+    );
+    await this.deps.mrGateway?.notifyFinal?.({
+      title: `MR !${mr.mrId} 已核准待合并`,
+      body: `${mr.repoName} !${mr.mrId} — ${mr.title} 全部卡点通过，等待确认合并。`,
+    });
+  }
+
+  async _forwardMrFeedbackToDev(
+    chat,
+    mrMember,
+    { source = "external_callback", reviewerName = "评审人", feedbackText = "", skipRoundIncrement = false } = {},
+  ) {
+    const mr = mrMember.mr;
+    const dev = this._findPairedDev(chat, mrMember);
+    const mod = chat.members.find((m) => m.role === "moderator");
+    const targetMember = dev || mod;
+
+    if (!skipRoundIncrement && (mr.round || 0) >= this._config.maxSafetyRounds) {
+      mrMember.status = "failed";
+      mr.lastError = `已达到安全上限 ${this._config.maxSafetyRounds} 轮仍未通过核准`;
+      this._appendTimeline(
+        chat,
+        {
+          kind: "member",
+          sender: { memberId: mrMember.id, role: "mr_review", label: mrMember.label, roleTag: "MR 评审" },
+          subtitle: "达到安全轮次上限",
+          text: `${mr.repoName} !${mr.mrId} 已连续跟进 ${mr.round} 轮仍未合入，已停止自动唤醒研发；请在群里人工确认后继续。`,
+          level: "error",
+        },
+        { incrementUnread: true },
+      );
+      return;
+    }
+
+    const candidateRound = skipRoundIncrement ? mr.round || 0 : (mr.round || 0) + 1;
+    const candidateDeepAudit =
+      !skipRoundIncrement && (candidateRound >= 3 || (mr.sameRootCauseStreak || 0) >= 2);
+
+    const fwdText =
+      `${targetMember ? `@${targetMember.label} ` : ""}` +
+      `收到评审反馈（${reviewerName} · ${mr.repoName} !${mr.mrId}）：\n${feedbackText}`;
+
+    const fwdEntry = this._appendTimeline(
+      chat,
+      {
+        kind: "member",
+        sender: { memberId: mrMember.id, role: "mr_review", label: mrMember.label, roleTag: "MR 评审" },
+        subtitle: `转发 ${reviewerName} 反馈`,
+        text: fwdText,
+        mentions: targetMember ? [{ memberId: targetMember.id, role: targetMember.role, label: targetMember.label }] : [],
+        meta: { mrId: mr.mrId, source, reviewerName },
+      },
+      { incrementUnread: true },
+    );
+
+    if (mrMember.status === "paused") {
+      this._appendTimeline(chat, {
+        kind: "system",
+        sender: { memberId: "system", role: "system", label: mrMember.label, roleTag: "MR 评审" },
+        text: "该 MR 评审监听处于暂停状态，仅转发记录，未自动唤醒研发。",
+      });
+      return;
+    }
+
+    if (!targetMember) return;
+
+    const deepBanner = candidateDeepAudit
+      ? [
+          `⚠️【深度全局根因复盘模式 | 第 ${candidateRound} 轮】禁止局部打补丁！`,
+          "请先评估阻塞项是否属可接受极窄边界 case（若是则跳过改代码，直接通知 MR评审 回复对方确认接受边界并请核准）；若确属必须修复的真实缺陷，请全局盘点状态机不变量与全调用入口一次性根治。",
+          "",
+        ].join("\n")
+      : "";
+
+    const devPrompt = [
+      deepBanner,
+      `【${mrMember.label} 转发评审结果 | 来源=${source} | 评审人=${reviewerName}】`,
+      `MR：${mr.repoName} !${mr.mrId} — ${mr.title} (${mr.mrUrl})`,
+      `repoId=${mr.repoId} | mrId=${mr.mrId} | 分支：${mr.sourceBranch} → ${mr.targetBranch}`,
+      mr.note ? `交接说明：${mr.note}` : "",
+      `最新评审卡点：${JSON.stringify(mr.checkpointsSummary || {})}`,
+      "",
+      `评审反馈原文：\n${feedbackText}`,
+      "",
+      `请按工程纪律处理（核查评审评论与待确认项、先做边界 case 评估，必要时修复并 \`git push origin HEAD:${mr.sourceBranch}\` 且解决评论）。`,
+      `处理完毕后，请用 \`group-actions\` 中的 \`{"type":"handoff","target":"${mrMember.label}","message":"!${mr.mrId} 已修复...，请复审核准"}\` 让「${mrMember.label}」代发干净纯文本到外部评审群。`,
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    void this._enqueueMemberTurn(chat.id, targetMember.id, {
+      triggerPrompt: devPrompt,
+      fromLabel: mrMember.label,
+      ownerEntryId: fwdEntry.id,
+      replyToForAnswer: {
+        id: fwdEntry.id,
+        author: mrMember.label,
+        senderMemberId: mrMember.id,
+        senderRole: "mr_review",
+        snippet: fwdText.slice(0, 140),
+      },
+      isAutoHandoff: false,
+      mrContext: {
+        mrMemberId: mrMember.id,
+        candidateRound,
+        candidateDeepAudit,
+        skipRoundIncrement,
+      },
+    }).catch((err) => {
+      this.logger.error?.(`[collab] wake dev on MR feedback failed (${chat.id}): ${err.message}`);
+    });
+  }
+
+  /**
+   * Smart attach or auto-create a collaboration chat for an external PR/MR
+   * (used by both review dispatcher auto-attach and POST /api/mr-reviews).
+   */
+  async attachOrCreateMrChat(input = {}) {
+    const parsed = parseGenericReviewInput(input, this.pluginHost);
+    if (!parsed.repoId || !parsed.mrId) {
+      throw new Error("请提供有效的 MR URL（含 mrId 和 repoId）或 repoId 与 mrId");
+    }
+
+    // 1. Explicit target chatId specified
+    if (input.chatId) {
+      const targetChat = this._getRawChat(input.chatId);
+      if (!targetChat) throw new Error(`指定的协作对话不存在: ${input.chatId}`);
+      const res = await this.inviteMember(targetChat.id, { role: "mr_review", ...input }, { invitedBy: "移交调度" });
+      return { chat: res.chat, member: res.member, existed: Boolean(res.existed) };
+    }
+
+    // 2. Existing active chat already bound to this (repoId, mrId)
+    for (const c of this.state.chats) {
+      if (c.status === "archived") continue;
+      const hit = c.members.find(
+        (m) =>
+          m.role === "mr_review" &&
+          String(m.mr?.repoId) === String(parsed.repoId) &&
+          String(m.mr?.mrId) === String(parsed.mrId) &&
+          (ACTIVE_MR_STATUSES.has(m.status) || m.status === "paused"),
+      );
+      if (hit) {
+        if (input.preferredReviewer && !hit.mr.currentReviewer) {
+          const spec = this.deps.mrGateway?.resolveReviewerSpec?.(input.preferredReviewer);
+          if (spec) this._bindAssignedReviewerOnMember(hit, spec);
+        }
+        if (input.autoMerge !== undefined) hit.mr.autoMerge = Boolean(input.autoMerge);
+        if (input.note && !String(hit.mr.note || "").includes(String(input.note))) {
+          hit.mr.note = hit.mr.note ? `${hit.mr.note}\n${input.note}` : String(input.note);
+        }
+        this._emitChatUpdated(c);
+        return { chat: this._formatChatForApi(c), member: this._formatMemberForApi(c, hit), existed: true };
+      }
+    }
+
+    // 3. Smart association: did an active collaboration chat recently create/mention this exact MR URL or mrId?
+    const urlNeedle = `mrId=${parsed.mrId}`;
+    const altNeedle = `!${parsed.mrId}`;
+    for (const c of this.state.chats) {
+      if (c.status === "archived") continue;
+      const recent = (c.timeline || []).slice(-15);
+      const mentionedByDev = recent.some(
+        (e) =>
+          e.sender?.role === "dev" &&
+          ((parsed.rawUrl && String(e.text || "").includes(parsed.rawUrl)) ||
+            (String(e.text || "").includes(urlNeedle) && String(e.text || "").includes(`repoId=${parsed.repoId}`)) ||
+            (parsed.repoName &&
+              String(e.text || "").includes(parsed.repoName) &&
+              String(e.text || "").includes(altNeedle))),
+      );
+      if (mentionedByDev) {
+        const res = await this.inviteMember(c.id, { role: "mr_review", ...input }, { invitedBy: "自动关联" });
+        return { chat: res.chat, member: res.member, existed: false, attachedExistingChat: true };
+      }
+    }
+
+    // 4. Auto-create a brand new collaboration chat for this external MR (with 主管理 + MR评审 + lazy 研发)
+    const repoLabel = parsed.repoName || input.repoName || "MR";
+    const titleSuffix = input.title ? ` · ${input.title}` : "";
+    const resolvedCwd =
+      input.worktreePath ||
+      input.repoPath ||
+      this.deps.worktreeManager?.resolveLocalRepoPath?.(repoLabel, "") ||
+      "";
+
+    const createdChat = this.createChat({
+      title: `${repoLabel} !${parsed.mrId}${titleSuffix}`,
+      defaultCwd: resolvedCwd,
+    });
+    const res = await this.inviteMember(
+      createdChat.id,
+      { role: "mr_review", ensureDev: true, ...input },
+      { invitedBy: input.assignedByDispatcher ? "调度器自动接管" : "MR 移交" },
+    );
+    return { chat: res.chat, member: res.member, existed: false, createdNewChat: true };
+  }
+
+  async _handleMrGatewayEvent(ev) {
+    if (!ev) return;
+
+    if (ev.type === "own_echo_captured") {
+      const chat = this._getRawChat(ev.chatId);
+      const member = chat?.members?.find((m) => m.id === ev.memberId);
+      if (chat && member?.mr && ev.msgIds?.length) {
+        const set = new Set(member.mr.sentGroupMsgIds || []);
+        for (const id of ev.msgIds) set.add(String(id));
+        member.mr.sentGroupMsgIds = [...set].slice(-100);
+        this._persistChat(chat);
+      }
+      return;
+    }
+
+    if (ev.type === "owner_group_msg") {
+      const chat = this._getRawChat(ev.chatId);
+      const member = chat?.members?.find((m) => m.id === ev.memberId);
+      if (chat && member) {
+        this._appendTimeline(chat, {
+          kind: "system",
+          sender: { memberId: member.id, role: "mr_review", label: member.label, roleTag: "MR 评审" },
+          text: `同步评审群本人发言（${ev.msg?.senderName || "我"}）：${String(ev.msg?.text || "")}`,
+        });
+      }
+      return;
+    }
+
+    if (ev.type === "group_comment") {
+      const chat = this._getRawChat(ev.chatId);
+      const member = chat?.members?.find((m) => m.id === ev.memberId);
+      if (chat && member) {
+        this._appendTimeline(chat, {
+          kind: "member",
+          sender: { memberId: member.id, role: "mr_review", label: member.label, roleTag: "MR 评审" },
+          subtitle: `评审群动态 · ${ev.msg?.senderName || "成员"}`,
+          text: String(ev.msg?.text || ""),
+        });
+      }
+      return;
+    }
+
+    if (ev.type === "dispatcher_assignment") {
+      if (ev.existing) {
+        const chat = this._getRawChat(ev.chatId);
+        const member = chat?.members?.find((m) => m.id === ev.memberId);
+        if (!chat || !member?.mr) return;
+        if (ev.dispatch?.assignedReviewer) {
+          this._bindAssignedReviewerOnMember(member, ev.dispatch.assignedReviewer);
+        }
+        if (ev.dedupIds?.length) {
+          const set = new Set(member.mr.sentGroupMsgIds || []);
+          for (const id of ev.dedupIds) set.add(String(id));
+          member.mr.sentGroupMsgIds = [...set].slice(-100);
+        }
+        this._appendTimeline(chat, {
+          kind: "member",
+          sender: { memberId: member.id, role: "mr_review", label: member.label, roleTag: "MR 评审" },
+          subtitle: "评审已自动分配",
+          text:
+            (ev.dispatch?.assignedReviewer ? `已分配给 @${ev.dispatch.assignedReviewer.name} 评审：\n` : "") +
+            String(ev.msg?.text || ""),
+        });
+        return;
+      }
+
+      // Brand-new own MR auto-assigned by dispatcher -> smart attach or auto-create collaboration chat!
+      try {
+        await this.attachOrCreateMrChat({
+          mrUrl: ev.dispatch.mrUrl,
+          repoId: ev.dispatch.repoId,
+          mrId: ev.dispatch.mrId,
+          repoName: ev.dispatch.repoName,
+          title: ev.dispatch.title,
+          sourceBranch: ev.dispatch.sourceBranch,
+          targetBranch: ev.dispatch.targetBranch,
+          groupSessionId: ev.msg.sessionId,
+          preferredReviewer: getReviewerId(ev.dispatch.assignedReviewer),
+          assignedReviewer: ev.dispatch.assignedReviewer || null,
+          requestInitialReview: false,
+          assignedByDispatcher: true,
+          initialDispatchMsgIds: ev.dedupIds || [],
+          initialDispatchText: ev.msg.text,
+          prefetchedDetail: ev.prefetchedDetail || ev.detail || null,
+        });
+      } catch (err) {
+        this.logger.error?.(`[collab] dispatcher auto-attach failed for ${ev.mrKey}: ${err.message}`);
+      }
+      return;
+    }
+
+    if (ev.type === "reviewer_ack") {
+      const chat = this._getRawChat(ev.chatId);
+      const member = chat?.members?.find((m) => m.id === ev.memberId);
+      if (!chat || !member) return;
+      if (ev.resolvedReviewer) this._bindAssignedReviewerOnMember(member, ev.resolvedReviewer);
+      if (ev.dedupIds?.length && member.mr) {
+        const set = new Set(member.mr.sentGroupMsgIds || []);
+        for (const id of ev.dedupIds) set.add(String(id));
+        member.mr.sentGroupMsgIds = [...set].slice(-100);
+      }
+      this._appendTimeline(chat, {
+        kind: "system",
+        sender: { memberId: member.id, role: "mr_review", label: member.label, roleTag: "MR 评审" },
+        text: `收到评审人 ${ev.resolvedReviewer?.name || ev.msg?.senderName || "Reviewer"} 确认（不唤醒研发）：${String(ev.msg?.text || "").slice(0, 140)}`,
+      });
+      return;
+    }
+
+    if (ev.type === "reviewer_offline") {
+      const chat = this._getRawChat(ev.chatId);
+      const member = chat?.members?.find((m) => m.id === ev.memberId);
+      if (!chat || !member?.mr) return;
+      const mr = member.mr;
+      this._appendTimeline(chat, {
+        kind: "member",
+        sender: { memberId: member.id, role: "mr_review", label: member.label, roleTag: "MR 评审" },
+        subtitle: `评审人离线/未受理 · ${ev.msg?.senderName || ""}`,
+        text: String(ev.msg?.text || ""),
+        level: "warn",
+      });
+      if (!ACTIVE_MR_STATUSES.has(member.status)) return;
+
+      const senderId = String(ev.msg?.senderId || "");
+      mr.triedReviewerIds = Array.isArray(mr.triedReviewerIds) ? mr.triedReviewerIds : [];
+      if (senderId && !mr.triedReviewerIds.includes(senderId)) mr.triedReviewerIds.push(senderId);
+
+      const nextCandidate = (mr.reviewers || []).find((r) => !mr.triedReviewerIds.includes(getReviewerId(r)));
+      if (!nextCandidate) {
+        member.status = "failed";
+        mr.lastError = "全部候选评审 Agent 均离线或未受理";
+        this._appendTimeline(
+          chat,
+          {
+            kind: "member",
+            sender: { memberId: member.id, role: "mr_review", label: member.label, roleTag: "MR 评审" },
+            subtitle: "全部候选离线",
+            text: "所有候选评审 Agent 均已尝试且离线/未受理，已停止自动改派；请在右侧成员面板手动改派或恢复。",
+            level: "error",
+          },
+          { incrementUnread: true },
+        );
+        await this.deps.mrGateway?.notifyFinal?.({
+          title: `MR !${mr.mrId} 无在线评审 Agent`,
+          body: `${mr.repoName} !${mr.mrId} 全部候选评审 Agent 均离线，请稍后手动改派。`,
+        });
+        return;
+      }
+
+      await this.mrControl(chat.id, member.id, {
+        action: "reassign",
+        preferredReviewer: getReviewerId(nextCandidate),
+        reason: `${ev.msg?.senderName || "原评审 Agent"} 离线/未受理，自动改派`,
+      }).catch((err) => {
+        this.logger.error?.(`[collab] auto-reassign failed: ${err.message}`);
+      });
+      return;
+    }
+
+    if (ev.type === "reviewer_feedback") {
+      const chat = this._getRawChat(ev.chatId);
+      const member = chat?.members?.find((m) => m.id === ev.memberId);
+      if (!chat || !member?.mr) return;
+      if (ev.resolvedReviewer) this._bindAssignedReviewerOnMember(member, ev.resolvedReviewer);
+      if (ev.dedupIds?.length && member.mr) {
+        const set = new Set(member.mr.sentGroupMsgIds || []);
+        for (const id of ev.dedupIds) set.add(String(id));
+        member.mr.sentGroupMsgIds = [...set].slice(-100);
+      }
+
+      // Fast live review state & checkpoint verification before waking dev!
+      const mr = member.mr;
+      const mrGateway = this.deps.mrGateway;
+      if (mrGateway) {
+        const detail = await mrGateway.fetchMrDetail(mr.repoId, mr.mrId).catch(() => ({}));
+        const mrState = String(detail.state || detail.status || "").toLowerCase();
+        if (mrState === "merged" || mrState === "closed") {
+          await this._finalizeMrState(chat, member, mrState, `代码平台确认已 ${mrState}`);
+          return;
+        }
+        const checkpoints = await mrGateway.fetchMrCheckpoints(mr.repoId, mr.mrId).catch(() => null);
+        if (checkpoints) {
+          mr.checkpointsSummary = checkpoints;
+          this._emitChatUpdated(chat);
+          if (checkpoints.allPass) {
+            await this._forwardMrApproved(chat, member, {
+              reason: `${ev.msg?.senderName || "评审人"} 核准且全部卡点通过`,
+              checkpoints,
+            });
+            return;
+          }
+        }
+      }
+
+      await this._forwardMrFeedbackToDev(chat, member, {
+        source: "external_callback",
+        reviewerName: ev.msg?.senderName || mr.currentReviewer?.name || "评审 Agent",
+        feedbackText: String(ev.msg?.text || ""),
+      });
+      return;
+    }
+
+    if (ev.type === "poll_state_changed") {
+      const chat = this._getRawChat(ev.chatId);
+      const member = chat?.members?.find((m) => m.id === ev.memberId);
+      if (chat && member) {
+        await this._finalizeMrState(chat, member, ev.state, `定时巡检检测到状态变为 ${ev.state}`);
+      }
+      return;
+    }
+
+    if (ev.type === "poll_checkpoints") {
+      const chat = this._getRawChat(ev.chatId);
+      const member = chat?.members?.find((m) => m.id === ev.memberId);
+      if (!chat || !member?.mr || !ev.checkpoints) return;
+      member.mr.checkpointsSummary = ev.checkpoints;
+      this._emitChatUpdated(chat);
+
+      if (ev.checkpoints.allPass) {
+        const dev = this._findPairedDev(chat, member);
+        const devBusy = dev ? Boolean(this._runtimes.get(this._runtimeKey(chat.id, dev.id))?.busy) : false;
+        const alreadyNotifiedRecently =
+          member.mr.allPassNotifiedAt && Date.now() - member.mr.allPassNotifiedAt < 15 * 60 * 1000;
+        if (!devBusy && !alreadyNotifiedRecently) {
+          await this._forwardMrApproved(chat, member, {
+            reason: "巡检检测到全部卡点通过",
+            checkpoints: ev.checkpoints,
+          });
+        }
+      }
+      return;
+    }
+
+    if (ev.type === "poll_pending_ai_comments") {
+      const chat = this._getRawChat(ev.chatId);
+      const member = chat?.members?.find((m) => m.id === ev.memberId);
+      if (!chat || !member?.mr || !Array.isArray(ev.pendingAi) || ev.pendingAi.length === 0) return;
+      const sig = ev.pendingAi
+        .map((c) => c.noteId)
+        .sort()
+        .join(",");
+      if (member.mr.lastNotifiedPendingAiSig === sig) return;
+      member.mr.lastNotifiedPendingAiSig = sig;
+      const preview = ev.pendingAi
+        .slice(0, 6)
+        .map((c, i) => `${i + 1}. [noteId=${c.noteId}] ${c.filePath ? `(${c.filePath}) ` : ""}${c.body.replace(/\s+/g, " ").slice(0, 140)}`)
+        .join("\n");
+      await this._forwardMrFeedbackToDev(chat, member, {
+        source: "fallback_poll_ai_comments",
+        reviewerName: "CR 助手",
+        feedbackText: `巡检发现 ${ev.pendingAi.length} 条待确认 (status=3) CR 助手评论：\n${preview}`,
+        skipRoundIncrement: true,
+      });
+    }
+  }
+
+  // MARK: - Auto-Reply <-> Collab Chat On-Demand Bidirectional Bridge
+
+  getActiveChatsForRouting({ limit = 15 } = {}) {
+    const maxItems = Math.max(1, Math.min(30, Number(limit || 15)));
+    return (this.state.chats || [])
+      .filter((c) => c && c.status !== "archived")
+      .sort((a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0))
+      .slice(0, maxItems)
+      .map((c) => {
+        const nonSystem = (c.timeline || []).filter((e) => e && e.kind !== "system" && String(e.text || "").trim());
+        const firstEntry = nonSystem[0] || null;
+        const latestEntry = nonSystem[nonSystem.length - 1] || null;
+        const repoPath = c.worktree?.repoPath || c.defaultCwd || "";
+        const repoName = repoPath ? path.basename(repoPath) : "";
+        const mrRefs = (c.members || [])
+          .filter((m) => m.role === "mr_review" && m.mr)
+          .map((m) => ({
+            repoName: m.mr.repoName || "",
+            repoId: m.mr.repoId || "",
+            mrId: m.mr.mrId || "",
+            title: m.mr.title || "",
+            status: m.status || "",
+          }));
+        return {
+          id: c.id,
+          title: c.title,
+          defaultCwd: c.defaultCwd || "",
+          repoName,
+          linkedSessionId: c.linkedSession?.sessionId || "",
+          linkedSessionTitle: c.linkedSession?.sessionTitle || "",
+          updatedAt: c.updatedAt || c.createdAt || 0,
+          mrRefs,
+          originSnippet: firstEntry ? String(firstEntry.text || "").replace(/\s+/g, " ").trim().slice(0, 180) : "",
+          latestSnippet: latestEntry ? String(latestEntry.text || "").replace(/\s+/g, " ").trim().slice(0, 180) : "",
+        };
+      });
+  }
+
+  async _deliverExternalTriggerToModerator(
+    chat,
+    promptText,
+    { systemNotice = "", senderLabel = "外部消息", auditId = "", source = "external_inbound" } = {},
+  ) {
+    if (!chat) return null;
+    const cleanText = String(promptText ?? "").trim();
+    if (!cleanText) return null;
+
+    if (systemNotice && String(systemNotice).trim()) {
+      this._appendTimeline(chat, {
+        kind: "system",
+        sender: { memberId: "system", role: "system", label: "系统", roleTag: "" },
+        text: String(systemNotice).trim(),
+        level: "info",
+        meta: { source, originAuditId: auditId || "" },
+      });
+    }
+
+    const triggerEntry = this._appendTimeline(
+      chat,
+      {
+        kind: "owner",
+        sender: { memberId: "owner", role: "owner", label: "我", roleTag: "" },
+        text: cleanText,
+        meta: {
+          externalInbound: true,
+          source,
+          senderLabel: String(senderLabel || "外部消息"),
+          originAuditId: auditId || "",
+        },
+      },
+      { incrementUnread: true },
+    );
+
+    const mod = chat.members.find((m) => m.role === "moderator") || chat.members[0];
+    if (!mod) return triggerEntry;
+
+    await this._enqueueMemberTurn(chat.id, mod.id, {
+      triggerPrompt: cleanText,
+      fromLabel: String(senderLabel || "外部消息"),
+      ownerEntryId: triggerEntry.id,
+      replyToForAnswer: null,
+      interrupt: false,
+      clearQueue: false,
+      isAutoHandoff: false,
+    });
+    return triggerEntry;
+  }
+
+  _buildExternalTriggerPrompt({
+    resolvedTitle,
+    sessionId,
+    chatType = "dm",
+    auditEntry = null,
+    recentMessages = [],
+    prompt = "",
+    autoReplyOnComplete = false,
+    source = "auto_reply",
+    triage = null,
+    reused = false,
+  }) {
+    const contextLines = [];
+    const isBot = source === "bot_triage" || Boolean(auditEntry?.senderType && auditEntry.senderType !== "USER");
+
+    if (isBot) {
+      const scopeLabel = chatType === "group" ? "群聊" : "私聊";
+      const modeLabel = reused ? "自动复用本协作群" : "自动新建协作群";
+      contextLines.push(
+        `【来自外部${scopeLabel}「${resolvedTitle}」(${sessionId}) 的机器人消息 · ${modeLabel}】`,
+      );
+      if (auditEntry?.senderName) {
+        contextLines.push(
+          `发送者：${auditEntry.senderName}${auditEntry.senderType ? ` (${auditEntry.senderType})` : " (BOT)"}`,
+        );
+      }
+      if (triage?.reason) {
+        contextLines.push(`快速模型判定：${triage.reason}`);
+      }
+      if (triage?.taskSummary) {
+        contextLines.push(`任务摘要：${triage.taskSummary}`);
+      }
+    }
+
+    if (Array.isArray(recentMessages) && recentMessages.length > 0) {
+      contextLines.push(`${contextLines.length ? "\n" : ""}【来自外部会话近期上下文】`);
+      for (const m of recentMessages.slice(-8)) {
+        contextLines.push(`- ${m.senderName || "成员"}：${String(m.text || m.cleanText || "").replace(/\s+/g, " ").slice(0, 220)}`);
+        if (m.replyText) {
+          contextLines.push(`  ↳ 已自动回复：${String(m.replyText).replace(/\s+/g, " ").slice(0, 220)}`);
+        }
+      }
+    }
+    if (auditEntry) {
+      const quoteBlock = Array.isArray(auditEntry.quotes) && auditEntry.quotes.length > 0
+        ? auditEntry.quotes.map((q) => `> ${q.fromName || q.fromId}: ${String(q.text || "").slice(0, 240)}`).join("\n")
+        : "";
+      contextLines.push(
+        `\n【触发消息】${auditEntry.senderName || "对方"}：${String(auditEntry.cleanText || auditEntry.text || "").trim()}`,
+      );
+      if (quoteBlock) {
+        contextLines.push(`引用内容：\n${quoteBlock}`);
+      }
+    }
+    if (prompt && String(prompt).trim() && String(prompt).trim() !== String(triage?.taskSummary || "").trim()) {
+      contextLines.push(`\n【任务说明】\n${String(prompt).trim()}`);
+    }
+    if (isBot) {
+      contextLines.push(
+        `\n（职责提示：若该消息请求评审/核准他人提交的 PR/MR，请主管理立即通过 \`invite_role\` 拉入 \`role: "mr_review", reviewMode: "peer_review"\` 角色展开只读审查，并按需同步结果回外部会话。）`,
+      );
+      if (autoReplyOnComplete) {
+        contextLines.push(
+          `（已开启「收口后自动回发」：完成评审/排查得出明确结论后，可使用 \`send_external_reply\`（或已安装通道插件的回复动作，带 \`mentionSender: true\` 与 \`refMsgId: "auto"\`）将结果发回外部会话 ${sessionId}。）`,
+        );
+      } else {
+        contextLines.push(
+          `（当前未开启自动回发：请先在协作群内由主管理协调「MR 评审」/研发/测试完成实际核查或代码评审，整理清晰结论与建议回复等待主人确认；待主人明确指示后再回发外部会话 ${sessionId}。）`,
+        );
+      }
+    } else if (autoReplyOnComplete) {
+      contextLines.push(
+        "\n（已开启「收口后自动回发」：得出明确结论或完成排查修复后，请主管理使用 `send_external_reply`（或已安装通道插件的回复动作）将结果发回该外部会话。）",
+      );
+    }
+
+    return contextLines.join("\n").trim() || `请协助跟进来自外部会话「${resolvedTitle}」的事项。`;
+  }
+
+  openOrReuseChatFromExternalMessage({
+    sessionId,
+    sessionTitle = "",
+    chatType = "dm",
+    auditEntry = null,
+    recentMessages = [],
+    title = "",
+    prompt = "",
+    defaultCwd = "",
+    autoReplyOnComplete = false,
+    initialRoles = [],
+    targetChatId = "",
+    source = "auto_reply",
+    triage = null,
+    channel = "",
+    extraMeta = null,
+    ...restMeta
+  } = {}) {
+    const sid = String(sessionId || "").trim();
+    if (!sid) throw new Error("缺少外部会话 sessionId");
+    const effectiveChannel = String(channel || auditEntry?.channel || "").trim();
+
+    // Transparently collect plugin-defined session metadata fields from auditEntry/options
+    const pluginMeta = {};
+    const collectExtra = (obj) => {
+      if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
+      const reserved = new Set([
+        "id",
+        "ts",
+        "msgId",
+        "sessionId",
+        "sessionTitle",
+        "chatType",
+        "senderId",
+        "senderName",
+        "senderType",
+        "text",
+        "cleanText",
+        "replyText",
+        "status",
+        "reason",
+        "error",
+        "quotes",
+        "mentions",
+        "channel",
+        "autoReplyOnComplete",
+      ]);
+      for (const [k, v] of Object.entries(obj)) {
+        if (reserved.has(k) || v === undefined || v === null) continue;
+        if (typeof v === "string" && v.trim()) pluginMeta[k] = v.trim();
+        else if (typeof v === "boolean" || (typeof v === "number" && Number.isFinite(v))) pluginMeta[k] = v;
+      }
+    };
+    collectExtra(auditEntry);
+    collectExtra(extraMeta);
+    collectExtra(restMeta);
+
+    const resolvedTitle =
+      String(sessionTitle || "").trim() ||
+      this.deps.enrichSessionTitle?.(sid) ||
+      auditEntry?.senderName ||
+      sid;
+
+    const linkedData = normalizeLinkedSession({
+      ...pluginMeta,
+      sessionId: sid,
+      sessionTitle: resolvedTitle,
+      chatType,
+      originAuditId: auditEntry?.id || "",
+      autoReplyOnComplete: Boolean(autoReplyOnComplete),
+      lastSenderId: String(auditEntry?.senderId || "").trim(),
+      lastSenderName: String(auditEntry?.senderName || "").trim(),
+      lastSenderType: String(auditEntry?.senderType || "").trim(),
+      lastMsgId: String(auditEntry?.msgId || "").trim(),
+      ...(effectiveChannel ? { channel: effectiveChannel } : {}),
+    });
+
+    const candidateId = String(targetChatId || "").trim();
+    const existing = candidateId ? this._getRawChat(candidateId) : null;
+    if (existing && existing.status !== "archived") {
+      if (!existing.linkedSession?.sessionId) {
+        existing.linkedSession = linkedData;
+      } else if (existing.linkedSession.sessionId === sid) {
+        existing.linkedSession = normalizeLinkedSession({
+          ...existing.linkedSession,
+          ...pluginMeta,
+          ...(auditEntry?.senderId ? { lastSenderId: String(auditEntry.senderId).trim() } : {}),
+          ...(auditEntry?.senderName ? { lastSenderName: String(auditEntry.senderName).trim() } : {}),
+          ...(auditEntry?.senderType ? { lastSenderType: String(auditEntry.senderType).trim() } : {}),
+          ...(auditEntry?.msgId ? { lastMsgId: String(auditEntry.msgId).trim() } : {}),
+          ...(effectiveChannel ? { channel: effectiveChannel } : {}),
+        });
+      }
+      if (defaultCwd && String(defaultCwd).trim() && !existing.defaultCwd) {
+        existing.defaultCwd = String(defaultCwd).trim();
+      }
+      const followUpPrompt = this._buildExternalTriggerPrompt({
+        resolvedTitle,
+        sessionId: sid,
+        chatType,
+        auditEntry,
+        recentMessages,
+        prompt,
+        autoReplyOnComplete:
+          existing.linkedSession?.sessionId === sid
+            ? Boolean(existing.linkedSession?.autoReplyOnComplete)
+            : Boolean(autoReplyOnComplete),
+        source,
+        triage,
+        reused: true,
+      });
+      const senderName = auditEntry?.senderName || "外部消息";
+      const noticeReason = triage?.reason ? `（${triage.reason}）` : "";
+      const systemNotice = `收到来自「${resolvedTitle}」的${source === "bot_triage" ? "机器人消息" : "消息"}（${senderName}），已自动复用本协作群${noticeReason}`;
+      void this._deliverExternalTriggerToModerator(existing, followUpPrompt, {
+        systemNotice,
+        senderLabel: senderName,
+        auditId: auditEntry?.id || "",
+        source,
+      }).catch((err) => {
+        this.logger.error?.(`[collab] deliver external follow-up failed for ${existing.id}: ${err.message}`);
+      });
+      return {
+        chat: this._formatChatForApi(existing),
+        reused: true,
+        created: false,
+      };
+    }
+
+    const channelBadge = effectiveChannel ? `[${effectiveChannel}] ` : "[外部] ";
+    const chatTitle =
+      String(title || "").trim() ||
+      `${channelBadge}${resolvedTitle}${auditEntry?.cleanText ? ` · ${String(auditEntry.cleanText).replace(/\s+/g, " ").slice(0, 22)}` : ""}`;
+
+    const fullInitialPrompt = this._buildExternalTriggerPrompt({
+      resolvedTitle,
+      sessionId: sid,
+      chatType,
+      auditEntry,
+      recentMessages,
+      prompt,
+      autoReplyOnComplete,
+      source,
+      triage,
+      reused: false,
+    });
+
+    const createdChat = this.createChat({
+      title: chatTitle,
+      defaultCwd,
+      initialRoles,
+      linkedSession: linkedData,
+      initialPrompt: fullInitialPrompt,
+      directToModerator: true,
+      directToModeratorMeta: {
+        senderLabel: auditEntry?.senderName || "外部消息",
+        auditId: auditEntry?.id || "",
+        source,
+      },
+    });
+    return {
+      chat: createdChat,
+      reused: false,
+      created: true,
+    };
+  }
+
+  createChatFromAutoReply(options = {}) {
+    return this.openOrReuseChatFromExternalMessage({ ...options, source: options.source || "auto_reply" }).chat;
+  }
+
+  async sendResultToExternalSession(
+    chatId,
+    {
+      text,
+      sessionId = "",
+      refMsgId = null,
+      mentions = [],
+      mentionSender = false,
+      authorLabel = "我",
+      channel = "",
+      bindingId = "",
+      extraMeta = null,
+      ...restOpts
+    } = {},
+  ) {
+    const chat = this._getRawChat(chatId);
+    if (!chat) throw new Error(`协作对话不存在: ${chatId}`);
+    const bridge = this.deps.bridge;
+    if (!bridge || typeof bridge.sendDirectMessage !== "function") {
+      throw new Error("消息桥接器不可用");
+    }
+
+    const linked = chat.linkedSession || null;
+    const sid = String(sessionId || linked?.sessionId || "").trim();
+    const cleanText = String(text || "").trim();
+    if (!sid) throw new Error("该协作对话未绑定外部会话，请指定目标 sessionId");
+    if (!cleanText) throw new Error("发送给外部会话的内容不能为空");
+
+    const peerMemberWithReq = (chat.members || []).find(
+      (m) => m.role === "mr_review" && m.engine === "agy" && (m.peerMr?.requesterId || m.peerMr?.requesterName),
+    );
+    const sameLinkedSession = Boolean(linked?.sessionId && linked.sessionId === sid);
+
+    // Transparently merge plugin-defined metadata from linkedSession + caller options
+    const passthroughMeta = {};
+    const skipKeys = new Set([
+      "sessionId",
+      "sessionTitle",
+      "chatType",
+      "originAuditId",
+      "autoReplyOnComplete",
+      "lastSenderId",
+      "lastSenderName",
+      "lastSenderType",
+      "lastMsgId",
+      "channel",
+    ]);
+    if (sameLinkedSession && linked) {
+      for (const [k, v] of Object.entries(linked)) {
+        if (skipKeys.has(k) || v === undefined || v === null || v === "") continue;
+        passthroughMeta[k] = v;
+      }
+    }
+    for (const bag of [extraMeta, restOpts]) {
+      if (!bag || typeof bag !== "object") continue;
+      for (const [k, v] of Object.entries(bag)) {
+        if (skipKeys.has(k) || v === undefined || v === null || v === "") continue;
+        passthroughMeta[k] = v;
+      }
+    }
+    if (bindingId) {
+      passthroughMeta.bindingId = String(bindingId).trim();
+    }
+
+    const effectiveChannel = String(
+      channel || (sameLinkedSession ? linked?.channel : "") || "",
+    ).trim();
+
+    let effectiveRefMsgId = refMsgId;
+    if (effectiveRefMsgId === "auto") {
+      effectiveRefMsgId =
+        (sameLinkedSession ? linked?.lastMsgId : "") ||
+        (peerMemberWithReq?.peerMr?.replySessionId === sid ? peerMemberWithReq.peerMr.requesterMsgId : "") ||
+        null;
+    }
+
+    let effectiveMentions = Array.isArray(mentions) ? mentions.filter((m) => m && typeof m === "object") : [];
+    if (effectiveMentions.length === 0 && mentionSender) {
+      const uid =
+        (sameLinkedSession ? linked?.lastSenderId : "") ||
+        (peerMemberWithReq?.peerMr?.replySessionId === sid ? peerMemberWithReq.peerMr.requesterId : "") ||
+        "";
+      const name =
+        (sameLinkedSession ? linked?.lastSenderName : "") ||
+        (peerMemberWithReq?.peerMr?.replySessionId === sid ? peerMemberWithReq.peerMr.requesterName : "") ||
+        "";
+      if (uid || name) {
+        effectiveMentions = [{ uid, name: name || uid }];
+      }
+    }
+
+    const sent = await bridge.sendDirectMessage(sid, cleanText, {
+      ...passthroughMeta,
+      refMsgId: effectiveRefMsgId || null,
+      mentions: effectiveMentions,
+      source: "collab_chat_reply",
+      authorName: `${chat.title}（${authorLabel}）`,
+      ...(effectiveChannel ? { channel: effectiveChannel } : {}),
+    });
+    const sessionTitle =
+      this.deps.enrichSessionTitle?.(sid) ||
+      (linked?.sessionId === sid ? linked.sessionTitle : "") ||
+      sid;
+
+    const mentionNote =
+      Array.isArray(sent.mentions) && sent.mentions.length > 0
+        ? `（@${sent.mentions.map((m) => m.name).join(" @")}）`
+        : "";
+    const channelNote = effectiveChannel ? `（${effectiveChannel}）` : "";
+    const sentVia = sent.sent?.sendResult?.via || "";
+
+    this._appendTimeline(chat, {
+      kind: "system",
+      sender: { memberId: "system", role: "system", label: "外部回发", roleTag: "" },
+      text: `已向外部会话「${sessionTitle}」${channelNote}${mentionNote}发送结果：\n${sent.sentText}`,
+      level: "success",
+      meta: {
+        ...passthroughMeta,
+        sessionId: sid,
+        sessionTitle,
+        refMsgId: effectiveRefMsgId || "",
+        mentions: sent.mentions || [],
+        ...(effectiveChannel ? { channel: effectiveChannel } : {}),
+        ...(sentVia ? { via: sentVia } : {}),
+      },
+    });
+
+    return {
+      ok: true,
+      ...passthroughMeta,
+      sessionId: sid,
+      sessionTitle,
+      sentText: sent.sentText,
+      mentions: sent.mentions || [],
+      refMsgId: effectiveRefMsgId || "",
+      ...(effectiveChannel ? { channel: effectiveChannel } : {}),
+      ...(sentVia ? { via: sentVia } : {}),
+      chat: this._formatChatForApi(chat),
+    };
+  }
+
+  // MARK: - Session Resources, Preview Servers & Workspaces
+
+  _requireChat(chatId) {
+    const chat = this._getRawChat(chatId);
+    if (!chat) {
+      const err = new Error(`协作对话不存在: ${chatId}`);
+      err.statusCode = 404;
+      throw err;
+    }
+    return chat;
+  }
+
+  _requireResourceManager() {
+    const rm = this.deps.resourceManager;
+    if (!rm) {
+      const err = new Error("资源管理器不可用");
+      err.statusCode = 500;
+      throw err;
+    }
+    return rm;
+  }
+
+  getChatWorkspaces(chatId) {
+    const chat = this._requireChat(chatId);
+    const fallbackCwd = this.getEffectiveCwd(chat);
+    const rm = this.deps.resourceManager;
+    const workspaces = rm
+      ? rm.getChatWorkspaces(chat, fallbackCwd)
+      : fallbackCwd
+        ? [
+            {
+              id: "ws_primary",
+              path: fallbackCwd,
+              label: path.basename(fallbackCwd) || fallbackCwd,
+              kind: "default",
+              memberLabels: [],
+              isPrimary: true,
+            },
+          ]
+        : [];
+    const primaryCwd = workspaces.find((w) => w.isPrimary)?.path || workspaces[0]?.path || fallbackCwd;
+    return { workspaces, primaryCwd };
+  }
+
+  syncResources(chatId) {
+    const chat = this._requireChat(chatId);
+    const fallbackCwd = this.getEffectiveCwd(chat);
+    const rm = this.deps.resourceManager;
+    if (!rm) {
+      return {
+        changed: false,
+        resources: Array.isArray(chat.resources) ? chat.resources : [],
+        previewServers: [],
+        workspaces: this.getChatWorkspaces(chatId).workspaces,
+      };
+    }
+    const res = rm.syncChatResources(chat, { fallbackCwd });
+    if (res?.changed) {
+      this._emitChatUpdated(chat);
+    }
+    return {
+      changed: Boolean(res?.changed),
+      resources: Array.isArray(res?.resources) ? res.resources : Array.isArray(chat.resources) ? chat.resources : [],
+      previewServers: rm.listPreviewServers(chat.id),
+      workspaces: rm.getChatWorkspaces(chat, fallbackCwd),
+    };
+  }
+
+  addResource(chatId, payload = {}) {
+    const chat = this._requireChat(chatId);
+    const rm = this._requireResourceManager();
+    const fallbackCwd = this.getEffectiveCwd(chat);
+    let resource;
+    if ((typeof payload.dataBase64 === "string" && payload.dataBase64.trim()) || Buffer.isBuffer(payload.buffer)) {
+      resource = rm.saveEvidenceFile(chat, {
+        name: payload.name || payload.fileName || "evidence.png",
+        dataBase64: payload.dataBase64,
+        buffer: payload.buffer,
+        mimeType: payload.mimeType || "",
+        kind: payload.kind || "evidence",
+        title: payload.title || "",
+        url: payload.url || "",
+        summary: payload.summary || "",
+        linkedTestId: payload.linkedTestId || "",
+        meta: payload.meta && typeof payload.meta === "object" ? payload.meta : {},
+      });
+    } else {
+      resource = rm.registerExplicitResource(chat, payload, {
+        source: payload.source || "manual",
+        memberId: payload.memberId || "",
+        memberLabel: payload.memberLabel || "我",
+        fallbackCwd,
+      });
+    }
+    this._emitChatUpdated(chat);
+    return { resource, resources: Array.isArray(chat.resources) ? chat.resources : [] };
+  }
+
+  updateResource(chatId, rid, patch = {}) {
+    const chat = this._requireChat(chatId);
+    const rm = this._requireResourceManager();
+    const resource = rm.updateChatResource(chat, rid, patch);
+    if (!resource) {
+      const err = new Error(`资源不存在: ${rid}`);
+      err.statusCode = 404;
+      throw err;
+    }
+    this._emitChatUpdated(chat);
+    return { resource, resources: Array.isArray(chat.resources) ? chat.resources : [] };
+  }
+
+  removeResource(chatId, rid) {
+    const chat = this._requireChat(chatId);
+    const rm = this._requireResourceManager();
+    const removed = rm.removeChatResource(chat, rid);
+    if (removed) {
+      this._emitChatUpdated(chat);
+    }
+    return { removed: Boolean(removed), resources: Array.isArray(chat.resources) ? chat.resources : [] };
+  }
+
+  async rerunTestResource(chatId, rid) {
+    const chat = this._requireChat(chatId);
+    const rm = this._requireResourceManager();
+    const fallbackCwd = this.getEffectiveCwd(chat);
+    const resource = await rm.rerunTestResource(chat, rid, {
+      fallbackCwd,
+      onUpdate: () => {
+        this._emitChatUpdated(chat);
+      },
+    });
+    this._emitChatUpdated(chat);
+    return { resource, resources: Array.isArray(chat.resources) ? chat.resources : [] };
+  }
+
+  async startPreviewServer(chatId, opts = {}) {
+    const chat = this._requireChat(chatId);
+    const rm = this._requireResourceManager();
+    const fallbackCwd = this.getEffectiveCwd(chat);
+    const mode =
+      opts.mode ||
+      (opts.port !== undefined && opts.port !== "" ? "bind-port" : opts.command ? "command" : "static");
+    const server = await rm.startPreviewServer(chat, {
+      cwd: opts.cwd || "",
+      command: opts.command || "",
+      mode,
+      port: opts.port !== undefined && opts.port !== "" ? Number(opts.port) : undefined,
+      domain: opts.domain || chat.previewDomain || "",
+      label: opts.label || "",
+      forceUnsafe: Boolean(opts.forceUnsafe),
+      fallbackCwd,
+    });
+    this._emitChatUpdated(chat);
+    return {
+      server,
+      servers: rm.listPreviewServers(chat.id),
+      resources: Array.isArray(chat.resources) ? chat.resources : [],
+    };
+  }
+
+  async stopPreviewServer(chatId, sid) {
+    const chat = this._requireChat(chatId);
+    const rm = this._requireResourceManager();
+    const stopped = await rm.stopPreviewServer(chat.id, sid);
+    this._emitChatUpdated(chat);
+    return {
+      stopped: Boolean(stopped),
+      servers: rm.listPreviewServers(chat.id),
+      resources: Array.isArray(chat.resources) ? chat.resources : [],
+    };
+  }
+
+  async restartPreviewServer(chatId, sid) {
+    const chat = this._requireChat(chatId);
+    const rm = this._requireResourceManager();
+    const fallbackCwd = this.getEffectiveCwd(chat);
+    const server = await rm.restartPreviewServer(chat, sid, { fallbackCwd });
+    this._emitChatUpdated(chat);
+    return {
+      server,
+      servers: rm.listPreviewServers(chat.id),
+      resources: Array.isArray(chat.resources) ? chat.resources : [],
+    };
+  }
+
+  async captureBrowserSnapshot(chatId, opts = {}) {
+    const chat = this._requireChat(chatId);
+    const rm = this._requireResourceManager();
+    const resource = await rm.captureUrlSnapshot(chat, {
+      url: opts.url || "",
+      width: opts.width,
+      height: opts.height,
+      title: opts.title || "",
+      linkedTestId: opts.linkedTestId || "",
+    });
+    this._emitChatUpdated(chat);
+    return { resource, resources: Array.isArray(chat.resources) ? chat.resources : [] };
+  }
+
+  // MARK: - Checkpoint Persistence & Restart Auto-Recovery
+
+  _ensureCheckpoint(chat, defaultStatus = "live") {
+    if (!chat.checkpoint || typeof chat.checkpoint !== "object") {
+      chat.checkpoint = {
+        version: 1,
+        status: defaultStatus,
+        reason: "",
+        pauseReason: "",
+        interruptedAt: 0,
+        updatedAt: Date.now(),
+        resumedAt: 0,
+        attempts: 0,
+        inFlight: {},
+        queues: {},
+        activeBatch: null,
+        activeBatches: [],
+        resumingMemberIds: [],
+        lastRecovery: null,
+      };
+    }
+    if (!chat.checkpoint.inFlight || typeof chat.checkpoint.inFlight !== "object") {
+      chat.checkpoint.inFlight = {};
+    }
+    if (!chat.checkpoint.queues || typeof chat.checkpoint.queues !== "object") {
+      chat.checkpoint.queues = {};
+    }
+    if (!Array.isArray(chat.checkpoint.resumingMemberIds)) {
+      chat.checkpoint.resumingMemberIds = [];
+    }
+    return chat.checkpoint;
+  }
+
+  _recordMemberConversationId(chat, member, convId) {
+    if (!this._isChatLive(chat) || !member) return false;
+    const clean = String(convId || "").trim();
+    if (!clean) return false;
+    let changed = false;
+    if (member.conversationId !== clean) {
+      member.conversationId = clean;
+      changed = true;
+    }
+    const inFlightItem = chat.checkpoint?.inFlight?.[member.id];
+    if (inFlightItem && inFlightItem.conversationId !== clean) {
+      inFlightItem.conversationId = clean;
+      chat.checkpoint.updatedAt = Date.now();
+      changed = true;
+    }
+    if (changed) {
+      this._persistChat(chat);
+    }
+    return changed;
+  }
+
+  _hasPendingInterruptedCheckpoint(chat) {
+    const cp = chat?.checkpoint;
+    if (!cp || typeof cp !== "object") return false;
+    const hasInterruptedInFlight = Object.entries(cp.inFlight || {}).some(([mid, it]) => {
+      if (!it || Number(it.interruptedAt || 0) <= 0) return false;
+      const rt = this._runtimes.get(this._runtimeKey(chat.id, mid));
+      return !rt?.busy;
+    });
+    if (hasInterruptedInFlight) return true;
+    return Object.entries(cp.queues || {}).some(([mid, q]) => {
+      if (!Array.isArray(q) || q.length === 0) return false;
+      const m = (chat.members || []).find((x) => x.id === mid);
+      const rt = this._runtimes.get(this._runtimeKey(chat.id, mid));
+      return m?.status === "interrupted" && !rt?.busy;
+    });
+  }
+
+  _pruneCheckpointIfEmpty(chat) {
+    const cp = chat?.checkpoint;
+    if (!cp || typeof cp !== "object") return;
+    if (!hasCheckpointWork(cp)) {
+      chat.checkpoint = null;
+      return;
+    }
+    if (cp.status === "resuming") {
+      const remainingResuming = (cp.resumingMemberIds || []).filter(
+        (mid) => Boolean(cp.inFlight?.[mid]) || (Array.isArray(cp.queues?.[mid]) && cp.queues[mid].length > 0),
+      );
+      cp.resumingMemberIds = remainingResuming;
+      if (remainingResuming.length === 0) {
+        if (this._hasPendingInterruptedCheckpoint(chat)) {
+          cp.status = cp.pauseReason ? "paused" : "pending";
+        } else {
+          cp.status = "live";
+          cp.reason = "";
+          cp.pauseReason = "";
+          cp.interruptedAt = 0;
+        }
+      }
+    }
+  }
+
+  _syncCheckpointQueues(chat, memberId = "") {
+    if (this._stopping || this._stopped || !this._isChatLive(chat) || chat.status === "archived") return;
+    if (memberId) {
+      const key = this._runtimeKey(chat.id, memberId);
+      const q = this._queues.get(key);
+      if (Array.isArray(q) && q.length > 0) {
+        const cp = this._ensureCheckpoint(chat, "live");
+        cp.queues[memberId] = q.map(serializeQueuedJobForCheckpoint).filter(Boolean);
+        this._syncCheckpointActiveBatch(chat, cp);
+        cp.updatedAt = Date.now();
+      } else if (chat.checkpoint?.queues?.[memberId]) {
+        delete chat.checkpoint.queues[memberId];
+        this._syncCheckpointActiveBatch(chat, chat.checkpoint);
+        chat.checkpoint.updatedAt = Date.now();
+        this._pruneCheckpointIfEmpty(chat);
+      }
+      return;
+    }
+    if (chat.checkpoint) {
+      this._syncCheckpointActiveBatch(chat, chat.checkpoint);
+      chat.checkpoint.updatedAt = Date.now();
+      this._pruneCheckpointIfEmpty(chat);
+    }
+  }
+
+  _setCheckpointInFlight(chat, member, job, { startedAt = Date.now(), verifyAttempts = 0, lastActivity = "", planSteps = [], workLog = [] } = {}) {
+    if (this._stopping || this._stopped || !this._isChatLive(chat) || chat.status === "archived" || !member) return;
+    const cp = this._ensureCheckpoint(chat, "live");
+    const key = this._runtimeKey(chat.id, member.id);
+    const q = this._queues.get(key);
+    if (Array.isArray(q) && q.length > 0) {
+      cp.queues[member.id] = q.map(serializeQueuedJobForCheckpoint).filter(Boolean);
+    } else {
+      delete cp.queues[member.id];
+    }
+    const existingItem = cp.inFlight[member.id] || null;
+    cp.inFlight[member.id] = {
+      memberId: member.id,
+      memberLabel: member.label,
+      role: member.role,
+      triggerPrompt: String(job.originalTriggerPrompt || job.triggerPrompt || ""),
+      fromLabel: String(job.fromLabel || "我"),
+      ownerEntryId: String(job.ownerEntryId || ""),
+      replyToForAnswer: job.replyToForAnswer && typeof job.replyToForAnswer === "object" ? { ...job.replyToForAnswer } : null,
+      isAutoHandoff: Boolean(job.isAutoHandoff),
+      isVerificationEscalation: Boolean(job.isVerificationEscalation),
+      modeOverride: String(job.modeOverride || ""),
+      mrContext: job.mrContext && typeof job.mrContext === "object" ? { ...job.mrContext } : null,
+      batchId: job.batchId || null,
+      batchTaskId: String(job.batchTaskId || ""),
+      batchTaskSummary: normalizeCurrentTask(job.batchTaskSummary),
+      conversationId: String(member.conversationId || existingItem?.conversationId || "").trim(),
+      startedAt: Number(startedAt || Date.now()),
+      lastActivity: String(lastActivity || "").slice(0, 240),
+      planSteps:
+        normalizePlanSteps(planSteps).length > 0
+          ? normalizePlanSteps(planSteps)
+          : job.isRecoveryTurn && Array.isArray(job.recoveryItem?.planSteps)
+            ? normalizePlanSteps(job.recoveryItem.planSteps)
+            : [],
+      workLogSummary:
+        workLog.length > 0
+          ? buildWorkLogSummaryForCheckpoint(workLog)
+          : job.isRecoveryTurn
+            ? String(job.recoveryItem?.workLogSummary || "")
+            : "",
+      workLogTail:
+        workLog.length > 0
+          ? serializeWorkLogTailForCheckpoint(workLog)
+          : job.isRecoveryTurn
+            ? serializeWorkLogTailForCheckpoint(job.recoveryItem?.workLogTail || [])
+            : [],
+      verifyAttempts: Math.max(0, Number(verifyAttempts || 0)),
+      resumeAttempts: Math.max(0, Number(job.resumeAttempts || 0)),
+      interruptedAt: 0,
+      interruptedReason: "",
+    };
+    this._syncCheckpointActiveBatch(chat, cp);
+    cp.updatedAt = Date.now();
+    // If a member that was previously paused/pending starts a brand-new non-recovery turn, check if any other interrupted items remain
+    if (!job.isRecoveryTurn && (cp.status === "pending" || cp.status === "paused" || cp.status === "failed")) {
+      if (!this._hasPendingInterruptedCheckpoint(chat)) {
+        cp.status = "live";
+        cp.reason = "";
+        cp.pauseReason = "";
+        cp.interruptedAt = 0;
+      }
+    }
+  }
+
+  _updateCheckpointInFlightProgress(chat, member, { lastActivity, planSteps, workLog, verifyAttempts, conversationId } = {}) {
+    if (this._stopping || this._stopped || !this._isChatLive(chat) || !member) return false;
+    const item = chat.checkpoint?.inFlight?.[member.id];
+    if (!item) return false;
+    if (lastActivity !== undefined) item.lastActivity = String(lastActivity || "").slice(0, 240);
+    if (Array.isArray(planSteps) && planSteps.length > 0) item.planSteps = normalizePlanSteps(planSteps);
+    if (Array.isArray(workLog) && workLog.length > 0) {
+      item.workLogSummary = buildWorkLogSummaryForCheckpoint(workLog);
+      item.workLogTail = serializeWorkLogTailForCheckpoint(workLog);
+    }
+    if (verifyAttempts !== undefined) item.verifyAttempts = Math.max(0, Number(verifyAttempts || 0));
+    if (conversationId !== undefined) item.conversationId = String(conversationId || "").trim();
+    this._syncCheckpointActiveBatch(chat, chat.checkpoint);
+    chat.checkpoint.updatedAt = Date.now();
+    return true;
+  }
+
+  _clearCheckpointInFlight(chat, memberId, { clearQueue = false } = {}) {
+    if (this._stopping || this._stopped || !chat?.checkpoint) return;
+    const cp = chat.checkpoint;
+    delete cp.inFlight[memberId];
+    if (clearQueue) {
+      delete cp.queues[memberId];
+    } else {
+      const key = this._runtimeKey(chat.id, memberId);
+      const q = this._queues.get(key);
+      if (Array.isArray(q) && q.length > 0) {
+        cp.queues[memberId] = q.map(serializeQueuedJobForCheckpoint).filter(Boolean);
+      } else {
+        delete cp.queues[memberId];
+      }
+    }
+    if (Array.isArray(cp.resumingMemberIds) && cp.resumingMemberIds.includes(memberId)) {
+      const hasMoreQueued = Array.isArray(cp.queues?.[memberId]) && cp.queues[memberId].length > 0;
+      if (!hasMoreQueued) {
+        cp.resumingMemberIds = cp.resumingMemberIds.filter((id) => id !== memberId);
+      }
+    }
+    this._syncCheckpointActiveBatch(chat, cp);
+    cp.updatedAt = Date.now();
+    this._pruneCheckpointIfEmpty(chat);
+  }
+
+  _formatRecoveryForApi(chat) {
+    const cp = chat?.checkpoint;
+    if (!cp || typeof cp !== "object") return null;
+    if (chat.status === "archived") return null;
+    const status = String(cp.status || "");
+    if (status !== "pending" && status !== "resuming" && status !== "paused" && status !== "failed") {
+      return null;
+    }
+
+    const inFlight = cp.inFlight && typeof cp.inFlight === "object" ? cp.inFlight : {};
+    const queues = cp.queues && typeof cp.queues === "object" ? cp.queues : {};
+
+    const memberIds = [];
+    const seen = new Set();
+    const isMemberInRecoveryScope = (mid, memberObj) => {
+      const item = inFlight[mid] || null;
+      const qLen = Array.isArray(queues[mid]) ? queues[mid].length : 0;
+      const inResumingList =
+        status === "resuming" && Array.isArray(cp.resumingMemberIds) && cp.resumingMemberIds.includes(mid);
+      if (inResumingList) return true;
+      if (!item && qLen === 0) return false;
+      const rt = this._runtimes.get(this._runtimeKey(chat.id, mid));
+      // Exclude unrelated live turns (non-interrupted, non-resuming) running alongside a paused/pending sibling
+      if (status !== "resuming" && rt?.busy && (!item || Number(item.interruptedAt || 0) === 0) && memberObj?.status !== "interrupted") {
+        return false;
+      }
+      return true;
+    };
+    for (const m of chat.members || []) {
+      if (!m?.id) continue;
+      if (isMemberInRecoveryScope(m.id, m)) {
+        seen.add(m.id);
+        memberIds.push(m.id);
+      }
+    }
+    for (const mid of [...Object.keys(inFlight), ...Object.keys(queues)]) {
+      if (seen.has(mid)) continue;
+      const m = (chat.members || []).find((x) => x.id === mid) || null;
+      if (isMemberInRecoveryScope(mid, m)) {
+        seen.add(mid);
+        memberIds.push(mid);
+      }
+    }
+
+    let totalQueued = 0;
+    const members = memberIds.map((mid) => {
+      const member = (chat.members || []).find((m) => m.id === mid) || null;
+      const rt = this._runtimes.get(this._runtimeKey(chat.id, mid)) || null;
+      const item = inFlight[mid] || null;
+      const q = Array.isArray(queues[mid]) ? queues[mid] : [];
+      totalQueued += q.length;
+      const rawSnippet =
+        item?.batchTaskSummary ||
+        item?.triggerPrompt ||
+        q[0]?.batchTaskSummary ||
+        q[0]?.snippet ||
+        q[0]?.triggerPrompt ||
+        "";
+      const taskSnippet = String(rawSnippet).replace(/\s+/g, " ").trim().slice(0, 140);
+      const convId = String(member?.conversationId || item?.conversationId || "").trim();
+      return {
+        memberId: mid,
+        memberLabel: String(member?.label || item?.memberLabel || mid),
+        role: String(member?.role || item?.role || "custom"),
+        hasConversationId: Boolean(convId),
+        lastActivity: String(rt?.lastActivity || item?.lastActivity || ""),
+        taskSnippet,
+        queuedCount: q.length,
+        resumeAttempts: Number(item?.resumeAttempts || 0),
+        interruptedAt: Number(item?.interruptedAt || cp.interruptedAt || 0),
+      };
+    });
+
+    const hasCheckpoint = Object.keys(inFlight).length > 0 || totalQueued > 0;
+    if (!hasCheckpoint && status !== "failed" && status !== "resuming") {
+      return null;
+    }
+
+    return {
+      status,
+      hasCheckpoint,
+      reason: String(cp.reason || ""),
+      pauseReason: String(cp.pauseReason || ""),
+      interruptedAt: Number(cp.interruptedAt || 0),
+      updatedAt: Number(cp.updatedAt || 0),
+      resumedAt: Number(cp.resumedAt || 0),
+      attempts: Number(cp.attempts || 0),
+      maxAttempts: Number(this._config.maxAutoResumeAttempts ?? DEFAULT_MAX_AUTO_RESUME_ATTEMPTS),
+      autoResumeEnabled: Boolean(this._config.autoResumeOnStartup !== false),
+      totalQueued,
+      members,
+    };
+  }
+
+  _evaluateAutoRecoveryGate(chat, { now = Date.now() } = {}) {
+    const cp = chat?.checkpoint;
+    if (!cp || chat.status === "archived" || !hasCheckpointWork(cp)) {
+      return { allowed: false, pauseReason: "" };
+    }
+    if (this._config.autoResumeOnStartup === false) {
+      return {
+        allowed: false,
+        pauseReason: "配置已关闭启动自动恢复（collab.autoResumeOnStartup=false），请手动点击继续或丢弃断点",
+      };
+    }
+    const maxAgeMs = Number(this._config.recoveryMaxAgeMs ?? DEFAULT_RECOVERY_MAX_AGE_MS);
+    const interruptedAt = Number(cp.interruptedAt || cp.updatedAt || 0);
+    if (maxAgeMs > 0 && interruptedAt > 0 && now - interruptedAt > maxAgeMs) {
+      const hours = Math.round(maxAgeMs / 3600000);
+      return {
+        allowed: false,
+        pauseReason:
+          hours >= 1
+            ? `中断断点已超过最大有效期（${hours} 小时），为避免执行过期任务已暂停自动恢复`
+            : `中断断点已超过最大有效期（${maxAgeMs}ms），为避免执行过期任务已暂停自动恢复`,
+      };
+    }
+    const maxAttempts = Number(this._config.maxAutoResumeAttempts ?? DEFAULT_MAX_AUTO_RESUME_ATTEMPTS);
+    const inFlightItems = Object.values(cp.inFlight || {});
+    const maxMemberAttempts = inFlightItems.reduce((acc, it) => Math.max(acc, Number(it?.resumeAttempts || 0)), 0);
+    const effectiveAttempts = Math.max(Number(cp.attempts || 0), maxMemberAttempts);
+    if (effectiveAttempts >= maxAttempts) {
+      return {
+        allowed: false,
+        pauseReason: `自动恢复已达上限（${effectiveAttempts}/${maxAttempts} 次），已熔断暂停以防循环，请核查现状后手动继续或丢弃`,
+      };
+    }
+    return { allowed: true, pauseReason: "" };
+  }
+
+  _buildRecoveryPrompt(chat, member, item, { manual = false, fallbackWithoutResume = false } = {}) {
+    const interruptedAtStr = item?.interruptedAt
+      ? new Date(item.interruptedAt).toLocaleString("zh-CN", { hour12: false })
+      : "刚刚";
+    const reason = item?.interruptedReason || chat?.checkpoint?.reason || "应用关闭或重启导致任务中断";
+    const origTask = String(item?.triggerPrompt || "").trim().slice(0, 4000);
+    const planSteps = normalizePlanSteps(item?.planSteps || []);
+    const workLogSummary = String(item?.workLogSummary || "").trim();
+    const lastActivity = String(item?.lastActivity || "").trim();
+
+    const lines = [
+      manual
+        ? "【系统断点续传 · 手动触发恢复中断任务】"
+        : "【系统断点续传 · 应用重启后自动恢复中断任务】",
+      `- 中断原因：${reason}`,
+      `- 中断时间：${interruptedAtStr}`,
+      fallbackWithoutResume
+        ? "- 会话恢复模式：原会话 --resume 失败，已自动降级为全新会话并注入完整断点上下文"
+        : member?.conversationId
+          ? `- 会话恢复模式：已复用原会话（--resume ${member.conversationId.slice(0, 12)}）继续上下文`
+          : "- 会话恢复模式：中断前尚未建立可复用会话 ID，已基于完整任务摘要与群聊快照续跑",
+    ];
+
+    if (origTask) {
+      lines.push("", `【原任务（来自「${item?.fromLabel || "我"}」）】`, origTask);
+    }
+
+    const progressLines = [];
+    if (lastActivity) progressLines.push(`- 中断前最后状态：${lastActivity}`);
+    if (planSteps.length > 0) {
+      progressLines.push(
+        "- 中断前步骤清单：",
+        ...planSteps.map((s, idx) => `  ${idx + 1}. [${s.status}] ${s.title}`),
+      );
+    }
+    if (workLogSummary) {
+      progressLines.push("- 中断前最近执行的工具/步骤摘要：", workLogSummary);
+    }
+    if (progressLines.length > 0) {
+      lines.push("", "【中断前最后进展】", ...progressLines);
+    }
+
+    lines.push(
+      "",
+      "【关键要求：幂等核查与防循环纪律】",
+      "1. 继续执行前，务必先通过只读检查核实中断前最后一步操作是否已经生效（特别是发布/重启服务、构建打包、git commit/push、文件编辑写入、发送外部消息或修改状态等具有副作用的命令）。",
+      "2. 严禁盲目重复执行可能再次触发应用关闭或重启的命令（例如 npm run release、重启宿主服务等），避免引发无限重启循环；若该操作已经生效，直接跳到后续验证与汇报步骤。",
+      "3. 确认当前真实状态后，仅从尚未完成的剩余步骤继续推进直至完整交付。",
+    );
+
+    return lines.join("\n");
+  }
+
+  startAutoRecovery({ immediate = false } = {}) {
+    if (this._stopped || this._stopping) {
+      return { scheduledChatIds: [], pausedChatIds: [] };
+    }
+    if (this._autoRecoveryStarted) {
+      return { scheduledChatIds: [], pausedChatIds: [] };
+    }
+    this._autoRecoveryStarted = true;
+
+    const now = Date.now();
+    const eligibleChatIds = [];
+    const pausedChatIds = [];
+
+    for (const chat of this.state.chats || []) {
+      if (!chat || chat.status === "archived") continue;
+      const cp = chat.checkpoint;
+      if (!cp || !hasCheckpointWork(cp)) continue;
+      if (cp.status !== "pending") continue;
+
+      const gate = this._evaluateAutoRecoveryGate(chat, { now });
+      if (!gate.allowed) {
+        cp.status = "paused";
+        cp.pauseReason = gate.pauseReason || "自动恢复已暂停";
+        cp.updatedAt = now;
+        cp.lastRecovery = {
+          status: "paused",
+          at: now,
+          resumedCount: 0,
+          reason: cp.reason || "",
+          pauseReason: cp.pauseReason,
+          error: "",
+        };
+        pausedChatIds.push(chat.id);
+        this._emitChatUpdated(chat, { persist: true });
+      } else {
+        eligibleChatIds.push(chat.id);
+      }
+    }
+
+    if (eligibleChatIds.length === 0) {
+      return { scheduledChatIds: [], pausedChatIds };
+    }
+
+    const runAutoResume = () => {
+      this._recoveryTimer = null;
+      if (this._stopped || this._stopping) return;
+      for (const chatId of eligibleChatIds) {
+        if (this._stopped || this._stopping) break;
+        const chat = this._getRawChat(chatId);
+        if (!chat || chat.status === "archived") continue;
+        if (!chat.checkpoint || chat.checkpoint.status !== "pending") continue;
+        void this.resumeChatRecovery(chatId, { manual: false }).catch((err) => {
+          this.logger.warn?.(`[collab] auto recovery failed for ${chatId}: ${err.message}`);
+          const latest = this._getRawChat(chatId);
+          if (latest?.checkpoint && !this._stopping && !this._stopped) {
+            latest.checkpoint.status = "failed";
+            latest.checkpoint.pauseReason = `自动恢复启动失败：${err.message}`;
+            latest.checkpoint.updatedAt = Date.now();
+            latest.checkpoint.lastRecovery = {
+              status: "failed",
+              at: Date.now(),
+              resumedCount: 0,
+              reason: latest.checkpoint.reason || "",
+              pauseReason: latest.checkpoint.pauseReason,
+              error: String(err.message || ""),
+            };
+            this._emitChatUpdated(latest, { persist: true });
+          }
+        });
+      }
+    };
+
+    const delayMs = immediate ? 0 : Math.max(0, Number(this._config.recoveryStartupDelayMs ?? DEFAULT_RECOVERY_STARTUP_DELAY_MS));
+    if (delayMs <= 0) {
+      runAutoResume();
+    } else {
+      this._recoveryTimer = setTimeout(runAutoResume, delayMs);
+      this._recoveryTimer.unref?.();
+    }
+
+    return { scheduledChatIds: eligibleChatIds, pausedChatIds };
+  }
+
+  async resumeChatRecovery(chatId, { manual = false, memberIds = null } = {}) {
+    const chat = this._getRawChat(chatId);
+    if (!chat) {
+      const err = new Error(`协作对话不存在: ${chatId}`);
+      err.statusCode = 404;
+      throw err;
+    }
+    if (chat.status === "archived") {
+      return { ok: false, error: "已归档对话不支持断点恢复", resumedCount: 0, chat: this._formatChatForApi(chat) };
+    }
+    const cp = chat.checkpoint;
+    if (!cp || !hasCheckpointWork(cp)) {
+      return { ok: false, error: "当前对话没有可恢复的中断断点", resumedCount: 0, chat: this._formatChatForApi(chat) };
+    }
+
+    const now = Date.now();
+    if (!manual) {
+      const gate = this._evaluateAutoRecoveryGate(chat, { now });
+      if (!gate.allowed) {
+        cp.status = "paused";
+        cp.pauseReason = gate.pauseReason || "自动恢复已暂停";
+        cp.updatedAt = now;
+        cp.lastRecovery = {
+          status: "paused",
+          at: now,
+          resumedCount: 0,
+          reason: cp.reason || "",
+          pauseReason: cp.pauseReason,
+          error: "",
+        };
+        this._emitChatUpdated(chat, { persist: true });
+        return { ok: false, paused: true, error: cp.pauseReason, resumedCount: 0, chat: this._formatChatForApi(chat) };
+      }
+    }
+
+    const requestedSet =
+      Array.isArray(memberIds) && memberIds.length > 0
+        ? new Set(memberIds.map((x) => String(x || "").trim()).filter(Boolean))
+        : null;
+
+    const candidateMemberIds = [];
+    const seen = new Set();
+    for (const m of chat.members || []) {
+      if (!m || m.engine !== "agy") continue;
+      if (requestedSet && !requestedSet.has(m.id)) continue;
+      const hasInFlight = Boolean(cp.inFlight?.[m.id]);
+      const hasQueue = Array.isArray(cp.queues?.[m.id]) && cp.queues[m.id].length > 0;
+      if (!hasInFlight && !hasQueue) continue;
+      const key = this._runtimeKey(chat.id, m.id);
+      if (this._runtimes.get(key)?.busy || this._draining.has(key)) continue;
+      seen.add(m.id);
+      candidateMemberIds.push(m.id);
+    }
+
+    if (candidateMemberIds.length === 0) {
+      return {
+        ok: false,
+        error: "没有可恢复的待续传成员（可能已在运行或目标成员不存在）",
+        resumedCount: 0,
+        chat: this._formatChatForApi(chat),
+      };
+    }
+
+    // Rehydrate running parallel dispatch batch(es) into _activeBatches so fan-in barriers fire normally
+    if (chat.activeDispatch && chat.activeDispatch.status === "running" && chat.activeDispatch.id) {
+      this._activeBatches.set(chat.activeDispatch.id, { chatId: chat.id, batch: chat.activeDispatch });
+    } else if (cp.activeBatch && cp.activeBatch.status === "running" && cp.activeBatch.id) {
+      chat.activeDispatch = cloneActiveBatchForCheckpoint(cp.activeBatch);
+      this._activeBatches.set(chat.activeDispatch.id, { chatId: chat.id, batch: chat.activeDispatch });
+    }
+    if (Array.isArray(cp.activeBatches)) {
+      for (const b of cp.activeBatches) {
+        if (!b || b.status !== "running" || !b.id) continue;
+        if (this._activeBatches.has(b.id)) continue;
+        const cloned = cloneActiveBatchForCheckpoint(b);
+        if (cloned) {
+          this._activeBatches.set(cloned.id, { chatId: chat.id, batch: cloned });
+        }
+      }
+    }
+
+    if (manual) {
+      cp.attempts = 0;
+      for (const mid of candidateMemberIds) {
+        if (cp.inFlight?.[mid]) cp.inFlight[mid].resumeAttempts = 0;
+      }
+    } else {
+      cp.attempts = Number(cp.attempts || 0) + 1;
+    }
+
+    const prevResuming = Array.isArray(cp.resumingMemberIds) ? cp.resumingMemberIds : [];
+    cp.resumingMemberIds = [...new Set([...prevResuming, ...candidateMemberIds])];
+    cp.status = "resuming";
+    cp.pauseReason = "";
+    cp.resumedAt = now;
+    cp.updatedAt = now;
+    cp.lastRecovery = {
+      status: "resuming",
+      at: now,
+      resumedCount: candidateMemberIds.length,
+      reason: cp.reason || "",
+      pauseReason: "",
+      error: "",
+    };
+
+    const labels = candidateMemberIds.map((mid) => {
+      const m = chat.members.find((x) => x.id === mid);
+      return `@${m?.label || mid}`;
+    });
+    const maxAttempts = Number(this._config.maxAutoResumeAttempts ?? DEFAULT_MAX_AUTO_RESUME_ATTEMPTS);
+    this._appendTimeline(chat, {
+      kind: "system",
+      sender: { memberId: "system", role: "system", label: "断点恢复", roleTag: "" },
+      text: manual
+        ? `已手动触发断点续传，正在恢复 ${labels.join("、")} 的中断任务...`
+        : `检测到应用重启前存在未完成任务，正在自动断点续传 ${labels.join("、")}（第 ${cp.attempts}/${maxAttempts} 次）...`,
+      level: "info",
+      meta: {
+        eventType: "collab_recovery_started",
+        manual: Boolean(manual),
+        memberIds: candidateMemberIds,
+        attempts: cp.attempts,
+      },
+    });
+
+    const scheduledPromises = [];
+    for (const mid of candidateMemberIds) {
+      const member = chat.members.find((x) => x.id === mid);
+      if (!member) continue;
+      const inFlightItem = cp.inFlight?.[mid] ? { ...cp.inFlight[mid] } : null;
+      const savedQueue = Array.isArray(cp.queues?.[mid]) ? cp.queues[mid].map((j) => ({ ...j })) : [];
+
+      if (inFlightItem?.conversationId && !member.conversationId) {
+        member.conversationId = inFlightItem.conversationId;
+      }
+
+      // Queue inFlight recovery turn first, followed by saved FIFO queued turns, before starting drain
+      // so checkpoint.queues is never transiently wiped between enqueues.
+      if (inFlightItem) {
+        const nextResumeAttempts = manual ? 0 : Number(inFlightItem.resumeAttempts || 0) + 1;
+        const recoveryPrompt = this._buildRecoveryPrompt(chat, member, inFlightItem, { manual });
+        const p = this._enqueueMemberTurn(chat.id, mid, {
+          triggerPrompt: recoveryPrompt,
+          originalTriggerPrompt: inFlightItem.triggerPrompt,
+          fromLabel: inFlightItem.fromLabel || "系统断点续传",
+          ownerEntryId: inFlightItem.ownerEntryId || "",
+          replyToForAnswer: inFlightItem.replyToForAnswer || null,
+          interrupt: false,
+          clearQueue: false,
+          isAutoHandoff: Boolean(inFlightItem.isAutoHandoff),
+          isVerificationEscalation: Boolean(inFlightItem.isVerificationEscalation),
+          modeOverride: inFlightItem.modeOverride || "",
+          mrContext: inFlightItem.mrContext || null,
+          batchId: inFlightItem.batchId || null,
+          batchTaskId: inFlightItem.batchTaskId || "",
+          batchTaskSummary: inFlightItem.batchTaskSummary || "",
+          isRecoveryTurn: true,
+          resumeAttempts: nextResumeAttempts,
+          recoveryItem: inFlightItem,
+          deferDrain: true,
+        });
+        p.catch((err) => {
+          this.logger.warn?.(`[collab] recovered turn failed for ${chat.id}/${mid}: ${err.message}`);
+        });
+        scheduledPromises.push(p);
+      }
+
+      for (const qItem of savedQueue) {
+        const p = this._enqueueMemberTurn(chat.id, mid, {
+          jobId: qItem.id || "",
+          queuedAt: Number(qItem.queuedAt || 0),
+          triggerPrompt: qItem.triggerPrompt,
+          originalTriggerPrompt: qItem.triggerPrompt,
+          fromLabel: qItem.fromLabel || "我",
+          ownerEntryId: qItem.ownerEntryId || "",
+          replyToForAnswer: qItem.replyToForAnswer || null,
+          interrupt: false,
+          clearQueue: false,
+          isAutoHandoff: Boolean(qItem.isAutoHandoff),
+          isVerificationEscalation: Boolean(qItem.isVerificationEscalation),
+          modeOverride: qItem.modeOverride || "",
+          mrContext: qItem.mrContext || null,
+          batchId: qItem.batchId || null,
+          batchTaskId: qItem.batchTaskId || "",
+          batchTaskSummary: qItem.batchTaskSummary || "",
+          isRecoveryTurn: false,
+          resumeAttempts: 0,
+          deferDrain: true,
+        });
+        p.catch((err) => {
+          this.logger.warn?.(`[collab] recovered queued turn failed for ${chat.id}/${mid}: ${err.message}`);
+        });
+        scheduledPromises.push(p);
+      }
+
+      void this._drainMemberQueue(chat.id, mid);
+    }
+
+    return {
+      ok: true,
+      resumedCount: candidateMemberIds.length,
+      chat: this._formatChatForApi(chat),
+      _promises: scheduledPromises,
+    };
+  }
+
+  async discardChatRecovery(chatId, { reason = "" } = {}) {
+    const chat = this._getRawChat(chatId);
+    if (!chat) {
+      const err = new Error(`协作对话不存在: ${chatId}`);
+      err.statusCode = 404;
+      throw err;
+    }
+
+    const now = Date.now();
+    const cleanReason = String(reason || "").trim().slice(0, 200);
+    const abortReason = cleanReason ? `已丢弃中断断点：${cleanReason}` : "已丢弃中断断点";
+    const cp = chat.checkpoint && typeof chat.checkpoint === "object" ? chat.checkpoint : null;
+
+    // 1. Collect actively resuming members so their in-flight turns & queues are cleanly aborted
+    const resumingTargetIds = [];
+    const seenTargets = new Set();
+    if (cp && cp.status === "resuming") {
+      const candidates =
+        Array.isArray(cp.resumingMemberIds) && cp.resumingMemberIds.length > 0
+          ? cp.resumingMemberIds
+          : [...Object.keys(cp.inFlight || {}), ...Object.keys(cp.queues || {})];
+      for (const mid of candidates) {
+        if (!mid || seenTargets.has(mid)) continue;
+        const m = (chat.members || []).find((x) => x.id === mid && x.engine === "agy");
+        if (!m) continue;
+        seenTargets.add(mid);
+        resumingTargetIds.push(mid);
+      }
+    }
+
+    // 2. Abort associated running activeDispatch & checkpoint batches BEFORE aborting turns so abortMemberTurn
+    //    never triggers _finalizeBatch (which would mark partial_failed or wake moderator).
+    const abortBatchObj = (batchObj) => {
+      if (!batchObj || batchObj.status !== "running") return;
+      batchObj.notifyOnAllDone = false;
+      batchObj.status = "aborted";
+      batchObj.completedAt = now;
+      for (const t of batchObj.tasks || []) {
+        if (t.status === "running") {
+          t.status = "aborted";
+          t.finishedAt = now;
+          t.resultSnippet = cleanReason || "已丢弃中断断点";
+        }
+      }
+      if (batchObj.id) {
+        this._activeBatches.delete(batchObj.id);
+      }
+    };
+    const checkpointBatchIds = new Set();
+    if (cp?.activeBatch?.id) checkpointBatchIds.add(cp.activeBatch.id);
+    for (const b of cp?.activeBatches || []) {
+      if (b?.id) checkpointBatchIds.add(b.id);
+    }
+    for (const item of Object.values(cp?.inFlight || {})) {
+      if (item?.batchId) checkpointBatchIds.add(item.batchId);
+    }
+    for (const q of Object.values(cp?.queues || {})) {
+      if (Array.isArray(q)) {
+        for (const j of q) {
+          if (j?.batchId) checkpointBatchIds.add(j.batchId);
+        }
+      }
+    }
+    if (chat.activeDispatch && chat.activeDispatch.status === "running") {
+      abortBatchObj(chat.activeDispatch);
+    }
+    for (const bid of checkpointBatchIds) {
+      const entry = this._activeBatches.get(bid);
+      if (entry && entry.chatId === chat.id) {
+        abortBatchObj(entry.batch);
+      }
+    }
+
+    // 3. Synchronously clear queues & mark aborted on all resuming targets before any await
+    //    so no queued follow-up task can dequeue while sessions are shutting down.
+    for (const mid of resumingTargetIds) {
+      const key = this._runtimeKey(chatId, mid);
+      const q = this._queues.get(key);
+      if (Array.isArray(q) && q.length > 0) {
+        const dropped = q.splice(0, q.length);
+        for (const j of dropped) {
+          try {
+            j.resolve?.({ aborted: true, cleared: true, discarded: true });
+          } catch {}
+        }
+      }
+      this._queues.delete(key);
+      const rt = this._runtimes.get(key);
+      if (rt) {
+        rt.aborted = true;
+      }
+    }
+
+    // 4. Abort active in-flight sessions for all resuming members
+    for (const mid of resumingTargetIds) {
+      const key = this._runtimeKey(chatId, mid);
+      const rt = this._runtimes.get(key);
+      if (this._sessions.get(key) || rt?.busy || rt?.inTurn) {
+        await this.abortMemberTurn(chatId, mid, abortReason, { clearQueue: true });
+      }
+    }
+
+    const latestChat = this._getRawChat(chatId);
+    if (!latestChat) {
+      return { discarded: true, chat: null };
+    }
+
+    // 5. Clear discarded recovery checkpoint while preserving any unrelated live running turns
+    const preservedLiveInFlight = {};
+    const preservedLiveQueues = {};
+    if (latestChat.checkpoint && typeof latestChat.checkpoint === "object") {
+      for (const [mid, item] of Object.entries(latestChat.checkpoint.inFlight || {})) {
+        if (seenTargets.has(mid)) continue;
+        const rt = this._runtimes.get(this._runtimeKey(chatId, mid));
+        if (item && Number(item.interruptedAt || 0) === 0 && rt?.busy) {
+          preservedLiveInFlight[mid] = item;
+        }
+      }
+      for (const [mid, q] of Object.entries(latestChat.checkpoint.queues || {})) {
+        if (seenTargets.has(mid)) continue;
+        const memQ = this._queues.get(this._runtimeKey(chatId, mid));
+        if (Array.isArray(memQ) && memQ.length > 0 && Array.isArray(q) && q.length > 0) {
+          preservedLiveQueues[mid] = q;
+        }
+      }
+    }
+
+    const hasPreservedLive =
+      Object.keys(preservedLiveInFlight).length > 0 || Object.keys(preservedLiveQueues).length > 0;
+    if (hasPreservedLive) {
+      latestChat.checkpoint = {
+        version: 1,
+        status: "live",
+        reason: "",
+        pauseReason: "",
+        interruptedAt: 0,
+        updatedAt: Date.now(),
+        resumedAt: 0,
+        attempts: 0,
+        inFlight: preservedLiveInFlight,
+        queues: preservedLiveQueues,
+        activeBatch: null,
+        activeBatches: [],
+        resumingMemberIds: [],
+        lastRecovery: null,
+      };
+      this._syncCheckpointActiveBatch(latestChat, latestChat.checkpoint);
+    } else {
+      latestChat.checkpoint = null;
+    }
+
+    for (const m of latestChat.members || []) {
+      if (m.engine === "agy" && (m.status === "interrupted" || seenTargets.has(m.id))) {
+        const rt = this._runtimes.get(this._runtimeKey(chatId, m.id));
+        if (!rt?.busy) m.status = "idle";
+      }
+    }
+
+    this._appendTimeline(latestChat, {
+      kind: "system",
+      sender: { memberId: "system", role: "system", label: "断点恢复", roleTag: "" },
+      text: `已丢弃未完成任务断点${cleanReason ? `（${cleanReason}）` : ""}，相关成员已重置为空闲状态。`,
+      level: "warn",
+      meta: {
+        eventType: "collab_recovery_discarded",
+        reason: cleanReason,
+        abortedMemberIds: resumingTargetIds,
+      },
+    });
+
+    return {
+      discarded: true,
+      chat: this._formatChatForApi(latestChat),
+    };
+  }
+
+  _captureShutdownCheckpointForChat(chat, { now = Date.now(), reason = "应用关闭或重启导致任务中断" } = {}) {
+    if (!chat || chat.status === "archived") return false;
+    const prevCp = chat.checkpoint && typeof chat.checkpoint === "object" ? chat.checkpoint : null;
+    const nextInFlight = {};
+    const nextQueues = {};
+    let hasNewlyInterrupted = false;
+    let hasPreservedPending = false;
+
+    for (const member of chat.members || []) {
+      if (!member || member.engine !== "agy") continue;
+      const key = this._runtimeKey(chat.id, member.id);
+      const rt = this._runtimes.get(key) || null;
+      const session = this._sessions.get(key) || null;
+      const memQueue = this._queues.get(key);
+      const prevInFlight = prevCp?.inFlight?.[member.id] || null;
+      const prevQueue = Array.isArray(prevCp?.queues?.[member.id]) ? prevCp.queues[member.id] : [];
+
+      const latestConvId = String(session?.conversationId || member.conversationId || prevInFlight?.conversationId || "").trim();
+      if (latestConvId && member.conversationId !== latestConvId) {
+        member.conversationId = latestConvId;
+      }
+
+      const isRunning = Boolean(rt?.busy || rt?.inTurn || member.status === "running");
+      if (isRunning) {
+        const liveWorkLog = Array.isArray(rt?.liveWorkLog) && rt.liveWorkLog.length > 0 ? rt.liveWorkLog : [];
+        const livePlanSteps = Array.isArray(rt?.planSteps) && rt.planSteps.length > 0 ? rt.planSteps : prevInFlight?.planSteps || [];
+        nextInFlight[member.id] = {
+          memberId: member.id,
+          memberLabel: member.label,
+          role: member.role,
+          triggerPrompt: String(prevInFlight?.triggerPrompt || member.currentTask || ""),
+          fromLabel: String(prevInFlight?.fromLabel || "我"),
+          ownerEntryId: String(prevInFlight?.ownerEntryId || ""),
+          replyToForAnswer: prevInFlight?.replyToForAnswer || null,
+          isAutoHandoff: Boolean(prevInFlight?.isAutoHandoff),
+          isVerificationEscalation: Boolean(prevInFlight?.isVerificationEscalation),
+          modeOverride: String(prevInFlight?.modeOverride || ""),
+          mrContext: prevInFlight?.mrContext || null,
+          batchId: prevInFlight?.batchId || rt?.activeBatchId || null,
+          batchTaskId: String(prevInFlight?.batchTaskId || rt?.activeTaskId || ""),
+          batchTaskSummary: normalizeCurrentTask(prevInFlight?.batchTaskSummary || member.currentTask),
+          conversationId: latestConvId,
+          startedAt: Number(prevInFlight?.startedAt || rt?.startedAt || now),
+          lastActivity: String(rt?.lastActivity || prevInFlight?.lastActivity || "").slice(0, 240),
+          planSteps: normalizePlanSteps(livePlanSteps),
+          workLogSummary:
+            liveWorkLog.length > 0 ? buildWorkLogSummaryForCheckpoint(liveWorkLog) : String(prevInFlight?.workLogSummary || ""),
+          workLogTail:
+            liveWorkLog.length > 0
+              ? serializeWorkLogTailForCheckpoint(liveWorkLog)
+              : serializeWorkLogTailForCheckpoint(prevInFlight?.workLogTail || []),
+          verifyAttempts: Math.max(0, Number(prevInFlight?.verifyAttempts || 0)),
+          resumeAttempts: Math.max(0, Number(prevInFlight?.resumeAttempts || 0)),
+          interruptedAt: now,
+          interruptedReason: reason,
+        };
+        member.status = "interrupted";
+        hasNewlyInterrupted = true;
+      } else if (prevInFlight && (prevCp?.status === "pending" || prevCp?.status === "paused" || prevCp?.status === "failed")) {
+        nextInFlight[member.id] = {
+          ...prevInFlight,
+          conversationId: latestConvId || prevInFlight.conversationId || "",
+        };
+        member.status = "interrupted";
+        hasPreservedPending = true;
+      }
+
+      if (Array.isArray(memQueue) && memQueue.length > 0) {
+        nextQueues[member.id] = memQueue.map(serializeQueuedJobForCheckpoint).filter(Boolean);
+        if (!isRunning) member.status = "interrupted";
+        hasNewlyInterrupted = true;
+      } else if (
+        prevQueue.length > 0 &&
+        (prevCp?.status === "pending" || prevCp?.status === "paused" || prevCp?.status === "failed")
+      ) {
+        nextQueues[member.id] = prevQueue.map(serializeQueuedJobForCheckpoint).filter(Boolean);
+        member.status = "interrupted";
+        hasPreservedPending = true;
+      }
+    }
+
+    if (!hasNewlyInterrupted) {
+      if (hasPreservedPending) {
+        this._persistChat(chat);
+      }
+      return false;
+    }
+
+    const runningBatches = this._getRunningBatchesForChat(chat);
+    const mergedBatches = new Map();
+    for (const b of prevCp?.activeBatches || []) {
+      if (b?.id && b.status === "running") {
+        mergedBatches.set(b.id, cloneActiveBatchForCheckpoint(b));
+      }
+    }
+    for (const b of runningBatches) {
+      if (b?.id && b.status === "running") {
+        mergedBatches.set(b.id, cloneActiveBatchForCheckpoint(b));
+      }
+    }
+
+    chat.checkpoint = {
+      version: 1,
+      status: "pending",
+      reason,
+      pauseReason: "",
+      interruptedAt: now,
+      updatedAt: now,
+      resumedAt: Number(prevCp?.resumedAt || 0),
+      attempts: Math.max(0, Number(prevCp?.attempts || 0)),
+      inFlight: nextInFlight,
+      queues: nextQueues,
+      activeBatch:
+        chat.activeDispatch?.status === "running"
+          ? cloneActiveBatchForCheckpoint(chat.activeDispatch)
+          : cloneActiveBatchForCheckpoint(prevCp?.activeBatch),
+      activeBatches: [...mergedBatches.values()].filter(Boolean),
+      resumingMemberIds: [],
+      lastRecovery: prevCp?.lastRecovery || null,
+    };
+
+    this._appendTimeline(chat, {
+      kind: "system",
+      sender: { memberId: "system", role: "system", label: "系统", roleTag: "" },
+      text: "应用正在关闭或重启，已保存运行中断点，下次启动后将自动恢复",
+      level: "info",
+      meta: {
+        eventType: "collab_checkpoint_saved",
+        interruptedAt: now,
+        reason,
+        memberIds: Object.keys(nextInFlight),
+        queuedCount: countCheckpointQueued(chat.checkpoint),
+      },
+    });
+    this._persistChat(chat);
+    return true;
+  }
+
+  // MARK: - Permission Governance, Checkpoints, Fork, Compact & Automation
+
+  setPermissionMode(chatId, mode) {
+    const chat = this._getRawChat(chatId);
+    if (!chat) {
+      const err = new Error(`协作对话不存在: ${chatId}`);
+      err.statusCode = 404;
+      throw err;
+    }
+    const cleanMode = String(mode || "").trim().toLowerCase();
+    if (!PERMISSION_MODES.includes(cleanMode)) {
+      const err = new Error(`无效的权限模式: ${mode}（仅支持 readonly | safe_auto | full_auto）`);
+      err.statusCode = 400;
+      throw err;
+    }
+    const previousMode = normalizePermissionMode(chat.permissionMode, "full_auto");
+    chat.permissionMode = cleanMode;
+    chat.updatedAt = Date.now();
+    if (previousMode !== cleanMode) {
+      this._recycleIdleChatSessions(chat);
+    }
+    this._persistChat(chat, { urgent: true });
+    this._emit("permission_mode_changed", { chatId: chat.id, mode: cleanMode, previousMode });
+    const formatted = this._formatChatForApi(chat);
+    this._emit("chat_updated", { chat: formatted });
+    return { ok: true, mode: cleanMode, chat: formatted };
+  }
+
+  getPermissionState(chatId) {
+    const chat = this._getRawChat(chatId);
+    if (!chat) {
+      const err = new Error(`协作对话不存在: ${chatId}`);
+      err.statusCode = 404;
+      throw err;
+    }
+    const mode = normalizePermissionMode(chat.permissionMode, "full_auto");
+    const pending = this.permissionGuard ? this.permissionGuard.listPending(chat.id) : [];
+    const rules = this.permissionGuard
+      ? this.permissionGuard.getSessionRules(chat.id)
+      : { allowRules: [], denyRules: [] };
+    return {
+      mode,
+      pending,
+      sessionAllowRules: rules.allowRules || [],
+      sessionDenyRules: rules.denyRules || [],
+    };
+  }
+
+  decidePermission(chatId, reqId, { decision = "deny", rememberRule = null } = {}) {
+    const chat = this._getRawChat(chatId);
+    if (!chat) {
+      const err = new Error(`协作对话不存在: ${chatId}`);
+      err.statusCode = 404;
+      throw err;
+    }
+    if (!this.permissionGuard) {
+      const err = new Error("权限审批守卫未启用");
+      err.statusCode = 503;
+      throw err;
+    }
+    this._lastGuardDecidedReqId = "";
+    const resolved = this.permissionGuard.decideApproval(chat.id, reqId, {
+      decision,
+      rememberRule,
+    });
+    const formatted = this._formatChatForApi(chat);
+    if (this._lastGuardDecidedReqId !== String(reqId || "")) {
+      this._emit("permission_decided", {
+        chatId: chat.id,
+        reqId: String(reqId || ""),
+        decision: resolved.decision,
+        allowed: resolved.allowed,
+        result: resolved,
+      });
+      this._emit("chat_updated", { chat: formatted });
+    }
+    return { ok: true, resolved, chat: formatted };
+  }
+
+  listCheckpoints(chatId) {
+    const chat = this._getRawChat(chatId);
+    if (!chat) {
+      const err = new Error(`协作对话不存在: ${chatId}`);
+      err.statusCode = 404;
+      throw err;
+    }
+    if (!this.checkpointManager) return Array.isArray(chat.checkpoints) ? [...chat.checkpoints] : [];
+    return this.checkpointManager.listCheckpoints(chat.id);
+  }
+
+  async rewindChat(chatId, opts = {}) {
+    const chat = this._getRawChat(chatId);
+    if (!chat) {
+      const err = new Error(`协作对话不存在: ${chatId}`);
+      err.statusCode = 404;
+      throw err;
+    }
+    const rawScope = String(opts?.scope || opts?.mode || "both").trim().toLowerCase();
+    const cleanScope = rawScope === "conversation" ? "chat" : rawScope;
+    if (!["code", "chat", "both"].includes(cleanScope)) {
+      const err = new Error(`无效的回滚范围 scope: ${opts?.scope || opts?.mode}（仅支持 code | chat | both）`);
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const cleanCpId = String(opts?.checkpointId || "").trim();
+    const cleanMsgId = String(opts?.messageId || "").trim();
+
+    let cp = null;
+    if (cleanScope === "code" || cleanScope === "both") {
+      if (!cleanCpId) {
+        const err = new Error("缺少 checkpointId 参数");
+        err.statusCode = 400;
+        throw err;
+      }
+      if (!this.checkpointManager) {
+        const err = new Error("快照管理器不可用");
+        err.statusCode = 503;
+        throw err;
+      }
+      cp = this.checkpointManager.getCheckpoint(chat.id, cleanCpId);
+      if (!cp) {
+        const err = new Error(`快照不存在: ${cleanCpId}`);
+        err.statusCode = 404;
+        throw err;
+      }
+    } else {
+      if (!cleanCpId && !cleanMsgId) {
+        const err = new Error("缺少 checkpointId 或 messageId 参数");
+        err.statusCode = 400;
+        throw err;
+      }
+      if (cleanCpId) {
+        if (!this.checkpointManager) {
+          const err = new Error("快照管理器不可用");
+          err.statusCode = 503;
+          throw err;
+        }
+        cp = this.checkpointManager.getCheckpoint(chat.id, cleanCpId);
+        if (!cp) {
+          const err = new Error(`快照不存在: ${cleanCpId}`);
+          err.statusCode = 404;
+          throw err;
+        }
+      }
+    }
+
+    const initialTimeline = Array.isArray(chat.timeline) ? chat.timeline : [];
+    if (cleanScope === "chat" && !cp && cleanMsgId) {
+      const hasTargetMsg = initialTimeline.some((m) => m && m.id === cleanMsgId);
+      if (!hasTargetMsg) {
+        const err = new Error(`消息不存在: ${cleanMsgId}`);
+        err.statusCode = 404;
+        throw err;
+      }
+    }
+
+    const targetDesc = cp ? `快照 ${cp.id}` : `消息 ${cleanMsgId}`;
+
+    // Abort any running turns in this chat before modifying files or timeline
+    for (const m of chat.members || []) {
+      if (m.engine !== "agy") continue;
+      const key = this._runtimeKey(chat.id, m.id);
+      if (this._runtimes.get(key)?.busy || this._runtimes.get(key)?.inTurn || (this._queues.get(key)?.length || 0) > 0) {
+        await this.abortMemberTurn(chat.id, m.id, `回滚至${targetDesc}`, { clearQueue: true }).catch(() => {});
+      }
+    }
+
+    let backupCheckpoint = null;
+    if (cleanScope === "code" || cleanScope === "both") {
+      const rewindRes = await this.checkpointManager.rewindCode(chat.id, cleanCpId);
+      backupCheckpoint = rewindRes.backupCheckpoint || null;
+      const latestCps = this.checkpointManager.listCheckpoints(chat.id);
+      chat.checkpoints = latestCps.slice(0, 50).map((item) => ({
+        id: item.id,
+        memberId: item.memberId,
+        memberLabel: item.memberLabel,
+        messageId: item.messageId,
+        summary: item.summary,
+        branch: item.branch,
+        changedFilesCount: item.changedFilesCount,
+        canRewind: item.canRewind,
+        kind: item.kind,
+        createdAt: item.createdAt,
+      }));
+    }
+
+    let truncatedCount = 0;
+    if (cleanScope === "chat" || cleanScope === "both") {
+      const timeline = Array.isArray(chat.timeline) ? chat.timeline : [];
+      let cutLen = timeline.length;
+      let foundCut = false;
+      let cutoffTs = Number(cp?.createdAt || 0);
+      const targetMsgId = cleanMsgId || String(cp?.messageId || "").trim();
+
+      if (targetMsgId) {
+        const msgIdx = timeline.findIndex((m) => m && m.id === targetMsgId);
+        if (msgIdx >= 0) {
+          cutLen = msgIdx + 1;
+          foundCut = true;
+          if (!cutoffTs && timeline[msgIdx]?.ts) {
+            cutoffTs = Number(timeline[msgIdx].ts);
+          }
+        }
+      }
+      if (!foundCut && cp) {
+        const linkedIdx = timeline.findIndex((m) => m && m.checkpointId === cp.id);
+        if (linkedIdx >= 0) {
+          cutLen = linkedIdx;
+        } else if (cp.createdAt) {
+          const byTs = timeline.filter((m) => Number(m?.ts || 0) <= Number(cp.createdAt));
+          cutLen = byTs.length;
+        }
+      }
+
+      truncatedCount = Math.max(0, timeline.length - cutLen);
+      chat.timeline = timeline.slice(0, cutLen);
+      const newLastMsgId = chat.timeline[chat.timeline.length - 1]?.id || "";
+      chat.checkpoint = null;
+      if (cutoffTs > 0) {
+        chat.pendingQuestions = (chat.pendingQuestions || []).filter(
+          (q) => Number(q?.createdAt || 0) <= cutoffTs,
+        );
+      }
+
+      for (const m of chat.members || []) {
+        if (m.engine !== "agy") continue;
+        const key = this._runtimeKey(chat.id, m.id);
+        const s = this._sessions.get(key);
+        if (s) {
+          this._sessions.delete(key);
+          await s.closeAndWait({ immediate: true }).catch(() => {});
+        }
+        this._primed.delete(key);
+        m.conversationId = "";
+        m.lastSeenMsgId = newLastMsgId;
+        m.status = "idle";
+        const rt = this._runtimes.get(key);
+        if (rt) {
+          rt.planSteps = [];
+          rt.progress = null;
+          rt.verification = null;
+          rt.liveUsage = null;
+        }
+      }
+    }
+
+    const backupCheckpointId = backupCheckpoint?.id || "";
+    const scopeLabel = cleanScope === "code" ? "仅工作区代码" : cleanScope === "chat" ? "仅对话历史" : "代码与对话历史";
+    this._appendTimeline(chat, {
+      kind: "system",
+      sender: { memberId: "system", role: "system", label: "快照回滚", roleTag: "" },
+      text: `已执行回滚（${scopeLabel}）至${targetDesc}${backupCheckpointId ? `（回滚前已自动创建安全备份 ${backupCheckpointId}）` : ""}`,
+      meta: {
+        eventType: "chat_rewound",
+        ...(cp ? { checkpointId: cp.id } : {}),
+        ...(cleanMsgId ? { messageId: cleanMsgId } : cp?.messageId ? { messageId: cp.messageId } : {}),
+        scope: cleanScope,
+        ...(backupCheckpointId ? { backupCheckpointId } : {}),
+      },
+    });
+    const formatted = this._formatChatForApi(chat);
+    this._emit("chat_rewound", {
+      chatId: chat.id,
+      scope: cleanScope,
+      checkpoint: cp,
+      backupCheckpoint,
+      backupCheckpointId,
+      chat: formatted,
+    });
+    return {
+      ok: true,
+      scope: cleanScope,
+      checkpoint: cp,
+      backupCheckpoint,
+      backupCheckpointId,
+      truncatedCount,
+      chat: formatted,
+    };
+  }
+
+  forkChat(chatId, opts = {}) {
+    const sourceChat = this._getRawChat(chatId);
+    if (!sourceChat) {
+      const err = new Error(`协作对话不存在: ${chatId}`);
+      err.statusCode = 404;
+      throw err;
+    }
+
+    const messageId = String(opts?.messageId || opts?.upToMessageId || "").trim();
+    const title = String(opts?.title || opts?.newTitle || "").trim();
+    const forkData = buildForkChatData(sourceChat, { messageId, title });
+    const now = Date.now();
+    const newChatId = this._nextId("chat");
+    const existingDomains = this._collectActivePreviewDomains();
+    const previewDomain = buildDefaultPreviewDomain(
+      { id: newChatId, title: forkData.title },
+      { domainSuffix: this._config.previewDomainSuffix, existingDomains },
+    );
+
+    const forkedMembers = (forkData.members || []).map((m) => ({
+      ...m,
+      provider: m.engine === "agy" ? normalizeProviderId(m.provider) : String(m.provider || ""),
+      lastUsage: null,
+      cumulativeUsage: null,
+      compactedSummary: "",
+      conversationId: "",
+      status: "idle",
+    }));
+    if (!forkedMembers.some((m) => m.role === "moderator")) {
+      forkedMembers.unshift(this._createModeratorMember());
+    }
+
+    const forkedChat = {
+      id: newChatId,
+      title: forkData.title,
+      status: "active",
+      pinned: false,
+      pinnedAt: 0,
+      workspaceId: String(forkData.workspaceId || ""),
+      defaultCwd: String(forkData.defaultCwd || ""),
+      permissionMode: normalizePermissionMode(forkData.permissionMode || sourceChat.permissionMode, "full_auto"),
+      previewDomain,
+      worktree: null,
+      linkedSession: null,
+      scaling: normalizeScalingOverride(forkData.scaling),
+      activeDispatch: null,
+      checkpoint: null,
+      checkpoints: [],
+      unreadCount: 0,
+      createdAt: now,
+      updatedAt: now,
+      members: forkedMembers,
+      timeline: Array.isArray(forkData.timeline) ? forkData.timeline : [],
+      resources: Array.isArray(forkData.resources) ? forkData.resources : [],
+      pendingQuestions: [],
+      questionHistory: [],
+      injectedMemories: [],
+      forkedFrom: forkData.forkedFrom,
+    };
+
+    this.state.chats.unshift(forkedChat);
+    this.state.chats.sort(compareChatsDesc);
+    this._chatById.set(forkedChat.id, forkedChat);
+
+    this._appendTimeline(forkedChat, {
+      kind: "system",
+      sender: { memberId: "system", role: "system", label: "会话分叉", roleTag: "" },
+      text: `已从对话「${sourceChat.title}」分叉创建新对话（保留 ${forkData.forkedFrom?.messageCount || forkedChat.timeline.length} 条历史消息，所有成员上下文将独立延续）`,
+      meta: {
+        eventType: "chat_forked",
+        forkedFrom: forkData.forkedFrom,
+      },
+    });
+
+    const formatted = this._formatChatForApi(forkedChat);
+    this._emit("chat_forked", { sourceChatId: sourceChat.id, chat: formatted });
+    return { ok: true, chat: formatted };
+  }
+
+  async compactMemberContext(chatId, { memberId = "" } = {}) {
+    const chat = this._getRawChat(chatId);
+    if (!chat) {
+      const err = new Error(`协作对话不存在: ${chatId}`);
+      err.statusCode = 404;
+      throw err;
+    }
+    const cleanMemberId = String(memberId || "").trim();
+    const member = cleanMemberId
+      ? chat.members.find((m) => m.id === cleanMemberId)
+      : chat.members.find((m) => m.role === "moderator") || chat.members.find((m) => m.engine === "agy");
+    if (!member) {
+      const err = new Error(`成员不存在: ${cleanMemberId || "moderator"}`);
+      err.statusCode = 404;
+      throw err;
+    }
+    if (member.engine !== "agy") {
+      const err = new Error("仅支持压缩 AI 角色成员上下文");
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const key = this._runtimeKey(chat.id, member.id);
+    if (this._runtimes.get(key)?.busy || this._runtimes.get(key)?.inTurn) {
+      await this.abortMemberTurn(chat.id, member.id, "执行上下文压缩 (/compact)", { clearQueue: false }).catch(() => {});
+    }
+
+    const compactPrompt = buildCompactPrompt(chat, member);
+    const memberProvider = normalizeProviderId(member.provider);
+    const effectiveCwd = this.getEffectiveCwd(chat, member);
+    const effectiveModel = this.getEffectiveModel(member, chat);
+
+    let summary = "";
+    try {
+      if (memberProvider !== DEFAULT_PROVIDER_ID) {
+        const res = await this.providerRegistry.run({
+          provider: memberProvider,
+          prompt: compactPrompt,
+          cwd: effectiveCwd,
+          model: effectiveModel,
+          effort: member.effort || "",
+          permissionMode: "readonly",
+          resumeId: String(member.conversationId || "").trim(),
+          env: this._buildMemberEnv(chat, member),
+          timeoutMs: Math.min(120_000, this._config.turnTimeoutMs || 120_000),
+        });
+        summary = String(res?.response ?? res?.text ?? "").trim();
+      } else {
+        const session = this._ensureMemberSession(chat, member);
+        const res = await session.sendTurn(compactPrompt, Math.min(120_000, this._config.turnTimeoutMs || 120_000), {
+          idleTimeoutMs: Math.min(120_000, this._config.idleTimeoutMs || 120_000),
+        });
+        summary = String(res?.response ?? res?.text ?? "").trim();
+      }
+    } catch (err) {
+      this.logger.warn?.(`[collab] compactMemberContext model turn failed (${chat.id}/${member.label}): ${err.message}`);
+    }
+
+    if (!summary) {
+      // Deterministic extractive fallback when live model summary is unavailable
+      summary = compactPrompt.slice(0, 1800);
+    }
+
+    // Close warm process and reset conversationId + cumulativeUsage cleanly
+    const activeSession = this._sessions.get(key);
+    if (activeSession) {
+      this._sessions.delete(key);
+      await activeSession.closeAndWait({ immediate: true }).catch(() => {});
+    }
+    const pAbort = this._providerAborts.get(key);
+    if (pAbort) {
+      this._providerAborts.delete(key);
+      try {
+        pAbort.abort("上下文已压缩");
+      } catch {}
+    }
+    this._primed.delete(key);
+    member.conversationId = "";
+    member.lastUsage = null;
+    member.cumulativeUsage = null;
+    member.compactedSummary = summary;
+    member.status = "idle";
+    const rt = this._runtimes.get(key);
+    if (rt) {
+      rt.liveUsage = null;
+      rt.planSteps = [];
+      rt.progress = null;
+    }
+
+    this._appendTimeline(chat, {
+      kind: "system",
+      sender: { memberId: "system", role: "system", label: "上下文压缩", roleTag: "" },
+      text: `已为「${member.label}」执行上下文压缩（/compact）并重置会话窗口。\n\n${summary}`,
+      meta: {
+        eventType: "context_compacted",
+        memberId: member.id,
+        memberLabel: member.label,
+      },
+    });
+
+    return {
+      ok: true,
+      memberId: member.id,
+      summary,
+      chat: this._formatChatForApi(chat),
+    };
+  }
+
+  async runAutomationTask(automation = {}) {
+    const task = automation && typeof automation === "object" ? automation : {};
+    const prompt = String(task.prompt || "").trim();
+    if (!prompt) {
+      return { ok: false, chatId: "", summary: "", error: "定时任务缺少执行提示词 (prompt)" };
+    }
+
+    const rawName = String(task.name || "定时巡检").trim();
+    const title = rawName.startsWith("[定时任务]") ? rawName : `[定时任务] ${rawName}`;
+    const initialRoles = [];
+    if (task.isolateWorktree) {
+      initialRoles.push({
+        role: "dev",
+        isolateWorktree: true,
+        model: String(task.model || "").trim(),
+        effort: String(task.effort || "").trim(),
+        cwd: String(task.cwd || "").trim(),
+        ...(task.provider ? { provider: task.provider } : {}),
+      });
+    }
+
+    let created;
+    try {
+      created = this.createChat({
+        title,
+        workspaceId: String(task.workspaceId || "").trim(),
+        defaultCwd: String(task.cwd || "").trim(),
+        moderatorModel: String(task.model || "").trim(),
+        moderatorEffort: String(task.effort || "").trim(),
+        moderatorProvider: String(task.provider || "").trim(),
+        permissionMode: String(task.permissionMode || "").trim(),
+        initialRoles,
+        automationMeta: {
+          taskId: String(task.id || "").trim(),
+          taskName: rawName,
+          triggeredAt: Date.now(),
+          isolateWorktree: Boolean(task.isolateWorktree),
+          sendToExternalSessionId: resolveAutomationNotifySessionId(task),
+        },
+      });
+    } catch (err) {
+      return { ok: false, chatId: "", summary: "", error: err?.message || "创建定时任务对话失败" };
+    }
+
+    const chatId = created.id;
+    const targetRole = String(task.targetRole || "").trim();
+    const promptToSend = targetRole === "dev" && task.isolateWorktree ? `@研发 ${prompt}` : prompt;
+
+    try {
+      await this.sendOwnerMessage(chatId, promptToSend);
+
+      // Wait for any follow-up handoffs triggered during the automation run to finish cleanly
+      const waitBudgetMs = Math.max(5_000, Number(task.waitTimeoutMs || 15 * 60 * 1000));
+      const deadline = Date.now() + waitBudgetMs;
+      while (!this._stopping && !this._stopped && Date.now() < deadline) {
+        const rawChat = this._getRawChat(chatId);
+        if (!rawChat) break;
+        const stillBusy = (rawChat.members || []).some((m) => {
+          if (m.engine !== "agy") return false;
+          const k = this._runtimeKey(chatId, m.id);
+          return Boolean(
+            this._runtimes.get(k)?.busy ||
+              this._runtimes.get(k)?.inTurn ||
+              (this._queues.get(k)?.length || 0) > 0,
+          );
+        });
+        if (!stillBusy) break;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+
+      const rawChat = this._getRawChat(chatId);
+      const timeline = Array.isArray(rawChat?.timeline) ? rawChat.timeline : [];
+      const memberMsgs = timeline.filter((m) => m && m.kind === "member" && String(m.text || "").trim());
+      const lastMemberMsg = memberMsgs[memberMsgs.length - 1] || null;
+      const errMsgs = timeline.filter((m) => m && m.kind === "system" && m.level === "error");
+      const lastErrMsg = errMsgs[errMsgs.length - 1] || null;
+
+      if (!lastMemberMsg && lastErrMsg) {
+        return {
+          ok: false,
+          chatId,
+          summary: "",
+          error: String(lastErrMsg.text || "定时任务执行异常").trim(),
+        };
+      }
+
+      const summary = String(lastMemberMsg?.text || "定时任务已完成").trim();
+      const targetExternalSession = resolveAutomationNotifySessionId(task);
+      if (targetExternalSession) {
+        const plainText = stripMarkdownForPlainText(`[定时任务] ${rawName}\n${summary}`);
+        try {
+          if (typeof this.deps.externalSender === "function") {
+            await this.deps.externalSender(targetExternalSession, plainText, {
+              chatId,
+              automation: task,
+            });
+          } else if (this.deps.bridge?.sendDirectMessage) {
+            await this.sendResultToExternalSession(chatId, {
+              sessionId: targetExternalSession,
+              text: plainText,
+              authorLabel: "定时任务",
+            });
+          }
+        } catch (extErr) {
+          this.logger.warn?.(`[collab] automation external notification failed (${chatId}): ${extErr.message}`);
+        }
+      }
+
+      return { ok: true, chatId, summary, error: "" };
+    } catch (err) {
+      return {
+        ok: false,
+        chatId,
+        summary: "",
+        error: err?.message || String(err),
+      };
+    }
+  }
+
+  // MARK: - Shutdown
+
+  async stop() {
+    if (this._stopping || this._stopped) {
+      this._stopped = true;
+      return;
+    }
+    this._stopping = true;
+    if (this._recoveryTimer) {
+      clearTimeout(this._recoveryTimer);
+      this._recoveryTimer = null;
+    }
+    if (this._zombieTimer) {
+      clearInterval(this._zombieTimer);
+      this._zombieTimer = null;
+    }
+    if (this._offGateway) {
+      this._offGateway();
+      this._offGateway = null;
+    }
+
+    const now = Date.now();
+    const stopReason = "应用关闭或重启导致任务中断";
+    for (const chat of this.state.chats || []) {
+      if (!chat || chat.status === "archived") continue;
+      this._captureShutdownCheckpointForChat(chat, { now, reason: stopReason });
+    }
+    // Synchronously flush any pending coalesced async chat/index writes before exit
+    try {
+      this.chatStore.flushSync();
+    } catch (err) {
+      this.logger.warn?.(`[collab] flushSync on stop failed: ${err.message}`);
+    }
+    try {
+      this.deps.memoryStore?.flush?.();
+    } catch (err) {
+      this.logger.warn?.(`[collab] memoryStore flush on stop failed: ${err.message}`);
+    }
+
+    this._stopped = true;
+
+    for (const q of this._queues.values()) {
+      if (Array.isArray(q) && q.length > 0) {
+        const dropped = q.splice(0, q.length);
+        for (const j of dropped) {
+          try {
+            j.resolve?.({ interruptedForRestart: true });
+          } catch {}
+        }
+      }
+    }
+    this._queues.clear();
+
+    const closes = [];
+    for (const s of this._sessions.values()) {
+      closes.push(s.closeAndWait({ immediate: true }).catch(() => {}));
+    }
+    this._sessions.clear();
+    for (const ctrl of this._providerAborts.values()) {
+      try {
+        ctrl.abort("服务关闭");
+      } catch {}
+    }
+    this._providerAborts.clear();
+    try {
+      this.permissionGuard?.dispose?.();
+    } catch {}
+    if (this.deps.resourceManager?.stopAll) {
+      closes.push(this.deps.resourceManager.stopAll().catch(() => {}));
+    }
+    await Promise.allSettled(closes);
+  }
+}

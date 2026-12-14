@@ -1,0 +1,41 @@
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+
+# Dependencies & build artifacts
+node_modules/
+dist/
+build-meta.json
+macos/*.app/
+*.dmg
+*.pkg
+
+# Runtime state, logs & local configs
+.dev-runtime/
+.worktrees/
+state/
+config.json
+config.local.json
+*.log
+
+# Private & local plugins (never commit to public repository)
+local-plugins/
+plugins-private/
+
+# Internal SDK artifacts & native dumps
+*_sdk/
+*.ins
+
+# Secrets, keys & environment files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.cer

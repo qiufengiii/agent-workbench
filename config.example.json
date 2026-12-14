@@ -1,0 +1,169 @@
+{
+  "allowedSessions": [],
+  "allowAllSessions": false,
+  "allowSelfChat": false,
+  "ignoreBotSenders": true,
+  "triggerOnMentionAll": false,
+  "humanMessageGuard": {
+    "enabled": true,
+    "allowReplyToHumanSessions": [],
+    "dmCooldownMinutes": 15,
+    "groupCooldownMinutes": 5
+  },
+  "topicFilter": {
+    "enabled": false,
+    "allowActiveThreadFollowup": true,
+    "followupWindowMinutes": 10,
+    "patterns": [
+      "\\bpr\\b",
+      "pull[\\s_-]?requests?",
+      "merge[\\s_-]?requests?",
+      "code[\\s_-]?review",
+      "\\bcr\\b",
+      "approve|lgtm|pipeline"
+    ]
+  },
+  "pinnedGroupTriage": {
+    "enabled": true,
+    "includeDm": true,
+    "model": "",
+    "timeout": "20s",
+    "processTimeoutMs": 30000,
+    "contextMessages": 6,
+    "fallbackToTopicFilter": true,
+    "criteria": ""
+  },
+  "botMessageTriage": {
+    "enabled": true,
+    "includeGroup": true,
+    "includeDm": true,
+    "model": "",
+    "timeout": "20s",
+    "processTimeoutMs": 30000,
+    "contextMessages": 6,
+    "autoReplyOnComplete": false,
+    "notifyMacOs": true,
+    "criteria": ""
+  },
+  "ignoreOlderThanMs": 15000,
+  "dryRun": false,
+  "verbose": true,
+  "dumpRawPath": "",
+  "stateFile": "state/sessions.json",
+  "account": {
+    "myUserId": "",
+    "myUserName": "",
+    "myDisplayName": ""
+  },
+  "plugins": {
+    "enabled": [],
+    "disabled": [],
+    "dirs": []
+  },
+  "webhookChannel": {
+    "enabled": false,
+    "path": "/api/plugins/channel-webhook/inbound",
+    "secret": "",
+    "callbackUrl": ""
+  },
+  "codeReview": {
+    "enabled": true,
+    "defaultProvider": "review-github"
+  },
+  "agent": {
+    "provider": "agy",
+    "agyBin": "agy",
+    "cwd": ".",
+    "model": "claude-sonnet-4-5",
+    "mode": "",
+    "project": "",
+    "disableSlashCommands": false,
+    "printTimeout": "0s",
+    "processTimeoutMs": 0,
+    "idleTimeoutMs": 600000,
+    "maxConcurrency": 3,
+    "useWarmPool": true,
+    "maxWarmSessions": 4,
+    "warmIdleTtlMinutes": 15,
+    "enableStandby": true,
+    "includeRawJsonInPrompt": false,
+    "extraArgs": [],
+    "systemPrompt": "You are a local engineering assistant connected to Agent Workbench. Respond clearly and concisely to the current request. If no reply is needed, output only [NO_REPLY]."
+  },
+  "conversationRouting": {
+    "mode": "auto",
+    "idleTimeoutMinutes": 60,
+    "maxCandidates": 5,
+    "maxTrackedConversations": 8,
+    "maxTurnsPerConversation": 12,
+    "fastHeuristic": false,
+    "followupWindowSeconds": 300,
+    "quickContinueSeconds": 0,
+    "routerModel": "claude-sonnet-4-5",
+    "routerTimeout": "30s",
+    "routerProcessTimeoutMs": 45000,
+    "fallbackAction": "new",
+    "cleanupRouterConversations": true
+  },
+  "reply": {
+    "transport": "auto",
+    "markdown": false,
+    "quoteInGroup": true,
+    "quoteInDm": false,
+    "maxChars": 3500,
+    "replyOnError": false
+  },
+  "collab": {
+    "moderatorModel": "",
+    "roleModel": "",
+    "defaultCwd": "",
+    "dynamicScalingEnabled": true,
+    "maxDevInstances": 4,
+    "maxQaInstances": 3,
+    "maxTotalDynamicMembers": 8,
+    "autoResumeOnStartup": true,
+    "recoveryStartupDelayMs": 1500,
+    "maxAutoResumeAttempts": 2,
+    "recoveryMaxAgeMs": 86400000
+  },
+  "preview": {
+    "domainSuffix": "localhost",
+    "usePortless": true,
+    "repoCommands": {}
+  },
+  "memory": {
+    "enabled": true,
+    "storageDir": "state/memories",
+    "activationMode": "auto_high_confidence",
+    "autoApproveConfidence": 0.85,
+    "minCandidateConfidence": 0.65,
+    "distillModel": "claude-sonnet-4-5",
+    "distillTimeout": "60s",
+    "distillProcessTimeoutMs": 75000,
+    "autoDistillOnArchive": true,
+    "autoDistillOnMrMerged": true,
+    "autoDistillOnBatchDone": true,
+    "autoDistillOnIdleMinutes": 0,
+    "minDeltaMessages": 6,
+    "maxInjectedMemories": 5,
+    "maxInjectedWorkflowIndex": 6,
+    "maxInjectedChars": 2400,
+    "injectIntoAutoReply": false,
+    "autoReplyMaxChars": 1000
+  },
+  "remoteAccess": {
+    "enabled": false,
+    "host": "127.0.0.1",
+    "tunnelPort": 18767,
+    "publicBaseUrl": "",
+    "allowLoopbackBypass": true,
+    "passwordHash": "",
+    "sessionTtlDays": 7,
+    "tls": {
+      "enabled": false,
+      "port": 18768,
+      "certPath": "",
+      "keyPath": ""
+    }
+  }
+}

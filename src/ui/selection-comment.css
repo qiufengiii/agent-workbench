@@ -1,0 +1,550 @@
+/* ==========================================================================
+   Agent Workbench — Selection Comment Floating Popover & Composer Strip
+   Calm Monochrome aesthetic (Linear / Antigravity / T3 Code) · Light & Dark
+   ========================================================================== */
+
+@keyframes scPopIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes scItemAdded {
+  from {
+    background: rgba(24, 24, 27, 0.095);
+  }
+  to {
+    background: var(--surface-subtle);
+  }
+}
+
+@keyframes scItemAddedDark {
+  from {
+    background: rgba(255, 255, 255, 0.11);
+  }
+  to {
+    background: var(--surface-raised);
+  }
+}
+
+/* ==================== Floating Selection Popover ==================== */
+
+.sc-popover {
+  position: fixed;
+  z-index: 175;
+  color: var(--text);
+  font-family: var(--font-sans);
+  animation: scPopIn 120ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.sc-popover.hidden {
+  display: none !important;
+}
+
+/* Compact Action Bar */
+
+.sc-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 10px;
+  border: 1px solid rgba(24, 24, 27, 0.09);
+  background: var(--surface);
+  box-shadow: 0 6px 20px -4px rgba(15, 23, 42, 0.11), 0 1px 3px rgba(15, 23, 42, 0.05);
+}
+
+html.dark .sc-bar {
+  border-color: rgba(255, 255, 255, 0.095);
+  background: #1a1a20;
+  box-shadow: 0 10px 28px -6px rgba(0, 0, 0, 0.62), 0 2px 6px rgba(0, 0, 0, 0.36);
+}
+
+.sc-bar-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 9px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12.2px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.sc-bar-btn:hover {
+  background: var(--topbar-hover);
+  color: var(--text);
+}
+
+.sc-bar-btn-primary {
+  color: var(--text);
+  font-weight: 540;
+}
+
+.sc-bar-btn svg {
+  flex-shrink: 0;
+  opacity: 0.78;
+}
+
+.sc-bar-btn:hover svg {
+  opacity: 1;
+}
+
+.sc-bar-sep {
+  width: 1px;
+  height: 14px;
+  background: rgba(24, 24, 27, 0.08);
+  flex-shrink: 0;
+}
+
+html.dark .sc-bar-sep {
+  background: rgba(255, 255, 255, 0.09);
+}
+
+/* Expanded Comment Input Popover Card */
+
+.sc-pop-card {
+  width: min(360px, calc(100vw - 24px));
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 10px 9px;
+  border-radius: 12px;
+  border: 1px solid rgba(24, 24, 27, 0.09);
+  background: var(--surface);
+  box-shadow: 0 10px 28px -6px rgba(15, 23, 42, 0.13), 0 2px 6px rgba(15, 23, 42, 0.05);
+}
+
+html.dark .sc-pop-card {
+  border-color: rgba(255, 255, 255, 0.095);
+  background: #17171c;
+  box-shadow: 0 14px 36px -6px rgba(0, 0, 0, 0.68), 0 2px 8px rgba(0, 0, 0, 0.42);
+}
+
+.sc-pop-quote-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: var(--surface-subtle);
+  color: var(--text-muted);
+  font-size: 11.6px;
+  line-height: 1.35;
+}
+
+html.dark .sc-pop-quote-row {
+  background: var(--surface-raised);
+}
+
+.sc-pop-quote-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  opacity: 0.65;
+}
+
+.sc-pop-quote-text {
+  min-width: 0;
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-secondary);
+}
+
+.sc-pop-author {
+  flex-shrink: 0;
+  max-width: 88px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 10.8px;
+  color: var(--text-muted);
+}
+
+.sc-pop-textarea {
+  width: 100%;
+  min-height: 54px;
+  max-height: 120px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid rgba(24, 24, 27, 0.08);
+  background: var(--canvas);
+  color: var(--text);
+  font: inherit;
+  font-size: 12.8px;
+  line-height: 1.48;
+  resize: none;
+  outline: none;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.sc-pop-textarea::placeholder {
+  color: var(--text-muted);
+  opacity: 0.78;
+}
+
+.sc-pop-textarea:focus {
+  border-color: rgba(24, 24, 27, 0.18);
+}
+
+html.dark .sc-pop-textarea {
+  border-color: rgba(255, 255, 255, 0.085);
+  background: #121216;
+}
+
+html.dark .sc-pop-textarea:focus {
+  border-color: rgba(255, 255, 255, 0.2);
+}
+
+.sc-pop-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  padding-top: 1px;
+}
+
+.sc-btn-text {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 27px;
+  padding: 0 9px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12.2px;
+  font-weight: 480;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.sc-btn-text:hover {
+  background: var(--topbar-hover);
+  color: var(--text);
+}
+
+.sc-btn-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 27px;
+  padding: 0 11px;
+  border: none;
+  border-radius: 7px;
+  background: var(--ink);
+  color: var(--ink-inverse);
+  font: inherit;
+  font-size: 12.2px;
+  font-weight: 540;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: opacity 0.12s ease;
+}
+
+.sc-btn-primary:hover:not(:disabled) {
+  opacity: 0.88;
+}
+
+.sc-btn-primary:disabled {
+  opacity: 0.28;
+  cursor: not-allowed;
+}
+
+/* ==================== Composer Inline Editable Comments Strip ==================== */
+
+.sc-composer-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px 2px;
+  max-height: 196px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.sc-composer-strip.hidden,
+.sc-composer-strip:empty {
+  display: none !important;
+}
+
+.sc-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: none;
+  background: var(--surface-subtle);
+  color: var(--text);
+  transition: background 0.12s ease;
+}
+
+html.dark .sc-item {
+  background: var(--surface-raised);
+}
+
+.sc-item:hover {
+  background: rgba(24, 24, 27, 0.062);
+}
+
+html.dark .sc-item:hover {
+  background: rgba(255, 255, 255, 0.068);
+}
+
+.sc-item.is-editing {
+  background: rgba(24, 24, 27, 0.055);
+}
+
+html.dark .sc-item.is-editing {
+  background: rgba(255, 255, 255, 0.065);
+}
+
+.sc-item.is-just-added {
+  animation: scItemAdded 650ms ease-out;
+}
+
+html.dark .sc-item.is-just-added {
+  animation: scItemAddedDark 650ms ease-out;
+}
+
+.sc-item-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.sc-item-quote-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  opacity: 0.62;
+  flex-shrink: 0;
+}
+
+.sc-item-quote {
+  min-width: 0;
+  flex: 1;
+  font-size: 11.4px;
+  line-height: 1.35;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sc-item-author {
+  flex-shrink: 0;
+  max-width: 84px;
+  font-size: 10.6px;
+  color: var(--text-muted);
+  opacity: 0.8;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sc-item-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.sc-item:hover .sc-item-actions,
+.sc-item:focus-within .sc-item-actions,
+.sc-item.is-editing .sc-item-actions {
+  opacity: 1;
+}
+
+.sc-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.sc-icon-btn:hover {
+  background: var(--topbar-hover);
+  color: var(--text);
+}
+
+.sc-icon-btn-remove:hover {
+  background: var(--red-soft);
+  color: var(--red-fg);
+}
+
+/* Comment Text Row (Click to Edit) */
+
+.sc-item-comment-wrap {
+  display: block;
+  padding: 1px 2px 1px 17px;
+  border-radius: 5px;
+  cursor: text;
+  outline: none;
+  transition: background 0.12s ease;
+}
+
+.sc-item-comment-wrap:hover,
+.sc-item-comment-wrap:focus-visible {
+  background: rgba(24, 24, 27, 0.04);
+}
+
+html.dark .sc-item-comment-wrap:hover,
+html.dark .sc-item-comment-wrap:focus-visible {
+  background: rgba(255, 255, 255, 0.045);
+}
+
+.sc-item-comment {
+  display: block;
+  font-size: 12.4px;
+  line-height: 1.45;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.sc-item-comment.is-empty {
+  color: var(--text-muted);
+  opacity: 0.72;
+  font-size: 11.8px;
+}
+
+/* Inline Editor */
+
+.sc-item-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-left: 17px;
+  padding-top: 1px;
+}
+
+.sc-edit-input {
+  width: 100%;
+  min-height: 26px;
+  max-height: 120px;
+  padding: 4px 7px;
+  border-radius: 6px;
+  border: 1px solid rgba(24, 24, 27, 0.14);
+  background: var(--canvas);
+  color: var(--text);
+  font: inherit;
+  font-size: 12.4px;
+  line-height: 1.45;
+  resize: none;
+  outline: none;
+}
+
+.sc-edit-input::placeholder {
+  color: var(--text-muted);
+  opacity: 0.74;
+}
+
+html.dark .sc-edit-input {
+  border-color: rgba(255, 255, 255, 0.16);
+  background: #121216;
+}
+
+.sc-edit-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.sc-mini-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 11.4px;
+  font-weight: 480;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease, color 0.12s ease, opacity 0.12s ease;
+}
+
+.sc-mini-btn:hover {
+  background: var(--topbar-hover);
+  color: var(--text);
+}
+
+.sc-mini-btn-primary {
+  background: var(--ink);
+  color: var(--ink-inverse);
+  font-weight: 540;
+}
+
+.sc-mini-btn-primary:hover {
+  background: var(--ink);
+  color: var(--ink-inverse);
+  opacity: 0.88;
+}
+
+/* ==================== Reduced Motion & Touch / Narrow Screens ==================== */
+
+@media (prefers-reduced-motion: reduce) {
+  .sc-popover,
+  .sc-item.is-just-added {
+    animation: none;
+  }
+}
+
+@media (hover: none), (pointer: coarse) {
+  .sc-item-actions {
+    opacity: 0.85;
+  }
+  .sc-icon-btn {
+    width: 26px;
+    height: 26px;
+  }
+}
+
+@media (max-width: 640px) {
+  .sc-pop-card {
+    width: calc(100vw - 24px);
+    padding: 9px;
+  }
+  .sc-composer-strip {
+    padding: 7px 9px 2px;
+    max-height: 164px;
+  }
+}

@@ -1,0 +1,1366 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" id="appleStatusBarStyleMeta" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="color-scheme" content="dark" id="colorSchemeMeta" />
+  <meta name="theme-color" content="#0d0d10" id="themeColorMeta" />
+  <title>Agent Workbench</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+  <link rel="apple-touch-icon" href="/icon.svg" />
+  <script>
+    (function () {
+      try {
+        var docEl = document.documentElement;
+        var saved = localStorage.getItem("workbench_theme");
+        var isLight = saved === "light";
+        var mode = isLight ? "light" : "dark";
+        var themeColor = isLight ? "#ffffff" : "#0d0d10";
+        if (isLight) docEl.classList.remove("dark");
+        else docEl.classList.add("dark");
+        docEl.style.colorScheme = mode;
+        docEl.style.backgroundColor = themeColor;
+        var schemeMeta = document.getElementById("colorSchemeMeta");
+        if (schemeMeta) schemeMeta.setAttribute("content", mode);
+        var meta = document.getElementById("themeColorMeta");
+        if (meta && meta.parentNode) {
+          var freshMeta = document.createElement("meta");
+          freshMeta.setAttribute("name", "theme-color");
+          freshMeta.setAttribute("id", "themeColorMeta");
+          freshMeta.setAttribute("content", themeColor);
+          meta.parentNode.replaceChild(freshMeta, meta);
+        }
+        if (window.__WORKBENCH_NATIVE_MAC_TITLEBAR__ === true) {
+          docEl.classList.add("native-mac-titlebar");
+        }
+        if (window.__WORKBENCH_MAC_FULLSCREEN__ === true) {
+          docEl.classList.add("native-mac-fullscreen");
+        }
+        if (localStorage.getItem("workbench_sidebar_collapsed") === "true") {
+          docEl.classList.add("sidebar-collapsed");
+        }
+        if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.nativeBrowser) {
+          window.webkit.messageHandlers.nativeBrowser.postMessage({
+            action: "setWindowTheme",
+            theme: mode,
+          });
+        }
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/workbench.css" />
+  <link rel="stylesheet" href="/terminal-tab.css" />
+  <link rel="stylesheet" href="/automations-panel.css" />
+  <link rel="stylesheet" href="/extensions-panel.css" />
+  <link rel="stylesheet" href="/permission-dock.css" />
+  <link rel="stylesheet" href="/context-meter.css" />
+  <link rel="stylesheet" href="/inbox-panel.css" />
+  <link rel="stylesheet" href="/voice-input.css" />
+  <link rel="stylesheet" href="/global-search.css" />
+  <link rel="stylesheet" href="/chat-ref-picker.css" />
+  <link rel="stylesheet" href="/memory-panel.css" />
+  <link rel="stylesheet" href="/ask-user-question.css" />
+  <link rel="stylesheet" href="/selection-comment.css" />
+  <link rel="stylesheet" href="/mobile.css" />
+</head>
+<body>
+  <!-- Slim SSE Disconnect / Reconnecting Banner -->
+  <div class="sse-reconnect-banner hidden" id="sseReconnectBanner" role="status" aria-live="polite">
+    <span class="sse-reconnect-dot" aria-hidden="true"></span>
+    <span id="sseReconnectText">实时连接已断开，正在重连...</span>
+    <button type="button" class="sse-reconnect-btn" id="btnSseReconnectNow">立即重连</button>
+  </div>
+
+  <div class="app-shell">
+    <!-- Left Sidebar (T3 Code Pitch-Black Dark / Paper Light) -->
+    <aside class="sidebar">
+      <div class="sidebar-head" data-window-drag-region>
+        <button type="button" class="icon-btn sidebar-toggle-btn" id="btnToggleSidebar" title="收起侧边栏 (⌘\)" aria-label="收起侧边栏" aria-expanded="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
+        </button>
+        <div class="sidebar-head-spacer" aria-hidden="true"></div>
+        <div class="head-actions">
+          <button type="button" class="icon-btn" id="btnToggleTheme" title="切换深色 / 浅色主题" aria-label="切换主题">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          </button>
+          <button type="button" class="icon-btn mobile-only-btn" id="btnCloseMobileDrawer" title="收起侧边栏" aria-label="收起侧边栏">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- Persistent New Chat Entry & Global Search Trigger -->
+      <div class="sidebar-pinned">
+        <button type="button" class="sidebar-new-chat-btn" id="btnNewChatHome" title="新建对话 (⌘N)">
+          <span class="sidebar-new-chat-icon" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
+          </span>
+          <span class="sidebar-new-chat-label">新建对话</span>
+          <kbd class="sidebar-shortcut-kbd">⌘N</kbd>
+        </button>
+        <button type="button" class="sidebar-new-chat-btn sidebar-inbox-btn" id="btnOpenInboxView" title="待我处理中心 · 汇总待回答、待审批、MR 关注与异常提醒">
+          <span class="sidebar-new-chat-icon" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>
+          </span>
+          <span class="sidebar-new-chat-label">待我处理</span>
+          <span class="sidebar-inbox-badge hidden" id="sidebarInboxBadge">0</span>
+        </button>
+        <button type="button" class="sidebar-new-chat-btn sidebar-automations-btn" id="btnOpenAutomationsView" title="定时任务自动化 · 按 Cron 或周期自动运行协作任务">
+          <span class="sidebar-new-chat-icon" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>
+          </span>
+          <span class="sidebar-new-chat-label">定时任务</span>
+          <span class="sidebar-plugin-pill is-stopped" id="sidebarAutomationsPill">0 启用</span>
+        </button>
+        <div id="pluginNavSlot" class="plugin-nav-slot hidden" aria-label="插件导航"></div>
+        <button type="button" class="sidebar-search-trigger" id="btnOpenGlobalSearch" title="全局搜索对话标题或内容 (⌘K)">
+          <svg class="search-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+          <span class="sidebar-search-trigger-label">搜索对话或内容...</span>
+          <kbd class="sidebar-shortcut-kbd">⌘K</kbd>
+        </button>
+      </div>
+
+      <!-- Two Top-Level Blocks: Flat Collaboration Chats + Independent Auto-Reply -->
+      <div class="sidebar-scroll" id="sidebarCategories">
+        <!-- Block 1: Flat Collaboration Conversations -->
+        <section class="cat-group" data-cat="collab">
+          <div class="cat-header">
+            <button class="cat-toggle" data-toggle-cat="collab">
+              <svg class="cat-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+              <span class="cat-title">协作对话</span>
+              <span class="cat-count" id="catCountCollab">0</span>
+            </button>
+            <button class="cat-filter-btn" id="btnToggleArchivedChats" title="切换是否显示已归档协作对话">活跃</button>
+            <button class="cat-add-btn" id="btnNewWorkspace" title="新建工作区" aria-label="新建工作区">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><line x1="12" y1="11" x2="12" y2="17"/><line x1="9" y1="14" x2="15" y2="14"/></svg>
+            </button>
+          </div>
+          <div class="cat-list" id="sidebarListCollab">
+            <div class="cat-empty">点击上方「新建对话」开始</div>
+          </div>
+        </section>
+
+        <!-- Block 2: Independent Auto-Reply Channel Sessions -->
+        <section class="cat-group" data-cat="autoreply">
+          <div class="cat-header">
+            <button class="cat-toggle" data-toggle-cat="autoreply">
+              <svg class="cat-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+              <span class="cat-title">自动回复</span>
+              <span class="cat-count" id="catCountAutoreply">0</span>
+            </button>
+            <button class="cat-filter-btn" id="btnToggleNoiseGroups" title="切换是否显示未@群与服务号噪音会话">降噪</button>
+            <button class="cat-add-btn" id="btnQuickOpenChannel" title="打开外部通道会话" aria-label="打开外部通道会话">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+            </button>
+          </div>
+          <div class="cat-list" id="sidebarListAutoreply">
+            <div class="cat-empty">暂无外部通道会话</div>
+          </div>
+        </section>
+      </div>
+
+      <!-- Bottom-Left Footer -->
+      <div class="sidebar-footer">
+        <button class="footer-status" id="btnFooterStatus" title="查看运行监控与日志">
+          <span class="status-dot" id="globalStatusDot"></span>
+          <span class="truncate" id="globalStatusText">初始化...</span>
+          <span class="footer-env-pill hidden" id="footerDevBadge">DEV</span>
+        </button>
+        <div class="footer-actions">
+          <button class="icon-btn" id="btnTogglePause" title="暂停 / 恢复自动回复" aria-label="暂停或恢复自动回复">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
+          </button>
+          <button class="icon-btn footer-logout-btn hidden" id="btnFooterLogout" title="退出当前远程登录" aria-label="退出当前登录">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+          </button>
+          <button class="footer-settings-btn" id="btnOpenSettings" title="打开设置、监控与审计">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            <span>设置</span>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Mobile Off-Canvas Sidebar Backdrop -->
+    <div class="sidebar-backdrop hidden" id="sidebarBackdrop"></div>
+
+    <!-- Right Main Workspace: Single Document Canvas OR Optional Side-by-Side Split / Resource Workbench -->
+    <main class="workspace-main" id="workspaceMain">
+      <div class="pane-slot" id="primaryPane"></div>
+      <div class="pane-slot plugin-view-host hidden" id="pluginViewHost"></div>
+      <div class="pane-slot split-secondary hidden" id="secondaryPane"></div>
+      <aside class="wb-shell hidden" id="workbenchPane" aria-label="右侧资源工作台"></aside>
+    </main>
+  </div>
+
+  <!-- MODAL 1: 2-Column Settings & Ops Sheet -->
+  <div class="modal-backdrop hidden" id="settingsModal">
+    <div class="modal-sheet modal-settings" role="dialog" aria-modal="true" aria-label="设置">
+      <aside class="settings-nav" id="settingsTabs">
+        <div class="settings-nav-title">设置</div>
+        <button class="settings-nav-item active" data-settings-tab="config">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+          <span>规则与配置</span>
+        </button>
+        <button class="settings-nav-item" data-settings-tab="memory">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a7 7 0 0 1 7 7c0 2.4-1.2 4.5-3 5.7V17a2 2 0 0 1-2 2h-4a2 2 0 0 1-2-2v-2.3C6.2 13.5 5 11.4 5 9a7 7 0 0 1 7-7z"/><line x1="9" y1="22" x2="15" y2="22"/></svg>
+          <span>长期记忆</span>
+          <span class="count-pill hidden" id="memoryPendingBadge">0</span>
+        </button>
+        <button class="settings-nav-item" data-settings-tab="extensions">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M19.439 7.85c-.049.322.059.648.289.878l1.568 1.568c.47.47.706 1.087.706 1.704s-.235 1.233-.706 1.704l-1.611 1.611a.98.98 0 0 1-.837.276c-.47-.07-.802-.48-.968-.925a2.501 2.501 0 1 0-3.214 3.214c.446.166.855.497.925.968a.979.979 0 0 1-.276.837l-1.61 1.61a2.404 2.404 0 0 1-1.705.707 2.402 2.402 0 0 1-1.704-.706l-1.568-1.568a1.026 1.026 0 0 0-.877-.29c-.493.074-.84.504-1.02.968a2.5 2.5 0 1 1-3.237-3.237c.464-.18.894-.527.967-1.02a1.026 1.026 0 0 0-.289-.877l-1.568-1.568A2.402 2.402 0 0 1 1.998 12c0-.617.236-1.234.706-1.704L4.23 8.77c.24-.24.581-.353.917-.303.515.077.877.528 1.073 1.01a2.5 2.5 0 1 0 3.259-3.259c-.482-.196-.933-.558-1.01-1.073-.05-.336.062-.676.303-.917l1.525-1.525A2.402 2.402 0 0 1 12 1.998c.617 0 1.234.236 1.704.706l1.568 1.568c.23.23.556.338.877.29.493-.074.84-.504 1.02-.968a2.5 2.5 0 1 1 3.237 3.237c-.464.18-.894.527-.967 1.02Z"/></svg>
+          <span>扩展与能力</span>
+        </button>
+        <button class="settings-nav-item" data-settings-tab="remote">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2" ry="2"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>
+          <span>远程访问与移动端</span>
+        </button>
+        <button class="settings-nav-item" data-settings-tab="monitor">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+          <span>运行监控与日志</span>
+        </button>
+        <button class="settings-nav-item" data-settings-tab="audit">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+          <span>全量原始审计</span>
+          <span class="count-pill" id="auditCountBadge">0</span>
+        </button>
+      </aside>
+
+      <div class="settings-content">
+        <header class="settings-content-header">
+          <h2 class="modal-title" id="settingsPanelHeading">规则与配置</h2>
+          <button class="icon-btn" data-close-modal="settingsModal" title="关闭 (Esc)" aria-label="关闭">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </header>
+
+        <div class="modal-body">
+          <!-- Settings Sub-Tab 1: Rules & Config -->
+          <section class="settings-panel active" id="settings-panel-config">
+            <div class="settings-toolbar">
+              <span class="muted" id="configToolbarHint">保存后直接写入 config.json 并实时热生效</span>
+              <div class="header-actions">
+                <button class="btn btn-ghost btn-sm" id="btnToggleRawJson">原始 JSON</button>
+                <button class="btn btn-secondary btn-sm" id="btnReloadConfig">重新读取</button>
+                <button class="btn btn-primary btn-sm" id="btnSaveConfig">保存配置</button>
+              </div>
+            </div>
+
+            <div id="configFormWrap" class="config-sections">
+              <!-- 0. Trace Display (local UI preference) -->
+              <div class="section-block">
+                <h3>思考过程展示</h3>
+                <div class="toggle-grid">
+                  <label class="toggle-row">
+                    <input type="checkbox" id="prefExpandTraces" />
+                    <div>
+                      <div class="toggle-title">默认展开思考过程与工具调用明细</div>
+                      <div class="toggle-desc">关闭时思考链与工具调用以紧凑单行胶囊展示；开启后默认展开命令行输出与 Diff 明细</div>
+                    </div>
+                  </label>
+                </div>
+              </div>
+
+              <!-- 1. Scope -->
+              <div class="section-block">
+                <h3>会话范围与防回环</h3>
+                <div class="toggle-grid">
+                  <label class="toggle-row">
+                    <input type="checkbox" id="cfgAllowAll" />
+                    <div>
+                      <div class="toggle-title">允许全部会话（真人私聊 + 群聊 @我）</div>
+                      <div class="toggle-desc">关闭后仅处理下方白名单会话</div>
+                    </div>
+                  </label>
+                  <label class="toggle-row">
+                    <input type="checkbox" id="cfgGroupOnlyMrReview" />
+                    <div>
+                      <div class="toggle-title">群聊 @我 仅回复 MR 评审与代码/功能问题咨询（私聊保持原状）</div>
+                      <div class="toggle-desc">开启后群聊中识别到 @我 时仅自动回复 MR 评审和代码/功能问题咨询相关消息，需求派发等其余内容直接跳过；私聊保持原有规则</div>
+                    </div>
+                  </label>
+                  <label class="toggle-row">
+                    <input type="checkbox" id="cfgIgnoreBots" />
+                    <div>
+                      <div class="toggle-title">禁止机器人直接自动回复（防互 @ 死循环）</div>
+                      <div class="toggle-desc">开启后不直接向机器人/服务号/其他 Agent 回发通道消息；配合下方「机器人消息快速筛选」改为按需拉起协作群聊</div>
+                    </div>
+                  </label>
+                  <label class="toggle-row">
+                    <input type="checkbox" id="cfgAllowSelfChat" />
+                    <div>
+                      <div class="toggle-title">允许自己单聊触发</div>
+                      <div class="toggle-desc">在 0_&lt;myUserId&gt; 窗口给自己发消息触发回复</div>
+                    </div>
+                  </label>
+                  <label class="toggle-row">
+                    <input type="checkbox" id="cfgTriggerAtAll" />
+                    <div>
+                      <div class="toggle-title">响应群聊 @所有人</div>
+                      <div class="toggle-desc">建议关闭，避免群公告误触发</div>
+                    </div>
+                  </label>
+                </div>
+
+                <div class="field-group" style="margin-top: 12px;">
+                  <div class="field-header">
+                    <label class="field-label">白名单会话 ID（每行一个）</label>
+                    <button class="btn btn-ghost btn-xs" id="btnLoadChannelSessions">从通道勾选</button>
+                  </div>
+                  <textarea id="cfgAllowedSessions" class="textarea mono" rows="3" placeholder="group_10001&#10;user_123456"></textarea>
+                  <div id="channelSessionPicker" class="session-picker hidden"></div>
+                </div>
+              </div>
+
+              <!-- Dynamic Plugin Settings Slot -->
+              <div id="pluginSettingsSlot" class="plugin-settings-slot hidden"></div>
+
+              <!-- 2. Human Message Guard -->
+              <div class="section-block">
+                <h3>本人消息保护</h3>
+                <div class="toggle-grid">
+                  <label class="toggle-row">
+                    <input type="checkbox" id="cfgHumanGuardEnabled" />
+                    <div>
+                      <div class="toggle-title">启用本人消息保护</div>
+                      <div class="toggle-desc">引用本人发言或冷却期内默认不抢答，仅回复 Agent 代发或显式委托消息</div>
+                    </div>
+                  </label>
+                </div>
+                <div class="form-row-2" style="margin-top: 12px;">
+                  <div class="field-group">
+                    <label class="field-label">私聊本人发言冷却（分钟，0=关闭）</label>
+                    <input type="number" id="cfgDmCooldown" class="input" min="0" max="240" />
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label">群聊本人发言冷却（分钟，0=关闭）</label>
+                    <input type="number" id="cfgGroupCooldown" class="input" min="0" max="240" />
+                  </div>
+                </div>
+                <div class="form-row-2" style="margin-top: 12px;">
+                  <div class="field-group">
+                    <label class="field-label">允许回复本人消息的指定会话</label>
+                    <textarea id="cfgAllowReplyHumanSessions" class="textarea mono" rows="2" placeholder="group_10001"></textarea>
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label">本人显式委托正则（每行一条）</label>
+                    <textarea id="cfgDelegationPatterns" class="textarea mono" rows="2"></textarea>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 3. Topic Filter & Fast Triage (Pinned Groups + DMs) -->
+              <div class="section-block">
+                <h3>主题门控与快速模型分析</h3>
+                <div class="toggle-grid">
+                  <label class="toggle-row">
+                    <input type="checkbox" id="cfgPinnedTriageEnabled" />
+                    <div>
+                      <div class="toggle-title">置顶群聊用快速模型分析是否回复</div>
+                      <div class="toggle-desc">外部通道置顶群 @我 消息结合近期上下文由快速模型判断，绕过关键词正则</div>
+                    </div>
+                  </label>
+                  <label class="toggle-row">
+                    <input type="checkbox" id="cfgDmTriageEnabled" />
+                    <div>
+                      <div class="toggle-title">私聊也用快速模型分析是否回复</div>
+                      <div class="toggle-desc">真人私聊通过本人冷却保护后由快速模型判断是否需代回（跳过纯寒暄/私事）</div>
+                    </div>
+                  </label>
+                  <label class="toggle-row">
+                    <input type="checkbox" id="cfgBotTriageEnabled" />
+                    <div>
+                      <div class="toggle-title">机器人消息用快速模型筛选并拉起协作群聊</div>
+                      <div class="toggle-desc">不再一刀切屏蔽机器人：群聊 @我 或机器人私聊由快速模型判断是否适合接收，并自动决定复用已有协作群或新建协作群</div>
+                    </div>
+                  </label>
+                  <label class="toggle-row">
+                    <input type="checkbox" id="cfgBotTriageAutoReply" />
+                    <div>
+                      <div class="toggle-title">机器人拉起的协作群收口后自动回发外部通道</div>
+                      <div class="toggle-desc">默认关闭（先在协作群内分析核查等待主人确认，避免机器人互 @ 死循环）</div>
+                    </div>
+                  </label>
+                  <label class="toggle-row">
+                    <input type="checkbox" id="cfgTopicEnabled" />
+                    <div>
+                      <div class="toggle-title">非置顶群启用 0ms 主题关键词门控</div>
+                      <div class="toggle-desc">非置顶群（及快速模型关闭/异常回退时）按下方正则过滤</div>
+                    </div>
+                  </label>
+                  <label class="toggle-row">
+                    <input type="checkbox" id="cfgPinnedTriageFallback" />
+                    <div>
+                      <div class="toggle-title">快速模型异常时回退到主题门控</div>
+                      <div class="toggle-desc">模型超时或出错时自动降级到正则判断，不漏掉重要 MR 或协作消息</div>
+                    </div>
+                  </label>
+                  <label class="toggle-row">
+                    <input type="checkbox" id="cfgTopicFollowup" />
+                    <div>
+                      <div class="toggle-title">放行活跃线程的同发送者追问</div>
+                      <div class="toggle-desc">非置顶群窗口期内延续同一话题无需重复关键词</div>
+                    </div>
+                  </label>
+                </div>
+                <div class="muted" id="pinnedGroupsBadge" style="margin-top: 8px; font-size: 11.5px;">正在同步通道置顶群列表...</div>
+                <div class="form-row-2" style="margin-top: 12px;">
+                  <div class="field-group">
+                    <label class="field-label">快速分析模型（留空沿用 L3 路由模型）</label>
+                    <input type="text" id="cfgPinnedTriageModel" class="input mono" list="modelSuggestions" placeholder="默认沿用 L3 路由模型" />
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label">活跃线程追问窗口（分钟）</label>
+                    <input type="number" id="cfgTopicFollowupMin" class="input" min="1" max="180" />
+                  </div>
+                </div>
+                <div class="field-group" style="margin-top: 10px;">
+                  <label class="field-label">快速分析自定义判断标准（可选，留空使用默认研发协作规则）</label>
+                  <textarea id="cfgPinnedTriageCriteria" class="textarea" rows="2" placeholder="留空默认：置顶群 @我 与真人私聊中的技术/协作/排查请求回复，纯寒暄/致谢/私事闲聊不回"></textarea>
+                </div>
+                <div class="field-group" style="margin-top: 10px;">
+                  <label class="field-label">机器人快速筛选自定义标准（可选，留空使用默认研发/评审协作规则）</label>
+                  <textarea id="cfgBotTriageCriteria" class="textarea" rows="2" placeholder="留空默认：接收向本人发起的 MR 评审/故障排查/技术协作请求并自动复用或新建协作群，过滤纯通知/离线回执/行政审批"></textarea>
+                </div>
+                <div class="field-group" style="margin-top: 10px;">
+                  <label class="field-label">非置顶群主题匹配正则（大小写不敏感，每行一条）</label>
+                  <textarea id="cfgTopicPatterns" class="textarea mono" rows="4"></textarea>
+                </div>
+              </div>
+
+              <!-- 4. Agent & Routing -->
+              <div class="section-block">
+                <h3>自动回复模型与路由</h3>
+                <div class="form-row-3">
+                  <div class="field-group">
+                    <label class="field-label">主回复模型</label>
+                    <input type="text" id="cfgModel" class="input mono" list="modelSuggestions" placeholder="gemini-2.5-pro" />
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label">L3 路由模型</label>
+                    <input type="text" id="cfgRouterModel" class="input mono" list="modelSuggestions" placeholder="gemini-2.5-flash" />
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label">对话路由模式</label>
+                    <select id="cfgRoutingMode" class="input">
+                      <option value="auto">auto（动态复用 / 新开）</option>
+                      <option value="always-reuse">always-reuse（始终复用）</option>
+                      <option value="always-new">always-new（每次新开）</option>
+                    </select>
+                  </div>
+                </div>
+                <datalist id="modelSuggestions">
+                  <option value="gemini-2.5-pro"></option>
+                  <option value="gemini-2.5-flash"></option>
+                  <option value="claude-opus-4-1"></option>
+                  <option value="claude-sonnet-4-5"></option>
+                  <option value="gpt-5"></option>
+                  <option value="gpt-5-codex"></option>
+                  <option value="o3"></option>
+                  <option value="o4-mini"></option>
+                </datalist>
+
+                <div class="form-row-3" style="margin-top: 12px;">
+                  <div class="field-group">
+                    <label class="field-label">单对话最大复用轮次</label>
+                    <input type="number" id="cfgMaxTurns" class="input" min="1" max="100" />
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label">对话静默过期（分钟）</label>
+                    <input type="number" id="cfgIdleTimeout" class="input" min="1" max="1440" />
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label">热池最大进程数</label>
+                    <input type="number" id="cfgMaxWarm" class="input" min="1" max="12" />
+                  </div>
+                </div>
+
+                <div class="toggle-grid" style="margin-top: 12px;">
+                  <label class="toggle-row">
+                    <input type="checkbox" id="cfgFastHeuristic" />
+                    <div>
+                      <div class="toggle-title">L2 本地启发式快速路由</div>
+                      <div class="toggle-desc">高置信度追问与新话题 0ms 秒判</div>
+                    </div>
+                  </label>
+                  <label class="toggle-row">
+                    <input type="checkbox" id="cfgWarmPool" />
+                    <div>
+                      <div class="toggle-title">常驻 stream-json 预热池</div>
+                      <div class="toggle-desc">消除进程冷启动并复用 Prompt Cache</div>
+                    </div>
+                  </label>
+                  <label class="toggle-row">
+                    <input type="checkbox" id="cfgQuoteGroup" />
+                    <div>
+                      <div class="toggle-title">群聊引用回复</div>
+                      <div class="toggle-desc">自动引用触发该次回复的原消息</div>
+                    </div>
+                  </label>
+                  <label class="toggle-row">
+                    <input type="checkbox" id="cfgReplyMarkdown" />
+                    <div>
+                      <div class="toggle-title">通道 Markdown 格式</div>
+                      <div class="toggle-desc">普通 IM 个人号建议保持关闭（自动转纯文本）</div>
+                    </div>
+                  </label>
+                </div>
+
+                <div class="form-row-2" style="margin-top: 12px;">
+                  <div class="field-group">
+                    <label class="field-label">主工作目录 (cwd)</label>
+                    <input type="text" id="cfgCwd" class="input mono" />
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label">额外 CLI 参数 (extraArgs)</label>
+                    <textarea id="cfgExtraArgs" class="textarea mono" rows="2"></textarea>
+                  </div>
+                </div>
+
+                <div class="field-group" style="margin-top: 12px;">
+                  <label class="field-label">System Prompt</label>
+                  <textarea id="cfgSystemPrompt" class="textarea" rows="6"></textarea>
+                </div>
+              </div>
+
+              <!-- 5. MR Review Role Defaults -->
+              <div class="section-block">
+                <h3>「MR 评审」角色默认配置</h3>
+                <div class="form-row-2">
+                  <div class="field-group">
+                    <label class="field-label">MR 对应研发默认模型</label>
+                    <input type="text" id="cfgMrModel" class="input mono" list="modelSuggestions" placeholder="gemini-2.5-pro" />
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label">默认评审群 sessionId</label>
+                    <input type="text" id="cfgMrGroup" class="input mono" placeholder="group_10001" />
+                  </div>
+                </div>
+                <div class="toggle-grid" style="margin-top: 12px;">
+                  <label class="toggle-row">
+                    <input type="checkbox" id="cfgMrAutoAttachDispatcher" />
+                    <div>
+                      <div class="toggle-title">自动接管「项目管理」分派的本人 MR</div>
+                      <div class="toggle-desc">智能挂入对应协作群，或自动新建协作群并拉入 MR 评审 + 研发</div>
+                    </div>
+                  </label>
+                  <label class="toggle-row">
+                    <input type="checkbox" id="cfgMrAutoRequestInitial" />
+                    <div>
+                      <div class="toggle-title">绑定 MR 时手动发首次提审</div>
+                      <div class="toggle-desc">默认关闭，由项目管理自动分派</div>
+                    </div>
+                  </label>
+                  <label class="toggle-row">
+                    <input type="checkbox" id="cfgMrAutoMerge" />
+                    <div>
+                      <div class="toggle-title">核准后自动通知研发合并</div>
+                      <div class="toggle-desc">卡点全过时由 MR 评审转发核准结果并 @研发 执行合并</div>
+                    </div>
+                  </label>
+                  <label class="toggle-row">
+                    <input type="checkbox" id="cfgMrNotifySelfDm" />
+                    <div>
+                      <div class="toggle-title">合入或异常时发送个人简报</div>
+                      <div class="toggle-desc">同步触发桌面通知与私聊结果汇总</div>
+                    </div>
+                  </label>
+                </div>
+                <div class="form-row-2" style="margin-top: 12px;">
+                  <div class="field-group">
+                    <label class="field-label">候选评审人（名称=用户 ID）</label>
+                    <textarea id="cfgMrReviewers" class="textarea mono" rows="4"></textarea>
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label">本地仓库映射（仓库名=路径）</label>
+                    <textarea id="cfgMrRepoMap" class="textarea mono" rows="4"></textarea>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 6. Collaboration Chat & Role Defaults -->
+              <div class="section-block">
+                <h3>协作对话与角色默认配置</h3>
+                <div class="form-row-3">
+                  <div class="field-group">
+                    <label class="field-label">主管理默认模型（留空沿用主回复模型）</label>
+                    <input type="text" id="cfgMasterModel" class="input mono" list="modelSuggestions" placeholder="沿用 agent.model" />
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label">专业角色默认模型（研发/测试等）</label>
+                    <input type="text" id="cfgSubtaskModel" class="input mono" list="modelSuggestions" placeholder="沿用 agent.model" />
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label">默认工作目录（留空沿用 cwd）</label>
+                    <input type="text" id="cfgMasterCwd" class="input mono" placeholder="沿用 agent.cwd" />
+                  </div>
+                </div>
+                <div class="toggle-grid" style="margin-top: 12px;">
+                  <label class="toggle-row">
+                    <input type="checkbox" id="cfgDynamicScalingEnabled" checked />
+                    <div>
+                      <div class="toggle-title">允许主管理按工作量动态分配多研发 / 多测试</div>
+                      <div class="toggle-desc">开启后主管理可按模块与工作量自动拉起多名研发或测试并行分工，并按上限护栏回收复用</div>
+                    </div>
+                  </label>
+                  <label class="toggle-row">
+                    <input type="checkbox" id="cfgCollabAutoResumeOnStartup" checked />
+                    <div>
+                      <div class="toggle-title">App 关闭/重启后自动断点续传恢复对话</div>
+                      <div class="toggle-desc">应用异常关闭或重启后，自动按最近检查点恢复被中断的协作对话与未完成角色任务</div>
+                    </div>
+                  </label>
+                </div>
+                <div class="form-row-2" style="margin-top: 12px;">
+                  <div class="field-group">
+                    <label class="field-label">单群最多研发实例（1–8）</label>
+                    <input type="number" id="cfgMaxDevInstances" class="input" min="1" max="8" placeholder="4" />
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label">单群最多测试实例（1–6）</label>
+                    <input type="number" id="cfgMaxQaInstances" class="input" min="1" max="6" placeholder="3" />
+                  </div>
+                </div>
+                <div class="form-row-2" style="margin-top: 12px;">
+                  <div class="field-group">
+                    <label class="field-label">单群动态成员总上限（1–16）</label>
+                    <input type="number" id="cfgMaxTotalDynamicMembers" class="input" min="1" max="16" placeholder="8" />
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label">重启后最大自动恢复次数（1–5）</label>
+                    <input type="number" id="cfgCollabMaxAutoResumeAttempts" class="input" min="1" max="5" placeholder="2" />
+                  </div>
+                </div>
+              </div>
+
+              <div class="config-section">
+                <div class="config-section-title">长期记忆与经验提炼</div>
+                <div class="toggle-grid">
+                  <label class="toggle-row">
+                    <input type="checkbox" id="cfgMemoryEnabled" checked />
+                    <div>
+                      <div class="toggle-title">启用长期经验记忆（工作流 / 避坑 / 偏好 / 仓库约定）</div>
+                      <div class="toggle-desc">自动按仓库与相关性注入历史沉淀的高价值经验，并支持在对话里程碑增量提炼</div>
+                    </div>
+                  </label>
+                  <label class="toggle-row">
+                    <input type="checkbox" id="cfgMemoryAutoArchive" checked />
+                    <div>
+                      <div class="toggle-title">归档协作对话时自动提炼增量经验</div>
+                      <div class="toggle-desc">对话切换为归档状态时，后台异步提取未扫描消息中的可复用流程与教训</div>
+                    </div>
+                  </label>
+                  <label class="toggle-row">
+                    <input type="checkbox" id="cfgMemoryAutoMrMerged" checked />
+                    <div>
+                      <div class="toggle-title">MR 合入闭环后自动提炼经验</div>
+                      <div class="toggle-desc">MR 合并完成时自动沉淀评审中暴露的真实踩坑教训与修复模式</div>
+                    </div>
+                  </label>
+                  <label class="toggle-row">
+                    <input type="checkbox" id="cfgMemoryAutoBatchDone" checked />
+                    <div>
+                      <div class="toggle-title">并行批次完成或回发通道收口后自动提炼</div>
+                      <div class="toggle-desc">新增有效消息达到阈值时在后台防抖执行增量经验总结</div>
+                    </div>
+                  </label>
+                  <label class="toggle-row">
+                    <input type="checkbox" id="cfgMemoryInjectAutoReply" />
+                    <div>
+                      <div class="toggle-title">在自动回复新对话中也注入全局偏好记忆</div>
+                      <div class="toggle-desc">默认关闭以保护 3~7s 极速回复；开启后仅注入全局偏好与通用工作流（上限 1000 字符）</div>
+                    </div>
+                  </label>
+                </div>
+                <div class="form-row-3" style="margin-top: 12px;">
+                  <div class="field-group">
+                    <label class="field-label">入库审核模式</label>
+                    <select id="cfgMemoryActivationMode" class="select">
+                      <option value="auto_high_confidence">高置信自动生效 + 中置信待审核（推荐）</option>
+                      <option value="review_all">全部进入待审核队列（严格把关）</option>
+                      <option value="auto_all">达标候选全部自动生效</option>
+                    </select>
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label">提炼模型（轻量快速模型）</label>
+                    <input type="text" id="cfgMemoryDistillModel" class="input mono" placeholder="gemini-2.5-flash" />
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label">空闲兜底提炼（分钟，0 关闭）</label>
+                    <input type="number" id="cfgMemoryIdleMinutes" class="input" min="0" max="1440" placeholder="0" />
+                  </div>
+                </div>
+                <div class="form-row-3" style="margin-top: 12px;">
+                  <div class="field-group">
+                    <label class="field-label">单次最多注入条数（1–15）</label>
+                    <input type="number" id="cfgMemoryMaxInjected" class="input" min="1" max="15" placeholder="5" />
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label">注入字符预算上限</label>
+                    <input type="number" id="cfgMemoryMaxChars" class="input" min="400" max="12000" placeholder="2400" />
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label">最小新增有效消息阈值</label>
+                    <input type="number" id="cfgMemoryMinDelta" class="input" min="2" max="50" placeholder="6" />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div id="configRawWrap" class="hidden">
+              <textarea id="cfgRawJson" class="textarea mono" rows="28"></textarea>
+            </div>
+          </section>
+
+          <!-- Settings Sub-Tab: Long-Term Memory Manager -->
+          <section class="settings-panel" id="settings-panel-memory">
+            <div id="memoryPanelRoot">
+              <div class="empty-state">点击加载长期记忆...</div>
+            </div>
+          </section>
+
+          <!-- Settings Sub-Tab: Extensions & Capabilities (Skills / Rules / MCP / Hooks / Templates) -->
+          <section class="settings-panel" id="settings-panel-extensions">
+            <div id="extensionsPanelRoot">
+              <div class="empty-state">点击加载扩展与能力中心...</div>
+            </div>
+          </section>
+
+          <!-- Settings Sub-Tab: Remote Access & Mobile -->
+          <section class="settings-panel" id="settings-panel-remote">
+            <div class="settings-toolbar">
+              <span class="muted">配置局域网 / 内网穿透远程访问、手机扫码登录与活跃会话管理</span>
+              <div class="header-actions">
+                <button type="button" class="btn btn-secondary btn-sm" id="btnRefreshRemoteInfo">刷新状态</button>
+              </div>
+            </div>
+
+            <div class="remote-status-card" id="remoteStatusCard">
+              <div class="remote-status-left">
+                <div class="remote-status-title-row">
+                  <span>远程访问状态</span>
+                  <span class="tag" id="remoteEnabledBadge">读取中...</span>
+                  <span class="tag" id="remotePwdBadge">密码未检测</span>
+                  <span class="tag tag-blue hidden" id="remoteTunnelBadge"></span>
+                </div>
+                <div class="remote-status-meta">
+                  <span>当前监听：<code class="mono" id="remoteListeningHost">--</code></span>
+                  <span id="remoteTlsMeta" class="hidden"></span>
+                </div>
+              </div>
+            </div>
+
+            <div class="remote-restart-banner hidden" id="remoteRestartBanner">
+              主监听地址或 TLS 配置已保存，但当前 HTTP 管理服务仍监听旧地址。请重启整个客户端（退出并重新打开，或执行 <code>npm run release:restart</code>）使其生效；仅点击“重启桥接”只重启外部通道监听，不会重绑端口。
+            </div>
+
+            <div class="remote-logout-bar hidden" id="remoteLogoutBar">
+              <div>
+                <div style="font-size:12.6px;font-weight:600;color:var(--red-fg);">当前正通过远程会话访问</div>
+                <div class="muted" style="font-size:11.5px;">退出登录将立即注销本设备 Cookie 会话并返回登录页</div>
+              </div>
+              <button type="button" class="btn btn-danger btn-sm" id="btnRemoteLogout">退出当前登录</button>
+            </div>
+
+            <!-- Remote Access Config -->
+            <div class="section-block">
+              <h3>基础访问设置</h3>
+              <div class="toggle-grid">
+                <label class="toggle-row">
+                  <input type="checkbox" id="cfgRemoteEnabled" />
+                  <div>
+                    <div class="toggle-title">启用远程访问与移动端登录</div>
+                    <div class="toggle-desc">开启后允许局域网或内网设备通过密码 / 二维码安全访问工作台</div>
+                  </div>
+                </label>
+                <label class="toggle-row">
+                  <input type="checkbox" id="cfgRemoteAllowLoopback" checked />
+                  <div>
+                    <div class="toggle-title">允许本机回环免密访问</div>
+                    <div class="toggle-desc">仅 127.0.0.1 / localhost 直连（无代理头）免登录，远程设备仍强制鉴权</div>
+                  </div>
+                </label>
+              </div>
+              <div class="form-row-2" style="margin-top: 12px;">
+                <div class="field-group">
+                  <label class="field-label" for="cfgRemoteHost">绑定监听地址 (Host)</label>
+                  <input type="text" id="cfgRemoteHost" class="input mono" placeholder="127.0.0.1" />
+                </div>
+                <div class="field-group">
+                  <label class="field-label" for="cfgRemoteSessionTtl">登录会话有效期（天）</label>
+                  <input type="number" id="cfgRemoteSessionTtl" class="input" min="1" max="90" value="7" />
+                </div>
+              </div>
+              <div class="form-row-2" style="margin-top: 12px;">
+                <div class="field-group">
+                  <label class="field-label" for="cfgRemotePublicBaseUrl">公网 / 远程入口 URL</label>
+                  <input type="url" id="cfgRemotePublicBaseUrl" class="input mono" placeholder="http://192.168.1.100:18765" />
+                </div>
+                <div class="field-group">
+                  <label class="field-label" for="cfgRemoteTunnelPort">本机强制鉴权隧道端口（0 = 关闭）</label>
+                  <input type="number" id="cfgRemoteTunnelPort" class="input mono" min="0" max="65535" placeholder="18767" />
+                </div>
+              </div>
+              <div style="margin-top: 12px; display: flex; justify-content: flex-end;">
+                <button type="button" class="btn btn-primary btn-sm" id="btnSaveRemoteSettings">保存远程访问设置</button>
+              </div>
+            </div>
+
+            <!-- Password Management -->
+            <div class="section-block">
+              <h3>访问密码</h3>
+              <div class="field-group">
+                <label class="field-label" for="remotePasswordInput">设置或更新远程访问密码（至少 6 位，采用 scrypt 加盐哈希存储）</label>
+                <div class="remote-inline-row">
+                  <input type="password" id="remotePasswordInput" class="input" autocomplete="new-password" placeholder="输入新密码（至少 6 位）" />
+                  <button type="button" class="btn btn-secondary btn-sm" id="btnSaveRemotePassword">设置密码</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- LAN Addresses & QR Pairing -->
+            <div class="section-block">
+              <div class="section-head">
+                <h3>局域网访问地址与手机扫码登录</h3>
+                <button type="button" class="btn btn-primary btn-sm" id="btnGenerateRemotePair">生成手机扫码登录码</button>
+              </div>
+              <div class="muted" style="font-size:11.5px;margin-bottom:10px;">
+                手机与宿主机处于同一局域网或内网时，选择下方地址一键复制，或生成 3 分钟一次性扫码登录二维码：
+              </div>
+              <div id="remoteLanList" class="remote-lan-list">
+                <div class="empty-state">正在读取局域网地址...</div>
+              </div>
+
+              <div id="remotePairResult" class="remote-pair-box hidden">
+                <div class="remote-pair-qr" id="remotePairQrBox" aria-label="手机扫码登录二维码"></div>
+                <div class="remote-pair-info">
+                  <div class="remote-pair-countdown" id="remotePairCountdown">有效剩余 --:--</div>
+                  <div class="muted" style="font-size:11.8px;">使用手机相机或浏览器扫描二维码，一次性自动完成鉴权并进入工作台（扫码后立即失效）。</div>
+                  <div class="remote-pair-url-box" id="remotePairUrlText"></div>
+                  <div class="header-actions">
+                    <button type="button" class="btn btn-secondary btn-xs" id="btnCopyPairUrl">复制配对链接</button>
+                    <button type="button" class="btn btn-ghost btn-xs" id="btnRegeneratePair">重新生成</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Active Remote Sessions -->
+            <div class="section-block">
+              <div class="section-head">
+                <h3>活跃远程会话 <span class="count-pill" id="remoteSessionsCount">0</span></h3>
+                <button type="button" class="btn btn-danger btn-xs" id="btnRevokeAllSessions">全部下线</button>
+              </div>
+              <div id="remoteSessionsList" class="remote-session-list">
+                <div class="empty-state">暂无活跃远程会话</div>
+              </div>
+            </div>
+          </section>
+
+          <!-- Settings Sub-Tab 2: Monitoring & Logs -->
+          <section class="settings-panel" id="settings-panel-monitor">
+            <div class="settings-toolbar">
+              <span class="muted">通道连接状态、预热池与实时服务日志</span>
+              <div class="header-actions">
+                <button class="btn btn-secondary btn-sm" id="btnRestart">重启桥接</button>
+                <button class="btn btn-secondary btn-sm" id="btnStartStop">停止服务</button>
+                <button class="btn btn-secondary btn-sm hidden" id="btnChannelHostRestart" title="当外部通道宿主未托管导致断连时使用">重启通道宿主</button>
+              </div>
+            </div>
+
+            <div class="runtime-info-bar hidden" id="runtimeInfoBar"></div>
+
+            <div class="metrics-grid">
+              <div class="metric-cell">
+                <div class="metric-label">通道管道</div>
+                <div class="metric-value" id="statCdp">--</div>
+                <div class="metric-meta" id="statCdpMeta">等待检测</div>
+              </div>
+              <div class="metric-cell">
+                <div class="metric-label">预热池</div>
+                <div class="metric-value" id="statPool">--</div>
+                <div class="metric-meta" id="statPoolMeta">Standby 状态</div>
+              </div>
+              <div class="metric-cell">
+                <div class="metric-label">消息（已回 / 跳过 / 报错）</div>
+                <div class="metric-value" id="statCounts">0 / 0 / 0</div>
+                <div class="metric-meta" id="statCountsMeta">总接收 0</div>
+              </div>
+              <div class="metric-cell">
+                <div class="metric-label">防护策略</div>
+                <div class="metric-value" id="statGuard">--</div>
+                <div class="metric-meta" id="statGuardMeta">主题与本人保护</div>
+              </div>
+            </div>
+
+            <div id="monitorPluginCards" class="monitor-plugin-cards hidden"></div>
+
+            <div class="section-block">
+              <div class="section-head">
+                <h3>活跃热池进程</h3>
+                <span class="muted mono" id="warmPoolSummary">0 / 4</span>
+              </div>
+              <div id="warmPoolList" class="compact-list empty-state">暂无热池进程</div>
+            </div>
+
+            <div class="section-block">
+              <div class="section-head">
+                <h3>实时日志</h3>
+                <div class="inline-actions">
+                  <label class="checkbox-inline"><input type="checkbox" id="chkAutoScroll" checked /> 自动滚动</label>
+                  <button class="btn btn-ghost btn-xs" id="btnClearLogs">清屏</button>
+                </div>
+              </div>
+              <pre class="log-console" id="logConsole"></pre>
+            </div>
+          </section>
+
+          <!-- Settings Sub-Tab 3: Full Raw Audit -->
+          <section class="settings-panel" id="settings-panel-audit">
+            <div class="toolbar">
+              <div class="filter-pills" id="auditFilterPills">
+                <button class="pill active" data-filter="all">全部</button>
+                <button class="pill" data-filter="replied">已回复</button>
+                <button class="pill" data-filter="paused">已暂停</button>
+                <button class="pill" data-filter="reply_to_human_message">回复本人</button>
+                <button class="pill" data-filter="human_active_in_session">冷却拦截</button>
+                <button class="pill" data-filter="topic_not_matched">非主题</button>
+                <button class="pill" data-filter="bot_sender">机器人</button>
+                <button class="pill" data-filter="error">报错</button>
+              </div>
+              <div class="inline-actions">
+                <input type="search" id="auditSearch" class="input search-input" placeholder="搜索发件人 / 正文..." />
+                <button class="btn btn-ghost btn-sm" id="btnClearAudit">清空</button>
+              </div>
+            </div>
+
+            <div class="audit-modal-grid">
+              <div class="audit-list" id="auditList">
+                <div class="empty-state">等待实时通道消息进入...</div>
+              </div>
+              <div class="audit-detail" id="auditDetail">
+                <div class="empty-state">选择左侧消息查看路由详情、原始 JSON 或手动派发</div>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 3: Invite Role Into Current Collaboration Chat -->
+  <div class="modal-backdrop hidden" id="inviteRoleModal">
+    <div class="modal-sheet modal-md" role="dialog" aria-modal="true" aria-label="拉角色入群">
+      <header class="modal-header">
+        <h2 class="modal-title">按需拉角色入群</h2>
+        <button class="icon-btn" data-close-modal="inviteRoleModal" aria-label="关闭">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </header>
+      <div class="modal-body modal-form-body">
+        <div class="role-pick-tabs" id="inviteRoleTabs">
+          <button type="button" class="role-pick-btn active" data-invite-role="dev">研发</button>
+          <button type="button" class="role-pick-btn" data-invite-role="qa">测试</button>
+          <button type="button" class="role-pick-btn" data-invite-role="mr_review">MR 评审</button>
+          <button type="button" class="role-pick-btn" data-invite-role="custom">自定义角色</button>
+        </div>
+
+        <div class="invite-quota-hint hidden" id="inviteRoleQuotaHint"></div>
+
+        <div class="field-group">
+          <label class="field-label">群内称呼（可选，留空按分工或序号自动命名；请勿含空格或括号）</label>
+          <input type="text" id="inviteRoleLabel" class="input" placeholder="留空默认：研发 / 研发·前端 / 测试-2 / MR评审" />
+        </div>
+
+        <!-- Fields for agy roles (dev / qa / custom) -->
+        <div id="inviteAgyFields">
+          <div id="inviteSpecialtyWrap" class="form-row-2">
+            <div class="field-group">
+              <label class="field-label">分工方向 / 专长（可选）</label>
+              <input type="text" id="inviteRoleSpecialty" class="input" placeholder="例如：前端 UI / 后端 API / 回归测试" />
+            </div>
+            <div class="field-group">
+              <label class="field-label">负责路径 / 模块（可选，逗号分隔）</label>
+              <input type="text" id="inviteRoleOwnedPaths" class="input mono" placeholder="例如：src/ui/, src/styles.css" />
+            </div>
+          </div>
+          <div class="form-row-2">
+            <div class="field-group">
+              <label class="field-label">工作目录覆盖（可选）</label>
+              <input type="text" id="inviteRoleCwd" class="input mono" placeholder="留空共享当前群目录" />
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="inviteRoleProvider">CLI 引擎（可选）</label>
+              <select id="inviteRoleProvider" class="select">
+                <option value="agy">Antigravity (agy) · 默认</option>
+                <option value="claude">Claude Code (claude)</option>
+                <option value="codex">Codex CLI (codex)</option>
+              </select>
+            </div>
+          </div>
+          <div class="field-group">
+            <label class="field-label">模型（可选）</label>
+            <input type="text" id="inviteRoleModel" class="input mono" list="modelSuggestions" placeholder="留空沿用角色默认模型" />
+          </div>
+          <label class="toggle-row" id="inviteIsolateWorktreeWrap">
+            <input type="checkbox" id="inviteRoleIsolateWorktree" />
+            <div>
+              <div class="toggle-title">分配独立 Git Worktree</div>
+              <div class="toggle-desc">默认关闭（同群多研发/测试共享工作区并按负责路径隔离修改）；仅在需要独立分支或实验隔离时开启</div>
+            </div>
+          </label>
+          <div class="field-group hidden" id="inviteCustomPromptWrap">
+            <label class="field-label">自定义角色职责提示词</label>
+            <textarea id="inviteRolePrompt" class="textarea" rows="3" placeholder="例如：你是数据库性能专家，擅长分析慢 SQL 与索引方案..."></textarea>
+          </div>
+          <div class="field-group">
+            <label class="field-label">入群后立即交办的任务（可选）</label>
+            <textarea id="inviteRoleInitialMsg" class="textarea" rows="2" placeholder="可选：拉入后立刻发给该角色执行的首条指令"></textarea>
+          </div>
+        </div>
+
+        <!-- Fields for MR 评审 role (dual mode: peer_review AI reviewer vs author_gateway) -->
+        <div id="inviteMrFields" class="hidden">
+          <div class="field-group">
+            <label class="field-label">MR 评审模式</label>
+            <select id="inviteMrMode" class="input">
+              <option value="peer_review">评审他人 MR（AI 评审员：拉 Diff 审查、打开 MR 页面以本人身份核准、回复群里）</option>
+              <option value="author_gateway">跟踪我的 MR（代码评审网关：转发评审意见给研发、跟进合并）</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label class="field-label" id="inviteMrUrlLabel">MR 链接（评审他人 MR 时可选，也可在首条指令中说明）</label>
+            <input type="text" id="inviteMrUrl" class="input mono" placeholder="https://git.example.com/org/repo/-/merge_requests/123" />
+          </div>
+          <div id="inviteMrGatewayOnlyFields" class="hidden">
+            <div class="form-row-2">
+              <div class="field-group">
+                <label class="field-label">评审 Agent（默认等项目管理分配）</label>
+                <select id="inviteMrReviewer" class="input">
+                  <option value="">等待项目管理自动分配</option>
+                </select>
+              </div>
+              <div class="field-group">
+                <label class="field-label">对应群内研发成员</label>
+                <select id="inviteMrPairedDev" class="input">
+                  <option value="">自动匹配（无研发则自动补建）</option>
+                </select>
+              </div>
+            </div>
+            <div class="toggle-grid">
+              <label class="toggle-row">
+                <input type="checkbox" id="inviteMrAutoMerge" checked />
+                <div>
+                  <div class="toggle-title">核准自动通知研发合并</div>
+                  <div class="toggle-desc">卡点全过时由 MR 评审转发核准并 @研发 执行合并</div>
+                </div>
+              </label>
+              <label class="toggle-row">
+                <input type="checkbox" id="inviteMrRequestInitial" />
+                <div>
+                  <div class="toggle-title">手动发首次提审</div>
+                  <div class="toggle-desc">默认关闭，等待项目管理机器人自动分派</div>
+                </div>
+              </label>
+            </div>
+          </div>
+          <div class="field-group">
+            <label class="field-label">背景说明（可选）</label>
+            <textarea id="inviteMrNote" class="textarea" rows="2" placeholder="例如：只核准不合并；重点关注并发与边界处理"></textarea>
+          </div>
+        </div>
+      </div>
+      <footer class="modal-footer">
+        <button class="btn btn-ghost" data-close-modal="inviteRoleModal">取消</button>
+        <button class="btn btn-primary" id="btnSubmitInviteRole">拉入群聊</button>
+      </footer>
+    </div>
+  </div>
+
+  <!-- MODAL 5: Send Result Back To Channel Session -->
+  <div class="modal-backdrop hidden" id="sendChannelModal">
+    <div class="modal-sheet modal-md" role="dialog" aria-modal="true" aria-label="回发结果到外部通道会话">
+      <header class="modal-header">
+        <h2 class="modal-title">发送结果到外部通道会话</h2>
+        <button class="icon-btn" data-close-modal="sendChannelModal" aria-label="关闭">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </header>
+      <div class="modal-body modal-form-body">
+        <div class="field-group">
+          <label class="field-label">目标通道 sessionId</label>
+          <input type="text" id="sendChannelSessionId" class="input mono" placeholder="group_xxxx 或 user_xxxx" />
+        </div>
+        <div class="field-group">
+          <label class="field-label">发送正文（自动转为干净纯文本，无 Markdown 符号）</label>
+          <textarea id="sendChannelText" class="textarea" rows="5" placeholder="输入要发回给对方/群里的最终排查结果或处理结论..."></textarea>
+        </div>
+        <label class="toggle-row hidden" id="sendChannelMentionRow">
+          <input type="checkbox" id="sendChannelMentionSender" />
+          <div>
+            <div class="toggle-title" id="sendChannelMentionLabel">同时 @ 并引用最近触发者</div>
+            <div class="toggle-desc">在群聊中精准 @ 对应人员或机器人并引用原触发消息</div>
+          </div>
+        </label>
+      </div>
+      <footer class="modal-footer">
+        <button class="btn btn-ghost" data-close-modal="sendChannelModal">取消</button>
+        <button class="btn btn-primary" id="btnSubmitSendChannel">发送至通道</button>
+      </footer>
+    </div>
+  </div>
+
+  <!-- MODAL 4: Open Channel Session Picker -->
+  <div class="modal-backdrop hidden" id="openChannelSessionModal">
+    <div class="modal-sheet modal-md" role="dialog" aria-modal="true" aria-label="打开外部通道会话">
+      <header class="modal-header">
+        <h2 class="modal-title">打开外部通道会话</h2>
+        <button class="icon-btn" data-close-modal="openChannelSessionModal" aria-label="关闭">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </header>
+      <div class="modal-body modal-form-body">
+        <div class="dispatch-row">
+          <input type="search" id="channelModalSearch" class="input" placeholder="搜索联系人 / 群聊，或输入 sessionId..." />
+          <button class="btn btn-secondary btn-sm" id="btnRefreshChannelModal">刷新</button>
+        </div>
+        <div id="channelModalList" class="channel-modal-list">
+          <div class="empty-state">正在拉取通道会话...</div>
+        </div>
+      </div>
+      <footer class="modal-footer">
+        <button class="btn btn-ghost" data-close-modal="openChannelSessionModal">关闭</button>
+        <button class="btn btn-primary" id="btnOpenManualSessionId">按输入 ID 打开</button>
+      </footer>
+    </div>
+  </div>
+
+  <!-- MODAL 6: Confirm Interrupt vs Queue When Target Member Is Busy -->
+  <div class="modal-backdrop hidden" id="sendDeliveryModal">
+    <div class="modal-sheet modal-md" role="dialog" aria-modal="true" aria-label="确认发送方式：直接打断或排队">
+      <header class="modal-header">
+        <h2 class="modal-title">目标角色正在运行，请选择发送方式</h2>
+        <button class="icon-btn" data-close-modal="sendDeliveryModal" aria-label="关闭">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </header>
+      <div class="modal-body modal-form-body">
+        <div class="delivery-hint">检测到以下目标角色正在处理中，请由发送方确认是<strong>立即打断当前轮次</strong>还是<strong>排队等待本轮完成</strong>：</div>
+        <div id="sendDeliveryTargets" class="delivery-target-list"></div>
+        <div class="field-group">
+          <label class="field-label">本次待发送消息</label>
+          <div id="sendDeliveryPreview" class="delivery-msg-preview"></div>
+        </div>
+        <label class="checkbox-inline hidden" id="sendDeliveryClearQueueWrap" style="font-size:12px;">
+          <input type="checkbox" id="sendDeliveryClearQueue" />
+          <span>选择「直接打断」时，同时清空目标角色之前尚未执行的排队消息</span>
+        </label>
+      </div>
+      <footer class="modal-footer delivery-modal-footer">
+        <button class="btn btn-ghost" data-close-modal="sendDeliveryModal">取消</button>
+        <div class="delivery-modal-actions">
+          <button class="btn btn-secondary" id="btnConfirmQueueSend">排队等待完成</button>
+          <button class="btn btn-danger-solid" id="btnConfirmInterruptSend">直接打断并立即执行</button>
+        </div>
+      </footer>
+    </div>
+  </div>
+
+  <!-- MODAL 7: Manual Interrupt & Queue Control Panel -->
+  <div class="modal-backdrop hidden" id="manualInterruptModal">
+    <div class="modal-sheet modal-md" role="dialog" aria-modal="true" aria-label="人工打断与排队管理">
+      <header class="modal-header">
+        <h2 class="modal-title">人工打断 / 排队管理</h2>
+        <button class="icon-btn" data-close-modal="manualInterruptModal" aria-label="关闭">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </header>
+      <div class="modal-body modal-form-body">
+        <div class="delivery-hint">可对单个角色执行「人工打断」「立即切入排队」或「仅清空排队」，避免误停其他并行角色。</div>
+        <div id="manualInterruptList" class="delivery-target-list"></div>
+      </div>
+      <footer class="modal-footer delivery-modal-footer">
+        <button class="btn btn-ghost" data-close-modal="manualInterruptModal">关闭</button>
+        <button class="btn btn-danger-solid" id="btnInterruptAllMembers">全部打断并清空排队</button>
+      </footer>
+    </div>
+  </div>
+
+  <!-- MODAL 8: Global Conversation Search -->
+  <div class="modal-backdrop hidden" id="globalSearchModal">
+    <div class="modal-sheet modal-search" role="dialog" aria-modal="true" aria-label="全局搜索对话">
+      <div id="globalSearchRoot" class="gs-root"></div>
+    </div>
+  </div>
+
+  <!-- MODAL 9: Injected Long-Term Memories Inspector -->
+  <div class="modal-backdrop hidden" id="injectedMemoriesModal">
+    <div class="modal-sheet modal-md" role="dialog" aria-modal="true" aria-label="本对话已注入的长期记忆">
+      <header class="modal-header">
+        <h2 class="modal-title" id="injectedMemoriesTitle">本对话已注入的长期记忆</h2>
+        <button class="icon-btn" data-close-modal="injectedMemoriesModal" aria-label="关闭">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </header>
+      <div class="modal-body modal-form-body">
+        <div id="injectedMemoriesList"></div>
+      </div>
+      <footer class="modal-footer">
+        <button class="btn btn-ghost" data-close-modal="injectedMemoriesModal">关闭</button>
+        <button class="btn btn-primary" id="btnOpenMemoryCenterFromInjected">打开长期记忆中心</button>
+      </footer>
+    </div>
+  </div>
+
+  <!-- MODAL 10: Workspace Create / Edit & Multi-Folder Manager -->
+  <div class="modal-backdrop hidden" id="workspaceModal">
+    <div class="modal-sheet modal-md ws-modal-sheet" role="dialog" aria-modal="true" aria-labelledby="wsModalTitle">
+      <header class="modal-header">
+        <h2 class="modal-title" id="wsModalTitle">新建工作区</h2>
+        <button type="button" class="icon-btn" data-close-modal="workspaceModal" aria-label="关闭">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </header>
+      <div class="modal-body modal-form-body">
+        <div class="ws-form-top-row">
+          <div class="field-group" style="flex:1;min-width:0;">
+            <label class="field-label" for="wsModalName">工作区名称</label>
+            <input type="text" id="wsModalName" class="input" placeholder="例如：Backend Core / Web App" autocomplete="off" />
+          </div>
+          <div class="field-group ws-color-field">
+            <label class="field-label">标识色</label>
+            <div class="ws-color-dots" id="wsModalColorDots" role="radiogroup" aria-label="选择工作区标识色"></div>
+          </div>
+        </div>
+
+        <div class="field-group">
+          <div class="ws-folders-head">
+            <div class="ws-folders-head-left">
+              <label class="field-label">工作区文件夹</label>
+              <span class="ws-folder-count-pill" id="wsModalFolderCount">0 目录</span>
+            </div>
+            <button type="button" class="btn btn-secondary btn-xs" id="btnWsPickFolders" title="打开系统目录选择器，支持一次多选多个文件夹">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><line x1="12" y1="11" x2="12" y2="17"/><line x1="9" y1="14" x2="15" y2="14"/></svg>
+              <span>选择文件夹…</span>
+            </button>
+          </div>
+
+          <div class="ws-folder-list" id="wsModalFolderList"></div>
+
+          <div class="ws-manual-add-row">
+            <input type="text" id="wsFolderManualInput" class="input mono" placeholder="手动粘贴目录绝对路径（支持逗号或换行一次添加多个，回车添加）" autocomplete="off" />
+            <button type="button" class="btn btn-secondary btn-sm" id="btnWsAddManualFolders">添加</button>
+          </div>
+          <div class="ws-modal-hint">首个文件夹将作为在此工作区新建对话时的默认工作目录；可在新建或对话中随时切换该工作区内的任意目录。</div>
+        </div>
+
+        <div class="ws-defaults-section">
+          <div class="ws-defaults-section-title">工作区默认策略与指令（可选）</div>
+          <div class="field-group">
+            <label class="field-label" for="wsModalInstructions">工作区默认指令（自动注入该工作区下全部协作对话上下文）</label>
+            <textarea id="wsModalInstructions" class="textarea" rows="3" placeholder="例如：本项目禁止引入第三方 npm 依赖；提交前只运行定向单测；遵守 AGENTS.md 规范..."></textarea>
+          </div>
+          <div class="form-row-2">
+            <div class="field-group">
+              <label class="field-label" for="wsModalDefaultModel">默认模型</label>
+              <input type="text" id="wsModalDefaultModel" class="input mono" list="modelSuggestions" placeholder="留空沿用全局模型" />
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="wsModalDefaultPermissionMode">默认权限模式</label>
+              <select id="wsModalDefaultPermissionMode" class="select">
+                <option value="">沿用默认策略</option>
+                <option value="readonly">只读 (readonly)</option>
+                <option value="safe_auto">安全自动 (safe_auto)</option>
+                <option value="full_auto">全自动 (full_auto)</option>
+              </select>
+            </div>
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="wsModalDefaultPreviewCmd">默认预览命令</label>
+            <input type="text" id="wsModalDefaultPreviewCmd" class="input mono" placeholder="例如：npm run dev -- --port {{port}}" autocomplete="off" />
+          </div>
+        </div>
+      </div>
+      <footer class="modal-footer ws-modal-footer">
+        <button type="button" class="btn btn-danger hidden" id="btnWsDelete">删除工作区</button>
+        <div class="ws-modal-footer-right">
+          <button type="button" class="btn btn-ghost" data-close-modal="workspaceModal">取消</button>
+          <button type="button" class="btn btn-primary" id="btnWsSave">创建工作区</button>
+        </div>
+      </footer>
+    </div>
+  </div>
+
+  <!-- MODAL 11: Move Chat to Workspace Quick Picker -->
+  <div class="modal-backdrop hidden" id="moveChatWorkspaceModal">
+    <div class="modal-sheet modal-sm" role="dialog" aria-modal="true" aria-labelledby="moveChatWsTitle">
+      <header class="modal-header">
+        <h2 class="modal-title" id="moveChatWsTitle">移动到工作区</h2>
+        <button type="button" class="icon-btn" data-close-modal="moveChatWorkspaceModal" aria-label="关闭">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </header>
+      <div class="modal-body modal-form-body">
+        <div class="move-ws-chat-caption truncate" id="moveChatWsCaption"></div>
+        <div class="move-ws-list" id="moveChatWsList" role="listbox" aria-label="选择目标工作区"></div>
+      </div>
+      <footer class="modal-footer ws-modal-footer">
+        <button type="button" class="btn btn-secondary btn-sm" id="btnMoveChatCreateWs">+ 新建工作区</button>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-modal="moveChatWorkspaceModal">关闭</button>
+      </footer>
+    </div>
+  </div>
+
+  <!-- MODAL 12: Rewind History Checkpoints -->
+  <div class="modal-backdrop hidden" id="rewindModal">
+    <div class="modal-sheet modal-md" role="dialog" aria-modal="true" aria-labelledby="rewindModalTitle">
+      <header class="modal-header">
+        <h2 class="modal-title" id="rewindModalTitle">回滚历史快照 (/rewind)</h2>
+        <div class="inline-actions">
+          <button type="button" class="btn btn-ghost btn-xs" id="btnRefreshRewindList">刷新</button>
+          <button type="button" class="icon-btn" data-close-modal="rewindModal" aria-label="关闭">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+      </header>
+      <div class="modal-body modal-form-body">
+        <div class="rewind-modal-hint">
+          回滚会通过隔离索引还原目标快照时的工作区文件，<strong>不改写 Git 分支历史</strong>，且回滚前会自动拍摄一次兜底快照以便随时撤销回滚。
+        </div>
+        <div id="rewindCheckpointList" class="rewind-checkpoint-list">
+          <div class="empty-state">正在加载历史快照...</div>
+        </div>
+      </div>
+      <footer class="modal-footer">
+        <button type="button" class="btn btn-ghost" data-close-modal="rewindModal">关闭</button>
+      </footer>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/mermaid-lite.js"></script>
+  <script src="/terminal-tab.js"></script>
+  <script src="/workbench.js"></script>
+  <script src="/automations-panel.js"></script>
+  <script src="/extensions-panel.js"></script>
+  <script src="/permission-dock.js"></script>
+  <script src="/context-meter.js"></script>
+  <script src="/inbox-panel.js"></script>
+  <script src="/voice-input.js"></script>
+  <script src="/file-mention-picker.js"></script>
+  <script src="/global-search.js"></script>
+  <script src="/chat-ref-picker.js"></script>
+  <script src="/memory-panel.js"></script>
+  <script src="/ask-user-question.js"></script>
+  <script src="/sidebar-context-menu.js"></script>
+  <script src="/selection-comment.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

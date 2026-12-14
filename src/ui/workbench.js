@@ -1,0 +1,7229 @@
+/* ==========================================================================
+   Agent Workbench — Right Resource Workbench & Overview Card Engine
+   Zero-dependency Vanilla JS module exposed on window.AgentWorkbench
+   ========================================================================== */
+
+(function () {
+  "use strict";
+
+  const LS_OVERVIEW_PINNED = "workbench_overview_pinned";
+  const LS_WB_WIDTH = "workbench_wb_width";
+  const LS_DEVTOOLS_H = "workbench_devtools_h";
+  const DEFAULT_WB_WIDTH = 440;
+
+  const WB_SVG = {
+    review: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="12" y1="18" x2="12" y2="12"/><line x1="9" y1="15" x2="15" y2="15"/></svg>',
+    files: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>',
+    folder: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>',
+    browser: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>',
+    resources: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>',
+    members: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>',
+    pin: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>',
+    dots: '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="12" cy="19" r="1.6"/></svg>',
+    search: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>',
+    plus: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>',
+    close: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>',
+    chevRight: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>',
+    chevDown: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>',
+    back: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>',
+    forward: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>',
+    reload: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>',
+    inspect: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3l7.07 16.97 2.51-7.39 7.39-2.51L3 3z"/><path d="M13 13l6 6"/></svg>',
+    camera: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>',
+    external: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>',
+    doc: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>',
+    test: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3h6"/><path d="M10 3v6.5L4.5 19a2 2 0 0 0 1.7 3h11.6a2 2 0 0 0 1.7-3L14 9.5V3"/></svg>',
+    server: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><line x1="6" y1="6.5" x2="6.01" y2="6.5"/><line x1="6" y1="17.5" x2="6.01" y2="17.5"/></svg>',
+    image: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>',
+    play: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 4 20 12 6 20 6 4"/></svg>',
+    stop: '<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>',
+    copy: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
+    quote: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 17 4 12 9 7"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/></svg>',
+    trash: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></svg>',
+    panel: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="15" y1="3" x2="15" y2="21"/></svg>',
+    devtools: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>',
+    terminal: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>',
+    comment: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>',
+    gitBranch: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>',
+    commit: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><line x1="1.05" y1="12" x2="7" y2="12"/><line x1="17.01" y1="12" x2="22.96" y2="12"/></svg>',
+    check: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>',
+    zoomIn: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>',
+    zoomOut: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="8" y1="11" x2="14" y2="11"/></svg>',
+  };
+
+  let B = null; // Bridge injected by app.js
+
+  const wb = {
+    open: false,
+    overviewPinned: loadBool(LS_OVERVIEW_PINNED, true),
+    width: loadWidth(LS_WB_WIDTH, DEFAULT_WB_WIDTH),
+    activeChatId: "",
+    chatStates: new Map(), // chatId -> per-chat workbench state
+    overviewSig: "",
+    overviewMenuOpen: false,
+    nativeLastBoundsKey: "",
+    nativeCurrentUrlByChat: new Map(), // chatId -> last navigated url
+    pendingSnapshots: new Map(), // requestId -> { resolve, reject, timer }
+    pendingNativeCommands: new Map(), // cmdId -> { resolve, reject, timer }
+    pendingIframeCommands: new Map(), // cmdId -> { resolve, reject, timer }
+    bgIframes: new Map(), // chatId -> { chatId, iframe, url, src, proxied, serverId }
+    bgHostEl: null,
+    handledCmdIds: new Set(),
+    logSeq: 1,
+    resizeObserver: null,
+    mutationObserver: null,
+    dragCleanup: null,
+    tabSeq: 1,
+    activeBodyRenderKey: "",
+    mountedTerminalHost: null,
+  };
+
+  function loadBool(key, fallback) {
+    try {
+      const v = localStorage.getItem(key);
+      if (v === "true") return true;
+      if (v === "false") return false;
+    } catch {}
+    return fallback;
+  }
+
+  function loadWidth(key, fallback) {
+    try {
+      const n = Number(localStorage.getItem(key));
+      if (Number.isFinite(n) && n >= 320) return clampWidth(n);
+    } catch {}
+    return fallback;
+  }
+
+  function clampWidth(px) {
+    const ws = typeof document !== "undefined" ? document.getElementById("workspaceMain") : null;
+    const vw = typeof window !== "undefined" ? window.innerWidth || 1280 : 1280;
+    const wsW = ws && ws.clientWidth > 0 ? ws.clientWidth : Math.max(640, vw - (vw > 900 ? 256 : 0));
+    const minChatW = wsW >= 960 ? 340 : 300;
+    const minWb = 320;
+    const maxW = Math.max(minWb, Math.min(wsW - minChatW, Math.floor(wsW * 0.72)));
+    const target = Number.isFinite(Number(px)) ? Number(px) : DEFAULT_WB_WIDTH;
+    return Math.max(minWb, Math.min(maxW, Math.round(target)));
+  }
+
+  function applyWorkbenchWidth(px, { persist = false, forceNative = false } = {}) {
+    const nextW = clampWidth(px);
+    wb.width = nextW;
+    const ws = document.getElementById("workspaceMain");
+    if (ws) ws.style.setProperty("--wb-width", `${nextW}px`);
+    if (persist) saveLS(LS_WB_WIDTH, nextW);
+    syncNativeBrowserBounds({ force: forceNative });
+    return nextW;
+  }
+
+  function saveLS(key, val) {
+    try {
+      localStorage.setItem(key, String(val));
+    } catch {}
+  }
+
+  function esc(str) {
+    return B ? B.esc(str) : String(str ?? "").replace(/[&<>"]/g, (m) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[m]);
+  }
+
+  function stripAnsi(text) {
+    return String(text || "").replace(/\x1B\[[0-9;]*[A-Za-z]/g, "");
+  }
+
+  function redactSensitiveText(raw, maxChars = 4096) {
+    let s = String(raw ?? "");
+    if (!s) return "";
+    s = s
+      .replace(/\b(Bearer)\s+[A-Za-z0-9._~+/=-]{6,}/gi, "$1 [REDACTED]")
+      .replace(/\b(Basic)\s+[A-Za-z0-9+/=]{8,}/gi, "$1 [REDACTED]")
+      .replace(
+        /((?:^|[\r\n])\s*(?:Set-Cookie|Cookie|Authorization|X-Api-Key|X-Auth-Token)\s*:\s*)([^\r\n]+)/gi,
+        "$1[REDACTED]",
+      )
+      .replace(/\b(Cookie|Set-Cookie|Authorization)\s*:\s*([^,\r\n}]+)/gi, "$1: [REDACTED]")
+      .replace(
+        /("(?:authorization|cookie|set-cookie|access_token|accessToken|refresh_token|refreshToken|id_token|idToken|password|secret)"\s*:\s*")([^"]+)(")/gi,
+        "$1[REDACTED]$3",
+      )
+      .replace(
+        /([?&](?:token|access_token|refresh_token|id_token|api_key|apikey|secret|password|auth)=)([^&#\s]+)/gi,
+        "$1[REDACTED]",
+      );
+    const cap = Math.max(32, Number(maxChars) || 4096);
+    if (s.length <= cap) return s;
+    const suffix = "...[truncated]";
+    return `${s.slice(0, Math.max(0, cap - suffix.length))}${suffix}`;
+  }
+
+  function resolveSnapshotTargetUrl(chat, cs, rawUrl) {
+    const targetUrl = normalizeNavUrl(rawUrl);
+    if (!targetUrl) return { targetUrl: "", fetchUrl: "" };
+    const servers = getChatPreviewServers(chat, cs);
+    const srv = matchPreviewServerForUrl(targetUrl, servers);
+    if (srv && !srv.portlessActive && srv.localUrl) {
+      try {
+        const orig = new URL(targetUrl);
+        const loc = new URL(srv.localUrl);
+        loc.pathname = orig.pathname;
+        loc.search = orig.search;
+        loc.hash = orig.hash;
+        return { targetUrl, fetchUrl: loc.href };
+      } catch {}
+    }
+    return { targetUrl, fetchUrl: targetUrl };
+  }
+
+  function isNativeBrowser() {
+    return Boolean(window.__WORKBENCH_NATIVE_BROWSER__ && window.webkit?.messageHandlers?.nativeBrowser);
+  }
+
+  function isLocalHost() {
+    return ["127.0.0.1", "localhost", "::1", "[::1]"].includes(String(location.hostname || "").toLowerCase());
+  }
+
+  function loadDevtoolsHeight(fallback = 220) {
+    try {
+      const n = Number(localStorage.getItem(LS_DEVTOOLS_H));
+      if (Number.isFinite(n) && n >= 130 && n <= 600) return Math.round(n);
+    } catch {}
+    return fallback;
+  }
+
+  function postNative(msg, chatId = "") {
+    if (!isNativeBrowser()) return false;
+    const cid =
+      chatId ||
+      msg.chatId ||
+      wb.activeChatId ||
+      (B?.state?.activeView?.kind === "chat" ? B.state.activeView.id : "") ||
+      "default";
+    try {
+      window.webkit.messageHandlers.nativeBrowser.postMessage({ ...msg, chatId: cid });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function getChatById(chatId) {
+    if (!B || !chatId) return null;
+    return (B.state.chats || []).find((c) => c.id === chatId) || null;
+  }
+
+  function getOrCreateChatState(chatId) {
+    if (!wb.chatStates.has(chatId)) {
+      const launcherId = `tab-${wb.tabSeq++}`;
+      wb.chatStates.set(chatId, {
+        tabs: [{ id: launcherId, kind: "launcher", title: "新标签页" }],
+        activeTabId: launcherId,
+        workspaces: [],
+        workspacesLoaded: false,
+        lastWorkspacePathsSig: "",
+        selectedCwd: "",
+        diffMode: "working",
+        diffView: "unified",
+        diffData: null,
+        diffLoading: false,
+        diffError: "",
+        diffCollapsedFiles: new Set(),
+        diffSelection: null, // { filePath, anchorIdx, startIdx, endIdx }
+        diffComments: [], // { id, filePath, startIdx, endIdx, lineLabel, snippet, comment, createdAt }
+        diffDraftComment: null, // { filePath, startIdx, endIdx, editingId, text }
+        diffCommentSeq: 1,
+        diffCommitOpen: false,
+        diffCommitMsg: "",
+        diffCommitStageAll: true,
+        diffCommitBusy: false,
+        diffBranchDropdownOpen: false,
+        diffBranches: null,
+        diffBranchesLoading: false,
+        diffBranchesError: "",
+        diffNewBranchName: "",
+        diffGitActionBusyPath: "",
+        filesShowHidden: false,
+        filesSearch: "",
+        filesSearchResults: null,
+        filesSearchLoading: false,
+        filesExpandedDirs: new Set([""]),
+        filesDirCache: new Map(), // `${cwd}|${hidden}|${relPath}` -> entries[]
+        filesLoadingDirs: new Set(),
+        fileCache: new Map(), // path -> { loading, data, error, mdMode, htmlMode, selAnchor, selStart, selEnd }
+        resourcesFilter: "all",
+        resourcesLoaded: false,
+        resourcesLoading: false,
+        resourcesList: null, // override/fetched list; falls back to chat.resources
+        previewServers: null, // override/fetched list; falls back to chat.previewServers
+        previewDetected: null,
+        previewDomain: "",
+        editingDomain: false,
+        serverLogs: new Map(), // serverId -> { open, logs, loading }
+        addResourceOpen: false,
+        startServerOpen: false,
+        browser: {
+          url: "",
+          title: "",
+          loading: false,
+          canGoBack: false,
+          canGoForward: false,
+          error: "",
+          bgUrl: "",
+          bgTitle: "",
+          bgLoading: false,
+          bgBusy: false,
+          bgBusyCount: 0,
+          bgActionLabel: "",
+          bgUpdatedAt: 0,
+          bgError: "",
+          inspectMode: false,
+          dropdownOpen: false,
+          serversDrawerOpen: false,
+          navNonce: 0,
+          consoleLogs: [],
+          networkLogs: [],
+          telemetryHydrated: false,
+          devtoolsOpen: false,
+          devtoolsTab: "console",
+          devtoolsHeight: loadDevtoolsHeight(220),
+          consoleFilter: "all",
+          consoleSearch: "",
+          networkFilter: "all",
+          networkSearch: "",
+          expandedLogIds: new Set(),
+          agentBusy: false,
+          fgBusyCount: 0,
+          agentActionLabel: "",
+          telemetryOutbox: [],
+          telemetryFlushTimer: null,
+          lastNavSentSig: "",
+          lastBgNavSentSig: "",
+        },
+        omniboxQuery: "",
+        omniboxActiveIdx: 0,
+        omniboxFiles: [],
+        omniboxSearching: false,
+        omniboxTimer: null,
+        lastMembersSig: "",
+        lastResSig: "",
+      });
+    }
+    return wb.chatStates.get(chatId);
+  }
+
+  function getChatResources(chat, cs) {
+    const raw = Array.isArray(cs?.resourcesList)
+      ? cs.resourcesList
+      : Array.isArray(chat?.resources)
+        ? chat.resources
+        : [];
+    return raw.filter((r) => r && !r.hidden);
+  }
+
+  function getChatPreviewServers(chat, cs) {
+    if (Array.isArray(cs?.previewServers)) return cs.previewServers;
+    if (Array.isArray(chat?.previewServers)) return chat.previewServers;
+    return [];
+  }
+
+  function getChatPreviewDomain(chat, cs) {
+    return String(chat?.previewDomain || cs?.previewDomain || cs?.previewDetected?.boundDomain || "").trim();
+  }
+
+  function getChatBoundPreviewUrl(chat, cs) {
+    const domain = getChatPreviewDomain(chat, cs);
+    if (cs?.previewDetected?.boundUrl && /^https?:\/\//i.test(cs.previewDetected.boundUrl)) {
+      return cs.previewDetected.boundUrl;
+    }
+    if (chat?.previewUrl && /^https?:\/\//i.test(chat.previewUrl)) {
+      return chat.previewUrl;
+    }
+    return domain ? `https://${domain}` : "";
+  }
+
+  function getPrimaryCwd(chat, cs) {
+    if (cs?.selectedCwd) return cs.selectedCwd;
+    if (cs?.workspaces?.length) {
+      const primary = cs.workspaces.find((w) => w.isPrimary) || cs.workspaces[0];
+      if (primary?.path) return primary.path;
+    }
+    return chat?.defaultCwd || chat?.members?.find((m) => m.effectiveCwd)?.effectiveCwd || "";
+  }
+
+  function looksLikeUrl(raw) {
+    const s = String(raw || "").trim();
+    if (!s || /\s/.test(s)) return false;
+    if (/^https?:\/\//i.test(s)) return true;
+    if (/^(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?(\/.*)?$/i.test(s)) return true;
+    if (/^[a-z0-9-]+(\.[a-z0-9-]+)+(:\d+)?(\/.*)?$/i.test(s)) {
+      const ext = s.split("/")[0].split(".").pop().toLowerCase();
+      // Don't mistake source filenames like app.js or styles.css for domains
+      const codeExts = new Set(["js", "mjs", "cjs", "ts", "tsx", "jsx", "css", "scss", "html", "json", "md", "mdx", "py", "go", "rs", "swift", "java", "sh", "yml", "yaml", "txt", "png", "jpg", "svg", "pdf"]);
+      if (!s.includes("/") && !s.includes(":") && codeExts.has(ext)) return false;
+      return true;
+    }
+    return false;
+  }
+
+  function normalizeNavUrl(raw) {
+    const s = String(raw || "").trim();
+    if (!s || /[\r\n\t]/.test(s)) return "";
+    // Block dangerous URI schemes (javascript:, vbscript:, data:, file:, blob:, about:, etc.)
+    if (/^(javascript|vbscript|data|file|blob|about):/i.test(s)) return "";
+    let candidate = s;
+    if (/^https?:\/\//i.test(s)) {
+      candidate = s;
+    } else if (/^(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?(\/.*)?$/i.test(s)) {
+      candidate = `http://${s}`;
+    } else if (/^[a-z][a-z0-9+.-]*:/i.test(s)) {
+      // Unknown non-http(s) scheme (not a host:port like foo.bar:8080)
+      return "";
+    } else {
+      candidate = `https://${s}`;
+    }
+    try {
+      const u = new URL(candidate);
+      if (u.protocol !== "http:" && u.protocol !== "https:") return "";
+      return u.href;
+    } catch {
+      return "";
+    }
+  }
+
+  function matchPreviewServerForUrl(url, servers) {
+    if (!url || !Array.isArray(servers) || !servers.length) return null;
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch {
+      return null;
+    }
+    const hostLower = parsed.hostname.toLowerCase();
+    const parsedPort = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
+    const isLoopback = ["127.0.0.1", "localhost", "0.0.0.0", "[::1]", "::1"].includes(hostLower);
+
+    for (const srv of servers) {
+      if (!srv || (srv.status !== "running" && srv.status !== "starting")) continue;
+      // 1. Match bound preview domain directly (e.g. https://<slug>.localhost/...)
+      if (srv.domain && hostLower === String(srv.domain).trim().toLowerCase()) {
+        return srv;
+      }
+      // 2. Match srv.url origin (bound https domain or direct http url)
+      if (srv.url) {
+        try {
+          const su = new URL(srv.url);
+          const sp = su.port || (su.protocol === "https:" ? "443" : "80");
+          if (su.hostname.toLowerCase() === hostLower && String(sp) === String(parsedPort)) {
+            return srv;
+          }
+        } catch {}
+      }
+      // 3. Match srv.localUrl or loopback port
+      if (isLoopback) {
+        if (srv.port && String(srv.port) === String(parsedPort)) return srv;
+        if (srv.localUrl) {
+          try {
+            const lu = new URL(srv.localUrl);
+            const lp = lu.port || (lu.protocol === "https:" ? "443" : "80");
+            if (String(lp) === String(parsedPort)) return srv;
+          } catch {}
+        }
+      }
+    }
+    return null;
+  }
+
+  function buildIframeSrcForUrl(url, servers) {
+    if (!url) return "";
+    const srv = matchPreviewServerForUrl(url, servers);
+    if (!srv) return { src: url, proxied: false, server: null };
+    try {
+      const u = new URL(url);
+      const pathPart = u.pathname && u.pathname.startsWith("/") ? u.pathname : "/";
+      return {
+        src: `/api/preview-proxy/${encodeURIComponent(srv.id)}${pathPart}${u.search || ""}${u.hash || ""}`,
+        proxied: true,
+        server: srv,
+      };
+    } catch {
+      return { src: url, proxied: false, server: null };
+    }
+  }
+
+  // ==================== Native WKWebView Visibility & Bounds Sync ====================
+
+  function hasBlockingOverlayOpen() {
+    if (document.visibilityState === "hidden") return true;
+    if (document.querySelector(".modal-backdrop:not(.hidden)")) return true;
+    if (document.querySelector("#t3ImageLightbox:not(.hidden)")) return true;
+    if (document.querySelector(".popover-menu:not(.hidden)")) return true;
+    if (document.querySelector("[data-t3-popover]:not(.hidden)")) return true;
+    if (document.querySelector("[data-slash-popover]:not(.hidden)")) return true;
+    if (document.querySelector("[data-mention-popover]:not(.hidden)")) return true;
+    if (document.querySelector(".wb-browser-dropdown:not(.hidden)")) return true;
+    if (document.querySelector(".wb-ov-menu:not(.hidden)")) return true;
+    return false;
+  }
+
+  let _nativeBoundsRaf = 0;
+  function scheduleNativeBrowserBoundsSync({ force = false } = {}) {
+    if (!isNativeBrowser()) return;
+    if (force) {
+      if (_nativeBoundsRaf) {
+        if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(_nativeBoundsRaf);
+        _nativeBoundsRaf = 0;
+      }
+      syncNativeBrowserBounds({ force: true });
+      return;
+    }
+    if (_nativeBoundsRaf) return;
+    if (typeof requestAnimationFrame === "function") {
+      _nativeBoundsRaf = requestAnimationFrame(() => {
+        _nativeBoundsRaf = 0;
+        syncNativeBrowserBounds();
+      });
+    } else {
+      syncNativeBrowserBounds();
+    }
+  }
+
+  function syncNativeBrowserBounds({ force = false } = {}) {
+    if (!isNativeBrowser()) return;
+
+    const activeView = B?.state?.activeView;
+    const isCollab = activeView?.kind === "chat" && Boolean(activeView.id);
+    const cs = isCollab ? wb.chatStates.get(activeView.id) : null;
+    const activeTab = cs ? cs.tabs.find((t) => t.id === cs.activeTabId) : null;
+    const cid = isCollab ? activeView.id : wb.activeChatId || "default";
+
+    // Fast path: skip all 9 DOM queries (viewport + 8 overlay queries) when native browser is not active
+    const browserTabReady =
+      wb.open &&
+      !B?.state?.splitView &&
+      isCollab &&
+      activeTab?.kind === "browser" &&
+      Boolean(cs?.browser?.url) &&
+      !cs?.browser?.serversDrawerOpen;
+
+    if (!browserTabReady) {
+      const key = `hidden:${cid}`;
+      if (force || wb.nativeLastBoundsKey !== key) {
+        wb.nativeLastBoundsKey = key;
+        postNative({ action: "syncBounds", x: 0, y: 0, width: 0, height: 0, visible: false }, cid);
+      }
+      return;
+    }
+
+    const viewport = document.querySelector("#workbenchPane [data-wb-browser-viewport]");
+    const shouldShow = Boolean(viewport) && !hasBlockingOverlayOpen();
+
+    if (!shouldShow) {
+      const key = `hidden:${cid}`;
+      if (force || wb.nativeLastBoundsKey !== key) {
+        wb.nativeLastBoundsKey = key;
+        postNative({ action: "syncBounds", x: 0, y: 0, width: 0, height: 0, visible: false }, cid);
+      }
+      return;
+    }
+
+    const r = viewport.getBoundingClientRect();
+    if (r.width < 20 || r.height < 20) {
+      const key = `hidden:${cid}`;
+      if (force || wb.nativeLastBoundsKey !== key) {
+        wb.nativeLastBoundsKey = key;
+        postNative({ action: "syncBounds", x: 0, y: 0, width: 0, height: 0, visible: false }, cid);
+      }
+      return;
+    }
+
+    const payload = {
+      action: "syncBounds",
+      x: Math.round(r.left),
+      y: Math.round(r.top),
+      width: Math.round(r.width),
+      height: Math.round(r.height),
+      visible: true,
+    };
+    const key = `${cid}:${payload.x}:${payload.y}:${payload.width}:${payload.height}:1`;
+    if (force || wb.nativeLastBoundsKey !== key) {
+      wb.nativeLastBoundsKey = key;
+      postNative(payload, cid);
+    }
+  }
+
+  function hideNativeBrowserImmediately(chatId = "") {
+    if (!isNativeBrowser()) return;
+    const cid = chatId || wb.activeChatId || "default";
+    const key = `hidden:${cid}`;
+    if (wb.nativeLastBoundsKey !== key) {
+      wb.nativeLastBoundsKey = key;
+      postNative({ action: "syncBounds", x: 0, y: 0, width: 0, height: 0, visible: false }, cid);
+    }
+  }
+
+  function resetInspectModeForChat(chatId) {
+    const cs = chatId ? wb.chatStates.get(chatId) : null;
+    if (cs?.browser?.inspectMode) {
+      cs.browser.inspectMode = false;
+    }
+    if (isNativeBrowser()) {
+      postNative({ action: "setInspectMode", enabled: false }, chatId || wb.activeChatId || "default");
+    }
+  }
+
+  function navigateNativeIfNeeded(chatId, url, { force = false } = {}) {
+    if (!isNativeBrowser() || !url) return;
+    const cid = chatId || wb.activeChatId || "default";
+    if (force || wb.nativeCurrentUrlByChat.get(cid) !== url) {
+      wb.nativeCurrentUrlByChat.set(cid, url);
+      postNative({ action: "navigate", url }, cid);
+    }
+  }
+
+  async function handleElementPicked(chatId, element, screenshotBase64 = "") {
+    if (!B || !element) return;
+    const targetChatId = chatId || wb.activeChatId || (B.state.activeView?.kind === "chat" ? B.state.activeView.id : "");
+    if (!targetChatId) return;
+
+    const tag = String(element.tagName || "el").toLowerCase().replace(/[^a-z0-9_-]/g, "") || "el";
+    let uploaded = null;
+    if (screenshotBase64) {
+      try {
+        const res = await B.api("/api/attachments", {
+          method: "POST",
+          body: JSON.stringify({
+            name: `element-${tag}-${Date.now()}.png`,
+            mimeType: "image/png",
+            dataBase64: screenshotBase64.startsWith("data:")
+              ? screenshotBase64
+              : `data:image/png;base64,${screenshotBase64}`,
+          }),
+        });
+        uploaded = res.attachment || null;
+      } catch (err) {
+        B.showToast(`元素截图保存失败（已保留元素信息）: ${err.message}`, true);
+      }
+    }
+
+    const cs = wb.chatStates.get(targetChatId);
+    const pageUrl = element.pageUrl || cs?.browser?.url || "";
+    const pageTitle = element.pageTitle || cs?.browser?.title || "";
+    const selector = String(element.selector || element.domPath || tag).trim();
+    const userNote = String(element.userNote || "").trim();
+
+    const chip = {
+      kind: "element",
+      name: `<${tag}> ${selector.slice(0, 48)}`,
+      pageUrl,
+      pageTitle,
+      selector,
+      domPath: String(element.domPath || ""),
+      tagName: tag,
+      textSnippet: String(element.textSnippet || "").slice(0, 400),
+      outerHTMLSnippet: String(element.outerHTMLSnippet || "").slice(0, 1200),
+      rect: element.rect || null,
+      computedStyles: element.computedStyles || null,
+      userNote,
+      path: uploaded?.path || "",
+      url: uploaded?.url || "",
+      screenshotPath: uploaded?.path || "",
+      screenshotUrl: uploaded?.url || "",
+      size: uploaded?.size || 0,
+      mimeType: uploaded?.mimeType || (uploaded?.path ? "image/png" : ""),
+    };
+
+    const draftKey = `chat:${targetChatId}`;
+    const cur = [...B.getDraftAttachments(draftKey), chip].slice(0, 20);
+    B.setDraftAttachments(draftKey, cur);
+    B.refreshChatComposerAttachments(targetChatId, { focus: true });
+    B.showToast(`已将元素 <${tag}> 加入对话框${userNote ? `（${userNote.slice(0, 24)}）` : ""}，可继续点选或 @研发 发送`);
+  }
+
+  function handleNativeBrowserEvent(ev) {
+    if (!ev || typeof ev !== "object") return;
+    const chatId = ev.chatId && ev.chatId !== "default" ? ev.chatId : wb.activeChatId;
+    const cs = chatId ? getOrCreateChatState(chatId) : null;
+
+    if (ev.type === "telemetry") {
+      const src = ev.source === "background" ? "background" : "foreground";
+      if (chatId && Array.isArray(ev.events) && ev.events.length) {
+        ingestLocalTelemetry(chatId, ev.events, { source: src });
+      }
+      return;
+    }
+
+    if (ev.type === "commandResult") {
+      const pending = wb.pendingNativeCommands.get(ev.cmdId);
+      if (pending) {
+        clearTimeout(pending.timer);
+        wb.pendingNativeCommands.delete(ev.cmdId);
+        if (ev.ok === false) pending.reject(new Error(ev.error || "Native browser command failed"));
+        else pending.resolve(ev.result ?? null);
+      }
+      return;
+    }
+
+    if (ev.type === "navState") {
+      if (!cs) return;
+      const b = cs.browser;
+      const src = ev.source === "background" ? "background" : "foreground";
+      if (src === "background") {
+        if (typeof ev.url === "string" && ev.url) b.bgUrl = ev.url;
+        if (typeof ev.title === "string") b.bgTitle = ev.title;
+        b.bgLoading = Boolean(ev.loading);
+        if (typeof ev.error === "string") b.bgError = ev.error;
+        b.bgUpdatedAt = Date.now();
+        updateBackgroundStatusIndicatorInPlace(chatId);
+        sendNavStateTelemetry(
+          chatId,
+          { url: b.bgUrl, title: b.bgTitle, loading: b.bgLoading },
+          { source: "background" },
+        );
+        return;
+      }
+      if (typeof ev.url === "string" && ev.url) {
+        b.url = ev.url;
+        wb.nativeCurrentUrlByChat.set(chatId, ev.url);
+      }
+      if (typeof ev.title === "string") b.title = ev.title;
+      b.loading = Boolean(ev.loading);
+      b.canGoBack = Boolean(ev.canGoBack);
+      b.canGoForward = Boolean(ev.canGoForward);
+      b.error = ev.error || "";
+      if (chatId === wb.activeChatId) updateBrowserToolbarInPlace(cs);
+      sendNavStateTelemetry(chatId, { url: b.url, title: b.title, loading: b.loading }, { source: "foreground" });
+      return;
+    }
+
+    if (ev.type === "inspectModeChanged") {
+      if (!cs) return;
+      cs.browser.inspectMode = Boolean(ev.enabled);
+      if (chatId === wb.activeChatId) updateBrowserToolbarInPlace(cs);
+      return;
+    }
+
+    if (ev.type === "elementPicked") {
+      void handleElementPicked(chatId, ev.element, ev.screenshotBase64 || "");
+      return;
+    }
+
+    if (ev.type === "snapshot") {
+      const req = wb.pendingSnapshots.get(ev.requestId);
+      if (req) {
+        clearTimeout(req.timer);
+        wb.pendingSnapshots.delete(ev.requestId);
+        if (ev.error) req.reject(new Error(ev.error));
+        else req.resolve(ev);
+      }
+    }
+  }
+
+  // ==================== Browser Console & Network Telemetry Pipeline ====================
+
+  function sendNavStateTelemetry(chatId, navState, { source = "foreground" } = {}) {
+    if (!B || !chatId || !navState) return;
+    const cs = wb.chatStates.get(chatId);
+    if (!cs) return;
+    const slot = source === "background" ? "background" : "foreground";
+    const sig = `${slot}|${navState.url || ""}|${navState.title || ""}|${navState.loading ? 1 : 0}`;
+    if (slot === "background") {
+      if (cs.browser.lastBgNavSentSig === sig) return;
+      cs.browser.lastBgNavSentSig = sig;
+    } else {
+      if (cs.browser.lastNavSentSig === sig) return;
+      cs.browser.lastNavSentSig = sig;
+    }
+    B.api(`/api/chats/${encodeURIComponent(chatId)}/browser/telemetry`, {
+      method: "POST",
+      body: JSON.stringify({ navState: { ...navState, source: slot }, source: slot }),
+    }).catch(() => {});
+  }
+
+  function flushTelemetryOutbox(chatId) {
+    const cs = wb.chatStates.get(chatId);
+    if (!cs || !B) return;
+    if (cs.browser.telemetryFlushTimer) {
+      clearTimeout(cs.browser.telemetryFlushTimer);
+      cs.browser.telemetryFlushTimer = null;
+    }
+    const batch = cs.browser.telemetryOutbox.splice(0, 100);
+    if (!batch.length) return;
+    const fgEvents = [];
+    const bgEvents = [];
+    for (const item of batch) {
+      if (item && item.telemetrySource === "background") bgEvents.push(item);
+      else fgEvents.push(item);
+    }
+    if (fgEvents.length) {
+      const navState = cs.browser.url
+        ? { url: cs.browser.url, title: cs.browser.title || "", loading: Boolean(cs.browser.loading), source: "foreground" }
+        : undefined;
+      B.api(`/api/chats/${encodeURIComponent(chatId)}/browser/telemetry`, {
+        method: "POST",
+        body: JSON.stringify({ events: fgEvents, source: "foreground", ...(navState ? { navState } : {}) }),
+      }).catch(() => {});
+    }
+    if (bgEvents.length) {
+      const bgNavState = cs.browser.bgUrl
+        ? { url: cs.browser.bgUrl, title: cs.browser.bgTitle || "", loading: Boolean(cs.browser.bgLoading), source: "background" }
+        : undefined;
+      B.api(`/api/chats/${encodeURIComponent(chatId)}/browser/telemetry`, {
+        method: "POST",
+        body: JSON.stringify({ events: bgEvents, source: "background", ...(bgNavState ? { navState: bgNavState } : {}) }),
+      }).catch(() => {});
+    }
+  }
+
+  const RESOURCE_RECONCILE_WINDOW_MS = 1500;
+
+  function getNetworkEntryStatus(n) {
+    const st = Number(n?.status);
+    return Number.isFinite(st) && st > 0 ? st : 0;
+  }
+
+  function isNetworkEntryFailed(n) {
+    if (!n || typeof n !== "object") return false;
+    const st = getNetworkEntryStatus(n);
+    return Boolean(n.failed) || st >= 400 || (st === 0 && n.kind !== "resource");
+  }
+
+  function getNetworkStatusPresentation(n) {
+    const st = getNetworkEntryStatus(n);
+    const isFail = isNetworkEntryFailed(n);
+    const statusCls = isFail ? "s-err" : st >= 200 && st < 300 ? "s-2xx" : st >= 300 && st < 400 ? "s-3xx" : "s-other";
+    const statusLabel = st > 0 ? String(st) : isFail ? "ERR" : "—";
+    return { st, isFail, statusCls, statusLabel };
+  }
+
+  function reconcileResourceNetworkLog(list, ev) {
+    if (!Array.isArray(list) || !ev || ev.kind !== "resource" || !ev.url) return false;
+    const evStatus = getNetworkEntryStatus(ev);
+    const evFailed = isNetworkEntryFailed(ev);
+    const evTs = Number(ev.ts || 0);
+    const evSlot = ev.telemetrySource === "background" || ev.source === "background" ? "background" : "foreground";
+
+    for (let i = list.length - 1; i >= 0 && i >= list.length - 25; i--) {
+      const existing = list[i];
+      if (!existing || existing.kind !== "resource" || existing.url !== ev.url) continue;
+      const exSlot = existing.telemetrySource === "background" || existing.source === "background" ? "background" : "foreground";
+      if (exSlot !== evSlot) continue;
+      if (Math.abs(evTs - Number(existing.ts || 0)) > RESOURCE_RECONCILE_WINDOW_MS) continue;
+
+      const existingStatus = getNetworkEntryStatus(existing);
+      const existingFailed = isNetworkEntryFailed(existing);
+
+      // 1. Existing non-failed status-0 resource timing entry + incoming failure -> upgrade in place
+      if (!existingFailed && existingStatus === 0 && evFailed) {
+        existing.failed = true;
+        existing.ok = false;
+        if (evStatus > 0) existing.status = evStatus;
+        if (ev.statusText) existing.statusText = ev.statusText;
+        if (ev.error) existing.error = ev.error;
+        if (!existing.durationMs && ev.durationMs) existing.durationMs = ev.durationMs;
+        if (!existing.transferSize && ev.transferSize) existing.transferSize = ev.transferSize;
+        if ((!existing.initiatorType || existing.initiatorType === "other" || existing.initiatorType === "resource") && ev.initiatorType) {
+          existing.initiatorType = ev.initiatorType;
+        }
+        return true;
+      }
+
+      // 2. Existing failed resource + incoming status-0 non-failed PerformanceObserver entry -> enrich without clearing failure
+      if (existingFailed && !evFailed && evStatus === 0) {
+        if (!existing.durationMs && ev.durationMs) existing.durationMs = ev.durationMs;
+        if (!existing.transferSize && ev.transferSize) existing.transferSize = ev.transferSize;
+        return true;
+      }
+
+      // 3. Both failed for same URL within dedup window (e.g. DOM error status 0 + PerformanceObserver 404/500) -> merge into richer record
+      if (existingFailed && evFailed && (existingStatus === 0 || evStatus === 0)) {
+        if (existingStatus === 0 && evStatus > 0) {
+          existing.status = evStatus;
+          if (ev.statusText) existing.statusText = ev.statusText;
+          if (ev.error) existing.error = ev.error;
+        } else if (!existing.error && ev.error) {
+          existing.error = ev.error;
+        }
+        if (!existing.durationMs && ev.durationMs) existing.durationMs = ev.durationMs;
+        if (!existing.transferSize && ev.transferSize) existing.transferSize = ev.transferSize;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function formatFailedNetworkQuote(b) {
+    const fails = (b?.networkLogs || []).filter((n) => isNetworkEntryFailed(n)).slice(-10);
+    if (!fails.length) return "";
+    const lines = fails.map((n) => {
+      const code = getNetworkEntryStatus(n);
+      const st = code > 0 ? code : "ERR";
+      const reqUrl = redactSensitiveText(n.url || "", 512);
+      const body = n.responseBodyPreview ? `\n  响应: ${redactSensitiveText(n.responseBodyPreview, 400)}` : "";
+      const err = n.error ? `\n  错误: ${redactSensitiveText(n.error, 300)}` : "";
+      return `- [${st}] ${String(n.method || "GET").toUpperCase()} ${reqUrl}${n.durationMs ? ` (${Math.round(n.durationMs)}ms)` : ""}${err}${body}`;
+    });
+    const safePage = redactSensitiveText(b?.url || "当前页面", 512);
+    return `浏览器网络异常请求（${safePage}）：\n\`\`\`text\n${lines.join("\n")}\n\`\`\`\n`;
+  }
+
+  function ingestLocalTelemetry(chatId, rawEvents, { source = "foreground" } = {}) {
+    if (!chatId || !Array.isArray(rawEvents) || !rawEvents.length) return;
+    const cs = getOrCreateChatState(chatId);
+    const b = cs.browser;
+    const slot = source === "background" ? "background" : "foreground";
+    let urgent = false;
+
+    for (const raw of rawEvents) {
+      if (!raw || typeof raw !== "object") continue;
+      const evSlot =
+        raw.telemetrySource === "background" || (raw.category === "network" && raw.source === "background")
+          ? "background"
+          : raw.telemetrySource === "foreground"
+            ? "foreground"
+            : slot;
+      const ev = { ...raw, telemetrySource: evSlot, _lid: raw.id || `lt_${wb.logSeq++}`, ts: Number(raw.ts || Date.now()) };
+      if (ev.category === "network") {
+        ev.source = evSlot;
+        ev.url = redactSensitiveText(ev.url || "", 2048);
+        ev.pageUrl = redactSensitiveText(ev.pageUrl || "", 2048);
+        if (ev.error) ev.error = redactSensitiveText(ev.error, 1024);
+        if (ev.requestBodyPreview) ev.requestBodyPreview = redactSensitiveText(ev.requestBodyPreview, 4096);
+        if (ev.responseBodyPreview) ev.responseBodyPreview = redactSensitiveText(ev.responseBodyPreview, 4096);
+        // Dedup noisy resource timing when fetch/xhr already recorded same URL & slot within 1500ms
+        if (ev.kind === "resource" && ev.url) {
+          const dup = b.networkLogs.slice(-25).some(
+            (n) =>
+              (n.kind === "fetch" || n.kind === "xhr") &&
+              n.url === ev.url &&
+              (n.telemetrySource || n.source || "foreground") === evSlot &&
+              Math.abs((ev.ts || 0) - (n.ts || 0)) <= RESOURCE_RECONCILE_WINDOW_MS,
+          );
+          if (dup) continue;
+        }
+        const mergedResource = ev.kind === "resource" && ev.url ? reconcileResourceNetworkLog(b.networkLogs, ev) : false;
+        if (!mergedResource) {
+          b.networkLogs.push(ev);
+          if (b.networkLogs.length > 300) b.networkLogs.splice(0, b.networkLogs.length - 300);
+        }
+        if (isNetworkEntryFailed(ev)) urgent = true;
+      } else {
+        ev.category = "console";
+        ev.level = String(ev.level || "log").toLowerCase();
+        ev.text = redactSensitiveText(ev.text || "", 4096);
+        const rawArgs = Array.isArray(ev.argsPreview) ? ev.argsPreview.join(" ") : ev.argsPreview || "";
+        ev.argsPreview = redactSensitiveText(rawArgs, 4096);
+        if (ev.stack) ev.stack = redactSensitiveText(ev.stack, 4096);
+        if (ev.source) ev.source = redactSensitiveText(ev.source, 512);
+        if (ev.pageUrl) ev.pageUrl = redactSensitiveText(ev.pageUrl, 2048);
+        b.consoleLogs.push(ev);
+        if (b.consoleLogs.length > 300) b.consoleLogs.splice(0, b.consoleLogs.length - 300);
+        if (ev.level === "error") urgent = true;
+      }
+      b.telemetryOutbox.push({
+        ...raw,
+        telemetrySource: evSlot,
+        ...(raw.category === "network" ? { source: evSlot } : {}),
+      });
+    }
+
+    if (urgent || b.telemetryOutbox.length >= 20) {
+      flushTelemetryOutbox(chatId);
+    } else if (!b.telemetryFlushTimer) {
+      b.telemetryFlushTimer = setTimeout(() => flushTelemetryOutbox(chatId), 350);
+    }
+
+    if (wb.open && wb.activeChatId === chatId) {
+      scheduleDevtoolsUpdate(chatId);
+    }
+  }
+
+  async function hydrateTelemetryIfNeeded(chatId, { force = false } = {}) {
+    if (!B || !chatId) return;
+    const cs = getOrCreateChatState(chatId);
+    const b = cs.browser;
+    if (!force && (b.telemetryHydrated || b.consoleLogs.length > 0 || b.networkLogs.length > 0)) return;
+    b.telemetryHydrated = true;
+    try {
+      const [cRes, nRes] = await Promise.all([
+        B.api(`/api/chats/${encodeURIComponent(chatId)}/browser/console?limit=200`).catch(() => null),
+        B.api(`/api/chats/${encodeURIComponent(chatId)}/browser/network?limit=200`).catch(() => null),
+      ]);
+      if (Array.isArray(cRes?.entries) && (force || b.consoleLogs.length === 0)) {
+        b.consoleLogs = cRes.entries.map((e) => ({ ...e, _lid: e.id || `lt_${wb.logSeq++}` })).slice(-300);
+      }
+      if (Array.isArray(nRes?.entries) && (force || b.networkLogs.length === 0)) {
+        b.networkLogs = nRes.entries.map((e) => ({ ...e, _lid: e.id || `lt_${wb.logSeq++}` })).slice(-300);
+      }
+      if (wb.open && wb.activeChatId === chatId) {
+        updateDevtoolsInPlace(chatId);
+      }
+    } catch {}
+  }
+
+  // ==================== Overview Card ====================
+
+  function computeChatProgressStats(chat) {
+    const members = chat?.members || [];
+    const timeline = chat?.timeline || [];
+    let toolCalls = 0;
+    for (const item of timeline) {
+      if (Array.isArray(item.workLog)) {
+        for (const w of item.workLog) {
+          if (w && w.kind !== "thinking") toolCalls++;
+        }
+      }
+    }
+    const busyMembers = [];
+    let queuedCount = 0;
+    let earliestStart = 0;
+    for (const m of members) {
+      const rt = m.runtime || {};
+      if (Array.isArray(rt.liveWorkLog)) {
+        for (const w of rt.liveWorkLog) {
+          if (w && w.kind !== "thinking") toolCalls++;
+        }
+      }
+      if ((rt.pendingCount || 0) > 0) queuedCount += Number(rt.pendingCount || 0);
+      if (rt.busy || rt.inTurn) {
+        busyMembers.push(m);
+        if (rt.startedAt && (!earliestStart || rt.startedAt < earliestStart)) {
+          earliestStart = rt.startedAt;
+        }
+      }
+    }
+    busyMembers.sort((a, b) => (a.runtime?.startedAt || Number.MAX_SAFE_INTEGER) - (b.runtime?.startedAt || Number.MAX_SAFE_INTEGER));
+
+    let totalElapsedMs = 0;
+    if (earliestStart) {
+      totalElapsedMs = Math.max(0, Date.now() - earliestStart);
+    } else {
+      for (const item of timeline) {
+        if (item.meta?.elapsedMs) totalElapsedMs += Number(item.meta.elapsedMs) || 0;
+      }
+    }
+
+    const devCount = members.filter((m) => m.role === "dev").length;
+    const qaCount = members.filter((m) => m.role === "qa").length;
+    const roleParts = [];
+    if (devCount > 0) roleParts.push(`${devCount} 研发`);
+    if (qaCount > 0) roleParts.push(`${qaCount} 测试`);
+    const roleSummary = roleParts.join(" · ");
+
+    const rawBatch = chat?.activeDispatch && typeof chat.activeDispatch === "object" ? chat.activeDispatch : null;
+    const batchTasks = Array.isArray(rawBatch?.tasks) ? rawBatch.tasks : [];
+    const batchSummary = rawBatch && batchTasks.length
+      ? {
+          id: rawBatch.id || "",
+          title: rawBatch.title || "",
+          status: rawBatch.status || "running",
+          total: batchTasks.length,
+          done: batchTasks.filter((t) => t.status === "done").length,
+          running: batchTasks.filter((t) => t.status === "running").length,
+          failed: batchTasks.filter((t) => t.status === "error").length,
+          aborted: batchTasks.filter((t) => t.status === "aborted").length,
+          tasks: batchTasks,
+        }
+      : null;
+
+    const activeLead = busyMembers[0] || null;
+    const statusText = activeLead
+      ? busyMembers.length > 1
+        ? `${busyMembers.length} 位角色并行处理中`
+        : `${activeLead.label}: ${activeLead.runtime?.lastActivity || "正在思考与执行..."}`
+      : batchSummary && batchSummary.status === "completed"
+        ? `分工已完成 · ${batchSummary.done}/${batchSummary.total}`
+        : batchSummary && batchSummary.status === "partial_failed"
+          ? `分工部分异常 · ${batchSummary.done}/${batchSummary.total}`
+          : members.length
+            ? roleSummary
+              ? `已就绪 · ${roleSummary}`
+              : `已就绪 · ${members.length} 位角色协作`
+            : "空闲";
+
+    return {
+      toolCalls,
+      busyCount: busyMembers.length,
+      queuedCount,
+      busyMembers,
+      earliestStart,
+      totalElapsedMs,
+      statusText,
+      roleSummary,
+      batchSummary,
+    };
+  }
+
+  function fmtCompactElapsed(ms) {
+    const sec = Math.max(0, Math.floor(Number(ms || 0) / 1000));
+    if (sec < 60) return `${sec}s`;
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    if (h > 0) return m > 0 ? `${h}h ${m}m` : `${h}h`;
+    return s > 0 ? `${m}m ${s}s` : `${m}m`;
+  }
+
+  function resourceKindLabel(kind) {
+    switch (kind) {
+      case "doc": return "文档";
+      case "test": return "测试";
+      case "browser": return "页面";
+      case "evidence": return "佐证";
+      case "artifact": return "产物";
+      default: return "资源";
+    }
+  }
+
+  function cleanSingleLineText(raw, maxLen = 64) {
+    const s = stripAnsi(String(raw ?? ""))
+      .replace(/[\r\n\t]+/g, " ")
+      .replace(/\s{2,}/g, " ")
+      .trim();
+    if (!s) return "";
+    if (maxLen > 0 && s.length > maxLen) {
+      return `${s.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+    }
+    return s;
+  }
+
+  function formatCleanResourceTitle(res, { maxLen = 52, fallback = "未命名资源" } = {}) {
+    const raw = String(res?.title || res?.path || res?.url || "").trim();
+    if (!raw) return fallback;
+    const lines = stripAnsi(raw)
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    let picked = lines[0] || raw;
+    if (lines.length > 1) {
+      const meaningful = lines.find((l) => !/^(set\s+-[a-z]+|cd\s+\S+|export\s+\S+|#.*)$/i.test(l));
+      if (meaningful) picked = meaningful;
+    }
+    picked = picked.replace(/^cd\s+(?:"[^"]+"|'[^']+'|\S+)\s*&&\s*/i, "");
+    return cleanSingleLineText(picked, maxLen) || fallback;
+  }
+
+  function getResourceDedupKey(res, cleanTitle) {
+    if (!res || res.pinned) return `id:${res?.id || Math.random()}`;
+    if (res.kind === "test") {
+      const norm = String(cleanTitle || "")
+        .toLowerCase()
+        .replace(/\s+/g, " ")
+        .replace(/\b\d{4,}\b/g, "#")
+        .trim()
+        .slice(0, 44);
+      return `test:${norm}`;
+    }
+    if (res.path) return `path:${res.path}`;
+    if (res.url) return `url:${res.url}`;
+    return `other:${res.kind || ""}:${String(cleanTitle || "").toLowerCase()}`;
+  }
+
+  function pickCompactRecentResources(resources, limit = 4) {
+    const sorted = [...(resources || [])].sort(
+      (a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0),
+    );
+    const seen = new Set();
+    const picked = [];
+    for (const r of sorted) {
+      const cleanTitle = formatCleanResourceTitle(r, { maxLen: 48 });
+      const key = getResourceDedupKey(r, cleanTitle);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      picked.push({ res: r, cleanTitle });
+      if (picked.length >= limit) break;
+    }
+    return { sorted, picked };
+  }
+
+  function resourceKindIcon(res) {
+    if (res?.kind === "test") return WB_SVG.test;
+    if (res?.kind === "doc") return WB_SVG.doc;
+    if (res?.kind === "browser") return WB_SVG.browser;
+    if (res?.kind === "evidence") return WB_SVG.image;
+    return WB_SVG.files;
+  }
+
+  function getLatestChatDiffSummary(chat, cs) {
+    if (cs?.diffData?.summary) {
+      const s = cs.diffData.summary;
+      if (s.added || s.removed || s.files) return s;
+    }
+    const tl = chat?.timeline || [];
+    for (let i = tl.length - 1; i >= 0; i--) {
+      const d = tl[i]?.meta?.diffStats;
+      if (d && (d.added || d.removed)) return { added: d.added || 0, removed: d.removed || 0, files: 0 };
+    }
+    return null;
+  }
+
+  let _lastOverviewFastRef = null;
+  let _lastOverviewFastHost = null;
+  let _lastOverviewFastAt = 0;
+
+  function renderOverviewInto(chat, hostEl, { force = false } = {}) {
+    if (!hostEl) return;
+    const shouldShow = Boolean(chat && !wb.open && wb.overviewPinned && !B?.state?.splitView);
+    if (!shouldShow) {
+      if (hostEl.innerHTML) hostEl.innerHTML = "";
+      wb.overviewSig = "";
+      wb.overviewMenuOpen = false;
+      _lastOverviewFastRef = null;
+      _lastOverviewFastHost = null;
+      return;
+    }
+
+    const nowMs = Date.now();
+    if (
+      !force &&
+      _lastOverviewFastRef === chat &&
+      _lastOverviewFastHost === hostEl &&
+      hostEl.firstElementChild &&
+      nowMs - _lastOverviewFastAt < 32
+    ) {
+      return;
+    }
+    _lastOverviewFastRef = chat;
+    _lastOverviewFastHost = hostEl;
+    _lastOverviewFastAt = nowMs;
+
+    const cs = getOrCreateChatState(chat.id);
+    const resources = getChatResources(chat, cs);
+    const { sorted: sortedRes, picked: recentRes } = pickCompactRecentResources(resources, 3);
+    const servers = getChatPreviewServers(chat, cs);
+    const runningServers = servers.filter((s) => s.status === "running" || s.status === "starting");
+    const activePreviewDomain = runningServers[0]?.domain || getChatPreviewDomain(chat, cs);
+    const members = chat.members || [];
+    const progress = computeChatProgressStats(chat);
+    const diffSum = getLatestChatDiffSummary(chat, cs);
+    const batch = progress.batchSummary;
+
+    const getProg = (m) => (B?.normalizeMemberProgress ? B.normalizeMemberProgress(m) : m?.runtime?.progress || null);
+    const getVer = (m) => (B?.normalizeMemberVerification ? B.normalizeMemberVerification(m) : m?.runtime?.verification || null);
+    const getProgSig = (m) => {
+      if (B?.computeMemberProgressSig) return B.computeMemberProgressSig(m);
+      const p = m?.runtime?.progress;
+      const v = m?.runtime?.verification;
+      return `${p?.percent ?? ""}:${p?.currentStepIndex || 0}:${p?.status || ""}:${p?.remainingSummary || ""}:${v?.status || ""}:${v?.attempts || 0}`;
+    };
+
+    const sig = [
+      chat.id,
+      members.length,
+      progress.busyCount,
+      progress.queuedCount,
+      progress.toolCalls,
+      progress.statusText,
+      members
+        .map((m) => `${m.id}:${m.label}:${m.specialty || ""}:${m.currentTask || ""}:${m.runtime?.busy ? 1 : 0}:${m.runtime?.lastActivity || ""}:${m.runtime?.pendingCount || 0}:${m.runtime?.startedAt || 0}:${getProgSig(m)}`)
+        .join(","),
+      batch ? `${batch.id}:${batch.status}:${batch.done}/${batch.total}:${batch.failed}:${batch.aborted}:${batch.title}` : "",
+      chat.teamStats ? `${chat.teamStats.devCount}:${chat.teamStats.qaCount}:${chat.teamStats.dynamicCount}` : "",
+      diffSum ? `${diffSum.files}:${diffSum.added}:${diffSum.removed}` : "",
+      runningServers.length,
+      activePreviewDomain,
+      recentRes.map(({ res: r, cleanTitle }) => `${r.id}:${r.status || ""}:${r.pinned ? 1 : 0}:${cleanTitle}`).join(","),
+      sortedRes.length,
+      wb.overviewMenuOpen ? 1 : 0,
+    ].join("|");
+
+    if (!force && wb.overviewSig === sig && hostEl.firstElementChild) {
+      // Only update elapsed clocks in place
+      const elEl = hostEl.querySelector("[data-ov-elapsed]");
+      if (elEl && progress.earliestStart) {
+        elEl.textContent = `耗时 ${fmtCompactElapsed(Date.now() - progress.earliestStart)}`;
+      }
+      hostEl.querySelectorAll("[data-ov-worker-elapsed]").forEach((wEl) => {
+        const ws = Number(wEl.getAttribute("data-ov-start") || 0);
+        if (ws > 0) wEl.textContent = fmtCompactElapsed(Date.now() - ws);
+      });
+      return;
+    }
+    wb.overviewSig = sig;
+
+    const diffBadge = diffSum
+      ? diffSum.added || diffSum.removed
+        ? `<span class="diff-stat"><span class="diff-add">+${diffSum.added || 0}</span><span class="diff-del">-${diffSum.removed || 0}</span></span>`
+        : diffSum.files
+          ? `<span class="wb-ov-item-count">${diffSum.files}</span>`
+          : ""
+      : "";
+
+    const resSectionHtml = recentRes.length
+      ? `
+        <div class="wb-ov-divider"></div>
+        <div class="wb-ov-section">
+          <div class="wb-ov-sec-head">
+            <span>对话资源</span>
+            ${sortedRes.length > recentRes.length ? `<button type="button" class="wb-ov-link-btn" data-ov-open="resources">全部 ${sortedRes.length}</button>` : `<button type="button" class="wb-ov-link-btn" data-ov-open="resources">管理</button>`}
+          </div>
+          ${recentRes
+            .map(({ res: r, cleanTitle }) => {
+              const isFailedTest = r.kind === "test" && (r.status === "fail" || r.status === "failed");
+              return `
+            <button type="button" class="wb-ov-res-row" data-ov-res="${esc(r.id)}" title="${esc(cleanSingleLineText(r.summary || r.title || r.path || r.url || "", 180))}">
+              <span class="wb-ov-item-icon${isFailedTest ? " is-error" : ""}">${resourceKindIcon(r)}</span>
+              <span class="wb-ov-res-title">${esc(cleanTitle)}</span>
+              <span class="wb-ov-res-kind${isFailedTest ? " is-error" : ""}">${esc(resourceKindLabel(r.kind))}</span>
+            </button>`;
+            })
+            .join("")}
+        </div>`
+      : "";
+
+    const busyIdSet = new Set(progress.busyMembers.map((m) => m.id));
+    const verifyRank = { failed: 0, retrying: 1, checking: 2 };
+    const verifiedMembers = members
+      .map((m) => ({ m, ver: getVer(m), prog: getProg(m) }))
+      .filter(({ m, ver }) => !busyIdSet.has(m.id) && ver && (ver.status === "failed" || ver.status === "retrying" || ver.status === "checking"))
+      .sort(
+        (a, b) =>
+          (verifyRank[a.ver.status] ?? 9) - (verifyRank[b.ver.status] ?? 9) ||
+          (b.ver.checkedAt || 0) - (a.ver.checkedAt || 0),
+      )
+      .slice(0, 2);
+
+    const renderOvVerifyPill = (ver) => {
+      if (!ver || ver.status === "idle") return "";
+      if (ver.status === "retrying") return `<span class="wb-ov-verify-pill is-retrying">↻ ${ver.attempts || 1}/${ver.maxAttempts || 2}</span>`;
+      if (ver.status === "failed") return '<span class="wb-ov-verify-pill is-failed">需介入</span>';
+      if (ver.status === "checking") return '<span class="wb-ov-verify-pill is-checking">核验中</span>';
+      return "";
+    };
+
+    const verifyRowsHtml = verifiedMembers.length
+      ? `<div class="wb-ov-verify-list">
+           ${verifiedMembers
+             .map(({ m, ver, prog }) => {
+               const verTip = B?.formatVerificationTooltip
+                 ? B.formatVerificationTooltip(ver)
+                 : [ver.summary, ...(ver.issues || [])].filter(Boolean).join("\n");
+               const stepTip = prog?.currentStepTitle ? `\n步骤: ${B?.formatMemberStepHeadline ? B.formatMemberStepHeadline(prog) : prog.currentStepTitle}` : "";
+               const tip = `${m.label}${verTip ? `\n${verTip}` : ""}${stepTip}`;
+               return `
+               <button type="button" class="wb-ov-verify-row is-${esc(ver.status)}" data-ov-jump-worker="${esc(m.id)}" title="${esc(tip)}">
+                 <span class="wb-ov-verify-name">${esc(m.label)}</span>
+                 ${renderOvVerifyPill(ver)}
+               </button>`;
+             })
+             .join("")}
+         </div>`
+      : "";
+
+    const hasWorkerElapsed = progress.busyMembers.some((m) => Number(m.runtime?.startedAt || 0) > 0);
+    const showFooterElapsed = !hasWorkerElapsed && (progress.earliestStart > 0 || progress.totalElapsedMs > 0);
+    const idleStatusTone = batch?.status === "partial_failed" ? "is-error" : "";
+
+    hostEl.innerHTML = `
+      <div class="wb-overview-card" data-wb-overview-card>
+        <div class="wb-ov-head">
+          <span class="wb-ov-title">概览</span>
+          <div class="wb-ov-head-actions">
+            <button type="button" class="wb-ov-icon-btn active" data-ov-unpin title="取消固定概览卡片（可从顶栏随时恢复）" aria-label="取消固定">
+              ${WB_SVG.pin}
+            </button>
+            <button type="button" class="wb-ov-icon-btn" data-ov-menu-btn title="更多操作" aria-label="更多操作">
+              ${WB_SVG.dots}
+            </button>
+            <div class="wb-ov-menu ${wb.overviewMenuOpen ? "" : "hidden"}" data-ov-menu>
+              <button type="button" class="wb-ov-menu-item" data-ov-act="expand">${WB_SVG.panel}<span>展开工作台</span></button>
+              <button type="button" class="wb-ov-menu-item" data-ov-act="add-resource">${WB_SVG.plus}<span>手动添加资源</span></button>
+              <button type="button" class="wb-ov-menu-item" data-ov-act="start-server">${WB_SVG.server}<span>启动本地服务</span></button>
+              <button type="button" class="wb-ov-menu-item" data-ov-act="collapse">${WB_SVG.close}<span>收起</span></button>
+            </div>
+          </div>
+        </div>
+
+        <nav class="wb-ov-nav">
+          <button type="button" class="wb-ov-item" data-ov-open="review">
+            <span class="wb-ov-item-icon">${WB_SVG.review}</span>
+            <span class="wb-ov-item-label">变更评审</span>
+            <span class="wb-ov-item-trail">
+              ${diffBadge}
+              <span class="wb-ov-item-chev" aria-hidden="true">${WB_SVG.chevRight}</span>
+            </span>
+          </button>
+          <button type="button" class="wb-ov-item" data-ov-open="files">
+            <span class="wb-ov-item-icon">${WB_SVG.files}</span>
+            <span class="wb-ov-item-label">文件</span>
+            <span class="wb-ov-item-trail">
+              <span class="wb-ov-item-chev" aria-hidden="true">${WB_SVG.chevRight}</span>
+            </span>
+          </button>
+          <button type="button" class="wb-ov-item" data-ov-open="browser" ${runningServers.length && activePreviewDomain ? `title="运行中: https://${esc(activePreviewDomain)}"` : ""}>
+            <span class="wb-ov-item-icon">${WB_SVG.browser}</span>
+            <span class="wb-ov-item-label">浏览器</span>
+            <span class="wb-ov-item-trail">
+              ${
+                runningServers.length
+                  ? activePreviewDomain
+                    ? `<span class="wb-ov-domain-pill">${esc(activePreviewDomain.split(".")[0])}</span>`
+                    : `<span class="wb-ov-item-count">${runningServers.length}</span>`
+                  : ""
+              }
+              <span class="wb-ov-item-chev" aria-hidden="true">${WB_SVG.chevRight}</span>
+            </span>
+          </button>
+          <button type="button" class="wb-ov-item" data-ov-open="terminal">
+            <span class="wb-ov-item-icon">${WB_SVG.terminal}</span>
+            <span class="wb-ov-item-label">终端</span>
+            <span class="wb-ov-item-trail">
+              <span class="wb-ov-item-chev" aria-hidden="true">${WB_SVG.chevRight}</span>
+            </span>
+          </button>
+          <button type="button" class="wb-ov-item" data-ov-open="members">
+            <span class="wb-ov-item-icon">${WB_SVG.members}</span>
+            <span class="wb-ov-item-label">群成员</span>
+            <span class="wb-ov-item-trail">
+              ${
+                progress.busyCount > 0
+                  ? `<span class="wb-ov-busy-ratio">${progress.busyCount}/${members.length}</span>`
+                  : `<span class="wb-ov-item-count">${members.length}</span>`
+              }
+              <span class="wb-ov-item-chev" aria-hidden="true">${WB_SVG.chevRight}</span>
+            </span>
+          </button>
+        </nav>
+
+        ${resSectionHtml}
+
+        <div class="wb-ov-divider"></div>
+        <div class="wb-ov-progress">
+          <div class="wb-ov-progress-head">
+            <span>任务进度</span>
+            ${
+              batch && batch.total > 0
+                ? `<span class="wb-ov-batch-pill is-${esc(batch.status)}" style="margin-left:auto;" title="${esc(batch.title || "当前并行分工批次")}">${batch.done}/${batch.total}</span>`
+                : progress.busyCount > 1
+                  ? `<span class="wb-ov-parallel-pill" style="margin-left:auto;">${progress.busyCount} 并行</span>`
+                  : ""
+            }
+          </div>
+          ${
+            progress.busyMembers.length > 0
+              ? `<div class="wb-ov-workers">
+                   ${progress.busyMembers
+                     .map((m) => {
+                       const rt = m.runtime || {};
+                       const prog = getProg(m);
+                       const ver = getVer(m);
+                       const pct = prog && typeof prog.percent === "number" ? prog.percent : null;
+                       const tone = B?.getProgressToneClass ? B.getProgressToneClass(prog, ver, m) : "is-running";
+                       const startedAt = rt.startedAt || 0;
+                       const elapsedStr = startedAt ? fmtCompactElapsed(Date.now() - startedAt) : "";
+                       const qCount = rt.pendingCount || 0;
+                       const stepSub = B?.formatCompactRemainingHint ? B.formatCompactRemainingHint(prog) : "";
+                       const activity = stepSub || prog?.currentDetail || rt.lastActivity || m.currentTask || "思考与执行中...";
+                       const verTip = ver && ver.status !== "idle" && B?.formatVerificationTooltip ? `\n${B.formatVerificationTooltip(ver)}` : "";
+                       const fullTip = [
+                         `点击定位 ${m.label}`,
+                         pct !== null ? `进度 ${pct}%` : "",
+                         prog?.remainingSummary || activity,
+                       ]
+                         .filter(Boolean)
+                         .join(" · ") + verTip;
+                       const showVerFlag = Boolean(ver && (ver.status === "retrying" || ver.status === "failed"));
+                       return `
+                       <button type="button" class="wb-ov-worker-row" data-ov-jump-worker="${esc(m.id)}" title="${esc(fullTip)}">
+                         <span class="wb-ov-worker-name">${esc(m.label)}</span>
+                         ${showVerFlag ? `<span class="wb-ov-worker-flag is-${esc(ver.status)}">${ver.status === "failed" ? "⚠" : "↻"}</span>` : ""}
+                         ${qCount > 0 ? `<span class="wb-ov-worker-q">排${qCount}</span>` : ""}
+                         <span class="wb-ov-worker-trail">
+                           ${pct !== null ? `<span class="wb-ov-worker-pct ${ver?.status === "retrying" ? "is-retrying" : tone === "is-error" ? "is-error" : ""}">${pct}%</span>` : ""}
+                           ${elapsedStr ? `<span class="wb-ov-worker-time" data-ov-worker-elapsed data-ov-start="${startedAt}">${elapsedStr}</span>` : ""}
+                         </span>
+                         ${
+                           pct !== null
+                             ? `<span class="wb-ov-worker-bar" aria-hidden="true"><span class="wb-ov-worker-bar-fill ${tone}" style="width:${pct}%"></span></span>`
+                             : ""
+                         }
+                       </button>`;
+                     })
+                     .join("")}
+                 </div>`
+              : `<div class="wb-ov-status-line">
+                   <span class="wb-ov-status-text ${idleStatusTone}" title="${esc(progress.statusText)}">${esc(progress.statusText)}</span>
+                 </div>`
+          }
+          ${verifyRowsHtml}
+          <div class="wb-ov-progress-foot">
+            <button type="button" class="wb-ov-foot-btn" data-ov-open="resources">
+              <span class="wb-ov-foot-label">工具调用</span>
+              <span class="wb-ov-foot-trail">
+                <span class="wb-ov-foot-count">${progress.toolCalls}</span>
+                ${
+                  showFooterElapsed
+                    ? `<span class="wb-ov-foot-sep" aria-hidden="true">·</span><span class="wb-ov-foot-elapsed" data-ov-elapsed data-ov-start="${progress.earliestStart || 0}">耗时 ${fmtCompactElapsed(progress.totalElapsedMs)}</span>`
+                    : ""
+                }
+                <span class="wb-ov-item-chev" aria-hidden="true">${WB_SVG.chevRight}</span>
+              </span>
+            </button>
+          </div>
+        </div>
+      </div>`;
+
+    hostEl.querySelector("[data-ov-unpin]")?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      setOverviewPinned(false);
+    });
+
+    hostEl.querySelector("[data-ov-menu-btn]")?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      wb.overviewMenuOpen = !wb.overviewMenuOpen;
+      hostEl.querySelector("[data-ov-menu]")?.classList.toggle("hidden", !wb.overviewMenuOpen);
+    });
+
+    hostEl.querySelectorAll("[data-ov-act]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const act = btn.getAttribute("data-ov-act");
+        wb.overviewMenuOpen = false;
+        if (act === "expand") openWorkbench(chat.id);
+        else if (act === "add-resource") {
+          const st = getOrCreateChatState(chat.id);
+          st.addResourceOpen = true;
+          openWorkbenchTab(chat.id, { kind: "resources", title: "资源中心" });
+        } else if (act === "start-server") {
+          const st = getOrCreateChatState(chat.id);
+          st.startServerOpen = true;
+          openWorkbenchTab(chat.id, { kind: "resources", title: "资源中心" });
+        } else if (act === "collapse") {
+          setOverviewPinned(false);
+        }
+      });
+    });
+
+    hostEl.querySelectorAll("[data-ov-open]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const k = btn.getAttribute("data-ov-open");
+        const titles = { review: "变更评审", files: "文件", browser: "浏览器", terminal: "终端", members: "群成员", resources: "资源中心" };
+        if (k === "browser" && !cs.browser.url && runningServers[0]?.url) {
+          openWorkbenchTab(chat.id, { kind: "browser", url: runningServers[0].url, title: runningServers[0].label || shortUrlTitle(runningServers[0].url) });
+          return;
+        }
+        openWorkbenchTab(chat.id, { kind: k, title: titles[k] || k });
+      });
+    });
+
+    hostEl.querySelectorAll("[data-ov-res]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const rid = btn.getAttribute("data-ov-res");
+        const r = resources.find((x) => x.id === rid);
+        if (r) openResourceItem(chat.id, r);
+      });
+    });
+
+    hostEl.querySelectorAll("[data-ov-jump-worker]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mid = btn.getAttribute("data-ov-jump-worker");
+        if (mid) B?.focusMemberInChat?.(chat.id, mid);
+      });
+    });
+  }
+
+  function setOverviewPinned(pinned) {
+    wb.overviewPinned = Boolean(pinned);
+    saveLS(LS_OVERVIEW_PINNED, wb.overviewPinned);
+    wb.overviewMenuOpen = false;
+    syncHostLayout();
+    B?.renderWorkspace?.({ force: true });
+    if (!wb.overviewPinned) {
+      B?.showToast?.("已收起概览卡片，可从顶栏「工作台」随时恢复");
+    }
+  }
+
+  // ==================== Workbench Shell & Tab Management ====================
+
+  function openWorkbench(chatId) {
+    const cid = chatId || wb.activeChatId || (B?.state?.activeView?.kind === "chat" ? B.state.activeView.id : "");
+    if (!cid) return;
+    const cs = getOrCreateChatState(cid);
+    if (cs.tabs.length) {
+      if (B?.state?.splitView) {
+        B.closeSplitViewForWorkbench?.();
+      }
+      wb.open = true;
+      wb.activeChatId = cid;
+      wb.overviewMenuOpen = false;
+      if (!cs.tabs.some((t) => t.id === cs.activeTabId)) {
+        cs.activeTabId = cs.tabs[0].id;
+      }
+      syncHostLayout();
+      renderWorkbenchShell({ forceBody: true });
+      updateTopbarWorkbenchButton();
+      triggerTabDataLoad(cid, cs.tabs.find((t) => t.id === cs.activeTabId));
+    } else {
+      openWorkbenchTab(cid, { kind: "launcher", title: "新标签页" });
+    }
+  }
+
+  function openWorkbenchTab(chatId, tabSpec, { replaceLauncher = true } = {}) {
+    const cid = chatId || wb.activeChatId || (B?.state?.activeView?.kind === "chat" ? B.state.activeView.id : "");
+    if (!cid) return;
+    const cs = getOrCreateChatState(cid);
+
+    // Mutually exclusive with 2-chat split view
+    if (B?.state?.splitView) {
+      B.closeSplitViewForWorkbench?.();
+    }
+
+    wb.open = true;
+    wb.activeChatId = cid;
+    wb.overviewMenuOpen = false;
+
+    // Reuse singleton tabs (review, files, resources, members, terminal, browser if same kind, file if same path, resource if same resourceId, launcher when replaceLauncher !== false)
+    const specKind = tabSpec?.kind || "launcher";
+    let existing = null;
+    if (["review", "files", "resources", "members", "terminal"].includes(specKind)) {
+      existing = cs.tabs.find((t) => t.kind === specKind);
+    } else if (specKind === "file" && tabSpec.path) {
+      existing = cs.tabs.find((t) => t.kind === "file" && t.path === tabSpec.path);
+    } else if (specKind === "resource" && tabSpec.resourceId) {
+      existing = cs.tabs.find((t) => t.kind === "resource" && t.resourceId === tabSpec.resourceId);
+    } else if (specKind === "browser") {
+      existing = cs.tabs.find((t) => t.kind === "browser");
+    } else if (specKind === "launcher" && replaceLauncher !== false) {
+      existing = cs.tabs.find((t) => t.kind === "launcher");
+    }
+
+    if (existing) {
+      if (tabSpec.kind === "browser" && tabSpec.url) {
+        cs.browser.url = normalizeNavUrl(tabSpec.url);
+        cs.browser.serversDrawerOpen = false;
+        cs.browser.navNonce++;
+        existing.title = normalizeStandardTabTitle("browser", tabSpec.title || shortUrlTitle(cs.browser.url) || "浏览器");
+      }
+      cs.activeTabId = existing.id;
+    } else {
+      const activeTab = cs.tabs.find((t) => t.id === cs.activeTabId);
+      const kind = tabSpec.kind || "launcher";
+      const newTab = {
+        id: `tab-${wb.tabSeq++}`,
+        kind,
+        title: normalizeStandardTabTitle(kind, tabSpec.title || defaultTabTitle(tabSpec)),
+        path: tabSpec.path || "",
+        resourceId: tabSpec.resourceId || "",
+        url: tabSpec.url || "",
+      };
+      if (tabSpec.kind === "browser" && tabSpec.url) {
+        cs.browser.url = normalizeNavUrl(tabSpec.url);
+        cs.browser.serversDrawerOpen = false;
+        cs.browser.navNonce++;
+        newTab.title = normalizeStandardTabTitle("browser", tabSpec.title || shortUrlTitle(cs.browser.url) || "浏览器");
+      }
+      if (replaceLauncher && activeTab?.kind === "launcher" && tabSpec.kind !== "launcher") {
+        const idx = cs.tabs.indexOf(activeTab);
+        cs.tabs.splice(idx, 1, newTab);
+      } else {
+        cs.tabs.push(newTab);
+      }
+      cs.activeTabId = newTab.id;
+    }
+
+    syncHostLayout();
+    renderWorkbenchShell({ forceBody: true });
+    updateTopbarWorkbenchButton();
+    triggerTabDataLoad(cid, cs.tabs.find((t) => t.id === cs.activeTabId));
+  }
+
+  function unmountTerminalHostIfNeeded() {
+    if (wb.mountedTerminalHost) {
+      try {
+        window.WorkbenchTerminalTab?.unmount?.(wb.mountedTerminalHost);
+      } catch {}
+      wb.mountedTerminalHost = null;
+    }
+  }
+
+  function closeWorkbench() {
+    if (typeof wb.dragCleanup === "function") {
+      wb.dragCleanup();
+    }
+    unmountTerminalHostIfNeeded();
+    wb.open = false;
+    resetInspectModeForChat(wb.activeChatId);
+    hideNativeBrowserImmediately();
+    syncHostLayout();
+    updateTopbarWorkbenchButton();
+    const chat = getChatById(wb.activeChatId);
+    const host = document.querySelector("#primaryPane [data-wb-overview-host]");
+    renderOverviewInto(chat, host, { force: true });
+  }
+
+  function closeTab(chatId, tabId) {
+    const cs = wb.chatStates.get(chatId);
+    if (!cs) return;
+    const idx = cs.tabs.findIndex((t) => t.id === tabId);
+    if (idx < 0) return;
+    const wasActive = cs.activeTabId === tabId;
+    cs.tabs.splice(idx, 1);
+    if (!cs.tabs.length) {
+      closeWorkbench();
+      return;
+    }
+    if (wasActive) {
+      const next = cs.tabs[Math.min(idx, cs.tabs.length - 1)];
+      cs.activeTabId = next.id;
+    }
+    renderWorkbenchShell({ forceBody: true });
+    triggerTabDataLoad(chatId, cs.tabs.find((t) => t.id === cs.activeTabId));
+  }
+
+  function normalizeStandardTabTitle(kind, rawTitle) {
+    const t = String(rawTitle || "").trim();
+    if (!t) return defaultTabTitle({ kind });
+    if (kind === "review" && /^review$/i.test(t)) return "变更评审";
+    if (kind === "files" && /^(files|open file)$/i.test(t)) return "文件";
+    if (kind === "browser" && /^browser$/i.test(t)) return "浏览器";
+    if (kind === "terminal" && /^terminal$/i.test(t)) return "终端";
+    if (kind === "launcher" && /^new tab$/i.test(t)) return "新标签页";
+    return t;
+  }
+
+  function defaultTabTitle(spec) {
+    if (spec.kind === "review") return "变更评审";
+    if (spec.kind === "files") return "文件";
+    if (spec.kind === "browser") return "浏览器";
+    if (spec.kind === "terminal") return "终端";
+    if (spec.kind === "resources") return "资源中心";
+    if (spec.kind === "members") return "群成员";
+    if (spec.kind === "file" && spec.path) return spec.path.split("/").pop() || "文件";
+    return "新标签页";
+  }
+
+  function shortUrlTitle(url) {
+    try {
+      const u = new URL(url);
+      return u.port ? `${u.hostname}:${u.port}` : u.hostname;
+    } catch {
+      return String(url || "浏览器").slice(0, 24);
+    }
+  }
+
+  function tabIconSvg(kind) {
+    switch (kind) {
+      case "review": return WB_SVG.review;
+      case "files":
+      case "file": return WB_SVG.files;
+      case "browser": return WB_SVG.browser;
+      case "terminal": return WB_SVG.terminal;
+      case "resources":
+      case "resource": return WB_SVG.resources;
+      case "members": return WB_SVG.members;
+      default: return WB_SVG.search;
+    }
+  }
+
+  function syncHostLayout() {
+    const ws = document.getElementById("workspaceMain");
+    const pane = document.getElementById("workbenchPane");
+    if (!ws || !pane) return;
+
+    const activeView = B?.state?.activeView;
+    const eligible = activeView?.kind === "chat" && !B?.state?.splitView;
+    const visible = Boolean(wb.open && eligible);
+
+    ws.style.setProperty("--wb-width", `${clampWidth(wb.width)}px`);
+    ws.classList.toggle("workbench-active", visible);
+    pane.classList.toggle("hidden", !visible);
+
+    const chat = eligible ? getChatById(activeView.id) : null;
+    const ovHost = document.querySelector("#primaryPane [data-wb-overview-host]");
+    if (ovHost) {
+      renderOverviewInto(chat, ovHost, { force: true });
+    }
+
+    if (!visible) {
+      hideNativeBrowserImmediately();
+    } else {
+      requestAnimationFrame(() => syncNativeBrowserBounds({ force: true }));
+    }
+  }
+
+  function updateTopbarWorkbenchButton() {
+    document.querySelectorAll("[data-toggle-workbench]").forEach((btn) => {
+      btn.classList.toggle("active", wb.open);
+    });
+    document.querySelectorAll("[data-toggle-members]").forEach((btn) => {
+      const cs = wb.activeChatId ? wb.chatStates.get(wb.activeChatId) : null;
+      const activeTab = cs?.tabs?.find((t) => t.id === cs.activeTabId);
+      btn.classList.toggle("active", Boolean(wb.open && activeTab?.kind === "members"));
+    });
+  }
+
+  function ensureShellScaffold() {
+    const pane = document.getElementById("workbenchPane");
+    if (!pane) return null;
+    if (!pane.querySelector("[data-wb-tabbar]")) {
+      pane.innerHTML = `
+        <div class="wb-resizer" data-wb-resizer title="拖拽调整右侧工作台宽度（双击恢复默认宽度）"></div>
+        <header class="wb-tabbar" data-wb-tabbar>
+          <button type="button" class="wb-mobile-back-btn" data-wb-mobile-back title="返回对话" aria-label="返回对话">${WB_SVG.back}<span>返回</span></button>
+          <div class="wb-tabs-scroll" data-wb-tabs></div>
+          <div class="wb-tabbar-actions">
+            <button type="button" class="icon-btn" data-wb-open-terminal title="打开内置终端" aria-label="打开内置终端">${WB_SVG.terminal}</button>
+            <button type="button" class="icon-btn" data-wb-new-tab title="新建标签页" aria-label="新建标签页">${WB_SVG.plus}</button>
+            <button type="button" class="icon-btn" data-wb-close-panel title="收起工作台" aria-label="收起工作台">${WB_SVG.close}</button>
+          </div>
+        </header>
+        <div class="wb-body" data-wb-body></div>`;
+
+      bindResizer(pane.querySelector("[data-wb-resizer]"));
+      pane.querySelector("[data-wb-mobile-back]")?.addEventListener("click", () => closeWorkbench());
+      pane.querySelector("[data-wb-open-terminal]")?.addEventListener("click", () => {
+        if (!wb.activeChatId) return;
+        openWorkbenchTab(wb.activeChatId, { kind: "terminal", title: "终端" });
+      });
+      pane.querySelector("[data-wb-new-tab]")?.addEventListener("click", () => {
+        if (!wb.activeChatId) return;
+        openWorkbenchTab(wb.activeChatId, { kind: "launcher", title: "新标签页" }, { replaceLauncher: false });
+      });
+      pane.querySelector("[data-wb-close-panel]")?.addEventListener("click", () => closeWorkbench());
+    }
+    return pane;
+  }
+
+  function bindResizer(handle) {
+    if (!handle || handle.dataset.bound) return;
+    handle.dataset.bound = "1";
+
+    handle.addEventListener("pointerdown", (ev) => {
+      if (ev.button !== 0 || ev.isPrimary === false) return;
+      if (typeof wb.dragCleanup === "function") {
+        wb.dragCleanup();
+      }
+      ev.preventDefault();
+      ev.stopPropagation();
+
+      const pane = document.getElementById("workbenchPane");
+      const renderedW = pane ? pane.getBoundingClientRect().width : 0;
+      const startW = renderedW > 0 ? renderedW : wb.width;
+      const startX = ev.clientX;
+      const pointerId = ev.pointerId;
+
+      handle.classList.add("dragging");
+      document.body.style.cursor = "col-resize";
+      document.body.style.userSelect = "none";
+      document.body.style.webkitUserSelect = "none";
+
+      // Prevent web iframes and native WKWebView from stealing drag events
+      const iframes = Array.from(document.querySelectorAll("#workbenchPane iframe"));
+      iframes.forEach((f) => {
+        f.style.pointerEvents = "none";
+      });
+      postNative({ action: "setResizing", resizing: true });
+
+      try {
+        if (typeof handle.setPointerCapture === "function") {
+          handle.setPointerCapture(pointerId);
+        }
+      } catch {}
+
+      let active = true;
+      let moved = false;
+      let rafId = 0;
+      let pendingWidth = null;
+
+      const commitWidth = (targetW) => {
+        applyWorkbenchWidth(targetW, { persist: false, forceNative: false });
+      };
+
+      const onMove = (me) => {
+        if (!active) return;
+        if (typeof me.pointerId === "number" && me.pointerId !== pointerId) return;
+        const delta = startX - me.clientX;
+        if (!moved && Math.abs(delta) > 0) moved = true;
+        pendingWidth = startW + delta;
+        if (!rafId) {
+          rafId = requestAnimationFrame(() => {
+            rafId = 0;
+            if (!active || pendingWidth === null) return;
+            const nextW = pendingWidth;
+            pendingWidth = null;
+            commitWidth(nextW);
+          });
+        }
+      };
+
+      const finishDrag = () => {
+        if (!active) return;
+        active = false;
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+        if (pendingWidth !== null) {
+          const finalW = pendingWidth;
+          pendingWidth = null;
+          commitWidth(finalW);
+        }
+
+        try {
+          if (typeof handle.hasPointerCapture === "function" && handle.hasPointerCapture(pointerId)) {
+            handle.releasePointerCapture(pointerId);
+          }
+        } catch {}
+
+        handle.classList.remove("dragging");
+        document.body.style.cursor = "";
+        document.body.style.userSelect = "";
+        document.body.style.webkitUserSelect = "";
+        iframes.forEach((f) => {
+          f.style.pointerEvents = "";
+        });
+        document.querySelectorAll("#workbenchPane iframe").forEach((f) => {
+          if (f.style.pointerEvents === "none") f.style.pointerEvents = "";
+        });
+
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onEnd);
+        window.removeEventListener("pointercancel", onEnd);
+        window.removeEventListener("blur", onBlur);
+        handle.removeEventListener("lostpointercapture", onLostCapture);
+        if (wb.dragCleanup === finishDrag) {
+          wb.dragCleanup = null;
+        }
+
+        postNative({ action: "setResizing", resizing: false });
+        if (moved) {
+          saveLS(LS_WB_WIDTH, wb.width);
+        }
+        syncNativeBrowserBounds({ force: true });
+      };
+
+      const onEnd = (ue) => {
+        if (typeof ue.pointerId === "number" && ue.pointerId !== pointerId) return;
+        finishDrag();
+      };
+
+      const onLostCapture = (le) => {
+        if (typeof le.pointerId === "number" && le.pointerId !== pointerId) return;
+        finishDrag();
+      };
+
+      const onBlur = () => {
+        finishDrag();
+      };
+
+      wb.dragCleanup = finishDrag;
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onEnd);
+      window.addEventListener("pointercancel", onEnd);
+      window.addEventListener("blur", onBlur);
+      handle.addEventListener("lostpointercapture", onLostCapture);
+    });
+
+    handle.addEventListener("dblclick", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (typeof wb.dragCleanup === "function") {
+        wb.dragCleanup();
+      }
+      applyWorkbenchWidth(DEFAULT_WB_WIDTH, { persist: true, forceNative: true });
+    });
+  }
+
+  function renderTabBar(chatId) {
+    const pane = ensureShellScaffold();
+    if (!pane) return;
+    const cs = getOrCreateChatState(chatId);
+    const tabsEl = pane.querySelector("[data-wb-tabs]");
+    if (!tabsEl) return;
+
+    tabsEl.innerHTML = cs.tabs
+      .map((t) => {
+        const active = t.id === cs.activeTabId;
+        const displayTitle = normalizeStandardTabTitle(t.kind, t.title);
+        return `
+        <div class="wb-tab ${active ? "active" : ""}" data-wb-tab="${esc(t.id)}" role="tab" aria-selected="${active}" title="${esc(t.path || t.url || displayTitle)}">
+          <span class="wb-tab-icon">${tabIconSvg(t.kind)}</span>
+          <span class="wb-tab-title">${esc(displayTitle)}</span>
+          <button type="button" class="wb-tab-close" data-wb-close-tab="${esc(t.id)}" title="关闭标签" aria-label="关闭标签">${WB_SVG.close}</button>
+        </div>`;
+      })
+      .join("");
+
+    tabsEl.querySelectorAll("[data-wb-tab]").forEach((el) => {
+      el.addEventListener("click", (ev) => {
+        if (ev.target.closest("[data-wb-close-tab]")) return;
+        const tid = el.getAttribute("data-wb-tab");
+        if (cs.activeTabId === tid) return;
+        cs.activeTabId = tid;
+        renderWorkbenchShell({ forceBody: true });
+        triggerTabDataLoad(chatId, cs.tabs.find((t) => t.id === tid));
+      });
+    });
+
+    tabsEl.querySelectorAll("[data-wb-close-tab]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        closeTab(chatId, btn.getAttribute("data-wb-close-tab"));
+      });
+    });
+
+    requestAnimationFrame(() => {
+      tabsEl.querySelector(".wb-tab.active")?.scrollIntoView({ inline: "nearest", block: "nearest" });
+    });
+  }
+
+  function renderWorkbenchShell({ forceBody = false } = {}) {
+    if (!wb.open || !wb.activeChatId) return;
+    const pane = ensureShellScaffold();
+    if (!pane) return;
+    const chat = getChatById(wb.activeChatId);
+    if (!chat) {
+      closeWorkbench();
+      return;
+    }
+
+    renderTabBar(chat.id);
+    updateTopbarWorkbenchButton();
+
+    const cs = getOrCreateChatState(chat.id);
+    const tab = cs.tabs.find((t) => t.id === cs.activeTabId) || cs.tabs[0];
+    if (!tab) return;
+
+    const bodyKey = `${chat.id}|${tab.id}|${tab.kind}|${tab.path || ""}|${tab.resourceId || ""}|${tab.kind === "browser" ? cs.browser.navNonce : 0}|${tab.kind === "browser" ? (cs.browser.serversDrawerOpen ? 1 : 0) : 0}`;
+    const bodyEl = pane.querySelector("[data-wb-body]");
+    if (!bodyEl) return;
+
+    if (!forceBody && wb.activeBodyRenderKey === bodyKey && bodyEl.firstElementChild) {
+      syncNativeBrowserBounds();
+      return;
+    }
+    wb.activeBodyRenderKey = bodyKey;
+
+    if (tab.kind !== "browser") {
+      resetInspectModeForChat(chat.id);
+      hideNativeBrowserImmediately();
+    }
+    unmountTerminalHostIfNeeded();
+
+    if (tab.kind === "launcher") renderLauncherBody(chat, cs, bodyEl);
+    else if (tab.kind === "review") renderReviewBody(chat, cs, bodyEl);
+    else if (tab.kind === "files") renderFilesBody(chat, cs, bodyEl);
+    else if (tab.kind === "file") renderFilePreviewBody(chat, cs, tab, bodyEl);
+    else if (tab.kind === "resources") renderResourcesBody(chat, cs, bodyEl);
+    else if (tab.kind === "resource") renderResourceDetailBody(chat, cs, tab, bodyEl);
+    else if (tab.kind === "browser") renderBrowserBody(chat, cs, tab, bodyEl);
+    else if (tab.kind === "terminal") renderTerminalBody(chat, cs, bodyEl);
+    else if (tab.kind === "members") renderMembersBody(chat, cs, bodyEl);
+
+    if (tab.kind === "browser") {
+      requestAnimationFrame(() => syncNativeBrowserBounds({ force: true }));
+    }
+  }
+
+  // ==================== Data Fetchers ====================
+
+  function computeWorkspacePathsSig(chat) {
+    if (!chat) return "";
+    const paths = new Set();
+    if (chat.defaultCwd) paths.add(String(chat.defaultCwd).trim());
+    if (chat.worktree?.worktreePath) paths.add(String(chat.worktree.worktreePath).trim());
+    for (const m of chat.members || []) {
+      const p = String(m.worktreePath || m.effectiveCwd || "").trim();
+      if (p) paths.add(p);
+    }
+    return [...paths].sort().join("|");
+  }
+
+  async function ensureWorkspacesLoaded(chatId, { force = false } = {}) {
+    const cs = getOrCreateChatState(chatId);
+    if (cs.workspacesLoaded && !force) return cs.workspaces;
+    try {
+      const chat = getChatById(chatId);
+      const res = await B.api(`/api/chats/${encodeURIComponent(chatId)}/workspaces`);
+      cs.workspaces = Array.isArray(res.workspaces) ? res.workspaces : [];
+      if (!cs.selectedCwd && (res.primaryCwd || cs.workspaces[0]?.path)) {
+        cs.selectedCwd = res.primaryCwd || cs.workspaces[0].path;
+      }
+      cs.workspacesLoaded = true;
+      cs.lastWorkspacePathsSig = computeWorkspacePathsSig(chat);
+    } catch {
+      cs.workspacesLoaded = true;
+    }
+    return cs.workspaces;
+  }
+
+  async function loadDiff(chatId, { force = false } = {}) {
+    const cs = getOrCreateChatState(chatId);
+    if (cs.diffLoading) return;
+    if (cs.diffData && !force) return;
+    await ensureWorkspacesLoaded(chatId);
+    const chat = getChatById(chatId);
+    const cwd = getPrimaryCwd(chat, cs);
+    cs.diffLoading = true;
+    cs.diffError = "";
+    rerenderIfActive(chatId, "review");
+    try {
+      const qs = new URLSearchParams({ mode: cs.diffMode || "working" });
+      if (cwd) qs.set("cwd", cwd);
+      const res = await B.api(`/api/chats/${encodeURIComponent(chatId)}/diff?${qs.toString()}`);
+      cs.diffData = res.diff || null;
+      cs.diffSelection = null;
+    } catch (err) {
+      cs.diffError = err.message || "加载代码变更失败";
+    } finally {
+      cs.diffLoading = false;
+      rerenderIfActive(chatId, "review");
+      refreshOverviewIfCurrent(chatId);
+    }
+  }
+
+  async function loadDirEntries(chatId, relPath = "", { force = false } = {}) {
+    const cs = getOrCreateChatState(chatId);
+    await ensureWorkspacesLoaded(chatId);
+    const chat = getChatById(chatId);
+    const cwd = getPrimaryCwd(chat, cs);
+    const key = `${cwd}|${cs.filesShowHidden ? 1 : 0}|${relPath}`;
+    if (!force && cs.filesDirCache.has(key)) return cs.filesDirCache.get(key);
+    if (cs.filesLoadingDirs.has(key)) return null;
+    cs.filesLoadingDirs.add(key);
+    rerenderIfActive(chatId, "files");
+    try {
+      const qs = new URLSearchParams({
+        path: relPath,
+        showHidden: cs.filesShowHidden ? "1" : "0",
+      });
+      if (cwd) qs.set("cwd", cwd);
+      const res = await B.api(`/api/chats/${encodeURIComponent(chatId)}/files/tree?${qs.toString()}`);
+      const entries = res.tree?.entries || [];
+      cs.filesDirCache.set(key, entries);
+      return entries;
+    } catch (err) {
+      B.showToast(`读取目录失败: ${err.message}`, true);
+      return [];
+    } finally {
+      cs.filesLoadingDirs.delete(key);
+      rerenderIfActive(chatId, "files");
+    }
+  }
+
+  const _FILE_CACHE_MAX_ITEMS = 25;
+  const _FILE_CACHE_MAX_CHARS = 15 * 1024 * 1024;
+
+  function pruneFileCache(cs, keepPath = "") {
+    if (!cs?.fileCache) return;
+    const protectedPaths = new Set();
+    if (keepPath) protectedPaths.add(keepPath);
+    for (const t of cs.tabs || []) {
+      if (t?.kind === "file" && t.path) protectedPaths.add(t.path);
+    }
+    let totalChars = 0;
+    for (const entry of cs.fileCache.values()) {
+      totalChars += String(entry?.data?.content || "").length + String(entry?._highlightedHtml || "").length;
+    }
+    for (const [k, entry] of cs.fileCache.entries()) {
+      if (cs.fileCache.size <= _FILE_CACHE_MAX_ITEMS && totalChars <= _FILE_CACHE_MAX_CHARS) break;
+      if (protectedPaths.has(k) || entry?.loading) continue;
+      totalChars -= String(entry?.data?.content || "").length + String(entry?._highlightedHtml || "").length;
+      cs.fileCache.delete(k);
+    }
+  }
+
+  async function loadFileContent(chatId, filePath, { force = false } = {}) {
+    const cs = getOrCreateChatState(chatId);
+    const prev = cs.fileCache.get(filePath);
+    if (prev && (prev.loading || (prev.data && !force))) {
+      // Touch LRU order
+      cs.fileCache.delete(filePath);
+      cs.fileCache.set(filePath, prev);
+      return prev;
+    }
+    cs.fileCache.delete(filePath);
+    cs.fileCache.set(filePath, {
+      loading: true,
+      data: prev?.data || null,
+      error: "",
+      mdMode: prev?.mdMode || "rendered",
+      htmlMode: prev?.htmlMode || "preview",
+      svgMode: prev?.svgMode || "preview",
+      svgZoom: prev?.svgZoom || 1,
+      svgBg: prev?.svgBg || "checker",
+      svgSource: prev?.svgSource ?? null,
+      svgSourceLoading: false,
+      mdSelectionText: "",
+      mdDraftOpen: false,
+      mdDraftText: "",
+      mdAnnotations: Array.isArray(prev?.mdAnnotations) ? prev.mdAnnotations : [],
+      selAnchor: null,
+      selStart: null,
+      selEnd: null,
+      _highlightedRaw: null,
+      _highlightedLang: "",
+      _highlightedHtml: "",
+    });
+    rerenderIfActiveFile(chatId, filePath);
+    try {
+      const res = await B.api(`/api/chats/${encodeURIComponent(chatId)}/files/content?path=${encodeURIComponent(filePath)}`);
+      const cur = cs.fileCache.get(filePath) || {};
+      cs.fileCache.delete(filePath);
+      cs.fileCache.set(filePath, {
+        ...cur,
+        loading: false,
+        data: res.file || null,
+        error: "",
+        _highlightedRaw: null,
+        _highlightedLang: "",
+        _highlightedHtml: "",
+      });
+      pruneFileCache(cs, filePath);
+    } catch (err) {
+      const cur = cs.fileCache.get(filePath) || {};
+      cs.fileCache.set(filePath, {
+        ...cur,
+        loading: false,
+        error: err.message || "读取文件失败",
+      });
+    }
+    rerenderIfActiveFile(chatId, filePath);
+    rerenderIfActive(chatId, "resource");
+    return cs.fileCache.get(filePath);
+  }
+
+  async function loadResourcesAndServers(chatId, { force = false, silent = false } = {}) {
+    const cs = getOrCreateChatState(chatId);
+    if (cs.resourcesLoading && !force) return;
+    if (cs.resourcesLoaded && !force) return;
+    cs.resourcesLoading = true;
+    try {
+      await ensureWorkspacesLoaded(chatId);
+      const chat = getChatById(chatId);
+      const cwd = getPrimaryCwd(chat, cs);
+      const [resData, srvData] = await Promise.all([
+        B.api(`/api/chats/${encodeURIComponent(chatId)}/resources`),
+        B.api(`/api/chats/${encodeURIComponent(chatId)}/preview-servers${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ""}`).catch(() => null),
+      ]);
+      if (Array.isArray(resData.resources)) cs.resourcesList = resData.resources;
+      if (Array.isArray(resData.previewServers)) cs.previewServers = resData.previewServers;
+      if (Array.isArray(resData.workspaces) && resData.workspaces.length) {
+        cs.workspaces = resData.workspaces;
+        cs.workspacesLoaded = true;
+      }
+      if (srvData) {
+        if (Array.isArray(srvData.servers)) cs.previewServers = srvData.servers;
+        if (srvData.detected) cs.previewDetected = srvData.detected;
+        if (typeof srvData.previewDomain === "string" && srvData.previewDomain) {
+          cs.previewDomain = srvData.previewDomain;
+        }
+      }
+      cs.resourcesLoaded = true;
+    } catch {
+      cs.resourcesLoaded = true;
+    } finally {
+      cs.resourcesLoading = false;
+      if (!silent) {
+        rerenderIfActive(chatId, "resources");
+        rerenderIfActive(chatId, "resource");
+        rerenderIfActive(chatId, "launcher");
+        // On browser tab only rerender if active chat and no URL loaded or servers drawer open
+        if (wb.open && wb.activeChatId === chatId) {
+          const activeTab = cs.tabs.find((t) => t.id === cs.activeTabId);
+          if (activeTab?.kind === "browser" && (!cs.browser.url || cs.browser.serversDrawerOpen)) {
+            renderWorkbenchShell({ forceBody: true });
+          }
+        }
+        refreshOverviewIfCurrent(chatId);
+      }
+    }
+  }
+
+  function triggerTabDataLoad(chatId, tab) {
+    if (!tab) return;
+    if (tab.kind === "launcher") {
+      void ensureWorkspacesLoaded(chatId);
+      void loadResourcesAndServers(chatId);
+    } else if (tab.kind === "review") {
+      void loadDiff(chatId, { force: !wb.chatStates.get(chatId)?.diffData });
+    } else if (tab.kind === "files") {
+      void loadDirEntries(chatId, "");
+    } else if (tab.kind === "file" && tab.path) {
+      void loadFileContent(chatId, tab.path);
+    } else if (tab.kind === "resources" || tab.kind === "resource") {
+      void loadResourcesAndServers(chatId, { force: true });
+    } else if (tab.kind === "browser") {
+      void loadResourcesAndServers(chatId);
+      void hydrateTelemetryIfNeeded(chatId);
+    } else if (tab.kind === "terminal") {
+      void ensureWorkspacesLoaded(chatId);
+    }
+  }
+
+  function rerenderIfActive(chatId, kind) {
+    if (!wb.open || wb.activeChatId !== chatId) return;
+    const cs = wb.chatStates.get(chatId);
+    const activeTab = cs?.tabs?.find((t) => t.id === cs.activeTabId);
+    if (activeTab?.kind === kind) {
+      renderWorkbenchShell({ forceBody: true });
+    }
+  }
+
+  function rerenderIfActiveFile(chatId, filePath) {
+    if (!wb.open || wb.activeChatId !== chatId) return;
+    const cs = wb.chatStates.get(chatId);
+    const activeTab = cs?.tabs?.find((t) => t.id === cs.activeTabId);
+    if (activeTab?.kind === "file" && activeTab.path === filePath) {
+      renderWorkbenchShell({ forceBody: true });
+    }
+  }
+
+  function refreshOverviewIfCurrent(chatId) {
+    if (B?.state?.activeView?.kind === "chat" && B.state.activeView.id === chatId) {
+      const chat = getChatById(chatId);
+      const host = document.querySelector("#primaryPane [data-wb-overview-host]");
+      if (chat && host) renderOverviewInto(chat, host);
+    }
+  }
+
+  function openResourceItem(chatId, res) {
+    if (!res) return;
+    if (res.kind === "browser" && res.url) {
+      openWorkbenchTab(chatId, { kind: "browser", url: res.url, title: res.title || shortUrlTitle(res.url) });
+      return;
+    }
+    if (res.kind === "doc" && res.path && !res.url) {
+      openWorkbenchTab(chatId, { kind: "file", path: res.path, title: res.title || res.path.split("/").pop() || "文档" });
+      return;
+    }
+    openWorkbenchTab(chatId, { kind: "resource", resourceId: res.id, title: res.title || resourceKindLabel(res.kind) });
+  }
+
+  // ==================== View 1: New Tab / Omnibox Launcher ====================
+
+  function buildOmniboxItems(chat, cs) {
+    const q = cs.omniboxQuery.trim();
+    const qLow = q.toLowerCase();
+    const resources = getChatResources(chat, cs);
+    const servers = getChatPreviewServers(chat, cs).filter((s) => s.status === "running" || s.status === "starting");
+    const diffSum = getLatestChatDiffSummary(chat, cs);
+    const members = chat.members || [];
+    const busyCount = members.filter((m) => m.runtime?.busy || m.runtime?.inTurn).length;
+    const items = [];
+
+    if (q) {
+      if (looksLikeUrl(q)) {
+        const navUrl = normalizeNavUrl(q);
+        items.push({
+          type: "url",
+          icon: WB_SVG.browser,
+          title: `在浏览器打开 ${navUrl}`,
+          sub: "内置浏览器预览",
+          url: navUrl,
+        });
+      }
+      const cmds = [
+        { kind: "review", icon: WB_SVG.review, title: "变更评审", sub: "工作区与目标分支差异", keywords: "review diff git" },
+        { kind: "files", icon: WB_SVG.files, title: "文件", sub: "目录树与多格式预览", keywords: "files open file tree" },
+        { kind: "browser", icon: WB_SVG.browser, title: "浏览器", sub: "内置浏览器与本地预览服务", keywords: "browser url preview" },
+        { kind: "terminal", icon: WB_SVG.terminal, title: "终端", sub: "内置交互式 PTY 终端", keywords: "terminal pty shell bash zsh cmd" },
+        { kind: "resources", icon: WB_SVG.resources, title: "资源中心", sub: "文档 / 测试 / 佐证", keywords: "resources docs tests" },
+        { kind: "members", icon: WB_SVG.members, title: "群成员", sub: "角色分工与 MR 控制", keywords: "members roles agents" },
+      ];
+      for (const c of cmds) {
+        if (`${c.title} ${c.sub} ${c.kind} ${c.keywords}`.toLowerCase().includes(qLow)) {
+          items.push({ type: "cmd", ...c });
+        }
+      }
+      for (const r of resources) {
+        const hay = `${r.title || ""} ${r.path || ""} ${r.url || ""} ${r.summary || ""} ${r.kind || ""}`.toLowerCase();
+        if (hay.includes(qLow)) {
+          const cleanTitle = formatCleanResourceTitle(r, { maxLen: 56, fallback: "资源" });
+          const cleanSub = cleanSingleLineText(r.summary || r.path || r.url || "", 72);
+          items.push({
+            type: "resource",
+            icon: resourceKindIcon(r),
+            title: cleanTitle,
+            sub: `${resourceKindLabel(r.kind)}${cleanSub && cleanSub !== cleanTitle ? ` · ${cleanSub}` : ""}`,
+            resource: r,
+          });
+        }
+      }
+      for (const f of cs.omniboxFiles || []) {
+        items.push({
+          type: "file",
+          icon: WB_SVG.files,
+          title: f.name || f.relPath,
+          sub: f.relPath || f.path,
+          path: f.path,
+        });
+      }
+      return items;
+    }
+
+    const diffMetaHtml = diffSum
+      ? diffSum.added || diffSum.removed
+        ? `<span class="diff-stat"><span class="diff-add">+${diffSum.added || 0}</span><span class="diff-del">-${diffSum.removed || 0}</span></span>`
+        : diffSum.files
+          ? `<span>${diffSum.files} 文件</span>`
+          : ""
+      : "";
+
+    const browserMetaHtml = servers.length
+      ? `<span class="wb-ov-status-dot is-active"></span><span>${servers.length} 运行中</span>`
+      : "";
+
+    const membersMetaHtml =
+      busyCount > 0
+        ? `<span class="wb-ov-status-dot is-active"></span><span class="wb-ov-busy-ratio">${busyCount}/${members.length}</span>`
+        : members.length
+          ? `<span>${members.length}</span>`
+          : "";
+
+    return [
+      { type: "cmd", kind: "review", icon: WB_SVG.review, title: "变更评审", metaHtml: diffMetaHtml },
+      { type: "cmd", kind: "files", icon: WB_SVG.files, title: "文件" },
+      { type: "cmd", kind: "browser", icon: WB_SVG.browser, title: "浏览器", metaHtml: browserMetaHtml },
+      { type: "cmd", kind: "terminal", icon: WB_SVG.terminal, title: "终端" },
+      { type: "cmd", kind: "resources", icon: WB_SVG.resources, title: "资源中心", metaHtml: resources.length ? `<span>${resources.length}</span>` : "" },
+      { type: "cmd", kind: "members", icon: WB_SVG.members, title: "群成员", metaHtml: membersMetaHtml, hasChevron: true },
+    ];
+  }
+
+  function executeOmniboxItem(chatId, item) {
+    if (!item) return;
+    if (item.type === "url") {
+      openWorkbenchTab(chatId, { kind: "browser", url: item.url, title: shortUrlTitle(item.url) });
+    } else if (item.type === "cmd") {
+      openWorkbenchTab(chatId, { kind: item.kind, title: defaultTabTitle({ kind: item.kind }) });
+    } else if (item.type === "resource") {
+      openResourceItem(chatId, item.resource);
+    } else if (item.type === "file") {
+      openWorkbenchTab(chatId, { kind: "file", path: item.path, title: item.title });
+    }
+  }
+
+  function renderLauncherBody(chat, cs, bodyEl) {
+    const resources = getChatResources(chat, cs);
+    const runningServers = getChatPreviewServers(chat, cs).filter((s) => s.status === "running" || s.status === "starting");
+    const items = buildOmniboxItems(chat, cs);
+    if (cs.omniboxActiveIdx >= items.length) cs.omniboxActiveIdx = 0;
+
+    const renderListHtml = () => {
+      const listItems = buildOmniboxItems(chat, cs);
+      if (cs.omniboxActiveIdx >= listItems.length) cs.omniboxActiveIdx = 0;
+      const q = cs.omniboxQuery.trim();
+      const rows = listItems
+        .map(
+          (it, idx) => `
+        <button type="button" class="wb-launcher-item ${q && idx === cs.omniboxActiveIdx ? "active" : ""}" data-omni-idx="${idx}">
+          <span class="wb-launcher-item-icon">${it.icon}</span>
+          <span class="wb-launcher-item-main">
+            <span class="wb-launcher-item-title">${esc(it.title)}</span>
+            ${q && it.sub ? `<span class="wb-launcher-item-sub">${esc(it.sub)}</span>` : ""}
+          </span>
+          <span class="wb-launcher-item-right">
+            ${!q && it.metaHtml ? it.metaHtml : ""}
+            ${it.hasChevron ? WB_SVG.chevRight : ""}
+          </span>
+        </button>`,
+        )
+        .join("");
+
+      if (q) {
+        const loadingLine = cs.omniboxSearching ? '<div class="muted" style="padding:8px 12px;font-size:11.5px;">正在检索工作区文件...</div>' : "";
+        return rows || loadingLine || '<div class="wb-empty">无匹配文件、资源或命令</div>';
+      }
+
+      const srvBlock = runningServers.length
+        ? `<div class="wb-launcher-divider"></div>
+           <div class="wb-launcher-sec-title">本地预览服务</div>
+           ${runningServers
+             .map(
+               (s) => `
+             <button type="button" class="wb-launcher-item" data-launch-url="${esc(s.url || "")}" data-launch-title="${esc(s.label || "本地服务")}" title="${esc(s.url || s.command || "")}">
+               <span class="wb-launcher-item-icon"><span class="wb-ov-status-dot is-active"></span></span>
+               <span class="wb-launcher-item-main">
+                 <span class="wb-launcher-item-title">${esc(cleanSingleLineText(s.label || s.domain || s.command || "本地服务", 48))}</span>
+                 ${s.url ? `<span class="wb-launcher-item-sub mono">${esc(s.url)}</span>` : ""}
+               </span>
+               <span class="wb-launcher-item-right">${WB_SVG.chevRight}</span>
+             </button>`,
+             )
+             .join("")}`
+        : "";
+
+      const { picked: recentRes } = pickCompactRecentResources(resources, 5);
+      const resBlock = recentRes.length
+        ? `<div class="wb-launcher-divider"></div>
+           <div class="wb-launcher-sec-title">近期资源</div>
+           ${recentRes
+             .map(
+               ({ res: r, cleanTitle }) => `
+             <button type="button" class="wb-launcher-item is-compact" data-launch-res="${esc(r.id)}" title="${esc(cleanSingleLineText(r.summary || r.title || r.path || r.url || "", 200))}">
+               <span class="wb-launcher-item-icon">${resourceKindIcon(r)}</span>
+               <span class="wb-launcher-item-main">
+                 <span class="wb-launcher-item-title">${esc(cleanTitle)}</span>
+               </span>
+               <span class="wb-launcher-item-right">${esc(resourceKindLabel(r.kind))}</span>
+             </button>`,
+             )
+             .join("")}`
+        : "";
+
+      return rows + srvBlock + resBlock;
+    };
+
+    bodyEl.innerHTML = `
+      <div class="wb-launcher">
+        <div class="wb-omnibox-row">
+          <div class="wb-omnibox-wrap">
+            <span class="wb-omnibox-icon">${WB_SVG.search}</span>
+            <input type="text" class="wb-omnibox-input" data-wb-omnibox value="${esc(cs.omniboxQuery)}" placeholder="搜索文件、资源或输入网址..." autocomplete="off" spellcheck="false" />
+            <button type="button" class="wb-omnibox-clear ${cs.omniboxQuery ? "" : "hidden"}" data-wb-omni-clear title="清空">${WB_SVG.close}</button>
+          </div>
+          <button type="button" class="icon-btn" data-wb-omni-menu-btn title="快捷操作" aria-label="快捷操作">${WB_SVG.dots}</button>
+          <div class="wb-ov-menu hidden" data-wb-omni-menu style="top:44px;right:0;">
+            <button type="button" class="wb-ov-menu-item" data-omni-act="add-resource">${WB_SVG.plus}<span>手动添加资源</span></button>
+            <button type="button" class="wb-ov-menu-item" data-omni-act="start-server">${WB_SVG.server}<span>启动本地服务</span></button>
+            <button type="button" class="wb-ov-menu-item" data-omni-act="toggle-ov-pin">${WB_SVG.pin}<span>${wb.overviewPinned ? "取消固定概览卡片" : "固定概览卡片"}</span></button>
+            <button type="button" class="wb-ov-menu-item" data-omni-act="refresh">${WB_SVG.reload}<span>刷新工作区与资源</span></button>
+          </div>
+        </div>
+        <div class="wb-launcher-list" data-wb-omni-list>${renderListHtml()}</div>
+      </div>`;
+
+    const input = bodyEl.querySelector("[data-wb-omnibox]");
+    const listWrap = bodyEl.querySelector("[data-wb-omni-list]");
+    const clearBtn = bodyEl.querySelector("[data-wb-omni-clear]");
+
+    const bindListClicks = () => {
+      const currentItems = buildOmniboxItems(chat, cs);
+      listWrap.querySelectorAll("[data-omni-idx]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const idx = Number(btn.getAttribute("data-omni-idx"));
+          if (currentItems[idx]) executeOmniboxItem(chat.id, currentItems[idx]);
+        });
+      });
+      listWrap.querySelectorAll("[data-launch-url]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const u = btn.getAttribute("data-launch-url");
+          const t = btn.getAttribute("data-launch-title");
+          if (u) openWorkbenchTab(chat.id, { kind: "browser", url: u, title: t });
+        });
+      });
+      listWrap.querySelectorAll("[data-launch-res]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const rid = btn.getAttribute("data-launch-res");
+          const r = resources.find((x) => x.id === rid);
+          if (r) openResourceItem(chat.id, r);
+        });
+      });
+    };
+
+    const refreshList = () => {
+      listWrap.innerHTML = renderListHtml();
+      bindListClicks();
+    };
+
+    bindListClicks();
+
+    const triggerFileSearch = (q) => {
+      clearTimeout(cs.omniboxTimer);
+      if (!q.trim() || looksLikeUrl(q)) {
+        cs.omniboxFiles = [];
+        cs.omniboxSearching = false;
+        refreshList();
+        return;
+      }
+      cs.omniboxSearching = true;
+      refreshList();
+      cs.omniboxTimer = setTimeout(async () => {
+        const cwd = getPrimaryCwd(chat, cs);
+        try {
+          const qs = new URLSearchParams({ q: q.trim(), showHidden: "0" });
+          if (cwd) qs.set("cwd", cwd);
+          const res = await B.api(`/api/chats/${encodeURIComponent(chat.id)}/files/search?${qs.toString()}`);
+          if (cs.omniboxQuery.trim() !== q.trim()) return;
+          cs.omniboxFiles = (res.results?.files || []).slice(0, 12);
+        } catch {
+          cs.omniboxFiles = [];
+        } finally {
+          cs.omniboxSearching = false;
+          if (listWrap.isConnected) refreshList();
+        }
+      }, 170);
+    };
+
+    input?.addEventListener("input", () => {
+      cs.omniboxQuery = input.value;
+      cs.omniboxActiveIdx = 0;
+      clearBtn?.classList.toggle("hidden", !input.value);
+      triggerFileSearch(input.value);
+    });
+
+    input?.addEventListener("keydown", (ev) => {
+      const curItems = buildOmniboxItems(chat, cs);
+      if (ev.key === "ArrowDown") {
+        ev.preventDefault();
+        if (curItems.length) {
+          cs.omniboxActiveIdx = (cs.omniboxActiveIdx + 1) % curItems.length;
+          refreshList();
+        }
+      } else if (ev.key === "ArrowUp") {
+        ev.preventDefault();
+        if (curItems.length) {
+          cs.omniboxActiveIdx = (cs.omniboxActiveIdx - 1 + curItems.length) % curItems.length;
+          refreshList();
+        }
+      } else if (ev.key === "Enter") {
+        ev.preventDefault();
+        const q = input.value.trim();
+        if (looksLikeUrl(q)) {
+          openWorkbenchTab(chat.id, { kind: "browser", url: normalizeNavUrl(q), title: shortUrlTitle(normalizeNavUrl(q)) });
+          return;
+        }
+        if (curItems[cs.omniboxActiveIdx]) {
+          executeOmniboxItem(chat.id, curItems[cs.omniboxActiveIdx]);
+        }
+      } else if (ev.key === "Escape" && input.value) {
+        ev.stopPropagation();
+        input.value = "";
+        cs.omniboxQuery = "";
+        cs.omniboxFiles = [];
+        clearBtn?.classList.add("hidden");
+        refreshList();
+      }
+    });
+
+    clearBtn?.addEventListener("click", () => {
+      if (!input) return;
+      input.value = "";
+      cs.omniboxQuery = "";
+      cs.omniboxFiles = [];
+      clearBtn.classList.add("hidden");
+      refreshList();
+      input.focus();
+    });
+
+    const omniMenu = bodyEl.querySelector("[data-wb-omni-menu]");
+    bodyEl.querySelector("[data-wb-omni-menu-btn]")?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      omniMenu?.classList.toggle("hidden");
+    });
+    bodyEl.querySelectorAll("[data-omni-act]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        omniMenu?.classList.add("hidden");
+        const act = btn.getAttribute("data-omni-act");
+        if (act === "add-resource") {
+          cs.addResourceOpen = true;
+          openWorkbenchTab(chat.id, { kind: "resources", title: "资源中心" });
+        } else if (act === "start-server") {
+          cs.startServerOpen = true;
+          openWorkbenchTab(chat.id, { kind: "resources", title: "资源中心" });
+        } else if (act === "toggle-ov-pin") {
+          wb.overviewPinned = !wb.overviewPinned;
+          saveLS(LS_OVERVIEW_PINNED, wb.overviewPinned);
+          B.showToast(wb.overviewPinned ? "已固定概览卡片（收起工作台后可见）" : "已取消固定概览卡片");
+          renderWorkbenchShell({ forceBody: true });
+        } else if (act === "refresh") {
+          void ensureWorkspacesLoaded(chat.id, { force: true });
+          void loadResourcesAndServers(chat.id, { force: true });
+          B.showToast("已刷新工作区与会话资源");
+        }
+      });
+    });
+
+    setTimeout(() => {
+      if (input && input.isConnected) input.focus();
+    }, 20);
+  }
+
+  // ==================== View 2: Review (Code Diff & Git Actions & Inline Comments) ====================
+
+  function isGitApiUnavailableError(err) {
+    if (!err) return false;
+    if (err.status === 404 || err.status === 501) return true;
+    const msg = String(err.message || "");
+    return /\b(404|501|not found)\b/i.test(msg);
+  }
+
+  function getDiffFileAllLines(file) {
+    const out = [];
+    for (const h of file?.hunks || []) {
+      for (const l of h.lines || []) out.push(l);
+    }
+    return out;
+  }
+
+  function buildDiffLineRangeLabel(pickedLines) {
+    const lineNums = (pickedLines || []).map((l) => l?.newLine || l?.oldLine).filter(Boolean);
+    if (!lineNums.length) return "";
+    return lineNums[0] === lineNums[lineNums.length - 1]
+      ? `L${lineNums[0]}`
+      : `L${lineNums[0]}-L${lineNums[lineNums.length - 1]}`;
+  }
+
+  function buildDiffSnippet(pickedLines) {
+    return (pickedLines || [])
+      .map((l) => `${l.type === "add" ? "+" : l.type === "del" ? "-" : " "}${l.content ?? ""}`)
+      .join("\n");
+  }
+
+  function formatReviewCommentsForChat(comments) {
+    const list = (Array.isArray(comments) ? comments : []).filter((c) => c && String(c.comment || "").trim());
+    if (!list.length) return "";
+    const fileCount = new Set(list.map((c) => c.filePath || "(unknown)")).size;
+    const header = `以下是我在代码变更评审中的 ${list.length} 条批注（涉及 ${fileCount} 个文件），请逐条处理：\n`;
+    const blocks = list.map((c, idx) => {
+      const loc = `${c.filePath || ""}${c.lineLabel ? `:${c.lineLabel}` : ""}`;
+      const snippetPart = c.snippet
+        ? `\n\`\`\`diff\n${String(c.snippet).trimEnd()}\n\`\`\``
+        : "";
+      return `\n### ${idx + 1}. \`${loc}\`${snippetPart}\n**批注**：${String(c.comment).trim()}`;
+    });
+    return `${header}${blocks.join("\n")}\n`;
+  }
+
+  function formatPlanAnnotationsForChat(filePath, annotations) {
+    const list = (Array.isArray(annotations) ? annotations : []).filter((a) => a && String(a.comment || "").trim());
+    if (!list.length) return "";
+    const docLabel = String(filePath || "文档").trim();
+    const header = `以下是我在文档 \`${docLabel}\` 中的 ${list.length} 条划词批注，请结合上下文处理：\n`;
+    const blocks = list.map((a, idx) => {
+      const quotedLines = String(a.quote || "")
+        .trim()
+        .split(/\r?\n/)
+        .map((line) => `> ${line}`)
+        .join("\n");
+      const quotePart = quotedLines ? `\n${quotedLines}` : "";
+      return `\n${idx + 1}. 选中片段：${quotePart}\n   **批注**：${String(a.comment).trim()}`;
+    });
+    return `${header}${blocks.join("\n")}\n`;
+  }
+
+  function renderWorkspaceSwitcherHtml(cs) {
+    if (!cs.workspaces || cs.workspaces.length <= 1) return "";
+    return `
+      <select class="wb-select" data-wb-ws-select title="切换工作区目录">
+        ${cs.workspaces
+          .map(
+            (w) =>
+              `<option value="${esc(w.path)}" ${w.path === cs.selectedCwd ? "selected" : ""}>${esc(w.label || B.shortDirLabel(w.path))}${w.memberLabels?.length ? ` (${esc(w.memberLabels.join("、"))})` : ""}</option>`,
+          )
+          .join("")}
+      </select>`;
+  }
+
+  function buildSplitDiffRows(hunk) {
+    const lines = hunk.lines || [];
+    const pairs = [];
+    let i = 0;
+    while (i < lines.length) {
+      const l = lines[i];
+      if (l.type === "del" || l.type === "add") {
+        const dels = [];
+        const adds = [];
+        while (i < lines.length && lines[i].type === "del") dels.push({ line: lines[i], idx: i++ });
+        while (i < lines.length && lines[i].type === "add") adds.push({ line: lines[i], idx: i++ });
+        const n = Math.max(dels.length, adds.length);
+        for (let k = 0; k < n; k++) {
+          pairs.push({ left: dels[k] || null, right: adds[k] || null });
+        }
+      } else {
+        pairs.push({ left: { line: l, idx: i }, right: { line: l, idx: i } });
+        i++;
+      }
+    }
+    return pairs;
+  }
+
+  async function loadGitBranches(chatId, { force = false } = {}) {
+    const cs = getOrCreateChatState(chatId);
+    if (cs.diffBranchesLoading) return;
+    if (cs.diffBranches && !force) return;
+    const chat = getChatById(chatId);
+    const cwd = getPrimaryCwd(chat, cs);
+    cs.diffBranchesLoading = true;
+    cs.diffBranchesError = "";
+    rerenderIfActive(chatId, "review");
+    try {
+      const qs = new URLSearchParams();
+      if (cwd) qs.set("cwd", cwd);
+      const res = await B.api(`/api/chats/${encodeURIComponent(chatId)}/git/branches${qs.toString() ? `?${qs.toString()}` : ""}`);
+      cs.diffBranches = {
+        current: res.current || cs.diffData?.branch || "",
+        branches: Array.isArray(res.branches) ? res.branches : Array.isArray(res.local) ? res.local : [],
+      };
+    } catch (err) {
+      cs.diffBranchesError = isGitApiUnavailableError(err)
+        ? "Git 分支接口暂未挂载（待服务端集成）"
+        : err.message || "加载分支列表失败";
+    } finally {
+      cs.diffBranchesLoading = false;
+      rerenderIfActive(chatId, "review");
+    }
+  }
+
+  function renderInlineCommentsAfterRow(cs, filePath, anchorIndices, colSpan) {
+    const idxList = Array.isArray(anchorIndices)
+      ? anchorIndices.filter((n) => typeof n === "number" && n >= 0)
+      : typeof anchorIndices === "number" && anchorIndices >= 0
+        ? [anchorIndices]
+        : [];
+    if (!idxList.length) return "";
+    const idxSet = new Set(idxList);
+    const matched = (cs.diffComments || []).filter(
+      (c) => c.filePath === filePath && idxSet.has(c.endIdx),
+    );
+    const draft =
+      cs.diffDraftComment &&
+      cs.diffDraftComment.filePath === filePath &&
+      idxSet.has(cs.diffDraftComment.endIdx)
+        ? cs.diffDraftComment
+        : null;
+
+    if (!matched.length && !draft) return "";
+
+    const cardsHtml = matched
+      .map((c) => {
+        if (draft && draft.editingId === c.id) return "";
+        return `
+        <div class="wb-diff-comment-card" data-diff-comment-id="${esc(c.id)}">
+          <div class="wb-diff-comment-head">
+            <span class="wb-diff-comment-loc mono">${WB_SVG.comment}<span>${esc(c.lineLabel || `行 ${c.endIdx + 1}`)}</span></span>
+            <div class="wb-diff-comment-acts">
+              <button type="button" class="wb-btn" style="height:21px;padding:0 7px;font-size:10.6px;" data-edit-diff-comment="${esc(c.id)}">编辑</button>
+              <button type="button" class="wb-btn danger" style="height:21px;padding:0 7px;font-size:10.6px;" data-del-diff-comment="${esc(c.id)}">删除</button>
+            </div>
+          </div>
+          <div class="wb-diff-comment-body">${esc(c.comment)}</div>
+        </div>`;
+      })
+      .join("");
+
+    const editorHtml = draft
+      ? `<div class="wb-diff-comment-editor" data-diff-comment-editor>
+          <div class="wb-diff-comment-editor-head">
+            <span class="mono">${WB_SVG.comment}<span>${draft.editingId ? "编辑批注" : "添加行内批注"} · ${esc(filePath)} (${draft.endIdx - draft.startIdx + 1} 行)</span></span>
+          </div>
+          <textarea class="wb-diff-comment-textarea" data-diff-comment-input rows="3" placeholder="输入对该段变更的修改建议或评审意见（Cmd/Ctrl+Enter 保存）...">${esc(draft.text || "")}</textarea>
+          <div class="wb-diff-comment-editor-foot">
+            <button type="button" class="wb-btn" data-cancel-diff-comment>取消</button>
+            <button type="button" class="wb-btn primary" data-save-diff-comment>${draft.editingId ? "更新批注" : "保存批注"}</button>
+          </div>
+        </div>`
+      : "";
+
+    return `<tr class="wb-diff-comment-row"><td colspan="${colSpan}"><div class="wb-diff-comment-stack">${cardsHtml}${editorHtml}</div></td></tr>`;
+  }
+
+  function renderReviewBody(chat, cs, bodyEl) {
+    const diff = cs.diffData;
+    const summary = diff?.summary || { files: 0, added: 0, removed: 0 };
+    const cwd = getPrimaryCwd(chat, cs);
+    const branchLabel = diff?.isGitRepo
+      ? cs.diffMode === "branch" && diff.baseRef
+        ? `${diff.branch || "HEAD"} vs ${diff.targetBranch || diff.baseRef}`
+        : diff.branch || "HEAD"
+      : "";
+    const commentCountByFile = new Map();
+    for (const c of cs.diffComments || []) {
+      commentCountByFile.set(c.filePath, (commentCountByFile.get(c.filePath) || 0) + 1);
+    }
+
+    let contentHtml = "";
+    if (cs.diffLoading) {
+      contentHtml = '<div class="wb-empty"><span class="shimmer-text">正在加载代码变更...</span></div>';
+    } else if (cs.diffError) {
+      contentHtml = `<div class="wb-empty" style="color:var(--red-fg)"><span>${esc(cs.diffError)}</span><button type="button" class="wb-btn" data-wb-diff-refresh>重试</button></div>`;
+    } else if (!diff) {
+      contentHtml = '<div class="wb-empty">点击刷新加载代码变更</div>';
+    } else if (!diff.isGitRepo) {
+      contentHtml = `<div class="wb-empty"><span>当前目录不是 Git 仓库</span><span class="mono">${esc(diff.cwd || "")}</span></div>`;
+    } else if (!diff.files?.length) {
+      contentHtml = `<div class="wb-empty"><span>${cs.diffMode === "branch" ? "相对目标分支暂无代码差异" : "工作区干净，暂无未提交变更"}</span></div>`;
+    } else {
+      const sel = cs.diffSelection;
+      const canMutateGit = Boolean(diff.isGitRepo && cs.diffMode === "working");
+      contentHtml = `<div class="wb-diff-list">${diff.files
+        .map((f, fIdx) => {
+          const collapsed = cs.diffCollapsedFiles.has(f.path);
+          const statusChar = String(f.status || "M").slice(0, 1).toUpperCase();
+          const fullPath = f.path.startsWith("/") ? f.path : `${(diff.cwd || "").replace(/\/+$/, "")}/${f.path}`;
+          const fileCommentsCount = commentCountByFile.get(f.path) || 0;
+          const isBusyFile = cs.diffGitActionBusyPath === f.path;
+
+          let hunksHtml = "";
+          if (f.isBinary) {
+            hunksHtml = '<div class="muted" style="padding:10px 12px;font-size:11.5px;">二进制文件，无法展示文本差异</div>';
+          } else if (!f.hunks?.length) {
+            hunksHtml = '<div class="muted" style="padding:10px 12px;font-size:11.5px;">无文本行改动</div>';
+          } else {
+            let flatIdx = 0;
+            hunksHtml = f.hunks
+              .map((h) => {
+                const hunkStart = flatIdx;
+                let tableHtml = "";
+                if (cs.diffView === "split") {
+                  const pairs = buildSplitDiffRows(h);
+                  flatIdx += (h.lines || []).length;
+                  tableHtml = `<table class="wb-diff-split-table"><tbody>${pairs
+                    .map((p) => {
+                      const lIdx = p.left ? hunkStart + p.left.idx : -1;
+                      const rIdx = p.right ? hunkStart + p.right.idx : -1;
+                      const lType = p.left ? p.left.line.type : "empty";
+                      const rType = p.right ? p.right.line.type : "empty";
+                      const lSel = sel && sel.filePath === f.path && lIdx >= sel.startIdx && lIdx <= sel.endIdx;
+                      const rSel = sel && sel.filePath === f.path && rIdx >= sel.startIdx && rIdx <= sel.endIdx;
+                      const inlineComments = renderInlineCommentsAfterRow(cs, f.path, [lIdx, rIdx], 4);
+                      return `<tr>
+                        <td class="wb-diff-ln wb-diff-split-cell type-${esc(lType)} ${lSel ? "is-selected" : ""}">${p.left?.line.oldLine ?? ""}</td>
+                        <td class="wb-diff-code split-old wb-diff-split-cell type-${esc(lType)} ${lSel ? "is-selected" : ""}" ${lIdx >= 0 ? `data-diff-line="${fIdx}:${lIdx}"` : ""}>${esc(p.left?.line.content ?? "")}</td>
+                        <td class="wb-diff-ln wb-diff-split-cell type-${esc(rType)} ${rSel ? "is-selected" : ""}">${p.right?.line.newLine ?? ""}</td>
+                        <td class="wb-diff-code wb-diff-split-cell type-${esc(rType)} ${rSel ? "is-selected" : ""}" ${rIdx >= 0 ? `data-diff-line="${fIdx}:${rIdx}"` : ""}>${esc(p.right?.line.content ?? "")}</td>
+                      </tr>${inlineComments}`;
+                    })
+                    .join("")}</tbody></table>`;
+                } else {
+                  tableHtml = `<table class="wb-diff-table"><tbody>${(h.lines || [])
+                    .map((line) => {
+                      const idx = flatIdx++;
+                      const isSel = sel && sel.filePath === f.path && idx >= sel.startIdx && idx <= sel.endIdx;
+                      const sign = line.type === "add" ? "+" : line.type === "del" ? "-" : " ";
+                      const inlineComments = renderInlineCommentsAfterRow(cs, f.path, idx, 4);
+                      return `<tr class="wb-diff-row type-${esc(line.type || "ctx")} ${isSel ? "is-selected" : ""}" data-diff-line="${fIdx}:${idx}">
+                        <td class="wb-diff-ln">${line.oldLine ?? ""}</td>
+                        <td class="wb-diff-ln">${line.newLine ?? ""}</td>
+                        <td class="wb-diff-sign">${sign}</td>
+                        <td class="wb-diff-code">${esc(line.content ?? "")}</td>
+                      </tr>${inlineComments}`;
+                    })
+                    .join("")}</tbody></table>`;
+                }
+                return `<div class="wb-hunk-head">${esc(h.header || "")}</div>${tableHtml}`;
+              })
+              .join("");
+            if (f.truncated) {
+              hunksHtml += '<div class="muted" style="padding:6px 12px;font-size:11px;">部分变更行已截断，可点击右上角「预览」查看完整文件</div>';
+            }
+          }
+
+          return `
+          <div class="wb-diff-file ${collapsed ? "collapsed" : ""}" data-diff-file="${esc(f.path)}">
+            <div class="wb-diff-file-head" data-toggle-diff-file="${esc(f.path)}">
+              <span class="wb-status-badge wb-status-${esc(statusChar)}">${esc(statusChar)}</span>
+              <span class="wb-diff-path" title="${esc(f.path)}">${esc(f.oldPath && f.oldPath !== f.path ? `${f.oldPath} → ${f.path}` : f.path)}</span>
+              ${fileCommentsCount ? `<span class="wb-diff-comment-pill" title="${fileCommentsCount} 条行内批注">${WB_SVG.comment}<span>${fileCommentsCount}</span></span>` : ""}
+              <span class="diff-stat"><span class="diff-add">+${f.added || 0}</span><span class="diff-del">-${f.removed || 0}</span></span>
+              <div class="wb-diff-file-actions">
+                ${
+                  canMutateGit
+                    ? `<button type="button" class="wb-btn wb-git-mini-btn" ${isBusyFile ? "disabled" : ""} data-git-stage="${esc(f.path)}" title="暂存该文件 (git add)">暂存</button>
+                       <button type="button" class="wb-btn wb-git-mini-btn" ${isBusyFile ? "disabled" : ""} data-git-unstage="${esc(f.path)}" title="取消暂存 (git reset HEAD)">取消暂存</button>
+                       <button type="button" class="wb-btn wb-git-mini-btn danger" ${isBusyFile ? "disabled" : ""} data-git-discard="${esc(f.path)}" title="撤销该文件变更">撤销</button>`
+                    : ""
+                }
+                <button type="button" class="wb-btn wb-git-mini-btn" data-open-diff-file="${esc(fullPath)}" data-open-diff-name="${esc(f.path.split("/").pop() || f.path)}" title="在标签页预览完整文件">预览</button>
+              </div>
+            </div>
+            <div class="wb-diff-file-body">${hunksHtml}</div>
+          </div>`;
+        })
+        .join("")}</div>`;
+    }
+
+    const sel = cs.diffSelection;
+    const quoteBarHtml = sel
+      ? `<div class="wb-quote-bar">
+           <span class="truncate mono">已选中 ${esc(sel.filePath)} (${sel.endIdx - sel.startIdx + 1} 行)</span>
+           <div style="display:flex;gap:5px;flex-shrink:0;">
+             <button type="button" class="wb-btn primary" data-wb-diff-add-comment>${WB_SVG.comment}<span>添加批注</span></button>
+             <button type="button" class="wb-btn" data-wb-diff-quote>${WB_SVG.quote}<span>引用到对话</span></button>
+             <button type="button" class="wb-btn" data-wb-diff-clear-sel>取消</button>
+           </div>
+         </div>`
+      : "";
+
+    const totalComments = (cs.diffComments || []).length;
+    const commentFilesCount = commentCountByFile.size;
+    const reviewQueueBarHtml = totalComments > 0
+      ? `<div class="wb-review-queue-bar" data-wb-review-queue>
+           <span class="wb-review-queue-info">${WB_SVG.comment}<span>已累积 <strong>${totalComments}</strong> 条批注 · ${commentFilesCount} 个文件</span></span>
+           <div class="wb-review-queue-actions">
+             <button type="button" class="wb-btn" data-wb-diff-clear-comments>清空</button>
+             <button type="button" class="wb-btn primary" data-wb-diff-send-comments>将 ${totalComments} 条批注发给对话</button>
+           </div>
+         </div>`
+      : "";
+
+    const branchPopoverHtml = cs.diffBranchDropdownOpen
+      ? `<div class="wb-git-branch-popover" data-wb-branch-popover>
+           <div class="wb-git-branch-head">
+             <span>切换或新建分支</span>
+             <button type="button" class="wb-btn" style="height:22px;padding:0 6px;" data-wb-branch-refresh title="刷新分支">${WB_SVG.reload}</button>
+           </div>
+           ${
+             cs.diffBranchesLoading
+               ? '<div class="muted" style="padding:10px;font-size:11.5px;">正在读取分支...</div>'
+               : cs.diffBranchesError
+                 ? `<div class="wb-git-branch-err">${esc(cs.diffBranchesError)}</div>`
+                 : `<div class="wb-git-branch-list">
+                      ${
+                        (cs.diffBranches?.branches || []).length
+                          ? (cs.diffBranches.branches || [])
+                              .map(
+                                (b) => `<button type="button" class="wb-git-branch-item ${b.current || b.name === diff?.branch ? "active" : ""}" data-wb-checkout-branch="${esc(b.name)}">
+                                  <span class="wb-git-branch-check">${b.current || b.name === diff?.branch ? WB_SVG.check : ""}</span>
+                                  <span class="mono truncate">${esc(b.name)}</span>
+                                  ${b.commit ? `<span class="muted mono" style="margin-left:auto;font-size:10.4px;">${esc(b.commit)}</span>` : ""}
+                                </button>`,
+                              )
+                              .join("")
+                          : '<div class="muted" style="padding:8px;font-size:11.4px;">暂无本地分支</div>'
+                      }
+                    </div>`
+           }
+           <div class="wb-git-branch-create">
+             <input type="text" class="wb-git-branch-input" data-wb-new-branch-input value="${esc(cs.diffNewBranchName || "")}" placeholder="新分支名 (例如 feat/xxx)..." autocomplete="off" spellcheck="false" />
+             <button type="button" class="wb-btn primary" data-wb-create-branch-btn>新建</button>
+           </div>
+         </div>`
+      : "";
+
+    const commitPanelHtml = cs.diffCommitOpen && diff?.isGitRepo
+      ? `<div class="wb-commit-panel" data-wb-commit-panel>
+           <textarea class="wb-diff-comment-textarea" data-wb-commit-msg rows="2" placeholder="输入提交说明 (Cmd/Ctrl+Enter 快速提交)...">${esc(cs.diffCommitMsg || "")}</textarea>
+           <div class="wb-commit-panel-foot">
+             <label class="wb-commit-check">
+               <input type="checkbox" data-wb-commit-stage-all ${cs.diffCommitStageAll ? "checked" : ""} />
+               <span>提交前暂存全部变更</span>
+             </label>
+             <div style="display:flex;gap:5px;">
+               <button type="button" class="wb-btn" data-wb-commit-cancel>取消</button>
+               <button type="button" class="wb-btn primary" data-wb-commit-submit ${cs.diffCommitBusy ? "disabled" : ""}>${cs.diffCommitBusy ? "提交中..." : "提交变更"}</button>
+             </div>
+           </div>
+         </div>`
+      : "";
+
+    bodyEl.innerHTML = `
+      <div class="wb-review-wrap">
+        <div class="wb-subbar">
+          <div class="wb-subbar-left">
+            ${renderWorkspaceSwitcherHtml(cs)}
+            <div class="t3-seg">
+              <button type="button" class="t3-seg-btn ${cs.diffMode === "working" ? "active" : ""}" data-wb-diff-mode="working">工作区变更</button>
+              <button type="button" class="t3-seg-btn ${cs.diffMode === "branch" ? "active" : ""}" data-wb-diff-mode="branch">对比目标分支</button>
+            </div>
+          </div>
+          <div class="wb-subbar-right">
+            <div class="t3-seg">
+              <button type="button" class="t3-seg-btn ${cs.diffView === "unified" ? "active" : ""}" data-wb-diff-view="unified">单栏</button>
+              <button type="button" class="t3-seg-btn ${cs.diffView === "split" ? "active" : ""}" data-wb-diff-view="split">分栏</button>
+            </div>
+            <button type="button" class="wb-btn" data-wb-diff-refresh title="刷新变更">${WB_SVG.reload}</button>
+          </div>
+        </div>
+        ${
+          diff?.isGitRepo
+            ? `<div class="wb-diff-summary-bar" style="position:relative;">
+                 <div class="wb-diff-branch-wrap">
+                   <button type="button" class="wb-git-branch-trigger" data-wb-branch-btn title="点击切换或新建 Git 分支">
+                     ${WB_SVG.gitBranch}
+                     <span class="mono truncate">${esc(branchLabel)}</span>
+                     ${WB_SVG.chevDown}
+                   </button>
+                   ${branchPopoverHtml}
+                 </div>
+                 <span style="display:inline-flex;align-items:center;gap:8px;flex-shrink:0;">
+                   <span>${summary.files || 0} 文件</span>
+                   <span class="diff-stat"><span class="diff-add">+${summary.added || 0}</span><span class="diff-del">-${summary.removed || 0}</span></span>
+                   <button type="button" class="wb-btn ${cs.diffCommitOpen ? "active" : ""}" style="height:23px;padding:0 8px;font-size:11px;" data-wb-commit-toggle title="快捷提交当前变更">${WB_SVG.commit}<span>提交</span></button>
+                 </span>
+               </div>
+               ${commitPanelHtml}`
+            : ""
+        }
+        <div class="wb-scroll" data-wb-diff-scroll>
+          ${contentHtml}
+          ${quoteBarHtml}
+        </div>
+        ${reviewQueueBarHtml}
+      </div>`;
+
+    bodyEl.querySelector("[data-wb-ws-select]")?.addEventListener("change", (ev) => {
+      cs.selectedCwd = ev.target.value;
+      cs.diffData = null;
+      cs.diffBranches = null;
+      void loadDiff(chat.id, { force: true });
+    });
+
+    bodyEl.querySelectorAll("[data-wb-diff-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const m = btn.getAttribute("data-wb-diff-mode");
+        if (cs.diffMode === m) return;
+        cs.diffMode = m;
+        cs.diffData = null;
+        void loadDiff(chat.id, { force: true });
+      });
+    });
+
+    bodyEl.querySelectorAll("[data-wb-diff-view]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        cs.diffView = btn.getAttribute("data-wb-diff-view");
+        renderWorkbenchShell({ forceBody: true });
+      });
+    });
+
+    bodyEl.querySelector("[data-wb-diff-refresh]")?.addEventListener("click", () => {
+      void loadDiff(chat.id, { force: true });
+    });
+
+    // Branch switcher dropdown
+    bodyEl.querySelector("[data-wb-branch-btn]")?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      cs.diffBranchDropdownOpen = !cs.diffBranchDropdownOpen;
+      if (cs.diffBranchDropdownOpen) {
+        void loadGitBranches(chat.id, { force: true });
+      }
+      renderWorkbenchShell({ forceBody: true });
+    });
+
+    bodyEl.querySelector("[data-wb-branch-refresh]")?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      void loadGitBranches(chat.id, { force: true });
+    });
+
+    const performBranchCheckout = async (branchName, create = false) => {
+      const targetBranch = String(branchName || "").trim();
+      if (!targetBranch) {
+        B.showToast("请输入有效的分支名", true);
+        return;
+      }
+      try {
+        await B.api(`/api/chats/${encodeURIComponent(chat.id)}/git/checkout`, {
+          method: "POST",
+          body: JSON.stringify({ cwd, branch: targetBranch, create }),
+        });
+        cs.diffBranchDropdownOpen = false;
+        cs.diffNewBranchName = "";
+        cs.diffBranches = null;
+        cs.diffData = null;
+        B.showToast(create ? `已新建并切换到分支 ${targetBranch}` : `已切换到分支 ${targetBranch}`);
+        void loadDiff(chat.id, { force: true });
+      } catch (err) {
+        if (isGitApiUnavailableError(err)) {
+          B.showToast("Git 分支切换接口暂未挂载，待服务端集成后可用", true);
+        } else {
+          B.showToast(`切换分支失败: ${err.message}`, true);
+        }
+      }
+    };
+
+    bodyEl.querySelectorAll("[data-wb-checkout-branch]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const b = btn.getAttribute("data-wb-checkout-branch");
+        if (b && b !== diff?.branch) {
+          void performBranchCheckout(b, false);
+        } else {
+          cs.diffBranchDropdownOpen = false;
+          renderWorkbenchShell({ forceBody: true });
+        }
+      });
+    });
+
+    const newBranchInput = bodyEl.querySelector("[data-wb-new-branch-input]");
+    newBranchInput?.addEventListener("input", () => {
+      cs.diffNewBranchName = newBranchInput.value;
+    });
+    newBranchInput?.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        void performBranchCheckout(newBranchInput.value, true);
+      }
+    });
+    bodyEl.querySelector("[data-wb-create-branch-btn]")?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      void performBranchCheckout(newBranchInput?.value || cs.diffNewBranchName, true);
+    });
+
+    // Quick Commit panel
+    bodyEl.querySelector("[data-wb-commit-toggle]")?.addEventListener("click", () => {
+      cs.diffCommitOpen = !cs.diffCommitOpen;
+      cs.diffBranchDropdownOpen = false;
+      renderWorkbenchShell({ forceBody: true });
+      if (cs.diffCommitOpen) {
+        setTimeout(() => bodyEl.querySelector("[data-wb-commit-msg]")?.focus?.(), 20);
+      }
+    });
+
+    const commitMsgEl = bodyEl.querySelector("[data-wb-commit-msg]");
+    const submitCommit = async () => {
+      const msg = String(commitMsgEl?.value ?? cs.diffCommitMsg ?? "").trim();
+      if (!msg) {
+        B.showToast("请输入提交说明", true);
+        commitMsgEl?.focus?.();
+        return;
+      }
+      cs.diffCommitBusy = true;
+      renderWorkbenchShell({ forceBody: true });
+      try {
+        const res = await B.api(`/api/chats/${encodeURIComponent(chat.id)}/git/commit`, {
+          method: "POST",
+          body: JSON.stringify({ cwd, message: msg, stageAll: Boolean(cs.diffCommitStageAll) }),
+        });
+        cs.diffCommitMsg = "";
+        cs.diffCommitOpen = false;
+        cs.diffData = null;
+        B.showToast(`提交成功${res?.shortCommit ? ` (${res.shortCommit})` : ""}`);
+        void loadDiff(chat.id, { force: true });
+      } catch (err) {
+        if (isGitApiUnavailableError(err)) {
+          B.showToast("Git 提交接口暂未挂载，待服务端集成后可用", true);
+        } else {
+          B.showToast(`提交失败: ${err.message}`, true);
+        }
+      } finally {
+        cs.diffCommitBusy = false;
+        rerenderIfActive(chat.id, "review");
+      }
+    };
+
+    commitMsgEl?.addEventListener("input", () => {
+      cs.diffCommitMsg = commitMsgEl.value;
+    });
+    commitMsgEl?.addEventListener("keydown", (ev) => {
+      if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
+        ev.preventDefault();
+        void submitCommit();
+      } else if (ev.key === "Escape") {
+        cs.diffCommitOpen = false;
+        renderWorkbenchShell({ forceBody: true });
+      }
+    });
+    bodyEl.querySelector("[data-wb-commit-stage-all]")?.addEventListener("change", (ev) => {
+      cs.diffCommitStageAll = Boolean(ev.target.checked);
+    });
+    bodyEl.querySelector("[data-wb-commit-cancel]")?.addEventListener("click", () => {
+      cs.diffCommitOpen = false;
+      renderWorkbenchShell({ forceBody: true });
+    });
+    bodyEl.querySelector("[data-wb-commit-submit]")?.addEventListener("click", () => {
+      void submitCommit();
+    });
+
+    // File-level Git actions: stage / unstage / discard
+    const runFileGitAction = async (action, filePath) => {
+      if (!filePath) return;
+      if (action === "discard") {
+        const confirmed =
+          typeof window.confirm === "function"
+            ? window.confirm(`确认撤销文件「${filePath}」的本地修改？未提交改动将不可恢复。`)
+            : true;
+        if (!confirmed) return;
+      }
+      cs.diffGitActionBusyPath = filePath;
+      renderWorkbenchShell({ forceBody: true });
+      try {
+        await B.api(`/api/chats/${encodeURIComponent(chat.id)}/git/${action}`, {
+          method: "POST",
+          body: JSON.stringify({ cwd, filePath }),
+        });
+        const labelMap = { stage: "已暂存", unstage: "已取消暂存", discard: "已撤销变更" };
+        B.showToast(`${labelMap[action] || "操作成功"}: ${filePath}`);
+        cs.diffData = null;
+        void loadDiff(chat.id, { force: true });
+      } catch (err) {
+        if (isGitApiUnavailableError(err)) {
+          B.showToast("Git 操作接口暂未挂载，待服务端集成后可用", true);
+        } else {
+          B.showToast(`Git 操作失败: ${err.message}`, true);
+        }
+      } finally {
+        cs.diffGitActionBusyPath = "";
+        rerenderIfActive(chat.id, "review");
+      }
+    };
+
+    bodyEl.querySelectorAll("[data-git-stage]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        void runFileGitAction("stage", btn.getAttribute("data-git-stage"));
+      });
+    });
+    bodyEl.querySelectorAll("[data-git-unstage]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        void runFileGitAction("unstage", btn.getAttribute("data-git-unstage"));
+      });
+    });
+    bodyEl.querySelectorAll("[data-git-discard]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        void runFileGitAction("discard", btn.getAttribute("data-git-discard"));
+      });
+    });
+
+    bodyEl.querySelectorAll("[data-toggle-diff-file]").forEach((head) => {
+      head.addEventListener("click", (ev) => {
+        if (ev.target.closest("[data-open-diff-file],[data-git-stage],[data-git-unstage],[data-git-discard]")) return;
+        const fp = head.getAttribute("data-toggle-diff-file");
+        if (cs.diffCollapsedFiles.has(fp)) cs.diffCollapsedFiles.delete(fp);
+        else cs.diffCollapsedFiles.add(fp);
+        head.closest(".wb-diff-file")?.classList.toggle("collapsed");
+      });
+    });
+
+    bodyEl.querySelectorAll("[data-open-diff-file]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const fp = btn.getAttribute("data-open-diff-file");
+        const name = btn.getAttribute("data-open-diff-name");
+        if (fp) openWorkbenchTab(chat.id, { kind: "file", path: fp, title: name || fp.split("/").pop() });
+      });
+    });
+
+    // Review queue footer actions
+    bodyEl.querySelector("[data-wb-diff-clear-comments]")?.addEventListener("click", () => {
+      cs.diffComments = [];
+      cs.diffDraftComment = null;
+      renderWorkbenchShell({ forceBody: true });
+      B.showToast("已清空批注队列");
+    });
+
+    bodyEl.querySelector("[data-wb-diff-send-comments]")?.addEventListener("click", () => {
+      const formatted = formatReviewCommentsForChat(cs.diffComments);
+      if (!formatted) return;
+      const count = cs.diffComments.length;
+      B.insertTextIntoChatComposer(chat.id, formatted);
+      cs.diffComments = [];
+      cs.diffDraftComment = null;
+      cs.diffSelection = null;
+      renderWorkbenchShell({ forceBody: true });
+      B.showToast(`已将 ${count} 条批注填入对话框`);
+    });
+
+    // Inline comment editor bindings (if open)
+    const draftTextarea = bodyEl.querySelector("[data-diff-comment-input]");
+    const saveDraftComment = () => {
+      const draft = cs.diffDraftComment;
+      if (!draft) return;
+      const text = String(draftTextarea?.value ?? draft.text ?? "").trim();
+      if (!text) {
+        B.showToast("请输入批注内容", true);
+        draftTextarea?.focus?.();
+        return;
+      }
+      if (draft.editingId) {
+        const existing = cs.diffComments.find((c) => c.id === draft.editingId);
+        if (existing) existing.comment = text;
+      } else {
+        const file = cs.diffData?.files?.find((f) => f.path === draft.filePath);
+        const allLines = getDiffFileAllLines(file);
+        const picked = allLines.slice(draft.startIdx, draft.endIdx + 1);
+        cs.diffComments.push({
+          id: `rc_${cs.diffCommentSeq++}`,
+          filePath: draft.filePath,
+          startIdx: draft.startIdx,
+          endIdx: draft.endIdx,
+          lineLabel: buildDiffLineRangeLabel(picked),
+          snippet: buildDiffSnippet(picked),
+          comment: text,
+          createdAt: Date.now(),
+        });
+      }
+      cs.diffDraftComment = null;
+      cs.diffSelection = null;
+      renderWorkbenchShell({ forceBody: true });
+    };
+
+    draftTextarea?.addEventListener("input", () => {
+      if (cs.diffDraftComment) cs.diffDraftComment.text = draftTextarea.value;
+    });
+    draftTextarea?.addEventListener("keydown", (ev) => {
+      if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
+        ev.preventDefault();
+        saveDraftComment();
+      } else if (ev.key === "Escape") {
+        ev.preventDefault();
+        cs.diffDraftComment = null;
+        renderWorkbenchShell({ forceBody: true });
+      }
+    });
+    if (draftTextarea) {
+      setTimeout(() => {
+        if (draftTextarea.isConnected) draftTextarea.focus();
+      }, 20);
+    }
+
+    const diffScrollEl = bodyEl.querySelector("[data-wb-diff-scroll]");
+    const syncDiffSelectionInPlace = () => {
+      if (!diffScrollEl) return;
+      diffScrollEl.querySelectorAll(".is-selected").forEach((el) => el.classList.remove("is-selected"));
+      const s = cs.diffSelection;
+      if (s && cs.diffData?.files) {
+        const fIdx = cs.diffData.files.findIndex((f) => f.path === s.filePath);
+        if (fIdx >= 0) {
+          for (let idx = s.startIdx; idx <= s.endIdx; idx++) {
+            const target = diffScrollEl.querySelector(`[data-diff-line="${fIdx}:${idx}"]`);
+            if (!target) continue;
+            target.classList.add("is-selected");
+            if (cs.diffView === "split") {
+              const prevCell = target.previousElementSibling;
+              if (prevCell?.classList.contains("wb-diff-ln")) prevCell.classList.add("is-selected");
+            }
+          }
+        }
+      }
+      const existingBar = diffScrollEl.querySelector(".wb-quote-bar");
+      if (!s) {
+        if (existingBar) existingBar.remove();
+        return;
+      }
+      const labelText = `已选中 ${s.filePath} (${s.endIdx - s.startIdx + 1} 行)`;
+      if (existingBar) {
+        const span = existingBar.querySelector("span.truncate");
+        if (span) span.textContent = labelText;
+      } else {
+        const wrap = document.createElement("div");
+        wrap.innerHTML = `<div class="wb-quote-bar">
+          <span class="truncate mono">${esc(labelText)}</span>
+          <div style="display:flex;gap:5px;flex-shrink:0;">
+            <button type="button" class="wb-btn primary" data-wb-diff-add-comment>${WB_SVG.comment}<span>添加批注</span></button>
+            <button type="button" class="wb-btn" data-wb-diff-quote>${WB_SVG.quote}<span>引用到对话</span></button>
+            <button type="button" class="wb-btn" data-wb-diff-clear-sel>取消</button>
+          </div>
+        </div>`;
+        if (wrap.firstElementChild) diffScrollEl.appendChild(wrap.firstElementChild);
+      }
+    };
+
+    diffScrollEl?.addEventListener("click", (ev) => {
+      const target = ev.target instanceof Element ? ev.target : null;
+      if (!target) return;
+      if (target.closest("[data-save-diff-comment]")) {
+        saveDraftComment();
+        return;
+      }
+      if (target.closest("[data-cancel-diff-comment]")) {
+        cs.diffDraftComment = null;
+        renderWorkbenchShell({ forceBody: true });
+        return;
+      }
+      const editBtn = target.closest("[data-edit-diff-comment]");
+      if (editBtn) {
+        const cid = editBtn.getAttribute("data-edit-diff-comment");
+        const existing = cs.diffComments.find((c) => c.id === cid);
+        if (existing) {
+          cs.diffDraftComment = {
+            filePath: existing.filePath,
+            startIdx: existing.startIdx,
+            endIdx: existing.endIdx,
+            editingId: existing.id,
+            text: existing.comment,
+          };
+          renderWorkbenchShell({ forceBody: true });
+        }
+        return;
+      }
+      const delBtn = target.closest("[data-del-diff-comment]");
+      if (delBtn) {
+        const cid = delBtn.getAttribute("data-del-diff-comment");
+        cs.diffComments = cs.diffComments.filter((c) => c.id !== cid);
+        if (cs.diffDraftComment?.editingId === cid) cs.diffDraftComment = null;
+        renderWorkbenchShell({ forceBody: true });
+        return;
+      }
+      if (target.closest("[data-wb-diff-clear-sel]")) {
+        cs.diffSelection = null;
+        syncDiffSelectionInPlace();
+        return;
+      }
+      if (target.closest("[data-wb-diff-add-comment]")) {
+        const s = cs.diffSelection;
+        if (!s) return;
+        cs.diffDraftComment = {
+          filePath: s.filePath,
+          startIdx: s.startIdx,
+          endIdx: s.endIdx,
+          editingId: "",
+          text: "",
+        };
+        renderWorkbenchShell({ forceBody: true });
+        return;
+      }
+      if (target.closest("[data-wb-diff-quote]")) {
+        const s = cs.diffSelection;
+        if (!s || !cs.diffData?.files) return;
+        const file = cs.diffData.files.find((f) => f.path === s.filePath);
+        if (!file) return;
+        const allLines = getDiffFileAllLines(file);
+        const picked = allLines.slice(s.startIdx, s.endIdx + 1);
+        if (!picked.length) return;
+        const rangeStr = buildDiffLineRangeLabel(picked);
+        const snippet = buildDiffSnippet(picked);
+        const block = `引用 Diff \`${file.path}${rangeStr ? `:${rangeStr}` : ""}\`:\n\`\`\`diff\n${snippet}\n\`\`\`\n`;
+        B.insertTextIntoChatComposer(chat.id, block);
+        cs.diffSelection = null;
+        syncDiffSelectionInPlace();
+        B.showToast("已将选中变更行引用到对话框");
+        return;
+      }
+      if (target.closest(".wb-diff-comment-row")) return;
+      const lineEl = target.closest("[data-diff-line]");
+      if (!lineEl) return;
+      const [fIdxStr, lIdxStr] = (lineEl.getAttribute("data-diff-line") || "").split(":");
+      const fIdx = Number(fIdxStr);
+      const lIdx = Number(lIdxStr);
+      const file = cs.diffData?.files?.[fIdx];
+      if (!file) return;
+      if (ev.shiftKey && cs.diffSelection && cs.diffSelection.filePath === file.path) {
+        const anchor = cs.diffSelection.anchorIdx;
+        cs.diffSelection = {
+          filePath: file.path,
+          anchorIdx: anchor,
+          startIdx: Math.min(anchor, lIdx),
+          endIdx: Math.max(anchor, lIdx),
+        };
+      } else {
+        cs.diffSelection = { filePath: file.path, anchorIdx: lIdx, startIdx: lIdx, endIdx: lIdx };
+      }
+      syncDiffSelectionInPlace();
+    });
+  }
+
+  // ==================== View 3: Files Tree ====================
+
+  function renderTreeBranchHtml(cs, cwd, relPath, depth) {
+    const key = `${cwd}|${cs.filesShowHidden ? 1 : 0}|${relPath}`;
+    if (cs.filesLoadingDirs.has(key)) {
+      return `<div class="muted" style="padding:4px 0 4px ${12 + depth * 16}px;font-size:11.5px;">加载中...</div>`;
+    }
+    const entries = cs.filesDirCache.get(key);
+    if (!entries) return "";
+    if (!entries.length && depth === 0) {
+      return '<div class="wb-empty">当前目录为空</div>';
+    }
+    return entries
+      .map((entry) => {
+        const isDir = entry.type === "dir" || entry.type === "directory";
+        const expanded = isDir && cs.filesExpandedDirs.has(entry.relPath);
+        const padLeft = 8 + depth * 15;
+        const row = `
+          <button type="button" class="wb-tree-row ${expanded ? "expanded" : ""}" style="padding-left:${padLeft}px" ${
+            isDir
+              ? `data-tree-dir="${esc(entry.relPath)}"`
+              : `data-tree-file="${esc(entry.path)}" data-tree-name="${esc(entry.name)}"`
+          } title="${esc(entry.relPath || entry.path)}">
+            <span class="wb-tree-chev">${isDir ? WB_SVG.chevRight : ""}</span>
+            <span class="wb-ov-item-icon">${isDir ? WB_SVG.folder : WB_SVG.files}</span>
+            <span class="wb-tree-name">${esc(entry.name)}</span>
+            ${!isDir && entry.size ? `<span class="wb-tree-meta">${esc(B.fmtBytes(entry.size))}</span>` : ""}
+          </button>`;
+        if (isDir && expanded) {
+          return row + renderTreeBranchHtml(cs, cwd, entry.relPath, depth + 1);
+        }
+        return row;
+      })
+      .join("");
+  }
+
+  function renderFilesBody(chat, cs, bodyEl) {
+    const cwd = getPrimaryCwd(chat, cs);
+    const hasQuery = Boolean(cs.filesSearch.trim());
+
+    let listHtml = "";
+    if (hasQuery) {
+      if (cs.filesSearchLoading) {
+        listHtml = '<div class="wb-empty"><span class="shimmer-text">搜索文件中...</span></div>';
+      } else if (!cs.filesSearchResults?.length) {
+        listHtml = '<div class="wb-empty">无匹配文件</div>';
+      } else {
+        listHtml = `<div class="wb-tree-list">${cs.filesSearchResults
+          .map(
+            (f) => `
+          <button type="button" class="wb-tree-row" style="padding-left:10px" data-tree-file="${esc(f.path)}" data-tree-name="${esc(f.name || f.relPath)}" title="${esc(f.relPath)}">
+            <span class="wb-ov-item-icon">${WB_SVG.files}</span>
+            <span class="wb-tree-name">${esc(f.relPath || f.name)}</span>
+            ${f.size ? `<span class="wb-tree-meta">${esc(B.fmtBytes(f.size))}</span>` : ""}
+          </button>`,
+          )
+          .join("")}</div>`;
+      }
+    } else {
+      listHtml = `<div class="wb-tree-list">${renderTreeBranchHtml(cs, cwd, "", 0)}</div>`;
+    }
+
+    bodyEl.innerHTML = `
+      <div class="wb-files-wrap">
+        <div class="wb-subbar">
+          <div class="wb-subbar-left">
+            ${renderWorkspaceSwitcherHtml(cs)}
+            ${!cs.workspaces || cs.workspaces.length <= 1 ? `<span class="mono muted truncate" style="max-width:220px;" title="${esc(cwd)}">${esc(B.shortDirLabel(cwd))}</span>` : ""}
+          </div>
+          <div class="wb-subbar-right">
+            <button type="button" class="wb-btn ${cs.filesShowHidden ? "active" : ""}" data-wb-files-hidden title="切换显示隐藏/忽略文件">隐藏文件</button>
+            <button type="button" class="wb-btn" data-wb-files-refresh title="刷新目录">${WB_SVG.reload}</button>
+          </div>
+        </div>
+        <div class="wb-files-search-row">
+          <input type="search" class="wb-files-search-input" data-wb-files-search value="${esc(cs.filesSearch)}" placeholder="按文件名模糊检索..." />
+        </div>
+        <div class="wb-scroll" data-wb-files-scroll>${listHtml}</div>
+      </div>`;
+
+    bodyEl.querySelector("[data-wb-ws-select]")?.addEventListener("change", (ev) => {
+      cs.selectedCwd = ev.target.value;
+      cs.filesExpandedDirs = new Set([""]);
+      cs.filesDirCache.clear();
+      cs.filesSearchResults = null;
+      void loadDirEntries(chat.id, "", { force: true });
+    });
+
+    bodyEl.querySelector("[data-wb-files-hidden]")?.addEventListener("click", () => {
+      cs.filesShowHidden = !cs.filesShowHidden;
+      cs.filesDirCache.clear();
+      void loadDirEntries(chat.id, "", { force: true });
+    });
+
+    bodyEl.querySelector("[data-wb-files-refresh]")?.addEventListener("click", () => {
+      cs.filesDirCache.clear();
+      void loadDirEntries(chat.id, "", { force: true });
+    });
+
+    let searchTimer = null;
+    const searchInput = bodyEl.querySelector("[data-wb-files-search]");
+    searchInput?.addEventListener("input", () => {
+      cs.filesSearch = searchInput.value;
+      clearTimeout(searchTimer);
+      const q = cs.filesSearch.trim();
+      if (!q) {
+        cs.filesSearchResults = null;
+        cs.filesSearchLoading = false;
+        renderWorkbenchShell({ forceBody: true });
+        return;
+      }
+      cs.filesSearchLoading = true;
+      searchTimer = setTimeout(async () => {
+        try {
+          const qs = new URLSearchParams({ q, showHidden: cs.filesShowHidden ? "1" : "0" });
+          if (cwd) qs.set("cwd", cwd);
+          const res = await B.api(`/api/chats/${encodeURIComponent(chat.id)}/files/search?${qs.toString()}`);
+          if (cs.filesSearch.trim() !== q) return;
+          cs.filesSearchResults = res.results?.files || [];
+        } catch {
+          cs.filesSearchResults = [];
+        } finally {
+          cs.filesSearchLoading = false;
+          renderWorkbenchShell({ forceBody: true });
+          const nextIn = document.querySelector("#workbenchPane [data-wb-files-search]");
+          if (nextIn) {
+            nextIn.focus();
+            try {
+              nextIn.setSelectionRange(nextIn.value.length, nextIn.value.length);
+            } catch {}
+          }
+        }
+      }, 180);
+    });
+
+    bodyEl.querySelectorAll("[data-tree-dir]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const rel = btn.getAttribute("data-tree-dir");
+        if (cs.filesExpandedDirs.has(rel)) {
+          cs.filesExpandedDirs.delete(rel);
+          renderWorkbenchShell({ forceBody: true });
+        } else {
+          cs.filesExpandedDirs.add(rel);
+          void loadDirEntries(chat.id, rel);
+          renderWorkbenchShell({ forceBody: true });
+        }
+      });
+    });
+
+    bodyEl.querySelectorAll("[data-tree-file]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const fp = btn.getAttribute("data-tree-file");
+        const name = btn.getAttribute("data-tree-name");
+        if (fp) openWorkbenchTab(chat.id, { kind: "file", path: fp, title: name || fp.split("/").pop() });
+      });
+    });
+  }
+
+  // ==================== View 4: File Multi-Format Preview + Zero-Dep Highlighter ====================
+
+  const SYNTAX_KW = new Set([
+    "const", "let", "var", "function", "return", "if", "else", "for", "while", "switch", "case", "break", "continue",
+    "try", "catch", "finally", "throw", "new", "class", "extends", "import", "export", "from", "default", "async",
+    "await", "typeof", "instanceof", "in", "of", "true", "false", "null", "undefined", "void", "interface", "type",
+    "enum", "public", "private", "protected", "static", "readonly", "def", "elif", "pass", "lambda", "with", "as",
+    "yield", "None", "True", "False", "func", "package", "struct", "defer", "go", "chan", "select", "fn", "pub",
+    "mut", "impl", "trait", "match", "use", "mod", "SELECT", "FROM", "WHERE", "JOIN", "ORDER", "GROUP", "BY",
+    "INSERT", "UPDATE", "DELETE", "CREATE", "TABLE", "guard", "actor", "protocol", "override",
+  ]);
+
+  function highlightCodeLine(line, lang = "") {
+    if (!line) return "";
+    if (line.length > 600) return esc(line);
+    const l = String(lang || "").toLowerCase();
+    const isHashComment = ["py", "python", "sh", "bash", "zsh", "yml", "yaml", "toml", "rb"].includes(l);
+
+    let out = "";
+    let i = 0;
+    const n = line.length;
+    while (i < n) {
+      const ch = line[i];
+      // Line comment
+      if ((ch === "/" && line[i + 1] === "/") || (isHashComment && ch === "#")) {
+        out += `<span class="tok-cm">${esc(line.slice(i))}</span>`;
+        break;
+      }
+      // Block comment start on line
+      if (ch === "/" && line[i + 1] === "*") {
+        const end = line.indexOf("*/", i + 2);
+        if (end >= 0) {
+          out += `<span class="tok-cm">${esc(line.slice(i, end + 2))}</span>`;
+          i = end + 2;
+          continue;
+        }
+        out += `<span class="tok-cm">${esc(line.slice(i))}</span>`;
+        break;
+      }
+      // String literals
+      if (ch === '"' || ch === "'" || ch === "`") {
+        let j = i + 1;
+        while (j < n) {
+          if (line[j] === "\\") {
+            j += 2;
+            continue;
+          }
+          if (line[j] === ch) {
+            j++;
+            break;
+          }
+          j++;
+        }
+        const token = line.slice(i, j);
+        // JSON key highlight
+        const isJsonKey = l === "json" && ch === '"' && /^\s*:/.test(line.slice(j));
+        out += `<span class="${isJsonKey ? "tok-key" : "tok-str"}">${esc(token)}</span>`;
+        i = j;
+        continue;
+      }
+      // Number
+      if (/[0-9]/.test(ch) && (i === 0 || !/[A-Za-z0-9_$]/.test(line[i - 1]))) {
+        let j = i + 1;
+        while (j < n && /[0-9a-fA-FxX._]/.test(line[j])) j++;
+        out += `<span class="tok-num">${esc(line.slice(i, j))}</span>`;
+        i = j;
+        continue;
+      }
+      // Identifier / Keyword
+      if (/[A-Za-z_$]/.test(ch)) {
+        let j = i + 1;
+        while (j < n && /[A-Za-z0-9_$]/.test(line[j])) j++;
+        const word = line.slice(i, j);
+        if (SYNTAX_KW.has(word)) {
+          out += `<span class="tok-kw">${esc(word)}</span>`;
+        } else if (/^[A-Z][A-Za-z0-9_]+$/.test(word) && word.length > 1) {
+          out += `<span class="tok-type">${esc(word)}</span>`;
+        } else {
+          out += esc(word);
+        }
+        i = j;
+        continue;
+      }
+      out += esc(ch);
+      i++;
+    }
+    return out;
+  }
+
+  function extractMarkdownHeadings(md) {
+    const headings = [];
+    let inFence = false;
+    for (const line of String(md || "").split(/\r?\n/)) {
+      if (/^\s*```/.test(line)) {
+        inFence = !inFence;
+        continue;
+      }
+      if (inFence) continue;
+      const m = line.match(/^(#{1,4})\s+(.+)$/);
+      if (m) {
+        headings.push({ level: m[1].length, text: m[2].replace(/[*_`]/g, "").trim() });
+      }
+    }
+    return headings;
+  }
+
+  function renderCodeTableHtml(content, lang, selStart, selEnd, cacheEntry = null) {
+    const raw = String(content || "");
+    const normLang = String(lang || "");
+    if (
+      cacheEntry &&
+      cacheEntry._highlightedRaw === raw &&
+      cacheEntry._highlightedLang === normLang &&
+      cacheEntry._highlightedHtml
+    ) {
+      return cacheEntry._highlightedHtml;
+    }
+    const lines = raw.split(/\r?\n/);
+    const CHUNK_SIZE = 200;
+    const tbodies = [];
+    for (let start = 0; start < lines.length; start += CHUNK_SIZE) {
+      const end = Math.min(lines.length, start + CHUNK_SIZE);
+      const rows = [];
+      for (let i = start; i < end; i++) {
+        const ln = i + 1;
+        rows.push(
+          `<tr class="wb-code-row" data-code-ln="${ln}"><td class="wb-code-ln">${ln}</td><td class="wb-code-text">${highlightCodeLine(lines[i], normLang)}</td></tr>`,
+        );
+      }
+      tbodies.push(`<tbody class="wb-code-chunk">${rows.join("")}</tbody>`);
+    }
+    const tableHtml = `<table class="wb-code-table">${tbodies.join("")}</table>`;
+    if (cacheEntry) {
+      cacheEntry._highlightedRaw = raw;
+      cacheEntry._highlightedLang = normLang;
+      cacheEntry._highlightedHtml = tableHtml;
+    }
+    return tableHtml;
+  }
+
+  function renderFilePreviewBody(chat, cs, tab, bodyEl) {
+    const fp = tab.path;
+    const entry = cs.fileCache.get(fp);
+    if (!entry || entry.loading) {
+      bodyEl.innerHTML = '<div class="wb-empty"><span class="shimmer-text">加载文件内容中...</span></div>';
+      if (!entry) void loadFileContent(chat.id, fp);
+      return;
+    }
+    if (entry.error || !entry.data) {
+      bodyEl.innerHTML = `<div class="wb-empty" style="color:var(--red-fg)"><span>${esc(entry.error || "无法读取文件")}</span><button type="button" class="wb-btn" data-wb-file-reload>重试</button></div>`;
+      bodyEl.querySelector("[data-wb-file-reload]")?.addEventListener("click", () => void loadFileContent(chat.id, fp, { force: true }));
+      return;
+    }
+
+    const file = entry.data;
+    const ext = String(file.ext || "").toLowerCase().replace(/^\./, "");
+    const kind = file.kind || (ext === "md" || ext === "mdx" ? "markdown" : "code");
+    const isMd = kind === "markdown" || ext === "md" || ext === "mdx";
+    const isHtml = kind === "html" || ext === "html" || ext === "htm";
+    const isJson = kind === "json" || ext === "json";
+    const isSvg = ext === "svg" || String(file.mimeType || "").toLowerCase() === "image/svg+xml";
+    const isImg = !isSvg && (kind === "image" || String(file.mimeType || "").startsWith("image/"));
+    const isVideo = kind === "video" || String(file.mimeType || "").startsWith("video/");
+    const isPdf = kind === "pdf" || file.mimeType === "application/pdf" || ext === "pdf";
+    const rawUrl = file.rawUrl || `/api/chats/${encodeURIComponent(chat.id)}/files/raw?path=${encodeURIComponent(file.path || fp)}`;
+
+    if (!entry.svgMode) entry.svgMode = "preview";
+    if (!Number.isFinite(entry.svgZoom)) entry.svgZoom = 1;
+    if (!entry.svgBg) entry.svgBg = "checker";
+    if (!Array.isArray(entry.mdAnnotations)) entry.mdAnnotations = [];
+
+    let mainContent = "";
+    let showQuoteBar = false;
+    let activeCodeText = file.content || "";
+
+    if (isSvg && entry.svgMode === "preview") {
+      const zoomPct = Math.round(entry.svgZoom * 100);
+      mainContent = `
+        <div class="wb-svg-toolbar">
+          <div class="wb-svg-zoom-group">
+            <button type="button" class="wb-btn" data-wb-svg-zoom="out" title="缩小">${WB_SVG.zoomOut}</button>
+            <button type="button" class="wb-btn mono" data-wb-svg-zoom="reset" title="重置为 100%">${zoomPct}%</button>
+            <button type="button" class="wb-btn" data-wb-svg-zoom="in" title="放大">${WB_SVG.zoomIn}</button>
+          </div>
+          <div class="wb-svg-bg-group">
+            <div class="t3-seg">
+              <button type="button" class="t3-seg-btn ${entry.svgBg === "checker" ? "active" : ""}" data-wb-svg-bg="checker">棋盘</button>
+              <button type="button" class="t3-seg-btn ${entry.svgBg === "light" ? "active" : ""}" data-wb-svg-bg="light">浅底</button>
+              <button type="button" class="t3-seg-btn ${entry.svgBg === "dark" ? "active" : ""}" data-wb-svg-bg="dark">深底</button>
+            </div>
+            <button type="button" class="wb-btn primary" data-wb-attach-file>加入对话框附件</button>
+          </div>
+        </div>
+        <div class="wb-svg-stage bg-${esc(entry.svgBg)}" data-wb-svg-stage>
+          <div class="wb-svg-canvas" style="transform:scale(${entry.svgZoom.toFixed(2)});">
+            <img src="${esc(rawUrl)}" alt="${esc(file.name)}" class="wb-svg-img" />
+          </div>
+        </div>`;
+    } else if (isSvg && entry.svgMode === "source") {
+      const svgText = file.content || entry.svgSource || "";
+      if (!svgText && entry.svgSource === null && !entry.svgSourceLoading) {
+        entry.svgSourceLoading = true;
+        void fetch(rawUrl, { credentials: "same-origin" })
+          .then((r) => (r.ok ? r.text() : Promise.reject(new Error(`HTTP ${r.status}`))))
+          .then((txt) => {
+            entry.svgSource = txt;
+            entry.svgSourceLoading = false;
+            rerenderIfActiveFile(chat.id, fp);
+          })
+          .catch(() => {
+            entry.svgSource = "";
+            entry.svgSourceLoading = false;
+            rerenderIfActiveFile(chat.id, fp);
+          });
+      }
+      if (entry.svgSourceLoading) {
+        mainContent = '<div class="wb-empty"><span class="shimmer-text">正在加载 SVG 源码...</span></div>';
+      } else {
+        activeCodeText = svgText;
+        showQuoteBar = entry.selStart !== null && entry.selEnd !== null;
+        mainContent = `
+          <div class="wb-scroll" style="padding:0;" data-wb-file-scroll>
+            ${renderCodeTableHtml(svgText, "xml", entry.selStart, entry.selEnd, entry)}
+            ${
+              showQuoteBar
+                ? `<div class="wb-quote-bar">
+                     <span class="truncate mono">已选中 ${esc(file.name)} L${entry.selStart}${entry.selEnd !== entry.selStart ? `-L${entry.selEnd}` : ""}</span>
+                     <div style="display:flex;gap:5px;flex-shrink:0;">
+                       <button type="button" class="wb-btn primary" data-wb-file-quote>${WB_SVG.quote}<span>引用到对话</span></button>
+                       <button type="button" class="wb-btn" data-wb-file-clear-sel>取消</button>
+                     </div>
+                   </div>`
+                : ""
+            }
+          </div>`;
+      }
+    } else if (isImg) {
+      mainContent = `
+        <div class="wb-media-stage">
+          <img src="${esc(rawUrl)}" alt="${esc(file.name)}" data-preview-img="${esc(rawUrl)}" data-preview-name="${esc(file.name)}" />
+          <div style="display:flex;gap:8px;align-items:center;">
+            <span class="muted mono">${esc(file.name)} · ${esc(B.fmtBytes(file.size))}</span>
+            <button type="button" class="wb-btn primary" data-wb-attach-file>加入对话框附件</button>
+          </div>
+        </div>`;
+    } else if (isVideo) {
+      mainContent = `
+        <div class="wb-media-stage">
+          <video controls src="${esc(rawUrl)}"></video>
+          <span class="muted mono">${esc(file.name)} · ${esc(B.fmtBytes(file.size))}</span>
+        </div>`;
+    } else if (isPdf) {
+      mainContent = `
+        <div class="wb-media-stage" style="padding:8px;">
+          <embed type="application/pdf" src="${esc(rawUrl)}" />
+        </div>`;
+    } else if (kind === "binary") {
+      mainContent = `<div class="wb-empty"><span>二进制文件（${esc(B.fmtBytes(file.size))}），不支持文本预览</span>${isLocalHost() ? '<button type="button" class="wb-btn" data-wb-open-default>用系统默认应用打开</button>' : ""}</div>`;
+    } else if (isMd && entry.mdMode === "rendered") {
+      const headings = extractMarkdownHeadings(file.content);
+      const tocHtml = headings.length >= 2
+        ? `<details class="wb-md-toc" open>
+             <summary>目录大纲 (${headings.length})</summary>
+             <div class="wb-md-toc-list">
+               ${headings
+                 .map(
+                   (h, idx) =>
+                     `<button type="button" class="wb-md-toc-item" data-toc-text="${esc(h.text)}" data-toc-idx="${idx}" style="padding-left:${(h.level - 1) * 12 + 4}px">${esc(h.text)}</button>`,
+                 )
+                 .join("")}
+             </div>
+           </details>`
+        : "";
+      const mdAnns = entry.mdAnnotations || [];
+      const mdAnnsHtml = mdAnns.length
+        ? `<div class="wb-md-ann-panel" data-wb-md-ann-panel>
+             <div class="wb-md-ann-list">
+               ${mdAnns
+                 .map(
+                   (a, idx) => `<div class="wb-md-ann-item">
+                     <div class="wb-md-ann-quote">${idx + 1}. "${esc(a.quote.length > 90 ? `${a.quote.slice(0, 90)}…` : a.quote)}"</div>
+                     <div class="wb-md-ann-note">${esc(a.comment)}</div>
+                     <button type="button" class="wb-btn danger" style="height:20px;padding:0 6px;font-size:10.4px;" data-wb-md-del-ann="${esc(a.id)}">删除</button>
+                   </div>`,
+                 )
+                 .join("")}
+             </div>
+             <div class="wb-review-queue-bar">
+               <span class="wb-review-queue-info">${WB_SVG.comment}<span>已划词批注 <strong>${mdAnns.length}</strong> 处</span></span>
+               <div class="wb-review-queue-actions">
+                 <button type="button" class="wb-btn" data-wb-md-clear-anns>清空</button>
+                 <button type="button" class="wb-btn primary" data-wb-md-send-anns>将 ${mdAnns.length} 条批注发给对话</button>
+               </div>
+             </div>
+           </div>`
+        : "";
+      mainContent = `
+        <div class="wb-scroll" data-wb-file-scroll>
+          <div class="wb-md-wrap">
+            ${tocHtml}
+            <div class="prose" data-wb-md-prose>${B.renderSafeMarkdown(file.content || "")}</div>
+          </div>
+          <div class="wb-md-sel-bar hidden" data-wb-md-sel-bar>
+            <div class="wb-md-sel-head">
+              <span class="truncate" data-wb-md-sel-preview></span>
+              <div style="display:flex;gap:5px;flex-shrink:0;">
+                <button type="button" class="wb-btn primary" data-wb-md-open-note>${WB_SVG.comment}<span>划词批注</span></button>
+                <button type="button" class="wb-btn" data-wb-md-quote-sel>${WB_SVG.quote}<span>直接引用</span></button>
+                <button type="button" class="wb-btn" data-wb-md-cancel-sel>取消</button>
+              </div>
+            </div>
+            <div class="wb-md-sel-editor hidden" data-wb-md-sel-editor>
+              <textarea class="wb-diff-comment-textarea" data-wb-md-note-input rows="2" placeholder="输入对该段文档/方案的批注意见（Cmd/Ctrl+Enter 加入批注）..."></textarea>
+              <div class="wb-diff-comment-editor-foot">
+                <button type="button" class="wb-btn" data-wb-md-note-cancel>取消</button>
+                <button type="button" class="wb-btn" data-wb-md-note-add>加入批注队列</button>
+                <button type="button" class="wb-btn primary" data-wb-md-note-send-now>直接发给对话</button>
+              </div>
+            </div>
+          </div>
+        </div>
+        ${mdAnnsHtml}`;
+    } else if (isHtml && entry.htmlMode === "preview") {
+      mainContent = `
+        <div class="wb-media-stage" style="padding:8px;">
+          <iframe class="wb-html-preview" sandbox="allow-scripts" srcdoc="${esc(file.content || "")}"></iframe>
+        </div>`;
+    } else {
+      let textContent = file.content || "";
+      if (isJson) {
+        try {
+          textContent = JSON.stringify(JSON.parse(textContent), null, 2);
+        } catch {}
+      }
+      activeCodeText = textContent;
+      showQuoteBar = entry.selStart !== null && entry.selEnd !== null;
+      const truncNotice = file.truncated
+        ? '<div class="wb-diff-summary-bar"><span>文件较大，已安全截断前段内容显示</span></div>'
+        : "";
+      mainContent = `
+        ${truncNotice}
+        <div class="wb-scroll" style="padding:0;" data-wb-file-scroll>
+          ${renderCodeTableHtml(textContent, file.language || ext, entry.selStart, entry.selEnd, entry)}
+          ${
+            showQuoteBar
+              ? `<div class="wb-quote-bar">
+                   <span class="truncate mono">已选中 ${esc(file.name)} L${entry.selStart}${entry.selEnd !== entry.selStart ? `-L${entry.selEnd}` : ""}</span>
+                   <div style="display:flex;gap:5px;flex-shrink:0;">
+                     <button type="button" class="wb-btn primary" data-wb-file-quote>${WB_SVG.quote}<span>引用到对话</span></button>
+                     <button type="button" class="wb-btn" data-wb-file-clear-sel>取消</button>
+                   </div>
+                 </div>`
+              : ""
+          }
+        </div>`;
+    }
+
+    bodyEl.innerHTML = `
+      <div class="wb-file-view">
+        <div class="wb-subbar">
+          <div class="wb-subbar-left" style="flex:1;min-width:0;">
+            <span class="mono truncate" title="${esc(file.path || fp)}" style="font-size:11.6px;color:var(--text);">${esc(file.name || fp.split("/").pop())}</span>
+            ${file.lineCount ? `<span class="muted mono" style="font-size:10.5px;">${file.lineCount} 行</span>` : ""}
+          </div>
+          <div class="wb-subbar-right">
+            ${
+              isMd
+                ? `<div class="t3-seg">
+                     <button type="button" class="t3-seg-btn ${entry.mdMode === "rendered" ? "active" : ""}" data-wb-md-mode="rendered">渲染</button>
+                     <button type="button" class="t3-seg-btn ${entry.mdMode === "raw" ? "active" : ""}" data-wb-md-mode="raw">源码</button>
+                   </div>`
+                : ""
+            }
+            ${
+              isHtml
+                ? `<div class="t3-seg">
+                     <button type="button" class="t3-seg-btn ${entry.htmlMode === "preview" ? "active" : ""}" data-wb-html-mode="preview">预览</button>
+                     <button type="button" class="t3-seg-btn ${entry.htmlMode === "source" ? "active" : ""}" data-wb-html-mode="source">源码</button>
+                   </div>`
+                : ""
+            }
+            ${
+              isSvg
+                ? `<div class="t3-seg">
+                     <button type="button" class="t3-seg-btn ${entry.svgMode === "preview" ? "active" : ""}" data-wb-svg-mode="preview">预览</button>
+                     <button type="button" class="t3-seg-btn ${entry.svgMode === "source" ? "active" : ""}" data-wb-svg-mode="source">源码</button>
+                   </div>`
+                : ""
+            }
+            <button type="button" class="wb-btn" data-wb-copy-path title="复制绝对路径">${WB_SVG.copy}<span>路径</span></button>
+            ${
+              isLocalHost()
+                ? `<button type="button" class="wb-btn" data-wb-reveal-finder title="在访达中显示">访达</button>
+            <button type="button" class="wb-btn" data-wb-open-default title="用默认应用打开">打开</button>`
+                : ""
+            }
+          </div>
+        </div>
+        ${mainContent}
+      </div>`;
+
+    bodyEl.querySelectorAll("[data-wb-md-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        entry.mdMode = btn.getAttribute("data-wb-md-mode");
+        renderWorkbenchShell({ forceBody: true });
+      });
+    });
+
+    bodyEl.querySelectorAll("[data-wb-html-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        entry.htmlMode = btn.getAttribute("data-wb-html-mode");
+        renderWorkbenchShell({ forceBody: true });
+      });
+    });
+
+    bodyEl.querySelectorAll("[data-wb-svg-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        entry.svgMode = btn.getAttribute("data-wb-svg-mode");
+        entry.selAnchor = entry.selStart = entry.selEnd = null;
+        renderWorkbenchShell({ forceBody: true });
+      });
+    });
+
+    bodyEl.querySelectorAll("[data-wb-svg-zoom]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const dir = btn.getAttribute("data-wb-svg-zoom");
+        if (dir === "in") entry.svgZoom = Math.min(4, Number((entry.svgZoom + 0.25).toFixed(2)));
+        else if (dir === "out") entry.svgZoom = Math.max(0.25, Number((entry.svgZoom - 0.25).toFixed(2)));
+        else entry.svgZoom = 1;
+        renderWorkbenchShell({ forceBody: true });
+      });
+    });
+
+    bodyEl.querySelectorAll("[data-wb-svg-bg]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        entry.svgBg = btn.getAttribute("data-wb-svg-bg") || "checker";
+        renderWorkbenchShell({ forceBody: true });
+      });
+    });
+
+    bodyEl.querySelector("[data-wb-svg-stage]")?.addEventListener(
+      "wheel",
+      (ev) => {
+        if (!ev.ctrlKey && !ev.metaKey) return;
+        ev.preventDefault();
+        const delta = ev.deltaY < 0 ? 0.15 : -0.15;
+        entry.svgZoom = Math.max(0.25, Math.min(4, Number((entry.svgZoom + delta).toFixed(2))));
+        const canvas = bodyEl.querySelector(".wb-svg-canvas");
+        const pctBtn = bodyEl.querySelector('[data-wb-svg-zoom="reset"]');
+        if (canvas) canvas.style.transform = `scale(${entry.svgZoom.toFixed(2)})`;
+        if (pctBtn) pctBtn.textContent = `${Math.round(entry.svgZoom * 100)}%`;
+      },
+      { passive: false },
+    );
+
+    bodyEl.querySelector("[data-wb-copy-path]")?.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(file.path || fp);
+        B.showToast("已复制文件路径");
+      } catch {
+        B.showToast(file.path || fp);
+      }
+    });
+
+    const openNativePath = async (reveal) => {
+      try {
+        await B.api(`/api/chats/${encodeURIComponent(chat.id)}/files/open`, {
+          method: "POST",
+          body: JSON.stringify({ path: file.path || fp, reveal }),
+        });
+        B.showToast(reveal ? "已在访达中显示" : "已用默认应用打开");
+      } catch (err) {
+        B.showToast(err.message, true);
+      }
+    };
+    bodyEl.querySelector("[data-wb-reveal-finder]")?.addEventListener("click", () => void openNativePath(true));
+    bodyEl.querySelector("[data-wb-open-default]")?.addEventListener("click", () => void openNativePath(false));
+
+    bodyEl.querySelector("[data-preview-img]")?.addEventListener("click", (ev) => {
+      const img = ev.currentTarget;
+      B.openImageLightbox(img.getAttribute("data-preview-img"), img.getAttribute("data-preview-name"));
+    });
+
+    bodyEl.querySelector("[data-wb-attach-file]")?.addEventListener("click", async () => {
+      await attachFileToChatComposer(chat.id, file.path || fp, rawUrl, file.name, isImg || isSvg ? "image" : "file");
+    });
+
+    bodyEl.querySelectorAll("[data-toc-text]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const targetText = btn.getAttribute("data-toc-text") || "";
+        const prose = bodyEl.querySelector("[data-wb-md-prose]");
+        if (!prose) return;
+        const nodes = [...prose.querySelectorAll("p > strong, h1, h2, h3, h4")];
+        const hit = nodes.find((el) => el.textContent.trim().includes(targetText));
+        if (hit) hit.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+    });
+
+    const mdProse = bodyEl.querySelector("[data-wb-md-prose]");
+    if (mdProse) {
+      // Auto-hydrate offline Mermaid diagrams inside rendered Markdown
+      try {
+        window.WorkbenchMermaidLite?.hydrateContainer?.(mdProse);
+      } catch {}
+
+      mdProse.querySelectorAll("[data-wb-open-file]").forEach((el) => {
+        el.addEventListener("click", (ev) => {
+          ev.preventDefault();
+          const p = el.getAttribute("data-wb-open-file");
+          if (p) openFileFromChat(chat.id, p);
+        });
+      });
+      mdProse.querySelectorAll("[data-wb-open-url]").forEach((el) => {
+        el.addEventListener("click", (ev) => {
+          if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.button !== 0) return;
+          const u = el.getAttribute("data-wb-open-url") || el.getAttribute("href");
+          if (!u) return;
+          ev.preventDefault();
+          openUrlFromChat(chat.id, u);
+        });
+      });
+
+      // Markdown / Plan text-selection annotation bar
+      const selBar = bodyEl.querySelector("[data-wb-md-sel-bar]");
+      const selPreview = bodyEl.querySelector("[data-wb-md-sel-preview]");
+      const selEditor = bodyEl.querySelector("[data-wb-md-sel-editor]");
+      const noteInput = bodyEl.querySelector("[data-wb-md-note-input]");
+
+      const syncMdSelectionBar = () => {
+        if (!selBar || !selPreview) return;
+        const sel = typeof window.getSelection === "function" ? window.getSelection() : null;
+        if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
+        if (!mdProse.contains(sel.anchorNode) && !mdProse.contains(sel.focusNode)) return;
+        const picked = String(sel.toString() || "").trim().slice(0, 1200);
+        if (!picked) return;
+        entry.mdSelectionText = picked;
+        const shortText = picked.replace(/\s+/g, " ").slice(0, 48);
+        selPreview.textContent = `已选片段: "${shortText}${picked.length > 48 ? "…" : ""}"`;
+        selBar.classList.remove("hidden");
+      };
+
+      mdProse.addEventListener("mouseup", () => setTimeout(syncMdSelectionBar, 10));
+      mdProse.addEventListener("keyup", () => setTimeout(syncMdSelectionBar, 10));
+
+      const clearMdSelectionBar = () => {
+        entry.mdSelectionText = "";
+        entry.mdDraftOpen = false;
+        entry.mdDraftText = "";
+        selBar?.classList.add("hidden");
+        selEditor?.classList.add("hidden");
+        if (noteInput) noteInput.value = "";
+      };
+
+      bodyEl.querySelector("[data-wb-md-open-note]")?.addEventListener("click", () => {
+        if (!entry.mdSelectionText) return;
+        entry.mdDraftOpen = true;
+        selEditor?.classList.remove("hidden");
+        setTimeout(() => noteInput?.focus?.(), 15);
+      });
+
+      bodyEl.querySelector("[data-wb-md-quote-sel]")?.addEventListener("click", () => {
+        if (!entry.mdSelectionText) return;
+        const quoted = entry.mdSelectionText
+          .split(/\r?\n/)
+          .map((l) => `> ${l}`)
+          .join("\n");
+        B.insertTextIntoChatComposer(chat.id, `引用文档 \`${file.path || fp}\`:\n${quoted}\n`);
+        clearMdSelectionBar();
+        B.showToast("已将选中文档片段引用到对话框");
+      });
+
+      bodyEl.querySelector("[data-wb-md-cancel-sel]")?.addEventListener("click", clearMdSelectionBar);
+      bodyEl.querySelector("[data-wb-md-note-cancel]")?.addEventListener("click", () => {
+        selEditor?.classList.add("hidden");
+        if (noteInput) noteInput.value = "";
+      });
+
+      const addMdAnnotation = (sendNow = false) => {
+        const quote = String(entry.mdSelectionText || "").trim();
+        const comment = String(noteInput?.value || "").trim();
+        if (!quote) return;
+        if (!comment) {
+          B.showToast("请输入批注内容", true);
+          noteInput?.focus?.();
+          return;
+        }
+        const item = {
+          id: `mda_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          quote,
+          comment,
+          createdAt: Date.now(),
+        };
+        if (sendNow) {
+          const text = formatPlanAnnotationsForChat(file.path || fp, [item]);
+          B.insertTextIntoChatComposer(chat.id, text);
+          clearMdSelectionBar();
+          B.showToast("已将文档批注填入对话框");
+        } else {
+          entry.mdAnnotations.push(item);
+          clearMdSelectionBar();
+          renderWorkbenchShell({ forceBody: true });
+        }
+      };
+
+      bodyEl.querySelector("[data-wb-md-note-add]")?.addEventListener("click", () => addMdAnnotation(false));
+      bodyEl.querySelector("[data-wb-md-note-send-now]")?.addEventListener("click", () => addMdAnnotation(true));
+      noteInput?.addEventListener("keydown", (ev) => {
+        if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
+          ev.preventDefault();
+          addMdAnnotation(false);
+        } else if (ev.key === "Escape") {
+          ev.preventDefault();
+          selEditor?.classList.add("hidden");
+        }
+      });
+
+      bodyEl.querySelectorAll("[data-wb-md-del-ann]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const aid = btn.getAttribute("data-wb-md-del-ann");
+          entry.mdAnnotations = entry.mdAnnotations.filter((a) => a.id !== aid);
+          renderWorkbenchShell({ forceBody: true });
+        });
+      });
+
+      bodyEl.querySelector("[data-wb-md-clear-anns]")?.addEventListener("click", () => {
+        entry.mdAnnotations = [];
+        renderWorkbenchShell({ forceBody: true });
+        B.showToast("已清空文档批注");
+      });
+
+      bodyEl.querySelector("[data-wb-md-send-anns]")?.addEventListener("click", () => {
+        const text = formatPlanAnnotationsForChat(file.path || fp, entry.mdAnnotations);
+        if (!text) return;
+        const count = entry.mdAnnotations.length;
+        B.insertTextIntoChatComposer(chat.id, text);
+        entry.mdAnnotations = [];
+        renderWorkbenchShell({ forceBody: true });
+        B.showToast(`已将 ${count} 条文档批注填入对话框`);
+      });
+    }
+
+    // Delegated Click / Shift+Click code lines with in-place selection & quote bar patching (zero full re-highlight)
+    const fileScrollEl = bodyEl.querySelector("[data-wb-file-scroll]");
+    const syncFileSelectionInPlace = () => {
+      if (!fileScrollEl) return;
+      fileScrollEl.querySelectorAll(".wb-code-row.is-selected").forEach((r) => r.classList.remove("is-selected"));
+      const hasSel = entry.selStart !== null && entry.selEnd !== null;
+      if (hasSel) {
+        for (let ln = entry.selStart; ln <= entry.selEnd; ln++) {
+          const row = fileScrollEl.querySelector(`tr[data-code-ln="${ln}"]`);
+          if (row) row.classList.add("is-selected");
+        }
+      }
+      const existingBar = fileScrollEl.querySelector(".wb-quote-bar");
+      if (!hasSel) {
+        if (existingBar) existingBar.remove();
+        return;
+      }
+      const labelText = `已选中 ${file.name} L${entry.selStart}${entry.selEnd !== entry.selStart ? `-L${entry.selEnd}` : ""}`;
+      if (existingBar) {
+        const span = existingBar.querySelector("span.truncate");
+        if (span) span.textContent = labelText;
+      } else {
+        const wrap = document.createElement("div");
+        wrap.innerHTML = `<div class="wb-quote-bar">
+          <span class="truncate mono">${esc(labelText)}</span>
+          <div style="display:flex;gap:5px;flex-shrink:0;">
+            <button type="button" class="wb-btn primary" data-wb-file-quote>${WB_SVG.quote}<span>引用到对话</span></button>
+            <button type="button" class="wb-btn" data-wb-file-clear-sel>取消</button>
+          </div>
+        </div>`;
+        if (wrap.firstElementChild) fileScrollEl.appendChild(wrap.firstElementChild);
+      }
+    };
+    if (entry.selStart !== null && entry.selEnd !== null) {
+      syncFileSelectionInPlace();
+    }
+
+    fileScrollEl?.addEventListener("click", (ev) => {
+      const target = ev.target instanceof Element ? ev.target : null;
+      if (!target) return;
+      if (target.closest("[data-wb-file-clear-sel]")) {
+        entry.selAnchor = entry.selStart = entry.selEnd = null;
+        syncFileSelectionInPlace();
+        return;
+      }
+      if (target.closest("[data-wb-file-quote]")) {
+        const lines = String(activeCodeText || "").split(/\r?\n/);
+        const s = Math.max(1, entry.selStart || 1);
+        const e = Math.min(lines.length, entry.selEnd || s);
+        const snippet = lines.slice(s - 1, e).join("\n");
+        const range = s === e ? `L${s}` : `L${s}-L${e}`;
+        const langTag = isSvg ? "xml" : file.language || ext || "";
+        const block = `引用文件 \`${file.path || fp}:${range}\`:\n\`\`\`${langTag}\n${snippet}\n\`\`\`\n`;
+        B.insertTextIntoChatComposer(chat.id, block);
+        entry.selAnchor = entry.selStart = entry.selEnd = null;
+        syncFileSelectionInPlace();
+        B.showToast("已将选中代码引用到对话框");
+        return;
+      }
+      const row = target.closest("tr[data-code-ln]");
+      if (!row) return;
+      const ln = Number(row.getAttribute("data-code-ln"));
+      if (ev.shiftKey && entry.selAnchor !== null) {
+        entry.selStart = Math.min(entry.selAnchor, ln);
+        entry.selEnd = Math.max(entry.selAnchor, ln);
+      } else {
+        entry.selAnchor = ln;
+        entry.selStart = ln;
+        entry.selEnd = ln;
+      }
+      syncFileSelectionInPlace();
+    });
+  }
+
+  async function attachFileToChatComposer(chatId, localPath, url, name, kind = "file") {
+    const draftKey = `chat:${chatId}`;
+    try {
+      let att = null;
+      if (localPath) {
+        const res = await B.api("/api/attachments", {
+          method: "POST",
+          body: JSON.stringify({ localPath }),
+        });
+        att = res.attachment;
+      }
+      if (!att) {
+        att = { kind, name: name || "附件", url: url || "", path: localPath || "" };
+      }
+      const cur = [...B.getDraftAttachments(draftKey), att].slice(0, 20);
+      B.setDraftAttachments(draftKey, cur);
+      B.refreshChatComposerAttachments(chatId, { focus: true });
+      B.showToast(`已加入对话框附件: ${att.name || name}`);
+    } catch (err) {
+      B.showToast(`加入附件失败: ${err.message}`, true);
+    }
+  }
+
+  // ==================== View 5: Session Resources + Preview Servers ====================
+
+  function renderPreviewServersBoxHtml(chat, cs) {
+    const servers = getChatPreviewServers(chat, cs);
+    const detected = cs.previewDetected;
+    const scripts = Array.isArray(detected?.scripts) ? detected.scripts : [];
+    const blockedScripts = Array.isArray(detected?.blockedScripts) ? detected.blockedScripts : [];
+    const staticCandidates = Array.isArray(detected?.staticCandidates) ? detected.staticCandidates : [];
+    const cwd = getPrimaryCwd(chat, cs);
+    const boundDomain = getChatPreviewDomain(chat, cs);
+    const boundUrl = getChatBoundPreviewUrl(chat, cs);
+    const portless = detected?.portless || null;
+    const portlessRunning = Boolean(portless?.running);
+
+    const portlessBadgeHtml = portlessRunning
+      ? '<span class="tag">HTTPS 代理</span>'
+      : portless?.available
+        ? '<span class="tag" title="本机 portless 代理未运行，将回退至本地端口">代理未运行</span>'
+        : '<span class="tag" title="未检测到 portless，将使用本地端口预览">本地端口模式</span>';
+
+    const domainCardHtml = boundDomain
+      ? `<div class="wb-domain-card" data-wb-domain-card>
+           <div class="wb-domain-card-head">
+             <span class="wb-domain-card-label">${WB_SVG.browser}<span>本对话专属域名</span></span>
+             ${portlessBadgeHtml}
+           </div>
+           ${
+             cs.editingDomain
+               ? `<div class="wb-inline-form-row">
+                    <input type="text" class="input mono" data-wb-domain-input value="${esc(boundDomain)}" placeholder="my-feature.localhost" spellcheck="false" />
+                    <button type="button" class="wb-btn primary" data-wb-domain-save>保存</button>
+                    <button type="button" class="wb-btn" data-wb-domain-cancel>取消</button>
+                  </div>`
+               : `<div class="wb-domain-url-row">
+                    <button type="button" class="wb-domain-url-btn" data-wb-srv-open="${esc(boundUrl)}" data-wb-srv-label="${esc(boundDomain)}" title="在浏览器标签页打开 ${esc(boundUrl)}">${esc(boundUrl)}</button>
+                    <div class="wb-domain-ops">
+                      <button type="button" class="wb-btn primary" style="height:22px;padding:0 7px;font-size:10.8px;" data-wb-srv-open="${esc(boundUrl)}" data-wb-srv-label="${esc(boundDomain)}">打开预览</button>
+                      <button type="button" class="wb-btn" style="height:22px;padding:0 6px;" data-wb-domain-copy="${esc(boundUrl)}" title="复制预览地址">${WB_SVG.copy}</button>
+                      <button type="button" class="wb-btn" style="height:22px;padding:0 7px;font-size:10.8px;" data-wb-domain-edit>修改域名</button>
+                    </div>
+                  </div>`
+           }
+         </div>`
+      : "";
+
+    // Pick target role label for 1-click delegate CTA (prefer existing dev member, fallback to moderator)
+    const devMember = (chat.members || []).find((m) => m.role === "dev") || (chat.members || []).find((m) => m.role === "moderator");
+    const delegateRoleLabel = devMember?.label || "研发";
+
+    const blockedNoticeHtml = blockedScripts.length
+      ? `<div class="wb-blocked-dev-box">
+           <div class="wb-blocked-dev-msg">
+             已禁用直接执行默认 ${blockedScripts
+               .slice(0, 3)
+               .map((b) => `<code>${esc(b.command || b.name)}</code>`)
+               .join(" / ")}（${esc(blockedScripts[0]?.reason || "硬编码全局域名或多服务并发，无法隔离预览")}）。
+           </div>
+           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+             <button type="button" class="wb-btn primary" data-wb-ask-dev-preview="${esc(delegateRoleLabel)}">
+               ${WB_SVG.quote}<span>让 @${esc(delegateRoleLabel)} 按本对话域名启动</span>
+             </button>
+           </div>
+         </div>`
+      : "";
+
+    const safeScriptsHtml = scripts.length
+      ? `<div class="wb-script-chips">
+           ${scripts
+             .slice(0, 6)
+             .map(
+               (sc) =>
+                 `<button type="button" class="wb-btn" data-wb-start-script="${esc(sc.command || `npm run ${sc.name}`)}" data-wb-start-label="${esc(sc.name || sc.command)}" title="${esc(sc.label || sc.command || "")}">${WB_SVG.play}<span>${esc(sc.name || sc.command)}</span></button>`,
+             )
+             .join("")}
+         </div>`
+      : "";
+
+    const staticButtonsHtml = staticCandidates.length
+      ? `<div class="wb-script-chips">
+           ${staticCandidates
+             .slice(0, 4)
+             .map(
+               (cand) =>
+                 `<button type="button" class="wb-btn" data-wb-start-static="${esc(cand.path)}" data-wb-start-static-label="${esc(cand.label || "静态预览")}" title="${esc(cand.path)}">${WB_SVG.play}<span>静态预览 · ${esc(cand.label || B.shortDirLabel(cand.path))}</span></button>`,
+             )
+             .join("")}
+         </div>`
+      : detected?.hasStaticIndex
+        ? `<div class="wb-script-chips">
+             <button type="button" class="wb-btn" data-wb-start-static="${esc(detected.staticDefaultDir || cwd)}" data-wb-start-static-label="静态目录预览">${WB_SVG.play}<span>静态目录预览</span></button>
+           </div>`
+        : "";
+
+    const bindPortRowHtml = `
+      <div class="wb-bind-port-row">
+        <input type="number" class="wb-bind-port-input" data-wb-bind-port min="1024" max="65535" placeholder="本地端口 (如 5173)" />
+        <button type="button" class="wb-btn" data-wb-bind-port-btn title="将本机已监听端口绑定到 ${esc(boundUrl || "本对话域名")}">绑定到本对话域名</button>
+      </div>`;
+
+    const customForm = cs.startServerOpen
+      ? `<div class="wb-inline-form" style="margin:2px 0 0;">
+           <div class="wb-inline-form-row">
+             <input type="text" class="input mono" data-wb-srv-cmd placeholder="自定义隔离命令（支持 {{domain}} / {{port}}）" />
+           </div>
+           <div class="wb-inline-form-row">
+             <input type="text" class="input" data-wb-srv-name placeholder="服务名称（可选，如 隔离前端服）" />
+             <button type="button" class="wb-btn primary" data-wb-srv-submit>按域名启动</button>
+             <button type="button" class="wb-btn" data-wb-srv-static-now title="零配置静态文件服务">静态预览</button>
+           </div>
+         </div>`
+      : "";
+
+    const serverRows = servers.length
+      ? servers
+          .map((s) => {
+            const isUp = s.status === "running" || s.status === "starting";
+            const logState = cs.serverLogs.get(s.id);
+            const displayUrl = s.url || s.localUrl || "";
+            const localSub =
+              s.localUrl && s.localUrl !== displayUrl
+                ? `→ ${s.localUrl.replace(/^https?:\/\//i, "")}`
+                : s.port && !String(displayUrl).includes(`:${s.port}`)
+                  ? `→ 127.0.0.1:${s.port}`
+                  : "";
+            const modeLabel = s.mode === "bind-port" ? "端口绑定" : s.mode === "static" ? "静态服务" : "命令启动";
+            const statusLabel =
+              s.status === "running"
+                ? "运行中"
+                : s.status === "starting"
+                  ? "启动中"
+                  : s.status === "error"
+                    ? "异常"
+                    : "已停止";
+            return `
+            <div>
+              <div class="wb-server-row">
+                <div class="wb-server-info">
+                  <div style="display:flex;align-items:center;gap:5px;min-width:0;">
+                    <span class="wb-ov-status-dot ${s.status === "error" ? "is-error" : s.status === "running" || s.status === "starting" ? "is-active" : ""}"></span>
+                    <strong style="font-size:12px;" class="truncate">${esc(cleanSingleLineText(s.label || s.domain || s.command || "本地服务", 48))}</strong>
+                    <span class="tag">${esc(modeLabel)}</span>
+                    <span class="tag">${esc(statusLabel)}</span>
+                  </div>
+                  ${
+                    displayUrl
+                      ? `<button type="button" class="wb-server-url" data-wb-srv-open="${esc(displayUrl)}" data-wb-srv-label="${esc(s.label || s.domain || "预览")}">${esc(displayUrl)}</button>`
+                      : `<span class="mono muted" style="font-size:11px;">${esc(s.command || "等待监听端口...")}</span>`
+                  }
+                  ${localSub ? `<span class="wb-server-sub">${esc(localSub)}</span>` : ""}
+                </div>
+                <div style="display:flex;gap:4px;flex-shrink:0;">
+                  ${displayUrl ? `<button type="button" class="wb-btn primary" data-wb-srv-open="${esc(displayUrl)}" data-wb-srv-label="${esc(s.label || s.domain || "预览")}">预览</button>` : ""}
+                  ${s.mode !== "bind-port" ? `<button type="button" class="wb-btn ${logState?.open ? "active" : ""}" data-wb-srv-logs="${esc(s.id)}">日志</button>` : ""}
+                  ${s.mode !== "bind-port" ? `<button type="button" class="wb-btn" data-wb-srv-restart="${esc(s.id)}" title="重启服务">${WB_SVG.reload}</button>` : ""}
+                  ${isUp ? `<button type="button" class="wb-btn danger" data-wb-srv-stop="${esc(s.id)}" title="${s.mode === "bind-port" ? "解除端口绑定并清理域名路由" : "停止服务"}">${WB_SVG.stop}</button>` : ""}
+                </div>
+              </div>
+              ${
+                logState?.open
+                  ? `<div class="wb-server-logs">${logState.loading ? "加载日志中..." : esc(stripAnsi(logState.logs || "(暂无日志输出)"))}</div>`
+                  : ""
+              }
+            </div>`;
+          })
+          .join("")
+      : '<div class="muted" style="font-size:11.6px;">当前对话暂无运行中的预览服务</div>';
+
+    return `
+      <div class="wb-server-box" data-wb-servers-box>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <span style="display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:600;">${WB_SVG.server}<span>隔离预览服务（按对话域名）</span></span>
+          <button type="button" class="wb-btn ${cs.startServerOpen ? "active" : ""}" data-wb-toggle-srv-form>${WB_SVG.plus}<span>自定义命令</span></button>
+        </div>
+        ${domainCardHtml}
+        ${blockedNoticeHtml}
+        ${safeScriptsHtml}
+        ${bindPortRowHtml}
+        ${staticButtonsHtml}
+        ${customForm}
+        ${serverRows}
+      </div>`;
+  }
+
+  function bindPreviewServersBox(chat, cs, rootEl) {
+    if (!rootEl) return;
+    const cwd = getPrimaryCwd(chat, cs);
+    const boundDomain = getChatPreviewDomain(chat, cs);
+    const boundUrl = getChatBoundPreviewUrl(chat, cs);
+
+    rootEl.querySelector("[data-wb-toggle-srv-form]")?.addEventListener("click", () => {
+      cs.startServerOpen = !cs.startServerOpen;
+      renderWorkbenchShell({ forceBody: true });
+    });
+
+    // Domain card actions: copy / edit / save / cancel
+    rootEl.querySelector("[data-wb-domain-copy]")?.addEventListener("click", async (ev) => {
+      const u = ev.currentTarget.getAttribute("data-wb-domain-copy") || boundUrl;
+      try {
+        await navigator.clipboard.writeText(u);
+        B.showToast(`已复制 ${u}`);
+      } catch {
+        B.showToast(u);
+      }
+    });
+
+    rootEl.querySelector("[data-wb-domain-edit]")?.addEventListener("click", () => {
+      cs.editingDomain = true;
+      renderWorkbenchShell({ forceBody: true });
+      setTimeout(() => {
+        const inp = document.querySelector("#workbenchPane [data-wb-domain-input]");
+        inp?.focus();
+        inp?.select();
+      }, 10);
+    });
+
+    rootEl.querySelector("[data-wb-domain-cancel]")?.addEventListener("click", () => {
+      cs.editingDomain = false;
+      renderWorkbenchShell({ forceBody: true });
+    });
+
+    const savePreviewDomain = async () => {
+      const inp = rootEl.querySelector("[data-wb-domain-input]");
+      const nextDomain = inp?.value?.trim() || "";
+      if (!nextDomain) {
+        B.showToast("请输入有效的预览域名", true);
+        return;
+      }
+      try {
+        const res = await B.api(`/api/chats/${encodeURIComponent(chat.id)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ previewDomain: nextDomain }),
+        });
+        cs.editingDomain = false;
+        if (res.chat) {
+          cs.previewDomain = res.chat.previewDomain || nextDomain;
+          B.upsertChatInState(res.chat);
+        } else {
+          cs.previewDomain = nextDomain;
+        }
+        B.showToast(`预览域名已更新为 https://${cs.previewDomain}`);
+        await loadResourcesAndServers(chat.id, { force: true });
+        renderWorkbenchShell({ forceBody: true });
+      } catch (err) {
+        B.showToast(`修改域名失败: ${err.message}`, true);
+      }
+    };
+
+    rootEl.querySelector("[data-wb-domain-save]")?.addEventListener("click", () => void savePreviewDomain());
+    rootEl.querySelector("[data-wb-domain-input]")?.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        void savePreviewDomain();
+      } else if (ev.key === "Escape") {
+        cs.editingDomain = false;
+        renderWorkbenchShell({ forceBody: true });
+      }
+    });
+
+    // 1-click CTA: insert ready-to-send prompt for @研发 / @主管理 to start isolated preview bound to this chat's domain
+    rootEl.querySelector("[data-wb-ask-dev-preview]")?.addEventListener("click", (ev) => {
+      const roleLabel = ev.currentTarget.getAttribute("data-wb-ask-dev-preview") || "研发";
+      const urlLabel = boundUrl || (boundDomain ? `https://${boundDomain}` : "本对话专属预览域名");
+      const promptText = [
+        `@${roleLabel} 请在工作区 \`${cwd || "当前仓库"}\` 启动隔离的本地预览服务，并绑定到本对话专属域名 \`${urlLabel}\`：`,
+        "1. 严禁直接执行仓库默认 `pnpm run dev` / `yarn dev`（会硬编码全局域名或并发多服务导致无法预览）；",
+        `2. 请启动单应用隔离服务监听独立空闲端口，并用 \`bind_preview_port\` 或 \`start_preview_server\` 绑定到 \`${urlLabel}\`。`,
+      ].join("\n");
+      B.insertTextIntoChatComposer(chat.id, promptText);
+      B.showToast(`已填入给 @${roleLabel} 的隔离预览启动指令，确认后发送即可`);
+    });
+
+    const doStartServer = async ({ command = "", mode = "command", port = 0, label = "", targetCwd = "" }) => {
+      try {
+        B.showToast(mode === "bind-port" ? `正在将端口 ${port} 绑定到本对话域名...` : `正在按本对话域名启动服务${label ? `「${label}」` : ""}...`);
+        const payload = { cwd: targetCwd || cwd, mode, label };
+        if (boundDomain) payload.domain = boundDomain;
+        if (command) payload.command = command;
+        if (port) payload.port = Number(port);
+        const res = await B.api(`/api/chats/${encodeURIComponent(chat.id)}/preview-servers/start`, {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        if (Array.isArray(res.servers)) cs.previewServers = res.servers;
+        if (Array.isArray(res.resources)) cs.resourcesList = res.resources;
+        cs.startServerOpen = false;
+        B.showToast(res.server?.url ? `预览服务已就绪: ${res.server.url}` : "预览服务启动中...");
+        renderWorkbenchShell({ forceBody: true });
+        refreshOverviewIfCurrent(chat.id);
+        if (res.server && !res.server.url) {
+          setTimeout(() => void loadResourcesAndServers(chat.id, { force: true }), 1600);
+        }
+      } catch (err) {
+        B.showToast(`启动服务失败: ${err.message}`, true);
+      }
+    };
+
+    // Bind existing local port to this chat's preview domain
+    const submitBindPort = () => {
+      const portInp = rootEl.querySelector("[data-wb-bind-port]");
+      const portNum = Number(portInp?.value || 0);
+      if (!Number.isInteger(portNum) || portNum < 1024 || portNum > 65535) {
+        B.showToast("请输入有效的本地端口号（1024-65535）", true);
+        portInp?.focus();
+        return;
+      }
+      void doStartServer({
+        mode: "bind-port",
+        port: portNum,
+        label: `端口 ${portNum}`,
+      });
+    };
+    rootEl.querySelector("[data-wb-bind-port-btn]")?.addEventListener("click", submitBindPort);
+    rootEl.querySelector("[data-wb-bind-port]")?.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        submitBindPort();
+      }
+    });
+
+    rootEl.querySelectorAll("[data-wb-start-script]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        void doStartServer({
+          command: btn.getAttribute("data-wb-start-script"),
+          label: btn.getAttribute("data-wb-start-label"),
+          mode: "command",
+        });
+      });
+    });
+
+    rootEl.querySelectorAll("[data-wb-start-static]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const staticDir = btn.getAttribute("data-wb-start-static") || "";
+        const staticLabel = btn.getAttribute("data-wb-start-static-label") || "静态预览";
+        void doStartServer({
+          mode: "static",
+          label: staticLabel,
+          command: "",
+          targetCwd: staticDir,
+        });
+      });
+    });
+
+    rootEl.querySelector("[data-wb-srv-static-now]")?.addEventListener("click", () => {
+      void doStartServer({
+        mode: "static",
+        label: "静态目录预览",
+        targetCwd: cs.previewDetected?.staticDefaultDir || cwd,
+      });
+    });
+
+    rootEl.querySelector("[data-wb-srv-submit]")?.addEventListener("click", () => {
+      const cmd = rootEl.querySelector("[data-wb-srv-cmd]")?.value?.trim() || "";
+      const label = rootEl.querySelector("[data-wb-srv-name]")?.value?.trim() || "";
+      if (!cmd) {
+        B.showToast("请输入隔离启动命令", true);
+        return;
+      }
+      void doStartServer({ command: cmd, label: label || cmd.slice(0, 24), mode: "command" });
+    });
+
+    rootEl.querySelectorAll("[data-wb-srv-open]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const u = btn.getAttribute("data-wb-srv-open");
+        const label = btn.getAttribute("data-wb-srv-label") || shortUrlTitle(u);
+        if (u) openWorkbenchTab(chat.id, { kind: "browser", url: u, title: label });
+      });
+    });
+
+    rootEl.querySelectorAll("[data-wb-srv-stop]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const sid = btn.getAttribute("data-wb-srv-stop");
+        try {
+          const res = await B.api(`/api/chats/${encodeURIComponent(chat.id)}/preview-servers/${encodeURIComponent(sid)}/stop`, { method: "POST", body: "{}" });
+          if (Array.isArray(res.servers)) cs.previewServers = res.servers;
+          else await loadResourcesAndServers(chat.id, { force: true });
+          B.showToast("已停止预览服务并清理域名绑定");
+          renderWorkbenchShell({ forceBody: true });
+          refreshOverviewIfCurrent(chat.id);
+        } catch (err) {
+          B.showToast(err.message, true);
+        }
+      });
+    });
+
+    rootEl.querySelectorAll("[data-wb-srv-restart]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const sid = btn.getAttribute("data-wb-srv-restart");
+        try {
+          const res = await B.api(`/api/chats/${encodeURIComponent(chat.id)}/preview-servers/${encodeURIComponent(sid)}/restart`, { method: "POST", body: "{}" });
+          if (Array.isArray(res.servers)) cs.previewServers = res.servers;
+          else await loadResourcesAndServers(chat.id, { force: true });
+          B.showToast("已重启本地服务");
+          renderWorkbenchShell({ forceBody: true });
+        } catch (err) {
+          B.showToast(err.message, true);
+        }
+      });
+    });
+
+    rootEl.querySelectorAll("[data-wb-srv-logs]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const sid = btn.getAttribute("data-wb-srv-logs");
+        const cur = cs.serverLogs.get(sid);
+        if (cur?.open) {
+          cs.serverLogs.set(sid, { ...cur, open: false });
+          renderWorkbenchShell({ forceBody: true });
+          return;
+        }
+        cs.serverLogs.set(sid, { open: true, logs: cur?.logs || "", loading: true });
+        renderWorkbenchShell({ forceBody: true });
+        try {
+          const res = await B.api(`/api/chats/${encodeURIComponent(chat.id)}/preview-servers/${encodeURIComponent(sid)}/logs`);
+          const formatted = Array.isArray(res.logs)
+            ? res.logs
+                .map((item) => {
+                  if (typeof item === "string") return item;
+                  if (!item || typeof item !== "object") return "";
+                  const prefix = item.ts ? `[${B.fmtTime(item.ts)}] ` : "";
+                  return `${prefix}${item.text || ""}`;
+                })
+                .filter(Boolean)
+                .join("\n")
+            : String(res.logs || "");
+          cs.serverLogs.set(sid, { open: true, logs: formatted, loading: false });
+        } catch (err) {
+          cs.serverLogs.set(sid, { open: true, logs: `读取日志失败: ${err.message}`, loading: false });
+        }
+        renderWorkbenchShell({ forceBody: true });
+      });
+    });
+  }
+
+  function renderResourcesBody(chat, cs, bodyEl) {
+    const all = getChatResources(chat, cs);
+    const filter = cs.resourcesFilter || "all";
+    const filtered = all
+      .filter((r) => filter === "all" || r.kind === filter)
+      .sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0));
+
+    const cats = [
+      { id: "all", label: `全部 (${all.length})` },
+      { id: "doc", label: "技术文档" },
+      { id: "test", label: "测试结果" },
+      { id: "browser", label: "浏览器与服务" },
+      { id: "evidence", label: "截图录屏佐证" },
+      { id: "artifact", label: "MR与附件" },
+    ];
+
+    const addFormHtml = cs.addResourceOpen
+      ? `<div class="wb-inline-form">
+           <div class="wb-inline-form-row">
+             <select class="wb-select" data-wb-add-kind>
+               <option value="doc">技术文档</option>
+               <option value="browser">网页 / 预览链接</option>
+               <option value="evidence">截图 / 录屏佐证</option>
+               <option value="artifact">重要文件 / MR</option>
+             </select>
+             <input type="text" class="input" data-wb-add-title placeholder="标题（可选，自动识别）" />
+           </div>
+           <div class="wb-inline-form-row">
+             <input type="text" class="input mono" data-wb-add-target placeholder="本地文件路径 (/Users/...) 或 URL (https://...)" />
+             <button type="button" class="wb-btn primary" data-wb-add-submit>添加</button>
+           </div>
+         </div>`
+      : "";
+
+    const cardsHtml = filtered.length
+      ? `<div class="wb-res-grid">${filtered
+          .map((r) => {
+            const testMeta =
+              r.kind === "test"
+                ? `<span class="tag ${r.status === "fail" || r.status === "failed" ? "tag-red" : ""}">${
+                    r.status === "pass" || r.status === "passed"
+                      ? "通过"
+                      : r.status === "fail" || r.status === "failed"
+                        ? "失败"
+                        : r.status === "running"
+                          ? "运行中"
+                          : esc(r.status || "测试")
+                  }</span>`
+                : `<span class="tag">${esc(resourceKindLabel(r.kind))}</span>`;
+            const tc = r.testStats || r.counts || null;
+            const countsStr =
+              r.kind === "test" && tc && (tc.total > 0 || tc.passed > 0 || tc.failed > 0)
+                ? `${tc.passed || 0} 通过${tc.failed ? ` · ${tc.failed} 失败` : ""}${tc.skipped ? ` · ${tc.skipped} 跳过` : ""}`
+                : "";
+            const cardTitle = formatCleanResourceTitle(r, { maxLen: 80, fallback: "未命名资源" });
+            const cardSub = cleanSingleLineText(countsStr || r.summary || r.path || r.url || "", 120);
+            return `
+            <div class="wb-res-card ${r.pinned ? "is-pinned" : ""}" data-open-res-card="${esc(r.id)}">
+              <div class="wb-res-card-head">
+                <span class="wb-ov-item-icon">${resourceKindIcon(r)}</span>
+                <span class="wb-res-card-title" title="${esc(cleanSingleLineText(r.title || r.path || r.url || "", 240))}">${esc(cardTitle)}</span>
+                ${testMeta}
+              </div>
+              ${cardSub ? `<div class="wb-res-card-sub" title="${esc(cardSub)}">${esc(cardSub)}</div>` : ""}
+              <div class="wb-res-card-foot">
+                <span>${esc(r.memberLabel || r.author || r.source || "")}${r.updatedAt || r.createdAt ? ` · ${B.fmtShortAgo(r.updatedAt || r.createdAt)}` : ""}</span>
+                <div class="wb-res-card-ops">
+                  <button type="button" class="wb-ov-icon-btn ${r.pinned ? "active" : ""}" data-res-pin="${esc(r.id)}" data-res-pinned="${r.pinned ? "1" : "0"}" title="${r.pinned ? "取消置顶" : "置顶"}">${WB_SVG.pin}</button>
+                  <button type="button" class="wb-ov-icon-btn" data-res-del="${esc(r.id)}" title="移除资源">${WB_SVG.trash}</button>
+                </div>
+              </div>
+            </div>`;
+          })
+          .join("")}</div>`
+      : '<div class="wb-empty">当前分类下暂无资源，Agent 产出文档/测试/截图时会自动收录，也可手动添加。</div>';
+
+    bodyEl.innerHTML = `
+      <div class="wb-subbar">
+        <div class="wb-subbar-left">
+          <button type="button" class="wb-btn ${cs.addResourceOpen ? "active" : ""}" data-wb-toggle-add-res>${WB_SVG.plus}<span>添加资源</span></button>
+          <button type="button" class="wb-btn ${cs.startServerOpen ? "active" : ""}" data-wb-toggle-srv-top>${WB_SVG.server}<span>启动本地服务</span></button>
+        </div>
+        <div class="wb-subbar-right">
+          <button type="button" class="wb-btn" data-wb-res-refresh title="刷新">${WB_SVG.reload}</button>
+        </div>
+      </div>
+      <div class="wb-filter-pills">
+        ${cats
+          .map(
+            (c) =>
+              `<button type="button" class="wb-filter-pill ${filter === c.id ? "active" : ""}" data-wb-res-cat="${esc(c.id)}">${esc(c.label)}</button>`,
+          )
+          .join("")}
+      </div>
+      <div class="wb-scroll">
+        ${addFormHtml}
+        ${filter === "all" || filter === "browser" ? renderPreviewServersBoxHtml(chat, cs) : ""}
+        ${cardsHtml}
+      </div>`;
+
+    bindPreviewServersBox(chat, cs, bodyEl.querySelector("[data-wb-servers-box]"));
+
+    bodyEl.querySelector("[data-wb-toggle-add-res]")?.addEventListener("click", () => {
+      cs.addResourceOpen = !cs.addResourceOpen;
+      renderWorkbenchShell({ forceBody: true });
+    });
+    bodyEl.querySelector("[data-wb-toggle-srv-top]")?.addEventListener("click", () => {
+      cs.startServerOpen = !cs.startServerOpen;
+      if (cs.resourcesFilter !== "all" && cs.resourcesFilter !== "browser") cs.resourcesFilter = "browser";
+      renderWorkbenchShell({ forceBody: true });
+    });
+    bodyEl.querySelector("[data-wb-res-refresh]")?.addEventListener("click", () => {
+      void loadResourcesAndServers(chat.id, { force: true });
+    });
+
+    bodyEl.querySelectorAll("[data-wb-res-cat]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        cs.resourcesFilter = btn.getAttribute("data-wb-res-cat");
+        renderWorkbenchShell({ forceBody: true });
+      });
+    });
+
+    bodyEl.querySelector("[data-wb-add-submit]")?.addEventListener("click", async () => {
+      const kind = bodyEl.querySelector("[data-wb-add-kind]")?.value || "doc";
+      const title = bodyEl.querySelector("[data-wb-add-title]")?.value?.trim() || "";
+      const target = bodyEl.querySelector("[data-wb-add-target]")?.value?.trim() || "";
+      if (!target) {
+        B.showToast("请输入文件路径或 URL", true);
+        return;
+      }
+      if (/^(javascript|vbscript|data|blob):/i.test(target)) {
+        B.showToast("不支持不安全的 URL 协议", true);
+        return;
+      }
+      const isUrl = /^https?:\/\//i.test(target);
+      try {
+        const res = await B.api(`/api/chats/${encodeURIComponent(chat.id)}/resources`, {
+          method: "POST",
+          body: JSON.stringify({
+            kind,
+            title: title || (isUrl ? shortUrlTitle(target) : target.split("/").pop()),
+            path: isUrl ? "" : target,
+            url: isUrl ? target : "",
+          }),
+        });
+        if (Array.isArray(res.resources)) cs.resourcesList = res.resources;
+        cs.addResourceOpen = false;
+        B.showToast("已添加会话资源");
+        renderWorkbenchShell({ forceBody: true });
+        refreshOverviewIfCurrent(chat.id);
+      } catch (err) {
+        B.showToast(`添加失败: ${err.message}`, true);
+      }
+    });
+
+    bodyEl.querySelectorAll("[data-open-res-card]").forEach((card) => {
+      card.addEventListener("click", (ev) => {
+        if (ev.target.closest("[data-res-pin],[data-res-del]")) return;
+        const rid = card.getAttribute("data-open-res-card");
+        const r = all.find((x) => x.id === rid);
+        if (r) openResourceItem(chat.id, r);
+      });
+    });
+
+    bodyEl.querySelectorAll("[data-res-pin]").forEach((btn) => {
+      btn.addEventListener("click", async (ev) => {
+        ev.stopPropagation();
+        const rid = btn.getAttribute("data-res-pin");
+        const pinned = btn.getAttribute("data-res-pinned") !== "1";
+        try {
+          const res = await B.api(`/api/chats/${encodeURIComponent(chat.id)}/resources/${encodeURIComponent(rid)}`, {
+            method: "PATCH",
+            body: JSON.stringify({ pinned }),
+          });
+          if (Array.isArray(res.resources)) cs.resourcesList = res.resources;
+          else await loadResourcesAndServers(chat.id, { force: true });
+          renderWorkbenchShell({ forceBody: true });
+          refreshOverviewIfCurrent(chat.id);
+        } catch (err) {
+          B.showToast(err.message, true);
+        }
+      });
+    });
+
+    bodyEl.querySelectorAll("[data-res-del]").forEach((btn) => {
+      btn.addEventListener("click", async (ev) => {
+        ev.stopPropagation();
+        const rid = btn.getAttribute("data-res-del");
+        try {
+          const res = await B.api(`/api/chats/${encodeURIComponent(chat.id)}/resources/${encodeURIComponent(rid)}`, { method: "DELETE" });
+          if (Array.isArray(res.resources)) cs.resourcesList = res.resources;
+          else cs.resourcesList = all.filter((x) => x.id !== rid);
+          B.showToast("已移除该资源");
+          renderWorkbenchShell({ forceBody: true });
+          refreshOverviewIfCurrent(chat.id);
+        } catch (err) {
+          B.showToast(err.message, true);
+        }
+      });
+    });
+  }
+
+  // ==================== View 6: Resource Detail (Test / Doc / Evidence / Artifact) ====================
+
+  function renderResourceDetailBody(chat, cs, tab, bodyEl) {
+    const all = getChatResources(chat, cs);
+    const res = all.find((r) => r.id === tab.resourceId);
+    if (!res) {
+      bodyEl.innerHTML = '<div class="wb-empty">该资源不存在或已被移除</div>';
+      return;
+    }
+
+    if (res.kind === "test") {
+      renderTestDetailBody(chat, cs, res, all, bodyEl);
+      return;
+    }
+
+    if (res.kind === "evidence") {
+      const mediaUrl = res.url || (res.path ? `/api/chats/${encodeURIComponent(chat.id)}/files/raw?path=${encodeURIComponent(res.path)}` : "");
+      const isVid = /\.(mp4|webm|mov)$/i.test(res.path || res.url || "") || String(res.mimeType || "").startsWith("video/");
+      const evSourceUrl = res.sourceUrl || res.meta?.sourceUrl || res.meta?.pageUrl || "";
+      bodyEl.innerHTML = `
+        <div class="wb-subbar">
+          <div class="wb-subbar-left">
+            <strong class="truncate">${esc(res.title || "截图 / 录屏佐证")}</strong>
+          </div>
+          <div class="wb-subbar-right">
+            <button type="button" class="wb-btn primary" data-ev-attach>加入对话框附件</button>
+            ${res.path && isLocalHost() ? '<button type="button" class="wb-btn" data-ev-finder>访达</button>' : ""}
+          </div>
+        </div>
+        <div class="wb-media-stage">
+          ${
+            isVid
+              ? `<video controls src="${esc(mediaUrl)}"></video>`
+              : `<img src="${esc(mediaUrl)}" alt="${esc(res.title || "佐证")}" data-preview-img="${esc(mediaUrl)}" data-preview-name="${esc(res.title || "佐证")}" />`
+          }
+          <div class="muted" style="font-size:11.5px;text-align:center;">
+            ${res.summary ? `<div>${esc(res.summary)}</div>` : ""}
+            ${evSourceUrl ? `<div class="mono">${esc(evSourceUrl)}</div>` : ""}
+          </div>
+        </div>`;
+
+      bodyEl.querySelector("[data-preview-img]")?.addEventListener("click", (ev) => {
+        B.openImageLightbox(ev.currentTarget.getAttribute("data-preview-img"), ev.currentTarget.getAttribute("data-preview-name"));
+      });
+      bodyEl.querySelector("[data-ev-attach]")?.addEventListener("click", () => {
+        void attachFileToChatComposer(chat.id, res.path || "", mediaUrl, res.title || "evidence.png", isVid ? "file" : "image");
+      });
+      bodyEl.querySelector("[data-ev-finder]")?.addEventListener("click", async () => {
+        try {
+          await B.api(`/api/chats/${encodeURIComponent(chat.id)}/files/open`, {
+            method: "POST",
+            body: JSON.stringify({ path: res.path, reveal: true }),
+          });
+        } catch (err) {
+          B.showToast(err.message, true);
+        }
+      });
+      return;
+    }
+
+    // Doc / Artifact / Generic
+    if (res.path && !/^https?:\/\//i.test(res.url || "")) {
+      renderFilePreviewBody(chat, cs, { ...tab, path: res.path }, bodyEl);
+      return;
+    }
+
+    const safeHttpUrl = /^https?:\/\//i.test(res.url || "") ? res.url : "";
+    bodyEl.innerHTML = `
+      <div class="wb-subbar">
+        <div class="wb-subbar-left"><strong class="truncate">${esc(res.title || "资源详情")}</strong></div>
+        <div class="wb-subbar-right">
+          ${safeHttpUrl ? '<button type="button" class="wb-btn primary" data-res-open-browser>在浏览器打开</button>' : ""}
+          ${safeHttpUrl ? `<a class="wb-btn" href="${esc(safeHttpUrl)}" target="_blank" rel="noopener" style="text-decoration:none;">外部打开</a>` : ""}
+        </div>
+      </div>
+      <div class="wb-scroll">
+        <div class="wb-test-banner">
+          <div style="display:flex;gap:8px;align-items:center;">
+            <span class="tag">${esc(resourceKindLabel(res.kind))}</span>
+            <span class="muted">${B.fmtDateTime(res.updatedAt || res.createdAt)}</span>
+          </div>
+          ${res.url ? `<div class="wb-test-cmd">${esc(res.url)}</div>` : ""}
+          ${res.summary ? `<div class="prose">${B.renderSafeMarkdown(res.summary)}</div>` : ""}
+        </div>
+      </div>`;
+
+    bodyEl.querySelector("[data-res-open-browser]")?.addEventListener("click", () => {
+      if (safeHttpUrl) openWorkbenchTab(chat.id, { kind: "browser", url: safeHttpUrl, title: res.title || shortUrlTitle(safeHttpUrl) });
+    });
+    const resProse = bodyEl.querySelector(".prose");
+    if (resProse) {
+      try {
+        window.WorkbenchMermaidLite?.hydrateContainer?.(resProse);
+      } catch {}
+    }
+  }
+
+  function renderTestDetailBody(chat, cs, res, allResources, bodyEl) {
+    const isPass = res.status === "pass" || res.status === "passed";
+    const isFail = res.status === "fail" || res.status === "failed";
+    const isRunning = res.status === "running";
+    const counts = res.testStats || res.counts || {};
+
+    // Prefer full persisted logFile if available, else fall back to inline logPreview / logText / output
+    const logPath = res.logFile || res.logPath || "";
+    let logText = "";
+    if (logPath) {
+      const cached = cs.fileCache.get(logPath);
+      if (!cached) {
+        void loadFileContent(chat.id, logPath);
+      } else if (cached.data?.content) {
+        logText = cached.data.content;
+      }
+    }
+    if (!logText) {
+      logText = res.logPreview || res.logText || res.output || "";
+    }
+    const cleanLog = stripAnsi(logText);
+    const logLines = cleanLog ? cleanLog.split(/\r?\n/) : [];
+
+    // Linked visual evidence (screenshots / screen recordings)
+    const linkedEvidence = allResources.filter(
+      (r) =>
+        r.kind === "evidence" &&
+        (r.linkedTestId === res.id || (Array.isArray(res.evidenceIds) && res.evidenceIds.includes(r.id))),
+    );
+
+    const evidenceStripHtml = linkedEvidence.length
+      ? `
+        <div style="margin-bottom:12px;">
+          <div class="wb-ov-sec-head" style="padding:0 0 4px;"><span>关联截图 / 录屏佐证 (${linkedEvidence.length})</span></div>
+          <div class="wb-evidence-strip">
+            ${linkedEvidence
+              .map((ev) => {
+                const u = ev.url || (ev.path ? `/api/chats/${encodeURIComponent(chat.id)}/files/raw?path=${encodeURIComponent(ev.path)}` : "");
+                const isVid = /\.(mp4|webm|mov)$/i.test(ev.path || ev.url || "") || String(ev.mimeType || "").startsWith("video/");
+                return `
+                <div class="wb-evidence-thumb" data-ev-open="${esc(ev.id)}" data-ev-img="${isVid ? "" : esc(u)}" data-ev-name="${esc(ev.title || "佐证")}">
+                  ${isVid ? `<video controls src="${esc(u)}"></video>` : `<img src="${esc(u)}" alt="${esc(ev.title || "")}" loading="lazy" />`}
+                  <span>${esc(ev.title || "佐证")}</span>
+                </div>`;
+              })
+              .join("")}
+          </div>
+        </div>`
+      : "";
+
+    const logHtml = logLines.length
+      ? `<div class="wb-test-log">${logLines
+          .map((line) => {
+            const failLine = /(FAIL|ERROR|AssertionError|TypeError|ReferenceError|SyntaxError|✖|✘|\bnot ok\b|panic:|Expected:|Received:)/i.test(line);
+            const passLine = !failLine && /(PASS|✔|✓|\bok \d)/i.test(line);
+            return `<div class="wb-test-log-line ${failLine ? "is-fail" : passLine ? "is-pass" : ""}">${esc(line)}</div>`;
+          })
+          .join("")}</div>`
+      : logPath && cs.fileCache.get(logPath)?.loading
+        ? '<div class="wb-empty"><span class="shimmer-text">加载完整测试日志中...</span></div>'
+        : '<div class="wb-empty">暂无日志输出</div>';
+
+    bodyEl.innerHTML = `
+      <div class="wb-subbar">
+        <div class="wb-subbar-left">
+          <span class="tag ${isFail ? "tag-red" : ""}">${isRunning ? "运行中" : isPass ? "测试通过" : isFail ? "测试失败" : esc(res.status || "测试结果")}</span>
+          <strong class="truncate" style="font-size:12.4px;">${esc(res.title || "测试结果")}</strong>
+        </div>
+        <div class="wb-subbar-right">
+          <button type="button" class="wb-btn" data-test-quote>${WB_SVG.quote}<span>引用失败信息到对话</span></button>
+          <button type="button" class="wb-btn primary" data-test-rerun ${isRunning ? "disabled" : ""}>${WB_SVG.play}<span>${isRunning ? "运行中..." : "在本地重新运行"}</span></button>
+        </div>
+      </div>
+      <div class="wb-scroll">
+        <div class="wb-test-banner">
+          <div class="wb-test-counts">
+            ${counts.passed !== undefined ? `<span class="tag">通过 ${counts.passed}</span>` : ""}
+            ${counts.failed !== undefined ? `<span class="tag ${counts.failed > 0 ? "tag-red" : ""}">失败 ${counts.failed}</span>` : ""}
+            ${counts.skipped ? `<span class="tag">跳过 ${counts.skipped}</span>` : ""}
+            ${res.exitCode !== undefined && res.exitCode !== null ? `<span class="tag ${res.exitCode !== 0 ? "tag-red" : ""}">退出码 ${res.exitCode}</span>` : ""}
+            ${res.durationMs ? `<span class="muted mono">${esc(B.fmtDuration(res.durationMs))}</span>` : ""}
+          </div>
+          ${res.command ? `<div class="wb-test-cmd" title="${esc(res.command)}">$ ${esc(res.command)}</div>` : ""}
+          ${res.summary ? `<div class="muted" style="font-size:12px;">${esc(res.summary)}</div>` : ""}
+        </div>
+        ${evidenceStripHtml}
+        ${logHtml}
+      </div>`;
+
+    bodyEl.querySelectorAll("[data-ev-open]").forEach((card) => {
+      card.addEventListener("click", (ev) => {
+        if (ev.target.tagName === "VIDEO") return;
+        const imgUrl = card.getAttribute("data-ev-img");
+        if (imgUrl) {
+          B.openImageLightbox(imgUrl, card.getAttribute("data-ev-name") || "佐证");
+        } else {
+          const id = card.getAttribute("data-ev-open");
+          const item = allResources.find((x) => x.id === id);
+          if (item) openResourceItem(chat.id, item);
+        }
+      });
+    });
+
+    bodyEl.querySelector("[data-test-quote]")?.addEventListener("click", () => {
+      const failLines = logLines.filter((l) => /(FAIL|ERROR|AssertionError|TypeError|✖|✘|\bnot ok\b|Expected|Received|at\s+)/i.test(l));
+      const excerpt = (failLines.length ? failLines.slice(0, 28) : logLines.slice(-28)).join("\n");
+      const text = [
+        `测试结果引用：**${res.title || "测试"}** (${res.status || "unknown"}${res.exitCode !== undefined ? `, exit=${res.exitCode}` : ""})`,
+        res.command ? `命令：\`${res.command}\`` : "",
+        excerpt ? `\`\`\`text\n${excerpt}\n\`\`\`` : "",
+      ]
+        .filter(Boolean)
+        .join("\n") + "\n";
+      B.insertTextIntoChatComposer(chat.id, text);
+      B.showToast("已将测试失败信息引用到对话框");
+    });
+
+    bodyEl.querySelector("[data-test-rerun]")?.addEventListener("click", async () => {
+      try {
+        B.showToast("已在本地重新运行测试...");
+        const r = await B.api(`/api/chats/${encodeURIComponent(chat.id)}/resources/${encodeURIComponent(res.id)}/rerun`, {
+          method: "POST",
+          body: "{}",
+        });
+        if (Array.isArray(r.resources)) cs.resourcesList = r.resources;
+        if (r.resource?.logFile) cs.fileCache.delete(r.resource.logFile);
+        if (r.resource?.logPath) cs.fileCache.delete(r.resource.logPath);
+        B.showToast(r.resource?.status === "passed" || r.resource?.status === "pass" ? "重跑通过" : "重跑完成，已更新报告");
+        renderWorkbenchShell({ forceBody: true });
+        refreshOverviewIfCurrent(chat.id);
+      } catch (err) {
+        B.showToast(`重跑失败: ${err.message}`, true);
+      }
+    });
+  }
+
+  // ==================== View 7: Browser (Native WKWebView + Web Proxy + DevTools Drawer) ====================
+
+  function getDevtoolsCounts(b) {
+    const consoleLogs = Array.isArray(b.consoleLogs) ? b.consoleLogs : [];
+    const networkLogs = Array.isArray(b.networkLogs) ? b.networkLogs : [];
+    let errorCount = 0;
+    let warnCount = 0;
+    for (const c of consoleLogs) {
+      if (c.level === "error") errorCount++;
+      else if (c.level === "warn") warnCount++;
+    }
+    let failedNetCount = 0;
+    for (const n of networkLogs) {
+      if (isNetworkEntryFailed(n)) failedNetCount++;
+    }
+    return {
+      consoleTotal: consoleLogs.length,
+      errorCount,
+      warnCount,
+      networkTotal: networkLogs.length,
+      failedNetCount,
+      problemCount: errorCount + failedNetCount,
+    };
+  }
+
+  function formatUrlPathShort(rawUrl) {
+    try {
+      const u = new URL(rawUrl);
+      return `${u.pathname}${u.search}` || "/";
+    } catch {
+      return String(rawUrl || "");
+    }
+  }
+
+  function renderDevtoolsListHtml(b) {
+    if (b.devtoolsTab === "network") {
+      const filter = b.networkFilter || "all";
+      const q = String(b.networkSearch || "").trim().toLowerCase();
+      const filtered = (b.networkLogs || []).filter((n) => {
+        const isFail = isNetworkEntryFailed(n);
+        if (filter === "failed" && !isFail) return false;
+        if (filter === "api" && n.kind !== "fetch" && n.kind !== "xhr") return false;
+        if (filter === "resource" && n.kind !== "resource") return false;
+        if (q) {
+          const hay = `${n.method || ""} ${n.url || ""} ${n.status || ""} ${n.error || ""} ${n.initiatorType || ""}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+      if (!filtered.length) {
+        return `<div class="wb-dt-empty">${(b.networkLogs || []).length ? "当前筛选条件下无网络请求" : "暂无网络请求记录"}</div>`;
+      }
+      return filtered
+        .map((n) => {
+          const lid = n._lid || n.id || "";
+          const expanded = b.expandedLogIds.has(lid);
+          const { isFail, statusCls, statusLabel } = getNetworkStatusPresentation(n);
+          const durStr = n.durationMs ? `${Math.round(n.durationMs)}ms` : "";
+          const detailParts = [];
+          if (expanded) {
+            if (n.url) detailParts.push(`URL: ${n.url}`);
+            if (n.statusText) detailParts.push(`Status: ${statusLabel} ${n.statusText}`);
+            if (n.error) detailParts.push(`Error: ${n.error}`);
+            if (n.requestBodyPreview) detailParts.push(`Request:\n${n.requestBodyPreview}`);
+            if (n.responseBodyPreview) detailParts.push(`Response:\n${n.responseBodyPreview}`);
+          }
+          const isBgNet = n.telemetrySource === "background" || n.source === "background";
+          return `
+          <div class="wb-dt-row ${isFail ? "is-failed" : ""}" data-dt-row="${esc(lid)}">
+            <div class="wb-dt-row-main">
+              <span class="wb-dt-status ${statusCls}">${esc(statusLabel)}</span>
+              <span class="wb-dt-method">${esc(String(n.method || "GET").toUpperCase())}</span>
+              <span class="wb-dt-url" title="${esc(n.url || "")}">${esc(formatUrlPathShort(n.url || ""))}</span>
+              ${isBgNet ? '<span class="wb-dt-src-tag" title="来自后台自动化浏览器">后台</span>' : ""}
+              <span class="wb-dt-meta">${esc(n.kind || n.initiatorType || "")}${durStr ? ` · ${durStr}` : ""}</span>
+            </div>
+            ${expanded && detailParts.length ? `<div class="wb-dt-detail">${esc(detailParts.join("\n\n"))}</div>` : ""}
+          </div>`;
+        })
+        .join("");
+    }
+
+    // Console tab
+    const filter = b.consoleFilter || "all";
+    const q = String(b.consoleSearch || "").trim().toLowerCase();
+    const filtered = (b.consoleLogs || []).filter((c) => {
+      const lv = String(c.level || "log").toLowerCase();
+      if (filter === "error" && lv !== "error") return false;
+      if (filter === "warn" && lv !== "warn") return false;
+      if (filter === "log" && !["log", "info", "debug"].includes(lv)) return false;
+      if (q) {
+        const hay = `${c.text || ""} ${c.stack || ""} ${c.source || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    if (!filtered.length) {
+      return `<div class="wb-dt-empty">${(b.consoleLogs || []).length ? "当前筛选条件下无控制台日志" : "暂无控制台日志"}</div>`;
+    }
+    return filtered
+      .map((c) => {
+        const lid = c._lid || c.id || "";
+        const expanded = b.expandedLogIds.has(lid);
+        const lv = String(c.level || "log").toLowerCase();
+        const dotCls = lv === "error" ? "red" : "";
+        const hasExtra = Boolean(c.stack || c.source || (c.argsPreview && c.argsPreview !== c.text));
+        const extraText = [
+          c.source ? `Source: ${c.source}` : "",
+          c.argsPreview && c.argsPreview !== c.text ? c.argsPreview : "",
+          c.stack || "",
+        ]
+          .filter(Boolean)
+          .join("\n");
+        const isBgCon = c.telemetrySource === "background";
+        return `
+        <div class="wb-dt-row lvl-${esc(lv)}" data-dt-row="${esc(lid)}">
+          <div class="wb-dt-row-main">
+            <span class="status-dot ${dotCls}" style="margin-top:5px;"></span>
+            <span class="wb-dt-ts">${esc(B.fmtTime(c.ts))}</span>
+            ${isBgCon ? '<span class="wb-dt-src-tag" title="来自后台自动化浏览器">后台</span>' : ""}
+            <span class="wb-dt-text">${esc(c.text || c.argsPreview || "")}</span>
+            ${hasExtra ? `<span class="wb-dt-meta">${expanded ? "▾" : "▸"}</span>` : ""}
+          </div>
+          ${expanded && extraText ? `<div class="wb-dt-detail">${esc(extraText)}</div>` : ""}
+        </div>`;
+      })
+      .join("");
+  }
+
+  function renderDevtoolsToolbarHtml(b) {
+    if (b.devtoolsTab === "network") {
+      const f = b.networkFilter || "all";
+      return `
+        <div class="wb-devtools-filters">
+          <button type="button" class="wb-dt-pill ${f === "all" ? "active" : ""}" data-dt-net-filter="all">全部</button>
+          <button type="button" class="wb-dt-pill ${f === "failed" ? "active" : ""}" data-dt-net-filter="failed">失败</button>
+          <button type="button" class="wb-dt-pill ${f === "api" ? "active" : ""}" data-dt-net-filter="api">API</button>
+          <button type="button" class="wb-dt-pill ${f === "resource" ? "active" : ""}" data-dt-net-filter="resource">资源</button>
+        </div>
+        <div class="wb-devtools-tools-right">
+          <input type="search" class="wb-dt-search" data-dt-search value="${esc(b.networkSearch || "")}" placeholder="过滤 URL / 状态..." />
+          <button type="button" class="wb-btn" style="height:22px;padding:0 7px;font-size:10.6px;" data-dt-quote-net title="将失败的网络请求引用到对话框">${WB_SVG.quote}<span>引用异常</span></button>
+          <button type="button" class="wb-btn" style="height:22px;padding:0 6px;font-size:10.6px;" data-dt-clear="network">清空</button>
+        </div>`;
+    }
+    const f = b.consoleFilter || "all";
+    return `
+      <div class="wb-devtools-filters">
+        <button type="button" class="wb-dt-pill ${f === "all" ? "active" : ""}" data-dt-con-filter="all">全部</button>
+        <button type="button" class="wb-dt-pill ${f === "error" ? "active" : ""}" data-dt-con-filter="error">报错</button>
+        <button type="button" class="wb-dt-pill ${f === "warn" ? "active" : ""}" data-dt-con-filter="warn">警告</button>
+        <button type="button" class="wb-dt-pill ${f === "log" ? "active" : ""}" data-dt-con-filter="log">日志</button>
+      </div>
+      <div class="wb-devtools-tools-right">
+        <input type="search" class="wb-dt-search" data-dt-search value="${esc(b.consoleSearch || "")}" placeholder="搜索日志..." />
+        <button type="button" class="wb-btn" style="height:22px;padding:0 7px;font-size:10.6px;" data-dt-quote-con title="将最近控制台报错引用到对话框">${WB_SVG.quote}<span>引用报错</span></button>
+        <button type="button" class="wb-btn" style="height:22px;padding:0 6px;font-size:10.6px;" data-dt-clear="console">清空</button>
+      </div>`;
+  }
+
+  let _devtoolsRafId = 0;
+  let _devtoolsPendingChatId = "";
+
+  function scheduleDevtoolsUpdate(chatId) {
+    _devtoolsPendingChatId = chatId;
+    if (_devtoolsRafId) return;
+    if (typeof requestAnimationFrame === "function") {
+      _devtoolsRafId = requestAnimationFrame(() => {
+        _devtoolsRafId = 0;
+        const cid = _devtoolsPendingChatId;
+        _devtoolsPendingChatId = "";
+        if (cid) updateDevtoolsInPlace(cid);
+      });
+    } else {
+      updateDevtoolsInPlace(chatId);
+    }
+  }
+
+  function updateDevtoolsInPlace(chatId) {
+    if (!wb.open || wb.activeChatId !== chatId) return;
+    const cs = wb.chatStates.get(chatId);
+    if (!cs) return;
+    const pane = document.getElementById("workbenchPane");
+    if (!pane) return;
+    const b = cs.browser;
+    const counts = getDevtoolsCounts(b);
+
+    // 1. Update toolbar DevTools button badge
+    const badgeEl = pane.querySelector("[data-wb-devtools-badge]");
+    if (badgeEl) {
+      const displayNum = counts.problemCount > 0 ? counts.problemCount : counts.consoleTotal + counts.networkTotal;
+      badgeEl.textContent = String(displayNum > 99 ? "99+" : displayNum);
+      badgeEl.classList.toggle("is-err", counts.problemCount > 0);
+      badgeEl.classList.toggle("hidden", displayNum === 0);
+    }
+
+    const drawer = pane.querySelector("[data-wb-devtools-drawer]");
+    if (!drawer || drawer.classList.contains("hidden")) return;
+
+    // 2. Update sub-tab labels
+    const conTab = drawer.querySelector("[data-dt-tab='console']");
+    if (conTab) {
+      const nextConHtml = `<span>控制台 (${counts.consoleTotal})</span>${counts.errorCount > 0 ? `<span class="wb-dt-badge is-err">${counts.errorCount}</span>` : ""}`;
+      if (conTab.innerHTML !== nextConHtml) conTab.innerHTML = nextConHtml;
+    }
+    const netTab = drawer.querySelector("[data-dt-tab='network']");
+    if (netTab) {
+      const nextNetHtml = `<span>网络 (${counts.networkTotal})</span>${counts.failedNetCount > 0 ? `<span class="wb-dt-badge is-err">${counts.failedNetCount}</span>` : ""}`;
+      if (netTab.innerHTML !== nextNetHtml) netTab.innerHTML = nextNetHtml;
+    }
+
+    // 3. Update list in place preserving scroll-to-bottom behavior without disturbing search input
+    const listEl = drawer.querySelector("[data-wb-devtools-list]");
+    if (listEl) {
+      const wasAtBottom = listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 36;
+      const prevTop = listEl.scrollTop;
+      listEl.innerHTML = renderDevtoolsListHtml(b);
+      if (!listEl.dataset.dtClickBound) {
+        listEl.dataset.dtClickBound = "1";
+        listEl.addEventListener("click", (ev) => {
+          const row = ev.target instanceof Element ? ev.target.closest("[data-dt-row]") : null;
+          if (!row) return;
+          const lid = row.getAttribute("data-dt-row");
+          if (!lid) return;
+          const activeCid = wb.activeChatId;
+          const activeCs = activeCid ? wb.chatStates.get(activeCid) : null;
+          if (!activeCs) return;
+          if (activeCs.browser.expandedLogIds.has(lid)) activeCs.browser.expandedLogIds.delete(lid);
+          else activeCs.browser.expandedLogIds.add(lid);
+          updateDevtoolsInPlace(activeCid);
+        });
+      }
+      listEl.scrollTop = wasAtBottom ? listEl.scrollHeight : prevTop;
+    }
+  }
+
+  function formatBgPillLabel(b) {
+    if (!b) return "";
+    if (b.bgBusy && b.bgUrl) return "后台运行 · 同步";
+    if (b.bgBusy) return "后台运行中";
+    if (b.bgUrl) return "同步后台页面";
+    return "";
+  }
+
+  function formatBgPillTitle(b) {
+    if (!b) return "";
+    if (b.bgBusy && b.bgUrl) {
+      return `Agent 后台运行中 (${b.bgActionLabel || "执行中..."}) · 点击将后台页面同步到前景: ${b.bgUrl}`;
+    }
+    if (b.bgBusy) {
+      return `Agent 后台运行中: ${b.bgActionLabel || "执行中..."}（不影响当前前景页面）`;
+    }
+    if (b.bgUrl) {
+      return `后台自动化页面: ${b.bgTitle || shortUrlTitle(b.bgUrl)} (${b.bgUrl}) · 点击同步到前景浏览器`;
+    }
+    return "";
+  }
+
+  function updateBackgroundStatusIndicatorInPlace(chatId) {
+    if (!wb.open || wb.activeChatId !== chatId) return;
+    const cs = wb.chatStates.get(chatId);
+    if (!cs) return;
+    const pill = document.querySelector("#workbenchPane [data-wb-bg-pill]");
+    if (!pill) return;
+    const b = cs.browser;
+    const visible = Boolean(b.bgBusy || b.bgUrl);
+    pill.classList.toggle("hidden", !visible);
+    pill.classList.toggle("is-busy", Boolean(b.bgBusy));
+    pill.disabled = !b.bgUrl;
+    pill.title = formatBgPillTitle(b);
+    const dot = pill.querySelector("[data-wb-bg-dot]");
+    if (dot) dot.classList.toggle("is-active", Boolean(b.bgBusy));
+    const lbl = pill.querySelector("[data-wb-bg-pill-text]");
+    if (lbl) lbl.textContent = formatBgPillLabel(b);
+  }
+
+  function syncBackgroundToForeground(chatId) {
+    const cid = chatId || wb.activeChatId;
+    if (!cid) return false;
+    const cs = wb.chatStates.get(cid);
+    const bgUrl = normalizeNavUrl(cs?.browser?.bgUrl || "");
+    if (!cs || !bgUrl) return false;
+    const b = cs.browser;
+    b.url = bgUrl;
+    b.error = "";
+    b.serversDrawerOpen = false;
+    b.navNonce++;
+    if (isNativeBrowser()) {
+      navigateNativeIfNeeded(cid, bgUrl, { force: true });
+    } else {
+      sendNavStateTelemetry(cid, { url: bgUrl, title: shortUrlTitle(bgUrl), loading: true }, { source: "foreground" });
+    }
+    if (wb.open && wb.activeChatId === cid) {
+      renderWorkbenchShell({ forceBody: true });
+    }
+    return true;
+  }
+
+  function updateAgentBusyIndicatorInPlace(chatId) {
+    if (!wb.open || wb.activeChatId !== chatId) return;
+    const cs = wb.chatStates.get(chatId);
+    const bar = document.querySelector("#workbenchPane [data-wb-agent-busy-bar]");
+    if (!cs || !bar) return;
+    const busy = Boolean(cs.browser.agentBusy);
+    bar.classList.toggle("hidden", !busy);
+    const lbl = bar.querySelector("[data-wb-agent-busy-text]");
+    if (lbl && busy) {
+      lbl.textContent = cs.browser.agentActionLabel || "执行中...";
+    }
+    bar.title = busy ? `Agent 正在操作前景浏览器: ${cs.browser.agentActionLabel || "执行中..."}` : "";
+  }
+
+  function bindDevtoolsDrawer(chat, cs, bodyEl) {
+    const b = cs.browser;
+    const drawer = bodyEl.querySelector("[data-wb-devtools-drawer]");
+    if (!drawer) return;
+
+    const bindToolbarEvents = () => {
+      const tb = drawer.querySelector("[data-wb-devtools-toolbar]");
+      if (!tb) return;
+
+      tb.querySelectorAll("[data-dt-con-filter]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          b.consoleFilter = btn.getAttribute("data-dt-con-filter") || "all";
+          tb.querySelectorAll("[data-dt-con-filter]").forEach((x) => x.classList.toggle("active", x === btn));
+          updateDevtoolsInPlace(chat.id);
+        });
+      });
+      tb.querySelectorAll("[data-dt-net-filter]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          b.networkFilter = btn.getAttribute("data-dt-net-filter") || "all";
+          tb.querySelectorAll("[data-dt-net-filter]").forEach((x) => x.classList.toggle("active", x === btn));
+          updateDevtoolsInPlace(chat.id);
+        });
+      });
+      tb.querySelector("[data-dt-search]")?.addEventListener("input", (ev) => {
+        if (b.devtoolsTab === "network") b.networkSearch = ev.target.value;
+        else b.consoleSearch = ev.target.value;
+        updateDevtoolsInPlace(chat.id);
+      });
+      tb.querySelector("[data-dt-clear]")?.addEventListener("click", async (ev) => {
+        const scope = ev.currentTarget.getAttribute("data-dt-clear") || "console";
+        if (scope === "network") b.networkLogs = [];
+        else b.consoleLogs = [];
+        updateDevtoolsInPlace(chat.id);
+        try {
+          await B.api(`/api/chats/${encodeURIComponent(chat.id)}/browser/${scope}`, { method: "DELETE" });
+        } catch {}
+      });
+      tb.querySelector("[data-dt-quote-con]")?.addEventListener("click", () => {
+        const errs = (b.consoleLogs || []).filter((c) => c.level === "error" || c.level === "warn").slice(-10);
+        const target = errs.length ? errs : (b.consoleLogs || []).slice(-10);
+        if (!target.length) {
+          B.showToast("当前没有可引用的控制台日志");
+          return;
+        }
+        const lines = target.map((c) => {
+          const msg = redactSensitiveText(c.text || c.argsPreview || "", 1200);
+          const head = `[${String(c.level || "log").toUpperCase()} ${B.fmtTime(c.ts)}] ${msg}`;
+          return c.stack ? `${head}\n${redactSensitiveText(c.stack, 600)}` : head;
+        });
+        const safePage = redactSensitiveText(b.url || "当前页面", 512);
+        const block = `浏览器控制台报错（${safePage}）：\n\`\`\`text\n${lines.join("\n\n")}\n\`\`\`\n`;
+        B.insertTextIntoChatComposer(chat.id, block);
+        B.showToast("已将控制台报错引用到对话框");
+      });
+      tb.querySelector("[data-dt-quote-net]")?.addEventListener("click", () => {
+        const block = formatFailedNetworkQuote(b);
+        if (!block) {
+          B.showToast("当前没有失败的网络请求");
+          return;
+        }
+        B.insertTextIntoChatComposer(chat.id, block);
+        B.showToast("已将网络异常引用到对话框");
+      });
+    };
+
+    drawer.querySelectorAll("[data-dt-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextTab = btn.getAttribute("data-dt-tab") || "console";
+        if (b.devtoolsTab === nextTab) return;
+        b.devtoolsTab = nextTab;
+        drawer.querySelectorAll("[data-dt-tab]").forEach((x) => x.classList.toggle("active", x === btn));
+        const tb = drawer.querySelector("[data-wb-devtools-toolbar]");
+        if (tb) {
+          tb.innerHTML = renderDevtoolsToolbarHtml(b);
+          bindToolbarEvents();
+        }
+        updateDevtoolsInPlace(chat.id);
+      });
+    });
+
+    drawer.querySelector("[data-dt-close]")?.addEventListener("click", () => {
+      b.devtoolsOpen = false;
+      drawer.classList.add("hidden");
+      bodyEl.querySelector("[data-wb-browser-devtools]")?.classList.remove("active");
+      requestAnimationFrame(() => syncNativeBrowserBounds({ force: true }));
+    });
+
+    // Vertical resize handle for DevTools drawer
+    const resizer = drawer.querySelector("[data-dt-resizer]");
+    if (resizer && !resizer.dataset.bound) {
+      resizer.dataset.bound = "1";
+      resizer.addEventListener("mousedown", (ev) => {
+        ev.preventDefault();
+        const wrap = bodyEl.querySelector(".wb-browser-wrap");
+        const startY = ev.clientY;
+        const startH = b.devtoolsHeight || 220;
+        const maxH = Math.max(180, Math.floor((wrap?.clientHeight || window.innerHeight) * 0.55));
+        resizer.classList.add("dragging");
+        document.body.style.cursor = "row-resize";
+        document.body.style.userSelect = "none";
+        const iframes = document.querySelectorAll("#workbenchPane iframe");
+        iframes.forEach((f) => (f.style.pointerEvents = "none"));
+
+        const onMove = (me) => {
+          const delta = startY - me.clientY;
+          b.devtoolsHeight = Math.max(130, Math.min(maxH, Math.round(startH + delta)));
+          drawer.style.height = `${b.devtoolsHeight}px`;
+          syncNativeBrowserBounds();
+        };
+        const onUp = () => {
+          resizer.classList.remove("dragging");
+          document.body.style.cursor = "";
+          document.body.style.userSelect = "";
+          iframes.forEach((f) => (f.style.pointerEvents = ""));
+          saveLS(LS_DEVTOOLS_H, b.devtoolsHeight);
+          window.removeEventListener("mousemove", onMove);
+          window.removeEventListener("mouseup", onUp);
+          syncNativeBrowserBounds({ force: true });
+        };
+        window.addEventListener("mousemove", onMove);
+        window.addEventListener("mouseup", onUp);
+      });
+    }
+
+    bindToolbarEvents();
+    updateDevtoolsInPlace(chat.id);
+  }
+
+  function updateBrowserToolbarInPlace(cs) {
+    const pane = document.getElementById("workbenchPane");
+    if (!pane) return;
+    const b = cs.browser;
+    const urlInput = pane.querySelector("[data-wb-browser-url]");
+    if (urlInput && document.activeElement !== urlInput) {
+      urlInput.value = b.url || "";
+    }
+    const backBtn = pane.querySelector("[data-wb-nav='back']");
+    const fwdBtn = pane.querySelector("[data-wb-nav='forward']");
+    if (backBtn) backBtn.disabled = !b.canGoBack;
+    if (fwdBtn) fwdBtn.disabled = !b.canGoForward;
+
+    const inspectBtn = pane.querySelector("[data-wb-browser-inspect]");
+    if (inspectBtn) inspectBtn.classList.toggle("active", Boolean(b.inspectMode));
+
+    const helperBar = pane.querySelector("[data-wb-browser-helper]");
+    if (helperBar) {
+      const msgEl = helperBar.querySelector("[data-wb-helper-msg]");
+      const defaultMsg = helperBar.getAttribute("data-default-msg") || "";
+      if (b.inspectMode) {
+        helperBar.classList.remove("hidden");
+        helperBar.classList.add("is-inspect");
+        if (msgEl) {
+          msgEl.textContent = "选取元素模式已开启：在页面中点击目标元素并输入备注，即可加入底部对话框（不直接发送）";
+        }
+      } else {
+        helperBar.classList.remove("is-inspect");
+        if (defaultMsg) {
+          helperBar.classList.remove("hidden");
+          if (msgEl) msgEl.textContent = defaultMsg;
+        } else {
+          helperBar.classList.add("hidden");
+        }
+      }
+      if (isNativeBrowser()) syncNativeBrowserBounds();
+    }
+
+    // Update tab title subtly
+    const tab = cs.tabs.find((t) => t.id === cs.activeTabId && t.kind === "browser");
+    if (tab && (b.title || b.url)) {
+      const nextTitle = (b.title || shortUrlTitle(b.url)).slice(0, 26);
+      if (tab.title !== nextTitle) {
+        tab.title = nextTitle;
+        const tabTitleEl = pane.querySelector(`[data-wb-tab="${CSS.escape(tab.id)}"] .wb-tab-title`);
+        if (tabTitleEl) tabTitleEl.textContent = nextTitle;
+      }
+    }
+  }
+
+  function renderBrowserBody(chat, cs, tab, bodyEl) {
+    const b = cs.browser;
+    const native = isNativeBrowser();
+    const servers = getChatPreviewServers(chat, cs);
+    const runningServers = servers.filter((s) => s.status === "running" || s.status === "starting");
+    const urlResources = getChatResources(chat, cs).filter((r) => r.url);
+
+    const boundDomain = getChatPreviewDomain(chat, cs);
+    const boundUrl = getChatBoundPreviewUrl(chat, cs);
+    const iframeInfo = !native && b.url ? buildIframeSrcForUrl(b.url, servers) : { src: "", proxied: false, server: null };
+    const canInspect = native || iframeInfo.proxied;
+
+    const seenDropUrls = new Set();
+    const dropdownItems = [];
+    const pushDrop = (item) => {
+      const key = String(item.url || "").replace(/\/+$/, "");
+      if (!key || seenDropUrls.has(key)) return;
+      seenDropUrls.add(key);
+      dropdownItems.push(item);
+    };
+    if (b.bgUrl) {
+      pushDrop({
+        title: b.bgTitle || shortUrlTitle(b.bgUrl) || "后台自动化页面",
+        url: b.bgUrl,
+        badge: b.bgBusy ? "后台运行中" : "后台页面",
+        active: Boolean(b.bgBusy),
+      });
+    }
+    if (boundUrl) {
+      const boundActive = runningServers.some((s) => s.domain && s.domain.toLowerCase() === boundDomain.toLowerCase());
+      pushDrop({
+        title: boundDomain || "本对话专属域名",
+        url: boundUrl,
+        badge: boundActive ? "运行中" : "本对话域名",
+        active: boundActive,
+      });
+    }
+    for (const s of runningServers) {
+      if (s.url) pushDrop({ title: s.label || s.domain || "本地服务", url: s.url, badge: "本地服务", active: true });
+    }
+    for (const r of urlResources) {
+      pushDrop({ title: r.title || shortUrlTitle(r.url), url: r.url, badge: resourceKindLabel(r.kind), active: false });
+    }
+
+    let defaultHelperText = "";
+    if (b.error) {
+      defaultHelperText = `加载提示：${b.error}`;
+    } else if (!native && b.url && !iframeInfo.proxied) {
+      defaultHelperText = "Web 降级视图：若外站禁止嵌入或需选元素，可使用原生客户端 / 系统浏览器 / Chrome 快照";
+    } else if (!native && iframeInfo.proxied) {
+      const srv = iframeInfo.server;
+      defaultHelperText = srv?.domain
+        ? `已通过同源代理预览 ${srv.domain}${srv.port ? ` (→ 127.0.0.1:${srv.port})` : ""}，支持「选取元素」直接加入对话框`
+        : "已通过同源本地代理加载，支持「选取元素」直接加入对话框";
+    }
+    const helperText = b.inspectMode
+      ? "选取元素模式已开启：点击页面元素并输入备注，将作为元素引用芯片加入底部对话框"
+      : defaultHelperText;
+
+    let viewportInner = "";
+    if (b.serversDrawerOpen) {
+      viewportInner = `<div class="wb-scroll">${renderPreviewServersBoxHtml(chat, cs)}</div>`;
+    } else if (!b.url) {
+      viewportInner = `
+        <div class="wb-scroll">
+          <div class="wb-native-stage-placeholder" style="padding:18px 12px 14px;">
+            <span style="color:var(--text-secondary);">${WB_SVG.browser}</span>
+            <strong style="color:var(--text);font-size:13px;">在上方输入网址，或一键启动本地预览服务</strong>
+            <span>${native ? "当前运行在 macOS 原生 WKWebView，可流畅浏览网页文档、代码仓库与本地服务并支持元素点选" : "当前为 Web 浏览器模式，本地预览服务将通过同源代理支持元素点选"}</span>
+          </div>
+          ${renderPreviewServersBoxHtml(chat, cs)}
+        </div>`;
+    } else if (native) {
+      viewportInner = `
+        <div class="wb-native-stage-placeholder">
+          <span class="shimmer-text">原生浏览器视口同步中 (${esc(b.url)})</span>
+        </div>`;
+    } else {
+      viewportInner = `<iframe class="wb-browser-iframe" data-wb-browser-iframe src="${esc(iframeInfo.src)}" allow="clipboard-read; clipboard-write"></iframe>`;
+    }
+
+    const dtCounts = getDevtoolsCounts(b);
+    const dtBadgeNum = dtCounts.problemCount > 0 ? dtCounts.problemCount : dtCounts.consoleTotal + dtCounts.networkTotal;
+
+    bodyEl.innerHTML = `
+      <div class="wb-browser-wrap">
+        <div class="wb-browser-bar">
+          <button type="button" class="icon-btn" data-wb-nav="back" ${native && !b.canGoBack ? "disabled" : ""} title="后退" aria-label="后退">${WB_SVG.back}</button>
+          <button type="button" class="icon-btn" data-wb-nav="forward" ${native && !b.canGoForward ? "disabled" : ""} title="前进" aria-label="前进">${WB_SVG.forward}</button>
+          <button type="button" class="icon-btn" data-wb-nav="reload" title="刷新" aria-label="刷新">${WB_SVG.reload}</button>
+
+          <div class="wb-browser-url-wrap">
+            <input type="text" class="wb-browser-url" data-wb-browser-url value="${esc(b.url)}" placeholder="${esc(boundUrl ? `输入网址或打开 ${boundUrl}` : "输入网址或选择本地服务...")}" spellcheck="false" />
+            <button type="button" class="wb-browser-url-drop-btn" data-wb-url-drop-btn title="本对话域名、本地服务与会话链接">${WB_SVG.chevDown}</button>
+            <div class="wb-browser-dropdown hidden" data-wb-url-dropdown>
+              ${
+                dropdownItems.length
+                  ? dropdownItems
+                      .map(
+                        (d) => `
+                      <button type="button" class="wb-ov-menu-item" data-wb-pick-url="${esc(d.url)}">
+                        <span class="wb-ov-item-icon">${d.active ? '<span class="wb-ov-status-dot is-active"></span>' : WB_SVG.browser}</span>
+                        <div style="min-width:0;flex:1;">
+                          <div class="truncate" style="font-size:12px;">${esc(d.title)}</div>
+                          <div class="truncate mono muted" style="font-size:10.5px;">${esc(d.url)}</div>
+                        </div>
+                        <span class="tag">${esc(d.badge)}</span>
+                      </button>`,
+                      )
+                      .join("")
+                  : '<div class="muted" style="padding:10px;font-size:11.5px;text-align:center;">暂无已记录的服务或链接</div>'
+              }
+            </div>
+          </div>
+
+          <button
+            type="button"
+            class="wb-btn wb-bg-pill ${b.bgBusy ? "is-busy" : ""} ${b.bgBusy || b.bgUrl ? "" : "hidden"}"
+            data-wb-bg-pill
+            data-wb-sync-bg
+            ${!b.bgUrl ? "disabled" : ""}
+            title="${esc(formatBgPillTitle(b))}"
+            aria-label="同步后台页面"
+          >
+            <span class="wb-bg-dot ${b.bgBusy ? "is-active" : ""}" data-wb-bg-dot></span>
+            <span class="wb-bar-txt" data-wb-bg-pill-text>${esc(formatBgPillLabel(b))}</span>
+          </button>
+          <span
+            class="wb-agent-busy-pill ${b.agentBusy ? "" : "hidden"}"
+            data-wb-agent-busy-bar
+            title="${esc(b.agentBusy ? `Agent 正在操作前景浏览器: ${b.agentActionLabel || "执行中..."}` : "")}"
+          >
+            <span class="wb-bg-dot is-active" aria-hidden="true"></span>
+            <span class="wb-bar-txt truncate shimmer-text" data-wb-agent-busy-text>${esc(b.agentActionLabel || "执行中...")}</span>
+          </span>
+          <button type="button" class="wb-btn ${b.inspectMode ? "active" : ""}" data-wb-browser-inspect ${!b.url || !canInspect ? "disabled" : ""} title="${canInspect ? "选取元素：开启后在页面点击元素并备注，加入底部对话框" : "Web 模式下仅同源本地预览服务支持选元素"}" aria-label="选取元素">${WB_SVG.inspect}<span class="wb-bar-txt">选取元素</span></button>
+          <button type="button" class="wb-btn ${b.devtoolsOpen ? "active" : ""}" data-wb-browser-devtools title="展开 / 收起控制台与网络调试面板" aria-label="控制台与网络">
+            ${WB_SVG.devtools}<span class="wb-bar-txt">控制台</span>
+            <span class="wb-dt-badge ${dtCounts.problemCount > 0 ? "is-err" : ""} ${dtBadgeNum === 0 ? "hidden" : ""}" data-wb-devtools-badge>${dtBadgeNum > 99 ? "99+" : dtBadgeNum}</span>
+          </button>
+          <button type="button" class="wb-btn" data-wb-browser-snap ${!b.url ? "disabled" : ""} title="截取当前页面并收录为本对话佐证" aria-label="页面截图">${WB_SVG.camera}</button>
+          <button type="button" class="wb-btn ${b.serversDrawerOpen ? "active" : ""}" data-wb-browser-servers title="管理本对话隔离本地预览服务" aria-label="本地服务">${WB_SVG.server}${runningServers.length ? `<span>${runningServers.length}</span>` : ""}</button>
+          <button type="button" class="wb-btn" data-wb-browser-external ${!b.url ? "disabled" : ""} title="在系统浏览器打开" aria-label="外部打开">${WB_SVG.external}</button>
+        </div>
+
+        <div class="wb-browser-helper-bar ${b.inspectMode ? "is-inspect" : ""} ${helperText ? "" : "hidden"}" data-wb-browser-helper data-default-msg="${esc(defaultHelperText)}">
+          <span class="truncate" data-wb-helper-msg>${esc(helperText)}</span>
+          ${
+            !native && b.url && !iframeInfo.proxied
+              ? `<div style="display:flex;gap:5px;flex-shrink:0;">
+                   <button type="button" class="wb-btn" style="height:21px;font-size:10.8px;" data-wb-browser-snap>Chrome 快照预览</button>
+                   <button type="button" class="wb-btn" style="height:21px;font-size:10.8px;" data-wb-browser-external>在系统浏览器打开</button>
+                 </div>`
+              : ""
+          }
+        </div>
+
+        <div class="wb-browser-viewport" data-wb-browser-viewport>
+          ${viewportInner}
+        </div>
+
+        <section class="wb-devtools-drawer ${b.devtoolsOpen ? "" : "hidden"}" data-wb-devtools-drawer style="height:${b.devtoolsHeight || 220}px;">
+          <div class="wb-devtools-resizer" data-dt-resizer title="拖拽调整控制台高度"></div>
+          <div class="wb-devtools-head">
+            <div class="wb-devtools-tabs">
+              <button type="button" class="wb-devtools-tab ${b.devtoolsTab !== "network" ? "active" : ""}" data-dt-tab="console">
+                <span>控制台 (${dtCounts.consoleTotal})</span>${dtCounts.errorCount > 0 ? `<span class="wb-dt-badge is-err">${dtCounts.errorCount}</span>` : ""}
+              </button>
+              <button type="button" class="wb-devtools-tab ${b.devtoolsTab === "network" ? "active" : ""}" data-dt-tab="network">
+                <span>网络 (${dtCounts.networkTotal})</span>${dtCounts.failedNetCount > 0 ? `<span class="wb-dt-badge is-err">${dtCounts.failedNetCount}</span>` : ""}
+              </button>
+            </div>
+            <button type="button" class="icon-btn" data-dt-close title="收起控制台" aria-label="收起控制台">${WB_SVG.close}</button>
+          </div>
+          <div class="wb-devtools-toolbar" data-wb-devtools-toolbar>${renderDevtoolsToolbarHtml(b)}</div>
+          <div class="wb-devtools-list" data-wb-devtools-list></div>
+        </section>
+      </div>`;
+
+    bindPreviewServersBox(chat, cs, bodyEl.querySelector("[data-wb-servers-box]"));
+    bindDevtoolsDrawer(chat, cs, bodyEl);
+
+    const urlInput = bodyEl.querySelector("[data-wb-browser-url]");
+    const dropdown = bodyEl.querySelector("[data-wb-url-dropdown]");
+    const iframe = bodyEl.querySelector("[data-wb-browser-iframe]");
+
+    const navigateToUrl = (raw) => {
+      const next = normalizeNavUrl(raw);
+      if (!next) {
+        if (String(raw || "").trim()) B.showToast("仅支持有效的 http:// 或 https:// 网址", true);
+        return;
+      }
+      b.url = next;
+      b.error = "";
+      b.serversDrawerOpen = false;
+      b.navNonce++;
+      dropdown?.classList.add("hidden");
+      if (native) {
+        navigateNativeIfNeeded(chat.id, next, { force: true });
+      } else {
+        sendNavStateTelemetry(chat.id, { url: next, title: shortUrlTitle(next), loading: true }, { source: "foreground" });
+      }
+      renderWorkbenchShell({ forceBody: true });
+    };
+
+    bodyEl.querySelector("[data-wb-sync-bg]")?.addEventListener("click", () => {
+      dropdown?.classList.add("hidden");
+      syncBackgroundToForeground(chat.id);
+    });
+
+    urlInput?.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        navigateToUrl(urlInput.value);
+      } else if (ev.key === "Escape") {
+        dropdown?.classList.add("hidden");
+        syncNativeBrowserBounds({ force: true });
+      }
+    });
+
+    bodyEl.querySelector("[data-wb-url-drop-btn]")?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const willOpen = dropdown?.classList.contains("hidden");
+      dropdown?.classList.toggle("hidden", !willOpen);
+      syncNativeBrowserBounds({ force: true });
+    });
+
+    bodyEl.querySelectorAll("[data-wb-pick-url]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        navigateToUrl(btn.getAttribute("data-wb-pick-url"));
+      });
+    });
+
+    bodyEl.querySelectorAll("[data-wb-nav]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const act = btn.getAttribute("data-wb-nav");
+        if (native) {
+          postNative({ action: act }, chat.id);
+        } else if (iframe) {
+          try {
+            if (act === "back") iframe.contentWindow?.history?.back();
+            else if (act === "forward") iframe.contentWindow?.history?.forward();
+            else if (act === "reload") iframe.src = iframe.src;
+          } catch {
+            if (act === "reload") iframe.src = iframe.src;
+          }
+        }
+      });
+    });
+
+    const sendIframeInspect = (enabled) => {
+      if (!iframe?.contentWindow) return;
+      try {
+        iframe.contentWindow.postMessage({ type: "workbench-inspect-mode", enabled: Boolean(enabled) }, window.location.origin);
+      } catch {}
+    };
+
+    if (iframe) {
+      iframe.addEventListener("load", () => {
+        let title = b.title || shortUrlTitle(b.url);
+        try {
+          if (iframe.contentDocument?.title) title = iframe.contentDocument.title;
+        } catch {}
+        b.title = title;
+        b.loading = false;
+        sendNavStateTelemetry(chat.id, { url: b.url, title, loading: false }, { source: "foreground" });
+        if (b.inspectMode) sendIframeInspect(true);
+      });
+    }
+
+    bodyEl.querySelector("[data-wb-browser-devtools]")?.addEventListener("click", () => {
+      b.devtoolsOpen = !b.devtoolsOpen;
+      const drawer = bodyEl.querySelector("[data-wb-devtools-drawer]");
+      drawer?.classList.toggle("hidden", !b.devtoolsOpen);
+      bodyEl.querySelector("[data-wb-browser-devtools]")?.classList.toggle("active", b.devtoolsOpen);
+      if (b.devtoolsOpen) {
+        void hydrateTelemetryIfNeeded(chat.id);
+        updateDevtoolsInPlace(chat.id);
+      }
+      requestAnimationFrame(() => syncNativeBrowserBounds({ force: true }));
+    });
+
+    bodyEl.querySelector("[data-wb-browser-inspect]")?.addEventListener("click", () => {
+      b.inspectMode = !b.inspectMode;
+      if (native) {
+        postNative({ action: "setInspectMode", enabled: b.inspectMode }, chat.id);
+      } else {
+        sendIframeInspect(b.inspectMode);
+      }
+      updateBrowserToolbarInPlace(cs);
+      if (b.inspectMode) {
+        B.showToast("选取元素已开启：请在页面中点击元素并填写备注");
+      }
+    });
+
+    bodyEl.querySelector("[data-wb-browser-servers]")?.addEventListener("click", () => {
+      b.serversDrawerOpen = !b.serversDrawerOpen;
+      if (b.serversDrawerOpen) hideNativeBrowserImmediately(chat.id);
+      renderWorkbenchShell({ forceBody: true });
+    });
+
+    bodyEl.querySelectorAll("[data-wb-browser-external]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const safeUrl = normalizeNavUrl(b.url);
+        if (!safeUrl) {
+          B.showToast("仅支持在外部打开 http:// 或 https:// 网址", true);
+          return;
+        }
+        if (native) postNative({ action: "openExternal", url: safeUrl }, chat.id);
+        else window.open(safeUrl, "_blank", "noopener");
+      });
+    });
+
+    bodyEl.querySelectorAll("[data-wb-browser-snap]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (!b.url) return;
+        btn.disabled = true;
+        try {
+          if (native) {
+            const reqId = `snap-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+            const snapRes = await new Promise((resolve, reject) => {
+              const timer = setTimeout(() => {
+                wb.pendingSnapshots.delete(reqId);
+                reject(new Error("原生截图超时"));
+              }, 10000);
+              wb.pendingSnapshots.set(reqId, { resolve, reject, timer });
+              postNative({ action: "captureSnapshot", requestId: reqId }, chat.id);
+            });
+            const saved = await B.api(`/api/chats/${encodeURIComponent(chat.id)}/resources`, {
+              method: "POST",
+              body: JSON.stringify({
+                kind: "evidence",
+                title: snapRes.title ? `截图 · ${snapRes.title}` : `页面截图 · ${shortUrlTitle(b.url)}`,
+                url: snapRes.url || b.url,
+                dataBase64: snapRes.dataBase64,
+                name: `snapshot-${Date.now()}.png`,
+                mimeType: "image/png",
+                summary: `页面快照: ${snapRes.url || b.url}`,
+              }),
+            });
+            if (Array.isArray(saved.resources)) cs.resourcesList = saved.resources;
+            B.showToast("已截取页面快照并收录到会话资源");
+            refreshOverviewIfCurrent(chat.id);
+          } else {
+            B.showToast("正在生成 Chrome 页面快照...");
+            const vp = bodyEl.querySelector("[data-wb-browser-viewport]");
+            const r = vp?.getBoundingClientRect();
+            const { fetchUrl } = resolveSnapshotTargetUrl(chat, cs, b.url);
+            const res = await B.api(`/api/chats/${encodeURIComponent(chat.id)}/browser/snapshot`, {
+              method: "POST",
+              body: JSON.stringify({
+                url: fetchUrl || b.url,
+                width: Math.max(800, Math.round(r?.width || 1280)),
+                height: Math.max(600, Math.round(r?.height || 800)),
+                title: b.title || `页面快照 · ${shortUrlTitle(b.url)}`,
+              }),
+            });
+            if (Array.isArray(res.resources)) cs.resourcesList = res.resources;
+            B.showToast("已生成页面快照并收录为佐证");
+            refreshOverviewIfCurrent(chat.id);
+            if (res.resource) openResourceItem(chat.id, res.resource);
+          }
+        } catch (err) {
+          B.showToast(`截图失败: ${err.message}`, true);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    });
+
+    // Attach ResizeObserver to viewport for native WKWebView bounds tracking
+    const viewport = bodyEl.querySelector("[data-wb-browser-viewport]");
+    if (native && viewport) {
+      if (wb.resizeObserver) wb.resizeObserver.disconnect();
+      if (typeof ResizeObserver !== "undefined") {
+        wb.resizeObserver = new ResizeObserver(() => syncNativeBrowserBounds());
+        wb.resizeObserver.observe(viewport);
+      }
+      if (b.url && !b.serversDrawerOpen) {
+        navigateNativeIfNeeded(chat.id, b.url);
+        requestAnimationFrame(() => syncNativeBrowserBounds({ force: true }));
+      } else {
+        hideNativeBrowserImmediately(chat.id);
+      }
+    }
+  }
+
+  // ==================== View 8: Members Tab ====================
+
+  function renderTerminalBody(chat, cs, bodyEl) {
+    const cwd = getPrimaryCwd(chat, cs);
+    const hasMultiWs = cs.workspaces && cs.workspaces.length > 1;
+    bodyEl.innerHTML = `
+      <div class="wb-terminal-wrap">
+        ${
+          hasMultiWs
+            ? `<div class="wb-subbar">
+                 <div class="wb-subbar-left">${renderWorkspaceSwitcherHtml(cs)}</div>
+               </div>`
+            : ""
+        }
+        <div class="wb-terminal-host" data-wb-terminal-host></div>
+      </div>`;
+
+    bodyEl.querySelector("[data-wb-ws-select]")?.addEventListener("change", (ev) => {
+      cs.selectedCwd = ev.target.value;
+      renderWorkbenchShell({ forceBody: true });
+    });
+
+    const hostEl = bodyEl.querySelector("[data-wb-terminal-host]");
+    if (!hostEl) return;
+
+    if (!window.WorkbenchTerminalTab || typeof window.WorkbenchTerminalTab.mount !== "function") {
+      hostEl.innerHTML = '<div class="wb-empty"><span>终端组件尚未加载（<code>terminal-tab.js</code>）</span></div>';
+      return;
+    }
+
+    wb.mountedTerminalHost = hostEl;
+    window.WorkbenchTerminalTab.mount(hostEl, {
+      chatId: chat.id,
+      cwd,
+      api: B.api,
+      showToast: B.showToast,
+      onQuoteToChat: (text) => {
+        if (!text) return;
+        B.insertTextIntoChatComposer(chat.id, text);
+        B.showToast("已将终端输出引用到对话框");
+      },
+    });
+  }
+
+  function computeMembersSig(chat) {
+    const editingId = B?.state?.chatEditingMember?.get(chat.id) || "";
+    const activeFilter = B?.state?.chatMemberFilter?.get(chat.id) || "";
+    const sc = chat.scaling ? `${chat.scaling.enabled ? 1 : 0}:${chat.scaling.maxDev || 0}:${chat.scaling.maxQa || 0}:${chat.scaling.maxTotalDynamic || 0}` : "";
+    const ts = chat.teamStats ? `${chat.teamStats.devCount}:${chat.teamStats.devBusy}:${chat.teamStats.qaCount}:${chat.teamStats.qaBusy}:${chat.teamStats.dynamicCount}` : "";
+    return [
+      editingId,
+      activeFilter,
+      sc,
+      ts,
+      ...(chat.members || []).map(
+        (m) => {
+          const pSig = B?.computeMemberProgressSig ? B.computeMemberProgressSig(m) : `${m.runtime?.progress?.percent ?? ""}:${m.runtime?.verification?.status || ""}`;
+          const stepsOpen = B?.state?.drawerStepsExpanded?.has(`${chat.id}:${m.id}`) ? 1 : 0;
+          return `${m.id}:${m.label}:${m.specialty || ""}:${(m.ownedPaths || []).join(";")}:${m.currentTask || ""}:${m.dynamic ? 1 : 0}:${m.allocatedBy || ""}:${m.allocationReason || ""}:${m.isolateWorktree ? 1 : 0}:${m.worktreePath || ""}:${m.instanceIndex || 0}:${m.status}:${m.runtime?.busy ? 1 : 0}:${m.runtime?.pendingCount || 0}:${m.runtime?.lastActivity || ""}:${m.runtime?.activeBatchId || ""}:${m.effectiveModel || ""}:${m.effort || ""}:${m.mode || ""}:${m.effectiveCwd || ""}:${m.mr?.round || 0}:${m.mr?.autoMerge ? 1 : 0}:${m.mr?.checkpointsSummary?.checkedAt || 0}:${stepsOpen}:${pSig}`;
+        },
+      ),
+    ].join("|");
+  }
+
+  function renderMembersBody(chat, cs, bodyEl) {
+    cs.lastMembersSig = computeMembersSig(chat);
+    const members = chat.members || [];
+    const busyCount = members.filter((m) => m.runtime?.busy || m.runtime?.inTurn).length;
+    bodyEl.innerHTML = `
+      <div class="wb-subbar wb-members-subbar">
+        <div class="wb-subbar-left">
+          <span class="wb-members-summary">共 ${members.length} 位成员</span>
+          ${busyCount > 0 ? `<span class="wb-members-busy-pill"><span class="wb-ov-status-dot is-active"></span>${busyCount} 运行中</span>` : ""}
+        </div>
+        <div class="wb-subbar-right">
+          <button type="button" class="wb-btn primary wb-invite-role-btn" data-open-invite-role title="拉入研发、测试、MR 评审或自定义角色">${WB_SVG.plus}<span>拉角色</span></button>
+        </div>
+      </div>
+      <div class="wb-members-host" data-wb-members-host>
+        ${B.renderCollabMemberDrawerHtml(chat)}
+      </div>`;
+    B.bindCollabMemberDrawer(bodyEl, chat);
+  }
+
+  // ==================== Host Lifecycle Hooks Called by app.js ====================
+
+  function onWorkspaceRendered() {
+    if (!B) return;
+    const activeView = B.state.activeView;
+    const isCollab = activeView?.kind === "chat" && Boolean(activeView.id);
+
+    if (!isCollab || B.state.splitView) {
+      if (wb.activeChatId) resetInspectModeForChat(wb.activeChatId);
+      wb.activeChatId = isCollab ? activeView.id : "";
+      syncHostLayout();
+      return;
+    }
+
+    const prevChatId = wb.activeChatId;
+    const chatChanged = prevChatId !== activeView.id;
+    wb.activeChatId = activeView.id;
+    const chat = getChatById(activeView.id);
+    if (!chat) return;
+
+    if (chatChanged && prevChatId) {
+      resetInspectModeForChat(prevChatId);
+    }
+
+    syncHostLayout();
+
+    if (wb.open) {
+      if (chatChanged) {
+        wb.activeBodyRenderKey = "";
+        hideNativeBrowserImmediately();
+        const cs = getOrCreateChatState(chat.id);
+        if (Array.isArray(chat.resources)) cs.resourcesList = chat.resources;
+        if (Array.isArray(chat.previewServers)) cs.previewServers = chat.previewServers;
+        if (typeof chat.previewDomain === "string" && chat.previewDomain) cs.previewDomain = chat.previewDomain;
+        renderWorkbenchShell({ forceBody: true });
+        triggerTabDataLoad(chat.id, cs.tabs.find((t) => t.id === cs.activeTabId));
+      } else {
+        onChatUpdated(chat);
+      }
+    } else {
+      onChatUpdated(chat, { forceOverview: chatChanged });
+    }
+    updateTopbarWorkbenchButton();
+  }
+
+  function onChatUpdated(chat, { forceOverview = false } = {}) {
+    if (!B || !chat) return;
+    const cs = wb.chatStates.get(chat.id);
+    if (cs) {
+      // Always sync live SSE resources, previewServers, and previewDomain onto chat state
+      // so background automation iframes for non-active chats resolve local preview proxies accurately.
+      if (Array.isArray(chat.resources)) cs.resourcesList = chat.resources;
+      if (Array.isArray(chat.previewServers)) cs.previewServers = chat.previewServers;
+      if (typeof chat.previewDomain === "string" && chat.previewDomain) cs.previewDomain = chat.previewDomain;
+    }
+
+    const isCurrent = B.state.activeView?.kind === "chat" && B.state.activeView.id === chat.id;
+    if (!isCurrent) return;
+
+    if (cs) {
+      // Refresh workspace switcher automatically if a dynamically spawned member added/changed a worktree or cwd
+      const nextWsSig = computeWorkspacePathsSig(chat);
+      if (cs.workspacesLoaded && cs.lastWorkspacePathsSig && cs.lastWorkspacePathsSig !== nextWsSig) {
+        cs.workspacesLoaded = false;
+        cs.lastWorkspacePathsSig = nextWsSig;
+        void ensureWorkspacesLoaded(chat.id, { force: true }).then(() => {
+          if (!wb.open || wb.activeChatId !== chat.id) return;
+          const curTab = cs.tabs.find((t) => t.id === cs.activeTabId);
+          if (curTab && (curTab.kind === "review" || curTab.kind === "files")) {
+            renderWorkbenchShell({ forceBody: true });
+          }
+        });
+      }
+    }
+
+    if (!wb.open) {
+      const host = document.querySelector("#primaryPane [data-wb-overview-host]");
+      renderOverviewInto(chat, host, { force: forceOverview });
+      return;
+    }
+
+    if (!cs) return;
+    const activeTab = cs.tabs.find((t) => t.id === cs.activeTabId);
+    if (!activeTab) return;
+
+    if (activeTab.kind === "members") {
+      const editingId = B?.state?.chatEditingMember?.get(chat.id) || "";
+      const activeForm = editingId
+        ? document.querySelector("#workbenchPane [data-member-edit-form]")
+        : null;
+      const editingMemberStillExists = Boolean(
+        editingId && (chat.members || []).some((m) => m.id === editingId),
+      );
+      if (
+        editingId &&
+        editingMemberStillExists &&
+        activeForm &&
+        activeForm.getAttribute("data-member-edit-form") === editingId
+      ) {
+        return;
+      }
+      if (editingId && !editingMemberStillExists) {
+        B?.state?.chatEditingMember?.delete(chat.id);
+      }
+      const nextSig = computeMembersSig(chat);
+      if (nextSig !== cs.lastMembersSig) {
+        renderWorkbenchShell({ forceBody: true });
+      }
+    } else if (activeTab.kind === "resources" || activeTab.kind === "resource") {
+      const nextResSig = JSON.stringify({
+        d: chat.previewDomain || "",
+        r: (getChatResources(chat, cs) || []).map((x) => `${x.id}:${x.status}:${x.updatedAt}:${x.pinned}`),
+        s: (getChatPreviewServers(chat, cs) || []).map((x) => `${x.id}:${x.status}:${x.url}:${x.domain || ""}`),
+      });
+      if (nextResSig !== cs.lastResSig) {
+        cs.lastResSig = nextResSig;
+        renderWorkbenchShell({ forceBody: true });
+      }
+    }
+  }
+
+  function onLiveTick(chat) {
+    if (!chat || wb.open) return;
+    if (B?.state?.activeView?.kind === "chat" && B.state.activeView.id === chat.id) {
+      const host = document.querySelector("#primaryPane [data-wb-overview-host]");
+      if (host) renderOverviewInto(chat, host);
+    }
+  }
+
+  function toggleWorkbenchForChat(chatId, preferredKind = "") {
+    if (wb.open && wb.activeChatId === chatId) {
+      if (preferredKind) {
+        const cs = getOrCreateChatState(chatId);
+        const cur = cs.tabs.find((t) => t.id === cs.activeTabId);
+        if (cur?.kind === preferredKind) {
+          closeWorkbench();
+          return;
+        }
+        openWorkbenchTab(chatId, { kind: preferredKind, title: defaultTabTitle({ kind: preferredKind }) });
+        return;
+      }
+      closeWorkbench();
+      return;
+    }
+    if (preferredKind) {
+      openWorkbenchTab(chatId, { kind: preferredKind, title: defaultTabTitle({ kind: preferredKind }) });
+    } else {
+      openWorkbench(chatId);
+    }
+  }
+
+  function openFileFromChat(chatId, rawPath) {
+    const clean = String(rawPath || "").replace(/^file:\/\//i, "").split("#")[0].trim();
+    if (!clean) return;
+    let absPath = clean;
+    if (!absPath.startsWith("/")) {
+      const chat = getChatById(chatId);
+      const cs = getOrCreateChatState(chatId);
+      const cwd = getPrimaryCwd(chat, cs);
+      if (cwd) absPath = `${cwd.replace(/\/+$/, "")}/${absPath.replace(/^\.\//, "")}`;
+    }
+    openWorkbenchTab(chatId, { kind: "file", path: absPath, title: absPath.split("/").pop() || "文件" });
+  }
+
+  function openUrlFromChat(chatId, url) {
+    const clean = normalizeNavUrl(url);
+    if (!clean) return;
+    openWorkbenchTab(chatId, { kind: "browser", url: clean, title: shortUrlTitle(clean) });
+  }
+
+  function openReviewFromChat(chatId) {
+    openWorkbenchTab(chatId, { kind: "review", title: "变更评审" });
+  }
+
+  function openTerminalFromChat(chatId) {
+    openWorkbenchTab(chatId, { kind: "terminal", title: "终端" });
+  }
+
+  function onTerminalEvent(ev) {
+    if (!ev) return;
+    try {
+      window.WorkbenchTerminalTab?.handleEvent?.(ev);
+    } catch {}
+  }
+
+  // ==================== Global Listeners & Init ====================
+
+  function init(bridge) {
+    B = bridge;
+
+    // Register Swift native browser event receiver
+    window.__workbenchNativeBrowserEvent = (ev) => handleNativeBrowserEvent(ev);
+
+    // Register Web proxy iframe element-picker, telemetry, and command-result receiver (same-origin only)
+    window.addEventListener("message", (ev) => {
+      if (ev.origin !== window.location.origin) return;
+      if (!ev?.data || typeof ev.data !== "object") return;
+      const msgOrigin = findIframeMessageOrigin(ev.source);
+      if (ev.data.type === "workbench-element-picked" && ev.data.element) {
+        if (msgOrigin.source === "background") return;
+        void handleElementPicked(msgOrigin.chatId || wb.activeChatId, ev.data.element, ev.data.screenshotBase64 || "");
+        return;
+      }
+      if (ev.data.type === "workbench-inspect-mode-changed") {
+        if (msgOrigin.source === "background") return;
+        const targetCid = msgOrigin.chatId || wb.activeChatId;
+        const cs = targetCid ? wb.chatStates.get(targetCid) : null;
+        if (!cs) return;
+        cs.browser.inspectMode = Boolean(ev.data.enabled);
+        updateBrowserToolbarInPlace(cs);
+        return;
+      }
+      if (ev.data.type === "workbench-browser-telemetry") {
+        const targetCid = msgOrigin.chatId || wb.activeChatId;
+        if (targetCid && Array.isArray(ev.data.events) && ev.data.events.length) {
+          ingestLocalTelemetry(targetCid, ev.data.events, { source: msgOrigin.source });
+        }
+        return;
+      }
+      if (ev.data.type === "workbench-browser-cmd-result" && ev.data.cmdId) {
+        const pending = wb.pendingIframeCommands.get(ev.data.cmdId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          wb.pendingIframeCommands.delete(ev.data.cmdId);
+          if (ev.data.ok === false) pending.reject(new Error(ev.data.error || "Iframe browser command failed"));
+          else pending.resolve(ev.data.result ?? null);
+        }
+      }
+    });
+
+    // Global resize / visibility / click-outside
+    window.addEventListener("resize", () => {
+      wb.width = clampWidth(wb.width);
+      const ws = document.getElementById("workspaceMain");
+      if (ws && wb.open) ws.style.setProperty("--wb-width", `${wb.width}px`);
+      syncNativeBrowserBounds();
+    });
+
+    document.addEventListener("visibilitychange", () => syncNativeBrowserBounds({ force: true }));
+
+    document.addEventListener("click", (ev) => {
+      if (wb.overviewMenuOpen && !ev.target.closest("[data-ov-menu],[data-ov-menu-btn]")) {
+        wb.overviewMenuOpen = false;
+        document.querySelectorAll("[data-ov-menu]").forEach((m) => m.classList.add("hidden"));
+      }
+      document.querySelectorAll("[data-wb-omni-menu]:not(.hidden)").forEach((m) => {
+        if (!ev.target.closest("[data-wb-omni-menu],[data-wb-omni-menu-btn]")) m.classList.add("hidden");
+      });
+      document.querySelectorAll("[data-wb-url-dropdown]:not(.hidden)").forEach((m) => {
+        if (!ev.target.closest("[data-wb-url-dropdown],[data-wb-url-drop-btn]")) {
+          m.classList.add("hidden");
+          syncNativeBrowserBounds({ force: true });
+        }
+      });
+      if (wb.activeChatId) {
+        const curCs = wb.chatStates.get(wb.activeChatId);
+        if (curCs?.diffBranchDropdownOpen && !ev.target.closest("[data-wb-branch-popover],[data-wb-branch-btn]")) {
+          curCs.diffBranchDropdownOpen = false;
+          rerenderIfActive(wb.activeChatId, "review");
+        }
+      }
+    });
+
+    // Watch modal / popover class changes automatically so native WKWebView NEVER overlaps dialogs!
+    // Scoped & rAF-throttled so streaming chat/sidebar/log mutations never trigger layout reflows.
+    if (typeof MutationObserver !== "undefined" && !wb.mutationObserver) {
+      wb.mutationObserver = new MutationObserver((records) => {
+        if (!isNativeBrowser() || !wb.open) return;
+        let relevant = false;
+        for (let i = 0; i < records.length; i++) {
+          const t = records[i].target;
+          if (!t || t === document.body) {
+            relevant = true;
+            break;
+          }
+          if (t instanceof Element) {
+            if (
+              t.closest("#sidebarCategories, #logConsole, #auditList, [data-timeline-scroll]") &&
+              !t.matches(".modal-backdrop, .popover-menu, [data-t3-popover], [data-slash-popover], [data-mention-popover]")
+            ) {
+              continue;
+            }
+            relevant = true;
+            break;
+          }
+        }
+        if (relevant) scheduleNativeBrowserBoundsSync();
+      });
+      wb.mutationObserver.observe(document.body, {
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["class"],
+        childList: true,
+      });
+    }
+
+    // 1-second timer for Overview card elapsed time (global + per active worker)
+    setInterval(() => {
+      if (wb.open || (typeof document !== "undefined" && document.hidden)) return;
+      const el = document.querySelector("#primaryPane [data-ov-elapsed]");
+      if (el) {
+        const start = Number(el.getAttribute("data-ov-start") || 0);
+        if (start > 0) {
+          const next = `耗时 ${fmtCompactElapsed(Date.now() - start)}`;
+          if (el.textContent !== next) el.textContent = next;
+        }
+      }
+      document.querySelectorAll("#primaryPane [data-ov-worker-elapsed]").forEach((wEl) => {
+        const start = Number(wEl.getAttribute("data-ov-start") || 0);
+        if (start > 0) {
+          const next = fmtCompactElapsed(Date.now() - start);
+          if (wEl.textContent !== next) wEl.textContent = next;
+        }
+      });
+    }, 1000);
+  }
+
+  const _SERVER_LOG_MAX_LINES = 2000;
+
+  function onPreviewServerEvent(payload) {
+    if (!payload || !payload.chatId) return;
+    const cs = wb.chatStates.get(payload.chatId);
+    if (!cs) return;
+    if (payload.server) {
+      const list = Array.isArray(cs.previewServers) ? [...cs.previewServers] : [];
+      const idx = list.findIndex((s) => s.id === payload.server.id);
+      if (idx >= 0) list[idx] = payload.server;
+      else list.unshift(payload.server);
+      cs.previewServers = list;
+    }
+    // Live log append when server log drawer is open (ring-capped at 2000 lines, O(1) incremental DOM append)
+    const sid = payload.serverId || payload.server?.id;
+    if (sid && (payload.event === "log" || payload.line || payload.text)) {
+      const ls = cs.serverLogs.get(sid);
+      if (ls?.open) {
+        const lineText = typeof payload.line === "object" ? payload.line.text : payload.line || payload.text || "";
+        if (lineText) {
+          const cleanLine = stripAnsi(lineText);
+          if (!Array.isArray(ls._lines)) {
+            ls._lines = ls.logs ? stripAnsi(ls.logs).split("\n") : [];
+          }
+          ls._lines.push(cleanLine);
+          let trimmed = false;
+          if (ls._lines.length > _SERVER_LOG_MAX_LINES) {
+            ls._lines = ls._lines.slice(-_SERVER_LOG_MAX_LINES);
+            trimmed = true;
+          }
+          ls.logs = ls._lines.join("\n");
+          const el = document.querySelector("#workbenchPane .wb-server-logs");
+          if (el) {
+            if (trimmed || !el.textContent) {
+              el.textContent = ls.logs;
+            } else {
+              el.appendChild(document.createTextNode(`\n${cleanLine}`));
+            }
+            if (!ls._scrollRaf && typeof requestAnimationFrame === "function") {
+              ls._scrollRaf = requestAnimationFrame(() => {
+                ls._scrollRaf = 0;
+                const curEl = document.querySelector("#workbenchPane .wb-server-logs");
+                if (curEl) curEl.scrollTop = curEl.scrollHeight;
+              });
+            } else if (typeof requestAnimationFrame !== "function") {
+              el.scrollTop = el.scrollHeight;
+            }
+          }
+        }
+      }
+      return;
+    }
+    if (wb.open && wb.activeChatId === payload.chatId) {
+      const activeTab = cs.tabs.find((t) => t.id === cs.activeTabId);
+      if (activeTab?.kind === "resources" || (activeTab?.kind === "browser" && (!cs.browser.url || cs.browser.serversDrawerOpen))) {
+        renderWorkbenchShell({ forceBody: true });
+      } else if (activeTab?.kind === "browser" && !isNativeBrowser() && cs.browser.url) {
+        const matched = matchPreviewServerForUrl(cs.browser.url, cs.previewServers);
+        const iframe = document.querySelector("#workbenchPane [data-wb-browser-iframe]");
+        const wantPrefix = matched ? `/api/preview-proxy/${encodeURIComponent(matched.id)}/` : "";
+        if (wantPrefix && iframe && !String(iframe.getAttribute("src") || "").startsWith(wantPrefix)) {
+          cs.browser.navNonce++;
+          renderWorkbenchShell({ forceBody: true });
+        }
+      }
+    } else {
+      refreshOverviewIfCurrent(payload.chatId);
+    }
+  }
+
+  function onResourceUpdatedEvent(payload) {
+    if (!payload || !payload.chatId) return;
+    const cs = wb.chatStates.get(payload.chatId);
+    if (!cs) return;
+    if (payload.resource?.logFile) cs.fileCache.delete(payload.resource.logFile);
+    if (Array.isArray(payload.resources)) {
+      cs.resourcesList = payload.resources;
+    } else if (payload.removedId && Array.isArray(cs.resourcesList)) {
+      cs.resourcesList = cs.resourcesList.filter((r) => r.id !== payload.removedId);
+    } else if (payload.resource && Array.isArray(cs.resourcesList)) {
+      const idx = cs.resourcesList.findIndex((r) => r.id === payload.resource.id);
+      if (idx >= 0) cs.resourcesList[idx] = payload.resource;
+      else cs.resourcesList.unshift(payload.resource);
+    }
+    rerenderIfActive(payload.chatId, "resources");
+    rerenderIfActive(payload.chatId, "resource");
+    refreshOverviewIfCurrent(payload.chatId);
+  }
+
+  // ==================== Real-Time Agent Browser Command Executor ====================
+
+  function sleepMs(ms) {
+    return new Promise((r) => setTimeout(r, ms));
+  }
+
+  function describeBrowserAction(action, params = {}) {
+    switch (action) {
+      case "navigate": return `打开 ${params?.url || "页面"}`;
+      case "reload": return "刷新页面";
+      case "back": return "后退";
+      case "forward": return "前进";
+      case "state": return "读取页面状态";
+      case "dom": return `读取 DOM (${params?.mode || "interactive"})`;
+      case "click": return `点击 ${params?.selector || params?.text || "元素"}`;
+      case "type":
+      case "fill": return `输入到 ${params?.selector || "输入框"}`;
+      case "select": return `选择 ${params?.selector || "选项"}`;
+      case "scroll": return "滚动页面";
+      case "press_key": return `按键 ${params?.key || ""}`;
+      case "wait_for": return `等待 ${params?.selector || params?.text || "目标"}`;
+      case "eval": return "执行页面脚本";
+      case "screenshot": return "截取页面快照";
+      default: return action || "执行中";
+    }
+  }
+
+  function waitForIframeLoad(iframe, timeoutMs = 10000) {
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        iframe.removeEventListener("load", finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, timeoutMs);
+      iframe.addEventListener("load", finish, { once: true });
+    });
+  }
+
+  // ==================== Offscreen Background Automation Iframe Pool (Web Mode) ====================
+
+  function ensureBgAutomationHost() {
+    if (typeof document === "undefined" || !document.body) return null;
+    if (wb.bgHostEl && typeof document.body.contains === "function" && document.body.contains(wb.bgHostEl)) {
+      return wb.bgHostEl;
+    }
+    let host = typeof document.getElementById === "function" ? document.getElementById("workbenchBgAutomationHost") : null;
+    if (!host) {
+      host = document.createElement("div");
+      host.id = "workbenchBgAutomationHost";
+      host.setAttribute("aria-hidden", "true");
+      host.setAttribute("data-workbench-bg-host", "1");
+      host.style.cssText =
+        "position:fixed;left:-12000px;top:0;width:1280px;height:800px;opacity:0;pointer-events:none;overflow:hidden;z-index:-1;";
+      document.body.appendChild(host);
+    }
+    wb.bgHostEl = host;
+    return host;
+  }
+
+  function getOrCreateBgIframe(chatId) {
+    const cid = String(chatId || "").trim();
+    if (!cid) throw new Error("Missing chatId for background automation iframe");
+    const existing = wb.bgIframes.get(cid);
+    if (existing?.iframe) {
+      const host = ensureBgAutomationHost();
+      if (host && typeof host.contains === "function" && host.contains(existing.iframe)) {
+        return existing;
+      }
+      if (host && existing.iframe.parentNode === host) {
+        return existing;
+      }
+    }
+    const host = ensureBgAutomationHost();
+    if (!host) throw new Error("后台自动化容器不可用");
+    const iframe = document.createElement("iframe");
+    iframe.setAttribute("tabindex", "-1");
+    iframe.setAttribute("aria-hidden", "true");
+    iframe.setAttribute("data-workbench-bg-iframe", cid);
+    iframe.setAttribute("allow", "clipboard-read; clipboard-write");
+    iframe.style.cssText = "position:absolute;left:0;top:0;width:1280px;height:800px;border:none;pointer-events:none;";
+
+    const entry = {
+      chatId: cid,
+      iframe,
+      url: "",
+      src: "",
+      proxied: false,
+      serverId: "",
+    };
+
+    iframe.addEventListener("load", () => {
+      if (!entry.url) return;
+      const cs = wb.chatStates.get(cid);
+      if (!cs) return;
+      const b = cs.browser;
+      let title = b.bgTitle || shortUrlTitle(entry.url);
+      try {
+        if (iframe.contentDocument?.title) title = iframe.contentDocument.title;
+      } catch {}
+      b.bgTitle = title;
+      b.bgLoading = false;
+      b.bgUpdatedAt = Date.now();
+      sendNavStateTelemetry(cid, { url: b.bgUrl || entry.url, title, loading: false }, { source: "background" });
+      updateBackgroundStatusIndicatorInPlace(cid);
+    });
+
+    host.appendChild(iframe);
+    wb.bgIframes.set(cid, entry);
+    return entry;
+  }
+
+  function destroyBgIframe(chatId) {
+    const cid = String(chatId || "").trim();
+    if (!cid) return;
+    const entry = wb.bgIframes.get(cid);
+    if (!entry) return;
+    wb.bgIframes.delete(cid);
+    try {
+      entry.url = "";
+      entry.src = "";
+      if (entry.iframe) {
+        try { entry.iframe.src = "about:blank"; } catch {}
+        if (typeof entry.iframe.remove === "function") entry.iframe.remove();
+        else if (entry.iframe.parentNode) entry.iframe.parentNode.removeChild(entry.iframe);
+      }
+    } catch {}
+  }
+
+  function findIframeMessageOrigin(sourceWin) {
+    if (sourceWin) {
+      for (const [cid, entry] of wb.bgIframes.entries()) {
+        if (entry?.iframe?.contentWindow && entry.iframe.contentWindow === sourceWin) {
+          return { chatId: cid, source: "background" };
+        }
+      }
+      const fgIframe =
+        typeof document !== "undefined" && typeof document.querySelector === "function"
+          ? document.querySelector("#workbenchPane [data-wb-browser-iframe]")
+          : null;
+      if (fgIframe?.contentWindow && fgIframe.contentWindow === sourceWin) {
+        return { chatId: wb.activeChatId, source: "foreground" };
+      }
+    }
+    return { chatId: wb.activeChatId, source: "foreground" };
+  }
+
+  function isHashOnlySrcChange(prevSrc, nextSrc) {
+    if (!prevSrc || !nextSrc || prevSrc === nextSrc) return false;
+    const prevBase = String(prevSrc).split("#")[0];
+    const nextBase = String(nextSrc).split("#")[0];
+    return prevBase === nextBase;
+  }
+
+  async function handleBrowserCommand(payload) {
+    if (!B || !payload || !payload.cmdId || !payload.chatId || !payload.action) return;
+    const { cmdId, chatId, action } = payload;
+    const params = payload.params && typeof payload.params === "object" ? payload.params : {};
+    const rawTarget = (String(payload.target || "").trim() || String(params.target || "").trim()).toLowerCase();
+    const target = rawTarget === "foreground" ? "foreground" : "background";
+    const isBackground = target !== "foreground";
+
+    if (wb.handledCmdIds.has(cmdId)) return;
+    wb.handledCmdIds.add(cmdId);
+    if (wb.handledCmdIds.size > 200) {
+      const oldest = wb.handledCmdIds.values().next().value;
+      if (oldest) wb.handledCmdIds.delete(oldest);
+    }
+
+    const cs = getOrCreateChatState(chatId);
+    const b = cs.browser;
+    const actionLabel = describeBrowserAction(action, params);
+    if (isBackground) {
+      b.bgBusyCount = (b.bgBusyCount || 0) + 1;
+      b.bgBusy = true;
+      b.bgActionLabel = actionLabel;
+      b.bgUpdatedAt = Date.now();
+    } else {
+      b.fgBusyCount = (b.fgBusyCount || 0) + 1;
+      b.agentBusy = true;
+      b.agentActionLabel = actionLabel;
+    }
+
+    const isViewingChat =
+      B.state.activeView?.kind === "chat" && B.state.activeView.id === chatId && !B.state.splitView;
+    const native = isNativeBrowser();
+
+    let ok = true;
+    let result = null;
+    let error = "";
+
+    try {
+      if (isBackground) {
+        // Default background mode: NEVER open workbench, NEVER switch tabs, NEVER close servers drawer,
+        // NEVER force-rerender body, NEVER sync native bounds, NEVER overwrite foreground browser state!
+        updateBackgroundStatusIndicatorInPlace(chatId);
+      } else if (isViewingChat) {
+        // Explicit foreground mode only: bring Browser tab into view for interactive user takeover
+        const activeTab = cs.tabs.find((t) => t.id === cs.activeTabId);
+        const needOpen = !wb.open || activeTab?.kind !== "browser" || b.serversDrawerOpen;
+        if (needOpen) {
+          b.serversDrawerOpen = false;
+          openWorkbenchTab(chatId, { kind: "browser", title: b.title || (b.url ? shortUrlTitle(b.url) : "浏览器") });
+          await sleepMs(110);
+          syncNativeBrowserBounds({ force: true });
+        }
+        updateAgentBusyIndicatorInPlace(chatId);
+      }
+
+      if (native) {
+        const execParams = { ...params };
+        if (isBackground) {
+          execParams.background = true;
+          execParams.noCursor = true;
+        }
+        if (action === "navigate") {
+          const safeUrl = normalizeNavUrl(params.url);
+          if (!safeUrl) throw new Error(`无效或不支持的 URL: ${params.url || ""}`);
+          execParams.url = safeUrl;
+        }
+        const prevUrl = b.url;
+        const timeoutMs = Math.max(8000, Number(params.timeoutMs || 18000) + 2500);
+        result = await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            wb.pendingNativeCommands.delete(cmdId);
+            reject(new Error(`原生浏览器命令超时 (${action})`));
+          }, timeoutMs);
+          wb.pendingNativeCommands.set(cmdId, { resolve, reject, timer });
+          const sent = postNative(
+            { action: "execCommand", cmdId, chatId, command: action, params: execParams, target },
+            chatId,
+          );
+          if (!sent) {
+            clearTimeout(timer);
+            wb.pendingNativeCommands.delete(cmdId);
+            reject(new Error("原生浏览器桥接不可用"));
+          }
+        });
+
+        if (["navigate", "reload", "back", "forward"].includes(action)) {
+          if (isBackground) {
+            const nextBgUrl = result?.url || execParams.url || b.bgUrl;
+            if (nextBgUrl) b.bgUrl = nextBgUrl;
+            if (typeof result?.title === "string") b.bgTitle = result.title;
+            b.bgLoading = false;
+            b.bgUpdatedAt = Date.now();
+            sendNavStateTelemetry(
+              chatId,
+              { url: b.bgUrl, title: b.bgTitle, loading: false },
+              { source: "background" },
+            );
+            updateBackgroundStatusIndicatorInPlace(chatId);
+          } else {
+            const nextUrl = result?.url || execParams.url || b.url;
+            if (nextUrl) {
+              b.url = nextUrl;
+              wb.nativeCurrentUrlByChat.set(chatId, nextUrl);
+            }
+            if (typeof result?.title === "string") b.title = result.title;
+            b.loading = false;
+            sendNavStateTelemetry(chatId, { url: b.url, title: b.title, loading: false }, { source: "foreground" });
+            if (isViewingChat) {
+              if (!prevUrl && b.url) {
+                b.navNonce++;
+                renderWorkbenchShell({ forceBody: true });
+              } else {
+                updateBrowserToolbarInPlace(cs);
+              }
+              requestAnimationFrame(() => syncNativeBrowserBounds({ force: true }));
+            }
+          }
+        } else if (isBackground && result && typeof result === "object" && typeof result.url === "string" && result.url) {
+          b.bgUrl = result.url;
+          if (typeof result.title === "string") b.bgTitle = result.title;
+          b.bgUpdatedAt = Date.now();
+          updateBackgroundStatusIndicatorInPlace(chatId);
+        }
+      } else {
+        // Web non-native path
+        if (action === "screenshot") {
+          const rawShotUrl = isBackground ? params.url || b.bgUrl || b.url : params.url || b.url || b.bgUrl;
+          const { targetUrl, fetchUrl } = resolveSnapshotTargetUrl(getChatById(chatId), cs, rawShotUrl);
+          if (!targetUrl) throw new Error("当前浏览器未打开页面，无法截图");
+          const vp = !isBackground ? document.querySelector("#workbenchPane [data-wb-browser-viewport]") : null;
+          const r = vp?.getBoundingClientRect?.();
+          const fallbackTitle = isBackground ? b.bgTitle || b.title : b.title || b.bgTitle;
+          const snapRes = await B.api(`/api/chats/${encodeURIComponent(chatId)}/browser/snapshot`, {
+            method: "POST",
+            body: JSON.stringify({
+              url: fetchUrl || targetUrl,
+              width: Math.max(800, Math.round(r?.width || 1280)),
+              height: Math.max(600, Math.round(r?.height || 800)),
+              title: params.title || fallbackTitle || `页面快照 · ${shortUrlTitle(targetUrl)}`,
+              linkedTestId: params.linkedTestId || "",
+            }),
+          });
+          if (Array.isArray(snapRes.resources)) cs.resourcesList = snapRes.resources;
+          if (!isBackground) refreshOverviewIfCurrent(chatId);
+          result = {
+            path: snapRes.resource?.path || "",
+            url: snapRes.resource?.url || "",
+            resourceId: snapRes.resource?.id || "",
+            pageUrl: targetUrl,
+            pageTitle: fallbackTitle || shortUrlTitle(targetUrl),
+          };
+        } else if (isBackground) {
+          // Offscreen background iframe pool — works without viewing chat or touching visible workbench
+          if (action === "navigate") {
+            const safeUrl = normalizeNavUrl(params.url);
+            if (!safeUrl) throw new Error(`无效或不支持的 URL: ${params.url || ""}`);
+            if (!cs.resourcesLoaded && !getChatPreviewServers(getChatById(chatId), cs).length) {
+              await loadResourcesAndServers(chatId, { silent: true });
+            }
+            const servers = getChatPreviewServers(getChatById(chatId), cs);
+            const iframeInfo = buildIframeSrcForUrl(safeUrl, servers);
+            const entry = getOrCreateBgIframe(chatId);
+            const prevSrc = entry.src;
+
+            b.bgUrl = safeUrl;
+            b.bgLoading = true;
+            b.bgError = "";
+            b.bgUpdatedAt = Date.now();
+            entry.url = safeUrl;
+            entry.src = iframeInfo.src;
+            entry.proxied = Boolean(iframeInfo.proxied);
+            entry.serverId = iframeInfo.server?.id || "";
+
+            if (isHashOnlySrcChange(prevSrc, iframeInfo.src)) {
+              entry.iframe.src = iframeInfo.src;
+              await sleepMs(80);
+            } else {
+              const loadP = waitForIframeLoad(entry.iframe, Number(params.timeoutMs || 10000));
+              if (prevSrc && prevSrc === iframeInfo.src && String(iframeInfo.src).includes("#")) {
+                try {
+                  entry.iframe.contentWindow?.location?.reload();
+                } catch {
+                  entry.iframe.src = iframeInfo.src;
+                }
+              } else {
+                entry.iframe.src = iframeInfo.src;
+              }
+              await loadP;
+            }
+            if (params.waitMs > 0) await sleepMs(Math.min(5000, Number(params.waitMs)));
+            let title = b.bgTitle || shortUrlTitle(safeUrl);
+            try {
+              if (entry.iframe.contentDocument?.title) title = entry.iframe.contentDocument.title;
+            } catch {}
+            b.bgTitle = title;
+            b.bgLoading = false;
+            b.bgUpdatedAt = Date.now();
+            sendNavStateTelemetry(chatId, { url: safeUrl, title, loading: false }, { source: "background" });
+            updateBackgroundStatusIndicatorInPlace(chatId);
+            result = { url: safeUrl, title, loading: false };
+          } else if (action === "reload" || action === "back" || action === "forward") {
+            const entry = wb.bgIframes.get(chatId);
+            const iframe = entry?.iframe;
+            if (!iframe || !entry?.src) throw new Error("后台浏览器未打开任何页面");
+            const loadP = waitForIframeLoad(iframe, 8000);
+            try {
+              if (action === "back") iframe.contentWindow?.history?.back();
+              else if (action === "forward") iframe.contentWindow?.history?.forward();
+              else iframe.src = iframe.src;
+            } catch {
+              if (action === "reload") iframe.src = iframe.src;
+            }
+            await Promise.race([loadP, sleepMs(1500)]);
+            let title = b.bgTitle || shortUrlTitle(b.bgUrl);
+            try {
+              if (iframe.contentDocument?.title) title = iframe.contentDocument.title;
+            } catch {}
+            b.bgTitle = title;
+            b.bgLoading = false;
+            b.bgUpdatedAt = Date.now();
+            sendNavStateTelemetry(chatId, { url: b.bgUrl, title, loading: false }, { source: "background" });
+            updateBackgroundStatusIndicatorInPlace(chatId);
+            result = { url: b.bgUrl, title: b.bgTitle };
+          } else {
+            const entry = wb.bgIframes.get(chatId);
+            const iframe = entry?.iframe;
+            if (!iframe?.contentWindow || !entry?.src) {
+              throw new Error("后台浏览器未打开页面，请先执行 navigate 打开目标页面");
+            }
+            const srcAttr = String(iframe.getAttribute("src") || entry.src || "");
+            if (!srcAttr.startsWith("/api/preview-proxy/")) {
+              throw new Error(
+                "当前后台页面未通过同源本地代理加载，Web 模式下无法跨源操作 DOM（请在 macOS 原生客户端 AgentWorkbench.app 中操作，或预览本对话的隔离本地服务）",
+              );
+            }
+            const cmdParams = { ...params, background: true, noCursor: true };
+            const timeoutMs = Math.max(5000, Number(params.timeoutMs || 15000));
+            result = await new Promise((resolve, reject) => {
+              const timer = setTimeout(() => {
+                wb.pendingIframeCommands.delete(cmdId);
+                reject(new Error(`后台 Iframe 浏览器命令超时 (${action})`));
+              }, timeoutMs);
+              wb.pendingIframeCommands.set(cmdId, { resolve, reject, timer });
+              iframe.contentWindow.postMessage(
+                { type: "workbench-browser-cmd", cmdId, action, params: cmdParams },
+                window.location.origin,
+              );
+            });
+            if (result && typeof result === "object" && typeof result.url === "string" && result.url) {
+              b.bgUrl = result.url;
+              if (typeof result.title === "string") b.bgTitle = result.title;
+              b.bgUpdatedAt = Date.now();
+              updateBackgroundStatusIndicatorInPlace(chatId);
+            }
+          }
+        } else {
+          // Explicit foreground Web iframe path
+          if (!isViewingChat) {
+            throw new Error("Web 前景浏览器模式下请先切换到目标协作对话，或使用默认后台模式");
+          }
+          if (action === "navigate") {
+            const safeUrl = normalizeNavUrl(params.url);
+            if (!safeUrl) throw new Error(`无效或不支持的 URL: ${params.url || ""}`);
+            if (!cs.resourcesLoaded && !getChatPreviewServers(getChatById(chatId), cs).length) {
+              await loadResourcesAndServers(chatId);
+            }
+            b.url = safeUrl;
+            b.error = "";
+            b.serversDrawerOpen = false;
+            b.navNonce++;
+            renderWorkbenchShell({ forceBody: true });
+            const iframe = document.querySelector("#workbenchPane [data-wb-browser-iframe]");
+            if (iframe) {
+              await waitForIframeLoad(iframe, Number(params.timeoutMs || 10000));
+            }
+            if (params.waitMs > 0) await sleepMs(Math.min(5000, Number(params.waitMs)));
+            let title = b.title || shortUrlTitle(safeUrl);
+            try {
+              if (iframe?.contentDocument?.title) title = iframe.contentDocument.title;
+            } catch {}
+            b.title = title;
+            b.loading = false;
+            sendNavStateTelemetry(chatId, { url: safeUrl, title, loading: false }, { source: "foreground" });
+            result = { url: safeUrl, title, loading: false };
+          } else if (action === "reload" || action === "back" || action === "forward") {
+            const iframe = document.querySelector("#workbenchPane [data-wb-browser-iframe]");
+            if (!iframe) throw new Error("当前浏览器未打开任何页面");
+            const loadP = waitForIframeLoad(iframe, 8000);
+            try {
+              if (action === "back") iframe.contentWindow?.history?.back();
+              else if (action === "forward") iframe.contentWindow?.history?.forward();
+              else iframe.src = iframe.src;
+            } catch {
+              if (action === "reload") iframe.src = iframe.src;
+            }
+            await Promise.race([loadP, sleepMs(1500)]);
+            result = { url: b.url, title: b.title };
+          } else {
+            const iframe = document.querySelector("#workbenchPane [data-wb-browser-iframe]");
+            if (!iframe?.contentWindow) throw new Error("当前浏览器未打开页面");
+            const srcAttr = String(iframe.getAttribute("src") || "");
+            if (!srcAttr.startsWith("/api/preview-proxy/")) {
+              throw new Error(
+                "当前页面未通过同源本地代理加载，Web 模式下无法跨源操作 DOM（请在 macOS 原生客户端 AgentWorkbench.app 中操作，或预览本对话的隔离本地服务）",
+              );
+            }
+            const timeoutMs = Math.max(5000, Number(params.timeoutMs || 15000));
+            result = await new Promise((resolve, reject) => {
+              const timer = setTimeout(() => {
+                wb.pendingIframeCommands.delete(cmdId);
+                reject(new Error(`Iframe 浏览器命令超时 (${action})`));
+              }, timeoutMs);
+              wb.pendingIframeCommands.set(cmdId, { resolve, reject, timer });
+              iframe.contentWindow.postMessage(
+                { type: "workbench-browser-cmd", cmdId, action, params },
+                window.location.origin,
+              );
+            });
+          }
+        }
+      }
+    } catch (err) {
+      ok = false;
+      error = err?.message || String(err);
+    } finally {
+      if (isBackground) {
+        b.bgBusyCount = Math.max(0, (b.bgBusyCount || 1) - 1);
+        b.bgBusy = b.bgBusyCount > 0;
+        if (!b.bgBusy) b.bgActionLabel = "";
+        updateBackgroundStatusIndicatorInPlace(chatId);
+      } else {
+        b.fgBusyCount = Math.max(0, (b.fgBusyCount || 1) - 1);
+        b.agentBusy = b.fgBusyCount > 0;
+        if (!b.agentBusy) b.agentActionLabel = "";
+        updateAgentBusyIndicatorInPlace(chatId);
+      }
+      try {
+        await B.api(`/api/chats/${encodeURIComponent(chatId)}/browser/command-result`, {
+          method: "POST",
+          body: JSON.stringify({ cmdId, ok, result, error, target }),
+        });
+      } catch {}
+    }
+  }
+
+  function onBrowserTelemetryEvent(payload) {
+    if (!payload || !payload.chatId) return;
+    const cs = wb.chatStates.get(payload.chatId);
+    if (!cs) return;
+    const clearedScope = String(payload.clearedScope || "").toLowerCase();
+    if (clearedScope) {
+      let cleared = false;
+      if ((clearedScope === "console" || clearedScope === "all") && cs.browser.consoleLogs.length > 0) {
+        cs.browser.consoleLogs = [];
+        cleared = true;
+      }
+      if ((clearedScope === "network" || clearedScope === "all") && cs.browser.networkLogs.length > 0) {
+        cs.browser.networkLogs = [];
+        cleared = true;
+      }
+      if (cleared && wb.open && wb.activeChatId === payload.chatId) {
+        updateDevtoolsInPlace(payload.chatId);
+        return;
+      }
+    }
+    const sum = payload.summary;
+    if (wb.open && wb.activeChatId === payload.chatId) {
+      const badgeEl = document.querySelector("#workbenchPane [data-wb-devtools-badge]");
+      if (badgeEl && sum && cs.browser.consoleLogs.length === 0 && cs.browser.networkLogs.length === 0) {
+        const problems = Number(sum.errorCount || 0) + Number(sum.failedNetworkCount || 0);
+        const total = problems > 0 ? problems : Number(sum.consoleTotal || 0) + Number(sum.networkTotal || 0);
+        badgeEl.textContent = String(total > 99 ? "99+" : total);
+        badgeEl.classList.toggle("is-err", problems > 0);
+        badgeEl.classList.toggle("hidden", total === 0);
+      }
+    }
+  }
+
+  function onChatRemoved(chatId) {
+    if (!chatId) return;
+    const cs = wb.chatStates.get(chatId);
+    if (cs?.browser?.telemetryFlushTimer) {
+      clearTimeout(cs.browser.telemetryFlushTimer);
+    }
+    destroyBgIframe(chatId);
+    if (isNativeBrowser()) {
+      postNative({ action: "closeChat", chatId }, chatId);
+    }
+    wb.chatStates.delete(chatId);
+    wb.nativeCurrentUrlByChat.delete(chatId);
+    if (wb.activeChatId === chatId) {
+      unmountTerminalHostIfNeeded();
+      wb.activeChatId = "";
+      wb.activeBodyRenderKey = "";
+      hideNativeBrowserImmediately(chatId);
+    }
+  }
+
+  window.AgentWorkbench = {
+    init,
+    isOpen: () => wb.open,
+    isOverviewPinned: () => wb.overviewPinned,
+    setOverviewPinned,
+    openTab: openWorkbenchTab,
+    close: closeWorkbench,
+    toggleForChat: toggleWorkbenchForChat,
+    openFile: openFileFromChat,
+    openUrl: openUrlFromChat,
+    openReview: openReviewFromChat,
+    openTerminal: openTerminalFromChat,
+    onWorkspaceRendered,
+    onChatUpdated,
+    onChatRemoved,
+    onLiveTick,
+    onPreviewServerEvent,
+    onResourceUpdatedEvent,
+    onBrowserTelemetryEvent,
+    onTerminalEvent,
+    handleBrowserCommand,
+    syncBackgroundToForeground,
+    syncNativeBrowserBounds,
+    hideNativeBrowserImmediately,
+    _review: {
+      formatReviewCommentsForChat,
+      formatPlanAnnotationsForChat,
+      buildDiffLineRangeLabel,
+      buildDiffSnippet,
+      isGitApiUnavailableError,
+    },
+    _devtools: {
+      isNetworkEntryFailed,
+      getNetworkStatusPresentation,
+      getDevtoolsCounts,
+      renderDevtoolsListHtml,
+      reconcileResourceNetworkLog,
+      formatFailedNetworkQuote,
+    },
+    _automation: {
+      getChatState: (chatId) => wb.chatStates.get(chatId) || null,
+      getOrCreateChatState,
+      getBgIframeEntry: (chatId) => wb.bgIframes.get(chatId) || null,
+      getBgIframeCount: () => wb.bgIframes.size,
+      ensureBgAutomationHost,
+      getOrCreateBgIframe,
+      destroyBgIframe,
+      findIframeMessageOrigin,
+      handleNativeBrowserEvent,
+      handleBrowserCommand,
+      syncBackgroundToForeground,
+      formatBgPillLabel,
+      formatBgPillTitle,
+      buildIframeSrcForUrl,
+      normalizeNavUrl,
+      onChatRemoved,
+    },
+    SVG: WB_SVG,
+  };
+})();

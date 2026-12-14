@@ -1,0 +1,35 @@
+{
+  "name": "agent-workbench",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "Multi-agent collaborative desktop workbench with extensible plugin architecture",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "agent-workbench": "./src/cli.mjs"
+  },
+  "scripts": {
+    "dev": "node src/admin-server.mjs --dev",
+    "dev:watch": "node --watch --watch-path=src src/admin-server.mjs --dev",
+    "dev:app": "node scripts/app-ctl.mjs dev-app",
+    "dev:stop": "node scripts/app-ctl.mjs stop --mode dev",
+    "build:dev": "bash macos/build.sh --mode dev",
+    "build:release": "bash macos/build.sh --mode release",
+    "build:macos": "bash macos/build.sh --mode release",
+    "release": "node scripts/app-ctl.mjs release",
+    "release:open": "node scripts/app-ctl.mjs open --mode release",
+    "release:restart": "node scripts/app-ctl.mjs restart --mode release",
+    "release:stop": "node scripts/app-ctl.mjs stop --mode release",
+    "status": "node scripts/app-ctl.mjs status",
+    "start": "node src/cli.mjs",
+    "admin": "node src/admin-server.mjs",
+    "dry-run": "node src/cli.mjs --dry-run --verbose",
+    "test": "node --test test/*.test.mjs",
+    "test:oss": "WORKBENCH_DISABLE_LOCAL_PLUGINS=1 node --test test/*.test.mjs",
+    "check:public": "node scripts/check-public-safety.mjs",
+    "prepare:hooks": "git config core.hooksPath .githooks"
+  }
+}

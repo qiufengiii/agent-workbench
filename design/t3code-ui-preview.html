@@ -1,0 +1,2080 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Agent Workbench — T3 Code Style UI Design Preview</title>
+  <style>
+    /* ==========================================================================
+       Exact T3 Code (pingdotgg/t3code) Palette Tokens — Dark (Default) & Light
+       ========================================================================== */
+    :root {
+      --canvas: #fcfcfc;
+      --chrome: #fcfcfc;
+      --toolbar: #fcfcfc;
+      --toolbar-border: #e4e4e7;
+      --surface: #ffffff;
+      --surface-raised: #fcfcfc;
+      --surface-subtle: #f4f4f5;
+      --message-surface: #f4f4f5;
+      --code-bg: #f8f8f9;
+      --border: #e4e4e7;
+      --border-strong: #d4d4d8;
+      --text: #27272a;
+      --text-secondary: #52525b;
+      --text-muted: #71717b;
+      --icon-muted: #71717b;
+      --accent: #1b4ed8;
+      --accent-hover: #1e40af;
+      --accent-surface: #e0e6f7;
+      --accent-fg: #ffffff;
+
+      --sidebar: #fafafa;
+      --sidebar-fg: #27272a;
+      --sidebar-muted: #71717b;
+      --sidebar-border: #e4e4e7;
+      --sidebar-hover: #f1f1f3;
+      --sidebar-active: #ffffff;
+
+      --success: #16a34a;
+      --success-surface: rgba(22, 163, 74, 0.1);
+      --warning: #d97706;
+      --warning-fg: #bb4d00;
+      --warning-surface: #fcf4e8;
+      --error: #dc2626;
+      --error-fg: #c10007;
+      --error-surface: #fcebec;
+
+      --diff-add: #16a34a;
+      --diff-add-bg: rgba(22, 163, 74, 0.09);
+      --diff-del: #dc2626;
+      --diff-del-bg: rgba(220, 38, 38, 0.09);
+
+      --shadow-composer: 0 2px 8px rgba(0, 0, 0, 0.05), 0 1px 2px rgba(0, 0, 0, 0.04);
+      --shadow-popover: 0 10px 28px rgba(0, 0, 0, 0.12);
+      --rail-line: #e4e4e7;
+
+      --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Text", "PingFang SC", "Hiragino Sans GB", sans-serif;
+      --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
+    }
+
+    html.dark {
+      --canvas: #0a0a0a;
+      --chrome: #0a0a0a;
+      --toolbar: #0a0a0a;
+      --toolbar-border: #191919;
+      --surface: #111111;
+      --surface-raised: #141414;
+      --surface-subtle: #161616;
+      --message-surface: #141414;
+      --code-bg: #0e0e10;
+      --border: #191919;
+      --border-strong: #262626;
+      --text: #f5f5f5;
+      --text-secondary: #b4b4b8;
+      --text-muted: #818181;
+      --icon-muted: #767676;
+      --accent: #346bf1;
+      --accent-hover: #2d5ed8;
+      --accent-surface: #121b34;
+      --accent-fg: #ffffff;
+
+      --sidebar: #000000;
+      --sidebar-fg: #f1f3f7;
+      --sidebar-muted: #8a8a8f;
+      --sidebar-border: #141414;
+      --sidebar-hover: #121212;
+      --sidebar-active: #18191a;
+
+      --success: #22c55e;
+      --success-surface: rgba(34, 197, 94, 0.12);
+      --warning: #fe9a00;
+      --warning-fg: #ffb900;
+      --warning-surface: #312108;
+      --error: #fb414a;
+      --error-fg: #ff6467;
+      --error-surface: #301214;
+
+      --diff-add: #4ade80;
+      --diff-add-bg: rgba(34, 197, 94, 0.10);
+      --diff-del: #f87171;
+      --diff-del-bg: rgba(248, 113, 113, 0.11);
+
+      --shadow-composer: 0 14px 32px -18px rgba(0, 0, 0, 0.85), 0 0 0 1px rgba(255, 255, 255, 0.03);
+      --shadow-popover: 0 16px 40px rgba(0, 0, 0, 0.72);
+      --rail-line: #222224;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--canvas);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 999px; }
+
+    /* ==================== Shell Layout ==================== */
+    .app-shell {
+      display: grid;
+      grid-template-columns: 256px minmax(0, 1fr);
+      height: 100vh;
+      overflow: hidden;
+    }
+
+    /* ==================== Sidebar (T3 Code Pitch-Black / Paper) ==================== */
+    .sidebar {
+      display: flex;
+      flex-direction: column;
+      background: var(--sidebar);
+      color: var(--sidebar-fg);
+      border-right: 1px solid var(--sidebar-border);
+      height: 100vh;
+      overflow: hidden;
+      user-select: none;
+    }
+
+    .sidebar-head {
+      height: 44px;
+      padding: 0 10px 0 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .brand-mark {
+      width: 22px;
+      height: 22px;
+      border-radius: 6px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--text);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .brand-name {
+      font-size: 13px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+    }
+
+    .brand-user {
+      font-size: 11px;
+      color: var(--sidebar-muted);
+    }
+
+    .head-actions {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+    }
+
+    .icon-btn {
+      width: 26px;
+      height: 26px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--sidebar-muted);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+
+    .icon-btn:hover {
+      background: var(--sidebar-hover);
+      color: var(--text);
+    }
+
+    .sidebar-pinned {
+      padding: 4px 8px 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .master-item {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 9px;
+      border-radius: 8px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--sidebar-fg);
+      font: inherit;
+      text-align: left;
+      cursor: pointer;
+      transition: background 0.12s ease, border-color 0.12s ease;
+    }
+
+    .master-item:hover {
+      background: var(--sidebar-hover);
+    }
+
+    .master-item.active {
+      background: var(--sidebar-active);
+      border-color: var(--border-strong);
+    }
+
+    .master-item-body {
+      min-width: 0;
+      flex: 1;
+    }
+
+    .master-item-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .master-item-title {
+      font-size: 12.6px;
+      font-weight: 560;
+    }
+
+    .master-item-sub {
+      font-size: 11px;
+      color: var(--sidebar-muted);
+      margin-top: 1px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .search-wrap {
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+
+    .search-wrap svg {
+      position: absolute;
+      left: 8px;
+      color: var(--sidebar-muted);
+      pointer-events: none;
+    }
+
+    .search-input {
+      width: 100%;
+      height: 28px;
+      padding: 0 8px 0 26px;
+      border-radius: 7px;
+      border: 1px solid var(--sidebar-border);
+      background: var(--surface);
+      color: var(--text);
+      font: inherit;
+      font-size: 11.8px;
+      outline: none;
+    }
+
+    .search-input:focus {
+      border-color: var(--border-strong);
+    }
+
+    .sidebar-scroll {
+      flex: 1;
+      overflow-y: auto;
+      padding: 4px 8px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .section-group {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 4px 2px;
+      height: 22px;
+    }
+
+    .section-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11px;
+      font-weight: 550;
+      color: var(--sidebar-muted);
+      letter-spacing: 0.01em;
+    }
+
+    .section-count {
+      font-size: 10.5px;
+      color: var(--sidebar-muted);
+      opacity: 0.75;
+      font-variant-numeric: tabular-nums;
+      margin-left: 3px;
+    }
+
+    .thread-row {
+      width: 100%;
+      text-align: left;
+      padding: 6px 8px;
+      border-radius: 7px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--sidebar-fg);
+      font: inherit;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      transition: background 0.1s ease;
+    }
+
+    .thread-row:hover {
+      background: var(--sidebar-hover);
+    }
+
+    .thread-row.active {
+      background: var(--sidebar-active);
+      border-color: var(--border);
+    }
+
+    .thread-row-top {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+    }
+
+    .thread-row-title {
+      flex: 1;
+      min-width: 0;
+      font-size: 12.3px;
+      font-weight: 500;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .thread-row.active .thread-row-title {
+      font-weight: 560;
+    }
+
+    .thread-row-time {
+      font-size: 10.5px;
+      color: var(--sidebar-muted);
+      font-variant-numeric: tabular-nums;
+      flex-shrink: 0;
+    }
+
+    .thread-row-sub {
+      padding-left: 15px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 11px;
+      color: var(--sidebar-muted);
+    }
+
+    .thread-row-preview {
+      min-width: 0;
+      flex: 1;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .thread-diff-stat {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      display: inline-flex;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
+    .diff-add { color: var(--diff-add); }
+    .diff-del { color: var(--diff-del); }
+
+    /* Status indicators */
+    .dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--sidebar-muted);
+      flex-shrink: 0;
+    }
+    .dot.green { background: var(--success); }
+    .dot.amber { background: var(--warning); }
+    .dot.red { background: var(--error); }
+    .dot.blue { background: var(--accent); }
+
+    .spinner {
+      width: 11px;
+      height: 11px;
+      border-radius: 50%;
+      border: 1.6px solid var(--border-strong);
+      border-top-color: var(--accent);
+      animation: spin 0.75s linear infinite;
+      flex-shrink: 0;
+    }
+
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    .sidebar-footer {
+      height: 42px;
+      border-top: 1px solid var(--sidebar-border);
+      padding: 0 8px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
+    .footer-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 26px;
+      padding: 0 7px;
+      border-radius: 6px;
+      border: none;
+      background: transparent;
+      color: var(--sidebar-muted);
+      font: inherit;
+      font-size: 11.5px;
+      cursor: pointer;
+    }
+
+    .footer-pill:hover {
+      background: var(--sidebar-hover);
+      color: var(--text);
+    }
+
+    .footer-right {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+    }
+
+    /* ==================== Workspace & Optional Split ==================== */
+    .workspace {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      height: 100vh;
+      overflow: hidden;
+      background: var(--canvas);
+    }
+
+    .workspace.split {
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    }
+
+    .pane {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      min-width: 0;
+      overflow: hidden;
+      background: var(--canvas);
+    }
+
+    .pane.secondary {
+      border-left: 1px solid var(--border);
+    }
+
+    .pane.hidden { display: none; }
+
+    /* ==================== Top Toolbar (T3 Code 44px Chrome) ==================== */
+    .topbar {
+      height: 44px;
+      padding: 0 16px;
+      border-bottom: 1px solid var(--toolbar-border);
+      background: var(--toolbar);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+
+    .topbar-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .topbar-title {
+      font-size: 13px;
+      font-weight: 580;
+      letter-spacing: -0.01em;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .branch-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 7px;
+      border-radius: 6px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+
+    .topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
+    .tb-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 26px;
+      padding: 0 8px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-muted);
+      font: inherit;
+      font-size: 11.8px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.12s ease;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .workspace.split .topbar .branch-pill,
+    .workspace.split .topbar .hide-in-split {
+      display: none;
+    }
+
+    .workspace.split .composer-attached-left {
+      overflow: hidden;
+    }
+
+    .workspace.split .composer-attached-left .shimmer-text {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .tb-btn:hover {
+      background: var(--surface-subtle);
+      color: var(--text);
+    }
+
+    .tb-btn.active {
+      background: var(--surface-raised);
+      border-color: var(--border-strong);
+      color: var(--text);
+    }
+
+    /* ==================== Timeline Scroll & Reading Column ==================== */
+    .timeline-scroll {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 20px 22px 18px;
+    }
+
+    .timeline-col {
+      max-width: 780px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    /* User Message (T3 Code subtle rounded block, aligned right or full-width subtle card) */
+    .msg-user-wrap {
+      display: flex;
+      justify-content: flex-end;
+    }
+
+    .msg-user {
+      max-width: 82%;
+      padding: 9px 13px;
+      border-radius: 12px;
+      background: var(--message-surface);
+      border: 1px solid var(--border);
+      color: var(--text);
+      font-size: 13.2px;
+      line-height: 1.55;
+      white-space: pre-wrap;
+    }
+
+    /* Assistant Turn Container */
+    .turn-block {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .turn-header {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 11.5px;
+      color: var(--text-muted);
+    }
+
+    .turn-header strong {
+      color: var(--text-secondary);
+      font-weight: 560;
+    }
+
+    /* ==========================================================================
+       T3 Code Signature WorkLog: Thinking + Tool Calls + Command Output + Diffs
+       ========================================================================== */
+    .worklog-group {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .worklog-summary-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      align-self: flex-start;
+      padding: 2px 6px 2px 2px;
+      border: none;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--text-muted);
+      font: inherit;
+      font-size: 12px;
+      cursor: pointer;
+      transition: color 0.12s ease, background 0.12s ease;
+    }
+
+    .worklog-summary-btn:hover {
+      color: var(--text);
+      background: var(--surface-subtle);
+    }
+
+    .worklog-summary-btn .chevron {
+      transition: transform 0.14s ease;
+    }
+
+    .worklog-group.collapsed .worklog-summary-btn .chevron {
+      transform: rotate(-90deg);
+    }
+
+    .worklog-group.collapsed .worklog-entries {
+      display: none;
+    }
+
+    .worklog-entries {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      margin-top: 2px;
+    }
+
+    /* Individual 24px-tall WorkLog Row (T3 Code WorkLogLine) */
+    .wl-row {
+      display: flex;
+      flex-direction: column;
+      border-radius: 6px;
+    }
+
+    .wl-line {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-height: 26px;
+      padding: 2px 6px 2px 2px;
+      border-radius: 6px;
+      border: none;
+      background: transparent;
+      color: var(--text-muted);
+      font: inherit;
+      font-size: 12.2px;
+      text-align: left;
+      width: 100%;
+      cursor: pointer;
+      transition: background 0.1s ease, color 0.1s ease;
+    }
+
+    .wl-line:hover {
+      background: var(--surface-subtle);
+      color: var(--text-secondary);
+    }
+
+    .wl-icon {
+      width: 22px;
+      height: 22px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--icon-muted);
+      flex-shrink: 0;
+    }
+
+    .wl-icon.ok { color: var(--success); }
+    .wl-icon.err { color: var(--error); }
+    .wl-icon.accent { color: var(--accent); }
+
+    .wl-label {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .wl-verb {
+      color: var(--text-secondary);
+      font-weight: 500;
+    }
+
+    .wl-target {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--text-muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .wl-trailing {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 11px;
+      color: var(--text-muted);
+      flex-shrink: 0;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .wl-chevron {
+      opacity: 0.55;
+      transition: transform 0.14s ease, opacity 0.14s ease;
+    }
+
+    .wl-line:hover .wl-chevron { opacity: 1; }
+    .wl-row.open > .wl-line .wl-chevron { transform: rotate(90deg); }
+
+    /* WorkLogDetails (T3 Code ms-7 aligned collapsible detail surface) */
+    .wl-details {
+      display: none;
+      margin: 3px 0 6px 26px;
+    }
+
+    .wl-row.open > .wl-details {
+      display: block;
+    }
+
+    /* Thinking Trace Content (quiet italic/muted prose with vertical hairline rail) */
+    .thinking-body {
+      padding: 4px 0 4px 12px;
+      border-left: 1.5px solid var(--rail-line);
+      color: var(--text-muted);
+      font-size: 12.2px;
+      line-height: 1.62;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .thinking-body p { margin: 0; }
+
+    /* Live Shimmer text for actively running thinking/tool step */
+    .shimmer-text {
+      background: linear-gradient(90deg, var(--text-muted) 0%, var(--text) 45%, var(--text-muted) 90%);
+      background-size: 220% 100%;
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+      animation: shimmer 2.2s linear infinite;
+    }
+
+    @keyframes shimmer {
+      0% { background-position: 100% 0; }
+      100% { background-position: -100% 0; }
+    }
+
+    /* Tool Output Panel (Compact Terminal / Args / Diff) */
+    .tool-panel {
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: var(--code-bg);
+      overflow: hidden;
+      font-family: var(--font-mono);
+      font-size: 11.4px;
+      line-height: 1.52;
+    }
+
+    .tool-panel-head {
+      padding: 5px 10px;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    .tool-panel-code {
+      margin: 0;
+      padding: 9px 11px;
+      max-height: 220px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-all;
+      color: var(--text-secondary);
+    }
+
+    .diff-line {
+      display: block;
+      padding: 0 11px;
+      white-space: pre;
+    }
+    .diff-line.ctx { color: var(--text-muted); }
+    .diff-line.add { background: var(--diff-add-bg); color: var(--diff-add); }
+    .diff-line.del { background: var(--diff-del-bg); color: var(--diff-del); }
+    .diff-line.hunk { color: var(--accent); padding-top: 4px; padding-bottom: 2px; }
+
+    /* Nested Sub-Agent Delegation Card inside Master Timeline (T3 Code SubagentGroup) */
+    .subagent-card {
+      margin-top: 4px;
+      border-radius: 10px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      overflow: hidden;
+    }
+
+    .subagent-card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 11px;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface-raised);
+    }
+
+    .subagent-card-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .subagent-cat {
+      font-size: 10.5px;
+      padding: 1px 6px;
+      border-radius: 4px;
+      border: 1px solid var(--border-strong);
+      color: var(--text-muted);
+      background: var(--canvas);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .subagent-title {
+      font-size: 12.3px;
+      font-weight: 560;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .subagent-open-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 3px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border-strong);
+      background: var(--canvas);
+      color: var(--text-secondary);
+      font: inherit;
+      font-size: 11.2px;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .subagent-open-btn:hover {
+      border-color: var(--accent);
+      color: var(--text);
+    }
+
+    .subagent-card-body {
+      padding: 6px 10px 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    /* Assistant Prose (Clean document typography directly on canvas) */
+    .prose {
+      font-size: 13.4px;
+      line-height: 1.66;
+      color: var(--text);
+    }
+
+    .prose p { margin: 0 0 8px; }
+    .prose p:last-child { margin-bottom: 0; }
+    .prose ul { margin: 4px 0 8px 18px; padding: 0; }
+    .prose li { margin: 2px 0; }
+    .prose code {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+    }
+
+    /* External Channel Message Row (for MR Group & Auto-Reply Sessions) */
+    .channel-card {
+      padding: 10px 13px;
+      border-radius: 10px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .channel-card.skipped {
+      border-style: dashed;
+      background: transparent;
+    }
+
+    .channel-card-head {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 11.5px;
+      color: var(--text-muted);
+    }
+
+    .channel-card-head strong { color: var(--text); font-weight: 560; }
+
+    .channel-card-body {
+      font-size: 13px;
+      line-height: 1.58;
+      white-space: pre-wrap;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 1px 6px;
+      border-radius: 5px;
+      font-size: 10.8px;
+      font-weight: 500;
+      border: 1px solid var(--border-strong);
+      color: var(--text-secondary);
+      background: var(--surface);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .pill.green { color: var(--success); background: var(--success-surface); border-color: transparent; }
+    .pill.amber { color: var(--warning-fg); background: var(--warning-surface); border-color: transparent; }
+    .pill.red { color: var(--error-fg); background: var(--error-surface); border-color: transparent; }
+    .pill.blue { color: var(--accent); background: var(--accent-surface); border-color: transparent; }
+
+    /* ==========================================================================
+       T3 Code Composer Shell + Attached Live Strip Above Seam
+       ========================================================================== */
+    .composer-dock {
+      padding: 6px 22px 16px;
+      flex-shrink: 0;
+      background: var(--canvas);
+    }
+
+    .composer-container {
+      max-width: 780px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* Attached live status strip tucked directly onto top edge of composer */
+    .composer-attached-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 6px 12px 14px;
+      margin-bottom: -10px;
+      border-radius: 11px 11px 0 0;
+      border: 1px solid var(--border-strong);
+      border-bottom: none;
+      background: var(--surface-raised);
+      font-size: 11.6px;
+      color: var(--text-muted);
+    }
+
+    .composer-attached-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .composer-shell {
+      position: relative;
+      border-radius: 13px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      box-shadow: var(--shadow-composer);
+      transition: border-color 0.14s ease;
+    }
+
+    .composer-shell:focus-within {
+      border-color: var(--accent);
+    }
+
+    .composer-input {
+      width: 100%;
+      border: none;
+      background: transparent;
+      color: var(--text);
+      font: inherit;
+      font-size: 13.2px;
+      line-height: 1.5;
+      padding: 12px 14px 6px;
+      resize: none;
+      outline: none;
+      min-height: 48px;
+    }
+
+    .composer-input::placeholder { color: var(--text-muted); }
+
+    .composer-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 5px 9px 8px 10px;
+      flex-wrap: wrap;
+    }
+
+    .composer-controls {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .ctrl-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 24px;
+      padding: 0 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border-strong);
+      background: var(--canvas);
+      color: var(--text-secondary);
+      font: inherit;
+      font-size: 11.3px;
+      cursor: pointer;
+    }
+
+    .ctrl-chip:hover { color: var(--text); }
+    .ctrl-chip.active { border-color: var(--accent); color: var(--text); background: var(--accent-surface); }
+
+    .composer-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-left: auto;
+    }
+
+    .kbd {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--text-muted);
+    }
+
+    .btn-send {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      border: none;
+      background: var(--accent);
+      color: var(--accent-fg);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: background 0.12s ease;
+    }
+
+    .btn-send:hover { background: var(--accent-hover); }
+
+    .btn-stop {
+      height: 24px;
+      padding: 0 8px;
+      border-radius: 6px;
+      border: 1px solid rgba(251, 65, 74, 0.35);
+      background: var(--error-surface);
+      color: var(--error-fg);
+      font: inherit;
+      font-size: 11px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    /* ==================== Settings Modal Preview ==================== */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.56);
+      backdrop-filter: blur(4px);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      z-index: 100;
+      padding: 20px;
+    }
+
+    .modal-backdrop.hidden { display: none; }
+
+    .modal-sheet {
+      width: min(860px, 92vw);
+      height: min(620px, 84vh);
+      border-radius: 12px;
+      border: 1px solid var(--border-strong);
+      background: var(--canvas);
+      box-shadow: var(--shadow-popover);
+      display: grid;
+      grid-template-columns: 186px 1fr;
+      overflow: hidden;
+    }
+
+    .modal-nav {
+      background: var(--sidebar);
+      border-right: 1px solid var(--sidebar-border);
+      padding: 14px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .modal-nav-title {
+      font-size: 11px;
+      color: var(--sidebar-muted);
+      font-weight: 600;
+      padding: 2px 8px 10px;
+    }
+
+    .modal-nav-btn {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 30px;
+      padding: 0 9px;
+      border-radius: 6px;
+      border: none;
+      background: transparent;
+      color: var(--sidebar-muted);
+      font: inherit;
+      font-size: 12.2px;
+      cursor: pointer;
+    }
+
+    .modal-nav-btn.active {
+      background: var(--sidebar-active);
+      color: var(--text);
+      font-weight: 550;
+    }
+
+    .modal-main {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+
+    .modal-main-head {
+      height: 46px;
+      padding: 0 16px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .modal-main-body {
+      padding: 16px 18px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .setting-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+    }
+
+    .setting-title { font-size: 12.5px; font-weight: 550; }
+    .setting-desc { font-size: 11.2px; color: var(--text-muted); margin-top: 2px; }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- ==================== LEFT SIDEBAR ==================== -->
+    <aside class="sidebar">
+      <div class="sidebar-head">
+        <div class="brand">
+          <div class="brand-mark">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+          </div>
+          <div>
+            <div class="brand-name">Agent Workbench <span class="brand-user">· Alex</span></div>
+          </div>
+        </div>
+        <div class="head-actions">
+          <button class="icon-btn" id="btnThemeToggle" title="切换 Dark / Light（T3 Code 双主题）">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          </button>
+          <button class="icon-btn" title="新建子对话">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="sidebar-pinned">
+        <button class="master-item" id="navMaster" onclick="selectView('master')">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg>
+          <div class="master-item-body">
+            <div class="master-item-top">
+              <span class="master-item-title">主对话</span>
+              <span class="pill blue">调度中</span>
+            </div>
+            <div class="master-item-sub">2 个子 Agent 运行中 · 思考与工具实时同步</div>
+          </div>
+        </button>
+
+        <div class="search-wrap">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+          <input class="search-input" type="search" placeholder="筛选线程..." />
+        </div>
+      </div>
+
+      <div class="sidebar-scroll">
+        <!-- Category 1: MR 评审 -->
+        <section class="section-group">
+          <div class="section-head">
+            <span class="section-label">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><line x1="6" y1="9" x2="6" y2="21"/></svg>
+              MR 评审 <span class="section-count">1/3</span>
+            </span>
+          </div>
+
+          <button class="thread-row active" id="navMr495" onclick="selectView('mr495')">
+            <div class="thread-row-top">
+              <span class="spinner"></span>
+              <span class="thread-row-title">demo-server <span style="font-family:var(--font-mono);color:var(--sidebar-muted)">!495</span></span>
+              <span class="thread-row-time">刚刚</span>
+            </div>
+            <div class="thread-row-sub">
+              <span class="thread-row-preview">正在修复边界用例并重跑单测</span>
+              <span class="thread-diff-stat"><span class="diff-add">+28</span><span class="diff-del">-6</span></span>
+            </div>
+          </button>
+
+          <button class="thread-row" id="navMr491" onclick="selectView('mr495')">
+            <div class="thread-row-top">
+              <span class="dot green"></span>
+              <span class="thread-row-title">demo-server <span style="font-family:var(--font-mono);color:var(--sidebar-muted)">!491</span></span>
+              <span class="thread-row-time">4h</span>
+            </div>
+            <div class="thread-row-sub">
+              <span class="thread-row-preview">feat(eval): Agent L1/L2 回归门禁</span>
+              <span>已合并</span>
+            </div>
+          </button>
+
+          <button class="thread-row" id="navMr488" onclick="selectView('mr495')">
+            <div class="thread-row-top">
+              <span class="dot green"></span>
+              <span class="thread-row-title">demo-server <span style="font-family:var(--font-mono);color:var(--sidebar-muted)">!488</span></span>
+              <span class="thread-row-time">3d</span>
+            </div>
+            <div class="thread-row-sub">
+              <span class="thread-row-preview">fix(eval): 配置环境隔离与早停</span>
+              <span>已合并</span>
+            </div>
+          </button>
+        </section>
+
+        <!-- Category 2: 通用子任务 (Raised above Auto-Reply so parallel agents stay visible!) -->
+        <section class="section-group">
+          <div class="section-head">
+            <span class="section-label">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+              通用子任务 <span class="section-count">1/2</span>
+            </span>
+          </div>
+
+          <button class="thread-row" id="navTask1" onclick="selectView('task1')">
+            <div class="thread-row-top">
+              <span class="spinner"></span>
+              <span class="thread-row-title">排查 Staging 500 报错</span>
+              <span class="thread-row-time">1m</span>
+            </div>
+            <div class="thread-row-sub">
+              <span class="thread-row-preview">Ran kubectl logs -l app=demo-server ...</span>
+              <span>3 步</span>
+            </div>
+          </button>
+
+          <button class="thread-row" id="navTask2" onclick="selectView('task1')">
+            <div class="thread-row-top">
+              <span class="dot green"></span>
+              <span class="thread-row-title">整理最近 5 次发布变更摘要</span>
+              <span class="thread-row-time">28m</span>
+            </div>
+            <div class="thread-row-sub">
+              <span class="thread-row-preview">已完成 · 4 次工具调用</span>
+              <span>完成</span>
+            </div>
+          </button>
+        </section>
+
+        <!-- Category 3: 自动回复 (Filtered clean real sessions, noise excluded to Audit) -->
+        <section class="section-group">
+          <div class="section-head">
+            <span class="section-label">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+              自动回复 <span class="section-count">3</span>
+            </span>
+          </div>
+
+          <button class="thread-row" id="navAr1" onclick="selectView('ar1')">
+            <div class="thread-row-top">
+              <span class="dot green"></span>
+              <span class="thread-row-title">Taylor</span>
+              <span class="thread-row-time">18m</span>
+            </div>
+            <div class="thread-row-sub">
+              <span class="thread-row-preview">单选/多选走结构化卡片还是纯文本？</span>
+              <span>已回</span>
+            </div>
+          </button>
+
+          <button class="thread-row" id="navAr2" onclick="selectView('ar1')">
+            <div class="thread-row-top">
+              <span class="dot amber"></span>
+              <span class="thread-row-title">核心功能测试群</span>
+              <span class="thread-row-time">42m</span>
+            </div>
+            <div class="thread-row-sub">
+              <span class="thread-row-preview">本人发言冷却中（剩 3m）</span>
+              <span>群</span>
+            </div>
+          </button>
+
+          <button class="thread-row" id="navAr3" onclick="selectView('ar1')">
+            <div class="thread-row-top">
+              <span class="dot"></span>
+              <span class="thread-row-title">Jordan</span>
+              <span class="thread-row-time">2h</span>
+            </div>
+            <div class="thread-row-sub">
+              <span class="thread-row-preview">!491 那两条规范建议我点解决了</span>
+              <span>私</span>
+            </div>
+          </button>
+        </section>
+      </div>
+
+      <!-- Bottom-Left Footer -->
+      <div class="sidebar-footer">
+        <button class="footer-pill" onclick="openSettings('monitor')">
+          <span class="dot green"></span>
+          <span>在线 · 管道正常</span>
+        </button>
+        <div class="footer-right">
+          <button class="icon-btn" title="暂停自动回复">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
+          </button>
+          <button class="footer-pill" onclick="openSettings('config')">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            <span>设置</span>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- ==================== RIGHT WORKSPACE ==================== -->
+    <main class="workspace" id="workspace">
+      <div class="pane" id="primaryPane"></div>
+      <div class="pane secondary hidden" id="secondaryPane"></div>
+    </main>
+  </div>
+
+  <!-- Settings Modal -->
+  <div class="modal-backdrop hidden" id="settingsModal" onclick="if(event.target===this) closeSettings()">
+    <div class="modal-sheet">
+      <div class="modal-nav">
+        <div class="modal-nav-title">设置</div>
+        <button class="modal-nav-btn active" id="stNavConfig" onclick="openSettings('config')"><span>规则与配置</span></button>
+        <button class="modal-nav-btn" id="stNavMonitor" onclick="openSettings('monitor')"><span>运行监控与日志</span></button>
+        <button class="modal-nav-btn" id="stNavAudit" onclick="openSettings('audit')"><span>全量原始审计</span><span style="font-size:10.5px">200</span></button>
+      </div>
+      <div class="modal-main">
+        <div class="modal-main-head">
+          <strong id="settingsTitle" style="font-size:13.5px">规则与配置</strong>
+          <button class="icon-btn" onclick="closeSettings()">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+        <div class="modal-main-body">
+          <div class="setting-row">
+            <div>
+              <div class="setting-title">默认展开思考过程与工具调用明细</div>
+              <div class="setting-desc">开启后每个子 Agent 回合完成后保持思考链与工具输出展开（T3 Code 调试偏好）</div>
+            </div>
+            <input type="checkbox" checked style="accent-color:var(--accent);width:15px;height:15px;" />
+          </div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-title">侧边栏「自动回复」自动隐藏噪音群</div>
+              <div class="setting-desc">仅展示已回复、暂停、本人冷却保护或私聊会话；未 @ 群与服务号归档到「全量原始审计」</div>
+            </div>
+            <input type="checkbox" checked style="accent-color:var(--accent);width:15px;height:15px;" />
+          </div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-title">外观主题</div>
+              <div class="setting-desc">支持 T3 Code Dark（OLED 纯黑侧栏 + 曜石画布）与 T3 Code Light（纸白极简）一键切换</div>
+            </div>
+            <button class="ctrl-chip" onclick="toggleTheme()">切换 Dark / Light</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const ICON = {
+      chevron: '<svg class="wl-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>',
+      chevronDown: '<svg class="chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>',
+      brain: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 2A2.5 2.5 0 0 1 12 4.5v15a2.5 2.5 0 0 1-4.96.44 2.5 2.5 0 0 1-2.96-3.08 3 3 0 0 1-.34-5.58 2.5 2.5 0 0 1 1.32-4.24 2.5 2.5 0 0 1 4.44-2.04"/><path d="M14.5 2A2.5 2.5 0 0 0 12 4.5v15a2.5 2.5 0 0 0 4.96.44 2.5 2.5 0 0 0 2.96-3.08 3 3 0 0 0 .34-5.58 2.5 2.5 0 0 0-1.32-4.24 2.5 2.5 0 0 0-4.44-2.04"/></svg>',
+      terminal: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>',
+      file: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>',
+      edit: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>',
+      search: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>',
+      check: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>',
+      split: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="12" y1="3" x2="12" y2="21"/></svg>',
+      send: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>',
+      branch: '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>',
+      stop: '<svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>',
+      close: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>',
+    };
+
+    let currentView = "mr495";
+    let splitMode = false;
+    let expandAllTraces = true;
+
+    function toggleWorkRow(el) {
+      el.closest(".wl-row").classList.toggle("open");
+    }
+
+    function toggleWorkGroup(el) {
+      el.closest(".worklog-group").classList.toggle("collapsed");
+    }
+
+    function renderMr495Html(isSecondary = false) {
+      const openCls = expandAllTraces ? "open" : "";
+      return `
+        <header class="topbar">
+          <div class="topbar-left">
+            <span class="spinner"></span>
+            <span class="topbar-title">demo-server !495</span>
+            <span class="branch-pill">${ICON.branch} fix/harness-retry-guard → main</span>
+            <span class="pill blue">修复中 · R2</span>
+          </div>
+          <div class="topbar-actions">
+            <button class="tb-btn ${expandAllTraces ? "active" : ""}" onclick="toggleExpandTraces()">展开思考/工具</button>
+            <button class="tb-btn hide-in-split">暂停</button>
+            <button class="tb-btn hide-in-split">复查</button>
+            ${isSecondary
+              ? `<button class="icon-btn" onclick="toggleSplit(false)">${ICON.close}</button>`
+              : `<button class="tb-btn ${splitMode ? "active" : ""}" onclick="toggleSplit()">${ICON.split} 分屏</button>`}
+          </div>
+        </header>
+
+        <div class="timeline-scroll">
+          <div class="timeline-col">
+            <!-- Incoming Reviewer Callback -->
+            <div class="channel-card">
+              <div class="channel-card-head">
+                <strong>Sam</strong>
+                <span class="pill">评审回调</span>
+                <span style="margin-left:auto;font-variant-numeric:tabular-nums">16:21:14</span>
+              </div>
+              <div class="channel-card-body">看到 1 个真实阻塞项：<code>apps/server/src/harness/retry-guard.ts</code> 第 84 行在 Redis TTL 过期后直接放行了并发重试，会导致同一个 runId 重复入队。请补充原子锁或幂等状态校验并补回归单测。</div>
+            </div>
+
+            <!-- Sub-Agent Turn 1 (Completed with full Thinking + Tool Calls + Diff) -->
+            <div class="turn-block">
+              <div class="turn-header">
+                <strong>MR Review 子 Agent</strong>
+                <span>gemini-2.5-pro</span>
+                <span>·</span>
+                <span>16:21:38</span>
+              </div>
+
+              <div class="worklog-group">
+                <button class="worklog-summary-btn" onclick="toggleWorkGroup(this)">
+                  ${ICON.chevronDown}
+                  <span>已思考并执行 4 步 · 耗时 24.1s</span>
+                </button>
+                <div class="worklog-entries">
+                  <!-- Thinking Block -->
+                  <div class="wl-row ${openCls}">
+                    <button class="wl-line" onclick="toggleWorkRow(this)">
+                      <span class="wl-icon">${ICON.brain}</span>
+                      <span class="wl-label"><span class="wl-verb">思考过程</span><span class="wl-target">核查 retry-guard.ts 并发窗口与既有幂等键实现...</span></span>
+                      <span class="wl-trailing"><span>3.8s</span>${ICON.chevron}</span>
+                    </button>
+                    <div class="wl-details">
+                      <div class="thinking-body">
+                        <p>1. Sam 指出的问题属实：当前 <code>acquireRetryLock</code> 仅依赖 <code>SET NX EX 60</code>，一旦上游执行耗时超过 60s 锁自动释放，同 runId 的重试回调会并发进入。</p>
+                        <p>2. 先检查仓库里是否已有统一的 <code>run_attempt_state</code> 状态机或 DB 唯一约束，避免再引入第二套锁机制。</p>
+                        <p>3. 确认 <code>retry-guard.ts</code> 全部调用方后，改用 DB 状态条件更新（<code>WHERE status = 'FAILED'</code>）+ 补写并发竞态单测。</p>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- Tool Call 1: Read file -->
+                  <div class="wl-row">
+                    <button class="wl-line" onclick="toggleWorkRow(this)">
+                      <span class="wl-icon ok">${ICON.file}</span>
+                      <span class="wl-label"><span class="wl-verb">Read</span><span class="wl-target">apps/server/src/harness/retry-guard.ts (L60-L120)</span></span>
+                      <span class="wl-trailing"><span>42ms</span>${ICON.chevron}</span>
+                    </button>
+                    <div class="wl-details">
+                      <div class="tool-panel">
+                        <div class="tool-panel-head"><span>read_file</span><span>61 lines</span></div>
+                        <pre class="tool-panel-code">79: export async function claimRetrySlot(runId: string, redis: RedisClient) {
+80:   const key = \`harness:retry:\${runId}\`;
+81:   const ok = await redis.set(key, "1", "EX", 60, "NX");
+82:   if (!ok) return { claimed: false, reason: "locked" };
+83:   return { claimed: true };
+84: }</pre>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- Tool Call 2: Edit file with Diff -->
+                  <div class="wl-row ${openCls}">
+                    <button class="wl-line" onclick="toggleWorkRow(this)">
+                      <span class="wl-icon ok">${ICON.edit}</span>
+                      <span class="wl-label"><span class="wl-verb">Edited</span><span class="wl-target">apps/server/src/harness/retry-guard.ts</span></span>
+                      <span class="wl-trailing"><span class="thread-diff-stat"><span class="diff-add">+14</span><span class="diff-del">-4</span></span><span>118ms</span>${ICON.chevron}</span>
+                    </button>
+                    <div class="wl-details">
+                      <div class="tool-panel">
+                        <div class="tool-panel-head"><span>edit_file · diff</span><span class="thread-diff-stat"><span class="diff-add">+14</span><span class="diff-del">-4</span></span></div>
+                        <div style="padding:4px 0;">
+                          <span class="diff-line hunk">@@ -79,6 +79,16 @@ export async function claimRetrySlot(</span>
+                          <span class="diff-line del">-  const ok = await redis.set(key, "1", "EX", 60, "NX");</span>
+                          <span class="diff-line del">-  if (!ok) return { claimed: false, reason: "locked" };</span>
+                          <span class="diff-line add">+  // 复用持久化状态机原子 CAS，消除 Redis TTL 过期导致的重复入队窗口</span>
+                          <span class="diff-line add">+  const transitioned = await repo.transitionStatusAtomically(runId, {</span>
+                          <span class="diff-line add">+    from: ["FAILED", "RETRY_WAIT"],</span>
+                          <span class="diff-line add">+    to: "QUEUED",</span>
+                          <span class="diff-line add">+    attemptToken,</span>
+                          <span class="diff-line add">+  });</span>
+                          <span class="diff-line add">+  if (!transitioned) return { claimed: false, reason: "state_conflict" };</span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- Tool Call 3: Run command stdout -->
+                  <div class="wl-row ${openCls}">
+                    <button class="wl-line" onclick="toggleWorkRow(this)">
+                      <span class="wl-icon ok">${ICON.terminal}</span>
+                      <span class="wl-label"><span class="wl-verb">Ran</span><span class="wl-target">pnpm --filter @acme/server test retry-guard.spec.ts</span></span>
+                      <span class="wl-trailing"><span class="pill green">exit 0</span><span>4.6s</span>${ICON.chevron}</span>
+                    </button>
+                    <div class="wl-details">
+                      <div class="tool-panel">
+                        <div class="tool-panel-head"><span>run_command · exit 0</span><span>4.6s</span></div>
+                        <pre class="tool-panel-code">✓ retry-guard: rejects concurrent retry after Redis TTL expiry via DB CAS (18ms)
+✓ retry-guard: preserves normal retry transition from FAILED -> QUEUED (6ms)
+✓ retry-guard: ignores duplicate callback on RUNNING state (4ms)
+
+Test Files  1 passed (1)
+     Tests  3 passed (3)</pre>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="prose">
+                <p>已修复 <code>retry-guard.ts</code> 的 TTL 竞态缺陷，改为复用持久化状态机的原子 CAS 转换，并补充了 TTL 过期并发重试的回归单测（3/3 通过）。</p>
+              </div>
+            </div>
+
+            <!-- Live Streaming Turn 2 (Active Thinking + Running Tool) -->
+            <div class="turn-block">
+              <div class="turn-header">
+                <span class="spinner"></span>
+                <strong>MR Review 子 Agent</strong>
+                <span class="shimmer-text">正在推送修复并回复评审群...</span>
+              </div>
+              <div class="worklog-group">
+                <div class="worklog-entries">
+                  <div class="wl-row open">
+                    <button class="wl-line" onclick="toggleWorkRow(this)">
+                      <span class="wl-icon accent">${ICON.brain}</span>
+                      <span class="wl-label"><span class="wl-verb shimmer-text">实时思考</span><span class="wl-target">自审本次 diff 确认无未提交脏文件，准备 git push 并 @Sam 复审</span></span>
+                      <span class="wl-trailing"><span>1.2s</span>${ICON.chevron}</span>
+                    </button>
+                    <div class="wl-details">
+                      <div class="thinking-body">
+                        <p>已核对全部 2 处调用方及回归单测通过；接下来执行 <code>git push origin HEAD:fix/harness-retry-guard</code> 并调用 <code>gh pr checks</code> 确认流水线触发。</p>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="wl-row open">
+                    <button class="wl-line" onclick="toggleWorkRow(this)">
+                      <span class="wl-icon"><span class="spinner"></span></span>
+                      <span class="wl-label"><span class="wl-verb">Running</span><span class="wl-target">git push origin HEAD:fix/harness-retry-guard</span></span>
+                      <span class="wl-trailing"><span>2.1s</span>${ICON.chevron}</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- T3 Code Composer with Attached Live Banner -->
+        <div class="composer-dock">
+          <div class="composer-container">
+            <div class="composer-attached-bar">
+              <div class="composer-attached-left">
+                <span class="spinner"></span>
+                <span class="shimmer-text">Running git push origin HEAD:fix/harness-retry-guard</span>
+                <span style="font-family:var(--font-mono)">2.1s</span>
+              </div>
+              <button class="btn-stop">${ICON.stop} 中止本轮</button>
+            </div>
+            <div class="composer-shell">
+              <textarea class="composer-input" rows="2" placeholder="向我方 Review 进程补充指令，或切换到「发评审群」直接发言..."></textarea>
+              <div class="composer-footer">
+                <div class="composer-controls">
+                  <button class="ctrl-chip active">Review 进程</button>
+                  <button class="ctrl-chip">发评审群</button>
+                  <button class="ctrl-chip">gemini-2.5-pro</button>
+                </div>
+                <div class="composer-right">
+                  <span class="kbd">⌘↵</span>
+                  <button class="btn-send" title="发送">${ICON.send}</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>`;
+    }
+
+    function renderMasterHtml() {
+      return `
+        <header class="topbar">
+          <div class="topbar-left">
+            <span class="topbar-title">主对话</span>
+            <span class="branch-pill">gemini-2.5-pro</span>
+            <span class="pill green">2 子对话并行中</span>
+          </div>
+          <div class="topbar-actions">
+            <button class="tb-btn ${splitMode ? "active" : ""}" onclick="toggleSplit()">${ICON.split} ${splitMode ? "退出分屏" : "分屏"}</button>
+            <button class="tb-btn">新上下文</button>
+          </div>
+        </header>
+
+        <div class="timeline-scroll">
+          <div class="timeline-col">
+            <div class="msg-user-wrap">
+              <div class="msg-user">帮我盯紧 !495 的修复进度，顺便派一个子任务查一下今天 Staging 有没有新的 500 报错</div>
+            </div>
+
+            <div class="turn-block">
+              <div class="turn-header">
+                <strong>主对话</strong>
+                <span>16:22:05</span>
+                <span>·</span>
+                <span>2.4s</span>
+              </div>
+
+              <!-- Master Thinking + Orchestration Tool Calls -->
+              <div class="worklog-group">
+                <button class="worklog-summary-btn" onclick="toggleWorkGroup(this)">
+                  ${ICON.chevronDown}
+                  <span>已思考并调度 2 项子对话动作 · 2.4s</span>
+                </button>
+                <div class="worklog-entries">
+                  <div class="wl-row open">
+                    <button class="wl-line" onclick="toggleWorkRow(this)">
+                      <span class="wl-icon">${ICON.brain}</span>
+                      <span class="wl-label"><span class="wl-verb">思考过程</span><span class="wl-target">检查 !495 状态并派生独立子任务查询 Staging 日志，避免阻塞主对话</span></span>
+                      <span class="wl-trailing"><span>1.1s</span>${ICON.chevron}</span>
+                    </button>
+                    <div class="wl-details">
+                      <div class="thinking-body">
+                        <p>当前 <code>mr_demo_495</code> 已在 R2 修复中，无需重复干预；Staging 日志排查适合通过 <code>subtask_create</code> 派生独立并行子任务执行，完成后自动回传结论卡片。</p>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="prose">
+                <p>已为你同步跟踪 <code>demo-server !495</code> 的修复进程，并派生了独立的通用子任务排查今日 Staging 500 报错：</p>
+              </div>
+
+              <!-- Embedded Live Sub-Agent Card #1 (MR Review) -->
+              <div class="subagent-card">
+                <div class="subagent-card-head">
+                  <div class="subagent-card-left">
+                    <span class="spinner"></span>
+                    <span class="subagent-cat">MR 评审</span>
+                    <span class="subagent-title">demo-server !495 · 修复 retry-guard 竞态</span>
+                  </div>
+                  <button class="subagent-open-btn" onclick="openSub('mr495')">查看完整过程 →</button>
+                </div>
+                <div class="subagent-card-body">
+                  <div class="wl-row">
+                    <div class="wl-line" style="cursor:default">
+                      <span class="wl-icon ok">${ICON.check}</span>
+                      <span class="wl-label"><span class="wl-verb">Edited</span><span class="wl-target">retry-guard.ts (+14 -4) · 单测 3/3 通过</span></span>
+                    </div>
+                  </div>
+                  <div class="wl-row">
+                    <div class="wl-line" style="cursor:default">
+                      <span class="wl-icon"><span class="spinner"></span></span>
+                      <span class="wl-label"><span class="wl-verb shimmer-text">Running</span><span class="wl-target">git push origin HEAD:fix/harness-retry-guard</span></span>
+                      <span class="wl-trailing"><span>2.1s</span></span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Embedded Live Sub-Agent Card #2 (Generic Sub-Task) -->
+              <div class="subagent-card">
+                <div class="subagent-card-head">
+                  <div class="subagent-card-left">
+                    <span class="spinner"></span>
+                    <span class="subagent-cat">通用子任务</span>
+                    <span class="subagent-title">排查 Staging 500 报错</span>
+                  </div>
+                  <button class="subagent-open-btn" onclick="openSub('task1')">查看完整过程 →</button>
+                </div>
+                <div class="subagent-card-body">
+                  <div class="wl-row">
+                    <div class="wl-line" style="cursor:default">
+                      <span class="wl-icon accent">${ICON.brain}</span>
+                      <span class="wl-label"><span class="wl-verb">思考</span><span class="wl-target">按 app=demo-server namespace=staging 检索 level=ERROR</span></span>
+                    </div>
+                  </div>
+                  <div class="wl-row">
+                    <div class="wl-line" style="cursor:default">
+                      <span class="wl-icon"><span class="spinner"></span></span>
+                      <span class="wl-label"><span class="wl-verb shimmer-text">Running</span><span class="wl-target">kubectl logs -n staging -l app=demo-server --since=24h | grep ERROR</span></span>
+                      <span class="wl-trailing"><span>1.4s</span></span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="composer-dock">
+          <div class="composer-container">
+            <div class="composer-shell">
+              <textarea class="composer-input" rows="2" placeholder="给主对话发指令：查进展、派发子任务、代发通道消息或调整规则..."></textarea>
+              <div class="composer-footer">
+                <div class="composer-controls">
+                  <button class="ctrl-chip">gemini-2.5-pro</button>
+                  <button class="ctrl-chip">运行中打断</button>
+                </div>
+                <div class="composer-right">
+                  <span class="kbd">⌘↵</span>
+                  <button class="btn-send">${ICON.send}</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>`;
+    }
+
+    function renderTask1Html(isSecondary = false) {
+      return `
+        <header class="topbar">
+          <div class="topbar-left">
+            <span class="spinner"></span>
+            <span class="topbar-title">排查 Staging 500 报错</span>
+            <span class="branch-pill">通用子任务</span>
+          </div>
+          <div class="topbar-actions">
+            <button class="tb-btn">归档</button>
+            ${isSecondary
+              ? `<button class="icon-btn" onclick="toggleSplit(false)">${ICON.close}</button>`
+              : `<button class="tb-btn ${splitMode ? "active" : ""}" onclick="toggleSplit()">${ICON.split} 分屏</button>`}
+          </div>
+        </header>
+        <div class="timeline-scroll">
+          <div class="timeline-col">
+            <div class="msg-user-wrap"><div class="msg-user">查一下今天 Staging 环境 demo-server 有没有新的 500 报错，按接口归类并给出根因</div></div>
+            <div class="turn-block">
+              <div class="turn-header"><span class="spinner"></span><strong>子任务 Agent</strong><span class="shimmer-text">执行中 · 3 步</span></div>
+              <div class="worklog-group">
+                <div class="worklog-entries">
+                  <div class="wl-row open">
+                    <button class="wl-line" onclick="toggleWorkRow(this)">
+                      <span class="wl-icon">${ICON.brain}</span>
+                      <span class="wl-label"><span class="wl-verb">思考过程</span><span class="wl-target">先确认 Staging 环境今日日志采集正常，再按 level=ERROR 聚合</span></span>
+                      <span class="wl-trailing"><span>1.5s</span>${ICON.chevron}</span>
+                    </button>
+                    <div class="wl-details"><div class="thinking-body"><p>遵循项目日志排查约定：service 使用 <code>demo-server</code>，namespace 使用 <code>staging</code>，固定今日起止时区窗口后分页汇总。</p></div></div>
+                  </div>
+                  <div class="wl-row open">
+                    <button class="wl-line" onclick="toggleWorkRow(this)">
+                      <span class="wl-icon ok">${ICON.terminal}</span>
+                      <span class="wl-label"><span class="wl-verb">Ran</span><span class="wl-target">kubectl logs -n staging -l app=demo-server --since=24h | grep ERROR</span></span>
+                      <span class="wl-trailing"><span class="pill green">2 hits</span><span>1.8s</span>${ICON.chevron}</span>
+                    </button>
+                    <div class="wl-details">
+                      <div class="tool-panel">
+                        <div class="tool-panel-head"><span>stdout · JSON</span><span>2 条匹配</span></div>
+                        <pre class="tool-panel-code">total: 2, hasMore: false
+[14:12:08] ERROR runId=8f2a... ECONNRESET calling worker-api /v1/pod/exec (retried & succeeded)
+[15:03:41] ERROR runId=c19b... Sandbox heartbeat timeout 30000ms (auto-recovered)</pre>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div class="prose"><p>今日 Staging 共检出 <strong>2 条</strong> ERROR，均非 500 服务端崩溃，而是瞬时连接抖动并已自动重试恢复。</p></div>
+            </div>
+          </div>
+        </div>
+        <div class="composer-dock">
+          <div class="composer-container">
+            <div class="composer-shell">
+              <textarea class="composer-input" rows="2" placeholder="继续向该子任务追问，例如：拉取 runId=8f2a 的完整链路日志..."></textarea>
+              <div class="composer-footer">
+                <div class="composer-controls"><button class="ctrl-chip">gemini-2.5-pro</button></div>
+                <div class="composer-right"><span class="kbd">⌘↵</span><button class="btn-send">${ICON.send}</button></div>
+              </div>
+            </div>
+          </div>
+        </div>`;
+    }
+
+    function renderAr1Html(isSecondary = false) {
+      return `
+        <header class="topbar">
+          <div class="topbar-left">
+            <span class="dot green"></span>
+            <span class="topbar-title">Taylor</span>
+            <span class="branch-pill">dm_demo_1001</span>
+            <span class="pill green">可自动响应</span>
+          </div>
+          <div class="topbar-actions">
+            <button class="tb-btn">线程 (1)</button>
+            ${isSecondary
+              ? `<button class="icon-btn" onclick="toggleSplit(false)">${ICON.close}</button>`
+              : `<button class="tb-btn ${splitMode ? "active" : ""}" onclick="toggleSplit()">${ICON.split} 分屏</button>`}
+          </div>
+        </header>
+        <div class="timeline-scroll">
+          <div class="timeline-col">
+            <div class="channel-card">
+              <div class="channel-card-head"><strong>Taylor</strong><span class="pill green">私聊命中</span><span style="margin-left:auto">14:43:20</span></div>
+              <div class="channel-card-body">目前交互组件有区分单选/多选走结构化卡片还是纯文本回复吗？我看最近改版交互有点不一致</div>
+            </div>
+
+            <div class="turn-block">
+              <div class="turn-header"><strong>自动回复子 Agent</strong><span>复用线程</span><span>·</span><span>14:43:34</span></div>
+              <div class="worklog-group">
+                <button class="worklog-summary-btn" onclick="toggleWorkGroup(this)">
+                  ${ICON.chevronDown}
+                  <span>已思考并查阅 2 个源码文件 · 13.8s</span>
+                </button>
+                <div class="worklog-entries">
+                  <div class="wl-row open">
+                    <button class="wl-line" onclick="toggleWorkRow(this)">
+                      <span class="wl-icon">${ICON.brain}</span>
+                      <span class="wl-label"><span class="wl-verb">思考过程</span><span class="wl-target">核查 ask_user / 交互卡片渲染分支，以纯文本格式回复外部会话</span></span>
+                      <span class="wl-trailing"><span>2.1s</span>${ICON.chevron}</span>
+                    </button>
+                    <div class="wl-details"><div class="thinking-body"><p>先检索 <code>packages/chat-ui</code> 中 <code>single_choice</code> / <code>multi_choice</code> 的渲染组件，确认后端 schema 与前端渲染路径后再给准确答复。</p></div></div>
+                  </div>
+                  <div class="wl-row">
+                    <button class="wl-line" onclick="toggleWorkRow(this)">
+                      <span class="wl-icon ok">${ICON.search}</span>
+                      <span class="wl-label"><span class="wl-verb">Searched</span><span class="wl-target">single_choice in packages/chat-ui</span></span>
+                      <span class="wl-trailing"><span>6 matches</span>${ICON.chevron}</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <div class="channel-card" style="background:var(--surface-raised)">
+                <div class="channel-card-head"><span class="dot green"></span><strong>已发送至外部通道（纯文本）</strong><span style="margin-left:auto">14:43:34</span></div>
+                <div class="channel-card-body">目前有明确区分：
+1. 普通澄清提问（单选/多选/文本输入）走内置 ask_user 结构化卡片组件，前端直接渲染选项按钮；
+2. 复杂自定义面板（表格/表单/预览交互）才走扩展协议渲染。</div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="composer-dock">
+          <div class="composer-container">
+            <div class="composer-shell">
+              <textarea class="composer-input" rows="2" placeholder="直接给 Taylor 发送纯文本消息，或切换为「Agent 起草并发送」..."></textarea>
+              <div class="composer-footer">
+                <div class="composer-controls">
+                  <button class="ctrl-chip active">直发通道（纯文本）</button>
+                  <button class="ctrl-chip">Agent 起草并发送</button>
+                </div>
+                <div class="composer-right"><span class="kbd">⌘↵</span><button class="btn-send">${ICON.send}</button></div>
+              </div>
+            </div>
+          </div>
+        </div>`;
+    }
+
+    function renderSubHtml(view, isSecondary) {
+      if (view === "task1") return renderTask1Html(isSecondary);
+      if (view === "ar1") return renderAr1Html(isSecondary);
+      return renderMr495Html(isSecondary);
+    }
+
+    function render() {
+      document.querySelectorAll(".thread-row, .master-item").forEach((el) => el.classList.remove("active"));
+      if (currentView === "master") document.getElementById("navMaster").classList.add("active");
+      else if (currentView === "mr495") document.getElementById("navMr495").classList.add("active");
+      else if (currentView === "task1") document.getElementById("navTask1").classList.add("active");
+      else if (currentView === "ar1") document.getElementById("navAr1").classList.add("active");
+
+      const ws = document.getElementById("workspace");
+      const primary = document.getElementById("primaryPane");
+      const secondary = document.getElementById("secondaryPane");
+
+      if (splitMode) {
+        ws.classList.add("split");
+        secondary.classList.remove("hidden");
+        primary.innerHTML = renderMasterHtml();
+        secondary.innerHTML = renderSubHtml(currentView === "master" ? "mr495" : currentView, true);
+      } else {
+        ws.classList.remove("split");
+        secondary.classList.add("hidden");
+        primary.innerHTML = currentView === "master" ? renderMasterHtml() : renderSubHtml(currentView, false);
+      }
+    }
+
+    function selectView(view) {
+      currentView = view;
+      render();
+    }
+
+    function openSub(view) {
+      currentView = view;
+      render();
+    }
+
+    function toggleSplit(force) {
+      splitMode = typeof force === "boolean" ? force : !splitMode;
+      render();
+    }
+
+    function toggleExpandTraces() {
+      expandAllTraces = !expandAllTraces;
+      render();
+    }
+
+    function toggleTheme() {
+      document.documentElement.classList.toggle("dark");
+    }
+
+    function openSettings(tab) {
+      document.getElementById("settingsModal").classList.remove("hidden");
+      document.querySelectorAll(".modal-nav-btn").forEach((b) => b.classList.remove("active"));
+      const map = { config: ["stNavConfig", "规则与配置"], monitor: ["stNavMonitor", "运行监控与日志"], audit: ["stNavAudit", "全量原始审计"] };
+      const [id, title] = map[tab] || map.config;
+      document.getElementById(id).classList.add("active");
+      document.getElementById("settingsTitle").textContent = title;
+    }
+
+    function closeSettings() {
+      document.getElementById("settingsModal").classList.add("hidden");
+    }
+
+    document.getElementById("btnThemeToggle").addEventListener("click", toggleTheme);
+    render();
+  </script>
+</body>
+</html>

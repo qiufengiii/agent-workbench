@@ -1,0 +1,279 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+MODE="release"
+OUT_BUNDLE=""
+INSTALL_DIR=""
+DATA_DIR=""
+ADMIN_PORT=""
+NO_INSTALL="0"
+
+usage() {
+  cat <<'EOF'
+Usage: bash macos/build.sh [options]
+
+Options:
+  --mode <release|dev>   Build mode (default: release)
+  --out <path>           Explicit output .app bundle path
+  --install-dir <dir>    Directory to install the .app bundle into
+  --data-dir <dir>       Runtime data directory (config.json + state/)
+  --port <port>          Default admin HTTP port (release: 18765, dev: 18766)
+  --no-install           For release mode, write to dist/release/ instead of ~/Applications
+  -h, --help             Show this help
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --mode)
+      MODE="$(echo "${2:-}" | tr '[:upper:]' '[:lower:]')"
+      shift 2
+      ;;
+    --dev)
+      MODE="dev"
+      shift
+      ;;
+    --release)
+      MODE="release"
+      shift
+      ;;
+    --out)
+      OUT_BUNDLE="${2:-}"
+      shift 2
+      ;;
+    --install-dir)
+      INSTALL_DIR="${2:-}"
+      shift 2
+      ;;
+    --data-dir)
+      DATA_DIR="${2:-}"
+      shift 2
+      ;;
+    --port)
+      ADMIN_PORT="${2:-}"
+      shift 2
+      ;;
+    --no-install)
+      NO_INSTALL="1"
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "[build] unknown argument: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [[ "$MODE" != "release" && "$MODE" != "dev" ]]; then
+  echo "[build] invalid --mode '$MODE' (expected 'release' or 'dev')" >&2
+  exit 1
+fi
+
+NODE_BIN="$(command -v node)"
+AGY_DIR="$(dirname "$(command -v agy 2>/dev/null || echo "$HOME/.local/bin/agy")")"
+NODE_DIR="$(dirname "$NODE_BIN")"
+ENV_PATH="${NODE_DIR}:${AGY_DIR}:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+PKG_VERSION="$("$NODE_BIN" -e 'const fs=require("fs"); try { console.log(JSON.parse(fs.readFileSync(process.argv[1],"utf8")).version || "0.1.0"); } catch { console.log("0.1.0"); }' "$ROOT_DIR/package.json")"
+BUILD_TIME="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+
+if [[ "$MODE" == "dev" ]]; then
+  APP_NAME="AgentWorkbenchDev"
+  DISPLAY_NAME="Agent Workbench Dev"
+  BUNDLE_ID="local.agent.workbench.dev"
+  ADMIN_PORT="${ADMIN_PORT:-18766}"
+  DATA_DIR="${DATA_DIR:-$ROOT_DIR/.dev-runtime}"
+  CODE_DIR_PLIST="$ROOT_DIR"
+  AUTO_START_PLIST="<false/>"
+  DEFAULT_INSTALL_DIR="$ROOT_DIR/dist/dev"
+else
+  APP_NAME="AgentWorkbench"
+  DISPLAY_NAME="Agent Workbench"
+  BUNDLE_ID="local.agent.workbench.admin"
+  ADMIN_PORT="${ADMIN_PORT:-18765}"
+  DATA_DIR="${DATA_DIR:-$ROOT_DIR}"
+  CODE_DIR_PLIST="__BUNDLED__"
+  AUTO_START_PLIST="<true/>"
+  if [[ "$NO_INSTALL" == "1" ]]; then
+    DEFAULT_INSTALL_DIR="$ROOT_DIR/dist/release"
+  else
+    DEFAULT_INSTALL_DIR="$HOME/Applications"
+  fi
+fi
+
+if [[ -n "$OUT_BUNDLE" ]]; then
+  TARGET_BUNDLE="$OUT_BUNDLE"
+else
+  TARGET_DIR="${INSTALL_DIR:-$DEFAULT_INSTALL_DIR}"
+  TARGET_BUNDLE="${TARGET_DIR}/${APP_NAME}.app"
+fi
+
+STAGING_ROOT="$(mktemp -d)"
+trap 'rm -rf "$STAGING_ROOT"' EXIT
+
+APP_BUNDLE="${STAGING_ROOT}/${APP_NAME}.app"
+CONTENTS_DIR="$APP_BUNDLE/Contents"
+MACOS_DIR="$CONTENTS_DIR/MacOS"
+RESOURCES_DIR="$CONTENTS_DIR/Resources"
+
+echo "[build] mode=${MODE} version=${PKG_VERSION} port=${ADMIN_PORT}"
+echo "  source  : ${ROOT_DIR}"
+echo "  target  : ${TARGET_BUNDLE}"
+echo "  dataDir : ${DATA_DIR}"
+echo "  node    : ${NODE_BIN}"
+
+mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
+
+# 1. Compile native Swift binary
+swiftc -O -swift-version 5 \
+  -framework Cocoa \
+  -framework WebKit \
+  -framework Security \
+  "$SCRIPT_DIR/main.swift" \
+  -o "$MACOS_DIR/$APP_NAME"
+
+# 2. Bundle frozen runtime snapshot for release builds (decouples daily usage from workspace edits)
+if [[ "$MODE" == "release" ]]; then
+  APP_RES_DIR="$RESOURCES_DIR/app"
+  mkdir -p "$APP_RES_DIR"
+  cp -R "$ROOT_DIR/src" "$APP_RES_DIR/src"
+  if [[ -d "$ROOT_DIR/plugins" ]]; then
+    cp -R "$ROOT_DIR/plugins" "$APP_RES_DIR/plugins"
+  fi
+  if [[ -d "$ROOT_DIR/local-plugins" ]]; then
+    cp -R "$ROOT_DIR/local-plugins" "$APP_RES_DIR/local-plugins"
+  fi
+  if [[ -d "$ROOT_DIR/scripts" ]]; then
+    cp -R "$ROOT_DIR/scripts" "$APP_RES_DIR/scripts"
+  else
+    mkdir -p "$APP_RES_DIR/scripts"
+  fi
+  cp "$ROOT_DIR/package.json" "$APP_RES_DIR/package.json"
+  if [[ -f "$ROOT_DIR/config.example.json" ]]; then
+    cp "$ROOT_DIR/config.example.json" "$APP_RES_DIR/config.example.json"
+  fi
+  find "$APP_RES_DIR" -name ".DS_Store" -delete
+
+  # Verify syntax of every bundled ESM file before replacing target app
+  while IFS= read -r -d '' mjs_file; do
+    "$NODE_BIN" --check "$mjs_file"
+  done < <(find "$APP_RES_DIR" -name "*.mjs" -print0)
+
+  "$NODE_BIN" - "$APP_RES_DIR/build-meta.json" "$MODE" "$PKG_VERSION" "$BUILD_TIME" "$ROOT_DIR" "$DATA_DIR" <<'NODE'
+const fs = require("fs");
+const [outPath, mode, version, buildTime, sourceDir, defaultDataDir] = process.argv.slice(2);
+const meta = {
+  mode,
+  version,
+  buildTime,
+  sourceDir,
+  defaultDataDir,
+  bundled: true,
+};
+fs.writeFileSync(outPath, JSON.stringify(meta, null, 2) + "\n", "utf8");
+NODE
+fi
+
+# 3. Generate distinct macOS app icon (.icns) for release vs dev (see macos/make-icon.swift)
+ICONSET_DIR="${STAGING_ROOT}/AppIcon.iconset"
+mkdir -p "$ICONSET_DIR"
+ICON_MASTER="${STAGING_ROOT}/icon_1024.png"
+swift "$SCRIPT_DIR/make-icon.swift" "$ICON_MASTER" "$MODE" 1024 || echo "[build] warn: icon generation failed" >&2
+
+if [ -f "$ICON_MASTER" ]; then
+  for spec in 16:icon_16x16 32:icon_16x16@2x 32:icon_32x32 64:icon_32x32@2x \
+              128:icon_128x128 256:icon_128x128@2x 256:icon_256x256 512:icon_256x256@2x \
+              512:icon_512x512; do
+    px="${spec%%:*}"; name="${spec#*:}"
+    sips -z "$px" "$px" "$ICON_MASTER" --out "$ICONSET_DIR/${name}.png" >/dev/null
+  done
+  cp "$ICON_MASTER" "$ICONSET_DIR/icon_512x512@2x.png"
+  iconutil -c icns "$ICONSET_DIR" -o "$RESOURCES_DIR/AppIcon.icns" || true
+fi
+
+# 4. Write Info.plist
+cat > "$CONTENTS_DIR/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>zh_CN</string>
+  <key>CFBundleExecutable</key>
+  <string>${APP_NAME}</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
+  <key>CFBundleIdentifier</key>
+  <string>${BUNDLE_ID}</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>${DISPLAY_NAME}</string>
+  <key>CFBundleDisplayName</key>
+  <string>${DISPLAY_NAME}</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>${PKG_VERSION}</string>
+  <key>CFBundleVersion</key>
+  <string>1</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>13.0</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsLocalNetworking</key>
+    <true/>
+    <key>NSAllowsArbitraryLoadsInWebContent</key>
+    <true/>
+  </dict>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>${DISPLAY_NAME} 内置浏览器需要访问本机开发服务与认证组件</string>
+  <key>WorkbenchMode</key>
+  <string>${MODE}</string>
+  <key>WorkbenchCodeDir</key>
+  <string>${CODE_DIR_PLIST}</string>
+  <key>WorkbenchDataDir</key>
+  <string>${DATA_DIR}</string>
+  <key>WorkbenchAdminPort</key>
+  <integer>${ADMIN_PORT}</integer>
+  <key>WorkbenchAutoStartBridge</key>
+  ${AUTO_START_PLIST}
+  <key>WorkbenchBuildTime</key>
+  <string>${BUILD_TIME}</string>
+  <key>WorkbenchRootDir</key>
+  <string>${DATA_DIR}</string>
+  <key>WorkbenchNodePath</key>
+  <string>${NODE_BIN}</string>
+  <key>WorkbenchEnvPath</key>
+  <string>${ENV_PATH}</string>
+</dict>
+</plist>
+PLIST
+
+# 5. Ad-hoc sign app bundle so macOS Keychain & Local Network permissions work reliably
+codesign --force --deep --sign - "$APP_BUNDLE"
+
+# 6. Atomically install built bundle to target path
+TARGET_PARENT="$(dirname "$TARGET_BUNDLE")"
+mkdir -p "$TARGET_PARENT"
+BACKUP_BUNDLE=""
+if [[ -e "$TARGET_BUNDLE" ]]; then
+  BACKUP_BUNDLE="${STAGING_ROOT}/previous.app"
+  mv "$TARGET_BUNDLE" "$BACKUP_BUNDLE"
+fi
+mv "$APP_BUNDLE" "$TARGET_BUNDLE"
+
+echo "[build] OK -> ${TARGET_BUNDLE}"
+ls -lh "$TARGET_BUNDLE/Contents/MacOS/$APP_NAME" "$TARGET_BUNDLE/Contents/Resources/AppIcon.icns" 2>/dev/null || true
+if [[ "$MODE" == "release" ]]; then
+  echo "[build] bundled runtime snapshot -> ${TARGET_BUNDLE}/Contents/Resources/app"
+fi

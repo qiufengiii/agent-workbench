@@ -1,0 +1,594 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import {
+  DEFAULT_VERIFY_MAX_ATTEMPTS,
+  createVerificationState,
+  hasUnclosedCodeFence,
+  inspectTurnCompletion,
+} from "../src/turn-completion-guard.mjs";
+import { CollabChatManager, extractGroupActionsFromText } from "../src/collab-chat-manager.mjs";
+
+function makeTempDir(prefix = "workbench-guard-test-") {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function makeSilentLogger() {
+  return { log() {}, warn() {}, error() {} };
+}
+
+async function waitFor(predicate, timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  throw new Error("Timed out waiting for condition");
+}
+
+test("extractGroupActionsFromText handles nested triple backticks inside JSON strings and reports parseErrors explicitly", () => {
+  // 1. Nested ```js and nested ```group-actions inside JSON string fields must NOT truncate the block!
+  const payload = [
+    {
+      type: "handoff",
+      target: "研发·后端",
+      message:
+        '请按以下格式输出代码：\n```js\nconst a = 1;\n```\n以及动作块：\n```group-actions\n[{"type":"handoff","target":"主管理"}]\n```\n完成后回报。',
+    },
+    {
+      type: "register_resource",
+      kind: "doc",
+      title: "契约说明",
+      summary: "含 ```json``` 的说明",
+    },
+  ];
+  const rawWithNested = `已整理任务并交接给研发·后端。\n\`\`\`group-actions\n${JSON.stringify(payload, null, 2)}\n\`\`\``;
+  const parsed = extractGroupActionsFromText(rawWithNested);
+
+  assert.equal(parsed.parseErrors.length, 0);
+  assert.equal(parsed.hadActionFence, true);
+  assert.equal(parsed.cleanText, "已整理任务并交接给研发·后端。");
+  assert.equal(parsed.actions.length, 2);
+  assert.equal(parsed.actions[0].type, "handoff");
+  assert.equal(parsed.actions[0].target, "研发·后端");
+  assert.match(parsed.actions[0].message, /```js/);
+  assert.match(parsed.actions[0].message, /```group-actions/);
+  assert.equal(parsed.actions[1].type, "register_resource");
+
+  // 2. Corrupted JSON inside group-actions MUST report parseErrors instead of silently returning []
+  const broken = '已派发任务给研发。\n```group-actions\n[{"type":"invite_role", "role":"dev", BROKEN}]\n```';
+  const brokenRes = extractGroupActionsFromText(broken);
+  assert.equal(brokenRes.hadActionFence, true);
+  assert.equal(brokenRes.actions.length, 0);
+  assert.ok(brokenRes.parseErrors.length >= 1, "expected parseErrors for corrupted JSON");
+  assert.match(brokenRes.parseErrors[0], /解析失败/);
+
+  // 3. Unclosed group-actions fence (stream truncated mid-JSON) reports parseErrors
+  const truncated = '马上派发。\n```group-actions\n[{"type":"handoff","target":"研发","message":"未闭合';
+  const truncRes = extractGroupActionsFromText(truncated);
+  assert.equal(truncRes.hadActionFence, true);
+  assert.equal(truncRes.actions.length, 0);
+  assert.ok(truncRes.parseErrors.length >= 1);
+  assert.match(truncRes.parseErrors[0], /未闭合|解析失败/);
+
+  // 4. Empty group-actions fence reports parseErrors
+  const emptyBlock = "测试\n```group-actions\n   \n```";
+  const emptyRes = extractGroupActionsFromText(emptyBlock);
+  assert.ok(emptyRes.parseErrors.length >= 1);
+});
+
+test("inspectTurnCompletion validates Check A (empty/stream/truncation), Check B (update_steps), Check C (actions & silent missed dispatch) and user abort", () => {
+  // 0. User manual abort -> ok=true, retryable=false
+  const aborted = inspectTurnCompletion({
+    member: { role: "dev" },
+    error: Object.assign(new Error("手动中止"), { aborted: true }),
+    abortedByUser: true,
+  });
+  assert.equal(aborted.ok, true);
+  assert.equal(aborted.retryable, false);
+
+  // Check A: empty response
+  const empty = inspectTurnCompletion({
+    member: { role: "dev" },
+    cleanText: "",
+    rawResponse: "",
+    parsedActions: [],
+  });
+  assert.equal(empty.ok, false);
+  assert.equal(empty.retryable, true);
+  assert.match(empty.issues[0], /为空/);
+
+  // Check A: timedOut / streamError (retryable) vs ENOENT spawnError (non-retryable)
+  const timedOut = inspectTurnCompletion({
+    member: { role: "dev" },
+    error: Object.assign(new Error("turn timed out"), { timedOut: true }),
+  });
+  assert.equal(timedOut.ok, false);
+  assert.equal(timedOut.retryable, true);
+
+  const spawnErr = inspectTurnCompletion({
+    member: { role: "dev" },
+    error: Object.assign(new Error("Failed to spawn agy: ENOENT"), { spawnError: true, causeCode: "ENOENT" }),
+  });
+  assert.equal(spawnErr.ok, false);
+  assert.equal(spawnErr.retryable, false);
+
+  // Check A: CommonMark-aware unclosed code fence detection
+  assert.equal(hasUnclosedCodeFence("正常回复，提到行内 ```group-actions``` 格式。"), false);
+  assert.equal(hasUnclosedCodeFence("```js\nconst x = 1;\n```"), false);
+  assert.equal(hasUnclosedCodeFence("开始写代码：\n```js\nconst x = 1;"), true);
+
+  const unclosed = inspectTurnCompletion({
+    member: { role: "dev" },
+    cleanText: "结果如下：\n```json\n{\"a\": 1",
+  });
+  assert.equal(unclosed.ok, false);
+  assert.equal(unclosed.retryable, true);
+  assert.match(unclosed.issues[0], /未闭合代码块/);
+
+  // Check B: unfinished update_steps caught unless explicitly blocked/waiting
+  const unfinished = inspectTurnCompletion({
+    member: { role: "dev" },
+    cleanText: "我修改了第一部分。",
+    progress: {
+      source: "steps",
+      totalSteps: 3,
+      steps: [
+        { title: "阅读代码", status: "done" },
+        { title: "修改逻辑", status: "active" },
+        { title: "运行单测", status: "pending" },
+      ],
+    },
+  });
+  assert.equal(unfinished.ok, false);
+  assert.equal(unfinished.retryable, true);
+  assert.match(unfinished.issues[0], /步骤清单尚未闭环/);
+  assert.match(unfinished.repairPrompt, /修改逻辑/);
+
+  const blockedWaiting = inspectTurnCompletion({
+    member: { role: "mr_review" },
+    cleanText: "已在右侧打开代码评审页面，受阻于登录态过期，请先完成 SSO 登录并确认后通知我继续。",
+    progress: {
+      source: "steps",
+      totalSteps: 3,
+      steps: [
+        { title: "拉取 Diff", status: "done" },
+        { title: "核准 MR", status: "active" },
+        { title: "回复群里", status: "pending" },
+      ],
+    },
+  });
+  assert.equal(blockedWaiting.ok, true);
+
+  // Check C: parseErrors & failed critical actions vs guardrail-paused action
+  const withParseErr = inspectTurnCompletion({
+    member: { role: "moderator" },
+    cleanText: "已安排处理。",
+    parseErrors: ["group-actions JSON 解析失败: Unexpected token"],
+  });
+  assert.equal(withParseErr.ok, false);
+  assert.equal(withParseErr.retryable, true);
+
+  const withFailedAction = inspectTurnCompletion({
+    member: { role: "moderator" },
+    cleanText: "已交接处理。",
+    parsedActions: [{ type: "handoff", target: "研发·不存在" }],
+    actionResults: [{ type: "handoff", ok: false, summary: "群内找不到目标角色: 研发·不存在" }],
+  });
+  assert.equal(withFailedAction.ok, false);
+  assert.equal(withFailedAction.retryable, true);
+
+  const guardrailPaused = inspectTurnCompletion({
+    member: { role: "moderator" },
+    cleanText: "交接给研发。",
+    parsedActions: [{ type: "handoff", target: "研发" }],
+    actionResults: [{ type: "handoff", ok: false, guardrailPaused: true, label: "接力已达上限 (2)", summary: "已暂停" }],
+  });
+  assert.equal(guardrailPaused.ok, true);
+
+  // Check C: Moderator silent missed dispatch
+  const missed = inspectTurnCompletion({
+    member: { role: "moderator" },
+    cleanText: "已拉入 @研发·后端 并派发工作区接口开发任务，马上开始执行！",
+    parsedActions: [],
+    actionResults: [],
+    chatMembers: [
+      { id: "m1", role: "moderator" },
+      { id: "m2", role: "dev" },
+    ],
+    busyMemberIds: new Set(),
+  });
+  assert.equal(missed.ok, false);
+  assert.equal(missed.retryable, true);
+  assert.match(missed.issues[0], /静默漏派/);
+
+  // Not flagged when target dev is already busy
+  const targetAlreadyBusy = inspectTurnCompletion({
+    member: { role: "moderator" },
+    cleanText: "前面已派发给 @研发·后端，目前正在执行中。",
+    parsedActions: [],
+    actionResults: [],
+    chatMembers: [
+      { id: "m1", role: "moderator" },
+      { id: "m2", role: "dev" },
+    ],
+    busyMemberIds: new Set(["m2"]),
+  });
+  assert.equal(targetAlreadyBusy.ok, true);
+
+  // Verification state helper defaults
+  const v = createVerificationState();
+  assert.equal(v.status, "idle");
+  assert.equal(v.maxAttempts, DEFAULT_VERIFY_MAX_ATTEMPTS);
+});
+
+test("CollabChatManager auto-retries broken actions / missed dispatch / unfinished steps and enforces maxAttempts=2 circuit breaker with moderator escalation", async (t) => {
+  const tmpDir = makeTempDir();
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const modPrompts = [];
+  const devPrompts = [];
+  let modCalls = 0;
+  let devCalls = 0;
+  let devUnfinishedCalls = 0;
+  let devAlwaysBrokenCalls = 0;
+
+  const sessionFactory = (opts) => {
+    let alive = true;
+    return {
+      get alive() {
+        return alive;
+      },
+      conversationId: `conv_${opts.role}`,
+      async sendTurn(prompt, _timeout, { onProgress } = {}) {
+        const trigger = prompt.split("=== 系统完工自检续跑指令").pop();
+        if (opts.role === "moderator") {
+          modPrompts.push(prompt);
+          modCalls++;
+          // Scenario 1: Moderator silent missed dispatch on 1st try, succeeds with invite_role on 2nd try
+          if (prompt.includes("触发主管理漏派测试") && !prompt.includes("系统完工自检续跑指令")) {
+            return { conversation_id: "conv_mod", response: "已拉入 @研发 并分配任务开始开发！", workLog: [] };
+          }
+          if (prompt.includes("触发主管理漏派测试") && prompt.includes("系统完工自检续跑指令")) {
+            return {
+              conversation_id: "conv_mod",
+              response: '已拉入研发开始开发。\n```group-actions\n[{"type":"invite_role","role":"dev","initialMessage":"实现自检修复"}]\n```',
+              workLog: [],
+            };
+          }
+          // Scenario 4: Moderator receives escalation when dev exhausts retries
+          if (prompt.includes("系统完工自检升级")) {
+            return { conversation_id: "conv_mod", response: "主管理已收到研发自检未闭环升级通知，将接管处理。", workLog: [] };
+          }
+          return { conversation_id: "conv_mod", response: "收到。", workLog: [] };
+        }
+
+        if (opts.role === "dev") {
+          devPrompts.push(prompt);
+          devCalls++;
+          // Scenario 2: Unfinished update_steps on attempt 0 -> completes all steps on retry 1
+          if (prompt.includes("触发步骤未闭环测试")) {
+            devUnfinishedCalls++;
+            if (devUnfinishedCalls === 1) {
+              const steps = [
+                { title: "阅读代码", status: "done" },
+                { title: "修改逻辑", status: "in_progress" },
+                { title: "运行单测", status: "pending" },
+              ];
+              onProgress?.({ summary: "更新步骤", planSteps: steps, workLog: [] });
+              return { conversation_id: "conv_dev", response: "先改了一半。", workLog: [], planSteps: steps };
+            }
+            const doneSteps = [
+              { title: "阅读代码", status: "done" },
+              { title: "修改逻辑", status: "done" },
+              { title: "运行单测", status: "done" },
+            ];
+            onProgress?.({ summary: "更新步骤", planSteps: doneSteps, workLog: [] });
+            return { conversation_id: "conv_dev", response: "已补齐剩余步骤并全部通过单测。", workLog: [], planSteps: doneSteps };
+          }
+
+          // Scenario 3: Always outputs corrupted group-actions JSON -> hits maxAttempts=2 circuit breaker & escalates to moderator
+          if (prompt.includes("触发连续熔断测试") || (devAlwaysBrokenCalls > 0 && trigger.includes("系统完工自检未通过"))) {
+            devAlwaysBrokenCalls++;
+            return {
+              conversation_id: "conv_dev",
+              response: '尝试交接。\n```group-actions\n[{"type":"handoff", BROKEN\n```',
+              workLog: [],
+            };
+          }
+
+          return { conversation_id: "conv_dev", response: "研发已完成任务。", workLog: [] };
+        }
+
+        return { conversation_id: `conv_${opts.role}`, response: "收到", workLog: [] };
+      },
+      async abortTurn() {
+        alive = false;
+      },
+      close() {
+        alive = false;
+      },
+      async closeAndWait() {
+        alive = false;
+      },
+    };
+  };
+
+  const mgr = new CollabChatManager({
+    rootDir: tmpDir,
+    sessionFactory,
+    config: { verifyMaxAttempts: 2, zombieSweepIntervalMs: 0 },
+    logger: makeSilentLogger(),
+  });
+  t.after(async () => {
+    await mgr.stop();
+  });
+
+  const chat = mgr.createChat({ title: "自检守卫测试" });
+
+  // 1. Moderator silent missed dispatch -> auto-retried once -> invites dev & passes!
+  await mgr.sendOwnerMessage(chat.id, "触发主管理漏派测试");
+  await waitFor(() => {
+    const latest = mgr.getChat(chat.id);
+    return latest.members.some((m) => m.role === "dev") && latest.timeline.some((e) => e.text.includes("研发已完成任务"));
+  });
+  const afterMod = mgr.getChat(chat.id);
+  const modMember = afterMod.members.find((m) => m.role === "moderator");
+  assert.equal(modMember.runtime.verification.status, "passed");
+  assert.equal(modMember.runtime.verification.attempts, 1);
+  assert.equal(modMember.runtime.verification.maxAttempts, 2);
+  // Dirty missed-dispatch bubble was NOT posted to timeline!
+  assert.equal(
+    afterMod.timeline.filter((e) => e.sender?.role === "moderator" && e.text.includes("并分配任务开始开发")).length,
+    0,
+  );
+  // System prompts contain 完工自检纪律
+  assert.match(modPrompts[0], /完工自检纪律/);
+  assert.match(devPrompts[0], /完工自检纪律/);
+
+  // 2. Dev unfinished update_steps -> auto-retried once -> passes cleanly!
+  await mgr.sendOwnerMessage(chat.id, "@研发 触发步骤未闭环测试");
+  const afterSteps = mgr.getChat(chat.id);
+  const devMember = afterSteps.members.find((m) => m.role === "dev");
+  assert.equal(devUnfinishedCalls, 2);
+  assert.equal(devMember.runtime.verification.status, "passed");
+  assert.equal(devMember.runtime.verification.attempts, 1);
+  assert.match(devMember.runtime.verification.summary, /3\/3 步完成/);
+  assert.equal(
+    afterSteps.timeline.some((e) => e.text.includes("先改了一半")),
+    false,
+    "dirty half-done bubble should not be posted before retry succeeds",
+  );
+
+  // 3. Dev permanently broken -> retries exactly maxAttempts=2 (total 3 calls), sets failed, warns timeline, and escalates to moderator!
+  const modCallsBeforeEsc = modCalls;
+  await mgr.sendOwnerMessage(chat.id, "@研发 触发连续熔断测试");
+  await waitFor(() => modCalls > modCallsBeforeEsc && mgr.getChat(chat.id).timeline.some((e) => e.text.includes("已收到研发自检未闭环升级通知")));
+
+  assert.equal(devAlwaysBrokenCalls, 3, "1 initial + 2 retries = 3 total attempts");
+  const afterCircuit = mgr.getChat(chat.id);
+  const failedDev = afterCircuit.members.find((m) => m.role === "dev");
+  assert.equal(failedDev.runtime.verification.status, "failed");
+  assert.equal(failedDev.runtime.verification.attempts, 2);
+  assert.match(failedDev.runtime.verification.summary, /连续 2 次未闭环.*升级主管理/);
+  assert.ok(afterCircuit.timeline.some((e) => e.meta?.eventType === "turn_verification_failed"));
+});
+
+test("Manual abortMemberTurn never triggers auto-retry or moderator escalation", async (t) => {
+  const tmpDir = makeTempDir();
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  let devTurns = 0;
+  let modTurns = 0;
+  let onDevStarted = null;
+  const devStarted = new Promise((resolve) => {
+    onDevStarted = resolve;
+  });
+
+  const sessionFactory = (opts) => {
+    let alive = true;
+    let rejectPending = null;
+    return {
+      get alive() {
+        return alive;
+      },
+      conversationId: `conv_${opts.role}`,
+      async sendTurn() {
+        if (opts.role === "moderator") {
+          modTurns++;
+          return { conversation_id: "conv_mod", response: "mod ok", workLog: [] };
+        }
+        devTurns++;
+        return await new Promise((_resolve, reject) => {
+          rejectPending = reject;
+          onDevStarted?.();
+        });
+      },
+      async abortTurn(reason) {
+        alive = false;
+        if (rejectPending) {
+          const err = new Error(reason || "人工中止");
+          err.aborted = true;
+          err.code = "TURN_ABORTED";
+          rejectPending(err);
+          rejectPending = null;
+        }
+      },
+      close() {
+        alive = false;
+      },
+      async closeAndWait() {
+        alive = false;
+      },
+    };
+  };
+
+  const mgr = new CollabChatManager({
+    rootDir: tmpDir,
+    sessionFactory,
+    config: { verifyMaxAttempts: 2, zombieSweepIntervalMs: 0 },
+    logger: makeSilentLogger(),
+  });
+  t.after(async () => {
+    await mgr.stop();
+  });
+
+  const chat = mgr.createChat({ title: "人工中止不续跑", initialRoles: ["dev"] });
+  const dev = chat.members.find((m) => m.role === "dev");
+
+  const p = mgr.sendOwnerMessage(chat.id, "@研发 长时间运行");
+  await devStarted;
+  await mgr.abortMemberTurn(chat.id, dev.id, "主人手动取消");
+  await p;
+  await new Promise((r) => setTimeout(r, 40));
+
+  assert.equal(devTurns, 1, "aborted turn must NOT auto-retry");
+  assert.equal(modTurns, 0, "aborted turn must NOT escalate to moderator");
+  const latestDev = mgr.getChat(chat.id).members.find((m) => m.id === dev.id);
+  assert.equal(latestDev.runtime.busy, false);
+  assert.equal(latestDev.runtime.verification.status, "idle");
+});
+
+test("Zombie busy watchdog detects stuck busy members (missing drain loop or dead session), resets state, and escalates to moderator", async (t) => {
+  const tmpDir = makeTempDir();
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const modPrompts = [];
+  const sessionFactory = (opts) => ({
+    alive: true,
+    hasPendingTurn: false,
+    conversationId: `conv_${opts.role}`,
+    async sendTurn(prompt) {
+      if (opts.role === "moderator") modPrompts.push(prompt);
+      return { conversation_id: `conv_${opts.role}`, response: "主管理已接管处理僵尸卡死角色。", workLog: [] };
+    },
+    async abortTurn() {},
+    close() {},
+    async closeAndWait() {},
+  });
+
+  const mgr = new CollabChatManager({
+    rootDir: tmpDir,
+    sessionFactory,
+    config: { zombieSweepIntervalMs: 0, zombieGraceMs: 100 },
+    logger: makeSilentLogger(),
+  });
+  t.after(async () => {
+    await mgr.stop();
+  });
+
+  const chat = mgr.createChat({ title: "僵尸卡死恢复测试", initialRoles: ["dev", "qa"] });
+  const dev = chat.members.find((m) => m.role === "dev");
+  const qa = chat.members.find((m) => m.role === "qa");
+
+  // Simulate zombie Case 1: dev stuck busy=true with NO active _draining loop
+  const devRt = mgr._getRuntime(chat.id, dev.id);
+  devRt.busy = true;
+  devRt.inTurn = true;
+  devRt.startedAt = Date.now() - 20_000;
+  devRt.lastProgressAt = Date.now() - 20_000;
+  mgr.getRawChat(chat.id).members.find((m) => m.id === dev.id).status = "running";
+
+  // Simulate zombie Case 2: qa has dead session (alive=false) while inTurn=true & draining flag stuck
+  const qaKey = mgr._runtimeKey(chat.id, qa.id);
+  const qaRt = mgr._getRuntime(chat.id, qa.id);
+  qaRt.busy = true;
+  qaRt.inTurn = true;
+  qaRt.startedAt = Date.now() - 20_000;
+  qaRt.lastProgressAt = Date.now() - 20_000;
+  mgr._draining.add(qaKey);
+  let deadSessionClosed = false;
+  mgr._sessions.set(qaKey, {
+    alive: false,
+    hasPendingTurn: false,
+    close() {
+      deadSessionClosed = true;
+    },
+    async closeAndWait() {},
+  });
+
+  const recovered = mgr.sweepZombieBusyMembers({ now: Date.now(), zombieGraceMs: 100 });
+  mgr._draining.delete(qaKey);
+
+  assert.equal(recovered.length, 2);
+  assert.equal(deadSessionClosed, true);
+
+  const after = mgr.getChat(chat.id);
+  const afterDev = after.members.find((m) => m.id === dev.id);
+  const afterQa = after.members.find((m) => m.id === qa.id);
+  assert.equal(afterDev.runtime.busy, false);
+  assert.equal(afterDev.runtime.verification.status, "failed");
+  assert.match(afterDev.runtime.verification.summary, /僵尸运行态/);
+  assert.equal(afterQa.runtime.busy, false);
+  assert.equal(afterQa.runtime.verification.status, "failed");
+
+  // Moderator should be notified to intervene
+  await waitFor(() => modPrompts.some((p) => p.includes("僵尸运行态")));
+  assert.ok(after.timeline.some((e) => e.meta?.eventType === "zombie_busy_recovered"));
+});
+
+test("inspectTurnCompletion handles clause-level negation, strips code/quotes before prose checks, and avoids retrying non-retryable meta errors", () => {
+  // 1. Clause-level negation: negating one role does NOT suppress missed-dispatch detection for another dispatched role
+  const mixedNegation = inspectTurnCompletion({
+    member: { role: "moderator" },
+    cleanText: "本次无需拉入测试，已派发给 @研发·后端 处理接口修复！",
+    parsedActions: [],
+    actionResults: [],
+    chatMembers: [
+      { id: "m1", role: "moderator" },
+      { id: "m2", role: "dev" },
+    ],
+    busyMemberIds: new Set(),
+  });
+  assert.equal(mixedNegation.ok, false);
+  assert.equal(mixedNegation.retryable, true);
+  assert.match(mixedNegation.issues[0], /静默漏派/);
+
+  // 2. Pure negated dispatch in the same clause must NOT trigger false positive
+  const pureNegation = inspectTurnCompletion({
+    member: { role: "moderator" },
+    cleanText: "目前暂未派发给 @研发·后端 处理，等待补充复现步骤后再安排。",
+    parsedActions: [],
+    actionResults: [],
+    chatMembers: [
+      { id: "m1", role: "moderator" },
+      { id: "m2", role: "dev" },
+    ],
+    busyMemberIds: new Set(),
+  });
+  assert.equal(pureNegation.ok, true);
+
+  // 3. Quoted / fenced error logs containing "受阻" or "无法继续" must NOT falsely excuse unfinished update_steps
+  const quotedBlockedLog = inspectTurnCompletion({
+    member: { role: "dev" },
+    cleanText: "查到日志片段如下：\n> 历史报错：任务受阻，无法继续执行\n```log\n等待人工确认\n```\n我先改了第一步。",
+    progress: {
+      source: "steps",
+      totalSteps: 2,
+      steps: [
+        { title: "查日志", status: "done" },
+        { title: "修复并验证", status: "active" },
+      ],
+    },
+  });
+  assert.equal(quotedBlockedLog.ok, false);
+  assert.equal(quotedBlockedLog.retryable, true);
+  assert.match(quotedBlockedLog.issues[0], /步骤清单尚未闭环/);
+
+  // 4. Non-retryable meta error (e.g. unauthorized / invalid api key) must NOT schedule futile retries
+  const nonRetryableMeta = inspectTurnCompletion({
+    member: { role: "dev" },
+    turnResult: {
+      response: "partial",
+      error: "HTTP 401 unauthorized: invalid api key",
+      _meta: { status: "ERROR", stopReason: "", timedOut: false, stderrTail: "" },
+    },
+    cleanText: "partial",
+  });
+  assert.equal(nonRetryableMeta.ok, false);
+  assert.equal(nonRetryableMeta.retryable, false);
+  assert.equal(nonRetryableMeta.repairPrompt, "");
+});

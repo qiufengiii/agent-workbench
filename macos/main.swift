@@ -1,0 +1,6843 @@
+import Carbon
+import Cocoa
+import Security
+import UserNotifications
+import WebKit
+
+private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var delegate: WKScriptMessageHandler?
+
+    init(_ delegate: WKScriptMessageHandler) {
+        self.delegate = delegate
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        delegate?.userContentController(userContentController, didReceive: message)
+    }
+}
+
+private final class PendingNavWaiter {
+    let id = UUID()
+    let onComplete: (Bool, String?) -> Void
+    var timeoutWorkItem: DispatchWorkItem?
+    var settleWorkItem: DispatchWorkItem?
+    var completed = false
+
+    init(onComplete: @escaping (Bool, String?) -> Void) {
+        self.onComplete = onComplete
+    }
+
+    func cancelTimers() {
+        timeoutWorkItem?.cancel()
+        timeoutWorkItem = nil
+        settleWorkItem?.cancel()
+        settleWorkItem = nil
+    }
+}
+
+private enum BrowserSlotSource: String {
+    case foreground = "foreground"
+    case background = "background"
+}
+
+private final class BackgroundAutomationWebView: WKWebView {
+    override var acceptsFirstResponder: Bool { false }
+    override var canBecomeKeyView: Bool { false }
+
+    override func becomeFirstResponder() -> Bool {
+        false
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        false
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+}
+
+private final class ForegroundBrowserWebView: WKWebView {
+    var passThroughMouseEvents: Bool = false
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        if passThroughMouseEvents {
+            return nil
+        }
+        return super.hitTest(point)
+    }
+}
+
+private final class BrowserChatSlot {
+    let chatId: String
+    let source: BrowserSlotSource
+    let webView: WKWebView
+    var kvoObservations: [NSKeyValueObservation] = []
+    var inspectModeEnabled: Bool = false
+    var hasAgentCursorOverlay: Bool = false
+    var lastError: String = ""
+    var lastEmittedNavSignature: String = ""
+    var pendingNavWaiters: [PendingNavWaiter] = []
+
+    var isBackground: Bool { source == .background }
+
+    init(chatId: String, source: BrowserSlotSource = .foreground, webView: WKWebView) {
+        self.chatId = chatId
+        self.source = source
+        self.webView = webView
+    }
+}
+
+private final class UnifiedTitlebarWindow: NSWindow {
+    var onLayoutTrafficLights: (() -> Void)?
+    private(set) var lastLeftMouseDownEvent: NSEvent?
+
+    func clearLastLeftMouseDownEvent() {
+        lastLeftMouseDownEvent = nil
+    }
+
+    @discardableResult
+    override func makeFirstResponder(_ responder: NSResponder?) -> Bool {
+        if let view = responder as? NSView {
+            var cur: NSView? = view
+            while let v = cur {
+                if v is BackgroundAutomationWebView {
+                    return false
+                }
+                cur = v.superview
+            }
+        }
+        return super.makeFirstResponder(responder)
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        switch event.type {
+        case .leftMouseDown:
+            lastLeftMouseDownEvent = event
+        case .leftMouseUp:
+            lastLeftMouseDownEvent = nil
+        default:
+            break
+        }
+        super.sendEvent(event)
+    }
+
+    override func layoutIfNeeded() {
+        super.layoutIfNeeded()
+        onLayoutTrafficLights?()
+    }
+
+    override func setFrame(_ frameRect: NSRect, display flag: Bool) {
+        super.setFrame(frameRect, display: flag)
+        onLayoutTrafficLights?()
+    }
+
+    override func setFrame(_ frameRect: NSRect, display displayFlag: Bool, animate animateFlag: Bool) {
+        super.setFrame(frameRect, display: displayFlag, animate: animateFlag)
+        onLayoutTrafficLights?()
+    }
+}
+
+private struct QuickEntryHotkeySpec: Equatable {
+    let keyCode: UInt32
+    let carbonModifiers: UInt32
+
+    static let releaseDefault = QuickEntryHotkeySpec(keyCode: UInt32(kVK_Space), carbonModifiers: UInt32(optionKey))
+    static let devDefault = QuickEntryHotkeySpec(keyCode: UInt32(kVK_Space), carbonModifiers: UInt32(optionKey | shiftKey))
+
+    static let presets: [(title: String, spec: QuickEntryHotkeySpec)] = [
+        ("⌥ Space（Option + Space）", QuickEntryHotkeySpec(keyCode: UInt32(kVK_Space), carbonModifiers: UInt32(optionKey))),
+        ("⌥⇧ Space（Option + Shift + Space）", QuickEntryHotkeySpec(keyCode: UInt32(kVK_Space), carbonModifiers: UInt32(optionKey | shiftKey))),
+        ("⌃⌥ Space（Control + Option + Space）", QuickEntryHotkeySpec(keyCode: UInt32(kVK_Space), carbonModifiers: UInt32(controlKey | optionKey))),
+        ("⌘⇧ K（Command + Shift + K）", QuickEntryHotkeySpec(keyCode: UInt32(kVK_ANSI_K), carbonModifiers: UInt32(cmdKey | shiftKey))),
+    ]
+
+    var displayString: String {
+        var parts = ""
+        if (carbonModifiers & UInt32(controlKey)) != 0 { parts += "⌃" }
+        if (carbonModifiers & UInt32(optionKey)) != 0 { parts += "⌥" }
+        if (carbonModifiers & UInt32(shiftKey)) != 0 { parts += "⇧" }
+        if (carbonModifiers & UInt32(cmdKey)) != 0 { parts += "⌘" }
+        parts += Self.keyName(for: keyCode)
+        return parts
+    }
+
+    static func carbonModifiers(from flags: NSEvent.ModifierFlags) -> UInt32 {
+        var mask: UInt32 = 0
+        if flags.contains(.command) { mask |= UInt32(cmdKey) }
+        if flags.contains(.option) { mask |= UInt32(optionKey) }
+        if flags.contains(.shift) { mask |= UInt32(shiftKey) }
+        if flags.contains(.control) { mask |= UInt32(controlKey) }
+        return mask
+    }
+
+    static func keyName(for keyCode: UInt32) -> String {
+        switch Int(keyCode) {
+        case kVK_Space: return "Space"
+        case kVK_Return: return "Return"
+        case kVK_Tab: return "Tab"
+        case kVK_ANSI_A: return "A"
+        case kVK_ANSI_B: return "B"
+        case kVK_ANSI_C: return "C"
+        case kVK_ANSI_D: return "D"
+        case kVK_ANSI_E: return "E"
+        case kVK_ANSI_F: return "F"
+        case kVK_ANSI_G: return "G"
+        case kVK_ANSI_H: return "H"
+        case kVK_ANSI_I: return "I"
+        case kVK_ANSI_J: return "J"
+        case kVK_ANSI_K: return "K"
+        case kVK_ANSI_L: return "L"
+        case kVK_ANSI_M: return "M"
+        case kVK_ANSI_N: return "N"
+        case kVK_ANSI_O: return "O"
+        case kVK_ANSI_P: return "P"
+        case kVK_ANSI_Q: return "Q"
+        case kVK_ANSI_R: return "R"
+        case kVK_ANSI_S: return "S"
+        case kVK_ANSI_T: return "T"
+        case kVK_ANSI_U: return "U"
+        case kVK_ANSI_V: return "V"
+        case kVK_ANSI_W: return "W"
+        case kVK_ANSI_X: return "X"
+        case kVK_ANSI_Y: return "Y"
+        case kVK_ANSI_Z: return "Z"
+        case kVK_ANSI_0: return "0"
+        case kVK_ANSI_1: return "1"
+        case kVK_ANSI_2: return "2"
+        case kVK_ANSI_3: return "3"
+        case kVK_ANSI_4: return "4"
+        case kVK_ANSI_5: return "5"
+        case kVK_ANSI_6: return "6"
+        case kVK_ANSI_7: return "7"
+        case kVK_ANSI_8: return "8"
+        case kVK_ANSI_9: return "9"
+        case kVK_ANSI_Slash: return "/"
+        case kVK_ANSI_Period: return "."
+        case kVK_ANSI_Comma: return ","
+        case kVK_ANSI_Semicolon: return ";"
+        case kVK_ANSI_Grave: return "`"
+        default: return "Key(\(keyCode))"
+        }
+    }
+}
+
+private struct QuickEntryWorkspaceOption {
+    let id: String
+    let name: String
+    let defaultCwd: String
+}
+
+private struct QuickEntryAttachment {
+    let id: String
+    let name: String
+    let kind: String
+    let rawDict: [String: Any]
+}
+
+private final class HotkeyCaptureView: NSView {
+    private let label = NSTextField(labelWithString: "请直接按下新的组合快捷键（如 ⌥Space / ⌘⇧K）")
+    private(set) var capturedSpec: QuickEntryHotkeySpec?
+
+    override var acceptsFirstResponder: Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 8
+        layer?.borderWidth = 1
+        layer?.borderColor = NSColor.separatorColor.cgColor
+        layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
+
+        label.alignment = .center
+        label.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.window?.makeFirstResponder(self)
+        }
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 {
+            super.keyDown(with: event)
+            return
+        }
+        let mods = QuickEntryHotkeySpec.carbonModifiers(from: event.modifierFlags)
+        guard mods != 0 else {
+            label.stringValue = "请至少包含一个修饰键（⌘ / ⌥ / ⌃ / ⇧）"
+            return
+        }
+        let spec = QuickEntryHotkeySpec(keyCode: UInt32(event.keyCode), carbonModifiers: mods)
+        capturedSpec = spec
+        label.stringValue = "已录制快捷键：\(spec.displayString)"
+    }
+}
+
+private final class QuickEntryTextView: NSTextView {
+    var onSubmit: (() -> Void)?
+    var onEscape: (() -> Void)?
+    var onPasteImage: (() -> Void)?
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 {
+            onEscape?()
+            return
+        }
+        let isReturn = event.keyCode == 36 || event.keyCode == 76
+        if isReturn && !hasMarkedText() {
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if flags.contains(.command) || (!flags.contains(.shift) && !flags.contains(.option)) {
+                onSubmit?()
+                return
+            }
+        }
+        super.keyDown(with: event)
+    }
+
+    override func paste(_ sender: Any?) {
+        let pb = NSPasteboard.general
+        let hasText = (pb.string(forType: .string)?.isEmpty == false)
+        let hasImage = NSImage(pasteboard: pb) != nil
+        if hasImage && !hasText {
+            onPasteImage?()
+            return
+        }
+        super.paste(sender)
+    }
+}
+
+private final class QuickEntryPanel: NSPanel {
+    var onEscape: (() -> Void)?
+
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+
+    override func cancelOperation(_ sender: Any?) {
+        onEscape?()
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 {
+            onEscape?()
+            return
+        }
+        super.keyDown(with: event)
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.keyCode == 53 {
+            onEscape?()
+            return true
+        }
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags == .command, let chars = event.charactersIgnoringModifiers?.lowercased() {
+            switch chars {
+            case "c":
+                if NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: self) { return true }
+            case "v":
+                if NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: self) { return true }
+            case "x":
+                if NSApp.sendAction(#selector(NSText.cut(_:)), to: nil, from: self) { return true }
+            case "a":
+                if NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: self) { return true }
+            case "z":
+                if NSApp.sendAction(Selector(("undo:")), to: nil, from: self) { return true }
+            case "w":
+                onEscape?()
+                return true
+            default:
+                break
+            }
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+}
+
+private final class QuickEntryWindowController: NSObject, NSTextViewDelegate {
+    private let isDevMode: Bool
+    private let adminBaseURLProvider: () -> String
+    private let onOpenCreatedChat: (String) -> Void
+    private let onRequestRegionCapture: (@escaping (QuickEntryAttachment?, String?) -> Void) -> Void
+    private let onChatCreatedNotify: (String) -> Void
+
+    private var panel: QuickEntryPanel?
+    private var effectView: NSVisualEffectView?
+    private var workspacePopup: NSPopUpButton?
+    private var textView: QuickEntryTextView?
+    private var placeholderLabel: NSTextField?
+    private var attachmentsStack: NSStackView?
+    private var attachmentsContainer: NSView?
+    private var statusRow: NSView?
+    private var statusLabel: NSTextField?
+    private var jumpChatButton: NSButton?
+    private var sendButton: NSButton?
+    private var clipboardButton: NSButton?
+    private var captureButton: NSButton?
+    private var currentTheme: String = "dark"
+
+    private var workspaces: [QuickEntryWorkspaceOption] = []
+    private var attachments: [QuickEntryAttachment] = []
+    private var lastCreatedChatId: String = ""
+    private var isSubmitting: Bool = false
+
+    private var selectedWorkspaceDefaultsKey: String {
+        "WorkbenchQuickEntryWorkspaceId_\(isDevMode ? "dev" : "release")"
+    }
+
+    init(
+        isDevMode: Bool,
+        initialTheme: String,
+        adminBaseURLProvider: @escaping () -> String,
+        onOpenCreatedChat: @escaping (String) -> Void,
+        onRequestRegionCapture: @escaping (@escaping (QuickEntryAttachment?, String?) -> Void) -> Void,
+        onChatCreatedNotify: @escaping (String) -> Void
+    ) {
+        self.isDevMode = isDevMode
+        self.currentTheme = initialTheme
+        self.adminBaseURLProvider = adminBaseURLProvider
+        self.onOpenCreatedChat = onOpenCreatedChat
+        self.onRequestRegionCapture = onRequestRegionCapture
+        self.onChatCreatedNotify = onChatCreatedNotify
+        super.init()
+    }
+
+    var isVisible: Bool {
+        panel?.isVisible ?? false
+    }
+
+    func applyTheme(_ theme: String) {
+        let norm = theme.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard norm == "dark" || norm == "light" else { return }
+        currentTheme = norm
+        let isDark = (norm == "dark")
+        let appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
+        panel?.appearance = appearance
+        effectView?.appearance = appearance
+        effectView?.layer?.borderColor = (isDark ? NSColor.white.withAlphaComponent(0.14) : NSColor.black.withAlphaComponent(0.10)).cgColor
+        textView?.textColor = NSColor.labelColor
+        textView?.insertionPointColor = NSColor.labelColor
+    }
+
+    func toggle(prefillText: String? = nil, workspaceId: String? = nil) {
+        if isVisible && prefillText == nil && workspaceId == nil {
+            hide()
+            return
+        }
+        show(prefillText: prefillText, workspaceId: workspaceId)
+    }
+
+    func show(prefillText: String? = nil, workspaceId: String? = nil, resetTransientStatus: Bool = true) {
+        let p = ensurePanel()
+        positionOnActiveScreen(p)
+        applyTheme(currentTheme)
+
+        if resetTransientStatus {
+            lastCreatedChatId = ""
+            setStatus("")
+        }
+        if let text = prefillText, !text.isEmpty, let tv = textView {
+            tv.string = text
+            updatePlaceholderVisibility()
+        }
+        if let wsId = workspaceId, !wsId.isEmpty {
+            UserDefaults.standard.set(wsId, forKey: selectedWorkspaceDefaultsKey)
+        }
+
+        fetchWorkspaces()
+        p.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        if let tv = textView {
+            p.makeFirstResponder(tv)
+        }
+    }
+
+    func hide() {
+        panel?.orderOut(nil)
+    }
+
+    private func positionOnActiveScreen(_ p: NSPanel) {
+        let mouseLoc = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first(where: { NSMouseInRect(mouseLoc, $0.frame, false) })
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
+        guard let visibleFrame = screen?.visibleFrame else {
+            p.center()
+            return
+        }
+        let panelSize = p.frame.size
+        let x = round(visibleFrame.midX - panelSize.width / 2.0)
+        let y = round(visibleFrame.maxY - panelSize.height - min(140.0, visibleFrame.height * 0.16))
+        p.setFrameOrigin(NSPoint(x: x, y: max(visibleFrame.minY + 40.0, y)))
+    }
+
+    private func ensurePanel() -> QuickEntryPanel {
+        if let existing = panel {
+            return existing
+        }
+
+        let initialRect = NSRect(x: 0, y: 0, width: 580, height: 268)
+        let p = QuickEntryPanel(
+            contentRect: initialRect,
+            styleMask: [.nonactivatingPanel, .borderless, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        p.level = .floating
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = true
+        p.isMovableByWindowBackground = true
+        p.hidesOnDeactivate = false
+        p.isReleasedWhenClosed = false
+        p.onEscape = { [weak self] in
+            self?.hide()
+        }
+
+        let blur = NSVisualEffectView(frame: initialRect)
+        blur.material = .popover
+        blur.blendingMode = .behindWindow
+        blur.state = .active
+        blur.wantsLayer = true
+        blur.layer?.cornerRadius = 16
+        blur.layer?.masksToBounds = true
+        blur.layer?.borderWidth = 1
+        blur.translatesAutoresizingMaskIntoConstraints = false
+
+        let rootStack = NSStackView()
+        rootStack.orientation = .vertical
+        rootStack.spacing = 10
+        rootStack.alignment = .leading
+        rootStack.edgeInsets = NSEdgeInsets(top: 14, left: 16, bottom: 14, right: 16)
+        rootStack.translatesAutoresizingMaskIntoConstraints = false
+
+        // Header row
+        let headerRow = NSStackView()
+        headerRow.orientation = .horizontal
+        headerRow.alignment = .centerY
+        headerRow.spacing = 8
+        headerRow.translatesAutoresizingMaskIntoConstraints = false
+
+        let iconView = NSImageView()
+        if let img = NSImage(systemSymbolName: isDevMode ? "hammer.circle.fill" : "bolt.circle.fill", accessibilityDescription: "Quick Entry") {
+            img.isTemplate = true
+            iconView.image = img
+        }
+        iconView.contentTintColor = isDevMode ? .systemOrange : .controlAccentColor
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            iconView.widthAnchor.constraint(equalToConstant: 16),
+            iconView.heightAnchor.constraint(equalToConstant: 16),
+        ])
+
+        let titleLabel = NSTextField(labelWithString: isDevMode ? "快速发起对话 · DEV" : "快速发起对话")
+        titleLabel.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        titleLabel.textColor = .labelColor
+
+        let headerSpacer = NSView()
+        headerSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let wsPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        wsPopup.controlSize = .small
+        wsPopup.font = NSFont.systemFont(ofSize: 12)
+        wsPopup.addItem(withTitle: "默认工作区")
+        wsPopup.target = self
+        wsPopup.action = #selector(workspaceSelectionChanged)
+        wsPopup.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        wsPopup.widthAnchor.constraint(lessThanOrEqualToConstant: 200).isActive = true
+
+        let closeBtn = NSButton(title: "Esc", target: self, action: #selector(closeClicked))
+        closeBtn.bezelStyle = .inline
+        closeBtn.controlSize = .small
+        closeBtn.font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .medium)
+
+        headerRow.addArrangedSubview(iconView)
+        headerRow.addArrangedSubview(titleLabel)
+        headerRow.addArrangedSubview(headerSpacer)
+        headerRow.addArrangedSubview(wsPopup)
+        headerRow.addArrangedSubview(closeBtn)
+
+        // Input container
+        let inputBox = NSView()
+        inputBox.wantsLayer = true
+        inputBox.layer?.cornerRadius = 10
+        inputBox.layer?.backgroundColor = NSColor.textBackgroundColor.withAlphaComponent(0.55).cgColor
+        inputBox.layer?.borderWidth = 1
+        inputBox.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.6).cgColor
+        inputBox.translatesAutoresizingMaskIntoConstraints = false
+
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        scroll.autohidesScrollers = true
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+
+        let tv = QuickEntryTextView(frame: NSRect(x: 0, y: 0, width: 520, height: 106))
+        tv.isRichText = false
+        tv.importsGraphics = false
+        tv.isAutomaticQuoteSubstitutionEnabled = false
+        tv.isAutomaticDashSubstitutionEnabled = false
+        tv.drawsBackground = false
+        tv.font = NSFont.systemFont(ofSize: 14)
+        tv.textColor = .labelColor
+        tv.insertionPointColor = .labelColor
+        tv.textContainerInset = NSSize(width: 8, height: 8)
+        tv.isVerticallyResizable = true
+        tv.isHorizontallyResizable = false
+        tv.autoresizingMask = [.width]
+        tv.textContainer?.widthTracksTextView = true
+        tv.delegate = self
+        tv.onSubmit = { [weak self] in self?.submitNewChat() }
+        tv.onEscape = { [weak self] in self?.hide() }
+        tv.onPasteImage = { [weak self] in self?.attachClipboardClicked() }
+        scroll.documentView = tv
+
+        let placeholder = NSTextField(labelWithString: "输入任务、问题或上下文…  Enter 发送 · Shift+Enter 换行 · Esc 关闭")
+        placeholder.font = NSFont.systemFont(ofSize: 13.5)
+        placeholder.textColor = .placeholderTextColor
+        placeholder.isBezeled = false
+        placeholder.drawsBackground = false
+        placeholder.isEditable = false
+        placeholder.isSelectable = false
+        placeholder.translatesAutoresizingMaskIntoConstraints = false
+
+        inputBox.addSubview(scroll)
+        inputBox.addSubview(placeholder)
+        NSLayoutConstraint.activate([
+            scroll.topAnchor.constraint(equalTo: inputBox.topAnchor, constant: 2),
+            scroll.bottomAnchor.constraint(equalTo: inputBox.bottomAnchor, constant: -2),
+            scroll.leadingAnchor.constraint(equalTo: inputBox.leadingAnchor, constant: 2),
+            scroll.trailingAnchor.constraint(equalTo: inputBox.trailingAnchor, constant: -2),
+            placeholder.topAnchor.constraint(equalTo: inputBox.topAnchor, constant: 10),
+            placeholder.leadingAnchor.constraint(equalTo: inputBox.leadingAnchor, constant: 14),
+            placeholder.trailingAnchor.constraint(lessThanOrEqualTo: inputBox.trailingAnchor, constant: -14),
+            inputBox.heightAnchor.constraint(equalToConstant: 118),
+        ])
+
+        // Attachments chip strip (hidden until populated)
+        let attContainer = NSView()
+        attContainer.translatesAutoresizingMaskIntoConstraints = false
+        attContainer.isHidden = true
+        let attStack = NSStackView()
+        attStack.orientation = .horizontal
+        attStack.spacing = 6
+        attStack.alignment = .centerY
+        attStack.translatesAutoresizingMaskIntoConstraints = false
+        attContainer.addSubview(attStack)
+        NSLayoutConstraint.activate([
+            attStack.topAnchor.constraint(equalTo: attContainer.topAnchor),
+            attStack.bottomAnchor.constraint(equalTo: attContainer.bottomAnchor),
+            attStack.leadingAnchor.constraint(equalTo: attContainer.leadingAnchor),
+            attStack.trailingAnchor.constraint(lessThanOrEqualTo: attContainer.trailingAnchor),
+        ])
+
+        // Status & post-submit quick jump row (hidden until needed)
+        let stRow = NSStackView()
+        stRow.orientation = .horizontal
+        stRow.alignment = .centerY
+        stRow.spacing = 8
+        stRow.translatesAutoresizingMaskIntoConstraints = false
+        stRow.isHidden = true
+
+        let stLabel = NSTextField(labelWithString: "")
+        stLabel.font = NSFont.systemFont(ofSize: 12)
+        stLabel.textColor = .secondaryLabelColor
+        stLabel.lineBreakMode = .byTruncatingTail
+
+        let stSpacer = NSView()
+        stSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let jumpBtn = NSButton(title: "唤起主窗跳转", target: self, action: #selector(jumpToCreatedChatClicked))
+        jumpBtn.bezelStyle = .rounded
+        jumpBtn.controlSize = .small
+        jumpBtn.isHidden = true
+
+        stRow.addArrangedSubview(stLabel)
+        stRow.addArrangedSubview(stSpacer)
+        stRow.addArrangedSubview(jumpBtn)
+
+        // Bottom toolbar
+        let footerRow = NSStackView()
+        footerRow.orientation = .horizontal
+        footerRow.alignment = .centerY
+        footerRow.spacing = 8
+        footerRow.translatesAutoresizingMaskIntoConstraints = false
+
+        let clipBtn = NSButton(title: "附剪贴板", target: self, action: #selector(attachClipboardClicked))
+        clipBtn.bezelStyle = .rounded
+        clipBtn.controlSize = .small
+        if let img = NSImage(systemSymbolName: "doc.on.clipboard", accessibilityDescription: nil) {
+            clipBtn.image = img
+            clipBtn.imagePosition = .imageLeading
+        }
+
+        let shotBtn = NSButton(title: "区域截屏", target: self, action: #selector(captureRegionClicked))
+        shotBtn.bezelStyle = .rounded
+        shotBtn.controlSize = .small
+        if let img = NSImage(systemSymbolName: "camera.viewfinder", accessibilityDescription: nil) {
+            shotBtn.image = img
+            shotBtn.imagePosition = .imageLeading
+        }
+
+        let footerSpacer = NSView()
+        footerSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let submitBtn = NSButton(title: "新建对话并发送", target: self, action: #selector(submitButtonClicked))
+        submitBtn.bezelStyle = .rounded
+        submitBtn.controlSize = .regular
+        submitBtn.keyEquivalent = "\r"
+        submitBtn.keyEquivalentModifierMask = [.command]
+
+        footerRow.addArrangedSubview(clipBtn)
+        footerRow.addArrangedSubview(shotBtn)
+        footerRow.addArrangedSubview(footerSpacer)
+        footerRow.addArrangedSubview(submitBtn)
+
+        rootStack.addArrangedSubview(headerRow)
+        rootStack.addArrangedSubview(inputBox)
+        rootStack.addArrangedSubview(attContainer)
+        rootStack.addArrangedSubview(stRow)
+        rootStack.addArrangedSubview(footerRow)
+
+        blur.addSubview(rootStack)
+        p.contentView = blur
+
+        NSLayoutConstraint.activate([
+            rootStack.topAnchor.constraint(equalTo: blur.topAnchor),
+            rootStack.bottomAnchor.constraint(equalTo: blur.bottomAnchor),
+            rootStack.leadingAnchor.constraint(equalTo: blur.leadingAnchor),
+            rootStack.trailingAnchor.constraint(equalTo: blur.trailingAnchor),
+            headerRow.widthAnchor.constraint(equalTo: rootStack.widthAnchor, constant: -32),
+            inputBox.widthAnchor.constraint(equalTo: rootStack.widthAnchor, constant: -32),
+            attContainer.widthAnchor.constraint(equalTo: rootStack.widthAnchor, constant: -32),
+            stRow.widthAnchor.constraint(equalTo: rootStack.widthAnchor, constant: -32),
+            footerRow.widthAnchor.constraint(equalTo: rootStack.widthAnchor, constant: -32),
+        ])
+
+        self.panel = p
+        self.effectView = blur
+        self.workspacePopup = wsPopup
+        self.textView = tv
+        self.placeholderLabel = placeholder
+        self.attachmentsStack = attStack
+        self.attachmentsContainer = attContainer
+        self.statusRow = stRow
+        self.statusLabel = stLabel
+        self.jumpChatButton = jumpBtn
+        self.sendButton = submitBtn
+        self.clipboardButton = clipBtn
+        self.captureButton = shotBtn
+
+        applyTheme(currentTheme)
+        return p
+    }
+
+    func textDidChange(_ notification: Notification) {
+        updatePlaceholderVisibility()
+    }
+
+    private func updatePlaceholderVisibility() {
+        let isEmpty = (textView?.string ?? "").isEmpty
+        placeholderLabel?.isHidden = !isEmpty
+    }
+
+    private func setStatus(_ text: String, isError: Bool = false, showJumpButton: Bool = false) {
+        guard let row = statusRow, let lbl = statusLabel, let jumpBtn = jumpChatButton else { return }
+        if text.isEmpty && !showJumpButton {
+            row.isHidden = true
+            jumpBtn.isHidden = true
+            return
+        }
+        row.isHidden = false
+        lbl.stringValue = text
+        lbl.textColor = isError ? .systemRed : .secondaryLabelColor
+        jumpBtn.isHidden = !showJumpButton
+        relayoutPanelHeight()
+    }
+
+    private func relayoutPanelHeight() {
+        guard let p = panel else { return }
+        let baseH: CGFloat = 232
+        let extraAtt: CGFloat = (attachmentsContainer?.isHidden == false) ? 30 : 0
+        let extraSt: CGFloat = (statusRow?.isHidden == false) ? 28 : 0
+        let targetH = baseH + extraAtt + extraSt
+        var frame = p.frame
+        let delta = targetH - frame.height
+        if abs(delta) > 1 {
+            frame.origin.y -= delta
+            frame.size.height = targetH
+            p.setFrame(frame, display: true, animate: false)
+        }
+    }
+
+    private func rebuildAttachmentChips() {
+        guard let stack = attachmentsStack, let container = attachmentsContainer else { return }
+        for view in stack.arrangedSubviews {
+            stack.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+        if attachments.isEmpty {
+            container.isHidden = true
+            relayoutPanelHeight()
+            return
+        }
+        container.isHidden = false
+        for (idx, att) in attachments.prefix(5).enumerated() {
+            let prefix = att.kind == "image" ? "🖼 " : att.kind == "folder" ? "📁 " : "📎 "
+            let shortName = att.name.count > 22 ? String(att.name.prefix(20)) + "…" : att.name
+            let btn = NSButton(title: "\(prefix)\(shortName) ×", target: self, action: #selector(removeAttachmentChip(_:)))
+            btn.tag = idx
+            btn.bezelStyle = .inline
+            btn.controlSize = .small
+            btn.font = NSFont.systemFont(ofSize: 11)
+            btn.toolTip = "点击移除附件：\(att.name)"
+            stack.addArrangedSubview(btn)
+        }
+        if attachments.count > 5 {
+            let more = NSTextField(labelWithString: "+\(attachments.count - 5)")
+            more.font = NSFont.systemFont(ofSize: 11)
+            more.textColor = .secondaryLabelColor
+            stack.addArrangedSubview(more)
+        }
+        relayoutPanelHeight()
+    }
+
+    @objc private func removeAttachmentChip(_ sender: NSButton) {
+        let idx = sender.tag
+        guard idx >= 0 && idx < attachments.count else { return }
+        attachments.remove(at: idx)
+        rebuildAttachmentChips()
+    }
+
+    @objc private func closeClicked() {
+        hide()
+    }
+
+    @objc private func workspaceSelectionChanged() {
+        guard let popup = workspacePopup else { return }
+        let idx = popup.indexOfSelectedItem
+        if idx > 0 && idx - 1 < workspaces.count {
+            UserDefaults.standard.set(workspaces[idx - 1].id, forKey: selectedWorkspaceDefaultsKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: selectedWorkspaceDefaultsKey)
+        }
+    }
+
+    private func selectedWorkspace() -> QuickEntryWorkspaceOption? {
+        guard let popup = workspacePopup else { return nil }
+        let idx = popup.indexOfSelectedItem
+        guard idx > 0 && idx - 1 < workspaces.count else { return nil }
+        return workspaces[idx - 1]
+    }
+
+    private func fetchWorkspaces() {
+        let base = adminBaseURLProvider()
+        guard let url = URL(string: "\(base)/api/workspaces") else { return }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 3.0
+        URLSession.shared.dataTask(with: req) { [weak self] data, _, err in
+            guard let self = self, err == nil, let data = data,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let rawList = json["workspaces"] as? [[String: Any]] else {
+                return
+            }
+            let parsed: [QuickEntryWorkspaceOption] = rawList.compactMap { item in
+                guard let id = item["id"] as? String, !id.isEmpty else { return nil }
+                let name = (item["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? id
+                let folders = item["folders"] as? [String] ?? []
+                return QuickEntryWorkspaceOption(id: id, name: name, defaultCwd: folders.first ?? "")
+            }
+            DispatchQueue.main.async {
+                self.workspaces = parsed
+                guard let popup = self.workspacePopup else { return }
+                let savedId = UserDefaults.standard.string(forKey: self.selectedWorkspaceDefaultsKey) ?? ""
+                popup.removeAllItems()
+                popup.addItem(withTitle: "默认工作区")
+                var selectedIdx = 0
+                for (i, ws) in parsed.enumerated() {
+                    popup.addItem(withTitle: ws.name)
+                    if ws.id == savedId {
+                        selectedIdx = i + 1
+                    }
+                }
+                popup.selectItem(at: selectedIdx)
+            }
+        }.resume()
+    }
+
+    @objc private func attachClipboardClicked() {
+        let pb = NSPasteboard.general
+
+        // 1. Clipboard file URL
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           let firstFile = urls.first {
+            uploadAttachmentPayload(["localPath": firstFile.path], label: firstFile.lastPathComponent)
+            return
+        }
+
+        // 2. Clipboard image
+        if let image = NSImage(pasteboard: pb) {
+            var pngData: Data? = nil
+            if let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                let rep = NSBitmapImageRep(cgImage: cgImage)
+                pngData = rep.representation(using: .png, properties: [:])
+            } else if let tiff = image.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff) {
+                pngData = rep.representation(using: .png, properties: [:])
+            }
+            if let data = pngData, !data.isEmpty {
+                let filename = "clipboard-\(Int(Date().timeIntervalSince1970)).png"
+                uploadAttachmentPayload([
+                    "name": filename,
+                    "mimeType": "image/png",
+                    "dataBase64": data.base64EncodedString(),
+                ], label: "剪贴板图片")
+                return
+            }
+        }
+
+        // 3. Clipboard text
+        if let text = pb.string(forType: .string), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let lineCount = text.components(separatedBy: .newlines).count
+            let filename = "clipboard-\(lineCount)lines.txt"
+            uploadAttachmentPayload([
+                "name": filename,
+                "mimeType": "text/plain; charset=utf-8",
+                "textContent": text,
+            ], label: "剪贴板文本")
+            return
+        }
+
+        setStatus("剪贴板为空，无可附加内容", isError: true)
+    }
+
+    @objc private func captureRegionClicked() {
+        setStatus("请选择截屏区域（按 Esc 取消）…")
+        hide()
+        onRequestRegionCapture { [weak self] attachment, errorMsg in
+            guard let self = self else { return }
+            self.show(resetTransientStatus: false)
+            if let att = attachment {
+                self.attachments.append(att)
+                self.rebuildAttachmentChips()
+                self.setStatus("已附加区域截屏：\(att.name)")
+            } else if let err = errorMsg, !err.isEmpty {
+                self.setStatus(err, isError: err != "已取消截屏")
+            } else {
+                self.setStatus("")
+            }
+        }
+    }
+
+    private func uploadAttachmentPayload(_ body: [String: Any], label: String) {
+        let base = adminBaseURLProvider()
+        guard let url = URL(string: "\(base)/api/attachments"),
+              let bodyData = try? JSONSerialization.data(withJSONObject: body, options: []) else {
+            setStatus("无法构建附件上传请求", isError: true)
+            return
+        }
+        setStatus("正在上传\(label)…")
+        clipboardButton?.isEnabled = false
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 15.0
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = bodyData
+
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, err in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.clipboardButton?.isEnabled = true
+                let statusCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                guard err == nil, statusCode >= 200, statusCode < 300,
+                      let data = data,
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let attDict = json["attachment"] as? [String: Any],
+                      let attId = attDict["id"] as? String else {
+                    let serverErr = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["error"] as? String
+                    self.setStatus("上传失败：\(serverErr ?? err?.localizedDescription ?? "HTTP \(statusCode)")", isError: true)
+                    return
+                }
+                let att = QuickEntryAttachment(
+                    id: attId,
+                    name: (attDict["name"] as? String) ?? label,
+                    kind: (attDict["kind"] as? String) ?? "file",
+                    rawDict: attDict
+                )
+                self.attachments.append(att)
+                self.rebuildAttachmentChips()
+                self.setStatus("已附加：\(att.name)")
+            }
+        }.resume()
+    }
+
+    @objc private func submitButtonClicked() {
+        submitNewChat()
+    }
+
+    private func submitNewChat() {
+        guard !isSubmitting else { return }
+        let promptText = (textView?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if promptText.isEmpty && attachments.isEmpty {
+            if !lastCreatedChatId.isEmpty {
+                jumpToCreatedChatClicked()
+                return
+            }
+            setStatus("请先输入内容或附加剪贴板/截屏", isError: true)
+            return
+        }
+
+        let base = adminBaseURLProvider()
+        guard let url = URL(string: "\(base)/api/chats") else {
+            setStatus("无效的管理服务地址", isError: true)
+            return
+        }
+
+        let ws = selectedWorkspace()
+        let firstLine = promptText.components(separatedBy: .newlines).first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let derivedTitle: String
+        if !firstLine.isEmpty {
+            derivedTitle = firstLine.count > 36 ? String(firstLine.prefix(35)) + "…" : firstLine
+        } else if let firstAtt = attachments.first {
+            derivedTitle = "快捷对话 · \(firstAtt.name)"
+        } else {
+            derivedTitle = "快捷对话"
+        }
+
+        var payload: [String: Any] = [
+            "title": derivedTitle,
+            "initialPrompt": promptText.isEmpty ? "请查看附件内容并协助处理。" : promptText,
+            "initialAttachments": attachments.map { $0.rawDict },
+        ]
+        if let ws = ws {
+            payload["workspaceId"] = ws.id
+            if !ws.defaultCwd.isEmpty {
+                payload["defaultCwd"] = ws.defaultCwd
+            }
+        }
+
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
+            setStatus("请求参数序列化失败", isError: true)
+            return
+        }
+
+        isSubmitting = true
+        sendButton?.isEnabled = false
+        setStatus("正在新建对话并发送…")
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 15.0
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = bodyData
+
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, err in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isSubmitting = false
+                self.sendButton?.isEnabled = true
+                let statusCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                guard err == nil, statusCode >= 200, statusCode < 300,
+                      let data = data,
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let chatObj = json["chat"] as? [String: Any],
+                      let chatId = chatObj["id"] as? String, !chatId.isEmpty else {
+                    let serverErr = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["error"] as? String
+                    self.setStatus("创建对话失败：\(serverErr ?? err?.localizedDescription ?? "HTTP \(statusCode)")", isError: true)
+                    return
+                }
+
+                self.lastCreatedChatId = chatId
+                self.textView?.string = ""
+                self.updatePlaceholderVisibility()
+                self.attachments.removeAll()
+                self.rebuildAttachmentChips()
+                self.setStatus("已新建对话并发送！按 Enter 或点击右侧按钮跳转主窗", isError: false, showJumpButton: true)
+                self.onChatCreatedNotify(chatId)
+            }
+        }.resume()
+    }
+
+    @objc private func jumpToCreatedChatClicked() {
+        let chatId = lastCreatedChatId
+        guard !chatId.isEmpty else { return }
+        hide()
+        onOpenCreatedChat(chatId)
+    }
+}
+
+final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarDelegate, WKUIDelegate, WKNavigationDelegate, WKScriptMessageHandler, UNUserNotificationCenterDelegate {
+    private let appMode: String = {
+        if let raw = ProcessInfo.processInfo.environment["WORKBENCH_BRIDGE_ENV"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() {
+            if raw == "dev" || raw == "development" { return "dev" }
+            if raw == "release" || raw == "prod" || raw == "production" { return "release" }
+        }
+        if let raw = Bundle.main.object(forInfoDictionaryKey: "WorkbenchMode") as? String,
+           raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "dev" {
+            return "dev"
+        }
+        return "release"
+    }()
+
+    private var isDevMode: Bool { appMode == "dev" }
+    private var appDisplayName: String { isDevMode ? "Agent Workbench Dev" : "Agent Workbench" }
+
+    private let adminPort: Int = {
+        if let raw = ProcessInfo.processInfo.environment["WORKBENCH_ADMIN_PORT"], let p = Int(raw), p > 0 {
+            return p
+        }
+        if let fromPlist = Bundle.main.object(forInfoDictionaryKey: "WorkbenchAdminPort") as? Int, fromPlist > 0 {
+            return fromPlist
+        }
+        if let fromPlistStr = Bundle.main.object(forInfoDictionaryKey: "WorkbenchAdminPort") as? String,
+           let p = Int(fromPlistStr), p > 0 {
+            return p
+        }
+        if let rawEnv = ProcessInfo.processInfo.environment["WORKBENCH_BRIDGE_ENV"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+           rawEnv == "dev" || rawEnv == "development" {
+            return 18766
+        }
+        if let rawMode = Bundle.main.object(forInfoDictionaryKey: "WorkbenchMode") as? String,
+           rawMode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "dev" {
+            return 18766
+        }
+        return 18765
+    }()
+
+    private var autoStartBridge: Bool {
+        if let raw = ProcessInfo.processInfo.environment["WORKBENCH_AUTOSTART_BRIDGE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() {
+            if ["1", "true", "yes", "on"].contains(raw) { return true }
+            if ["0", "false", "no", "off"].contains(raw) { return false }
+        }
+        if let fromPlist = Bundle.main.object(forInfoDictionaryKey: "WorkbenchAutoStartBridge") as? Bool {
+            return fromPlist
+        }
+        return !isDevMode
+    }
+
+    private var bundleBuildTime: String {
+        (Bundle.main.object(forInfoDictionaryKey: "WorkbenchBuildTime") as? String) ?? ""
+    }
+
+    private var adminBaseURL: String { "http://127.0.0.1:\(adminPort)" }
+
+    private var statusItem: NSStatusItem!
+    private var statusHeaderItem: NSMenuItem!
+    private var modeInfoItem: NSMenuItem!
+    private var pauseToggleItem: NSMenuItem!
+
+    private var window: UnifiedTitlebarWindow?
+    private var containerView: NSView?
+    private var webView: WKWebView?
+    private var adminProcess: Process?
+    private var pollTimer: Timer?
+
+    // Unified macOS titlebar constants & state (aligned with 48px frontend top bar)
+    private let unifiedHeaderHeight: CGFloat = 48.0
+    private let trafficLightStartX: CGFloat = 16.0
+    private let trafficLightSpacing: CGFloat = 20.0
+    private let windowThemeDefaultsKey = "WorkbenchLastWindowTheme"
+    private var isFullScreen = false
+    private var isAdjustingTrafficLights = false
+    private var trafficLightRepositionScheduled = false
+    private weak var observedTitlebarView: NSView?
+    private var titlebarFrameObserver: NSObjectProtocol?
+    private var currentWindowTheme: String = {
+        if let saved = UserDefaults.standard.string(forKey: "WorkbenchLastWindowTheme")?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+           saved == "light" || saved == "dark" {
+            return saved
+        }
+        return "dark"
+    }()
+
+    // Embedded native child WKWebView pool (per chatId) for the Right Resource Workbench Browser tab
+    private let mainBrowserHandlerName = "nativeBrowser"
+    private let innerBrowserHandlerName = "nativeBrowserInner"
+    private let nativeDesktopHandlerName = "nativeDesktop"
+
+    // Native Desktop: Companion Quick Entry, Carbon Global Hotkey, Notifications & Unread Badge
+    private var hotKeyRef: EventHotKeyRef?
+    private var hotKeyEventHandlerRef: EventHandlerRef?
+    private let hotKeySignature: OSType = 0x41574251 // 'AWBQ'
+    private let hotKeyIdValue: UInt32 = 1
+    private var quickEntryEnabled: Bool = true
+    private var quickEntryHotkey: QuickEntryHotkeySpec = .releaseDefault
+    private var quickEntryController: QuickEntryWindowController?
+    private var quickEntryMenuItem: NSMenuItem?
+    private var quickEntryToggleHotkeyItem: NSMenuItem?
+    private var quickEntryHotkeySubmenu: NSMenu?
+    private var unreadBadgeCount: Int = 0
+    private var lastStatusSymbolName: String = "bolt.circle"
+    private var lastStatusTooltip: String = ""
+    private var userNotificationsReady: Bool = false
+    private var userNotificationsAuthorized: Bool = false
+    private let logDateFormatter = ISO8601DateFormatter()
+    private let hiddenBrowserMinSize = NSSize(width: 1280, height: 800)
+    private var browserSlots: [String: BrowserChatSlot] = [:]
+    private var automationSlots: [String: BrowserChatSlot] = [:]
+    private var activeChatId: String = "default"
+    private var lastBrowserBoundsCSS: (x: Double, y: Double, width: Double, height: Double)?
+    private var lastBrowserVisible = false
+    private var isWorkbenchResizing = false
+
+    private var isRunning = false
+    private var isPaused = false
+    private var isConnected = false
+    private var stopServerOnQuit = false
+    private var serverVersionOutdated = false
+
+    private var codeDir: String {
+        if let fromPlist = Bundle.main.object(forInfoDictionaryKey: "WorkbenchCodeDir") as? String, !fromPlist.isEmpty {
+            if fromPlist == "__BUNDLED__" {
+                if let resPath = Bundle.main.resourcePath {
+                    return (resPath as NSString).appendingPathComponent("app")
+                }
+            } else {
+                return fromPlist
+            }
+        }
+        if let resPath = Bundle.main.resourcePath {
+            let bundledApp = (resPath as NSString).appendingPathComponent("app")
+            let bundledEntry = (bundledApp as NSString).appendingPathComponent("src/admin-server.mjs")
+            if FileManager.default.fileExists(atPath: bundledEntry) {
+                return bundledApp
+            }
+        }
+        if let fromPlist = Bundle.main.object(forInfoDictionaryKey: "WorkbenchRootDir") as? String, !fromPlist.isEmpty {
+            return fromPlist
+        }
+        return (NSHomeDirectory() as NSString).appendingPathComponent("agent-workbench")
+    }
+
+    private var dataDir: String {
+        if let fromEnv = ProcessInfo.processInfo.environment["WORKBENCH_BRIDGE_DATA_DIR"], !fromEnv.isEmpty {
+            return fromEnv
+        }
+        if let fromPlist = Bundle.main.object(forInfoDictionaryKey: "WorkbenchDataDir") as? String, !fromPlist.isEmpty {
+            return fromPlist
+        }
+        if isDevMode {
+            return (codeDir as NSString).appendingPathComponent(".dev-runtime")
+        }
+        if let fromPlist = Bundle.main.object(forInfoDictionaryKey: "WorkbenchRootDir") as? String, !fromPlist.isEmpty {
+            return fromPlist
+        }
+        return (NSHomeDirectory() as NSString).appendingPathComponent("agent-workbench")
+    }
+
+    private var stateDir: String {
+        (dataDir as NSString).appendingPathComponent("state")
+    }
+
+    private var nodePath: String {
+        if let fromPlist = Bundle.main.object(forInfoDictionaryKey: "WorkbenchNodePath") as? String,
+           FileManager.default.isExecutableFile(atPath: fromPlist) {
+            return fromPlist
+        }
+        let candidates = [
+            "/usr/local/bin/node",
+            "/opt/homebrew/bin/node",
+        ]
+        for c in candidates where FileManager.default.isExecutableFile(atPath: c) {
+            return c
+        }
+        return "/usr/bin/env"
+    }
+
+    private var bundledEnvPath: String {
+        if let fromPlist = Bundle.main.object(forInfoDictionaryKey: "WorkbenchEnvPath") as? String, !fromPlist.isEmpty {
+            return fromPlist
+        }
+        return "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        NSWindow.allowsAutomaticWindowTabbing = false
+        loadQuickEntryHotkeyPreferences()
+        setupMainMenu()
+        setupStatusBar()
+        setupWindow()
+        setupNotifications()
+        setupQuickEntryHotkey()
+        ensureAdminServerThenLoad()
+
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+            self?.refreshStatus()
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showMainWindow()
+        return true
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        pollTimer?.invalidate()
+        pollTimer = nil
+        unregisterQuickEntryHotkey()
+        if let handlerRef = hotKeyEventHandlerRef {
+            RemoveEventHandler(handlerRef)
+            hotKeyEventHandlerRef = nil
+        }
+        quickEntryController?.hide()
+        quickEntryController = nil
+        if let obs = titlebarFrameObserver {
+            NotificationCenter.default.removeObserver(obs)
+            titlebarFrameObserver = nil
+        }
+        observedTitlebarView = nil
+        teardownBrowserWebView()
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName: mainBrowserHandlerName)
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName: nativeDesktopHandlerName)
+        if stopServerOnQuit {
+            stopAdminServerProcess()
+        }
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        // Hide to menu bar instead of quitting so auto-reply keeps running
+        setForegroundBrowsersPassThrough(false)
+        sender.orderOut(nil)
+        return false
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        repositionTrafficLights()
+        if lastBrowserVisible {
+            applyBrowserBounds()
+        }
+    }
+
+    func windowDidEndLiveResize(_ notification: Notification) {
+        repositionTrafficLights()
+        scheduleTrafficLightsReposition()
+        if lastBrowserVisible {
+            applyBrowserBounds()
+        }
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        repositionTrafficLights()
+        scheduleTrafficLightsReposition()
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        setForegroundBrowsersPassThrough(false)
+        repositionTrafficLights()
+        scheduleTrafficLightsReposition()
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        repositionTrafficLights()
+        scheduleTrafficLightsReposition()
+    }
+
+    func windowDidChangeBackingProperties(_ notification: Notification) {
+        repositionTrafficLights()
+        scheduleTrafficLightsReposition()
+    }
+
+    func windowDidChangeScreen(_ notification: Notification) {
+        repositionTrafficLights()
+        scheduleTrafficLightsReposition()
+    }
+
+    func windowWillEnterFullScreen(_ notification: Notification) {
+        isFullScreen = true
+        notifyFullScreenChange(true)
+    }
+
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        isFullScreen = true
+        notifyFullScreenChange(true)
+        if lastBrowserVisible {
+            applyBrowserBounds()
+        }
+    }
+
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) {
+        isFullScreen = false
+        notifyFullScreenChange(false)
+        repositionTrafficLights()
+        scheduleTrafficLightsReposition()
+    }
+
+    func windowWillExitFullScreen(_ notification: Notification) {
+        isFullScreen = false
+        notifyFullScreenChange(false)
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        isFullScreen = false
+        notifyFullScreenChange(false)
+        repositionTrafficLights()
+        scheduleTrafficLightsReposition()
+        if lastBrowserVisible {
+            applyBrowserBounds()
+        }
+    }
+
+    func windowDidFailToExitFullScreen(_ window: NSWindow) {
+        isFullScreen = true
+        notifyFullScreenChange(true)
+    }
+
+    // MARK: - NSToolbarDelegate (empty transparent unified toolbar for 48px integrated titlebar)
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        []
+    }
+
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        []
+    }
+
+    func toolbarSelectableItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        []
+    }
+
+    // MARK: - Main Menu (enables Cmd+C / Cmd+V / Cmd+A / Cmd+W / Cmd+R in WKWebView)
+
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+
+        let appMenuItem = NSMenuItem()
+        mainMenu.addItem(appMenuItem)
+        let appMenu = NSMenu(title: appDisplayName)
+        appMenu.addItem(withTitle: isDevMode ? "打开开发控制台" : "打开管理控制台", action: #selector(showMainWindow), keyEquivalent: "o")
+        appMenu.addItem(withTitle: "打开全局快发窗", action: #selector(openQuickEntryFromMenu), keyEquivalent: "n")
+        appMenu.addItem(withTitle: "刷新界面", action: #selector(reloadWebView), keyEquivalent: "r")
+        let restartServerItem = appMenu.addItem(
+            withTitle: isDevMode ? "重启 Dev 后端服务（加载最新源码）" : "重启后台管理服务",
+            action: #selector(restartAdminServerFromMenu),
+            keyEquivalent: "R"
+        )
+        restartServerItem.keyEquivalentModifierMask = [.command, .shift]
+        appMenu.addItem(NSMenuItem.separator())
+        appMenu.addItem(withTitle: "隐藏窗口", action: #selector(hideMainWindow), keyEquivalent: "w")
+        appMenu.addItem(NSMenuItem.separator())
+        if isDevMode {
+            appMenu.addItem(withTitle: "退出开发版并停止 Dev 服务", action: #selector(quitAndStopService), keyEquivalent: "q")
+            appMenu.addItem(withTitle: "退出开发版（保持 Dev 服务运行）", action: #selector(quitKeepService), keyEquivalent: "")
+        } else {
+            appMenu.addItem(withTitle: "退出客户端（保持后台服务运行）", action: #selector(quitKeepService), keyEquivalent: "q")
+            appMenu.addItem(withTitle: "退出客户端并停止自动回复", action: #selector(quitAndStopService), keyEquivalent: "")
+        }
+        appMenuItem.submenu = appMenu
+
+        let editMenuItem = NSMenuItem()
+        mainMenu.addItem(editMenuItem)
+        let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(NSMenuItem.separator())
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+
+        NSApp.mainMenu = mainMenu
+    }
+
+    // MARK: - Menu Bar Status Item
+
+    private func setupStatusBar() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        updateStatusIcon(
+            symbolName: isDevMode ? "hammer.circle" : "bolt.circle",
+            tooltip: "\(appDisplayName) (:\(adminPort)) — 连接中"
+        )
+
+        let menu = NSMenu()
+
+        modeInfoItem = NSMenuItem(
+            title: isDevMode ? "模式：开发版 (Dev · :\(adminPort))" : "模式：构建版 (Release · :\(adminPort))",
+            action: nil,
+            keyEquivalent: ""
+        )
+        modeInfoItem.isEnabled = false
+        menu.addItem(modeInfoItem)
+
+        statusHeaderItem = NSMenuItem(title: "状态：连接中...", action: nil, keyEquivalent: "")
+        statusHeaderItem.isEnabled = false
+        menu.addItem(statusHeaderItem)
+        menu.addItem(NSMenuItem.separator())
+
+        let openItem = NSMenuItem(title: isDevMode ? "打开开发控制台" : "打开管理控制台", action: #selector(showMainWindow), keyEquivalent: "o")
+        openItem.target = self
+        menu.addItem(openItem)
+
+        let quickItem = NSMenuItem(
+            title: "快速发起对话（\(quickEntryHotkey.displayString)）",
+            action: #selector(openQuickEntryFromMenu),
+            keyEquivalent: ""
+        )
+        quickItem.target = self
+        quickEntryMenuItem = quickItem
+        menu.addItem(quickItem)
+
+        let hotkeyParent = NSMenuItem(title: "全局快发快捷键", action: nil, keyEquivalent: "")
+        let hotkeyMenu = NSMenu(title: "全局快发快捷键")
+        let toggleHotkeyItem = NSMenuItem(
+            title: "启用全局快捷键",
+            action: #selector(toggleQuickEntryHotkeyFromMenu),
+            keyEquivalent: ""
+        )
+        toggleHotkeyItem.target = self
+        quickEntryToggleHotkeyItem = toggleHotkeyItem
+        hotkeyMenu.addItem(toggleHotkeyItem)
+        hotkeyMenu.addItem(NSMenuItem.separator())
+
+        for (idx, preset) in QuickEntryHotkeySpec.presets.enumerated() {
+            let pItem = NSMenuItem(title: preset.title, action: #selector(selectQuickEntryPreset(_:)), keyEquivalent: "")
+            pItem.target = self
+            pItem.tag = idx
+            hotkeyMenu.addItem(pItem)
+        }
+        hotkeyMenu.addItem(NSMenuItem.separator())
+
+        let customItem = NSMenuItem(title: "自定义快捷键…", action: #selector(rebindQuickEntryHotkeyCustom), keyEquivalent: "")
+        customItem.target = self
+        hotkeyMenu.addItem(customItem)
+
+        let resetItem = NSMenuItem(
+            title: "恢复默认（\(defaultQuickEntryHotkey().displayString)）",
+            action: #selector(resetQuickEntryHotkeyDefault),
+            keyEquivalent: ""
+        )
+        resetItem.target = self
+        hotkeyMenu.addItem(resetItem)
+
+        hotkeyParent.submenu = hotkeyMenu
+        quickEntryHotkeySubmenu = hotkeyMenu
+        menu.addItem(hotkeyParent)
+        refreshQuickEntryMenuState()
+
+        menu.addItem(NSMenuItem.separator())
+
+        pauseToggleItem = NSMenuItem(title: isDevMode ? "启动桥接服务" : "暂停自动回复", action: #selector(togglePauseFromMenu), keyEquivalent: "p")
+        pauseToggleItem.target = self
+        menu.addItem(pauseToggleItem)
+
+        let restartItem = NSMenuItem(title: "重启桥接服务", action: #selector(restartBridgeFromMenu), keyEquivalent: "")
+        restartItem.target = self
+        menu.addItem(restartItem)
+
+        let restartAdminItem = NSMenuItem(
+            title: isDevMode ? "重启 Dev 后端服务（加载最新源码）" : "重启后台管理服务",
+            action: #selector(restartAdminServerFromMenu),
+            keyEquivalent: ""
+        )
+        restartAdminItem.target = self
+        menu.addItem(restartAdminItem)
+
+        menu.addItem(NSMenuItem.separator())
+
+        let browserItem = NSMenuItem(title: "在浏览器中打开 (:\(adminPort))", action: #selector(openInBrowser), keyEquivalent: "")
+        browserItem.target = self
+        menu.addItem(browserItem)
+
+        let logsItem = NSMenuItem(title: isDevMode ? "打开 Dev 数据目录 (.dev-runtime)" : "打开状态与日志目录", action: #selector(openStateFolder), keyEquivalent: "")
+        logsItem.target = self
+        menu.addItem(logsItem)
+
+        if isDevMode {
+            let sourceItem = NSMenuItem(title: "打开源码目录", action: #selector(openCodeFolder), keyEquivalent: "")
+            sourceItem.target = self
+            menu.addItem(sourceItem)
+        }
+
+        menu.addItem(NSMenuItem.separator())
+
+        if isDevMode {
+            let quitStopItem = NSMenuItem(title: "退出开发版并停止 Dev 服务", action: #selector(quitAndStopService), keyEquivalent: "")
+            quitStopItem.target = self
+            menu.addItem(quitStopItem)
+
+            let quitKeepItem = NSMenuItem(title: "退出开发版（保持 Dev 服务运行）", action: #selector(quitKeepService), keyEquivalent: "")
+            quitKeepItem.target = self
+            menu.addItem(quitKeepItem)
+        } else {
+            let quitKeepItem = NSMenuItem(title: "退出客户端（保持后台服务运行）", action: #selector(quitKeepService), keyEquivalent: "")
+            quitKeepItem.target = self
+            menu.addItem(quitKeepItem)
+
+            let quitStopItem = NSMenuItem(title: "退出客户端并停止自动回复", action: #selector(quitAndStopService), keyEquivalent: "")
+            quitStopItem.target = self
+            menu.addItem(quitStopItem)
+        }
+
+        statusItem.menu = menu
+    }
+
+    private func updateStatusIcon(symbolName: String, tooltip: String) {
+        lastStatusSymbolName = symbolName
+        lastStatusTooltip = tooltip
+        guard let button = statusItem.button else { return }
+        let resolvedSymbol = isDevMode
+            ? (symbolName.hasPrefix("exclamationmark") ? "exclamationmark.triangle.fill" : "hammer.circle.fill")
+            : symbolName
+        let badgeSuffix = unreadBadgeCount > 0 ? " \(unreadBadgeCount > 99 ? "99+" : "\(unreadBadgeCount)")" : ""
+        if let img = NSImage(systemSymbolName: resolvedSymbol, accessibilityDescription: appDisplayName) {
+            img.isTemplate = true
+            button.image = img
+            if isDevMode {
+                button.imagePosition = .imageLeft
+                button.title = " DEV\(badgeSuffix)"
+            } else if !badgeSuffix.isEmpty {
+                button.imagePosition = .imageLeft
+                button.title = badgeSuffix
+            } else {
+                button.imagePosition = .imageOnly
+                button.title = ""
+            }
+        } else {
+            button.title = isDevMode ? "🛠 DEV\(badgeSuffix)" : "⚡\(badgeSuffix)"
+        }
+        button.toolTip = unreadBadgeCount > 0 ? "\(tooltip) · \(unreadBadgeCount) 项待处理" : tooltip
+    }
+
+    // MARK: - Main Window + WKWebView
+
+    private func setupWindow() {
+        let contentRect = NSRect(x: 0, y: 0, width: 1180, height: 780)
+        let win = UnifiedTitlebarWindow(
+            contentRect: contentRect,
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = isDevMode
+            ? "[DEV] Agent Workbench — 开发控制台 (:\(adminPort))"
+            : "Agent Workbench — 管理控制台"
+        win.titleVisibility = .hidden
+        win.titlebarAppearsTransparent = true
+        win.titlebarSeparatorStyle = .none
+        win.isMovableByWindowBackground = false
+        win.collectionBehavior.insert(.fullScreenPrimary)
+
+        let toolbar = NSToolbar(identifier: "WorkbenchUnifiedTitlebar")
+        toolbar.delegate = self
+        toolbar.allowsUserCustomization = false
+        toolbar.autosavesConfiguration = false
+        toolbar.displayMode = .iconOnly
+        win.toolbar = toolbar
+        win.toolbarStyle = .unified
+
+        win.minSize = NSSize(width: 900, height: 600)
+        win.center()
+        if isDevMode {
+            let origin = win.frame.origin
+            win.setFrameOrigin(NSPoint(x: origin.x + 36, y: max(40, origin.y - 36)))
+        }
+        win.delegate = self
+        win.isReleasedWhenClosed = false
+        win.onLayoutTrafficLights = { [weak self] in
+            self?.repositionTrafficLights()
+        }
+
+        let container = NSView(frame: contentRect)
+        container.wantsLayer = true
+        container.autoresizingMask = [.width, .height]
+
+        let cfg = WKWebViewConfiguration()
+        cfg.preferences.setValue(true, forKey: "developerExtrasEnabled")
+        let nativeFlagScript = WKUserScript(
+            source: """
+            window.__WORKBENCH_NATIVE_BROWSER__ = true;
+            window.__WORKBENCH_NATIVE_DESKTOP__ = true;
+            window.__WORKBENCH_APP_MODE__ = \(isDevMode ? "'dev'" : "'release'");
+            window.__WORKBENCH_NATIVE_MAC_TITLEBAR__ = true;
+            window.__WORKBENCH_MAC_FULLSCREEN__ = false;
+            """,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        )
+        cfg.userContentController.addUserScript(nativeFlagScript)
+        cfg.userContentController.add(WeakScriptMessageHandler(self), name: mainBrowserHandlerName)
+        cfg.userContentController.add(WeakScriptMessageHandler(self), name: nativeDesktopHandlerName)
+
+        let wv = WKWebView(frame: container.bounds, configuration: cfg)
+        wv.autoresizingMask = [.width, .height]
+        wv.uiDelegate = self
+        wv.navigationDelegate = self
+        let modeBadgeHtml = isDevMode
+            ? "<span style=\"display:inline-block;padding:2px 8px;margin-right:8px;border-radius:4px;background:#f59e0b;color:#111;font-weight:700;font-size:12px;\">DEV</span>"
+            : ""
+        let initialBg = currentWindowTheme == "light" ? "#fcfcfc" : "#0a0a0a"
+        let initialFg = currentWindowTheme == "light" ? "#71717b" : "#a1a1aa"
+        wv.loadHTMLString(
+            """
+            <html><body style="font-family:-apple-system;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;color:\(initialFg);background:\(initialBg);">
+              <div>\(modeBadgeHtml)正在连接 \(appDisplayName) 本地管理服务 (127.0.0.1:\(adminPort))...</div>
+            </body></html>
+            """,
+            baseURL: nil
+        )
+
+        container.addSubview(wv)
+        win.contentView = container
+        self.window = win
+        self.containerView = container
+        self.webView = wv
+
+        applyWindowTheme(currentWindowTheme, persist: false)
+        showMainWindow()
+    }
+
+    private func installTitlebarObserverIfNeeded(on titlebarView: NSView) {
+        if observedTitlebarView === titlebarView { return }
+        if let obs = titlebarFrameObserver {
+            NotificationCenter.default.removeObserver(obs)
+            titlebarFrameObserver = nil
+        }
+        observedTitlebarView = titlebarView
+        titlebarView.postsFrameChangedNotifications = true
+        titlebarFrameObserver = NotificationCenter.default.addObserver(
+            forName: NSView.frameDidChangeNotification,
+            object: titlebarView,
+            queue: .main
+        ) { [weak self] _ in
+            self?.scheduleTrafficLightsReposition()
+        }
+    }
+
+    private func scheduleTrafficLightsReposition() {
+        guard !trafficLightRepositionScheduled else { return }
+        trafficLightRepositionScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.trafficLightRepositionScheduled = false
+            self.repositionTrafficLights()
+        }
+    }
+
+    private func repositionTrafficLights() {
+        guard !isAdjustingTrafficLights else { return }
+        guard let win = window else { return }
+        guard !isFullScreen, !win.styleMask.contains(.fullScreen) else { return }
+
+        guard let closeBtn = win.standardWindowButton(.closeButton),
+              let minBtn = win.standardWindowButton(.miniaturizeButton),
+              let zoomBtn = win.standardWindowButton(.zoomButton),
+              let titlebarView = closeBtn.superview,
+              minBtn.superview === titlebarView,
+              zoomBtn.superview === titlebarView,
+              titlebarView.window === win else {
+            return
+        }
+
+        installTitlebarObserverIfNeeded(on: titlebarView)
+
+        let titlebarHeight = titlebarView.bounds.height
+        guard titlebarHeight > 0 else { return }
+
+        isAdjustingTrafficLights = true
+        defer { isAdjustingTrafficLights = false }
+
+        let buttons = [closeBtn, minBtn, zoomBtn]
+        for (idx, btn) in buttons.enumerated() {
+            let btnSize = btn.frame.size
+            guard btnSize.height > 0 else { continue }
+            let targetX = trafficLightStartX + CGFloat(idx) * trafficLightSpacing
+            let rawY = titlebarView.isFlipped
+                ? round((unifiedHeaderHeight - btnSize.height) / 2.0)
+                : round(titlebarHeight - (unifiedHeaderHeight / 2.0) - (btnSize.height / 2.0))
+            let maxY = max(0.0, titlebarHeight - btnSize.height)
+            let targetY = min(max(rawY, 0.0), maxY)
+            if abs(btn.frame.origin.x - targetX) > 0.5 || abs(btn.frame.origin.y - targetY) > 0.5 {
+                btn.setFrameOrigin(NSPoint(x: targetX, y: targetY))
+            }
+        }
+    }
+
+    private func notifyFullScreenChange(_ fullscreen: Bool, forceDispatch: Bool = false) {
+        let valueLiteral = fullscreen ? "true" : "false"
+        let condition = forceDispatch ? "true" : "prev !== next"
+        let js = """
+        (function() {
+          var next = \(valueLiteral);
+          var prev = !!window.__WORKBENCH_MAC_FULLSCREEN__;
+          window.__WORKBENCH_MAC_FULLSCREEN__ = next;
+          if (\(condition)) {
+            window.dispatchEvent(new CustomEvent('workbench-native-fullscreen', { detail: { fullscreen: next } }));
+          }
+        })();
+        """
+        webView?.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    private func handleWindowStartDrag() {
+        guard let win = window else { return }
+        guard !isFullScreen, !win.styleMask.contains(.fullScreen) else { return }
+        guard (NSEvent.pressedMouseButtons & 1) != 0 else {
+            win.clearLastLeftMouseDownEvent()
+            return
+        }
+        let currentEvt = NSApp.currentEvent
+        let dragEvent: NSEvent?
+        if let evt = currentEvt,
+           (evt.type == .leftMouseDown || evt.type == .leftMouseDragged),
+           evt.window === win {
+            dragEvent = evt
+        } else if let fallback = win.lastLeftMouseDownEvent, fallback.window === win {
+            dragEvent = fallback
+        } else if let evt = currentEvt,
+                  (evt.type == .leftMouseDown || evt.type == .leftMouseDragged) {
+            dragEvent = evt
+        } else {
+            dragEvent = nil
+        }
+        guard let evt = dragEvent else { return }
+        if evt.type == .leftMouseDown && evt.clickCount >= 2 {
+            return
+        }
+        win.performDrag(with: evt)
+        win.clearLastLeftMouseDownEvent()
+    }
+
+    private func handleWindowToggleZoom() {
+        guard let win = window else { return }
+        guard !isFullScreen, !win.styleMask.contains(.fullScreen) else { return }
+        let pref = (UserDefaults.standard.string(forKey: "AppleActionOnDoubleClick") ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        switch pref {
+        case "minimize":
+            win.miniaturize(nil)
+        case "none":
+            break
+        default:
+            win.performZoom(nil)
+        }
+    }
+
+    private func applyWindowTheme(_ rawTheme: String, persist: Bool = true) {
+        let normalized = rawTheme.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard normalized == "dark" || normalized == "light" else { return }
+        currentWindowTheme = normalized
+        if persist {
+            UserDefaults.standard.set(normalized, forKey: windowThemeDefaultsKey)
+        }
+
+        let isDark = (normalized == "dark")
+        let appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
+        let bgColor = isDark
+            ? NSColor(srgbRed: 10.0 / 255.0, green: 10.0 / 255.0, blue: 10.0 / 255.0, alpha: 1.0)
+            : NSColor(srgbRed: 252.0 / 255.0, green: 252.0 / 255.0, blue: 252.0 / 255.0, alpha: 1.0)
+
+        window?.appearance = appearance
+        window?.backgroundColor = bgColor
+        containerView?.layer?.backgroundColor = bgColor.cgColor
+        webView?.underPageBackgroundColor = bgColor
+        quickEntryController?.applyTheme(normalized)
+    }
+
+    @objc private func showMainWindow() {
+        guard let win = window else { return }
+        win.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        repositionTrafficLights()
+        scheduleTrafficLightsReposition()
+    }
+
+    @objc private func hideMainWindow() {
+        window?.orderOut(nil)
+    }
+
+    @objc private func reloadWebView() {
+        hideBrowserWebView(disableInspect: true)
+        if let url = URL(string: adminBaseURL) {
+            webView?.load(URLRequest(url: url))
+        }
+    }
+
+    // MARK: - Admin Server Lifecycle
+
+    private struct ProbeResult {
+        let alive: Bool
+        let mode: String?
+        let codeDir: String?
+        let buildTime: String?
+    }
+
+    private func ensureAdminServerThenLoad() {
+        probeAdminServer { [weak self] probe in
+            guard let self = self else { return }
+            if probe.alive {
+                if let remoteMode = probe.mode, !remoteMode.isEmpty, remoteMode != self.appMode {
+                    self.showErrorHTML(
+                        "端口 127.0.0.1:\(self.adminPort) 当前运行的是 \(remoteMode) 模式服务，与本客户端（\(self.appMode) 模式）不匹配。请调整 WORKBENCH_ADMIN_PORT 或关闭冲突服务。"
+                    )
+                    return
+                }
+                self.loadDashboard()
+                self.refreshStatus()
+            } else {
+                self.spawnAdminServer()
+                self.waitForAdminServer(attempts: 30)
+            }
+        }
+    }
+
+    private func probeAdminServer(completion: @escaping (ProbeResult) -> Void) {
+        guard let url = URL(string: "\(adminBaseURL)/api/status") else {
+            completion(ProbeResult(alive: false, mode: nil, codeDir: nil, buildTime: nil))
+            return
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 1.5
+        URLSession.shared.dataTask(with: req) { data, resp, err in
+            let ok = err == nil && (resp as? HTTPURLResponse)?.statusCode == 200
+            var mode: String? = nil
+            var remoteCodeDir: String? = nil
+            var remoteBuildTime: String? = nil
+            if ok, let data = data,
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let status = json["status"] as? [String: Any],
+               let runtime = status["runtime"] as? [String: Any] {
+                mode = runtime["mode"] as? String
+                remoteCodeDir = runtime["codeDir"] as? String
+                remoteBuildTime = runtime["buildTime"] as? String
+            }
+            DispatchQueue.main.async {
+                completion(ProbeResult(alive: ok, mode: mode, codeDir: remoteCodeDir, buildTime: remoteBuildTime))
+            }
+        }.resume()
+    }
+
+    private func spawnAdminServer() {
+        let serverScript = (codeDir as NSString).appendingPathComponent("src/admin-server.mjs")
+        let configFile = (dataDir as NSString).appendingPathComponent("config.json")
+        guard FileManager.default.fileExists(atPath: serverScript) else {
+            showErrorHTML("找不到管理服务脚本：\(serverScript)")
+            return
+        }
+
+        let proc = Process()
+        let resolvedNode = nodePath
+        var serverArgs = [
+            serverScript,
+            "--mode", appMode,
+            "--port", "\(adminPort)",
+            "--data-dir", dataDir,
+            "--config", configFile,
+            autoStartBridge ? "--autostart-bridge" : "--no-autostart",
+        ]
+        if resolvedNode == "/usr/bin/env" {
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            serverArgs.insert("node", at: 0)
+            proc.arguments = serverArgs
+        } else {
+            proc.executableURL = URL(fileURLWithPath: resolvedNode)
+            proc.arguments = serverArgs
+        }
+        proc.currentDirectoryURL = URL(fileURLWithPath: codeDir)
+
+        var env = ProcessInfo.processInfo.environment
+        let existingPath = env["PATH"] ?? ""
+        env["PATH"] = existingPath.isEmpty ? bundledEnvPath : "\(bundledEnvPath):\(existingPath)"
+        env["WORKBENCH_BRIDGE_ENV"] = appMode
+        env["WORKBENCH_BRIDGE_DATA_DIR"] = dataDir
+        env["WORKBENCH_ADMIN_PORT"] = "\(adminPort)"
+        proc.environment = env
+
+        let currentStateDir = stateDir
+        try? FileManager.default.createDirectory(atPath: currentStateDir, withIntermediateDirectories: true)
+        let bootLogPath = (currentStateDir as NSString).appendingPathComponent("desktop-boot.log")
+        if !FileManager.default.fileExists(atPath: bootLogPath) {
+            FileManager.default.createFile(atPath: bootLogPath, contents: nil)
+        }
+        if let fh = FileHandle(forWritingAtPath: bootLogPath) {
+            fh.seekToEndOfFile()
+            proc.standardOutput = fh
+            proc.standardError = fh
+        }
+
+        do {
+            try proc.run()
+            self.adminProcess = proc
+        } catch {
+            showErrorHTML("启动 admin-server 失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func waitForAdminServer(attempts: Int) {
+        probeAdminServer { [weak self] probe in
+            guard let self = self else { return }
+            if probe.alive {
+                self.loadDashboard()
+                self.refreshStatus()
+            } else if attempts > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                    self.waitForAdminServer(attempts: attempts - 1)
+                }
+            } else {
+                self.showErrorHTML("本地管理服务启动超时，请查看 \(self.stateDir)/desktop-boot.log")
+            }
+        }
+    }
+
+    private func loadDashboard() {
+        hideBrowserWebView(disableInspect: true)
+        guard let url = URL(string: adminBaseURL) else { return }
+        webView?.load(URLRequest(url: url))
+    }
+
+    private func showErrorHTML(_ message: String) {
+        hideBrowserWebView(disableInspect: true)
+        let escaped = message
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+        let bg = currentWindowTheme == "light" ? "#fcfcfc" : "#0a0a0a"
+        let bodyFg = currentWindowTheme == "light" ? "#27272a" : "#e4e4e7"
+        webView?.loadHTMLString(
+            """
+            <html><body style="font-family:-apple-system;padding:64px 36px 36px;margin:0;color:#ef4444;background:\(bg);">
+              <h3>\(appDisplayName) 启动遇到问题</h3>
+              <p style="color:\(bodyFg);">\(escaped)</p>
+            </body></html>
+            """,
+            baseURL: nil
+        )
+    }
+
+    private func stopAdminServerProcess() {
+        if let proc = adminProcess, proc.isRunning {
+            proc.terminate()
+            proc.waitUntilExit()
+            adminProcess = nil
+            return
+        }
+        // Fallback: stop detached admin.pid scoped to this mode's dataDir
+        let pidPath = (stateDir as NSString).appendingPathComponent("admin.pid")
+        if let content = try? String(contentsOfFile: pidPath, encoding: .utf8),
+           let pid = Int32(content.trimmingCharacters(in: .whitespacesAndNewlines)),
+           pid > 1 {
+            kill(pid, SIGTERM)
+        }
+    }
+
+    @objc private func restartAdminServerFromMenu() {
+        stopAdminServerProcess()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            guard let self = self else { return }
+            self.spawnAdminServer()
+            self.waitForAdminServer(attempts: 30)
+        }
+    }
+
+    // MARK: - Status Polling & Menu Actions
+
+    private func refreshStatus() {
+        guard let url = URL(string: "\(adminBaseURL)/api/status") else { return }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 2.0
+        URLSession.shared.dataTask(with: req) { [weak self] data, _, err in
+            guard let self = self else { return }
+            guard err == nil,
+                  let data = data,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let status = json["status"] as? [String: Any] else {
+                DispatchQueue.main.async {
+                    self.isRunning = false
+                    self.isConnected = false
+                    self.statusHeaderItem.title = "状态：管理服务未连接"
+                    self.updateStatusIcon(symbolName: "exclamationmark.circle", tooltip: "\(self.appDisplayName) (:\(self.adminPort)) — 未连接")
+                }
+                return
+            }
+
+            let running = status["running"] as? Bool ?? false
+            let paused = status["paused"] as? Bool ?? false
+            let connected = status["connected"] as? Bool ?? false
+            let account = status["account"] as? [String: Any]
+            let displayName = (account?["myDisplayName"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                ?? (account?["myUserName"] as? String)
+                ?? ""
+            let stats = status["stats"] as? [String: Any]
+            let replied = stats?["replied"] as? Int ?? 0
+            let skipped = stats?["skipped"] as? Int ?? 0
+            let runtime = status["runtime"] as? [String: Any]
+            let remoteCodeDir = runtime?["codeDir"] as? String ?? ""
+            let remoteBuildTime = runtime?["buildTime"] as? String ?? ""
+            let outdated = !self.isDevMode && (
+                (!remoteCodeDir.isEmpty && remoteCodeDir != self.codeDir) ||
+                (!self.bundleBuildTime.isEmpty && remoteBuildTime != self.bundleBuildTime)
+            )
+
+            DispatchQueue.main.async {
+                self.isRunning = running
+                self.isPaused = paused
+                self.isConnected = connected
+                self.serverVersionOutdated = outdated
+
+                if self.isDevMode {
+                    self.modeInfoItem.title = "模式：开发版 (Dev · :\(self.adminPort))"
+                } else if outdated {
+                    self.modeInfoItem.title = "模式：构建版 (:\(self.adminPort)) · 后端可重启升级"
+                } else {
+                    self.modeInfoItem.title = "模式：构建版 (Release · :\(self.adminPort))"
+                }
+
+                let namePrefix = displayName.isEmpty ? "" : "\(displayName) · "
+                if !running {
+                    self.statusHeaderItem.title = self.isDevMode
+                        ? "桥接未连接（安全隔离） · 已回 \(replied) / 跳过 \(skipped)"
+                        : "已停止 · \(namePrefix)已回 \(replied) / 跳过 \(skipped)"
+                    self.pauseToggleItem.title = self.isDevMode ? "启动桥接服务" : "启动服务"
+                    self.updateStatusIcon(symbolName: "stop.circle", tooltip: "\(self.appDisplayName) (:\(self.adminPort)) — 已停止")
+                } else if !connected {
+                    self.statusHeaderItem.title = "桥接未连接 · \(namePrefix)重连中"
+                    self.pauseToggleItem.title = paused ? "恢复自动回复" : "暂停自动回复"
+                    self.updateStatusIcon(symbolName: "exclamationmark.circle.fill", tooltip: "\(self.appDisplayName) (:\(self.adminPort)) — 桥接管道未连接")
+                } else if paused {
+                    self.statusHeaderItem.title = "已暂停 · \(namePrefix)已回 \(replied) / 跳过 \(skipped)"
+                    self.pauseToggleItem.title = "恢复自动回复"
+                    self.updateStatusIcon(symbolName: "pause.circle.fill", tooltip: "\(self.appDisplayName) (:\(self.adminPort)) — 自动回复已暂停")
+                } else {
+                    self.statusHeaderItem.title = "运行中 · \(namePrefix)已回 \(replied) / 跳过 \(skipped)"
+                    self.pauseToggleItem.title = "暂停自动回复"
+                    self.updateStatusIcon(symbolName: "bolt.circle.fill", tooltip: "\(self.appDisplayName) (:\(self.adminPort)) — 自动回复运行中")
+                }
+            }
+        }.resume()
+    }
+
+    private func postAPI(_ path: String) {
+        guard let url = URL(string: "\(adminBaseURL)\(path)") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 10.0
+        URLSession.shared.dataTask(with: req) { [weak self] _, _, _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                self?.refreshStatus()
+            }
+        }.resume()
+    }
+
+    @objc private func togglePauseFromMenu() {
+        if !isRunning {
+            postAPI("/api/bridge/start")
+        } else if isPaused {
+            postAPI("/api/bridge/resume")
+        } else {
+            postAPI("/api/bridge/pause")
+        }
+    }
+
+    @objc private func restartBridgeFromMenu() {
+        postAPI("/api/bridge/restart")
+    }
+
+    @objc private func openInBrowser() {
+        if let url = URL(string: adminBaseURL) {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func openStateFolder() {
+        let target = isDevMode ? dataDir : stateDir
+        try? FileManager.default.createDirectory(atPath: target, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(URL(fileURLWithPath: target))
+    }
+
+    @objc private func openCodeFolder() {
+        NSWorkspace.shared.open(URL(fileURLWithPath: codeDir))
+    }
+
+    @objc private func quitKeepService() {
+        stopServerOnQuit = false
+        NSApp.terminate(nil)
+    }
+
+    @objc private func quitAndStopService() {
+        stopServerOnQuit = true
+        NSApp.terminate(nil)
+    }
+
+    // MARK: - Native Embedded Browser (Per-Chat WKWebView Pool + Telemetry + Agent Automation + Element Picker)
+
+    private func resolvedChatId(from dict: [String: Any], fallbackToActive: Bool = true) -> String {
+        if let raw = dict["chatId"] as? String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return fallbackToActive ? activeChatId : "default"
+    }
+
+    private func slot(for webView: WKWebView) -> BrowserChatSlot? {
+        for slot in browserSlots.values where slot.webView === webView {
+            return slot
+        }
+        return nil
+    }
+
+    private func automationSlot(for webView: WKWebView) -> BrowserChatSlot? {
+        for slot in automationSlots.values where slot.webView === webView {
+            return slot
+        }
+        return nil
+    }
+
+    private func anySlot(for webView: WKWebView) -> BrowserChatSlot? {
+        slot(for: webView) ?? automationSlot(for: webView)
+    }
+
+    private func makeBrowserWebViewConfiguration(chatId: String, isBackground: Bool) -> WKWebViewConfiguration {
+        let cfg = WKWebViewConfiguration()
+        cfg.websiteDataStore = .default()
+        cfg.preferences.setValue(true, forKey: "developerExtrasEnabled")
+        cfg.preferences.javaScriptCanOpenWindowsAutomatically = true
+        cfg.applicationNameForUserAgent = "Version/17.6 Safari/605.1.15"
+        if isBackground {
+            cfg.mediaTypesRequiringUserActionForPlayback = .all
+        }
+
+        let telemetryScript = WKUserScript(
+            source: buildTelemetryUserScript(chatId: chatId),
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        )
+        cfg.userContentController.addUserScript(telemetryScript)
+        cfg.userContentController.add(WeakScriptMessageHandler(self), name: innerBrowserHandlerName)
+        return cfg
+    }
+
+    private func attachNavObservers(to slot: BrowserChatSlot) {
+        let bwv = slot.webView
+        slot.kvoObservations = [
+            bwv.observe(\.url, options: [.new]) { [weak self, weak slot] _, _ in
+                guard let self = self, let slot = slot else { return }
+                self.emitBrowserNavState(for: slot)
+            },
+            bwv.observe(\.title, options: [.new]) { [weak self, weak slot] _, _ in
+                guard let self = self, let slot = slot else { return }
+                self.emitBrowserNavState(for: slot)
+            },
+            bwv.observe(\.canGoBack, options: [.new]) { [weak self, weak slot] _, _ in
+                guard let self = self, let slot = slot else { return }
+                self.emitBrowserNavState(for: slot)
+            },
+            bwv.observe(\.canGoForward, options: [.new]) { [weak self, weak slot] _, _ in
+                guard let self = self, let slot = slot else { return }
+                self.emitBrowserNavState(for: slot)
+            },
+            bwv.observe(\.isLoading, options: [.new]) { [weak self, weak slot] _, _ in
+                guard let self = self, let slot = slot else { return }
+                self.emitBrowserNavState(for: slot)
+            },
+        ]
+    }
+
+    @discardableResult
+    private func ensureBrowserSlot(chatId: String) -> BrowserChatSlot? {
+        let key = chatId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "default" : chatId
+        if let existing = browserSlots[key] {
+            return existing
+        }
+        guard let container = containerView else { return nil }
+
+        let cfg = makeBrowserWebViewConfiguration(chatId: key, isBackground: false)
+        let bwv = ForegroundBrowserWebView(frame: NSRect(origin: .zero, size: hiddenBrowserMinSize), configuration: cfg)
+        bwv.passThroughMouseEvents = isWorkbenchResizing
+        bwv.wantsLayer = true
+        bwv.layer?.cornerRadius = 0
+        bwv.layer?.masksToBounds = true
+        bwv.isHidden = true
+        bwv.navigationDelegate = self
+        bwv.uiDelegate = self
+
+        if let mainWV = webView, mainWV.superview === container {
+            container.addSubview(bwv, positioned: .above, relativeTo: mainWV)
+        } else {
+            container.addSubview(bwv)
+        }
+
+        let slot = BrowserChatSlot(chatId: key, source: .foreground, webView: bwv)
+        attachNavObservers(to: slot)
+
+        browserSlots[key] = slot
+        return slot
+    }
+
+    @discardableResult
+    private func ensureAutomationSlot(chatId: String) -> BrowserChatSlot? {
+        let key = chatId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "default" : chatId
+        if let existing = automationSlots[key] {
+            return existing
+        }
+        guard let container = containerView else { return nil }
+
+        let cfg = makeBrowserWebViewConfiguration(chatId: key, isBackground: true)
+        let bwv = BackgroundAutomationWebView(frame: NSRect(origin: .zero, size: hiddenBrowserMinSize), configuration: cfg)
+        bwv.wantsLayer = true
+        bwv.layer?.cornerRadius = 0
+        bwv.layer?.masksToBounds = true
+        bwv.isHidden = true
+        bwv.navigationDelegate = self
+        bwv.uiDelegate = self
+
+        if let mainWV = webView, mainWV.superview === container {
+            container.addSubview(bwv, positioned: .below, relativeTo: mainWV)
+        } else {
+            container.addSubview(bwv, positioned: .below, relativeTo: nil)
+        }
+
+        let slot = BrowserChatSlot(chatId: key, source: .background, webView: bwv)
+        attachNavObservers(to: slot)
+
+        automationSlots[key] = slot
+        return slot
+    }
+
+    private func teardownBrowserSlot(chatId: String) {
+        let key = chatId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "default" : chatId
+        guard let slot = browserSlots.removeValue(forKey: key) else { return }
+        resolveNavWaiters(on: slot, ok: false, error: "浏览器会话已关闭")
+        for obs in slot.kvoObservations {
+            obs.invalidate()
+        }
+        slot.kvoObservations.removeAll()
+        let bwv = slot.webView
+        if let fg = bwv as? ForegroundBrowserWebView {
+            fg.passThroughMouseEvents = false
+        }
+        bwv.stopLoading()
+        bwv.configuration.userContentController.removeScriptMessageHandler(forName: innerBrowserHandlerName)
+        bwv.navigationDelegate = nil
+        bwv.uiDelegate = nil
+        restoreFocusToMainWebViewIfNeeded(from: bwv)
+        bwv.removeFromSuperview()
+        if activeChatId == key {
+            lastBrowserVisible = false
+            activeChatId = "default"
+        }
+    }
+
+    private func teardownAutomationSlot(chatId: String) {
+        let key = chatId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "default" : chatId
+        guard let slot = automationSlots.removeValue(forKey: key) else { return }
+        resolveNavWaiters(on: slot, ok: false, error: "浏览器会话已关闭")
+        for obs in slot.kvoObservations {
+            obs.invalidate()
+        }
+        slot.kvoObservations.removeAll()
+        let bwv = slot.webView
+        bwv.stopLoading()
+        bwv.configuration.userContentController.removeScriptMessageHandler(forName: innerBrowserHandlerName)
+        bwv.navigationDelegate = nil
+        bwv.uiDelegate = nil
+        bwv.removeFromSuperview()
+    }
+
+    private func teardownBrowserWebView() {
+        setForegroundBrowsersPassThrough(false)
+        let fgKeys = Array(browserSlots.keys)
+        for key in fgKeys {
+            teardownBrowserSlot(chatId: key)
+        }
+        let bgKeys = Array(automationSlots.keys)
+        for key in bgKeys {
+            teardownAutomationSlot(chatId: key)
+        }
+        activeChatId = "default"
+        lastBrowserVisible = false
+        lastBrowserBoundsCSS = nil
+    }
+
+    private func hideSlotWebView(_ slot: BrowserChatSlot, disableInspect: Bool = false) {
+        if disableInspect && slot.inspectModeEnabled {
+            slot.inspectModeEnabled = false
+            applyInspectModeToBrowser(false, slot: slot)
+        }
+        let bwv = slot.webView
+        if !bwv.isHidden {
+            bwv.isHidden = true
+            restoreFocusToMainWebViewIfNeeded(from: bwv)
+        }
+        let cur = bwv.frame
+        if cur.width < hiddenBrowserMinSize.width || cur.height < hiddenBrowserMinSize.height {
+            bwv.frame = NSRect(
+                x: cur.origin.x,
+                y: cur.origin.y,
+                width: max(cur.width, hiddenBrowserMinSize.width),
+                height: max(cur.height, hiddenBrowserMinSize.height)
+            )
+        }
+    }
+
+    private func setForegroundBrowsersPassThrough(_ enabled: Bool) {
+        isWorkbenchResizing = enabled
+        for slot in browserSlots.values {
+            if let fg = slot.webView as? ForegroundBrowserWebView {
+                fg.passThroughMouseEvents = enabled
+            }
+        }
+    }
+
+    private func hideBrowserWebView(disableInspect: Bool) {
+        lastBrowserVisible = false
+        for slot in browserSlots.values {
+            hideSlotWebView(slot, disableInspect: disableInspect)
+        }
+    }
+
+    private func restoreFocusToMainWebViewIfNeeded(from childView: NSView) {
+        guard let win = window, let mainWV = webView else { return }
+        if let responder = win.firstResponder as? NSView, responder === childView || responder.isDescendant(of: childView) {
+            win.makeFirstResponder(mainWV)
+        }
+    }
+
+    private func applyBrowserBounds() {
+        guard let container = containerView else { return }
+
+        // Always hide inactive chat slots while keeping their size >= 1280x800
+        for (id, slot) in browserSlots where id != activeChatId {
+            hideSlotWebView(slot, disableInspect: false)
+        }
+
+        guard lastBrowserVisible, let css = lastBrowserBoundsCSS else {
+            if let activeSlot = browserSlots[activeChatId] {
+                hideSlotWebView(activeSlot, disableInspect: false)
+            }
+            return
+        }
+
+        let refBounds: NSRect
+        if let mainWV = webView, mainWV.superview === container {
+            refBounds = mainWV.frame
+        } else {
+            refBounds = container.bounds
+        }
+        guard css.x.isFinite, css.y.isFinite, css.width.isFinite, css.height.isFinite,
+              css.width >= 10, css.height >= 10,
+              refBounds.width >= 10, refBounds.height >= 10 else {
+            if let activeSlot = browserSlots[activeChatId] {
+                hideSlotWebView(activeSlot, disableInspect: false)
+            }
+            return
+        }
+
+        guard let slot = ensureBrowserSlot(chatId: activeChatId) else { return }
+        let bwv = slot.webView
+        // With .fullSizeContentView, main webView fills container.bounds (CSS y=0 aligns with refBounds.maxY)
+        let flippedY = Double(refBounds.maxY) - css.y - css.height
+        let leftInset: Double = css.width > 12 ? 1.0 : 0.0
+        let rawRect = NSRect(
+            x: Double(refBounds.minX) + css.x + leftInset,
+            y: flippedY,
+            width: max(0.0, css.width - leftInset),
+            height: css.height
+        )
+        let clamped = rawRect.intersection(refBounds)
+
+        if clamped.isNull || clamped.isEmpty || clamped.width < 10 || clamped.height < 10 {
+            hideSlotWebView(slot, disableInspect: false)
+            return
+        }
+
+        let wasHidden = bwv.isHidden
+        bwv.frame = clamped
+        bwv.isHidden = false
+        if wasHidden && bwv.url != nil {
+            emitBrowserNavState(for: slot, force: true)
+        }
+    }
+
+    private func handleSyncBounds(_ dict: [String: Any]) {
+        if let rawChatId = dict["chatId"] as? String {
+            let trimmed = rawChatId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                activeChatId = trimmed
+            }
+        }
+        let visible = boolValue(dict["visible"])
+        lastBrowserVisible = visible
+        if !visible {
+            hideBrowserWebView(disableInspect: false)
+            return
+        }
+
+        if let x = doubleValue(dict["x"]),
+           let y = doubleValue(dict["y"]),
+           let width = doubleValue(dict["width"]),
+           let height = doubleValue(dict["height"]) {
+            lastBrowserBoundsCSS = (x: x, y: y, width: width, height: height)
+        }
+        applyBrowserBounds()
+    }
+
+    private func normalizeBrowserURL(_ raw: String, allowAbout: Bool) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("javascript:") || lower.hasPrefix("vbscript:") || lower.hasPrefix("file:") {
+            return nil
+        }
+
+        let candidate: String
+        if allowAbout && lower.hasPrefix("about:") {
+            candidate = trimmed
+        } else if trimmed.range(of: #"^[a-zA-Z][a-zA-Z0-9+.-]*://"#, options: .regularExpression) != nil {
+            guard lower.hasPrefix("http://") || lower.hasPrefix("https://") else {
+                return nil
+            }
+            candidate = trimmed
+        } else {
+            let isLocalHost = lower == "localhost"
+                || lower.hasPrefix("localhost:")
+                || lower.hasPrefix("localhost/")
+                || lower.hasPrefix("localhost?")
+                || lower.hasPrefix("localhost#")
+                || lower == "127.0.0.1"
+                || lower.hasPrefix("127.0.0.1:")
+                || lower.hasPrefix("127.0.0.1/")
+                || lower.hasPrefix("127.0.0.1?")
+                || lower.hasPrefix("127.0.0.1#")
+                || lower == "0.0.0.0"
+                || lower.hasPrefix("0.0.0.0:")
+                || lower.hasPrefix("0.0.0.0/")
+                || lower.hasPrefix("[::1]")
+            candidate = (isLocalHost ? "http://" : "https://") + trimmed
+        }
+
+        if let url = URL(string: candidate) {
+            return url
+        }
+        if let encoded = candidate.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed),
+           let url = URL(string: encoded) {
+            return url
+        }
+        return nil
+    }
+
+    private func handleNativeBrowserMessage(_ dict: [String: Any]) {
+        guard let action = dict["action"] as? String else { return }
+
+        switch action {
+        case "syncBounds":
+            handleSyncBounds(dict)
+
+        case "setResizing":
+            setForegroundBrowsersPassThrough(boolValue(dict["resizing"]))
+
+        case "closeChat":
+            let chatId = resolvedChatId(from: dict, fallbackToActive: false)
+            teardownBrowserSlot(chatId: chatId)
+            teardownAutomationSlot(chatId: chatId)
+
+        case "navigate":
+            let chatId = resolvedChatId(from: dict)
+            let rawUrl = (dict["url"] as? String) ?? ""
+            guard let slot = ensureBrowserSlot(chatId: chatId) else { return }
+            guard let url = normalizeBrowserURL(rawUrl, allowAbout: true) else {
+                slot.lastError = "无效的网址：\(rawUrl)"
+                emitBrowserNavState(for: slot, loadingOverride: false, force: true)
+                return
+            }
+            slot.lastError = ""
+            slot.webView.load(URLRequest(url: url))
+
+        case "back":
+            let chatId = resolvedChatId(from: dict)
+            if let slot = browserSlots[chatId], slot.webView.canGoBack {
+                slot.lastError = ""
+                slot.webView.goBack()
+            }
+
+        case "forward":
+            let chatId = resolvedChatId(from: dict)
+            if let slot = browserSlots[chatId], slot.webView.canGoForward {
+                slot.lastError = ""
+                slot.webView.goForward()
+            }
+
+        case "reload":
+            let chatId = resolvedChatId(from: dict)
+            if let slot = browserSlots[chatId] {
+                slot.lastError = ""
+                slot.webView.reload()
+            }
+
+        case "stop":
+            let chatId = resolvedChatId(from: dict)
+            browserSlots[chatId]?.webView.stopLoading()
+
+        case "setInspectMode":
+            let chatId = resolvedChatId(from: dict)
+            let enabled = boolValue(dict["enabled"])
+            let slot: BrowserChatSlot? = enabled ? ensureBrowserSlot(chatId: chatId) : browserSlots[chatId]
+            slot?.inspectModeEnabled = enabled
+            if let slot = slot {
+                applyInspectModeToBrowser(enabled, slot: slot)
+            }
+            dispatchNativeBrowserEvent([
+                "type": "inspectModeChanged",
+                "chatId": chatId,
+                "enabled": enabled,
+            ])
+
+        case "captureSnapshot":
+            let chatId = resolvedChatId(from: dict)
+            let requestId = (dict["requestId"] as? String) ?? ""
+            captureFullBrowserSnapshot(requestId: requestId, chatId: chatId)
+
+        case "openExternal":
+            let chatId = resolvedChatId(from: dict)
+            let rawUrl = (dict["url"] as? String) ?? ""
+            if let url = normalizeBrowserURL(rawUrl, allowAbout: false) {
+                NSWorkspace.shared.open(url)
+            } else if let current = browserSlots[chatId]?.webView.url,
+                      let scheme = current.scheme?.lowercased(),
+                      scheme == "http" || scheme == "https" {
+                NSWorkspace.shared.open(current)
+            }
+
+        case "windowStartDrag":
+            handleWindowStartDrag()
+
+        case "windowToggleZoom":
+            handleWindowToggleZoom()
+
+        case "setWindowTheme":
+            if let theme = dict["theme"] as? String {
+                applyWindowTheme(theme)
+            }
+
+        case "execCommand":
+            let cmdId = (dict["cmdId"] as? String) ?? ""
+            let chatId = resolvedChatId(from: dict)
+            let command = (dict["command"] as? String) ?? (dict["cmd"] as? String) ?? ""
+            let params = (dict["params"] as? [String: Any]) ?? [:]
+            let target = resolvedCommandTarget(from: dict, params: params)
+            executeAgentCommand(cmdId: cmdId, chatId: chatId, command: command, params: params, target: target)
+
+        default:
+            break
+        }
+    }
+
+    private func resolvedCommandTarget(from dict: [String: Any], params: [String: Any]) -> BrowserSlotSource {
+        let rawTop = (dict["target"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+        let rawParam = (params["target"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+        let chosen = rawTop.isEmpty ? rawParam : rawTop
+        return chosen == BrowserSlotSource.foreground.rawValue ? .foreground : .background
+    }
+
+    private func handleInnerBrowserMessage(_ dict: [String: Any], message: WKScriptMessage) {
+        guard let type = dict["type"] as? String else { return }
+        guard let sourceWebView = message.webView else { return }
+        let matchedSlot: BrowserChatSlot
+        if let fgSlot = slot(for: sourceWebView) {
+            matchedSlot = fgSlot
+        } else if let bgSlot = automationSlot(for: sourceWebView) {
+            matchedSlot = bgSlot
+        } else {
+            return
+        }
+        let chatId = matchedSlot.chatId
+        let source = matchedSlot.source
+
+        switch type {
+        case "telemetry":
+            guard let events = dict["events"] as? [Any], !events.isEmpty else { return }
+            dispatchNativeBrowserEvent([
+                "type": "telemetry",
+                "chatId": chatId,
+                "source": source.rawValue,
+                "events": events,
+            ])
+
+        case "elementPicked":
+            guard !matchedSlot.isBackground else { return }
+            let element = (dict["element"] as? [String: Any]) ?? [:]
+            matchedSlot.inspectModeEnabled = false
+            captureElementSnapshotAndDispatch(element: element, slot: matchedSlot, chatId: chatId)
+
+        case "inspectCancelled":
+            guard !matchedSlot.isBackground else { return }
+            matchedSlot.inspectModeEnabled = false
+            dispatchNativeBrowserEvent([
+                "type": "inspectModeChanged",
+                "chatId": chatId,
+                "enabled": false,
+            ])
+
+        default:
+            break
+        }
+    }
+
+    private func applyInspectModeToBrowser(_ enabled: Bool, slot: BrowserChatSlot) {
+        let script = buildInspectorBootstrapScript(enabled: enabled)
+        slot.webView.evaluateJavaScript(script, completionHandler: nil)
+    }
+
+    private func hideAgentCursorBeforeSnapshot(on slot: BrowserChatSlot, delay: TimeInterval = 0.04, completion: @escaping () -> Void) {
+        slot.hasAgentCursorOverlay = false
+        let hideJs = "window.__workbenchAgentCursor && window.__workbenchAgentCursor.hideImmediate && window.__workbenchAgentCursor.hideImmediate();"
+        slot.webView.evaluateJavaScript(hideJs) { _, _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: completion)
+        }
+    }
+
+    private func captureElementSnapshotAndDispatch(element: [String: Any], slot: BrowserChatSlot?, chatId: String) {
+        let sanitizedElement = (sanitizeForJSON(element) as? [String: Any]) ?? [:]
+        if let bwv = slot?.webView ?? self.browserSlots[chatId]?.webView {
+            bwv.evaluateJavaScript("window.__workbenchAgentCursor && window.__workbenchAgentCursor.hideImmediate && window.__workbenchAgentCursor.hideImmediate();", completionHandler: nil)
+        }
+
+        // Wait briefly (~60ms) so the compositor flushes the hidden inspector/cursor overlays before snapshotting
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+            guard let self = self else { return }
+            guard let bwv = slot?.webView ?? self.browserSlots[chatId]?.webView,
+                  bwv.bounds.width >= 2,
+                  bwv.bounds.height >= 2 else {
+                self.dispatchNativeBrowserEvent([
+                    "type": "inspectModeChanged",
+                    "chatId": chatId,
+                    "enabled": false,
+                ])
+                self.dispatchNativeBrowserEvent([
+                    "type": "elementPicked",
+                    "chatId": chatId,
+                    "element": sanitizedElement,
+                    "screenshotBase64": "",
+                ])
+                if let mainWV = self.webView {
+                    self.window?.makeFirstResponder(mainWV)
+                }
+                return
+            }
+
+            let cfg = WKSnapshotConfiguration()
+            cfg.afterScreenUpdates = true
+
+            // WKWebView is flipped (origin top-left), matching CSS viewport rect coordinates directly.
+            let zoom = Double(bwv.pageZoom) > 0 ? Double(bwv.pageZoom) : 1.0
+            let padding: Double = 12.0
+            if let rectDict = element["rect"] as? [String: Any],
+               let rx = self.doubleValue(rectDict["x"]),
+               let ry = self.doubleValue(rectDict["y"]),
+               let rw = self.doubleValue(rectDict["width"]),
+               let rh = self.doubleValue(rectDict["height"]),
+               rx.isFinite, ry.isFinite, rw.isFinite, rh.isFinite,
+               rw > 0, rh > 0 {
+                let padded = CGRect(
+                    x: rx * zoom - padding,
+                    y: ry * zoom - padding,
+                    width: rw * zoom + padding * 2.0,
+                    height: rh * zoom + padding * 2.0
+                )
+                let clamped = padded.intersection(bwv.bounds)
+                if !clamped.isNull && !clamped.isEmpty && clamped.width >= 4 && clamped.height >= 4 {
+                    cfg.rect = clamped
+                }
+            }
+
+            bwv.takeSnapshot(with: cfg) { [weak self] image, _ in
+                guard let self = self else { return }
+                let base64 = image.flatMap { self.pngBase64(from: $0) } ?? ""
+                self.dispatchNativeBrowserEvent([
+                    "type": "inspectModeChanged",
+                    "chatId": chatId,
+                    "enabled": false,
+                ])
+                self.dispatchNativeBrowserEvent([
+                    "type": "elementPicked",
+                    "chatId": chatId,
+                    "element": sanitizedElement,
+                    "screenshotBase64": base64,
+                ])
+                if let mainWV = self.webView {
+                    self.window?.makeFirstResponder(mainWV)
+                }
+            }
+        }
+    }
+
+    private func captureFullBrowserSnapshot(requestId: String, chatId: String) {
+        guard let slot = browserSlots[chatId] else {
+            dispatchNativeBrowserEvent([
+                "type": "snapshot",
+                "chatId": chatId,
+                "requestId": requestId,
+                "url": "",
+                "title": "",
+                "error": "浏览器尚未加载页面",
+            ])
+            return
+        }
+
+        let bwv = slot.webView
+        let currentUrl = bwv.url?.absoluteString ?? ""
+        let currentTitle = bwv.title ?? ""
+
+        if bwv.isHidden && (bwv.bounds.width < hiddenBrowserMinSize.width || bwv.bounds.height < hiddenBrowserMinSize.height) {
+            bwv.frame = NSRect(origin: bwv.frame.origin, size: hiddenBrowserMinSize)
+        }
+
+        guard bwv.bounds.width >= 2, bwv.bounds.height >= 2 else {
+            dispatchNativeBrowserEvent([
+                "type": "snapshot",
+                "chatId": chatId,
+                "requestId": requestId,
+                "url": currentUrl,
+                "title": currentTitle,
+                "error": "浏览器视口当前不可见，无法截图",
+            ])
+            return
+        }
+
+        hideAgentCursorBeforeSnapshot(on: slot, delay: 0.04) { [weak self, weak bwv] in
+            guard let self = self, let bwv = bwv else { return }
+            bwv.takeSnapshot(with: nil) { [weak self] image, error in
+                guard let self = self else { return }
+                let url = bwv.url?.absoluteString ?? currentUrl
+                let title = bwv.title ?? currentTitle
+                if let error = error {
+                    self.dispatchNativeBrowserEvent([
+                        "type": "snapshot",
+                        "chatId": chatId,
+                        "requestId": requestId,
+                        "url": url,
+                        "title": title,
+                        "error": error.localizedDescription,
+                    ])
+                    return
+                }
+                guard let image = image, let base64 = self.pngBase64(from: image) else {
+                    self.dispatchNativeBrowserEvent([
+                        "type": "snapshot",
+                        "chatId": chatId,
+                        "requestId": requestId,
+                        "url": url,
+                        "title": title,
+                        "error": "截图编码 PNG 失败",
+                    ])
+                    return
+                }
+                self.dispatchNativeBrowserEvent([
+                    "type": "snapshot",
+                    "chatId": chatId,
+                    "requestId": requestId,
+                    "url": url,
+                    "title": title,
+                    "dataBase64": base64,
+                ])
+            }
+        }
+    }
+
+    // MARK: - Agent Browser Automation Executor
+
+    private func dispatchCommandResult(
+        cmdId: String,
+        chatId: String,
+        target: BrowserSlotSource,
+        ok: Bool,
+        result: Any?,
+        error: String = ""
+    ) {
+        var payload: [String: Any] = [
+            "type": "commandResult",
+            "cmdId": cmdId,
+            "chatId": chatId,
+            "target": target.rawValue,
+            "ok": ok,
+            "error": error,
+        ]
+        if let result = result {
+            payload["result"] = result
+        } else {
+            payload["result"] = NSNull()
+        }
+        dispatchNativeBrowserEvent(payload)
+    }
+
+    private func registerNavWaiter(
+        on slot: BrowserChatSlot,
+        timeoutMs: Double,
+        settleIfIdleMs: Double? = nil,
+        onComplete: @escaping (Bool, String?) -> Void
+    ) {
+        let waiter = PendingNavWaiter(onComplete: onComplete)
+        slot.pendingNavWaiters.append(waiter)
+
+        let timeoutItem = DispatchWorkItem { [weak self, weak slot, weak waiter] in
+            guard let self = self, let slot = slot, let waiter = waiter, !waiter.completed else { return }
+            waiter.completed = true
+            waiter.cancelTimers()
+            slot.pendingNavWaiters.removeAll { $0.id == waiter.id }
+            if !slot.webView.isLoading && slot.webView.url != nil {
+                waiter.onComplete(true, nil)
+            } else {
+                waiter.onComplete(false, "页面加载超时 (\(Int(timeoutMs))ms)")
+            }
+            _ = self
+        }
+        waiter.timeoutWorkItem = timeoutItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeoutMs / 1000.0, execute: timeoutItem)
+
+        if let settleMs = settleIfIdleMs, settleMs > 0 {
+            let settleItem = DispatchWorkItem { [weak slot, weak waiter] in
+                guard let slot = slot, let waiter = waiter, !waiter.completed else { return }
+                if !slot.webView.isLoading {
+                    waiter.completed = true
+                    waiter.cancelTimers()
+                    slot.pendingNavWaiters.removeAll { $0.id == waiter.id }
+                    waiter.onComplete(true, nil)
+                }
+            }
+            waiter.settleWorkItem = settleItem
+            DispatchQueue.main.asyncAfter(deadline: .now() + settleMs / 1000.0, execute: settleItem)
+        }
+    }
+
+    private func resolveNavWaiters(on slot: BrowserChatSlot, ok: Bool, error: String?) {
+        guard !slot.pendingNavWaiters.isEmpty else { return }
+        let waiters = slot.pendingNavWaiters
+        slot.pendingNavWaiters.removeAll()
+        for waiter in waiters {
+            guard !waiter.completed else { continue }
+            waiter.completed = true
+            waiter.cancelTimers()
+            waiter.onComplete(ok, error)
+        }
+    }
+
+    private func isFragmentOnlyNavigation(from current: URL?, to target: URL) -> Bool {
+        guard let cur = current else { return false }
+        return cur.scheme?.lowercased() == target.scheme?.lowercased()
+            && cur.host?.lowercased() == target.host?.lowercased()
+            && cur.port == target.port
+            && cur.path == target.path
+            && cur.query == target.query
+            && target.fragment != nil
+    }
+
+    private func executeAgentCommand(
+        cmdId: String,
+        chatId: String,
+        command: String,
+        params: [String: Any],
+        target: BrowserSlotSource = .background
+    ) {
+        guard !cmdId.isEmpty else { return }
+        let cmd = command.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let slotOpt = target == .foreground
+            ? ensureBrowserSlot(chatId: chatId)
+            : ensureAutomationSlot(chatId: chatId)
+        guard let slot = slotOpt else {
+            dispatchCommandResult(cmdId: cmdId, chatId: chatId, target: target, ok: false, result: nil, error: "原生浏览器容器未就绪")
+            return
+        }
+        let bwv = slot.webView
+
+        switch cmd {
+        case "navigate":
+            let rawUrl = (params["url"] as? String) ?? ""
+            guard let url = normalizeBrowserURL(rawUrl, allowAbout: true) else {
+                dispatchCommandResult(cmdId: cmdId, chatId: chatId, target: target, ok: false, result: nil, error: "无效的网址：\(rawUrl)")
+                return
+            }
+            let timeoutMs = max(1000.0, min(60000.0, doubleValue(params["timeoutMs"]) ?? 15000.0))
+            let waitMs = max(0.0, min(10000.0, doubleValue(params["waitMs"]) ?? 250.0))
+            let settleMs: Double? = isFragmentOnlyNavigation(from: bwv.url, to: url) ? max(250.0, waitMs) : nil
+
+            slot.lastError = ""
+            registerNavWaiter(on: slot, timeoutMs: timeoutMs, settleIfIdleMs: settleMs) { [weak self, weak slot] ok, errMsg in
+                guard let self = self else { return }
+                let finalize = {
+                    let curUrl = slot?.webView.url?.absoluteString ?? url.absoluteString
+                    let curTitle = slot?.webView.title ?? ""
+                    if ok {
+                        self.dispatchCommandResult(
+                            cmdId: cmdId,
+                            chatId: chatId,
+                            target: target,
+                            ok: true,
+                            result: ["url": curUrl, "title": curTitle, "loading": false]
+                        )
+                    } else {
+                        self.dispatchCommandResult(
+                            cmdId: cmdId,
+                            chatId: chatId,
+                            target: target,
+                            ok: false,
+                            result: ["url": curUrl, "title": curTitle, "loading": false],
+                            error: errMsg ?? "页面加载失败"
+                        )
+                    }
+                }
+                if ok && waitMs > 0 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + waitMs / 1000.0, execute: finalize)
+                } else {
+                    finalize()
+                }
+            }
+            bwv.load(URLRequest(url: url))
+
+        case "reload", "back", "forward":
+            if cmd == "back" && !bwv.canGoBack {
+                dispatchCommandResult(
+                    cmdId: cmdId,
+                    chatId: chatId,
+                    target: target,
+                    ok: true,
+                    result: ["url": bwv.url?.absoluteString ?? "", "title": bwv.title ?? "", "navigated": false]
+                )
+                return
+            }
+            if cmd == "forward" && !bwv.canGoForward {
+                dispatchCommandResult(
+                    cmdId: cmdId,
+                    chatId: chatId,
+                    target: target,
+                    ok: true,
+                    result: ["url": bwv.url?.absoluteString ?? "", "title": bwv.title ?? "", "navigated": false]
+                )
+                return
+            }
+            let timeoutMs = max(1000.0, min(30000.0, doubleValue(params["timeoutMs"]) ?? 10000.0))
+            slot.lastError = ""
+            registerNavWaiter(on: slot, timeoutMs: timeoutMs, settleIfIdleMs: 300.0) { [weak self, weak slot] ok, errMsg in
+                guard let self = self else { return }
+                let curUrl = slot?.webView.url?.absoluteString ?? ""
+                let curTitle = slot?.webView.title ?? ""
+                if ok {
+                    self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, target: target, ok: true, result: ["url": curUrl, "title": curTitle])
+                } else {
+                    self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, target: target, ok: false, result: ["url": curUrl, "title": curTitle], error: errMsg ?? "导航失败")
+                }
+            }
+            if cmd == "reload" {
+                bwv.reload()
+            } else if cmd == "back" {
+                bwv.goBack()
+            } else {
+                bwv.goForward()
+            }
+
+        case "screenshot":
+            var resized = false
+            if slot.isBackground {
+                if !bwv.isHidden {
+                    bwv.isHidden = true
+                }
+                if bwv.frame.width < hiddenBrowserMinSize.width
+                    || bwv.frame.height < hiddenBrowserMinSize.height
+                    || bwv.bounds.width < 10
+                    || bwv.bounds.height < 10 {
+                    bwv.frame = NSRect(origin: .zero, size: hiddenBrowserMinSize)
+                    resized = true
+                }
+            } else if bwv.isHidden && (bwv.frame.width < hiddenBrowserMinSize.width || bwv.frame.height < hiddenBrowserMinSize.height) {
+                bwv.frame = NSRect(origin: bwv.frame.origin, size: hiddenBrowserMinSize)
+                resized = true
+            } else if bwv.frame.width < 10 || bwv.frame.height < 10 {
+                bwv.frame = NSRect(origin: bwv.frame.origin, size: hiddenBrowserMinSize)
+                resized = true
+            }
+
+            let takeShot = { [weak self, weak slot] in
+                guard let self = self, let slot = slot else { return }
+                let targetWV = slot.webView
+                targetWV.takeSnapshot(with: nil) { [weak self] image, error in
+                    guard let self = self else { return }
+                    let url = targetWV.url?.absoluteString ?? ""
+                    let title = targetWV.title ?? ""
+                    if let error = error {
+                        self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, target: target, ok: false, result: nil, error: error.localizedDescription)
+                        return
+                    }
+                    guard let image = image, let base64 = self.pngBase64(from: image) else {
+                        self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, target: target, ok: false, result: nil, error: "截图编码 PNG 失败")
+                        return
+                    }
+                    self.dispatchCommandResult(
+                        cmdId: cmdId,
+                        chatId: chatId,
+                        target: target,
+                        ok: true,
+                        result: ["dataBase64": base64, "url": url, "title": title]
+                    )
+                }
+            }
+            if slot.isBackground && !slot.hasAgentCursorOverlay {
+                if resized {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.04, execute: takeShot)
+                } else {
+                    takeShot()
+                }
+            } else {
+                hideAgentCursorBeforeSnapshot(on: slot, delay: resized ? 0.06 : 0.04, completion: takeShot)
+            }
+
+        case "eval":
+            let expression = (params["expression"] as? String) ?? ""
+            executeEvalCommand(cmdId: cmdId, chatId: chatId, slot: slot, expression: expression)
+
+        case "state", "dom", "click", "type", "fill", "select", "scroll", "press_key", "wait_for":
+            var safeParams = (sanitizeForJSON(params) as? [String: Any]) ?? [:]
+            if slot.isBackground {
+                safeParams["background"] = true
+                if safeParams["noCursor"] == nil || safeParams["noCursor"] is NSNull {
+                    safeParams["noCursor"] = true
+                }
+            }
+            let cursorEligible = cmd != "state" && cmd != "dom" && cmd != "wait_for"
+            if cursorEligible && !boolValue(safeParams["noCursor"]) {
+                slot.hasAgentCursorOverlay = true
+            }
+            let body = buildAutomationFunctionBody()
+            bwv.callAsyncJavaScript(
+                body,
+                arguments: ["cmd": cmd, "params": safeParams],
+                in: nil,
+                in: .page
+            ) { [weak self] result in
+                guard let self = self else { return }
+                switch result {
+                case .success(let value):
+                    if let dict = value as? [String: Any] {
+                        let ok = self.boolValue(dict["ok"])
+                        let errStr = (dict["error"] as? String) ?? ""
+                        let resVal = dict["result"]
+                        self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, target: target, ok: ok, result: resVal, error: errStr)
+                    } else {
+                        self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, target: target, ok: true, result: value)
+                    }
+                case .failure(let error):
+                    self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, target: target, ok: false, result: nil, error: error.localizedDescription)
+                }
+            }
+
+        default:
+            dispatchCommandResult(cmdId: cmdId, chatId: chatId, target: target, ok: false, result: nil, error: "不支持的浏览器指令：\(command)")
+        }
+    }
+
+    private func executeEvalCommand(cmdId: String, chatId: String, slot: BrowserChatSlot, expression: String) {
+        let target = slot.source
+        let trimmed = expression.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            dispatchCommandResult(cmdId: cmdId, chatId: chatId, target: target, ok: false, result: nil, error: "缺少 expression 参数")
+            return
+        }
+
+        let serializerHelper = buildSafeSerializeJsHelper()
+
+        var singleExpr = trimmed
+        if !singleExpr.contains("\n") && singleExpr.hasSuffix(";") && !singleExpr.contains("return") {
+            singleExpr = String(singleExpr.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        let exprBody = """
+        const __workbenchSafeSerialize = \(serializerHelper);
+        try {
+          const __val = await (async () => (
+        \(singleExpr)
+          ))();
+          return __workbenchSafeSerialize(__val, 16384);
+        } catch (__err) {
+          return { ok: false, error: (__err && __err.stack) ? String(__err.stack) : String(__err) };
+        }
+        """
+
+        let stmtBody = """
+        const __workbenchSafeSerialize = \(serializerHelper);
+        try {
+          const __val = await (async () => {
+        \(expression)
+          })();
+          return __workbenchSafeSerialize(__val, 16384);
+        } catch (__err) {
+          return { ok: false, error: (__err && __err.stack) ? String(__err.stack) : String(__err) };
+        }
+        """
+
+        let handleEvalOutcome: (Result<Any, Error>, Bool) -> Void = { [weak self, weak slot] outcome, canRetryAsStmt in
+            guard let self = self else { return }
+            switch outcome {
+            case .success(let value):
+                if let dict = value as? [String: Any] {
+                    let ok = self.boolValue(dict["ok"])
+                    let errStr = (dict["error"] as? String) ?? ""
+                    self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, target: target, ok: ok, result: dict["result"], error: errStr)
+                } else {
+                    self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, target: target, ok: true, result: ["value": value])
+                }
+            case .failure(let error):
+                if canRetryAsStmt, let bwv = slot?.webView {
+                    bwv.callAsyncJavaScript(stmtBody, arguments: [:], in: nil, in: .page) { [weak self] retryOutcome in
+                        guard let self = self else { return }
+                        switch retryOutcome {
+                        case .success(let value):
+                            if let dict = value as? [String: Any] {
+                                let ok = self.boolValue(dict["ok"])
+                                let errStr = (dict["error"] as? String) ?? ""
+                                self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, target: target, ok: ok, result: dict["result"], error: errStr)
+                            } else {
+                                self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, target: target, ok: true, result: ["value": value])
+                            }
+                        case .failure(let retryErr):
+                            let nsErr = retryErr as NSError
+                            let detail = (nsErr.userInfo["WKJavaScriptExceptionMessage"] as? String) ?? retryErr.localizedDescription
+                            self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, target: target, ok: false, result: nil, error: detail)
+                        }
+                    }
+                } else {
+                    let nsErr = error as NSError
+                    let detail = (nsErr.userInfo["WKJavaScriptExceptionMessage"] as? String) ?? error.localizedDescription
+                    self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, target: target, ok: false, result: nil, error: detail)
+                }
+            }
+        }
+
+        slot.webView.callAsyncJavaScript(exprBody, arguments: [:], in: nil, in: .page) { outcome in
+            handleEvalOutcome(outcome, true)
+        }
+    }
+
+    private func pngBase64(from image: NSImage) -> String? {
+        if let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            let rep = NSBitmapImageRep(cgImage: cgImage)
+            if let pngData = rep.representation(using: .png, properties: [:]) {
+                return pngData.base64EncodedString()
+            }
+        }
+        guard let tiff = image.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff),
+              let pngData = rep.representation(using: .png, properties: [:]) else {
+            return nil
+        }
+        return pngData.base64EncodedString()
+    }
+
+    private func emitBrowserNavState(for slot: BrowserChatSlot, loadingOverride: Bool? = nil, force: Bool = false) {
+        let bwv = slot.webView
+        let url = bwv.url?.absoluteString ?? ""
+        let title = bwv.title ?? ""
+        let loading = loadingOverride ?? bwv.isLoading
+        let canGoBack = bwv.canGoBack
+        let canGoForward = bwv.canGoForward
+        let error = slot.lastError
+        let source = slot.source.rawValue
+
+        let signature = "\(source)|\(url)|\(title)|\(loading)|\(canGoBack)|\(canGoForward)|\(error)"
+        if !force && signature == slot.lastEmittedNavSignature {
+            return
+        }
+        slot.lastEmittedNavSignature = signature
+
+        dispatchNativeBrowserEvent([
+            "type": "navState",
+            "chatId": slot.chatId,
+            "source": source,
+            "url": url,
+            "title": title,
+            "loading": loading,
+            "canGoBack": canGoBack,
+            "canGoForward": canGoForward,
+            "error": error,
+        ])
+    }
+
+    private func dispatchNativeBrowserEvent(_ payload: [String: Any]) {
+        guard let wv = webView else { return }
+        let safePayload = sanitizeForJSON(payload)
+        guard JSONSerialization.isValidJSONObject(safePayload),
+              let data = try? JSONSerialization.data(withJSONObject: safePayload, options: []),
+              var jsonString = String(data: data, encoding: .utf8) else {
+            return
+        }
+        jsonString = jsonString
+            .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+            .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
+        let js = "window.__workbenchNativeBrowserEvent && window.__workbenchNativeBrowserEvent(\(jsonString));"
+        if Thread.isMainThread {
+            wv.evaluateJavaScript(js, completionHandler: nil)
+        } else {
+            DispatchQueue.main.async {
+                wv.evaluateJavaScript(js, completionHandler: nil)
+            }
+        }
+    }
+
+    private func jsonStringLiteral(_ value: String) -> String {
+        if let data = try? JSONSerialization.data(withJSONObject: [value], options: []),
+           var arrJson = String(data: data, encoding: .utf8),
+           arrJson.count >= 2 {
+            arrJson.removeFirst()
+            arrJson.removeLast()
+            return arrJson
+                .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+                .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
+        }
+        return "\"default\""
+    }
+
+    private func sanitizeForJSON(_ value: Any) -> Any {
+        if let dict = value as? [String: Any] {
+            var out: [String: Any] = [:]
+            out.reserveCapacity(dict.count)
+            for (k, v) in dict {
+                out[k] = sanitizeForJSON(v)
+            }
+            return out
+        }
+        if let arr = value as? [Any] {
+            return arr.map { sanitizeForJSON($0) }
+        }
+        if value is NSNull || value is String || value is Bool {
+            return value
+        }
+        if let num = value as? NSNumber {
+            if CFGetTypeID(num) == CFBooleanGetTypeID() {
+                return num.boolValue
+            }
+            let d = num.doubleValue
+            if !d.isFinite {
+                return 0
+            }
+            return num
+        }
+        if let d = value as? Double {
+            return d.isFinite ? d : 0
+        }
+        if let f = value as? Float {
+            return f.isFinite ? f : 0
+        }
+        return String(describing: value)
+    }
+
+    private func doubleValue(_ any: Any?) -> Double? {
+        if let d = any as? Double { return d }
+        if let i = any as? Int { return Double(i) }
+        if let n = any as? NSNumber { return n.doubleValue }
+        if let s = any as? String { return Double(s) }
+        return nil
+    }
+
+    private func boolValue(_ any: Any?) -> Bool {
+        if let b = any as? Bool { return b }
+        if let n = any as? NSNumber { return n.boolValue }
+        if let s = any as? String {
+            let low = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return low == "true" || low == "1"
+        }
+        return false
+    }
+
+    private func buildSafeSerializeJsHelper() -> String {
+        return #"""
+(function(val, maxBytes) {
+  var cap = maxBytes || 16384;
+  var rawType = val === null ? 'null' : (Array.isArray(val) ? 'array' : typeof val);
+  if (val === undefined) {
+    return { ok: true, result: { value: null, type: 'undefined', truncated: false } };
+  }
+  var seen = [];
+  function normalize(v, depth) {
+    if (v === null || v === undefined) return v === undefined ? null : null;
+    var t = typeof v;
+    if (t === 'boolean' || t === 'string') return v;
+    if (t === 'number') return Number.isFinite(v) ? v : String(v);
+    if (t === 'bigint') return String(v) + 'n';
+    if (t === 'symbol') return String(v);
+    if (t === 'function') return '[Function ' + (v.name || 'anonymous') + ']';
+    if (v instanceof Error) {
+      return { name: v.name || 'Error', message: v.message || '', stack: String(v.stack || '').slice(0, 2048) };
+    }
+    if (v instanceof Date) return v.toISOString();
+    if (v instanceof RegExp) return String(v);
+    if (typeof Node !== 'undefined' && v instanceof Node) {
+      if (v.nodeType === 1) {
+        var tag = (v.tagName || '').toLowerCase();
+        var id = v.id ? ('#' + v.id) : '';
+        return '<' + tag + id + '>';
+      }
+      return '[Node ' + v.nodeName + ']';
+    }
+    if (depth >= 5) return Array.isArray(v) ? '[Array(' + v.length + ')]' : '[Object]';
+    if (seen.indexOf(v) !== -1) return '[Circular]';
+    seen.push(v);
+    try {
+      if (Array.isArray(v)) {
+        var arr = [];
+        var lim = Math.min(v.length, 100);
+        for (var i = 0; i < lim; i++) arr.push(normalize(v[i], depth + 1));
+        if (v.length > lim) arr.push('...(' + (v.length - lim) + ' more)');
+        return arr;
+      }
+      var obj = {};
+      var keys = Object.keys(v);
+      var kLim = Math.min(keys.length, 60);
+      for (var j = 0; j < kLim; j++) {
+        var k = keys[j];
+        try {
+          obj[k] = normalize(v[k], depth + 1);
+        } catch (_) {
+          obj[k] = '[Unreadable]';
+        }
+      }
+      if (keys.length > kLim) obj.__truncatedKeys = keys.length - kLim;
+      return obj;
+    } finally {
+      seen.pop();
+    }
+  }
+  var normalized = normalize(val, 0);
+  var jsonStr = '';
+  try {
+    jsonStr = JSON.stringify(normalized);
+  } catch (_) {
+    jsonStr = String(val);
+  }
+  if (typeof jsonStr === 'string' && jsonStr.length > cap) {
+    return {
+      ok: true,
+      result: {
+        value: jsonStr.slice(0, cap) + '...[truncated]',
+        type: rawType,
+        truncated: true
+      }
+    };
+  }
+  return {
+    ok: true,
+    result: {
+      value: normalized,
+      type: rawType,
+      truncated: false
+    }
+  };
+})
+"""#
+    }
+
+    private func buildTelemetryUserScript(chatId: String) -> String {
+        let chatIdLiteral = jsonStringLiteral(chatId)
+        return #"""
+(function() {
+  try {
+    if (window.__WORKBENCH_TELEMETRY_INSTALLED__) return;
+    window.__WORKBENCH_TELEMETRY_INSTALLED__ = true;
+
+    var CHAT_ID = \#(chatIdLiteral);
+    var MAX_TEXT = 2048;
+    var MAX_BODY = 4096;
+    var MAX_READ_BYTES = 65536;
+    var queue = [];
+    var flushTimer = null;
+    var recentFailedResources = Object.create(null);
+
+    function markResourceFailed(url, ts) {
+      if (!url) return;
+      recentFailedResources[url] = ts;
+      var keys = Object.keys(recentFailedResources);
+      if (keys.length > 100) {
+        for (var k = 0; k < keys.length; k++) {
+          if (ts - recentFailedResources[keys[k]] > 2000) {
+            delete recentFailedResources[keys[k]];
+          }
+        }
+      }
+    }
+
+    function consumeRecentResourceFailure(url, ts) {
+      if (!url) return false;
+      var prev = recentFailedResources[url];
+      if (!prev) return false;
+      delete recentFailedResources[url];
+      return ts - prev <= 1500;
+    }
+
+    function postBatch(events) {
+      if (!events || !events.length) return;
+      try {
+        if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.nativeBrowserInner) {
+          window.webkit.messageHandlers.nativeBrowserInner.postMessage({
+            type: 'telemetry',
+            chatId: CHAT_ID,
+            events: events
+          });
+        }
+      } catch (_) {}
+    }
+
+    function flush() {
+      if (flushTimer) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      if (!queue.length) return;
+      var batch = queue.splice(0, 100);
+      postBatch(batch);
+      if (queue.length) {
+        flushTimer = setTimeout(flush, 250);
+      }
+    }
+
+    function enqueue(ev) {
+      if (!ev) return;
+      try {
+        queue.push(ev);
+        if (queue.length > 300) {
+          queue.splice(0, queue.length - 300);
+        }
+        var urgent = ev.level === 'error' || ev.failed === true || queue.length >= 20;
+        if (urgent) {
+          flush();
+        } else if (!flushTimer) {
+          flushTimer = setTimeout(flush, 250);
+        }
+      } catch (_) {}
+    }
+
+    function truncate(str, cap) {
+      var s = String(str == null ? '' : str);
+      if (s.length <= cap) return s;
+      return s.slice(0, cap) + '...[truncated]';
+    }
+
+    function formatValue(val, depth, seen) {
+      try {
+        if (val === null) return 'null';
+        if (val === undefined) return 'undefined';
+        var t = typeof val;
+        if (t === 'string') return depth > 0 ? JSON.stringify(truncate(val, 512)) : truncate(val, MAX_TEXT);
+        if (t === 'number' || t === 'boolean' || t === 'bigint' || t === 'symbol') return String(val);
+        if (t === 'function') return '[Function ' + (val.name || 'anonymous') + ']';
+        if (val instanceof Error) {
+          return (val.name || 'Error') + ': ' + (val.message || '');
+        }
+        if (val instanceof Date) return val.toISOString();
+        if (val instanceof RegExp) return String(val);
+        if (typeof Node !== 'undefined' && val instanceof Node) {
+          if (val.nodeType === 1) {
+            var tag = (val.tagName || '').toLowerCase();
+            var id = val.id ? ('#' + val.id) : '';
+            var cls = (typeof val.className === 'string' && val.className.trim())
+              ? ('.' + val.className.trim().split(/\s+/).slice(0, 2).join('.'))
+              : '';
+            return '<' + tag + id + cls + '>';
+          }
+          return '[Node ' + val.nodeName + ']';
+        }
+        if (depth >= 2) return Array.isArray(val) ? ('[Array(' + val.length + ')]') : '[Object]';
+        if (!seen) seen = [];
+        if (seen.indexOf(val) !== -1) return '[Circular]';
+        seen.push(val);
+        try {
+          if (Array.isArray(val)) {
+            var parts = [];
+            var lim = Math.min(val.length, 20);
+            for (var i = 0; i < lim; i++) {
+              parts.push(formatValue(val[i], depth + 1, seen));
+            }
+            if (val.length > lim) parts.push('...(' + (val.length - lim) + ' more)');
+            return '[' + parts.join(', ') + ']';
+          }
+          var keys = Object.keys(val);
+          var pairs = [];
+          var kLim = Math.min(keys.length, 20);
+          for (var j = 0; j < kLim; j++) {
+            var k = keys[j];
+            var vStr = '[Unreadable]';
+            try { vStr = formatValue(val[k], depth + 1, seen); } catch (_) {}
+            pairs.push(k + ': ' + vStr);
+          }
+          if (keys.length > kLim) pairs.push('...(' + (keys.length - kLim) + ' more)');
+          return '{' + pairs.join(', ') + '}';
+        } finally {
+          seen.pop();
+        }
+      } catch (_) {
+        return '[Unserializable]';
+      }
+    }
+
+    function resolveUrl(raw) {
+      try {
+        if (!raw) return '';
+        if (typeof raw === 'string') return new URL(raw, window.location.href).href;
+        if (raw && typeof raw.url === 'string') return new URL(raw.url, window.location.href).href;
+        return new URL(String(raw), window.location.href).href;
+      } catch (_) {
+        return String(raw || '');
+      }
+    }
+
+    function previewRequestBody(body) {
+      try {
+        if (body == null) return '';
+        if (typeof body === 'string') return truncate(body, MAX_TEXT);
+        if (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams) {
+          return truncate(body.toString(), MAX_TEXT);
+        }
+        if (typeof FormData !== 'undefined' && body instanceof FormData) {
+          var fields = [];
+          body.forEach(function(v, k) {
+            if (fields.length < 30) {
+              fields.push(k + '=' + (typeof v === 'string' ? truncate(v, 120) : '[File]'));
+            }
+          });
+          return truncate(fields.join('&'), MAX_TEXT);
+        }
+        return '';
+      } catch (_) {
+        return '';
+      }
+    }
+
+    function isTextContentType(ct) {
+      var low = String(ct || '').toLowerCase();
+      if (!low) return false;
+      if (low.indexOf('event-stream') !== -1) return false;
+      return low.indexOf('text/') !== -1
+        || low.indexOf('json') !== -1
+        || low.indexOf('xml') !== -1
+        || low.indexOf('javascript') !== -1
+        || low.indexOf('ecmascript') !== -1
+        || low.indexOf('html') !== -1
+        || low.indexOf('x-www-form-urlencoded') !== -1;
+    }
+
+    function readSafeResponsePreview(res) {
+      return new Promise(function(resolve) {
+        try {
+          if (!res || typeof res.clone !== 'function') { resolve(''); return; }
+          var ct = (res.headers && res.headers.get && res.headers.get('content-type')) || '';
+          if (!isTextContentType(ct)) { resolve(''); return; }
+          var clRaw = res.headers && res.headers.get && res.headers.get('content-length');
+          if (clRaw && Number(clRaw) > MAX_READ_BYTES) { resolve(''); return; }
+
+          var cloned = res.clone();
+          if (cloned.body && typeof cloned.body.getReader === 'function') {
+            var reader = cloned.body.getReader();
+            var decoder = typeof TextDecoder === 'function' ? new TextDecoder('utf-8', { fatal: false }) : null;
+            var totalBytes = 0;
+            var chunks = [];
+            var doneFlag = false;
+            var safetyTimer = setTimeout(function() {
+              if (!doneFlag) {
+                doneFlag = true;
+                try { reader.cancel(); } catch (_) {}
+                resolve(truncate(chunks.join(''), MAX_BODY));
+              }
+            }, 1500);
+
+            function pump() {
+              reader.read().then(function(step) {
+                if (doneFlag) return;
+                if (step.done) {
+                  doneFlag = true;
+                  clearTimeout(safetyTimer);
+                  resolve(truncate(chunks.join(''), MAX_BODY));
+                  return;
+                }
+                var val = step.value;
+                if (val && val.byteLength) {
+                  totalBytes += val.byteLength;
+                  if (totalBytes > MAX_READ_BYTES) {
+                    doneFlag = true;
+                    clearTimeout(safetyTimer);
+                    try { reader.cancel(); } catch (_) {}
+                    resolve('');
+                    return;
+                  }
+                  if (decoder) {
+                    chunks.push(decoder.decode(val, { stream: true }));
+                  }
+                }
+                pump();
+              }, function() {
+                if (!doneFlag) {
+                  doneFlag = true;
+                  clearTimeout(safetyTimer);
+                  resolve('');
+                }
+              });
+            }
+            pump();
+            return;
+          }
+
+          cloned.text().then(function(txt) {
+            if (typeof txt !== 'string' || txt.length > MAX_READ_BYTES) {
+              resolve('');
+            } else {
+              resolve(truncate(txt, MAX_BODY));
+            }
+          }, function() { resolve(''); });
+        } catch (_) {
+          resolve('');
+        }
+      });
+    }
+
+    // 1. Console hooks
+    ['log', 'info', 'warn', 'error', 'debug'].forEach(function(level) {
+      try {
+        var orig = console && console[level];
+        if (typeof orig !== 'function') return;
+        console[level] = function() {
+          try {
+            var parts = [];
+            var stack = '';
+            for (var i = 0; i < arguments.length; i++) {
+              var arg = arguments[i];
+              if (!stack && arg instanceof Error && arg.stack) {
+                stack = truncate(arg.stack, MAX_BODY);
+              }
+              parts.push(formatValue(arg, 0, []));
+            }
+            var joined = truncate(parts.join(' '), MAX_TEXT);
+            enqueue({
+              category: 'console',
+              level: level,
+              text: joined,
+              argsPreview: joined,
+              source: '',
+              stack: stack,
+              pageUrl: String(window.location.href || ''),
+              ts: Date.now()
+            });
+          } catch (_) {}
+          return orig.apply(this, arguments);
+        };
+      } catch (_) {}
+    });
+
+    // 2. Uncaught JS errors + resource load errors (capture phase)
+    window.addEventListener('error', function(ev) {
+      try {
+        var now = Date.now();
+        var target = ev && ev.target;
+        if (target && target !== window && target.tagName) {
+          var tag = String(target.tagName || '').toLowerCase();
+          if (tag === 'script' || tag === 'link' || tag === 'img' || tag === 'video' || tag === 'audio' || tag === 'source') {
+            var resUrl = resolveUrl(target.currentSrc || target.src || target.href || '');
+            var mergedQueued = false;
+            if (resUrl) {
+              // Upgrade any still-queued PerformanceObserver resource entry before console error triggers flush()
+              for (var qi = queue.length - 1; qi >= 0; qi--) {
+                var qev = queue[qi];
+                if (qev && qev.category === 'network' && qev.kind === 'resource' && qev.url === resUrl && Math.abs(now - (qev.ts || 0)) <= 1500) {
+                  var qStatus = Number(qev.status || 0);
+                  if (!qev.failed && qStatus > 0 && qStatus < 400) continue;
+                  qev.ok = false;
+                  qev.failed = true;
+                  if (!qev.error) qev.error = 'Resource failed to load';
+                  if (!qev.initiatorType || qev.initiatorType === 'other') qev.initiatorType = tag;
+                  mergedQueued = true;
+                  break;
+                }
+              }
+              if (!mergedQueued) {
+                markResourceFailed(resUrl, now);
+              }
+            }
+            enqueue({
+              category: 'console',
+              level: 'error',
+              text: truncate('Resource failed to load <' + tag + '>: ' + resUrl, MAX_TEXT),
+              argsPreview: '',
+              source: resUrl,
+              stack: '',
+              pageUrl: String(window.location.href || ''),
+              ts: now
+            });
+            if (!mergedQueued) {
+              enqueue({
+                category: 'network',
+                kind: 'resource',
+                method: 'GET',
+                url: resUrl,
+                status: 0,
+                statusText: '',
+                ok: false,
+                failed: true,
+                durationMs: 0,
+                transferSize: 0,
+                initiatorType: tag,
+                requestBodyPreview: '',
+                responseBodyPreview: '',
+                error: 'Resource failed to load',
+                pageUrl: String(window.location.href || ''),
+                ts: now
+              });
+            }
+            return;
+          }
+        }
+        var msg = (ev && (ev.message || (ev.error && ev.error.message))) || 'Uncaught Error';
+        var src = (ev && ev.filename) ? (ev.filename + ':' + (ev.lineno || 0) + ':' + (ev.colno || 0)) : '';
+        var stk = (ev && ev.error && ev.error.stack) ? truncate(ev.error.stack, MAX_BODY) : '';
+        enqueue({
+          category: 'console',
+          level: 'error',
+          text: truncate(msg, MAX_TEXT),
+          argsPreview: '',
+          source: src,
+          stack: stk,
+          pageUrl: String(window.location.href || ''),
+          ts: now
+        });
+      } catch (_) {}
+    }, true);
+
+    // 3. Unhandled Promise Rejections
+    window.addEventListener('unhandledrejection', function(ev) {
+      try {
+        var reason = ev ? ev.reason : null;
+        var stk = (reason && reason.stack) ? truncate(reason.stack, MAX_BODY) : '';
+        var msg = 'Unhandled Promise Rejection: ' + formatValue(reason, 0, []);
+        enqueue({
+          category: 'console',
+          level: 'error',
+          text: truncate(msg, MAX_TEXT),
+          argsPreview: '',
+          source: '',
+          stack: stk,
+          pageUrl: String(window.location.href || ''),
+          ts: Date.now()
+        });
+      } catch (_) {}
+    });
+
+    // 4. fetch wrapper
+    if (typeof window.fetch === 'function') {
+      var origFetch = window.fetch;
+      window.fetch = function(input, init) {
+        var method = 'GET';
+        var reqUrl = '';
+        var reqBody = '';
+        var start = performance.now();
+        try {
+          if (init && init.method) {
+            method = String(init.method).toUpperCase();
+          } else if (input && typeof input === 'object' && input.method) {
+            method = String(input.method).toUpperCase();
+          }
+          reqUrl = resolveUrl(input);
+          if (init && init.body !== undefined) {
+            reqBody = previewRequestBody(init.body);
+          }
+        } catch (_) {}
+
+        var p = origFetch.apply(this, arguments);
+        try {
+          p.then(function(res) {
+            var durationMs = Math.max(0, Math.round(performance.now() - start));
+            var status = (res && typeof res.status === 'number') ? res.status : 0;
+            var statusText = (res && res.statusText) ? String(res.statusText) : '';
+            var ok = !!(res && res.ok);
+            var finalUrl = (res && res.url) ? String(res.url) : reqUrl;
+            readSafeResponsePreview(res).then(function(respPreview) {
+              enqueue({
+                category: 'network',
+                kind: 'fetch',
+                method: method,
+                url: finalUrl,
+                status: status,
+                statusText: statusText,
+                ok: ok,
+                failed: !ok,
+                durationMs: durationMs,
+                transferSize: 0,
+                initiatorType: 'fetch',
+                requestBodyPreview: reqBody,
+                responseBodyPreview: respPreview,
+                error: ok ? '' : ('HTTP ' + status + (statusText ? (' ' + statusText) : '')),
+                pageUrl: String(window.location.href || ''),
+                ts: Date.now()
+              });
+            });
+          }, function(err) {
+            var durationMs = Math.max(0, Math.round(performance.now() - start));
+            var errMsg = (err && err.message) ? String(err.message) : String(err || 'Fetch failed');
+            enqueue({
+              category: 'network',
+              kind: 'fetch',
+              method: method,
+              url: reqUrl,
+              status: 0,
+              statusText: '',
+              ok: false,
+              failed: true,
+              durationMs: durationMs,
+              transferSize: 0,
+              initiatorType: 'fetch',
+              requestBodyPreview: reqBody,
+              responseBodyPreview: '',
+              error: truncate(errMsg, 512),
+              pageUrl: String(window.location.href || ''),
+              ts: Date.now()
+            });
+          });
+        } catch (_) {}
+        return p;
+      };
+    }
+
+    // 5. XMLHttpRequest wrapper
+    if (typeof XMLHttpRequest === 'function' && XMLHttpRequest.prototype) {
+      var origOpen = XMLHttpRequest.prototype.open;
+      var origSend = XMLHttpRequest.prototype.send;
+
+      XMLHttpRequest.prototype.open = function(method, url) {
+        try {
+          this.__workbenchNetMeta = {
+            method: String(method || 'GET').toUpperCase(),
+            url: resolveUrl(url),
+            reqBody: '',
+            start: 0
+          };
+        } catch (_) {}
+        return origOpen.apply(this, arguments);
+      };
+
+      XMLHttpRequest.prototype.send = function(body) {
+        try {
+          var meta = this.__workbenchNetMeta || { method: 'GET', url: '', reqBody: '', start: 0 };
+          meta.start = performance.now();
+          meta.reqBody = previewRequestBody(body);
+          this.__workbenchNetMeta = meta;
+
+          var xhr = this;
+          var recorded = false;
+          function onLoadEnd() {
+            if (recorded) return;
+            recorded = true;
+            try {
+              var durationMs = Math.max(0, Math.round(performance.now() - meta.start));
+              var status = Number(xhr.status || 0);
+              var statusText = String(xhr.statusText || '');
+              var ok = status >= 200 && status < 400;
+              var failed = status === 0 || status >= 400;
+              var finalUrl = xhr.responseURL ? String(xhr.responseURL) : meta.url;
+              var respPreview = '';
+              try {
+                var ct = xhr.getResponseHeader && xhr.getResponseHeader('content-type');
+                if ((xhr.responseType === '' || xhr.responseType === 'text') && isTextContentType(ct)) {
+                  var rt = xhr.responseText;
+                  if (typeof rt === 'string' && rt.length <= MAX_READ_BYTES) {
+                    respPreview = truncate(rt, MAX_BODY);
+                  }
+                }
+              } catch (_) {}
+              enqueue({
+                category: 'network',
+                kind: 'xhr',
+                method: meta.method,
+                url: finalUrl,
+                status: status,
+                statusText: statusText,
+                ok: ok,
+                failed: failed,
+                durationMs: durationMs,
+                transferSize: 0,
+                initiatorType: 'xmlhttprequest',
+                requestBodyPreview: meta.reqBody,
+                responseBodyPreview: respPreview,
+                error: failed ? (status === 0 ? 'XHR network error' : ('HTTP ' + status + (statusText ? (' ' + statusText) : ''))) : '',
+                pageUrl: String(window.location.href || ''),
+                ts: Date.now()
+              });
+            } catch (_) {}
+          }
+          xhr.addEventListener('loadend', onLoadEnd, { once: true });
+        } catch (_) {}
+        return origSend.apply(this, arguments);
+      };
+    }
+
+    // 6. PerformanceObserver for Resource Timing
+    if (typeof PerformanceObserver === 'function') {
+      try {
+        var po = new PerformanceObserver(function(list) {
+          try {
+            var entries = list.getEntries ? list.getEntries() : [];
+            for (var i = 0; i < entries.length; i++) {
+              var entry = entries[i];
+              if (!entry || !entry.name) continue;
+              var initType = String(entry.initiatorType || 'other').toLowerCase();
+              if (initType === 'fetch' || initType === 'xmlhttprequest') continue;
+              var resUrl = String(entry.name || '');
+              var respStatus = typeof entry.responseStatus === 'number' ? entry.responseStatus : 0;
+              var failed = respStatus >= 400;
+              var nowTs = Date.now();
+              if (respStatus === 0 && consumeRecentResourceFailure(resUrl, nowTs)) {
+                continue;
+              }
+              if (failed && resUrl && recentFailedResources[resUrl]) {
+                delete recentFailedResources[resUrl];
+              }
+              enqueue({
+                category: 'network',
+                kind: 'resource',
+                method: 'GET',
+                url: resUrl,
+                status: respStatus,
+                statusText: '',
+                ok: !failed,
+                failed: failed,
+                durationMs: Math.max(0, Math.round(entry.duration || 0)),
+                transferSize: Math.max(0, Math.round(entry.transferSize || 0)),
+                initiatorType: initType,
+                requestBodyPreview: '',
+                responseBodyPreview: '',
+                error: failed ? ('HTTP ' + respStatus) : '',
+                pageUrl: String(window.location.href || ''),
+                ts: nowTs
+              });
+            }
+          } catch (_) {}
+        });
+        po.observe({ type: 'resource', buffered: true });
+      } catch (_) {}
+    }
+
+    window.addEventListener('pagehide', flush);
+    document.addEventListener('visibilitychange', function() {
+      if (document.visibilityState === 'hidden') flush();
+    });
+  } catch (_) {}
+})();
+"""#
+    }
+
+    private func buildAutomationFunctionBody() -> String {
+        return #"""
+try {
+  var p = (params && typeof params === 'object') ? params : {};
+  var isBackground = p.background === true;
+  var skipCursor = (p.noCursor === true) || (isBackground && p.noCursor !== false);
+
+  function cssEscape(str) {
+    if (window.CSS && typeof window.CSS.escape === 'function') return window.CSS.escape(str);
+    return String(str).replace(/([^\w-])/g, '\\$1');
+  }
+
+  function getClassList(el, limit) {
+    var raw = '';
+    if (typeof el.className === 'string') raw = el.className;
+    else if (el.className && typeof el.className.baseVal === 'string') raw = el.className.baseVal;
+    else if (el.getAttribute) raw = el.getAttribute('class') || '';
+    var parts = raw.trim().split(/\s+/).filter(Boolean);
+    var out = [];
+    for (var i = 0; i < parts.length && out.length < (limit || 2); i++) {
+      if (parts[i].length <= 40) out.push(parts[i]);
+    }
+    return out;
+  }
+
+  function buildNodeSegment(el) {
+    var tag = (el.tagName || 'div').toLowerCase();
+    if (el.id) return tag + '#' + cssEscape(el.id);
+    var classes = getClassList(el, 2);
+    var seg = tag + (classes.length ? '.' + classes.map(cssEscape).join('.') : '');
+    var parent = el.parentElement;
+    if (parent) {
+      var sameTag = [];
+      for (var i = 0; i < parent.children.length; i++) {
+        if (parent.children[i].tagName === el.tagName) sameTag.push(parent.children[i]);
+      }
+      if (sameTag.length > 1) {
+        var idx = sameTag.indexOf(el) + 1;
+        if (idx > 0) seg += ':nth-of-type(' + idx + ')';
+      }
+    }
+    return seg;
+  }
+
+  function buildUniqueSelector(el) {
+    if (!el || el.nodeType !== 1) return '';
+    if (el.id) {
+      var idSel = '#' + cssEscape(el.id);
+      try { if (document.querySelectorAll(idSel).length === 1) return idSel; } catch (_) {}
+    }
+    var testId = el.getAttribute && (el.getAttribute('data-testid') || el.getAttribute('data-test'));
+    if (testId) {
+      var attrName = el.getAttribute('data-testid') ? 'data-testid' : 'data-test';
+      var tSel = '[' + attrName + '="' + cssEscape(testId) + '"]';
+      try { if (document.querySelectorAll(tSel).length === 1) return tSel; } catch (_) {}
+    }
+    var parts = [];
+    var cur = el;
+    var depth = 0;
+    while (cur && cur.nodeType === 1 && depth < 6) {
+      var tag = cur.tagName.toLowerCase();
+      if (tag === 'html' || tag === 'body') {
+        parts.unshift(tag);
+        break;
+      }
+      if (cur.id) {
+        parts.unshift('#' + cssEscape(cur.id));
+        var candId = parts.join(' > ');
+        try { if (document.querySelectorAll(candId).length === 1) return candId; } catch (_) {}
+      } else {
+        parts.unshift(buildNodeSegment(cur));
+        var cand = parts.join(' > ');
+        try { if (document.querySelectorAll(cand).length === 1) return cand; } catch (_) {}
+      }
+      cur = cur.parentElement;
+      depth++;
+    }
+    return parts.join(' > ');
+  }
+
+  var CURSOR_HOST_ID = '__workbench_agent_cursor_host__';
+  var INSPECTOR_HOST_ID = '__workbench_native_inspector_host__';
+
+  function isOverlayHost(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.id === CURSOR_HOST_ID || el.id === INSPECTOR_HOST_ID) return true;
+    if (typeof el.closest === 'function') {
+      return !!(el.closest('#' + CURSOR_HOST_ID) || el.closest('#' + INSPECTOR_HOST_ID));
+    }
+    return false;
+  }
+
+  function ensureAgentCursor() {
+    if (window.__workbenchAgentCursor && typeof window.__workbenchAgentCursor.moveTo === 'function') {
+      return window.__workbenchAgentCursor;
+    }
+
+    var CURSOR_STYLES = [
+      ':host { all: initial !important; }',
+      '.wb-ac-root { all: initial; position: fixed; inset: 0; pointer-events: none; overflow: hidden; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif; }',
+      '.wb-ac-hl { position: fixed; display: none; opacity: 0; pointer-events: none; box-sizing: border-box; border: 2px solid #3b82f6; background: rgba(59, 130, 246, 0.14); border-radius: 6px; box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.16); transition: opacity 280ms ease-out, top 140ms ease-out, left 140ms ease-out, width 140ms ease-out, height 140ms ease-out; }',
+      '.wb-ac-ripple { position: fixed; display: none; pointer-events: none; box-sizing: border-box; width: 36px; height: 36px; margin-left: -18px; margin-top: -18px; border-radius: 999px; border: 2px solid #3b82f6; background: rgba(59, 130, 246, 0.18); opacity: 0; transform: scale(0.25); }',
+      '.wb-ac-ripple.active { display: block; animation: wb-ac-ripple-anim 420ms cubic-bezier(0.16, 1, 0.3, 1) forwards; }',
+      '@keyframes wb-ac-ripple-anim { 0% { opacity: 0.95; transform: scale(0.25); } 100% { opacity: 0; transform: scale(2.15); } }',
+      '.wb-ac-cursor { position: fixed; top: 0; left: 0; pointer-events: none; opacity: 0; will-change: transform, opacity; transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1), opacity 260ms ease-out; }',
+      '.wb-ac-pointer { position: relative; width: 24px; height: 24px; transform-origin: 0 0; transition: transform 95ms ease-out; filter: drop-shadow(0 3px 8px rgba(0, 0, 0, 0.38)) drop-shadow(0 0 2px rgba(59, 130, 246, 0.55)); }',
+      '.wb-ac-pointer.pressing { transform: scale(0.88); }',
+      '.wb-ac-svg { display: block; width: 24px; height: 24px; margin-left: -1.5px; margin-top: -1.5px; overflow: visible; }',
+      '.wb-ac-pill { position: absolute; left: 16px; top: 18px; display: inline-flex; align-items: center; gap: 5px; max-width: 196px; padding: 3px 9px; border-radius: 999px; background: rgba(17, 24, 39, 0.88); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); color: #f8fafc; border: 1px solid rgba(255, 255, 255, 0.18); box-shadow: 0 4px 14px rgba(0, 0, 0, 0.32); font-size: 11px; font-weight: 500; line-height: 15px; white-space: nowrap; }',
+      '.wb-ac-pill.flip-left { left: auto; right: 10px; }',
+      '.wb-ac-pill.flip-top { top: -28px; }',
+      '.wb-ac-dot { width: 6px; height: 6px; border-radius: 999px; background: #60a5fa; box-shadow: 0 0 6px rgba(96, 165, 250, 0.85); flex-shrink: 0; }',
+      '.wb-ac-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }'
+    ].join('\n');
+
+    var st = {
+      host: null,
+      shadow: null,
+      hlEl: null,
+      rippleEl: null,
+      cursorEl: null,
+      pointerEl: null,
+      pillEl: null,
+      labelEl: null,
+      lastX: null,
+      lastY: null,
+      idleTimer: null,
+      hlTimer: null,
+      hlHideTimer: null,
+      pressTimer: null,
+      rippleTimer: null
+    };
+
+    function clearTimers() {
+      if (st.idleTimer) { clearTimeout(st.idleTimer); st.idleTimer = null; }
+      if (st.hlTimer) { clearTimeout(st.hlTimer); st.hlTimer = null; }
+      if (st.hlHideTimer) { clearTimeout(st.hlHideTimer); st.hlHideTimer = null; }
+      if (st.pressTimer) { clearTimeout(st.pressTimer); st.pressTimer = null; }
+      if (st.rippleTimer) { clearTimeout(st.rippleTimer); st.rippleTimer = null; }
+    }
+
+    function ensureMounted() {
+      if (!document || !document.documentElement) return false;
+      if (st.host) {
+        if (!st.host.isConnected) {
+          document.documentElement.appendChild(st.host);
+        }
+        return true;
+      }
+      var existing = document.getElementById(CURSOR_HOST_ID);
+      if (existing) existing.remove();
+
+      var host = document.createElement('div');
+      host.id = CURSOR_HOST_ID;
+      host.style.position = 'fixed';
+      host.style.inset = '0';
+      host.style.top = '0';
+      host.style.left = '0';
+      host.style.width = '100vw';
+      host.style.height = '100vh';
+      host.style.overflow = 'hidden';
+      host.style.pointerEvents = 'none';
+      host.style.zIndex = '2147483647';
+
+      var shadow = host.attachShadow({ mode: 'open' });
+      var styled = false;
+      try {
+        if (typeof CSSStyleSheet === 'function' && 'adoptedStyleSheets' in shadow) {
+          var sheet = new CSSStyleSheet();
+          sheet.replaceSync(CURSOR_STYLES);
+          shadow.adoptedStyleSheets = [sheet];
+          styled = true;
+        }
+      } catch (_) {}
+      if (!styled) {
+        var styleEl = document.createElement('style');
+        styleEl.textContent = CURSOR_STYLES;
+        shadow.appendChild(styleEl);
+      }
+
+      var root = document.createElement('div');
+      root.className = 'wb-ac-root';
+      root.style.position = 'fixed';
+      root.style.inset = '0';
+      root.style.pointerEvents = 'none';
+
+      var hlEl = document.createElement('div');
+      hlEl.className = 'wb-ac-hl';
+      hlEl.style.position = 'fixed';
+      hlEl.style.pointerEvents = 'none';
+      hlEl.style.display = 'none';
+
+      var rippleEl = document.createElement('div');
+      rippleEl.className = 'wb-ac-ripple';
+      rippleEl.style.position = 'fixed';
+      rippleEl.style.pointerEvents = 'none';
+
+      var cursorEl = document.createElement('div');
+      cursorEl.className = 'wb-ac-cursor';
+      cursorEl.style.position = 'fixed';
+      cursorEl.style.top = '0';
+      cursorEl.style.left = '0';
+      cursorEl.style.pointerEvents = 'none';
+
+      var pointerEl = document.createElement('div');
+      pointerEl.className = 'wb-ac-pointer';
+
+      var svgNS = 'http://www.w3.org/2000/svg';
+      var svg = document.createElementNS(svgNS, 'svg');
+      svg.setAttribute('viewBox', '0 0 24 24');
+      svg.setAttribute('width', '24');
+      svg.setAttribute('height', '24');
+      svg.setAttribute('class', 'wb-ac-svg');
+
+      var ring = document.createElementNS(svgNS, 'circle');
+      ring.setAttribute('cx', '1.5');
+      ring.setAttribute('cy', '1.5');
+      ring.setAttribute('r', '3.5');
+      ring.setAttribute('fill', 'rgba(59, 130, 246, 0.28)');
+      ring.setAttribute('stroke', 'rgba(96, 165, 250, 0.85)');
+      ring.setAttribute('stroke-width', '1');
+
+      var arrow = document.createElementNS(svgNS, 'path');
+      arrow.setAttribute('d', 'M 1.5 1.5 L 1.5 19.5 L 6.3 15.2 L 9.8 22.2 L 12.6 20.8 L 9.1 13.8 L 15.6 13.8 Z');
+      arrow.setAttribute('fill', '#111827');
+      arrow.setAttribute('stroke', '#ffffff');
+      arrow.setAttribute('stroke-width', '1.65');
+      arrow.setAttribute('stroke-linejoin', 'round');
+
+      svg.appendChild(ring);
+      svg.appendChild(arrow);
+      pointerEl.appendChild(svg);
+
+      var pillEl = document.createElement('div');
+      pillEl.className = 'wb-ac-pill';
+      var dotEl = document.createElement('span');
+      dotEl.className = 'wb-ac-dot';
+      var labelEl = document.createElement('span');
+      labelEl.className = 'wb-ac-label';
+      pillEl.appendChild(dotEl);
+      pillEl.appendChild(labelEl);
+
+      cursorEl.appendChild(pointerEl);
+      cursorEl.appendChild(pillEl);
+
+      root.appendChild(hlEl);
+      root.appendChild(rippleEl);
+      root.appendChild(cursorEl);
+      shadow.appendChild(root);
+      document.documentElement.appendChild(host);
+
+      st.host = host;
+      st.shadow = shadow;
+      st.hlEl = hlEl;
+      st.rippleEl = rippleEl;
+      st.cursorEl = cursorEl;
+      st.pointerEl = pointerEl;
+      st.pillEl = pillEl;
+      st.labelEl = labelEl;
+      return true;
+    }
+
+    function scheduleIdleFade() {
+      if (st.idleTimer) clearTimeout(st.idleTimer);
+      st.idleTimer = setTimeout(function() {
+        if (st.cursorEl) st.cursorEl.style.opacity = '0';
+        st.idleTimer = null;
+      }, 3500);
+    }
+
+    function highlightElement(el, holdMs) {
+      if (!ensureMounted() || !el || el.nodeType !== 1 || isOverlayHost(el)) return;
+      var rect = el.getBoundingClientRect();
+      if (!rect || rect.width <= 0 || rect.height <= 0) return;
+      var vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+      var vh = window.innerHeight || document.documentElement.clientHeight || 800;
+      var pad = 2;
+      var left = Math.max(0, Math.min(vw - 2, rect.left - pad));
+      var top = Math.max(0, Math.min(vh - 2, rect.top - pad));
+      var right = Math.max(left + 2, Math.min(vw, rect.right + pad));
+      var bottom = Math.max(top + 2, Math.min(vh, rect.bottom + pad));
+
+      if (st.hlTimer) { clearTimeout(st.hlTimer); st.hlTimer = null; }
+      if (st.hlHideTimer) { clearTimeout(st.hlHideTimer); st.hlHideTimer = null; }
+
+      st.host.style.display = 'block';
+      st.hlEl.style.left = Math.round(left) + 'px';
+      st.hlEl.style.top = Math.round(top) + 'px';
+      st.hlEl.style.width = Math.round(right - left) + 'px';
+      st.hlEl.style.height = Math.round(bottom - top) + 'px';
+      st.hlEl.style.display = 'block';
+      void st.hlEl.offsetWidth;
+      st.hlEl.style.opacity = '1';
+
+      var dur = typeof holdMs === 'number' ? holdMs : 750;
+      st.hlTimer = setTimeout(function() {
+        if (st.hlEl) st.hlEl.style.opacity = '0';
+        st.hlHideTimer = setTimeout(function() {
+          if (st.hlEl) st.hlEl.style.display = 'none';
+          st.hlHideTimer = null;
+        }, 300);
+        st.hlTimer = null;
+      }, dur);
+    }
+
+    function triggerClickEffect(x, y) {
+      if (!ensureMounted()) return;
+      st.host.style.display = 'block';
+      if (st.pressTimer) { clearTimeout(st.pressTimer); st.pressTimer = null; }
+      st.pointerEl.classList.add('pressing');
+      st.pressTimer = setTimeout(function() {
+        if (st.pointerEl) st.pointerEl.classList.remove('pressing');
+        st.pressTimer = null;
+      }, 130);
+
+      if (st.rippleTimer) { clearTimeout(st.rippleTimer); st.rippleTimer = null; }
+      st.rippleEl.classList.remove('active');
+      st.rippleEl.style.left = Math.round(x) + 'px';
+      st.rippleEl.style.top = Math.round(y) + 'px';
+      st.rippleEl.style.display = 'block';
+      void st.rippleEl.offsetWidth;
+      st.rippleEl.classList.add('active');
+      st.rippleTimer = setTimeout(function() {
+        if (st.rippleEl) {
+          st.rippleEl.classList.remove('active');
+          st.rippleEl.style.display = 'none';
+        }
+        st.rippleTimer = null;
+      }, 450);
+    }
+
+    function moveTo(x, y, label, targetEl) {
+      return new Promise(function(resolve) {
+        try {
+          if (!ensureMounted()) { resolve(); return; }
+          if (st.idleTimer) { clearTimeout(st.idleTimer); st.idleTimer = null; }
+
+          var vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+          var vh = window.innerHeight || document.documentElement.clientHeight || 800;
+          var tx = Math.max(6, Math.min(vw - 6, Math.round(x)));
+          var ty = Math.max(6, Math.min(vh - 6, Math.round(y)));
+
+          st.host.style.display = 'block';
+
+          if (label) {
+            st.labelEl.textContent = String(label).slice(0, 32);
+            st.pillEl.style.display = 'inline-flex';
+            st.pillEl.classList.toggle('flip-left', tx > vw - 185);
+            st.pillEl.classList.toggle('flip-top', ty > vh - 58);
+          } else {
+            st.pillEl.style.display = 'none';
+          }
+
+          if (targetEl) {
+            highlightElement(targetEl, 750);
+          }
+
+          var firstMove = (st.lastX === null || st.lastY === null);
+          if (firstMove) {
+            var startX = Math.max(12, Math.min(vw - 24, Math.round(vw * 0.72)));
+            var startY = Math.max(12, Math.min(vh - 24, Math.round(vh * 0.18)));
+            st.cursorEl.style.transition = 'none';
+            st.cursorEl.style.transform = 'translate3d(' + startX + 'px, ' + startY + 'px, 0)';
+            st.cursorEl.style.opacity = '1';
+            void st.cursorEl.offsetWidth;
+            st.cursorEl.style.transition = 'transform 240ms cubic-bezier(0.22, 1, 0.36, 1), opacity 260ms ease-out';
+            st.lastX = startX;
+            st.lastY = startY;
+          }
+
+          var dist = Math.hypot(tx - st.lastX, ty - st.lastY);
+          st.cursorEl.style.opacity = '1';
+          st.cursorEl.style.transform = 'translate3d(' + tx + 'px, ' + ty + 'px, 0)';
+          st.lastX = tx;
+          st.lastY = ty;
+
+          var waitMs = dist < 10 ? 90 : 240;
+          setTimeout(function() {
+            scheduleIdleFade();
+            resolve();
+          }, waitMs);
+        } catch (_) {
+          resolve();
+        }
+      });
+    }
+
+    function hideImmediate() {
+      clearTimers();
+      if (st.hlEl) {
+        st.hlEl.style.opacity = '0';
+        st.hlEl.style.display = 'none';
+      }
+      if (st.rippleEl) {
+        st.rippleEl.classList.remove('active');
+        st.rippleEl.style.display = 'none';
+      }
+      if (st.pointerEl) {
+        st.pointerEl.classList.remove('pressing');
+      }
+      if (st.cursorEl) {
+        st.cursorEl.style.opacity = '0';
+      }
+      if (st.host) {
+        st.host.style.display = 'none';
+      }
+    }
+
+    function getLastPos() {
+      var vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+      var vh = window.innerHeight || document.documentElement.clientHeight || 800;
+      return {
+        x: st.lastX !== null ? st.lastX : Math.round(vw / 2),
+        y: st.lastY !== null ? st.lastY : Math.round(vh / 2)
+      };
+    }
+
+    window.__workbenchAgentCursor = {
+      moveTo: moveTo,
+      triggerClickEffect: triggerClickEffect,
+      highlightElement: highlightElement,
+      hideImmediate: hideImmediate,
+      getLastPos: getLastPos
+    };
+    return window.__workbenchAgentCursor;
+  }
+
+  function isVisible(el) {
+    if (!el || el.nodeType !== 1 || isOverlayHost(el)) return false;
+    if (el.tagName === 'INPUT' && String(el.type || '').toLowerCase() === 'hidden') return false;
+    var cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+    if (cs) {
+      if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return false;
+    }
+    var rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  }
+
+  function getElementLabel(el) {
+    if (!el) return '';
+    var txt = '';
+    if (typeof el.innerText === 'string' && el.innerText.trim()) txt = el.innerText;
+    else if (typeof el.textContent === 'string' && el.textContent.trim()) txt = el.textContent;
+    else if (el.getAttribute && el.getAttribute('aria-label')) txt = el.getAttribute('aria-label');
+    else if (el.getAttribute && el.getAttribute('title')) txt = el.getAttribute('title');
+    else if (el.getAttribute && el.getAttribute('placeholder')) txt = el.getAttribute('placeholder');
+    else if (el.tagName === 'INPUT' && String(el.type || '').toLowerCase() !== 'password' && el.value) txt = String(el.value);
+    return String(txt || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+  }
+
+  var INTERACTIVE_SELECTOR = 'a[href], button, input, textarea, select, [role="button"], [role="link"], [role="tab"], [role="menuitem"], [role="checkbox"], [role="radio"], [role="switch"], [role="combobox"], [role="option"], [contenteditable="true"], [contenteditable=""], [tabindex]:not([tabindex="-1"]), summary';
+
+  function collectInteractive(root, maxCount) {
+    var scope = root || document;
+    var nodes = scope.querySelectorAll(INTERACTIVE_SELECTOR);
+    var out = [];
+    for (var i = 0; i < nodes.length && out.length < maxCount; i++) {
+      var el = nodes[i];
+      if (!isVisible(el)) continue;
+      var rect = el.getBoundingClientRect();
+      var tag = el.tagName.toLowerCase();
+      var inputType = (el.getAttribute('type') || '').toLowerCase();
+      var val = '';
+      if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+        val = inputType === 'password' ? '***' : String(el.value || '').slice(0, 120);
+      }
+      out.push({
+        index: out.length,
+        tag: tag,
+        role: el.getAttribute('role') || '',
+        text: getElementLabel(el),
+        selector: buildUniqueSelector(el),
+        placeholder: el.getAttribute('placeholder') || '',
+        value: val,
+        href: tag === 'a' ? String(el.getAttribute('href') || '').slice(0, 200) : '',
+        disabled: !!el.disabled || el.getAttribute('aria-disabled') === 'true',
+        rect: {
+          x: Math.round(rect.left),
+          y: Math.round(rect.top),
+          width: Math.round(rect.width),
+          height: Math.round(rect.height)
+        }
+      });
+    }
+    return out;
+  }
+
+  function findByText(textQuery) {
+    var needle = String(textQuery || '').replace(/\s+/g, ' ').trim();
+    if (!needle) return null;
+    var lowNeedle = needle.toLowerCase();
+
+    function searchPool(nodes) {
+      var exact = null;
+      var partial = null;
+      for (var i = 0; i < nodes.length; i++) {
+        var el = nodes[i];
+        if (!isVisible(el)) continue;
+        var label = getElementLabel(el);
+        if (!label) continue;
+        var lowLabel = label.toLowerCase();
+        if (lowLabel === lowNeedle) {
+          exact = el;
+          break;
+        }
+        if (!partial && lowLabel.indexOf(lowNeedle) !== -1) {
+          partial = el;
+        }
+      }
+      return exact || partial;
+    }
+
+    var interactiveHit = searchPool(document.querySelectorAll(INTERACTIVE_SELECTOR + ', label'));
+    if (interactiveHit) return interactiveHit;
+
+    var allNodes = document.querySelectorAll('body *');
+    var best = null;
+    var bestLen = Infinity;
+    for (var j = 0; j < allNodes.length; j++) {
+      var el2 = allNodes[j];
+      if (!isVisible(el2)) continue;
+      var txt = String(el2.innerText || el2.textContent || '').replace(/\s+/g, ' ').trim();
+      if (!txt) continue;
+      var low = txt.toLowerCase();
+      if (low === lowNeedle) return el2;
+      if (low.indexOf(lowNeedle) !== -1 && txt.length < bestLen) {
+        best = el2;
+        bestLen = txt.length;
+      }
+    }
+    return best;
+  }
+
+  function keyMeta(rawKey) {
+    var k = String(rawKey || '');
+    var low = k.toLowerCase();
+    if (low === 'enter' || low === 'return') return { key: 'Enter', code: 'Enter', keyCode: 13 };
+    if (low === 'escape' || low === 'esc') return { key: 'Escape', code: 'Escape', keyCode: 27 };
+    if (low === 'tab') return { key: 'Tab', code: 'Tab', keyCode: 9 };
+    if (low === 'backspace') return { key: 'Backspace', code: 'Backspace', keyCode: 8 };
+    if (low === 'delete') return { key: 'Delete', code: 'Delete', keyCode: 46 };
+    if (low === 'space' || k === ' ') return { key: ' ', code: 'Space', keyCode: 32 };
+    if (low === 'arrowup' || low === 'up') return { key: 'ArrowUp', code: 'ArrowUp', keyCode: 38 };
+    if (low === 'arrowdown' || low === 'down') return { key: 'ArrowDown', code: 'ArrowDown', keyCode: 40 };
+    if (low === 'arrowleft' || low === 'left') return { key: 'ArrowLeft', code: 'ArrowLeft', keyCode: 37 };
+    if (low === 'arrowright' || low === 'right') return { key: 'ArrowRight', code: 'ArrowRight', keyCode: 39 };
+    var kc = k.length === 1 ? k.toUpperCase().charCodeAt(0) : 0;
+    return { key: k, code: k.length === 1 ? ('Key' + k.toUpperCase()) : k, keyCode: kc };
+  }
+
+  function dispatchKeyPress(target, rawKey) {
+    var km = keyMeta(rawKey);
+    var opts = {
+      key: km.key,
+      code: km.code,
+      keyCode: km.keyCode,
+      which: km.keyCode,
+      bubbles: true,
+      cancelable: true
+    };
+    target.dispatchEvent(new KeyboardEvent('keydown', opts));
+    if (km.key === 'Enter' || km.key.length === 1) {
+      target.dispatchEvent(new KeyboardEvent('keypress', opts));
+    }
+    target.dispatchEvent(new KeyboardEvent('keyup', opts));
+    return km.key;
+  }
+
+  if (cmd === 'state') {
+    var allInteractive = collectInteractive(document, 200);
+    var bodyText = ((document.body && (document.body.innerText || document.body.textContent)) || '')
+      .replace(/\s+/g, ' ').trim().slice(0, 1500);
+    return {
+      ok: true,
+      result: {
+        url: String(window.location.href || ''),
+        title: String(document.title || ''),
+        readyState: String(document.readyState || ''),
+        viewport: {
+          width: window.innerWidth || 0,
+          height: window.innerHeight || 0,
+          scrollX: Math.round(window.scrollX || window.pageXOffset || 0),
+          scrollY: Math.round(window.scrollY || window.pageYOffset || 0)
+        },
+        textSnippet: bodyText,
+        interactiveCount: allInteractive.length,
+        interactiveSample: allInteractive.slice(0, 40).map(function(it) {
+          return {
+            index: it.index,
+            tag: it.tag,
+            role: it.role,
+            text: it.text,
+            selector: it.selector,
+            placeholder: it.placeholder,
+            disabled: it.disabled
+          };
+        })
+      }
+    };
+  }
+
+  if (cmd === 'dom') {
+    var mode = String(p.mode || 'interactive').toLowerCase();
+    var maxChars = Math.max(500, Math.min(100000, Number(p.maxChars) || 12000));
+    var sel = p.selector ? String(p.selector) : '';
+    var rootEl = sel ? document.querySelector(sel) : (document.body || document.documentElement);
+    if (sel && !rootEl) {
+      return { ok: false, error: '未找到元素：' + sel };
+    }
+    if (mode === 'interactive') {
+      var elements = collectInteractive(sel ? rootEl : document, 80);
+      return {
+        ok: true,
+        result: {
+          mode: 'interactive',
+          url: String(window.location.href || ''),
+          title: String(document.title || ''),
+          selector: sel,
+          count: elements.length,
+          elements: elements
+        }
+      };
+    }
+    if (mode === 'text') {
+      var rawText = String((rootEl && (rootEl.innerText || rootEl.textContent)) || '').trim();
+      var textTrunc = rawText.length > maxChars;
+      return {
+        ok: true,
+        result: {
+          mode: 'text',
+          url: String(window.location.href || ''),
+          title: String(document.title || ''),
+          selector: sel || 'body',
+          length: rawText.length,
+          truncated: textTrunc,
+          text: textTrunc ? (rawText.slice(0, maxChars) + '...[truncated]') : rawText
+        }
+      };
+    }
+    if (mode === 'html') {
+      var rawHtml = String((rootEl && rootEl.outerHTML) || '');
+      if (rootEl === document.documentElement) {
+        rawHtml = rawHtml.replace(/<div\b[^>]*id=["']__workbench_agent_cursor_host__["'][^>]*><\/div>/gi, '');
+      }
+      var htmlTrunc = rawHtml.length > maxChars;
+      return {
+        ok: true,
+        result: {
+          mode: 'html',
+          url: String(window.location.href || ''),
+          title: String(document.title || ''),
+          selector: sel || 'body',
+          length: rawHtml.length,
+          truncated: htmlTrunc,
+          html: htmlTrunc ? (rawHtml.slice(0, maxChars) + '...[truncated]') : rawHtml
+        }
+      };
+    }
+    return { ok: false, error: '不支持的 dom mode：' + mode };
+  }
+
+  if (cmd === 'click') {
+    var clickTarget = null;
+    if (p.selector) {
+      clickTarget = document.querySelector(String(p.selector));
+    } else if (p.text) {
+      clickTarget = findByText(String(p.text));
+    } else if (typeof p.x === 'number' && typeof p.y === 'number') {
+      clickTarget = document.elementFromPoint(p.x, p.y);
+    }
+    if (!clickTarget) {
+      return { ok: false, error: '未找到可点击的目标元素' };
+    }
+    try { clickTarget.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch (_) {
+      try { clickTarget.scrollIntoView(true); } catch (_) {}
+    }
+    var cRect = clickTarget.getBoundingClientRect();
+    var cx = typeof p.x === 'number' ? p.x : Math.round(cRect.left + cRect.width / 2);
+    var cy = typeof p.y === 'number' ? p.y : Math.round(cRect.top + cRect.height / 2);
+    if (!skipCursor) {
+      var clickCursor = ensureAgentCursor();
+      var shortLbl = getElementLabel(clickTarget).slice(0, 18);
+      await clickCursor.moveTo(cx, cy, shortLbl ? ('点击 ' + shortLbl) : '点击', clickTarget);
+      clickCursor.triggerClickEffect(cx, cy);
+    }
+    try { clickTarget.focus && clickTarget.focus({ preventScroll: true }); } catch (_) {
+      try { clickTarget.focus && clickTarget.focus(); } catch (_) {}
+    }
+    var mOpts = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0, buttons: 1 };
+    if (typeof PointerEvent === 'function') {
+      clickTarget.dispatchEvent(new PointerEvent('pointerdown', mOpts));
+    }
+    clickTarget.dispatchEvent(new MouseEvent('mousedown', mOpts));
+    if (typeof PointerEvent === 'function') {
+      clickTarget.dispatchEvent(new PointerEvent('pointerup', mOpts));
+    }
+    clickTarget.dispatchEvent(new MouseEvent('mouseup', mOpts));
+    if (typeof clickTarget.click === 'function') {
+      clickTarget.click();
+    } else {
+      clickTarget.dispatchEvent(new MouseEvent('click', mOpts));
+    }
+    return {
+      ok: true,
+      result: {
+        clicked: true,
+        selector: buildUniqueSelector(clickTarget),
+        tag: (clickTarget.tagName || '').toLowerCase(),
+        text: getElementLabel(clickTarget)
+      }
+    };
+  }
+
+  if (cmd === 'type' || cmd === 'fill') {
+    var inputEl = p.selector ? document.querySelector(String(p.selector)) : document.activeElement;
+    if (!inputEl || inputEl === document.body || inputEl === document.documentElement) {
+      return { ok: false, error: '未找到输入元素：' + (p.selector || '') };
+    }
+    try { inputEl.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch (_) {}
+    if (!skipCursor) {
+      var typeRect = inputEl.getBoundingClientRect();
+      var typeCursor = ensureAgentCursor();
+      await typeCursor.moveTo(typeRect.left + typeRect.width / 2, typeRect.top + typeRect.height / 2, '输入文本', inputEl);
+    }
+    try { inputEl.focus && inputEl.focus({ preventScroll: true }); } catch (_) {
+      try { inputEl.focus && inputEl.focus(); } catch (_) {}
+    }
+    var textVal = String(p.text != null ? p.text : (p.value != null ? p.value : ''));
+    var shouldClear = p.clear !== false;
+    var tag = (inputEl.tagName || '').toUpperCase();
+    var nextVal = textVal;
+
+    if (tag === 'INPUT' || tag === 'TEXTAREA') {
+      var prevVal = String(inputEl.value || '');
+      nextVal = shouldClear ? textVal : (prevVal + textVal);
+      var proto = tag === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+      var desc = Object.getOwnPropertyDescriptor(proto, 'value');
+      if (desc && typeof desc.set === 'function') {
+        desc.set.call(inputEl, nextVal);
+      } else {
+        inputEl.value = nextVal;
+      }
+      if (inputEl._valueTracker && typeof inputEl._valueTracker.setValue === 'function') {
+        inputEl._valueTracker.setValue(prevVal);
+      }
+      try {
+        inputEl.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, data: textVal, inputType: 'insertText' }));
+      } catch (_) {
+        inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      inputEl.dispatchEvent(new Event('change', { bubbles: true }));
+    } else if (inputEl.isContentEditable) {
+      var prevText = String(inputEl.textContent || '');
+      nextVal = shouldClear ? textVal : (prevText + textVal);
+      inputEl.textContent = nextVal;
+      try {
+        inputEl.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, data: textVal, inputType: 'insertText' }));
+      } catch (_) {
+        inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      inputEl.dispatchEvent(new Event('change', { bubbles: true }));
+    } else {
+      return { ok: false, error: '目标元素不可输入：<' + tag.toLowerCase() + '>' };
+    }
+
+    if (p.pressEnter || p.enter) {
+      dispatchKeyPress(inputEl, 'Enter');
+    }
+
+    return {
+      ok: true,
+      result: {
+        filled: true,
+        selector: buildUniqueSelector(inputEl),
+        valueLength: nextVal.length
+      }
+    };
+  }
+
+  if (cmd === 'select') {
+    var selEl = p.selector ? document.querySelector(String(p.selector)) : null;
+    if (!selEl || selEl.tagName !== 'SELECT') {
+      return { ok: false, error: '未找到 <select> 元素：' + (p.selector || '') };
+    }
+    try { selEl.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch (_) {}
+    var desired = String(p.value != null ? p.value : '');
+    if (!skipCursor) {
+      var selRect = selEl.getBoundingClientRect();
+      var selCursor = ensureAgentCursor();
+      var shortChoice = desired.slice(0, 16);
+      await selCursor.moveTo(selRect.left + selRect.width / 2, selRect.top + selRect.height / 2, shortChoice ? ('选择 ' + shortChoice) : '选择', selEl);
+    }
+    var matchedValue = desired;
+    var foundOption = false;
+    for (var oi = 0; oi < selEl.options.length; oi++) {
+      if (selEl.options[oi].value === desired) {
+        matchedValue = selEl.options[oi].value;
+        foundOption = true;
+        break;
+      }
+    }
+    if (!foundOption) {
+      for (var oj = 0; oj < selEl.options.length; oj++) {
+        if (String(selEl.options[oj].textContent || '').trim() === desired) {
+          matchedValue = selEl.options[oj].value;
+          foundOption = true;
+          break;
+        }
+      }
+    }
+    var selDesc = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value');
+    if (selDesc && typeof selDesc.set === 'function') {
+      selDesc.set.call(selEl, matchedValue);
+    } else {
+      selEl.value = matchedValue;
+    }
+    selEl.dispatchEvent(new Event('input', { bubbles: true }));
+    selEl.dispatchEvent(new Event('change', { bubbles: true }));
+    return {
+      ok: true,
+      result: {
+        selected: true,
+        selector: buildUniqueSelector(selEl),
+        value: String(selEl.value || '')
+      }
+    };
+  }
+
+  if (cmd === 'scroll') {
+    var dx = typeof p.deltaX === 'number' ? p.deltaX : null;
+    var dy = typeof p.deltaY === 'number' ? p.deltaY : null;
+    var sx = typeof p.x === 'number' ? p.x : null;
+    var sy = typeof p.y === 'number' ? p.y : null;
+
+    if (p.selector) {
+      var scrollEl = document.querySelector(String(p.selector));
+      if (!scrollEl) return { ok: false, error: '未找到滚动元素：' + p.selector };
+      if (!skipCursor) {
+        var scRect = scrollEl.getBoundingClientRect();
+        var scCursor = ensureAgentCursor();
+        await scCursor.moveTo(scRect.left + scRect.width / 2, scRect.top + scRect.height / 2, '滚动', scrollEl);
+      }
+      if (dx !== null || dy !== null) {
+        scrollEl.scrollBy(dx || 0, dy || 0);
+      } else if (sx !== null || sy !== null) {
+        scrollEl.scrollTo(sx !== null ? sx : scrollEl.scrollLeft, sy !== null ? sy : scrollEl.scrollTop);
+      } else {
+        scrollEl.scrollIntoView({ block: 'center', inline: 'center' });
+      }
+      return {
+        ok: true,
+        result: {
+          selector: buildUniqueSelector(scrollEl),
+          scrollX: Math.round(scrollEl.scrollLeft || 0),
+          scrollY: Math.round(scrollEl.scrollTop || 0)
+        }
+      };
+    }
+
+    if (!skipCursor) {
+      var winVw = window.innerWidth || document.documentElement.clientWidth || 1280;
+      var winVh = window.innerHeight || document.documentElement.clientHeight || 800;
+      var winScrollCursor = ensureAgentCursor();
+      await winScrollCursor.moveTo(Math.round(winVw / 2), Math.round(winVh / 2), '滚动', null);
+    }
+
+    if (dx !== null || dy !== null) {
+      window.scrollBy(dx || 0, dy || 0);
+    } else if (sx !== null || sy !== null) {
+      window.scrollTo(sx !== null ? sx : (window.scrollX || 0), sy !== null ? sy : (window.scrollY || 0));
+    } else {
+      window.scrollBy(0, 480);
+    }
+    return {
+      ok: true,
+      result: {
+        scrollX: Math.round(window.scrollX || window.pageXOffset || 0),
+        scrollY: Math.round(window.scrollY || window.pageYOffset || 0),
+        scrollHeight: document.documentElement ? document.documentElement.scrollHeight : 0
+      }
+    };
+  }
+
+  if (cmd === 'press_key') {
+    var key = String(p.key || '');
+    if (!key) return { ok: false, error: '缺少 key 参数' };
+    var keyTarget = p.selector
+      ? document.querySelector(String(p.selector))
+      : (document.activeElement || document.body || document.documentElement);
+    if (p.selector && !keyTarget) {
+      return { ok: false, error: '未找到目标元素：' + p.selector };
+    }
+    if (p.selector && keyTarget.focus) {
+      try { keyTarget.focus({ preventScroll: true }); } catch (_) {
+        try { keyTarget.focus(); } catch (_) {}
+      }
+    }
+    if (!skipCursor) {
+      var keyCursor = ensureAgentCursor();
+      var kTargetEl = (keyTarget && keyTarget.nodeType === 1 && keyTarget !== document.body && keyTarget !== document.documentElement && isVisible(keyTarget)) ? keyTarget : null;
+      var kPos = kTargetEl
+        ? (function() { var r = kTargetEl.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()
+        : keyCursor.getLastPos();
+      await keyCursor.moveTo(kPos.x, kPos.y, '按键 ' + key.slice(0, 16), kTargetEl);
+    }
+    var dispatched = dispatchKeyPress(keyTarget, key);
+    return {
+      ok: true,
+      result: {
+        pressed: true,
+        key: dispatched,
+        selector: (keyTarget && keyTarget.nodeType === 1) ? buildUniqueSelector(keyTarget) : ''
+      }
+    };
+  }
+
+  if (cmd === 'wait_for') {
+    var timeoutMs = Math.max(200, Math.min(30000, Number(p.timeoutMs) || 10000));
+    var waitSel = p.selector ? String(p.selector) : '';
+    var waitText = p.text ? String(p.text) : '';
+    if (!waitSel && !waitText) {
+      return { ok: false, error: 'wait_for 需要提供 selector 或 text 参数' };
+    }
+    var startedAt = Date.now();
+    var deadline = startedAt + timeoutMs;
+    while (true) {
+      if (waitSel) {
+        var foundEl = document.querySelector(waitSel);
+        if (foundEl && isVisible(foundEl)) {
+          return {
+            ok: true,
+            result: { matched: true, selector: waitSel, elapsedMs: Date.now() - startedAt }
+          };
+        }
+      } else if (waitText) {
+        var pageText = (document.body && (document.body.innerText || document.body.textContent)) || '';
+        if (pageText.indexOf(waitText) !== -1) {
+          return {
+            ok: true,
+            result: { matched: true, text: waitText, elapsedMs: Date.now() - startedAt }
+          };
+        }
+      }
+      if (Date.now() >= deadline) {
+        return { ok: false, error: '等待元素/文本超时 (' + timeoutMs + 'ms)' };
+      }
+      await new Promise(function(resolve) { setTimeout(resolve, 100); });
+    }
+  }
+
+  return { ok: false, error: '不支持的指令：' + String(cmd) };
+} catch (err) {
+  return { ok: false, error: (err && err.message) ? String(err.message) : String(err) };
+}
+"""#
+    }
+
+    private func buildInspectorBootstrapScript(enabled: Bool) -> String {
+        let enableLiteral = enabled ? "true" : "false"
+        return #"""
+(function(enableFlag) {
+  if (!document || !document.documentElement) return;
+  if (window.__workbenchNativeInspector && typeof window.__workbenchNativeInspector.setEnabled === 'function') {
+    window.__workbenchNativeInspector.setEnabled(!!enableFlag);
+    return;
+  }
+  if (!enableFlag) return;
+
+  var HOST_ID = '__workbench_native_inspector_host__';
+  var state = {
+    active: false,
+    frozen: false,
+    hoveredEl: null,
+    frozenEl: null,
+    draggingInPopover: false,
+    prevHtmlCursor: '',
+    host: null,
+    shadow: null,
+    hlBox: null,
+    badge: null,
+    hintBar: null,
+    popover: null,
+    popTag: null,
+    popSel: null,
+    popDim: null,
+    textarea: null,
+    submitBtn: null,
+    cancelBtn: null
+  };
+
+  var STYLES = [
+    ':host { all: initial !important; }',
+    '.wb-root { all: initial; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif; color: #f4f4f5; }',
+    '.wb-hl { position: fixed; display: none; pointer-events: none; box-sizing: border-box; border: 2px solid #3b82f6; background: rgba(59, 130, 246, 0.16); border-radius: 3px; box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.45); z-index: 2147483645; transition: top 40ms ease-out, left 40ms ease-out, width 40ms ease-out, height 40ms ease-out; }',
+    '.wb-hl.frozen { border-color: #2563eb; background: rgba(37, 99, 235, 0.22); box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.35); transition: none; }',
+    '.wb-badge { position: fixed; display: none; pointer-events: none; box-sizing: border-box; max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 2px 7px; border-radius: 4px; background: #1d4ed8; color: #ffffff; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; font-weight: 600; line-height: 16px; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.32); z-index: 2147483646; }',
+    '.wb-hint { position: fixed; top: 10px; left: 50%; transform: translateX(-50%); display: none; pointer-events: none; padding: 5px 12px; border-radius: 999px; background: rgba(24, 24, 27, 0.92); color: #f4f4f5; border: 1px solid rgba(255, 255, 255, 0.16); font-size: 12px; font-weight: 500; line-height: 16px; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35); z-index: 2147483646; white-space: nowrap; }',
+    '.wb-popover { position: fixed; display: none; pointer-events: auto; box-sizing: border-box; width: 312px; max-width: calc(100vw - 24px); padding: 10px 12px; border-radius: 10px; background: #18181b; color: #f4f4f5; border: 1px solid rgba(255, 255, 255, 0.16); box-shadow: 0 14px 36px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(0, 0, 0, 0.28); z-index: 2147483647; font-size: 12px; line-height: 1.4; }',
+    '.wb-pop-head { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; min-width: 0; }',
+    '.wb-pop-tag { flex-shrink: 0; padding: 1px 6px; border-radius: 4px; background: rgba(59, 130, 246, 0.22); color: #93c5fd; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 600; }',
+    '.wb-pop-sel { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #e4e4e7; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }',
+    '.wb-pop-dim { flex-shrink: 0; color: #a1a1aa; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-variant-numeric: tabular-nums; }',
+    '.wb-pop-input { display: block; width: 100%; box-sizing: border-box; min-height: 56px; max-height: 140px; padding: 7px 9px; margin: 0 0 9px 0; border-radius: 7px; border: 1px solid rgba(255, 255, 255, 0.16); background: #09090b; color: #fafafa; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif; font-size: 12.5px; line-height: 1.45; resize: vertical; outline: none; }',
+    '.wb-pop-input::placeholder { color: #71717a; }',
+    '.wb-pop-input:focus { border-color: #3b82f6; box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.28); }',
+    '.wb-pop-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }',
+    '.wb-pop-tip { color: #71717a; font-size: 10.5px; user-select: none; }',
+    '.wb-pop-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }',
+    '.wb-btn { appearance: none; border-radius: 6px; padding: 5px 10px; font-family: inherit; font-size: 12px; font-weight: 500; line-height: 16px; cursor: pointer; transition: background 120ms ease, border-color 120ms ease; }',
+    '.wb-btn-cancel { background: transparent; color: #d4d4d8; border: 1px solid rgba(255, 255, 255, 0.16); }',
+    '.wb-btn-cancel:hover { background: rgba(255, 255, 255, 0.08); color: #ffffff; }',
+    '.wb-btn-primary { background: #2563eb; color: #ffffff; border: 1px solid #3b82f6; }',
+    '.wb-btn-primary:hover { background: #1d4ed8; }'
+  ].join('\n');
+
+  function cssEscape(str) {
+    if (window.CSS && typeof window.CSS.escape === 'function') {
+      return window.CSS.escape(str);
+    }
+    return String(str).replace(/([^\w-])/g, '\\$1');
+  }
+
+  function getClassString(el) {
+    if (!el) return '';
+    if (typeof el.className === 'string') return el.className.trim();
+    if (el.className && typeof el.className.baseVal === 'string') return el.className.baseVal.trim();
+    return (el.getAttribute && el.getAttribute('class') || '').trim();
+  }
+
+  function getReadableClasses(el, limit) {
+    var raw = getClassString(el);
+    if (!raw) return [];
+    var parts = raw.split(/\s+/).filter(Boolean);
+    var out = [];
+    for (var i = 0; i < parts.length && out.length < (limit || 2); i++) {
+      var c = parts[i];
+      if (c.length <= 40) out.push(c);
+    }
+    return out;
+  }
+
+  function buildShortBadge(el, rect) {
+    var tag = (el.tagName || 'div').toLowerCase();
+    var idPart = el.id ? ('#' + el.id) : '';
+    var clsPart = '';
+    if (!idPart) {
+      var classes = getReadableClasses(el, 2);
+      if (classes.length) clsPart = '.' + classes.join('.');
+    }
+    var w = Math.round(rect.width);
+    var h = Math.round(rect.height);
+    return tag + idPart + clsPart + ' · ' + w + '×' + h;
+  }
+
+  function buildNodeSegment(el) {
+    var tag = (el.tagName || 'div').toLowerCase();
+    if (el.id) {
+      return tag + '#' + cssEscape(el.id);
+    }
+    var classes = getReadableClasses(el, 2);
+    var seg = tag + (classes.length ? '.' + classes.map(cssEscape).join('.') : '');
+    var parent = el.parentElement;
+    if (parent) {
+      var sameTag = [];
+      for (var i = 0; i < parent.children.length; i++) {
+        if (parent.children[i].tagName === el.tagName) sameTag.push(parent.children[i]);
+      }
+      if (sameTag.length > 1) {
+        var idx = sameTag.indexOf(el) + 1;
+        if (idx > 0) seg += ':nth-of-type(' + idx + ')';
+      }
+    }
+    return seg;
+  }
+
+  function buildSelector(el) {
+    if (!el || el.nodeType !== 1) return '';
+    if (el.id) {
+      var idSel = '#' + cssEscape(el.id);
+      try {
+        if (document.querySelectorAll(idSel).length === 1) return idSel;
+      } catch (_) {}
+    }
+    var parts = [];
+    var cur = el;
+    var depth = 0;
+    while (cur && cur.nodeType === 1 && depth < 6) {
+      var tag = cur.tagName.toLowerCase();
+      if (tag === 'html' || tag === 'body') {
+        parts.unshift(tag);
+        break;
+      }
+      if (cur.id) {
+        var anchor = '#' + cssEscape(cur.id);
+        parts.unshift(anchor);
+        var candidate = parts.join(' > ');
+        try {
+          if (document.querySelectorAll(candidate).length === 1) return candidate;
+        } catch (_) {}
+      } else {
+        parts.unshift(buildNodeSegment(cur));
+        var cand = parts.join(' > ');
+        try {
+          if (document.querySelectorAll(cand).length === 1) return cand;
+        } catch (_) {}
+      }
+      cur = cur.parentElement;
+      depth++;
+    }
+    return parts.join(' > ');
+  }
+
+  function buildDomPath(el) {
+    var parts = [];
+    var cur = el;
+    var depth = 0;
+    while (cur && cur.nodeType === 1 && depth < 10) {
+      var tag = cur.tagName.toLowerCase();
+      var seg = tag;
+      if (cur.id) {
+        seg += '#' + cur.id;
+      } else {
+        var classes = getReadableClasses(cur, 2);
+        if (classes.length) seg += '.' + classes.join('.');
+      }
+      parts.unshift(seg);
+      if (tag === 'body' || tag === 'html') break;
+      cur = cur.parentElement;
+      depth++;
+    }
+    return parts.join(' > ');
+  }
+
+  function ensureUI() {
+    if (state.host && state.host.isConnected) return;
+
+    var existing = document.getElementById(HOST_ID);
+    if (existing) existing.remove();
+
+    var host = document.createElement('div');
+    host.id = HOST_ID;
+    host.style.position = 'fixed';
+    host.style.top = '0';
+    host.style.left = '0';
+    host.style.width = '0';
+    host.style.height = '0';
+    host.style.overflow = 'visible';
+    host.style.zIndex = '2147483647';
+    host.style.pointerEvents = 'none';
+
+    var shadow = host.attachShadow({ mode: 'open' });
+    var styledViaAdopted = false;
+    try {
+      if (typeof CSSStyleSheet === 'function' && 'adoptedStyleSheets' in shadow) {
+        var sheet = new CSSStyleSheet();
+        sheet.replaceSync(STYLES);
+        shadow.adoptedStyleSheets = [sheet];
+        styledViaAdopted = true;
+      }
+    } catch (_) {}
+    if (!styledViaAdopted) {
+      var styleEl = document.createElement('style');
+      styleEl.textContent = STYLES;
+      shadow.appendChild(styleEl);
+    }
+
+    var root = document.createElement('div');
+    root.className = 'wb-root';
+
+    var hlBox = document.createElement('div');
+    hlBox.className = 'wb-hl';
+    hlBox.style.position = 'fixed';
+    hlBox.style.display = 'none';
+    hlBox.style.pointerEvents = 'none';
+
+    var badge = document.createElement('div');
+    badge.className = 'wb-badge';
+    badge.style.position = 'fixed';
+    badge.style.display = 'none';
+    badge.style.pointerEvents = 'none';
+
+    var hintBar = document.createElement('div');
+    hintBar.className = 'wb-hint';
+    hintBar.style.position = 'fixed';
+    hintBar.style.display = 'none';
+    hintBar.style.pointerEvents = 'none';
+    hintBar.textContent = '悬停预览元素 · 点击添加修改意见 · Esc 退出';
+
+    var popover = document.createElement('div');
+    popover.className = 'wb-popover';
+    popover.style.position = 'fixed';
+    popover.style.display = 'none';
+    popover.style.pointerEvents = 'auto';
+
+    var popHead = document.createElement('div');
+    popHead.className = 'wb-pop-head';
+    var popTag = document.createElement('span');
+    popTag.className = 'wb-pop-tag';
+    var popSel = document.createElement('span');
+    popSel.className = 'wb-pop-sel';
+    var popDim = document.createElement('span');
+    popDim.className = 'wb-pop-dim';
+    popHead.appendChild(popTag);
+    popHead.appendChild(popSel);
+    popHead.appendChild(popDim);
+
+    var textarea = document.createElement('textarea');
+    textarea.className = 'wb-pop-input';
+    textarea.rows = 2;
+    textarea.placeholder = '补充修改意见（可选）...';
+
+    var popFoot = document.createElement('div');
+    popFoot.className = 'wb-pop-foot';
+    var popTip = document.createElement('span');
+    popTip.className = 'wb-pop-tip';
+    popTip.textContent = 'Enter 加入 · Esc 取消';
+
+    var actions = document.createElement('div');
+    actions.className = 'wb-pop-actions';
+    var cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'wb-btn wb-btn-cancel';
+    cancelBtn.textContent = '取消';
+    var submitBtn = document.createElement('button');
+    submitBtn.type = 'button';
+    submitBtn.className = 'wb-btn wb-btn-primary';
+    submitBtn.textContent = '加入对话框';
+
+    actions.appendChild(cancelBtn);
+    actions.appendChild(submitBtn);
+    popFoot.appendChild(popTip);
+    popFoot.appendChild(actions);
+
+    popover.appendChild(popHead);
+    popover.appendChild(textarea);
+    popover.appendChild(popFoot);
+
+    root.appendChild(hlBox);
+    root.appendChild(badge);
+    root.appendChild(hintBar);
+    root.appendChild(popover);
+    shadow.appendChild(root);
+    document.documentElement.appendChild(host);
+
+    popover.addEventListener('keyup', function(ev) {
+      ev.stopPropagation();
+    });
+    popover.addEventListener('keypress', function(ev) {
+      ev.stopPropagation();
+    });
+
+    cancelBtn.addEventListener('click', function(ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      unfreeze();
+    });
+    submitBtn.addEventListener('click', function(ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      submitFrozen();
+    });
+
+    state.host = host;
+    state.shadow = shadow;
+    state.hlBox = hlBox;
+    state.badge = badge;
+    state.hintBar = hintBar;
+    state.popover = popover;
+    state.popTag = popTag;
+    state.popSel = popSel;
+    state.popDim = popDim;
+    state.textarea = textarea;
+    state.submitBtn = submitBtn;
+    state.cancelBtn = cancelBtn;
+  }
+
+  function isOwnElement(node) {
+    if (!node) return false;
+    if (node === state.host) return true;
+    if (node.id === '__workbench_agent_cursor_host__') return true;
+    if (state.host && state.host.contains && state.host.contains(node)) return true;
+    if (typeof node.closest === 'function' && node.closest('#__workbench_agent_cursor_host__')) return true;
+    return false;
+  }
+
+  function isEventInsidePopover(ev) {
+    if (!state.popover || state.popover.style.display === 'none') return false;
+    if (typeof ev.composedPath === 'function') {
+      var path = ev.composedPath();
+      for (var i = 0; i < path.length; i++) {
+        if (path[i] === state.popover) return true;
+      }
+    }
+    return ev.target === state.host;
+  }
+
+  function updateHighlight(el) {
+    if (!el || !state.hlBox || !state.badge) return;
+    var rect = el.getBoundingClientRect();
+    var vw = window.innerWidth || document.documentElement.clientWidth || 0;
+    var vh = window.innerHeight || document.documentElement.clientHeight || 0;
+
+    var left = Math.max(0, Math.min(vw, rect.left));
+    var top = Math.max(0, Math.min(vh, rect.top));
+    var right = Math.max(left, Math.min(vw, rect.right));
+    var bottom = Math.max(top, Math.min(vh, rect.bottom));
+    var width = Math.max(2, right - left);
+    var height = Math.max(2, bottom - top);
+
+    state.hlBox.style.left = left + 'px';
+    state.hlBox.style.top = top + 'px';
+    state.hlBox.style.width = width + 'px';
+    state.hlBox.style.height = height + 'px';
+    state.hlBox.style.display = 'block';
+    state.hlBox.classList.toggle('frozen', !!state.frozen);
+
+    if (state.frozen) {
+      state.badge.style.display = 'none';
+      return;
+    }
+
+    state.badge.textContent = buildShortBadge(el, rect);
+    state.badge.style.display = 'block';
+    var bRect = state.badge.getBoundingClientRect();
+    var bw = bRect.width || 120;
+    var bh = bRect.height || 20;
+    var badgeLeft = Math.max(6, Math.min(vw - bw - 6, left));
+    var badgeTop = top - bh - 6;
+    if (badgeTop < 6) {
+      badgeTop = Math.min(vh - bh - 6, top + 6);
+    }
+    state.badge.style.left = badgeLeft + 'px';
+    state.badge.style.top = badgeTop + 'px';
+  }
+
+  function positionPopover(el) {
+    if (!el || !state.popover) return;
+    var rect = el.getBoundingClientRect();
+    var vw = window.innerWidth || document.documentElement.clientWidth || 800;
+    var vh = window.innerHeight || document.documentElement.clientHeight || 600;
+    var pad = 12;
+    var gap = 10;
+
+    state.popover.style.display = 'block';
+    state.popover.style.visibility = 'hidden';
+    var pRect = state.popover.getBoundingClientRect();
+    var popW = pRect.width || 312;
+    var popH = pRect.height || 152;
+
+    var left = rect.left;
+    if (left + popW > vw - pad) left = vw - popW - pad;
+    if (left < pad) left = pad;
+
+    var top;
+    if (rect.bottom + gap + popH <= vh - pad) {
+      top = rect.bottom + gap;
+    } else if (rect.top - gap - popH >= pad) {
+      top = rect.top - gap - popH;
+    } else if (rect.right + gap + popW <= vw - pad) {
+      left = rect.right + gap;
+      top = Math.max(pad, Math.min(vh - popH - pad, rect.top));
+    } else if (rect.left - gap - popW >= pad) {
+      left = rect.left - gap - popW;
+      top = Math.max(pad, Math.min(vh - popH - pad, rect.top));
+    } else {
+      top = Math.max(pad, Math.min(vh - popH - pad, rect.top + 12));
+    }
+
+    state.popover.style.left = Math.round(left) + 'px';
+    state.popover.style.top = Math.round(top) + 'px';
+    state.popover.style.visibility = 'visible';
+  }
+
+  function freezeElement(el) {
+    if (!el || isOwnElement(el)) return;
+    state.frozen = true;
+    state.frozenEl = el;
+    document.documentElement.style.cursor = state.prevHtmlCursor;
+    if (state.hintBar) state.hintBar.style.display = 'none';
+
+    var rect = el.getBoundingClientRect();
+    var tag = (el.tagName || 'div').toLowerCase();
+    var selector = buildSelector(el);
+
+    state.popTag.textContent = '<' + tag + '>';
+    state.popSel.textContent = selector;
+    state.popSel.title = selector;
+    state.popDim.textContent = Math.round(rect.width) + '×' + Math.round(rect.height);
+    state.textarea.value = '';
+
+    updateHighlight(el);
+    positionPopover(el);
+
+    requestAnimationFrame(function() {
+      if (state.textarea && state.frozen) {
+        state.textarea.focus();
+      }
+    });
+  }
+
+  function unfreeze() {
+    state.frozen = false;
+    state.frozenEl = null;
+    if (state.popover) state.popover.style.display = 'none';
+    if (state.active) {
+      document.documentElement.style.cursor = 'crosshair';
+      if (state.hintBar) state.hintBar.style.display = 'block';
+      if (state.hoveredEl && state.hoveredEl.isConnected) {
+        updateHighlight(state.hoveredEl);
+      } else if (state.hlBox) {
+        state.hlBox.style.display = 'none';
+      }
+    }
+  }
+
+  function collectElementData(el, userNote) {
+    var rect = el.getBoundingClientRect();
+    var cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+    var rawText = (typeof el.innerText === 'string' && el.innerText.trim()) ? el.innerText : (el.textContent || '');
+    var textSnippet = rawText.replace(/\s+/g, ' ').trim();
+    if (textSnippet.length > 240) textSnippet = textSnippet.slice(0, 240) + '...';
+
+    var rawHtml = (el.outerHTML || '').replace(/\s+/g, ' ').trim();
+    var outerHTMLSnippet = rawHtml.length > 800 ? (rawHtml.slice(0, 800) + '...') : rawHtml;
+
+    return {
+      pageUrl: String(window.location.href || ''),
+      pageTitle: String(document.title || ''),
+      selector: buildSelector(el),
+      domPath: buildDomPath(el),
+      tagName: (el.tagName || '').toLowerCase(),
+      id: String(el.id || ''),
+      className: getClassString(el),
+      textSnippet: textSnippet,
+      outerHTMLSnippet: outerHTMLSnippet,
+      rect: {
+        x: Math.round(rect.left * 100) / 100,
+        y: Math.round(rect.top * 100) / 100,
+        width: Math.round(rect.width * 100) / 100,
+        height: Math.round(rect.height * 100) / 100
+      },
+      computedStyles: {
+        color: cs ? String(cs.color || '') : '',
+        backgroundColor: cs ? String(cs.backgroundColor || '') : '',
+        fontSize: cs ? String(cs.fontSize || '') : '',
+        fontWeight: cs ? String(cs.fontWeight || '') : '',
+        display: cs ? String(cs.display || '') : '',
+        padding: cs ? String(cs.padding || '') : '',
+        borderRadius: cs ? String(cs.borderRadius || '') : ''
+      },
+      userNote: String(userNote || '').trim()
+    };
+  }
+
+  function submitFrozen() {
+    var target = state.frozenEl;
+    if (!target) return;
+    var note = state.textarea ? state.textarea.value : '';
+    var payload = collectElementData(target, note);
+
+    // Tear down overlay BEFORE notifying Swift so the cropped screenshot is completely clean
+    setEnabled(false);
+
+    requestAnimationFrame(function() {
+      try {
+        if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.nativeBrowserInner) {
+          window.webkit.messageHandlers.nativeBrowserInner.postMessage({
+            type: 'elementPicked',
+            element: payload
+          });
+        }
+      } catch (_) {}
+    });
+  }
+
+  function cancelInspect() {
+    setEnabled(false);
+    try {
+      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.nativeBrowserInner) {
+        window.webkit.messageHandlers.nativeBrowserInner.postMessage({
+          type: 'inspectCancelled'
+        });
+      }
+    } catch (_) {}
+  }
+
+  function pickElementAtPoint(x, y) {
+    var el = document.elementFromPoint(x, y);
+    if (!el || isOwnElement(el)) return null;
+    return el;
+  }
+
+  function onMouseMove(ev) {
+    if (!state.active || state.frozen) return;
+    var el = pickElementAtPoint(ev.clientX, ev.clientY);
+    if (!el) return;
+    state.hoveredEl = el;
+    updateHighlight(el);
+  }
+
+  function onPointerDown(ev) {
+    if (!state.active) return;
+    if (isEventInsidePopover(ev)) {
+      state.draggingInPopover = true;
+      return;
+    }
+    state.draggingInPopover = false;
+    ev.preventDefault();
+    ev.stopPropagation();
+    ev.stopImmediatePropagation();
+  }
+
+  function onPointerUp(ev) {
+    if (!state.active) return;
+    if (state.draggingInPopover || isEventInsidePopover(ev)) {
+      return;
+    }
+    ev.preventDefault();
+    ev.stopPropagation();
+    ev.stopImmediatePropagation();
+  }
+
+  function onClick(ev) {
+    if (!state.active) return;
+    if (state.draggingInPopover) {
+      state.draggingInPopover = false;
+      if (isEventInsidePopover(ev)) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      ev.stopImmediatePropagation();
+      return;
+    }
+    if (isEventInsidePopover(ev)) return;
+
+    ev.preventDefault();
+    ev.stopPropagation();
+    ev.stopImmediatePropagation();
+
+    var target = pickElementAtPoint(ev.clientX, ev.clientY) || state.hoveredEl;
+    if (target && !isOwnElement(target)) {
+      freezeElement(target);
+    }
+  }
+
+  function onKeyDown(ev) {
+    if (!state.active) return;
+    if (isEventInsidePopover(ev)) {
+      ev.stopPropagation();
+      var composing = !!(ev.isComposing || ev.keyCode === 229);
+      if (composing) return;
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        unfreeze();
+        return;
+      }
+      var target = typeof ev.composedPath === 'function' ? ev.composedPath()[0] : ev.target;
+      if (target === state.textarea && ev.key === 'Enter' && !ev.shiftKey && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+        ev.preventDefault();
+        submitFrozen();
+      }
+      return;
+    }
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      ev.stopImmediatePropagation();
+      if (state.frozen) {
+        unfreeze();
+      } else {
+        cancelInspect();
+      }
+    }
+  }
+
+  function onViewportChange() {
+    if (!state.active) return;
+    if (state.frozen && state.frozenEl && state.frozenEl.isConnected) {
+      updateHighlight(state.frozenEl);
+      positionPopover(state.frozenEl);
+    } else if (state.hoveredEl && state.hoveredEl.isConnected) {
+      updateHighlight(state.hoveredEl);
+    }
+  }
+
+  function setEnabled(enabled) {
+    var next = !!enabled;
+    if (next) {
+      ensureUI();
+      if (!state.active) {
+        state.prevHtmlCursor = document.documentElement.style.cursor || '';
+        window.addEventListener('mousemove', onMouseMove, true);
+        window.addEventListener('pointerdown', onPointerDown, true);
+        window.addEventListener('mousedown', onPointerDown, true);
+        window.addEventListener('pointerup', onPointerUp, true);
+        window.addEventListener('mouseup', onPointerUp, true);
+        window.addEventListener('click', onClick, true);
+        window.addEventListener('keydown', onKeyDown, true);
+        window.addEventListener('scroll', onViewportChange, true);
+        window.addEventListener('resize', onViewportChange, true);
+      }
+      state.active = true;
+      state.frozen = false;
+      state.frozenEl = null;
+      state.hoveredEl = null;
+      state.draggingInPopover = false;
+      document.documentElement.style.cursor = 'crosshair';
+      if (state.host) state.host.style.display = 'block';
+      if (state.hlBox) state.hlBox.style.display = 'none';
+      if (state.badge) state.badge.style.display = 'none';
+      if (state.popover) state.popover.style.display = 'none';
+      if (state.hintBar) state.hintBar.style.display = 'block';
+    } else {
+      if (state.active) {
+        window.removeEventListener('mousemove', onMouseMove, true);
+        window.removeEventListener('pointerdown', onPointerDown, true);
+        window.removeEventListener('mousedown', onPointerDown, true);
+        window.removeEventListener('pointerup', onPointerUp, true);
+        window.removeEventListener('mouseup', onPointerUp, true);
+        window.removeEventListener('click', onClick, true);
+        window.removeEventListener('keydown', onKeyDown, true);
+        window.removeEventListener('scroll', onViewportChange, true);
+        window.removeEventListener('resize', onViewportChange, true);
+        document.documentElement.style.cursor = state.prevHtmlCursor || '';
+      }
+      state.active = false;
+      state.frozen = false;
+      state.frozenEl = null;
+      state.hoveredEl = null;
+      state.draggingInPopover = false;
+      if (state.hlBox) state.hlBox.style.display = 'none';
+      if (state.badge) state.badge.style.display = 'none';
+      if (state.hintBar) state.hintBar.style.display = 'none';
+      if (state.popover) state.popover.style.display = 'none';
+      if (state.host && state.host.parentNode) {
+        state.host.parentNode.removeChild(state.host);
+      }
+    }
+  }
+
+  window.__workbenchNativeInspector = { setEnabled: setEnabled };
+  setEnabled(!!enableFlag);
+})(\#(enableLiteral));
+"""#
+    }
+
+    // MARK: - WKScriptMessageHandler
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let dict = message.body as? [String: Any] else { return }
+        if message.name == mainBrowserHandlerName {
+            handleNativeBrowserMessage(dict)
+        } else if message.name == innerBrowserHandlerName {
+            handleInnerBrowserMessage(dict, message: message)
+        } else if message.name == nativeDesktopHandlerName {
+            handleNativeDesktopMessage(dict)
+        }
+    }
+
+    // MARK: - Native Desktop (Quick Entry, Global Hotkey, Notifications, Dock Badge, Screen Capture)
+
+    private var quickEntryEnabledDefaultsKey: String { "WorkbenchQuickEntryEnabled_\(appMode)" }
+    private var quickEntryKeyCodeDefaultsKey: String { "WorkbenchQuickEntryKeyCode_\(appMode)" }
+    private var quickEntryModifiersDefaultsKey: String { "WorkbenchQuickEntryModifiers_\(appMode)" }
+
+    private func defaultQuickEntryHotkey() -> QuickEntryHotkeySpec {
+        isDevMode ? .devDefault : .releaseDefault
+    }
+
+    private func loadQuickEntryHotkeyPreferences() {
+        let defaults = UserDefaults.standard
+        if defaults.object(forKey: quickEntryEnabledDefaultsKey) != nil {
+            quickEntryEnabled = defaults.bool(forKey: quickEntryEnabledDefaultsKey)
+        } else {
+            quickEntryEnabled = true
+        }
+        let savedCode = defaults.integer(forKey: quickEntryKeyCodeDefaultsKey)
+        let savedMods = defaults.integer(forKey: quickEntryModifiersDefaultsKey)
+        if savedMods > 0 {
+            quickEntryHotkey = QuickEntryHotkeySpec(keyCode: UInt32(savedCode), carbonModifiers: UInt32(savedMods))
+        } else {
+            quickEntryHotkey = defaultQuickEntryHotkey()
+        }
+    }
+
+    private func saveQuickEntryHotkeyPreferences() {
+        let defaults = UserDefaults.standard
+        defaults.set(quickEntryEnabled, forKey: quickEntryEnabledDefaultsKey)
+        defaults.set(Int(quickEntryHotkey.keyCode), forKey: quickEntryKeyCodeDefaultsKey)
+        defaults.set(Int(quickEntryHotkey.carbonModifiers), forKey: quickEntryModifiersDefaultsKey)
+    }
+
+    private func refreshQuickEntryMenuState() {
+        quickEntryMenuItem?.title = "快速发起对话（\(quickEntryEnabled ? quickEntryHotkey.displayString : "快捷键已关闭")）"
+        quickEntryToggleHotkeyItem?.state = quickEntryEnabled ? .on : .off
+        if let submenu = quickEntryHotkeySubmenu {
+            for item in submenu.items where item.action == #selector(selectQuickEntryPreset(_:)) {
+                let idx = item.tag
+                if idx >= 0 && idx < QuickEntryHotkeySpec.presets.count {
+                    item.state = (QuickEntryHotkeySpec.presets[idx].spec == quickEntryHotkey) ? .on : .off
+                }
+            }
+        }
+    }
+
+    private func setupQuickEntryHotkey() {
+        if hotKeyEventHandlerRef == nil {
+            var eventType = EventTypeSpec(
+                eventClass: OSType(kEventClassKeyboard),
+                eventKind: UInt32(kEventHotKeyPressed)
+            )
+            let userData = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
+            let handler: EventHandlerUPP = { _, eventRef, userData in
+                guard let userData = userData, let eventRef = eventRef else {
+                    return OSStatus(eventNotHandledErr)
+                }
+                var hkId = EventHotKeyID()
+                let status = GetEventParameter(
+                    eventRef,
+                    EventParamName(kEventParamDirectObject),
+                    EventParamType(typeEventHotKeyID),
+                    nil,
+                    MemoryLayout<EventHotKeyID>.size,
+                    nil,
+                    &hkId
+                )
+                guard status == noErr else { return status }
+                let delegate = Unmanaged<BridgeAdminAppDelegate>.fromOpaque(userData).takeUnretainedValue()
+                if hkId.signature == delegate.hotKeySignature && hkId.id == delegate.hotKeyIdValue {
+                    DispatchQueue.main.async {
+                        delegate.toggleQuickEntryPanel()
+                    }
+                    return noErr
+                }
+                return OSStatus(eventNotHandledErr)
+            }
+            let installStatus = InstallEventHandler(
+                GetApplicationEventTarget(),
+                handler,
+                1,
+                &eventType,
+                userData,
+                &hotKeyEventHandlerRef
+            )
+            if installStatus != noErr {
+                logNativeBrowser("nativeDesktop InstallEventHandler failed: \(installStatus)")
+            }
+        }
+        reregisterQuickEntryHotkey()
+    }
+
+    private func unregisterQuickEntryHotkey() {
+        if let ref = hotKeyRef {
+            UnregisterEventHotKey(ref)
+            hotKeyRef = nil
+        }
+    }
+
+    private func reregisterQuickEntryHotkey() {
+        unregisterQuickEntryHotkey()
+        refreshQuickEntryMenuState()
+        guard quickEntryEnabled else { return }
+
+        let hkId = EventHotKeyID(signature: hotKeySignature, id: hotKeyIdValue)
+        var newRef: EventHotKeyRef?
+        let status = RegisterEventHotKey(
+            quickEntryHotkey.keyCode,
+            quickEntryHotkey.carbonModifiers,
+            hkId,
+            GetApplicationEventTarget(),
+            0,
+            &newRef
+        )
+        if status == noErr {
+            hotKeyRef = newRef
+            logNativeBrowser("nativeDesktop registered global hotkey: \(quickEntryHotkey.displayString)")
+        } else {
+            logNativeBrowser("nativeDesktop failed to register hotkey \(quickEntryHotkey.displayString): OSStatus=\(status)")
+        }
+    }
+
+    private func ensureQuickEntryController() -> QuickEntryWindowController {
+        if let existing = quickEntryController {
+            return existing
+        }
+        let ctrl = QuickEntryWindowController(
+            isDevMode: isDevMode,
+            initialTheme: currentWindowTheme,
+            adminBaseURLProvider: { [weak self] in self?.adminBaseURL ?? "http://127.0.0.1:18765" },
+            onOpenCreatedChat: { [weak self] chatId in
+                guard let self = self else { return }
+                self.showMainWindow()
+                self.dispatchNativeDesktopEvent([
+                    "type": "openChat",
+                    "chatId": chatId,
+                    "source": "quickEntry",
+                ])
+            },
+            onRequestRegionCapture: { [weak self] completion in
+                guard let self = self else {
+                    completion(nil, "客户端不可用")
+                    return
+                }
+                self.performInteractiveScreenCaptureAndUpload { result in
+                    switch result {
+                    case .success(let id, let name, let kind, let attachmentDict, _):
+                        let att = QuickEntryAttachment(
+                            id: id,
+                            name: name,
+                            kind: kind,
+                            rawDict: attachmentDict
+                        )
+                        completion(att, nil)
+                    case .cancelled:
+                        completion(nil, "已取消截屏")
+                    case .failure(let message):
+                        completion(nil, message)
+                    }
+                }
+            },
+            onChatCreatedNotify: { [weak self] chatId in
+                self?.dispatchNativeDesktopEvent([
+                    "type": "quickEntryCreated",
+                    "chatId": chatId,
+                ])
+            }
+        )
+        quickEntryController = ctrl
+        return ctrl
+    }
+
+    private func toggleQuickEntryPanel(prefillText: String? = nil, workspaceId: String? = nil) {
+        let ctrl = ensureQuickEntryController()
+        ctrl.toggle(prefillText: prefillText, workspaceId: workspaceId)
+    }
+
+    @objc private func openQuickEntryFromMenu() {
+        let ctrl = ensureQuickEntryController()
+        ctrl.show()
+    }
+
+    @objc private func toggleQuickEntryHotkeyFromMenu() {
+        quickEntryEnabled.toggle()
+        saveQuickEntryHotkeyPreferences()
+        reregisterQuickEntryHotkey()
+    }
+
+    @objc private func selectQuickEntryPreset(_ sender: NSMenuItem) {
+        let idx = sender.tag
+        guard idx >= 0 && idx < QuickEntryHotkeySpec.presets.count else { return }
+        quickEntryHotkey = QuickEntryHotkeySpec.presets[idx].spec
+        quickEntryEnabled = true
+        saveQuickEntryHotkeyPreferences()
+        reregisterQuickEntryHotkey()
+    }
+
+    @objc private func resetQuickEntryHotkeyDefault() {
+        quickEntryHotkey = defaultQuickEntryHotkey()
+        quickEntryEnabled = true
+        saveQuickEntryHotkeyPreferences()
+        reregisterQuickEntryHotkey()
+    }
+
+    @objc private func rebindQuickEntryHotkeyCustom() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "自定义全局快发快捷键"
+        alert.informativeText = "当前快捷键：\(quickEntryHotkey.displayString)。请在下方输入框获得焦点时直接按下新组合键。"
+        alert.addButton(withTitle: "保存")
+        alert.addButton(withTitle: "取消")
+        let captureView = HotkeyCaptureView(frame: NSRect(x: 0, y: 0, width: 320, height: 42))
+        alert.accessoryView = captureView
+        let resp = alert.runModal()
+        if resp == .alertFirstButtonReturn, let spec = captureView.capturedSpec {
+            quickEntryHotkey = spec
+            quickEntryEnabled = true
+            saveQuickEntryHotkeyPreferences()
+            reregisterQuickEntryHotkey()
+        }
+    }
+
+    private enum ScreenCaptureUploadResult {
+        case success(id: String, name: String, kind: String, attachmentDict: [String: Any], dataBase64: String)
+        case cancelled
+        case failure(String)
+    }
+
+    private func performInteractiveScreenCaptureAndUpload(completion: @escaping (ScreenCaptureUploadResult) -> Void) {
+        let tmpPath = (NSTemporaryDirectory() as NSString).appendingPathComponent("workbench-capture-\(UUID().uuidString).png")
+        let baseUrlStr = adminBaseURL
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer {
+                try? FileManager.default.removeItem(atPath: tmpPath)
+            }
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+            proc.arguments = ["-i", "-x", tmpPath]
+            do {
+                try proc.run()
+                proc.waitUntilExit()
+            } catch {
+                DispatchQueue.main.async {
+                    completion(.failure("无法调用系统截屏：\(error.localizedDescription)"))
+                }
+                return
+            }
+
+            guard FileManager.default.fileExists(atPath: tmpPath),
+                  let pngData = try? Data(contentsOf: URL(fileURLWithPath: tmpPath)),
+                  !pngData.isEmpty else {
+                DispatchQueue.main.async {
+                    completion(.cancelled)
+                }
+                return
+            }
+
+            let base64 = pngData.base64EncodedString()
+            let filename = "screenshot-\(Int(Date().timeIntervalSince1970)).png"
+            guard let uploadUrl = URL(string: "\(baseUrlStr)/api/attachments"),
+                  let reqBody = try? JSONSerialization.data(withJSONObject: [
+                      "name": filename,
+                      "mimeType": "image/png",
+                      "dataBase64": base64,
+                  ], options: []) else {
+                DispatchQueue.main.async {
+                    completion(.failure("截屏附件编码失败"))
+                }
+                return
+            }
+
+            var req = URLRequest(url: uploadUrl)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 15.0
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = reqBody
+
+            URLSession.shared.dataTask(with: req) { data, resp, err in
+                let statusCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                if err == nil, statusCode >= 200, statusCode < 300,
+                   let data = data,
+                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let attDict = json["attachment"] as? [String: Any],
+                   let attId = attDict["id"] as? String {
+                    let attName = (attDict["name"] as? String) ?? filename
+                    let attKind = (attDict["kind"] as? String) ?? "image"
+                    DispatchQueue.main.async {
+                        completion(.success(id: attId, name: attName, kind: attKind, attachmentDict: attDict, dataBase64: base64))
+                    }
+                } else {
+                    let serverErr = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["error"] as? String
+                    let msg = serverErr ?? err?.localizedDescription ?? "附件上传失败 (HTTP \(statusCode))"
+                    DispatchQueue.main.async {
+                        completion(.failure(msg))
+                    }
+                }
+            }.resume()
+        }
+    }
+
+    private func setupNotifications() {
+        // UNUserNotificationCenter.current() raises an ObjC exception when executed outside a .app bundle
+        let bundleId = Bundle.main.bundleIdentifier ?? ""
+        let isAppBundle = Bundle.main.bundleURL.pathExtension.lowercased() == "app"
+        guard isAppBundle, !bundleId.isEmpty else {
+            userNotificationsReady = false
+            userNotificationsAuthorized = false
+            return
+        }
+
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        userNotificationsReady = true
+        center.requestAuthorization(options: [.alert, .sound, .badge]) { [weak self] granted, err in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.userNotificationsAuthorized = granted && (err == nil)
+                if let err = err {
+                    self.logNativeBrowser("nativeDesktop UNUserNotificationCenter auth unavailable, will degrade to osascript: \(err.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    private func deliverNativeNotification(
+        title: String,
+        subtitle: String,
+        body: String,
+        chatId: String,
+        itemId: String
+    ) {
+        let safeTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? appDisplayName : title
+        let safeSubtitle = subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let safeBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if userNotificationsReady && userNotificationsAuthorized {
+            let content = UNMutableNotificationContent()
+            content.title = safeTitle
+            if !safeSubtitle.isEmpty {
+                content.subtitle = safeSubtitle
+            }
+            content.body = safeBody.isEmpty ? safeTitle : safeBody
+            content.sound = .default
+            content.userInfo = [
+                "chatId": chatId,
+                "itemId": itemId,
+            ]
+            let reqId = itemId.isEmpty ? "workbench-notif-\(UUID().uuidString)" : "workbench-notif-\(itemId)"
+            let request = UNNotificationRequest(identifier: reqId, content: content, trigger: nil)
+            UNUserNotificationCenter.current().add(request) { [weak self] err in
+                if let err = err {
+                    self?.logNativeBrowser("nativeDesktop UNNotification add failed, falling back to osascript: \(err.localizedDescription)")
+                    self?.deliverNotificationViaOsascript(title: safeTitle, subtitle: safeSubtitle, body: safeBody)
+                }
+            }
+        } else {
+            deliverNotificationViaOsascript(title: safeTitle, subtitle: safeSubtitle, body: safeBody)
+        }
+    }
+
+    private func appleScriptStringLiteral(_ raw: String) -> String {
+        let escaped = raw
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+        return "\"\(escaped)\""
+    }
+
+    private func deliverNotificationViaOsascript(title: String, subtitle: String, body: String) {
+        let effectiveBody = body.isEmpty ? title : body
+        var script = "display notification \(appleScriptStringLiteral(effectiveBody)) with title \(appleScriptStringLiteral(title))"
+        if !subtitle.isEmpty {
+            script += " subtitle \(appleScriptStringLiteral(subtitle))"
+        }
+        DispatchQueue.global(qos: .utility).async {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            proc.arguments = ["-e", script]
+            proc.standardOutput = Pipe()
+            proc.standardError = Pipe()
+            try? proc.run()
+            proc.waitUntilExit()
+        }
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .sound, .badge])
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        let info = response.notification.request.content.userInfo
+        let chatId = (info["chatId"] as? String) ?? ""
+        let itemId = (info["itemId"] as? String) ?? ""
+        let actionId = response.actionIdentifier
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else {
+                completionHandler()
+                return
+            }
+            self.showMainWindow()
+            self.dispatchNativeDesktopEvent([
+                "type": "notificationClicked",
+                "chatId": chatId,
+                "itemId": itemId,
+                "actionId": actionId,
+            ])
+            completionHandler()
+        }
+    }
+
+    private func updateBadgeCount(_ rawCount: Int) {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in
+                self?.updateBadgeCount(rawCount)
+            }
+            return
+        }
+        let clamped = max(0, rawCount)
+        unreadBadgeCount = clamped
+        NSApp.dockTile.badgeLabel = clamped > 0 ? (clamped > 99 ? "99+" : "\(clamped)") : nil
+        NSApp.dockTile.display()
+        updateStatusIcon(
+            symbolName: lastStatusSymbolName,
+            tooltip: lastStatusTooltip.isEmpty ? "\(appDisplayName) (:\(adminPort))" : lastStatusTooltip
+        )
+    }
+
+    private func intValue(_ raw: Any?) -> Int? {
+        if let i = raw as? Int { return i }
+        if let n = raw as? NSNumber { return n.intValue }
+        if let d = raw as? Double, d.isFinite { return Int(d) }
+        if let s = raw as? String, let i = Int(s.trimmingCharacters(in: .whitespacesAndNewlines)) { return i }
+        return nil
+    }
+
+    private func handleNativeDesktopMessage(_ dict: [String: Any]) {
+        let rawCmd = (dict["type"] as? String) ?? (dict["action"] as? String) ?? ""
+        let cmd = rawCmd.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cmd.isEmpty else { return }
+
+        switch cmd {
+        case "setBadgeCount":
+            let count = intValue(dict["count"]) ?? 0
+            updateBadgeCount(count)
+
+        case "notify":
+            let title = (dict["title"] as? String) ?? appDisplayName
+            let subtitle = (dict["subtitle"] as? String) ?? ""
+            let body = (dict["body"] as? String) ?? ""
+            let chatId = (dict["chatId"] as? String) ?? ""
+            let itemId = (dict["itemId"] as? String) ?? ""
+            deliverNativeNotification(title: title, subtitle: subtitle, body: body, chatId: chatId, itemId: itemId)
+
+        case "openQuickEntry":
+            let prefill = dict["text"] as? String
+            let workspaceId = dict["workspaceId"] as? String
+            let ctrl = ensureQuickEntryController()
+            ctrl.show(prefillText: prefill, workspaceId: workspaceId)
+
+        case "closeQuickEntry":
+            quickEntryController?.hide()
+
+        case "captureScreen":
+            let requestId = (dict["requestId"] as? String) ?? ""
+            let includeBase64 = boolValue(dict["includeBase64"])
+            performInteractiveScreenCaptureAndUpload { [weak self] result in
+                guard let self = self else { return }
+                switch result {
+                case .success(_, _, _, let attachmentDict, let dataBase64):
+                    var ev: [String: Any] = [
+                        "type": "screenCaptured",
+                        "requestId": requestId,
+                        "ok": true,
+                        "cancelled": false,
+                        "attachment": attachmentDict,
+                    ]
+                    if includeBase64 {
+                        ev["dataBase64"] = dataBase64
+                    }
+                    self.dispatchNativeDesktopEvent(ev)
+                case .cancelled:
+                    self.dispatchNativeDesktopEvent([
+                        "type": "screenCaptured",
+                        "requestId": requestId,
+                        "ok": false,
+                        "cancelled": true,
+                        "error": "已取消截屏",
+                    ])
+                case .failure(let message):
+                    self.dispatchNativeDesktopEvent([
+                        "type": "screenCaptured",
+                        "requestId": requestId,
+                        "ok": false,
+                        "cancelled": false,
+                        "error": message,
+                    ])
+                }
+            }
+
+        case "getDesktopState":
+            dispatchNativeDesktopEvent([
+                "type": "desktopState",
+                "mode": appMode,
+                "badgeCount": unreadBadgeCount,
+                "quickEntryEnabled": quickEntryEnabled,
+                "quickEntryShortcut": quickEntryHotkey.displayString,
+                "notificationsAuthorized": userNotificationsAuthorized,
+            ])
+
+        default:
+            break
+        }
+    }
+
+    private func dispatchNativeDesktopEvent(_ payload: [String: Any]) {
+        guard let wv = webView else { return }
+        let safePayload = sanitizeForJSON(payload)
+        guard JSONSerialization.isValidJSONObject(safePayload),
+              let data = try? JSONSerialization.data(withJSONObject: safePayload, options: []),
+              var jsonString = String(data: data, encoding: .utf8) else {
+            return
+        }
+        jsonString = jsonString
+            .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+            .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
+        let js = """
+        (function(ev) {
+          try {
+            if (typeof window.__WORKBENCH_ON_NATIVE_DESKTOP_EVENT__ === 'function') {
+              window.__WORKBENCH_ON_NATIVE_DESKTOP_EVENT__(ev);
+            }
+          } catch (e) {}
+          try {
+            window.dispatchEvent(new CustomEvent('workbench-native-desktop-event', { detail: ev }));
+          } catch (e) {}
+        })(\(jsonString));
+        """
+        if Thread.isMainThread {
+            wv.evaluateJavaScript(js, completionHandler: nil)
+        } else {
+            DispatchQueue.main.async {
+                wv.evaluateJavaScript(js, completionHandler: nil)
+            }
+        }
+    }
+
+    private func logNativeBrowser(_ message: String) {
+        let ts = logDateFormatter.string(from: Date())
+        let line = "\(ts) [native-browser] \(message)\n"
+        fputs(line, stderr)
+        fflush(stderr)
+        NSLog("[native-browser] %@", message)
+        let currentStateDir = stateDir
+        guard FileManager.default.fileExists(atPath: currentStateDir) else { return }
+        let bootLogPath = (currentStateDir as NSString).appendingPathComponent("desktop-boot.log")
+        if !FileManager.default.fileExists(atPath: bootLogPath) {
+            FileManager.default.createFile(atPath: bootLogPath, contents: nil)
+        }
+        if let data = line.data(using: .utf8),
+           let fh = FileHandle(forWritingAtPath: bootLogPath) {
+            fh.seekToEndOfFile()
+            try? fh.write(contentsOf: data)
+            try? fh.close()
+        }
+    }
+
+    private func isAllowedInWebViewScheme(_ scheme: String) -> Bool {
+        switch scheme {
+        case "http", "https", "about", "blob", "data":
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func isBlockedDangerousScheme(_ scheme: String) -> Bool {
+        switch scheme {
+        case "javascript", "vbscript", "file":
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func safeLogTarget(for url: URL) -> String {
+        let scheme = url.scheme?.lowercased() ?? "unknown"
+        if let host = url.host, !host.isEmpty {
+            return "\(scheme)://\(host)"
+        }
+        return "\(scheme):"
+    }
+
+    private func stripOuterASN1Sequence(_ data: Data) -> Data {
+        guard data.count >= 2, data[data.startIndex] == 0x30 else { return data }
+        let lenByte = data[data.startIndex + 1]
+        if lenByte < 0x80 {
+            let len = Int(lenByte)
+            let headerLen = 2
+            if data.count == headerLen + len {
+                return data.subdata(in: (data.startIndex + headerLen)..<data.endIndex)
+            }
+        } else {
+            let numLenBytes = Int(lenByte & 0x7F)
+            guard numLenBytes > 0, numLenBytes <= 4, data.count >= 2 + numLenBytes else { return data }
+            var len = 0
+            for i in 0..<numLenBytes {
+                len = (len << 8) | Int(data[data.startIndex + 2 + i])
+            }
+            let headerLen = 2 + numLenBytes
+            if data.count == headerLen + len {
+                return data.subdata(in: (data.startIndex + headerLen)..<data.endIndex)
+            }
+        }
+        return data
+    }
+
+    private func certificateValidityDates(_ cert: SecCertificate) -> (notBefore: Date?, notAfter: Date?) {
+        let keys = [kSecOIDX509V1ValidityNotBefore, kSecOIDX509V1ValidityNotAfter] as CFArray
+        guard let values = SecCertificateCopyValues(cert, keys, nil) as? [String: Any] else {
+            return (nil, nil)
+        }
+        func extractDate(_ oid: CFString) -> Date? {
+            guard let entry = values[oid as String] as? [String: Any],
+                  let raw = entry[kSecPropertyKeyValue as String] else {
+                return nil
+            }
+            if let d = raw as? Date { return d }
+            if let num = raw as? NSNumber {
+                return Date(timeIntervalSinceReferenceDate: num.doubleValue)
+            }
+            return nil
+        }
+        return (extractDate(kSecOIDX509V1ValidityNotBefore), extractDate(kSecOIDX509V1ValidityNotAfter))
+    }
+
+    private func selectBestIdentity(from identities: [SecIdentity]) -> SecIdentity? {
+        guard !identities.isEmpty else { return nil }
+        if identities.count == 1 { return identities[0] }
+        let now = Date()
+        var bestValid: (identity: SecIdentity, notAfter: Date)?
+        var bestFallback: (identity: SecIdentity, notAfter: Date)?
+
+        for identity in identities {
+            var certRef: SecCertificate?
+            guard SecIdentityCopyCertificate(identity, &certRef) == errSecSuccess, let cert = certRef else {
+                continue
+            }
+            let (notBefore, notAfter) = certificateValidityDates(cert)
+            let expiry = notAfter ?? Date.distantPast
+            let started = notBefore.map { $0 <= now } ?? true
+            let unexpired = notAfter.map { $0 > now } ?? true
+
+            if started && unexpired {
+                if bestValid == nil || expiry > bestValid!.notAfter {
+                    bestValid = (identity, expiry)
+                }
+            } else {
+                if bestFallback == nil || expiry > bestFallback!.notAfter {
+                    bestFallback = (identity, expiry)
+                }
+            }
+        }
+        return bestValid?.identity ?? bestFallback?.identity ?? identities[0]
+    }
+
+    private func extractIdentities(from result: CFTypeRef?) -> [SecIdentity] {
+        guard let raw = result else { return [] }
+        if CFGetTypeID(raw) == SecIdentityGetTypeID() {
+            return [raw as! SecIdentity]
+        }
+        guard let arr = raw as? [AnyObject] else { return [] }
+        var out: [SecIdentity] = []
+        out.reserveCapacity(arr.count)
+        for item in arr {
+            if CFGetTypeID(item) == SecIdentityGetTypeID() {
+                out.append(item as! SecIdentity)
+            }
+        }
+        return out
+    }
+
+    private func findClientIdentity(host: String, port: Int, distinguishedNames: [Data]?) -> (identity: SecIdentity, certificates: [SecCertificate])? {
+        let validIssuersCF = (distinguishedNames?.isEmpty == false) ? (distinguishedNames! as CFArray) : nil
+
+        // 1. Check macOS Keychain explicit identity preference for this host/URI first
+        var prefNames: [String] = []
+        if port > 0 && port != 443 {
+            prefNames.append("https://\(host):\(port)")
+        }
+        prefNames.append("https://\(host)")
+        prefNames.append(host)
+        for prefName in prefNames {
+            if let preferred = SecIdentityCopyPreferred(prefName as CFString, nil, validIssuersCF) {
+                var certRef: SecCertificate?
+                if SecIdentityCopyCertificate(preferred, &certRef) == errSecSuccess, let cert = certRef {
+                    return (preferred, [cert])
+                }
+                return (preferred, [])
+            }
+        }
+
+        // Without issuer DNs and without an explicit preference, do not blindly expose an unrelated Keychain identity
+        guard let dns = distinguishedNames, !dns.isEmpty else {
+            return nil
+        }
+
+        // 2. Ask Security framework directly via kSecMatchIssuers (matches full chain & normalized X.500 DNs)
+        let issuerQuery: [String: Any] = [
+            kSecClass as String: kSecClassIdentity,
+            kSecMatchIssuers as String: dns,
+            kSecMatchLimit as String: kSecMatchLimitAll,
+            kSecReturnRef as String: true,
+        ]
+        var issuerResult: CFTypeRef?
+        let issuerStatus = SecItemCopyMatching(issuerQuery as CFDictionary, &issuerResult)
+        if issuerStatus == errSecSuccess {
+            let matched = extractIdentities(from: issuerResult)
+            if let best = selectBestIdentity(from: matched) {
+                var certRef: SecCertificate?
+                if SecIdentityCopyCertificate(best, &certRef) == errSecSuccess, let cert = certRef {
+                    return (best, [cert])
+                }
+                return (best, [])
+            }
+        }
+
+        // 3. Fallback: scan all Keychain identities and compare normalized issuer / raw DER bytes
+        let allQuery: [String: Any] = [
+            kSecClass as String: kSecClassIdentity,
+            kSecMatchLimit as String: kSecMatchLimitAll,
+            kSecReturnRef as String: true,
+        ]
+        var allResult: CFTypeRef?
+        let allStatus = SecItemCopyMatching(allQuery as CFDictionary, &allResult)
+        guard allStatus == errSecSuccess else {
+            return nil
+        }
+        let allIdentities = extractIdentities(from: allResult)
+        guard !allIdentities.isEmpty else {
+            return nil
+        }
+
+        let strippedDNs = dns.map { stripOuterASN1Sequence($0) }
+        var matched: [SecIdentity] = []
+        for identity in allIdentities {
+            var certRef: SecCertificate?
+            guard SecIdentityCopyCertificate(identity, &certRef) == errSecSuccess, let cert = certRef else {
+                continue
+            }
+            let normalizedIssuer = SecCertificateCopyNormalizedIssuerSequence(cert) as Data?
+            let strippedIssuer = normalizedIssuer.map { stripOuterASN1Sequence($0) }
+            let certData = SecCertificateCopyData(cert) as Data
+
+            var isMatch = false
+            for (idx, dn) in dns.enumerated() {
+                if let issuer = normalizedIssuer, issuer == dn {
+                    isMatch = true
+                    break
+                }
+                if let sIssuer = strippedIssuer, sIssuer == strippedDNs[idx] {
+                    isMatch = true
+                    break
+                }
+                if !dn.isEmpty && certData.range(of: dn) != nil {
+                    isMatch = true
+                    break
+                }
+            }
+            if isMatch {
+                matched.append(identity)
+            }
+        }
+
+        guard let best = selectBestIdentity(from: matched) else {
+            return nil
+        }
+        var certRef: SecCertificate?
+        if SecIdentityCopyCertificate(best, &certRef) == errSecSuccess, let cert = certRef {
+            return (best, [cert])
+        }
+        return (best, [])
+    }
+
+    // MARK: - WKNavigationDelegate
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        let matchedSlot = anySlot(for: webView)
+        let isBackground = matchedSlot?.isBackground ?? (webView is BackgroundAutomationWebView)
+        guard matchedSlot != nil || isBackground else {
+            decisionHandler(.allow)
+            return
+        }
+        guard let url = navigationAction.request.url,
+              let scheme = url.scheme?.lowercased(),
+              !scheme.isEmpty else {
+            decisionHandler(.allow)
+            return
+        }
+        if isAllowedInWebViewScheme(scheme) {
+            decisionHandler(.allow)
+            return
+        }
+        if isBlockedDangerousScheme(scheme) {
+            logNativeBrowser("blocked dangerous scheme navigation (\(isBackground ? "background" : "foreground")): \(scheme):")
+            decisionHandler(.cancel)
+            return
+        }
+        if isBackground {
+            logNativeBrowser("blocked background custom scheme via decidePolicyFor: \(safeLogTarget(for: url))")
+            decisionHandler(.cancel)
+            return
+        }
+        logNativeBrowser("handoff custom scheme via decidePolicyFor: \(safeLogTarget(for: url))")
+        NSWorkspace.shared.open(url)
+        decisionHandler(.cancel)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        guard anySlot(for: webView) != nil else {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+
+        let space = challenge.protectionSpace
+        let method = space.authenticationMethod
+        let host = space.host
+        let port = space.port
+
+        if method == NSURLAuthenticationMethodClientCertificate {
+            let dnCount = space.distinguishedNames?.count ?? 0
+            if challenge.previousFailureCount > 0 {
+                logNativeBrowser("authChallenge method=\(method) host=\(host) port=\(port) prevFailures=\(challenge.previousFailureCount) -> defaultHandling")
+                completionHandler(.performDefaultHandling, nil)
+                return
+            }
+            let distinguishedNames = space.distinguishedNames
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self = self else {
+                    DispatchQueue.main.async {
+                        completionHandler(.performDefaultHandling, nil)
+                    }
+                    return
+                }
+                let found = self.findClientIdentity(host: host, port: port, distinguishedNames: distinguishedNames)
+                DispatchQueue.main.async {
+                    if let found = found {
+                        self.logNativeBrowser("authChallenge method=\(method) host=\(host) port=\(port) dns=\(dnCount) -> useCredential (matched Keychain identity)")
+                        let certsArg: [Any]? = found.certificates.isEmpty ? nil : found.certificates
+                        let credential = URLCredential(identity: found.identity, certificates: certsArg, persistence: .forSession)
+                        completionHandler(.useCredential, credential)
+                    } else {
+                        self.logNativeBrowser("authChallenge method=\(method) host=\(host) port=\(port) dns=\(dnCount) -> defaultHandling (no matching identity)")
+                        completionHandler(.performDefaultHandling, nil)
+                    }
+                }
+            }
+            return
+        }
+
+        if method == NSURLAuthenticationMethodServerTrust {
+            let lowerHost = host.lowercased()
+            let isLoopback = (lowerHost == "127.0.0.1" || lowerHost == "localhost" || lowerHost == "::1" || lowerHost == "[::1]")
+            guard isLoopback, let serverTrust = space.serverTrust else {
+                logNativeBrowser("authChallenge method=\(method) host=\(host) port=\(port) -> defaultHandling")
+                completionHandler(.performDefaultHandling, nil)
+                return
+            }
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                var trustError: CFError?
+                let trusted = SecTrustEvaluateWithError(serverTrust, &trustError)
+                DispatchQueue.main.async {
+                    if !trusted {
+                        self?.logNativeBrowser("authChallenge method=\(method) host=\(host) port=\(port) trusted=false -> useCredential (loopback self-signed trust)")
+                        completionHandler(.useCredential, URLCredential(trust: serverTrust))
+                    } else {
+                        self?.logNativeBrowser("authChallenge method=\(method) host=\(host) port=\(port) trusted=true -> defaultHandling")
+                        completionHandler(.performDefaultHandling, nil)
+                    }
+                }
+            }
+            return
+        }
+
+        logNativeBrowser("authChallenge method=\(method) host=\(host) port=\(port) -> defaultHandling")
+        completionHandler(.performDefaultHandling, nil)
+    }
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        if webView === self.webView {
+            setForegroundBrowsersPassThrough(false)
+            hideBrowserWebView(disableInspect: true)
+            return
+        }
+        guard let slot = anySlot(for: webView) else { return }
+        slot.lastError = ""
+        emitBrowserNavState(for: slot, loadingOverride: true)
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        if webView === self.webView {
+            if isFullScreen {
+                notifyFullScreenChange(true, forceDispatch: true)
+            }
+            return
+        }
+        guard let slot = anySlot(for: webView) else { return }
+        slot.lastError = ""
+        slot.hasAgentCursorOverlay = false
+        emitBrowserNavState(for: slot, loadingOverride: true)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if webView === self.webView {
+            if isFullScreen {
+                notifyFullScreenChange(true, forceDispatch: true)
+            }
+            return
+        }
+        guard let slot = anySlot(for: webView) else { return }
+        slot.lastError = ""
+        emitBrowserNavState(for: slot, loadingOverride: false)
+        resolveNavWaiters(on: slot, ok: true, error: nil)
+        if !slot.isBackground && slot.inspectModeEnabled {
+            applyInspectModeToBrowser(true, slot: slot)
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        guard let slot = anySlot(for: webView) else { return }
+        let nsErr = error as NSError
+        if (nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled)
+            || (nsErr.domain == "WebKitErrorDomain" && nsErr.code == 102) {
+            return
+        }
+        slot.lastError = error.localizedDescription
+        emitBrowserNavState(for: slot, loadingOverride: false, force: true)
+        resolveNavWaiters(on: slot, ok: false, error: error.localizedDescription)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        guard let slot = anySlot(for: webView) else { return }
+        let nsErr = error as NSError
+        if (nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled)
+            || (nsErr.domain == "WebKitErrorDomain" && nsErr.code == 102) {
+            return
+        }
+        slot.lastError = error.localizedDescription
+        emitBrowserNavState(for: slot, loadingOverride: false, force: true)
+        resolveNavWaiters(on: slot, ok: false, error: error.localizedDescription)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard let slot = anySlot(for: webView) else { return }
+        slot.lastError = "网页渲染进程意外终止，请刷新重试"
+        slot.hasAgentCursorOverlay = false
+        emitBrowserNavState(for: slot, loadingOverride: false, force: true)
+        resolveNavWaiters(on: slot, ok: false, error: slot.lastError)
+    }
+
+    // MARK: - WKUIDelegate (Popups + Native NSAlert for foreground, Silent Auto-Handling for background)
+
+    private func emitBackgroundDialogTelemetry(
+        slot: BrowserChatSlot,
+        kind: String,
+        message: String,
+        defaultText: String? = nil,
+        autoResponse: String
+    ) {
+        let pageUrl = slot.webView.url?.absoluteString ?? ""
+        let clippedMsg = message.count > 1024 ? String(message.prefix(1024)) + "...[truncated]" : message
+        var text = "[background-dialog] auto-handled \(kind): \(clippedMsg)"
+        if let def = defaultText, !def.isEmpty {
+            let clippedDef = def.count > 256 ? String(def.prefix(256)) + "...[truncated]" : def
+            text += " (default: \(clippedDef))"
+        }
+        text += " -> \(autoResponse)"
+        let tsMs = Int(Date().timeIntervalSince1970 * 1000.0)
+        logNativeBrowser("silenced background \(kind) dialog (chatId=\(slot.chatId)): \(clippedMsg)")
+        dispatchNativeBrowserEvent([
+            "type": "telemetry",
+            "chatId": slot.chatId,
+            "source": BrowserSlotSource.background.rawValue,
+            "events": [
+                [
+                    "category": "console",
+                    "level": "warn",
+                    "text": text,
+                    "argsPreview": text,
+                    "source": "native-background-dialog",
+                    "stack": "",
+                    "pageUrl": pageUrl,
+                    "ts": tsMs,
+                ]
+            ],
+        ])
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        let matchedSlot = anySlot(for: webView)
+        let isBackground = matchedSlot?.isBackground ?? (webView is BackgroundAutomationWebView)
+        if matchedSlot != nil || isBackground {
+            if let url = navigationAction.request.url {
+                let scheme = url.scheme?.lowercased() ?? ""
+                if isAllowedInWebViewScheme(scheme) || scheme.isEmpty {
+                    webView.load(navigationAction.request)
+                } else if isBlockedDangerousScheme(scheme) {
+                    logNativeBrowser("blocked dangerous scheme in createWebViewWith (\(isBackground ? "background" : "foreground")): \(scheme):")
+                } else if isBackground {
+                    logNativeBrowser("blocked background custom scheme in createWebViewWith: \(safeLogTarget(for: url))")
+                } else {
+                    logNativeBrowser("handoff custom scheme via createWebViewWith: \(safeLogTarget(for: url))")
+                    NSWorkspace.shared.open(url)
+                }
+            }
+            return nil
+        }
+        if webView === self.webView,
+           let url = navigationAction.request.url,
+           let scheme = url.scheme?.lowercased(),
+           scheme == "http" || scheme == "https" {
+            NSWorkspace.shared.open(url)
+        }
+        return nil
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptAlertPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping () -> Void
+    ) {
+        if let bgSlot = automationSlot(for: webView) {
+            emitBackgroundDialogTelemetry(slot: bgSlot, kind: "alert", message: message, autoResponse: "dismissed")
+            completionHandler()
+            return
+        }
+        if webView is BackgroundAutomationWebView {
+            logNativeBrowser("silenced orphaned background alert dialog: \(message)")
+            completionHandler()
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = appDisplayName
+        alert.informativeText = message
+        alert.addButton(withTitle: "好")
+        alert.runModal()
+        completionHandler()
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptConfirmPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping (Bool) -> Void
+    ) {
+        if let bgSlot = automationSlot(for: webView) {
+            emitBackgroundDialogTelemetry(slot: bgSlot, kind: "confirm", message: message, autoResponse: "true")
+            completionHandler(true)
+            return
+        }
+        if webView is BackgroundAutomationWebView {
+            logNativeBrowser("silenced orphaned background confirm dialog: \(message)")
+            completionHandler(true)
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "请确认"
+        alert.informativeText = message
+        alert.addButton(withTitle: "确认")
+        alert.addButton(withTitle: "取消")
+        let response = alert.runModal()
+        completionHandler(response == .alertFirstButtonReturn)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptTextInputPanelWithPrompt prompt: String,
+        defaultText: String?,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping (String?) -> Void
+    ) {
+        if let bgSlot = automationSlot(for: webView) {
+            let reply = defaultText ?? ""
+            emitBackgroundDialogTelemetry(
+                slot: bgSlot,
+                kind: "prompt",
+                message: prompt,
+                defaultText: defaultText,
+                autoResponse: reply.isEmpty ? "\"\"" : reply
+            )
+            completionHandler(reply)
+            return
+        }
+        if webView is BackgroundAutomationWebView {
+            logNativeBrowser("silenced orphaned background prompt dialog: \(prompt)")
+            completionHandler(defaultText ?? "")
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = appDisplayName
+        alert.informativeText = prompt
+        alert.addButton(withTitle: "确认")
+        alert.addButton(withTitle: "取消")
+        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+        input.stringValue = defaultText ?? ""
+        alert.accessoryView = input
+        let response = alert.runModal()
+        completionHandler(response == .alertFirstButtonReturn ? input.stringValue : nil)
+    }
+}
+
+let app = NSApplication.shared
+let delegate = BridgeAdminAppDelegate()
+app.delegate = delegate
+app.run()

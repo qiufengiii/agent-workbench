@@ -1,0 +1,844 @@
+/* ==========================================================================
+   Extensions Center Panel — Calm Monochrome Borderless Desktop Aesthetic
+   (Skills / Rules / MCP / Hooks / Command Templates)
+   ========================================================================== */
+
+.ext-panel {
+  position: relative;
+  max-width: 920px;
+  margin: 0 auto;
+  padding: 16px 24px 36px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  color: var(--text);
+  font-family: var(--font-sans);
+}
+
+/* Flush nicely when hosted inside Settings modal body */
+.settings-panel .ext-panel {
+  max-width: none;
+  margin: 0;
+  padding: 2px 0 18px;
+}
+
+/* Calm monochrome primary buttons inside Extensions panel */
+.ext-panel .btn-primary {
+  background: var(--ink);
+  color: var(--ink-inverse);
+}
+
+.ext-panel .btn-primary:hover:not(:disabled) {
+  background: var(--ink);
+  color: var(--ink-inverse);
+  opacity: 0.86;
+}
+
+/* ==================== Header ==================== */
+.ext-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.ext-header-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.ext-header-title h2 {
+  margin: 0;
+  font-size: 16.5px;
+  font-weight: 620;
+  letter-spacing: -0.02em;
+  color: var(--text);
+}
+
+.ext-cwd-text {
+  font-size: 11.4px;
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+  opacity: 0.78;
+  max-width: 360px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ext-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* ==================== Toolbar & Borderless Text Sub-Tabs ==================== */
+.ext-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 4px;
+}
+
+.ext-tabs {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 16px;
+  background: transparent;
+  padding: 0;
+}
+
+.ext-tab {
+  position: relative;
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12.6px;
+  font-weight: 480;
+  padding: 5px 1px 7px;
+  border-radius: 0;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  transition: color 0.14s ease;
+}
+
+.ext-tab:hover {
+  color: var(--text);
+}
+
+.ext-tab.active {
+  color: var(--text);
+  font-weight: 580;
+  background: transparent;
+  box-shadow: none;
+}
+
+.ext-tab.active::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 1.5px;
+  border-radius: 2px;
+  background: var(--text);
+}
+
+/* Plain faint gray count — zero rounded pill box */
+.ext-tab-count {
+  font-size: 11.2px;
+  font-weight: 450;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-muted);
+  opacity: 0.65;
+  font-variant-numeric: tabular-nums;
+}
+
+.ext-tab.active .ext-tab-count {
+  opacity: 0.85;
+}
+
+.ext-filters {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 220px;
+  justify-content: flex-end;
+}
+
+.ext-scope-select {
+  width: auto;
+  min-width: 96px;
+  height: 30px;
+  padding: 0 9px;
+  border: none;
+  border-radius: 8px;
+  background: rgba(24, 24, 27, 0.04);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  outline: none;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.ext-scope-select:hover:not(:focus) {
+  background: rgba(24, 24, 27, 0.068);
+  color: var(--text);
+}
+
+.ext-scope-select:focus {
+  background: var(--surface-subtle);
+  box-shadow: none;
+}
+
+html.dark .ext-scope-select {
+  background: rgba(255, 255, 255, 0.045);
+}
+
+html.dark .ext-scope-select:hover:not(:focus) {
+  background: rgba(255, 255, 255, 0.075);
+}
+
+html.dark .ext-scope-select:focus {
+  background: rgba(255, 255, 255, 0.09);
+  box-shadow: none;
+}
+
+.ext-search {
+  max-width: 248px;
+  min-width: 150px;
+  height: 30px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 8px;
+  background: rgba(24, 24, 27, 0.04);
+  font-size: 12.2px;
+  box-shadow: none;
+}
+
+.ext-search:hover:not(:focus) {
+  background: rgba(24, 24, 27, 0.068);
+}
+
+.ext-search:focus {
+  background: var(--surface-subtle);
+  box-shadow: none;
+}
+
+html.dark .ext-search {
+  background: rgba(255, 255, 255, 0.045);
+}
+
+html.dark .ext-search:hover:not(:focus) {
+  background: rgba(255, 255, 255, 0.075);
+}
+
+html.dark .ext-search:focus {
+  background: rgba(255, 255, 255, 0.09);
+  box-shadow: none;
+}
+
+/* ==================== Borderless Flat List ==================== */
+.ext-list,
+.ext-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+
+.ext-panel .empty-state {
+  border: none;
+  background: transparent;
+  padding: 48px 16px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.ext-card {
+  position: relative;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  padding: 12px 10px;
+  margin: 0 -10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  box-shadow: none;
+  transition: background 0.14s ease, opacity 0.14s ease;
+}
+
+.ext-card::after {
+  content: "";
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 0;
+  height: 1px;
+  background: rgba(24, 24, 27, 0.055);
+  pointer-events: none;
+  transition: opacity 0.14s ease;
+}
+
+html.dark .ext-card::after {
+  background: rgba(255, 255, 255, 0.055);
+}
+
+.ext-card:last-child::after,
+.ext-card:hover::after {
+  opacity: 0;
+}
+
+.ext-card:hover {
+  background: rgba(24, 24, 27, 0.032);
+  box-shadow: none;
+}
+
+html.dark .ext-card:hover {
+  background: rgba(255, 255, 255, 0.038);
+}
+
+.ext-card.is-disabled {
+  opacity: 0.6;
+}
+
+.ext-card.is-disabled:hover {
+  opacity: 0.88;
+}
+
+.ext-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.ext-mcp-left {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  min-width: 0;
+  flex: 1;
+}
+
+.ext-row-main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+
+.ext-card-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ext-card-title {
+  font-size: 13.4px;
+  font-weight: 560;
+  color: var(--text);
+  line-height: 1.35;
+  word-break: break-word;
+}
+
+.ext-meta-inline {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  opacity: 0.82;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+/* Calm monochrome command badge (zero blue fill) */
+.ext-cmd-pill {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 580;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--surface-subtle);
+  color: var(--text);
+}
+
+html.dark .ext-cmd-pill {
+  background: rgba(255, 255, 255, 0.075);
+}
+
+/* Minimal 6px dot + restrained text for warning/error health only */
+.ext-health-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.3px;
+  font-weight: 500;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.ext-health-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.ext-health-note.health-warning {
+  color: var(--amber-fg);
+}
+.ext-health-note.health-warning .ext-health-dot {
+  background: var(--amber);
+}
+
+.ext-health-note.health-error {
+  color: var(--red-fg);
+}
+.ext-health-note.health-error .ext-health-dot {
+  background: var(--red);
+}
+
+.ext-card-desc {
+  font-size: 12.1px;
+  color: var(--text-secondary);
+  line-height: 1.48;
+  display: -webkit-box;
+  -webkit-line-clamp: 1;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.ext-card-desc.is-muted {
+  color: var(--text-muted);
+}
+
+.ext-code-line {
+  font-family: var(--font-mono);
+  font-size: 11.4px;
+  color: var(--text-secondary);
+  padding: 0;
+  background: transparent;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 1.48;
+}
+
+.ext-card-path {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  opacity: 0.72;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 1.4;
+}
+
+.ext-tpl-prompt {
+  margin: 4px 0 0;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 8px;
+  background: var(--code-bg);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 88px;
+  overflow-y: auto;
+}
+
+/* Lightweight borderless row actions */
+.ext-card-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  opacity: 0.72;
+  transition: opacity 0.14s ease;
+}
+
+.ext-card:hover .ext-card-actions,
+.ext-card:focus-within .ext-card-actions {
+  opacity: 1;
+}
+
+.ext-action-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 11.8px;
+  font-weight: 480;
+  padding: 4px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.ext-action-btn:hover:not(:disabled) {
+  background: var(--topbar-hover);
+  color: var(--text);
+}
+
+.ext-action-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.ext-btn-del:hover:not(:disabled) {
+  background: var(--red-soft);
+  color: var(--red-fg);
+}
+
+/* ==================== Restrained Monochrome Toggle Switch ==================== */
+.ext-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 30px;
+  height: 17px;
+  margin-top: 2px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.ext-switch input {
+  position: absolute;
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+
+.ext-switch-track {
+  width: 30px;
+  height: 17px;
+  border-radius: 999px;
+  background: rgba(24, 24, 27, 0.15);
+  position: relative;
+  transition: background 0.16s ease;
+}
+
+html.dark .ext-switch-track {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.ext-switch-track::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
+  transition: transform 0.16s ease, background 0.16s ease;
+}
+
+html.dark .ext-switch-track::after {
+  background: #d4d4d8;
+}
+
+.ext-switch input:checked + .ext-switch-track {
+  background: var(--ink);
+}
+
+.ext-switch input:checked + .ext-switch-track::after {
+  background: var(--ink-inverse);
+  transform: translateX(13px);
+}
+
+.ext-switch input:disabled + .ext-switch-track {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* ==================== Drawer & Modal (Borderless Soft Surface) ==================== */
+.ext-overlay,
+.ext-drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  background: rgba(0, 0, 0, 0.36);
+  backdrop-filter: blur(2px);
+  -webkit-backdrop-filter: blur(2px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+}
+
+html.dark .ext-overlay,
+html.dark .ext-drawer-backdrop {
+  background: rgba(0, 0, 0, 0.58);
+}
+
+.ext-drawer-backdrop {
+  justify-content: flex-end;
+  padding: 0;
+}
+
+.ext-drawer {
+  width: min(640px, 96vw);
+  height: 100%;
+  background: var(--canvas);
+  border: none;
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+}
+
+html.dark .ext-drawer {
+  background: var(--surface);
+  box-shadow: var(--shadow-lg), inset 1px 0 0 rgba(255, 255, 255, 0.06);
+}
+
+.ext-drawer-head,
+.ext-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 16px 20px 10px;
+  border-bottom: none;
+}
+
+.ext-drawer-title {
+  font-size: 14.4px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.ext-drawer-path {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  margin-top: 2px;
+}
+
+.ext-drawer-body {
+  flex: 1;
+  overflow: auto;
+  padding: 8px 20px 18px;
+  display: flex;
+  flex-direction: column;
+}
+
+.ext-drawer-foot,
+.ext-modal-foot {
+  padding: 10px 20px 16px;
+  border-top: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.ext-modal-foot {
+  justify-content: flex-end;
+}
+
+.ext-file-preview {
+  margin: 0;
+  padding: 14px 16px;
+  border-radius: 10px;
+  background: var(--code-bg);
+  border: none;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.62;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text);
+}
+
+.ext-file-editor {
+  width: 100%;
+  flex: 1;
+  min-height: 360px;
+  resize: none;
+  padding: 14px 16px;
+  border-radius: 10px;
+  border: none;
+  background: var(--code-bg);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 12.2px;
+  line-height: 1.62;
+  outline: none;
+  transition: box-shadow 0.14s ease;
+}
+
+.ext-file-editor:focus {
+  box-shadow: 0 0 0 1.5px var(--border-strong);
+}
+
+.ext-seg {
+  display: inline-flex;
+  background: var(--surface-subtle);
+  border-radius: 8px;
+  padding: 2px;
+  gap: 2px;
+}
+
+.ext-seg-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 11.6px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.ext-seg-btn:hover:not(.active) {
+  color: var(--text);
+}
+
+.ext-seg-btn.active {
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 560;
+}
+
+html.dark .ext-seg-btn.active {
+  background: rgba(255, 255, 255, 0.11);
+}
+
+.ext-banner-warn {
+  margin: 4px 20px 6px;
+  padding: 8px 11px;
+  border: none;
+  border-radius: 8px;
+  background: var(--amber-soft);
+  color: var(--amber-fg);
+  font-size: 11.8px;
+  line-height: 1.45;
+}
+
+.ext-banner-err {
+  margin: 4px 20px 6px;
+  padding: 8px 11px;
+  border: none;
+  border-radius: 8px;
+  background: var(--red-soft);
+  color: var(--red-fg);
+  font-size: 11.8px;
+  line-height: 1.45;
+}
+
+.ext-modal-body .ext-banner-err {
+  margin: 0;
+}
+
+.ext-modal {
+  width: min(580px, 100%);
+  max-height: 86vh;
+  background: var(--canvas);
+  border: none;
+  border-radius: 14px;
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+html.dark .ext-modal {
+  background: var(--surface);
+  box-shadow: var(--shadow-lg), inset 1px 0 0 rgba(255, 255, 255, 0.04), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+.ext-modal-head h3 {
+  margin: 0;
+  font-size: 14.8px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.ext-modal-body {
+  padding: 8px 20px 16px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+}
+
+.ext-modal .select {
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: none;
+  background: var(--surface-subtle);
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  outline: none;
+  transition: background 0.14s ease, box-shadow 0.14s ease;
+}
+
+.ext-modal .select:hover:not(:focus) {
+  background: var(--sidebar-hover);
+}
+
+.ext-modal .input,
+.ext-modal .textarea {
+  border: none;
+}
+
+.ext-modal .input:focus,
+.ext-modal .textarea:focus,
+.ext-modal .select:focus {
+  background: var(--surface);
+  box-shadow: 0 0 0 1.5px var(--border-strong);
+}
+
+html.dark .ext-modal .input:focus,
+html.dark .ext-modal .textarea:focus,
+html.dark .ext-modal .select:focus {
+  background: var(--surface-raised);
+  box-shadow: 0 0 0 1.5px var(--border-strong);
+}
+
+.ext-mono {
+  font-family: var(--font-mono);
+}
+
+.ext-muted {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* ==================== Responsive ==================== */
+@media (max-width: 680px) {
+  .ext-panel {
+    padding: 14px 12px 32px;
+  }
+  .ext-card {
+    margin: 0 -6px;
+    padding: 11px 6px;
+  }
+  .ext-card-actions {
+    opacity: 1;
+  }
+  .ext-filters {
+    flex: 1 1 100%;
+    justify-content: stretch;
+  }
+  .ext-search {
+    max-width: none;
+    flex: 1;
+  }
+}

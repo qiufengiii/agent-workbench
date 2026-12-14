@@ -1,0 +1,777 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import {
+  AgentBridge,
+  buildMentionPayload,
+  formatTextForPlainChannel,
+  splitReplyChunks,
+} from "../src/bridge.mjs";
+import {
+  MessageFilter,
+  REVIEW_CONTEXT_FOLLOWUP_CUE_RE,
+  compilePatterns,
+  hasStrongReviewReference,
+  isBotSender,
+  isMentioningBot,
+  isMentioningMe,
+  matchesCodeReviewPatterns,
+  matchesGroupMentionScope,
+  matchesTopicPatterns,
+  normalizeIncomingMessage,
+  shouldFastSkipGroupMentionBeforeTriage,
+  stripLeadingSelfMention,
+} from "../src/message-filter.mjs";
+import {
+  AgentRunner,
+  ConversationStateStore,
+  buildBotMessageTriagePrompt,
+  buildMrGroupTriagePrompt,
+  buildPinnedGroupTriagePrompt,
+  extractAutoReplyEscalation,
+  fastHeuristicRoute,
+} from "../src/agent-runner.mjs";
+import { createPluginHost } from "../src/plugin-host.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "..");
+
+function makeTempDir(prefix = "workbench-bridge-test-") {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function createSilentLogger() {
+  return {
+    log() {},
+    info() {},
+    warn() {},
+    error() {},
+    debug() {},
+  };
+}
+
+function createMockSessionChannel(id = "mock-chat") {
+  let connected = false;
+  let onMessageCb = null;
+  const sent = [];
+  const replied = [];
+  let sessions = [];
+  let accountInfo = { userId: "1001", userName: "owner", displayName: "Alex" };
+
+  return {
+    id,
+    configKey: "cdp",
+    sent,
+    replied,
+    setSessions(list) {
+      sessions = list;
+    },
+    setAccount(acc) {
+      accountInfo = acc;
+    },
+    isConnected() {
+      return connected;
+    },
+    async start({ onMessage } = {}) {
+      connected = true;
+      onMessageCb = onMessage || null;
+      return this.getStatus();
+    },
+    async stop() {
+      connected = false;
+      onMessageCb = null;
+      return this.getStatus();
+    },
+    async getAccountInfo() {
+      return accountInfo;
+    },
+    async getSessions() {
+      return sessions;
+    },
+    async sendMessage(sessionId, text, opts = {}) {
+      const msgId = `out_${sent.length + replied.length + 1}`;
+      sent.push({ sessionId, text, opts, msgId });
+      return { id: msgId, seqId: msgId };
+    },
+    async replyMessage(sessionId, refMsgId, text, opts = {}) {
+      const msgId = `rep_${sent.length + replied.length + 1}`;
+      replied.push({ sessionId, refMsgId, text, opts, msgId });
+      return { id: msgId, seqId: msgId };
+    },
+    emitIncoming(rawMsg) {
+      return onMessageCb ? onMessageCb(rawMsg) : null;
+    },
+    getStatus() {
+      return { id, connected, running: connected };
+    },
+  };
+}
+
+test("MessageFilter enforces whitelist, group @me, anti-loop, dedup, stale history, and generic mention extraction", () => {
+  const now = Date.now();
+  const filter = new MessageFilter({
+    allowedSessions: ["0_2001", "4_9001"],
+    allowAllSessions: false,
+    allowSelfChat: false,
+    groupOnlyMrReview: false,
+    myUserId: "1001",
+    myUserName: "owner",
+    myDisplayName: "Alex",
+    startedAt: now,
+    ignoreOlderThanMs: 15000,
+  });
+
+  // 1. Whitelisted DM accepted
+  const dmVerdict = filter.evaluate({
+    id: "m1",
+    sessionId: "0_2001",
+    senderId: "2001",
+    senderName: "Alice",
+    text: "Hi, can you check the latest build?",
+    timestamp: now + 100,
+  });
+  assert.equal(dmVerdict.accept, true);
+  assert.equal(dmVerdict.reason, "dm_whitelisted");
+  assert.equal(dmVerdict.message.senderName, "Alice");
+
+  // 2. Duplicate ID rejected
+  const dupVerdict = filter.evaluate({
+    id: "m1",
+    sessionId: "0_2001",
+    senderId: "2001",
+    senderName: "Alice",
+    text: "Hi, can you check the latest build?",
+    timestamp: now + 100,
+  });
+  assert.equal(dupVerdict.accept, false);
+  assert.equal(dupVerdict.reason, "duplicate");
+
+  // 3. Stale historical sync message rejected
+  const staleVerdict = filter.evaluate({
+    id: "m_old",
+    sessionId: "0_2001",
+    senderId: "2001",
+    senderName: "Alice",
+    text: "Old message",
+    timestamp: now - 60_000,
+  });
+  assert.equal(staleVerdict.accept, false);
+  assert.equal(staleVerdict.reason, "stale_history");
+
+  // 4. Non-whitelisted session rejected
+  const nonWl = filter.evaluate({
+    id: "m_nonwl",
+    sessionId: "0_9999",
+    senderId: "9999",
+    senderName: "Stranger",
+    text: "Hello",
+    timestamp: now + 200,
+  });
+  assert.equal(nonWl.accept, false);
+  assert.equal(nonWl.reason, "not_in_whitelist");
+
+  // 5. Group without @me rejected
+  const unmentionedGroup = filter.evaluate({
+    id: "m_g1",
+    sessionId: "4_9001",
+    senderId: "2001",
+    senderName: "Alice",
+    text: "Lunch anyone?",
+    timestamp: now + 300,
+  });
+  assert.equal(unmentionedGroup.accept, false);
+  assert.equal(unmentionedGroup.reason, "group_not_mentioned");
+
+  // 6. Group with HTML data-user-id mention accepted and leading @mention stripped
+  const htmlMentionGroup = filter.evaluate({
+    id: "m_g2",
+    sessionId: "4_9001",
+    from: { userId: "2001", displayName: "Alice", username: "alice", type: "USER" },
+    content: { content: '<span class="mention" data-user-id="1001">@Alex</span> please check API latency' },
+    timestamp: now + 400,
+  });
+  assert.equal(htmlMentionGroup.accept, true);
+  assert.equal(htmlMentionGroup.reason, "group_mentioned");
+  assert.equal(htmlMentionGroup.message.cleanText, "please check API latency");
+
+  // 7. Anti-loop: remembered own-sent text fingerprint blocks echo
+  filter.rememberOwnSent("0_2001", "Build is green on main.", { id: "srv_out_1" }, "conv_1");
+  const echoVerdict = filter.evaluate({
+    id: "srv_echo_new",
+    sessionId: "0_2001",
+    senderId: "1001",
+    senderName: "Alex",
+    isSendByMe: true,
+    text: "Build is green on main.",
+    timestamp: now + 500,
+  });
+  assert.equal(echoVerdict.accept, false);
+  assert.equal(echoVerdict.reason, "bridge_reply_echo");
+  assert.equal(echoVerdict.matchedConversationId, "conv_1");
+});
+
+test("MessageFilter generic helpers normalize messages, match PR/MR reviews via PluginHost, and detect bots", async () => {
+  const dataDir = makeTempDir("workbench-mf-");
+  try {
+    const host = createPluginHost({
+      codeDir: REPO_ROOT,
+      dataDir,
+      disableLocalPlugins: true,
+      logger: createSilentLogger(),
+    });
+    await host.loadAll();
+
+    // Normalized message preserves flat text, quotes, mentions, senderUserName
+    const normalized = normalizeIncomingMessage({
+      id: "m100",
+      sessionId: "4_500",
+      from: { userId: "3001", displayName: "Bob", username: "bob_dev", type: "USER" },
+      text: "@Alex please review https://github.com/acme/service/pull/42",
+      timestamp: Date.now(),
+    });
+    assert.equal(normalized.chatType, "group");
+    assert.equal(normalized.senderId, "3001");
+    assert.equal(normalized.senderUserName, "bob_dev");
+    assert.equal(isMentioningMe(normalized, { myDisplayName: "Alex" }), true);
+    assert.equal(
+      stripLeadingSelfMention(normalized.text, { myDisplayName: "Alex" }),
+      "please review https://github.com/acme/service/pull/42",
+    );
+
+    // Code review URL matching works natively and via PluginHost
+    assert.equal(hasStrongReviewReference("https://github.com/acme/service/pull/42", { pluginHost: host }), true);
+    assert.equal(
+      hasStrongReviewReference("https://gitlab.com/org/team/app/-/merge_requests/18", { pluginHost: host }),
+      true,
+    );
+    assert.equal(matchesCodeReviewPatterns(normalized, { pluginHost: host }), true);
+    assert.equal(
+      matchesCodeReviewPatterns({ text: "下午三点开一下需求评审会" }),
+      false,
+    );
+    assert.equal(REVIEW_CONTEXT_FOLLOWUP_CUE_RE.test("帮忙再看下这个"), true);
+
+    // Bot detection and mention matching
+    assert.equal(isBotSender({ senderType: "BOT", senderName: "CI Bot" }), true);
+    assert.equal(isBotSender({ senderType: "USER", senderName: "Review·Agent" }), true);
+    assert.equal(isBotSender({ senderType: "USER", senderName: "Alice" }), false);
+    assert.equal(
+      isMentioningBot(
+        { text: "@HelperBot run check", mentions: [{ targetId: "bot_88", raw: "@HelperBot", isAll: false }] },
+        { botUserId: "bot_88", botName: "HelperBot" },
+      ),
+      true,
+    );
+
+    // Group scope gate: accepts PR review & bug/code Q&A, skips trivial ack & requirement dispatch
+    const reviewScope = matchesGroupMentionScope(normalized, { pluginHost: host });
+    assert.equal(reviewScope.matched, true);
+    assert.equal(reviewScope.kind, "mr_review");
+
+    const bugScope = matchesGroupMentionScope({
+      chatType: "group",
+      text: "登录接口报 500 timeout 异常，帮忙定位下原因？",
+    });
+    assert.equal(bugScope.matched, true);
+    assert.equal(bugScope.kind, "code_query");
+
+    const ackScope = matchesGroupMentionScope({ chatType: "group", text: "收到，谢谢！" });
+    assert.equal(ackScope.matched, false);
+    assert.equal(ackScope.kind, "trivial_ack");
+
+    const dispatchScope = matchesGroupMentionScope({
+      chatType: "group",
+      text: "这个需求派给你负责，本周四前交付并报下人日排期",
+    });
+    assert.equal(dispatchScope.matched, false);
+    assert.equal(dispatchScope.kind, "dispatch");
+
+    assert.equal(shouldFastSkipGroupMentionBeforeTriage({ text: "好的收到" }), true);
+    assert.equal(
+      shouldFastSkipGroupMentionBeforeTriage(normalized, { pluginHost: host }),
+      false,
+    );
+    assert.equal(
+      matchesTopicPatterns({ text: "Redis cache TTL issue" }, compilePatterns(["redis|cache"])),
+      true,
+    );
+
+    // Triage provider fast-skip hook integration
+    const customSkipHost = {
+      getTriageProviders() {
+        return [{ id: "skip-deploy", priority: 100, shouldFastSkip: (m) => m.text.includes("[DEPLOY]") }];
+      },
+    };
+    assert.equal(
+      shouldFastSkipGroupMentionBeforeTriage({ text: "[DEPLOY] PR #42 released" }, { pluginHost: customSkipHost }),
+      true,
+    );
+
+    await host.unloadAll();
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("formatTextForPlainChannel, splitReplyChunks, and buildMentionPayload format text cleanly", () => {
+  const md = [
+    "### Summary",
+    "",
+    "- Checked **snake_case_var** and `inline_code_a*b`",
+    "- See [PR #42](https://github.com/acme/repo/pull/42)",
+    "",
+    "| Key | Value |",
+    "| --- | --- |",
+    "| status | ok |",
+    "",
+    "> Quote line",
+    "",
+    "```js",
+    "const x = a * b;",
+    "```",
+  ].join("\n");
+
+  const plain = formatTextForPlainChannel(md);
+  assert.match(plain, /【Summary】/);
+  assert.match(plain, /• Checked snake_case_var and inline_code_a\*b/);
+  assert.match(plain, /PR #42: https:\/\/github\.com\/acme\/repo\/pull\/42/);
+  assert.match(plain, /Key \| Value/);
+  assert.match(plain, /｜ Quote line/);
+  assert.match(plain, /const x = a \* b;/);
+  assert.doesNotMatch(plain, /```|\*\*|\[PR #42\]/);
+
+  const longText = `${"Paragraph one. ".repeat(40)}\n\n${"Paragraph two. ".repeat(40)}`;
+  const chunks = splitReplyChunks(longText, 700);
+  assert.equal(chunks.length, 2);
+  assert.ok(chunks.every((c) => c.length <= 700));
+
+  const mentioned = buildMentionPayload("please review this PR", [
+    { uid: "2001", name: "Alice" },
+    { userId: "2002", displayName: "Bob" },
+  ]);
+  assert.equal(mentioned.text, "@Alice @Bob please review this PR");
+  assert.equal(mentioned.mentions.length, 2);
+  assert.equal(mentioned.mentions[0].uid, "2001");
+  assert.equal(mentioned.mentions[0].startIndex, 0);
+  assert.equal(mentioned.mentions[1].uid, "2002");
+});
+
+test("AgentRunner routes conversations dynamically, retries failed --resume, and uses PluginHost triage providers", async () => {
+  const dir = makeTempDir("workbench-runner-");
+  try {
+    const stateFile = path.join(dir, "sessions.json");
+    const calls = [];
+    let failFirstResume = true;
+
+    const runner = new AgentRunner({
+      useWarmPool: false,
+      stateFile,
+      account: { myUserId: "1001", myUserName: "owner", myDisplayName: "Alex" },
+      conversationRouting: { mode: "auto", fastHeuristic: true, routerModel: "gemini-2.5-flash" },
+      logger: createSilentLogger(),
+      async execAgy(args) {
+        calls.push(args);
+        const prompt = args[args.indexOf("-p") + 1] || "";
+        const resumeIdx = args.indexOf("--resume");
+        if (resumeIdx >= 0 && failFirstResume) {
+          failFirstResume = false;
+          return { code: 1, stdout: JSON.stringify({ status: "ERROR", error: "expired conversation" }), stderr: "" };
+        }
+        if (args.includes("--json-schema")) {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              status: "SUCCESS",
+              conversation_id: "router_1",
+              response: JSON.stringify({ action: "reuse", conversationId: "conv_1", reason: "same topic" }),
+            }),
+            stderr: "",
+          };
+        }
+        const convId = resumeIdx >= 0 ? args[resumeIdx + 1] : `conv_${calls.length}`;
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            status: "SUCCESS",
+            conversation_id: convId,
+            response: `Reply for: ${prompt.slice(-40)}`,
+          }),
+          stderr: "",
+        };
+      },
+    });
+
+    // 1. First turn opens new conversation
+    const r1 = await runner.handleMessage({
+      sessionId: "0_2001",
+      chatType: "dm",
+      senderName: "Alice",
+      msgId: "in_1",
+      allIds: ["in_1"],
+      text: "Explain OAuth token refresh flow",
+      cleanText: "Explain OAuth token refresh flow",
+      quotes: [],
+    });
+    assert.equal(r1.decision.action, "new");
+    assert.ok(r1.conversationId);
+
+    // 2. Quoted follow-up triggers L1 quote match, fails first --resume, and retries cleanly as fresh conversation
+    const r2 = await runner.handleMessage({
+      sessionId: "0_2001",
+      chatType: "dm",
+      senderName: "Alice",
+      msgId: "in_2",
+      allIds: ["in_2"],
+      text: "What about retry backoff?",
+      cleanText: "What about retry backoff?",
+      quotes: [{ ids: ["in_1"], fromId: "2001", fromName: "Alice", text: "Explain OAuth token refresh flow" }],
+    });
+    assert.match(r2.decision.reason, /resume_retry_new/);
+
+    // 3. Explicit /reset clears session without invoking provider
+    const rReset = await runner.handleMessage({
+      sessionId: "0_2001",
+      chatType: "dm",
+      senderName: "Alice",
+      msgId: "in_3",
+      allIds: ["in_3"],
+      text: "/reset",
+      cleanText: "/reset",
+      quotes: [],
+    });
+    assert.equal(rReset.decision.resetOnly, true);
+    assert.match(rReset.replyText, /已重置/);
+
+    // 4. fastHeuristicRoute 0ms decisions
+    const now = Date.now();
+    const candidates = [
+      {
+        conversationId: "c_oauth",
+        topicSummary: "OAuth refresh race",
+        lastActiveAt: now - 30_000,
+        recentTurns: [{ role: "user", sender: "Alice", text: "Check OAuth refresh mutex" }],
+      },
+    ];
+    assert.equal(
+      fastHeuristicRoute({ senderName: "Alice", cleanText: "继续讲下它的锁机制" }, candidates, { now })?.action,
+      "reuse",
+    );
+    assert.equal(
+      fastHeuristicRoute({ senderName: "Alice", cleanText: "推荐一道简单家常晚餐菜谱" }, candidates, { now })?.action,
+      "new",
+    );
+
+    // 5. Neutral triage prompts use configured owner displayName ("Alex") & respect plugin triage providers
+    const neutralPinnedPrompt = buildPinnedGroupTriagePrompt(
+      { chatType: "group", sessionId: "4_1", senderName: "Bob", text: "Review PR #42" },
+      { mrOnly: true, owner: { myDisplayName: "Alex" } },
+    );
+    assert.match(neutralPinnedPrompt, /Alex/);
+
+    const neutralBotPrompt = buildBotMessageTriagePrompt(
+      { chatType: "group", sessionId: "4_1", senderName: "CI Bot", text: "PR #42 needs review" },
+      { owner: { myDisplayName: "Alex", myUserName: "owner" } },
+    );
+    assert.match(neutralBotPrompt, /Alex/);
+
+    const mockPluginHost = {
+      getTriageProviders() {
+        return [
+          {
+            id: "mock-triage",
+            priority: 100,
+            shouldFastSkip: (m) => String(m.text || "").includes("[DEPLOY]"),
+            buildTriagePrompt: () => "PLUGIN_TRIAGE_PROMPT_V1",
+            classifyDispatcherMessage: () => ({
+              kind: "approved",
+              mrId: "42",
+              repoId: "7",
+              repoName: "demo-app",
+              assignedReviewerName: "",
+              authorName: "Alex",
+              reason: "plugin approved",
+            }),
+          },
+        ];
+      },
+    };
+    runner.setPluginHost(mockPluginHost);
+    assert.equal(
+      buildMrGroupTriagePrompt({ text: "test" }, { pluginHost: mockPluginHost }),
+      "PLUGIN_TRIAGE_PROMPT_V1",
+    );
+    const skipped = await runner.classifyMrGroupMessage({ text: "[DEPLOY] release v2" });
+    assert.equal(skipped.model, "plugin-fast-skip");
+    const deterministic = runner.classifyDispatcherMessage({ text: "PR #42 approved" });
+    assert.equal(deterministic.kind, "approved");
+
+    // 6. Escalation extraction strips block cleanly
+    const esc = extractAutoReplyEscalation(
+      '收到，我转后台排查。\n```escalate-collab\n{"title":"排查超时","prompt":"详细排查链路","autoReplyOnComplete":true}\n```',
+    );
+    assert.equal(esc.cleanText, "收到，我转后台排查。");
+    assert.equal(esc.escalation.title, "排查超时");
+    assert.equal(esc.escalation.autoReplyOnComplete, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AgentBridge runs in pure local mode and dynamically mounts PluginHost channels (channel-webhook)", async () => {
+  const dataDir = makeTempDir("workbench-local-bridge-");
+  try {
+    const logger = createSilentLogger();
+    const host = createPluginHost({
+      codeDir: REPO_ROOT,
+      dataDir,
+      disableLocalPlugins: true,
+      logger,
+    });
+    await host.loadAll();
+
+    // 1. Pure local mode (0 enabled channels)
+    const localBridge = new AgentBridge(
+      {
+        stateFile: path.join(dataDir, "sessions-local.json"),
+        auditLogPath: path.join(dataDir, "audit-local.jsonl"),
+        dryRun: true,
+        agent: { useWarmPool: false },
+      },
+      { pluginHost: host, logger },
+    );
+    await localBridge.start();
+    const localStatus = localBridge.getStatus();
+    assert.equal(localStatus.running, true);
+    assert.equal(localStatus.localOnly, true);
+    assert.deepEqual(localStatus.activeChannels, []);
+    localBridge.pause();
+    assert.equal(localBridge.isPaused(), true);
+    localBridge.resume();
+    assert.equal(localBridge.isPaused(), false);
+    await localBridge.stop();
+
+    // 2. Enable built-in webhookChannel -> AgentBridge dynamically mounts & starts it
+    const webhookBridge = new AgentBridge(
+      {
+        stateFile: path.join(dataDir, "sessions-wh.json"),
+        auditLogPath: path.join(dataDir, "audit-wh.jsonl"),
+        dryRun: true,
+        webhookChannel: { enabled: true },
+        agent: { useWarmPool: false },
+      },
+      { pluginHost: host, logger },
+    );
+    await webhookBridge.start();
+    assert.ok(webhookBridge.getChannel("webhook"));
+    assert.ok(webhookBridge.getChannelByConfigKey("webhookChannel"));
+    assert.ok(webhookBridge.getPrimaryChannel());
+    assert.equal(webhookBridge.getChannelStatus("webhook").running, true);
+    assert.equal(webhookBridge.getChannelsMap().has("webhook"), true);
+
+    // Hot-reload disables channel cleanly
+    await webhookBridge.reloadConfig({
+      ...webhookBridge.config,
+      webhookChannel: { enabled: false },
+    });
+    assert.equal(webhookBridge.getChannelStatus("webhook").running, false);
+
+    await webhookBridge.stop();
+    await host.unloadAll();
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("AgentBridge handles end-to-end channel flow, human cooldown + /agent delegation, codeReviewGateway, error workLog, and audit compaction", async () => {
+  const dir = makeTempDir("workbench-e2e-bridge-");
+  try {
+    const mockChannel = createMockSessionChannel("mock-chat");
+    const now = Date.now();
+    let shouldFailNext = false;
+    const gatewayEvents = [];
+
+    const mockRunner = new AgentRunner({
+      useWarmPool: false,
+      stateFile: path.join(dir, "sessions.json"),
+      logger: createSilentLogger(),
+      async execAgy(args) {
+        const prompt = args[args.indexOf("-p") + 1] || "";
+        if (shouldFailNext) {
+          const err = new Error("simulated provider error");
+          err.timedOut = true;
+          err.workLog = [{ kind: "tool", toolName: "run_command", state: "error" }];
+          throw err;
+        }
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            status: "SUCCESS",
+            conversation_id: "conv_e2e_1",
+            response: `**Handled**: ${prompt.slice(-24).replace(/\n/g, " ")}`,
+          }),
+          stderr: "",
+        };
+      },
+    });
+
+    const bridge = new AgentBridge(
+      {
+        allowedSessions: ["0_2001", "4_9001"],
+        allowAllSessions: false,
+        groupOnlyMrReview: false,
+        dryRun: false,
+        auditLogPath: path.join(dir, "audit.jsonl"),
+        maxAuditEntries: 50,
+        agent: { useWarmPool: false, processTimeoutMs: 0, idleTimeoutMs: 45_000 },
+        humanMessageGuard: { enabled: true, dmCooldownMinutes: 15, groupCooldownMinutes: 5 },
+      },
+      {
+        channels: { "mock-chat": mockChannel },
+        agentRunner: mockRunner,
+        logger: createSilentLogger(),
+      },
+    );
+
+    bridge.setCodeReviewGateway({
+      async handleChannelMessage(msg) {
+        if (String(msg.text || "").includes("[REVIEW_GATEWAY]")) {
+          gatewayEvents.push(msg);
+          return { consumed: true, taskId: "gw_task_1", kind: "review_feedback" };
+        }
+        return { consumed: false };
+      },
+    });
+    bridge.setCollabChatManager({ id: "mock-collab" });
+
+    await bridge.start();
+    assert.equal(bridge.getStatus().connected, true);
+
+    // 1. CodeReviewGateway intercepts review callback before filter
+    const gwRes = await bridge.handleChannelMessage("mock-chat", {
+      id: "gw_1",
+      sessionId: "4_9001",
+      senderId: "9009",
+      senderName: "ReviewerBot",
+      text: "[REVIEW_GATEWAY] PR #42 approved",
+      timestamp: now + 100,
+    });
+    assert.equal(gwRes.handled, true);
+    assert.equal(gwRes.mrReviewTaskId, "gw_task_1");
+    assert.equal(gatewayEvents.length, 1);
+
+    // 2. Normal DM triggers Agent and sends plain-formatted reply via channel
+    const dmRes = await bridge.handleChannelMessage("mock-chat", {
+      id: "dm_1",
+      sessionId: "0_2001",
+      senderId: "2001",
+      senderName: "Alice",
+      text: "Check service status",
+      timestamp: now + 200,
+    });
+    assert.equal(dmRes.handled, true);
+    assert.equal(mockChannel.sent.length, 1);
+    assert.doesNotMatch(mockChannel.sent[0].text, /\*\*/);
+
+    // 3. Owner speaks manually -> activates human cooldown; peer reply is skipped
+    await bridge.handleChannelMessage("mock-chat", {
+      id: "own_human_1",
+      sessionId: "0_2001",
+      senderId: "1001",
+      senderName: "Alex",
+      isSendByMe: true,
+      text: "I am taking over manually now",
+      timestamp: now + 300,
+    });
+    const blockedRes = await bridge.handleChannelMessage("mock-chat", {
+      id: "dm_2",
+      sessionId: "0_2001",
+      senderId: "2001",
+      senderName: "Alice",
+      text: "Got it, thanks!",
+      timestamp: now + 400,
+    });
+    assert.equal(blockedRes.handled, false);
+    assert.equal(blockedRes.reason, "human_active_in_session");
+
+    // 4. Owner explicitly delegates a quoted peer message via `/agent` -> immediately triggers reply quoting peer msg
+    const delegatedRes = await bridge.handleChannelMessage("mock-chat", {
+      id: "own_del_1",
+      sessionId: "0_2001",
+      senderId: "1001",
+      senderName: "Alex",
+      isSendByMe: true,
+      text: "/agent please summarize logs",
+      quotes: [{ ids: ["dm_2"], fromId: "2001", fromName: "Alice", text: "Got it, thanks!" }],
+      timestamp: now + 500,
+    });
+    assert.equal(delegatedRes.handled, true);
+    assert.equal(mockChannel.replied.length, 1);
+    assert.equal(mockChannel.replied[0].refMsgId, "dm_2");
+
+    // 5. Agent error preserves err.workLog on audit entry
+    shouldFailNext = true;
+    const errRes = await bridge.handleChannelMessage("mock-chat", {
+      id: "dm_err_1",
+      sessionId: "0_2001",
+      senderId: "2001",
+      senderName: "Alice",
+      text: "Trigger simulated failure",
+      quotes: [{ ids: [mockChannel.sent[0].msgId], fromId: "1001", fromName: "Alex", text: "prev" }],
+      timestamp: now + 600,
+    });
+    shouldFailNext = false;
+    assert.equal(errRes.handled, false);
+    const errAudit = bridge.getAuditEntryById(errRes.auditId);
+    assert.equal(errAudit.status, "error");
+    assert.equal(errAudit.workLog?.[0]?.toolName, "run_command");
+
+    // 6. Direct send & audit persistence reload consistency
+    const directRes = await bridge.sendDirectMessage("4_9001", "**Status** update", {
+      mentions: [{ uid: "2001", name: "Alice" }],
+    });
+    assert.equal(directRes.ok, true);
+    assert.equal(directRes.sentText, "@Alice Status update");
+
+    const reloaded = new AgentBridge(
+      {
+        auditLogPath: path.join(dir, "audit.jsonl"),
+        agent: { useWarmPool: false, processTimeoutMs: 0, idleTimeoutMs: 45_000 },
+      },
+      { logger: createSilentLogger() },
+    );
+    assert.ok(reloaded.getAuditEntries().length >= 3);
+    assert.equal(reloaded.agentRunner.processTimeoutMs, 0);
+    assert.equal(reloaded.agentRunner.idleTimeoutMs, 45_000);
+
+    // Reload config preserves processTimeoutMs=0
+    await reloaded.reloadConfig({
+      ...reloaded.config,
+      agent: { useWarmPool: false, processTimeoutMs: 0, idleTimeoutMs: 30_000 },
+    });
+    assert.equal(reloaded.agentRunner.processTimeoutMs, 0);
+    assert.equal(reloaded.agentRunner.idleTimeoutMs, 30_000);
+
+    // ConversationStateStore O(1) index consistency across mutations
+    const store = new ConversationStateStore(path.join(dir, "idx.json"));
+    store.recordTurn({
+      sessionId: "s1",
+      conversationId: "c1",
+      senderName: "Alice",
+      userText: "hello",
+      assistantText: "hi",
+      incomingMsgIds: ["in1"],
+      outgoingMsgIds: ["out1"],
+    });
+    assert.equal(store.findByQuotedMsgIds("s1", ["out1"])?.conversationId, "c1");
+    store.removeConversation("s1", "c1");
+    assert.equal(store.findByQuotedMsgIds("s1", ["out1"]), null);
+
+    await bridge.stop();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

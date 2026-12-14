@@ -1,0 +1,2654 @@
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
+import { normalizePlanSteps } from "./member-progress.mjs";
+import { isExistingDir } from "./workspace-store.mjs";
+import {
+  classifyAskQuestionToolOutcome,
+  extractAskUserQuestionFromTool,
+  isAskUserQuestionToolName,
+  summarizeAskUserQuestion,
+} from "./ask-user-question.mjs";
+
+export { extractAskUserQuestionFromTool, isAskUserQuestionToolName };
+
+export function buildAgySpawnError(agyBin, cwd, err, { action = "spawn" } = {}) {
+  const code = err?.code || "";
+  const rawCwd = String(cwd || "").trim();
+  const isMissingCwd = code === "ENOENT" && (!rawCwd || !isExistingDir(rawCwd));
+  const msg = isMissingCwd
+    ? `Failed to ${action} ${agyBin}: working directory does not exist (工作目录不存在: ${rawCwd || "<empty>"})`
+    : `Failed to ${action} ${agyBin}: ${err?.message || String(err)}`;
+  const wrapped = new Error(msg);
+  wrapped.spawnError = true;
+  wrapped.causeCode = code;
+  if (isMissingCwd) {
+    wrapped.missingCwd = true;
+    wrapped.cwd = rawCwd;
+  }
+  return wrapped;
+}
+
+const DEFAULT_BRAIN_DIRS = [
+  path.join(os.homedir(), ".gemini", "antigravity-cli", "brain"),
+  path.join(os.homedir(), ".gemini", "antigravity", "brain"),
+];
+
+const MAX_WORKLOG_ENTRIES = 48;
+const MAX_OUTPUT_PREVIEW = 3500;
+const MAX_FULL_OUTPUT = 16000;
+const MAX_PARAMS_PREVIEW = 1000;
+const MAX_DIFF_LINES = 72;
+
+function cleanRawPath(rawPath) {
+  const val = unquoteArg(rawPath);
+  if (typeof val !== "string") return "";
+  return val.trim().replace(/^["']|["']$/g, "");
+}
+
+function clipFullOutput(text, maxLen = MAX_FULL_OUTPUT) {
+  const trimmed = String(text ?? "").trim();
+  if (trimmed.length <= maxLen) return trimmed;
+  const marker = "\n...[output truncated]...\n";
+  const budget = maxLen - marker.length;
+  const headLen = Math.floor(budget * 0.45);
+  const tailLen = budget - headLen;
+  return `${trimmed.slice(0, headLen)}${marker}${trimmed.slice(trimmed.length - tailLen)}`;
+}
+
+function shortFilePath(rawPath) {
+  const p = String(rawPath || "").trim().replace(/^["']|["']$/g, "");
+  if (!p) return "";
+  const parts = p.split("/").filter(Boolean);
+  if (parts.length <= 3) return p;
+  return parts.slice(-3).join("/");
+}
+
+function unquoteArg(val) {
+  if (val == null) return "";
+  if (typeof val !== "string") return val;
+  const trimmed = val.trim();
+  if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return trimmed.slice(1, -1);
+    }
+  }
+  return val;
+}
+
+function computeSimpleDiff(oldText, newText, maxLines = MAX_DIFF_LINES) {
+  const oldLines = String(oldText ?? "").replace(/\r\n/g, "\n").split("\n");
+  const newLines = String(newText ?? "").replace(/\r\n/g, "\n").split("\n");
+  // Trim common prefix/suffix for crisp diff display
+  let prefix = 0;
+  while (prefix < oldLines.length && prefix < newLines.length && oldLines[prefix] === newLines[prefix]) {
+    prefix++;
+  }
+  let suffix = 0;
+  while (
+    suffix < oldLines.length - prefix &&
+    suffix < newLines.length - prefix &&
+    oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]
+  ) {
+    suffix++;
+  }
+  const removed = oldLines.slice(prefix, oldLines.length - suffix);
+  const added = newLines.slice(prefix, newLines.length - suffix);
+  const ctxBefore = oldLines.slice(Math.max(0, prefix - 1), prefix);
+  const ctxAfter = oldLines.slice(oldLines.length - suffix, Math.min(oldLines.length, oldLines.length - suffix + 1));
+
+  const lines = [];
+  for (const l of ctxBefore) lines.push({ type: "ctx", text: `  ${l}` });
+  for (const l of removed) lines.push({ type: "del", text: `- ${l}` });
+  for (const l of added) lines.push({ type: "add", text: `+ ${l}` });
+  for (const l of ctxAfter) lines.push({ type: "ctx", text: `  ${l}` });
+
+  return {
+    added: added.length,
+    removed: removed.length,
+    lines: lines.slice(0, maxLines),
+  };
+}
+
+const PLAN_STEPS_TOOL_NAMES = new Set([
+  "update_steps",
+  "todo_write",
+  "todowrite",
+  "update_plan",
+  "updateplan",
+]);
+
+export function isPlanStepsToolName(toolName) {
+  const raw = String(toolName || "").trim().toLowerCase();
+  if (!raw) return false;
+  const colonIdx = raw.lastIndexOf(":");
+  const base = colonIdx >= 0 ? raw.slice(colonIdx + 1) : raw;
+  return PLAN_STEPS_TOOL_NAMES.has(base);
+}
+
+export function extractPlanStepsFromTool(toolName, parameters = {}) {
+  if (!isPlanStepsToolName(toolName)) return null;
+  const params = parameters && typeof parameters === "object" ? parameters : {};
+  const rawSteps =
+    params.steps ??
+    params.todos ??
+    params.plan ??
+    params.items ??
+    params.tasks ??
+    null;
+  if (rawSteps == null) return null;
+  const candidate = typeof rawSteps === "string" ? unquoteArg(rawSteps) : rawSteps;
+  const normalized = normalizePlanSteps(candidate);
+  return normalized.length > 0 ? normalized : null;
+}
+
+export function upsertCapturedAskUserQuestion(
+  list,
+  { stepIndex = 0, toolName = "ask_question", parameters = {}, output = "", state = "" } = {},
+) {
+  if (!Array.isArray(list) || !isAskUserQuestionToolName(toolName)) return null;
+  const parsedPayload = extractAskUserQuestionFromTool(toolName, parameters);
+  const idx = Number(stepIndex) || 0;
+  const outStr = String(output ?? "");
+  const st = String(state || "").trim();
+  const outcome = classifyAskQuestionToolOutcome({ state: st, output: outStr });
+
+  let existing = null;
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i] && list[i].stepIndex === idx) {
+      existing = list[i];
+      break;
+    }
+  }
+
+  if (existing) {
+    if (parsedPayload) existing.payload = parsedPayload;
+    if (toolName) existing.toolName = String(toolName);
+    if (st) existing.state = st;
+    if (
+      outStr ||
+      st === "DONE" ||
+      st === "ERROR" ||
+      st === "FAILED" ||
+      st === "CANCELLED" ||
+      st === "CANCELED"
+    ) {
+      existing.output = outStr.slice(0, 1200);
+      existing.rejected = outcome.rejected;
+      existing.answered = outcome.answered;
+      existing.rejectReason = outcome.reason;
+    }
+    return existing;
+  }
+
+  if (!parsedPayload) return null;
+  const record = {
+    stepIndex: idx,
+    toolName: String(toolName),
+    state: st,
+    output: outStr.slice(0, 1200),
+    rejected: outcome.rejected,
+    answered: outcome.answered,
+    rejectReason: outcome.reason,
+    payload: parsedPayload,
+  };
+  list.push(record);
+  return record;
+}
+
+export function finalizePendingAskUserQuestions(list) {
+  if (!Array.isArray(list) || list.length === 0) return [];
+  const out = [];
+  for (const item of list) {
+    if (!item || !item.payload || item.answered === true) continue;
+    out.push({
+      stepIndex: item.stepIndex,
+      toolName: item.toolName,
+      state: item.state,
+      output: item.output,
+      rejected: Boolean(item.rejected),
+      answered: false,
+      rejectReason: item.rejectReason || "",
+      payload: structuredClone(item.payload),
+    });
+  }
+  return out;
+}
+
+export function buildToolWorkLogEntry({
+  stepIndex = 0,
+  toolName = "tool",
+  parameters = {},
+  output = "",
+  durationSeconds = 0,
+  state = "DONE",
+} = {}) {
+  const name = String(toolName || "tool");
+  const params = parameters && typeof parameters === "object" ? parameters : {};
+  const outStr = String(output ?? "");
+  const isRunning = state === "ACTIVE" || state === "RUNNING";
+
+  let verb = "Called";
+  let target = name;
+  let exitCode = null;
+  let diffStats = null;
+  let diffLines = null;
+  const rawPath = cleanRawPath(params.Path || params.AbsolutePath || params.TargetFile || params.DirectoryPath || "");
+  const rawCommand = name === "run_command" ? String(unquoteArg(params.CommandLine) || "").trim() : "";
+
+  if (name === "run_command") {
+    verb = isRunning ? "Running" : "Ran";
+    target = String(unquoteArg(params.CommandLine) || params.toolSummary || "command")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 140);
+    const codeMatch = outStr.match(/Command exited with code (\d+)/);
+    if (codeMatch) exitCode = Number(codeMatch[1]);
+  } else if (name === "read_file" || name === "view_file") {
+    verb = "Read";
+    const p = shortFilePath(unquoteArg(params.Path || params.AbsolutePath || params.TargetFile));
+    const start = params.StartLine ?? params.start_line;
+    const end = params.EndLine ?? params.end_line;
+    const range = start || end ? ` (L${start || 1}-${end || ""})` : "";
+    target = `${p || "file"}${range}`;
+  } else if (
+    name === "edit_file" ||
+    name === "replace_file_content" ||
+    name === "multi_replace_file_content" ||
+    name === "write_file" ||
+    name === "write_to_file"
+  ) {
+    verb = name.startsWith("write") ? "Wrote" : "Edited";
+    target = shortFilePath(unquoteArg(params.Path || params.TargetFile || params.AbsolutePath)) || name;
+
+    if (name === "edit_file" || name === "replace_file_content") {
+      const oldT = unquoteArg(params.Target ?? params.TargetContent ?? "");
+      const newT = unquoteArg(params.Replacement ?? params.ReplacementContent ?? "");
+      let editsList = Array.isArray(params.Edits) ? params.Edits : null;
+      if (!editsList && typeof params.Edits === "string" && params.Edits.trim().startsWith("[")) {
+        try {
+          const parsed = JSON.parse(params.Edits);
+          if (Array.isArray(parsed)) editsList = parsed;
+        } catch {
+          // Truncated JSON string in compact transcript — fallback to output (+N/-M) below
+        }
+      }
+      if (oldT || newT) {
+        const d = computeSimpleDiff(oldT, newT);
+        diffStats = { added: d.added, removed: d.removed };
+        diffLines = d.lines;
+      } else if (Array.isArray(editsList)) {
+        let added = 0;
+        let removed = 0;
+        const lines = [];
+        for (const e of editsList.slice(0, 6)) {
+          const d = computeSimpleDiff(e.Target || "", e.Replacement || "", 24);
+          added += d.added;
+          removed += d.removed;
+          if (lines.length < MAX_DIFF_LINES) {
+            lines.push({ type: "hunk", text: "@@ edit @@" }, ...d.lines);
+          }
+        }
+        diffStats = { added, removed };
+        diffLines = lines.slice(0, MAX_DIFF_LINES);
+      }
+    } else if (name === "write_file" || name === "write_to_file") {
+      const content = String(unquoteArg(params.Content ?? params.CodeContent ?? ""));
+      if (content) {
+        const lineList = content.replace(/\r\n/g, "\n").split("\n");
+        diffStats = { added: lineList.length, removed: 0 };
+        diffLines = lineList.slice(0, 36).map((l) => ({ type: "add", text: `+ ${l}` }));
+      }
+    }
+    if (!diffStats && outStr) {
+      const statMatch = outStr.match(/\(\+(\d+)\/-(\d+)\s+lines?\)/i);
+      if (statMatch) {
+        diffStats = { added: Number(statMatch[1]), removed: Number(statMatch[2]) };
+      }
+    }
+  } else if (name === "grep_search" || name === "find_by_name" || name === "search_web") {
+    verb = "Searched";
+    const q = String(unquoteArg(params.Query || params.Pattern || params.query || "")).slice(0, 90);
+    const dir = shortFilePath(unquoteArg(params.SearchPath || params.SearchDirectory || ""));
+    target = dir ? `${q} in ${dir}` : q || name;
+  } else if (name === "list_dir") {
+    verb = "Listed";
+    target = shortFilePath(unquoteArg(params.DirectoryPath || params.Path || ".")) || ".";
+  } else if (name === "call_mcp_tool") {
+    verb = "MCP";
+    target = `${unquoteArg(params.ServerName) || ""}/${unquoteArg(params.ToolName) || ""}`.replace(/^\/|\/$/g, "") || name;
+  } else if (isPlanStepsToolName(name)) {
+    const parsedSteps = extractPlanStepsFromTool(name, params);
+    verb = "Plan";
+    if (parsedSteps && parsedSteps.length > 0) {
+      const doneCnt = parsedSteps.filter((s) => s.status === "done" || s.status === "skipped").length;
+      const activeStep = parsedSteps.find((s) => s.status === "active");
+      target = activeStep
+        ? `${activeStep.title} (${doneCnt}/${parsedSteps.length})`
+        : `步骤清单 (${doneCnt}/${parsedSteps.length})`;
+    } else {
+      target = name;
+    }
+  } else if (isAskUserQuestionToolName(name)) {
+    const parsedAsk = extractAskUserQuestionFromTool(name, params);
+    verb = "Ask";
+    target = parsedAsk ? summarizeAskUserQuestion(parsedAsk) : "向用户询问";
+  } else {
+    verb = "Called";
+    target = name;
+  }
+
+  let paramsPreview = "";
+  try {
+    const cleanParams = {};
+    for (const [k, v] of Object.entries(params)) {
+      if (k === "Content" || k === "CodeContent" || k === "Target" || k === "Replacement" || k === "Edits") continue;
+      cleanParams[k] = typeof v === "string" ? unquoteArg(v).slice(0, 240) : v;
+    }
+    if (Object.keys(cleanParams).length > 0) {
+      paramsPreview = JSON.stringify(cleanParams, null, 2).slice(0, MAX_PARAMS_PREVIEW);
+    }
+  } catch {
+    // Ignore stringify error
+  }
+
+  const outputPreview = outStr.trim().slice(0, MAX_OUTPUT_PREVIEW);
+  const fullOutput = name === "run_command" ? clipFullOutput(outStr, MAX_FULL_OUTPUT) : "";
+  let computedDurationMs = durationSeconds ? Math.round(Number(durationSeconds) * 1000) : 0;
+  if (!computedDurationMs && outStr) {
+    const createdM = outStr.match(/^Created At:\s*(.+)$/m);
+    const completedM = outStr.match(/^Completed At:\s*(.+)$/m);
+    if (createdM && completedM) {
+      const t0 = Date.parse(createdM[1].trim());
+      const t1 = Date.parse(completedM[1].trim());
+      if (Number.isFinite(t0) && Number.isFinite(t1) && t1 >= t0) {
+        computedDurationMs = t1 - t0;
+      }
+    }
+  }
+  const failed =
+    !isRunning &&
+    ((exitCode !== null && exitCode !== 0) ||
+      /^Encountered error/i.test(outputPreview) ||
+      state === "ERROR" ||
+      state === "FAILED");
+
+  return {
+    id: `tool_${stepIndex}_${name}`,
+    kind: "tool",
+    stepIndex: Number(stepIndex) || 0,
+    state: isRunning ? "running" : failed ? "error" : "done",
+    toolName: name,
+    verb,
+    target,
+    rawPath,
+    rawCommand,
+    durationMs: computedDurationMs,
+    exitCode,
+    diffStats,
+    diffLines,
+    paramsPreview,
+    outputPreview,
+    fullOutput,
+  };
+}
+
+export function summarizeWorkLogDiffStats(workLog = []) {
+  let added = 0;
+  let removed = 0;
+  for (const item of workLog || []) {
+    if (item?.diffStats) {
+      added += Number(item.diffStats.added || 0);
+      removed += Number(item.diffStats.removed || 0);
+    }
+  }
+  return added > 0 || removed > 0 ? { added, removed } : null;
+}
+
+const MAX_TRANSCRIPT_PATH_CACHE = 256;
+const _transcriptPathCache = new Map();
+
+const MAX_WORKLOG_CACHE = 64;
+const _worklogTranscriptCache = new Map();
+const _thinkingReaderCache = new Map();
+const _usageReaderCache = new Map();
+const _finalResponseRowCache = new Map();
+
+const DEFAULT_CONTEXT_WINDOW_MAX = 200_000;
+const GEMINI_CONTEXT_WINDOW_MAX = 1_000_000;
+const CLAUDE_CONTEXT_WINDOW_MAX = 200_000;
+const GPT_CONTEXT_WINDOW_MAX = 272_000;
+
+function toNonNegInt(val) {
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+}
+
+function toNonNegMs(msVal, secVal) {
+  const ms = Number(msVal);
+  if (Number.isFinite(ms) && ms > 0) return Math.round(ms);
+  const sec = Number(secVal);
+  if (Number.isFinite(sec) && sec > 0) return Math.round(sec * 1000);
+  return 0;
+}
+
+/**
+ * Resolve reasonable default context window limit (in tokens) by model name.
+ * Gemini -> 1_000_000, Claude -> 200_000, GPT/o1/o3/o4/Codex -> 272_000, unknown -> 200_000.
+ */
+export function resolveContextWindowMax(modelName) {
+  const raw = String(modelName || "").trim().toLowerCase();
+  if (!raw) return DEFAULT_CONTEXT_WINDOW_MAX;
+  if (raw.includes("gemini") || raw.includes("orchestrator")) {
+    return GEMINI_CONTEXT_WINDOW_MAX;
+  }
+  if (raw.includes("claude") || /^(?:opus|sonnet|haiku)\b/.test(raw)) {
+    if (/(?:^|[-_[\s])1m(?:$|[-_\]\s])/.test(raw)) return 1_000_000;
+    return CLAUDE_CONTEXT_WINDOW_MAX;
+  }
+  if (
+    raw.includes("gpt") ||
+    raw.includes("codex") ||
+    /^o[134](?:$|[-_.])/.test(raw)
+  ) {
+    return GPT_CONTEXT_WINDOW_MAX;
+  }
+  return DEFAULT_CONTEXT_WINDOW_MAX;
+}
+
+function extractRawUsageSlice(obj) {
+  if (!obj || typeof obj !== "object") return null;
+  const nested =
+    (obj.usage && typeof obj.usage === "object" && obj.usage) ||
+    (obj.token_usage && typeof obj.token_usage === "object" && obj.token_usage) ||
+    (obj.tokenUsage && typeof obj.tokenUsage === "object" && obj.tokenUsage) ||
+    (obj.stats && typeof obj.stats === "object" && obj.stats) ||
+    null;
+  const src = nested ? { ...obj, ...nested } : obj;
+
+  const inputTokens = toNonNegInt(
+    src.input_tokens ?? src.inputTokens ?? src.prompt_tokens ?? src.promptTokens ?? src.promptTokenCount,
+  );
+  const outputTokens = toNonNegInt(
+    src.output_tokens ??
+      src.outputTokens ??
+      src.completion_tokens ??
+      src.completionTokens ??
+      src.candidatesTokenCount,
+  );
+
+  // Separate additive cache tokens (Anthropic / agy transcript convention) vs subset cached tokens (OpenAI/generic)
+  const cacheRead = toNonNegInt(
+    src.cache_read_tokens ??
+      src.cacheReadTokens ??
+      src.cache_read_input_tokens ??
+      src.cacheReadInputTokens,
+  );
+  const cacheCreation = toNonNegInt(
+    src.cache_creation_tokens ??
+      src.cacheCreationTokens ??
+      src.cache_creation_input_tokens ??
+      src.cacheCreationInputTokens,
+  );
+  const genericCached = toNonNegInt(
+    src.cached_tokens ??
+      src.cachedTokens ??
+      src.cached_input_tokens ??
+      src.cachedInputTokens ??
+      src.cachedContentTokenCount ??
+      src.prompt_tokens_details?.cached_tokens ??
+      src.input_tokens_details?.cached_tokens,
+  );
+
+  const hasSeparateCacheFields = cacheRead > 0 || cacheCreation > 0;
+  const cachedTokens = hasSeparateCacheFields ? cacheRead + cacheCreation : genericCached;
+
+  const thinkingTokens = toNonNegInt(
+    src.thinking_tokens ??
+      src.thinkingTokens ??
+      src.reasoning_tokens ??
+      src.reasoningTokens ??
+      src.thoughtsTokenCount ??
+      src.output_tokens_details?.reasoning_tokens ??
+      src.completion_tokens_details?.reasoning_tokens,
+  );
+
+  const explicitTotal = toNonNegInt(
+    src.total_tokens ?? src.totalTokens ?? src.totalTokenCount,
+  );
+  const durationMs = toNonNegMs(
+    src.duration_ms ?? src.durationMs ?? obj.duration_ms ?? obj.durationMs,
+    src.duration_seconds ?? src.durationSeconds ?? obj.duration_seconds ?? obj.durationSeconds,
+  );
+  const explicitWindowMax = toNonNegInt(
+    src.context_window_max ??
+      src.contextWindowMax ??
+      src.context_window ??
+      src.contextWindow ??
+      obj.context_window_max ??
+      obj.contextWindowMax,
+  );
+  const model = String(src.model || obj.model || "").trim();
+
+  const hasAnyToken =
+    inputTokens > 0 ||
+    outputTokens > 0 ||
+    cachedTokens > 0 ||
+    thinkingTokens > 0 ||
+    explicitTotal > 0;
+
+  // Determine effective prompt input tokens for total/context calculations without double-counting
+  const additiveCache = hasSeparateCacheFields
+    ? cacheRead + cacheCreation
+    : genericCached > inputTokens
+      ? genericCached
+      : 0;
+  const promptInput = inputTokens + additiveCache;
+  const computedTotal = explicitTotal > 0 ? explicitTotal : promptInput + outputTokens + thinkingTokens;
+  const contextTokens = promptInput + outputTokens;
+
+  return {
+    hasAnyToken,
+    inputTokens,
+    outputTokens,
+    cachedTokens,
+    thinkingTokens,
+    totalTokens: computedTotal,
+    contextTokens: contextTokens > 0 ? contextTokens : computedTotal,
+    explicitTotal,
+    durationMs,
+    explicitWindowMax,
+    model,
+    stepIndex: Number.isFinite(Number(obj.step_index ?? obj.stepIndex))
+      ? Number(obj.step_index ?? obj.stepIndex)
+      : null,
+  };
+}
+
+/**
+ * Extract and aggregate turn token/cache/context usage from a result object and/or step events.
+ * Always returns a normalized usage object with contextWindowMax and contextUsagePct.
+ */
+export function extractTurnUsage(resultObj = null, steps = [], modelName = "") {
+  const resultSlice = extractRawUsageSlice(resultObj);
+  const stepList = Array.isArray(steps) ? steps : [];
+
+  // Deduplicate steps with the same stepIndex (keeping the latest / richest update per step)
+  const dedupedSteps = [];
+  const stepByIdx = new Map();
+  for (const rawStep of stepList) {
+    const slice = extractRawUsageSlice(rawStep);
+    if (!slice) continue;
+    if (!slice.hasAnyToken && !slice.durationMs && !slice.model) continue;
+    if (slice.stepIndex !== null && slice.stepIndex >= 0) {
+      const prevPos = stepByIdx.get(slice.stepIndex);
+      if (prevPos !== undefined) {
+        const prev = dedupedSteps[prevPos];
+        dedupedSteps[prevPos] = {
+          ...prev,
+          ...slice,
+          inputTokens: Math.max(prev.inputTokens, slice.inputTokens),
+          outputTokens: Math.max(prev.outputTokens, slice.outputTokens),
+          cachedTokens: Math.max(prev.cachedTokens, slice.cachedTokens),
+          thinkingTokens: Math.max(prev.thinkingTokens, slice.thinkingTokens),
+          totalTokens: Math.max(prev.totalTokens, slice.totalTokens),
+          contextTokens: Math.max(prev.contextTokens, slice.contextTokens),
+          durationMs: Math.max(prev.durationMs, slice.durationMs),
+          model: slice.model || prev.model,
+          explicitWindowMax: slice.explicitWindowMax || prev.explicitWindowMax,
+          hasAnyToken: prev.hasAnyToken || slice.hasAnyToken,
+        };
+      } else {
+        stepByIdx.set(slice.stepIndex, dedupedSteps.length);
+        dedupedSteps.push(slice);
+      }
+    } else {
+      dedupedSteps.push(slice);
+    }
+  }
+
+  let stepInput = 0;
+  let stepOutput = 0;
+  let stepCached = 0;
+  let stepThinking = 0;
+  let stepTotal = 0;
+  let stepDurationMs = 0;
+  let lastStepContextTokens = 0;
+  let stepModel = "";
+  let stepWindowMax = 0;
+  let stepsWithTokens = 0;
+
+  for (const s of dedupedSteps) {
+    if (s.model) stepModel = s.model;
+    if (s.explicitWindowMax > 0) stepWindowMax = s.explicitWindowMax;
+    stepDurationMs += s.durationMs;
+    if (s.hasAnyToken) {
+      stepsWithTokens++;
+      stepInput += s.inputTokens;
+      stepOutput += s.outputTokens;
+      stepCached += s.cachedTokens;
+      stepThinking += s.thinkingTokens;
+      stepTotal += s.totalTokens;
+      if (s.contextTokens > 0) {
+        lastStepContextTokens = s.contextTokens;
+      }
+    }
+  }
+
+  const resolvedModel =
+    String(modelName || "").trim() ||
+    resultSlice?.model ||
+    stepModel ||
+    "";
+
+  // Check if resultObj also carries a modelUsage map (e.g. Claude stream-json result)
+  let modelUsageWindow = 0;
+  if (resultObj && typeof resultObj.modelUsage === "object" && resultObj.modelUsage) {
+    for (const entry of Object.values(resultObj.modelUsage)) {
+      const cw = toNonNegInt(entry?.contextWindow ?? entry?.context_window);
+      if (cw > 0) {
+        modelUsageWindow = cw;
+        break;
+      }
+    }
+  }
+
+  const contextWindowMax =
+    resultSlice?.explicitWindowMax ||
+    modelUsageWindow ||
+    stepWindowMax ||
+    resolveContextWindowMax(resolvedModel);
+
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cachedTokens = 0;
+  let thinkingTokens = 0;
+  let totalTokens = 0;
+  let contextTokens = 0;
+
+  if (resultSlice?.hasAnyToken) {
+    inputTokens = resultSlice.inputTokens || stepInput;
+    outputTokens = resultSlice.outputTokens || stepOutput;
+    cachedTokens = resultSlice.cachedTokens || stepCached;
+    thinkingTokens = resultSlice.thinkingTokens || stepThinking;
+    totalTokens =
+      resultSlice.explicitTotal > 0
+        ? resultSlice.explicitTotal
+        : Math.max(resultSlice.totalTokens, stepTotal);
+    contextTokens =
+      stepsWithTokens > 1 && lastStepContextTokens > 0
+        ? lastStepContextTokens
+        : Math.max(lastStepContextTokens, resultSlice.contextTokens);
+  } else if (stepsWithTokens > 0) {
+    inputTokens = stepInput;
+    outputTokens = stepOutput;
+    cachedTokens = stepCached;
+    thinkingTokens = stepThinking;
+    totalTokens = stepTotal;
+    contextTokens = lastStepContextTokens > 0 ? lastStepContextTokens : stepTotal;
+  }
+
+  const durationMs = resultSlice?.durationMs || stepDurationMs || 0;
+  const rawPct = contextWindowMax > 0 ? (contextTokens / contextWindowMax) * 100 : 0;
+  const contextUsagePct = Math.min(100, Math.max(0, Math.round(rawPct * 10) / 10));
+
+  return {
+    inputTokens,
+    outputTokens,
+    cachedTokens,
+    thinkingTokens,
+    totalTokens,
+    contextTokens,
+    contextWindowMax,
+    contextUsagePct,
+    durationMs,
+    ...(resolvedModel ? { model: resolvedModel } : {}),
+  };
+}
+
+export function extractModelFromArgs(args = []) {
+  if (!Array.isArray(args)) return "";
+  for (let i = 0; i < args.length; i++) {
+    const a = String(args[i] || "").trim();
+    if (a === "--model" || a === "-m") {
+      return String(args[i + 1] || "").trim();
+    }
+    if (a.startsWith("--model=")) {
+      return a.slice("--model=".length).trim();
+    }
+  }
+  return "";
+}
+
+/**
+ * Map unified permissionMode ('readonly' | 'safe_auto' | 'full_auto') to agy CLI flags.
+ * When permissionMode is empty/omitted, returns existingArgs untouched for 100% backward compatibility.
+ */
+export function buildAgyPermissionArgs(permissionMode = "", existingArgs = []) {
+  const base = Array.isArray(existingArgs) ? [...existingArgs] : [];
+  const norm = String(permissionMode || "").trim().toLowerCase();
+  if (!norm) return base;
+
+  const stripFlag = (list, flag, takesValue = false) => {
+    const out = [];
+    for (let i = 0; i < list.length; i++) {
+      const tok = String(list[i] || "");
+      if (tok === flag) {
+        if (takesValue) i++;
+        continue;
+      }
+      if (takesValue && tok.startsWith(`${flag}=`)) continue;
+      out.push(list[i]);
+    }
+    return out;
+  };
+
+  if (norm === "readonly" || norm === "plan") {
+    const cleaned = stripFlag(stripFlag(base, "--dangerously-skip-permissions", false), "--mode", true);
+    cleaned.push("--mode", "plan");
+    return cleaned;
+  }
+  if (norm === "safe_auto" || norm === "accept-edits" || norm === "acceptedits") {
+    const cleaned = stripFlag(stripFlag(base, "--dangerously-skip-permissions", false), "--mode", true);
+    cleaned.push("--mode", "accept-edits");
+    return cleaned;
+  }
+  if (norm === "full_auto" || norm === "bypass" || norm === "bypasspermissions") {
+    const hasBypass = base.some((a) => String(a || "") === "--dangerously-skip-permissions");
+    if (!hasBypass) base.push("--dangerously-skip-permissions");
+    return base;
+  }
+  return base;
+}
+
+function lruSet(map, key, value, maxSize) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  if (map.size > maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+}
+
+function findTranscriptPath(conversationId, brainDirs = DEFAULT_BRAIN_DIRS) {
+  const cid = String(conversationId || "").trim();
+  if (!cid || cid.includes("/") || cid.includes("..")) return "";
+  const isDefaultDirs = brainDirs === DEFAULT_BRAIN_DIRS;
+  if (isDefaultDirs) {
+    const cached = _transcriptPathCache.get(cid);
+    if (cached && fs.existsSync(cached)) {
+      lruSet(_transcriptPathCache, cid, cached, MAX_TRANSCRIPT_PATH_CACHE);
+      return cached;
+    }
+    if (cached) _transcriptPathCache.delete(cid);
+  }
+  for (const dir of brainDirs) {
+    const p = path.join(dir, cid, ".system_generated", "logs", "transcript.jsonl");
+    if (fs.existsSync(p)) {
+      if (isDefaultDirs) lruSet(_transcriptPathCache, cid, p, MAX_TRANSCRIPT_PATH_CACHE);
+      return p;
+    }
+  }
+  return "";
+}
+
+function parseThinkingLine(line, outMap) {
+  if (!line || !line.includes("PLANNER_RESPONSE")) return;
+  let obj;
+  try {
+    obj = JSON.parse(line);
+  } catch {
+    return;
+  }
+  if (obj.type === "PLANNER_RESPONSE" && typeof obj.thinking === "string" && obj.thinking.trim()) {
+    const idx = Number(obj.step_index ?? -1);
+    if (idx < 0) return;
+    outMap.set(idx, {
+      stepIndex: idx,
+      thinking: obj.thinking.trim(),
+      model: obj.model || "",
+      createdAt: obj.created_at || "",
+    });
+  }
+}
+
+function readNewTranscriptBytes(state, filePath) {
+  if (state.filePath === filePath && state.byteOffset > 0) {
+    const quickStat = fs.statSync(filePath);
+    if (
+      quickStat.ino === state.ino &&
+      quickStat.size === state.byteOffset &&
+      quickStat.mtimeMs === state.mtimeMs
+    ) {
+      return;
+    }
+  }
+  let fd;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const stat = fs.fstatSync(fd);
+    const sameSizeRewritten = stat.size === state.byteOffset && stat.mtimeMs !== state.mtimeMs;
+    if (state.filePath !== filePath || state.ino !== stat.ino || stat.size < state.byteOffset || sameSizeRewritten) {
+      state.filePath = filePath;
+      state.ino = stat.ino;
+      state.mtimeMs = stat.mtimeMs;
+      state.byteOffset = 0;
+      state.remainder = "";
+      state.decoder = new StringDecoder("utf8");
+      state.entries.clear();
+    }
+    const delta = stat.size - state.byteOffset;
+    if (delta <= 0) {
+      state.mtimeMs = stat.mtimeMs;
+      return;
+    }
+
+    const buf = Buffer.allocUnsafe(delta);
+    let totalRead = 0;
+    while (totalRead < delta) {
+      const n = fs.readSync(fd, buf, totalRead, delta - totalRead, state.byteOffset + totalRead);
+      if (n <= 0) break;
+      totalRead += n;
+    }
+    state.byteOffset += totalRead;
+    state.mtimeMs = stat.mtimeMs;
+    if (totalRead <= 0) return;
+
+    const chunkStr = state.decoder.write(totalRead === delta ? buf : buf.subarray(0, totalRead));
+    const combined = state.remainder ? state.remainder + chunkStr : chunkStr;
+    let start = 0;
+    let nlIdx;
+    while ((nlIdx = combined.indexOf("\n", start)) >= 0) {
+      const line = combined.slice(start, nlIdx).trim();
+      start = nlIdx + 1;
+      if (line) parseThinkingLine(line, state.entries);
+    }
+    state.remainder = start < combined.length ? combined.slice(start) : "";
+    // Handle a complete JSONL object on the final line even before trailing newline is flushed
+    if (state.remainder) {
+      const trimmedTail = state.remainder.trim();
+      if (trimmedTail.startsWith("{") && trimmedTail.endsWith("}")) {
+        try {
+          if (trimmedTail.includes("PLANNER_RESPONSE")) {
+            const obj = JSON.parse(trimmedTail);
+            if (obj.type === "PLANNER_RESPONSE" && typeof obj.thinking === "string" && obj.thinking.trim()) {
+              const idx = Number(obj.step_index ?? -1);
+              if (idx >= 0) {
+                state.entries.set(idx, {
+                  stepIndex: idx,
+                  thinking: obj.thinking.trim(),
+                  model: obj.model || "",
+                  createdAt: obj.created_at || "",
+                });
+              }
+            }
+          } else {
+            JSON.parse(trimmedTail);
+          }
+          state.remainder = "";
+        } catch {
+          // Incomplete line; keep in remainder until next append
+        }
+      }
+    }
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close error
+      }
+    }
+  }
+}
+
+export function readTranscriptThinkingByStep(
+  conversationId,
+  { minStepIndex = 0, brainDirs = DEFAULT_BRAIN_DIRS, readerState = null } = {},
+) {
+  const filePath =
+    readerState && readerState.conversationId === conversationId && readerState.filePath
+      ? readerState.filePath
+      : findTranscriptPath(conversationId, brainDirs);
+  if (!filePath) return new Map();
+
+  let state = readerState;
+  const usingSharedCache = !state;
+  if (state) {
+    if (state.conversationId !== conversationId) {
+      state.conversationId = conversationId;
+      state.filePath = "";
+      state.ino = 0;
+      state.mtimeMs = 0;
+      state.byteOffset = 0;
+      state.remainder = "";
+      state.decoder = new StringDecoder("utf8");
+      state.entries.clear();
+    }
+  } else {
+    state = _thinkingReaderCache.get(filePath);
+    if (!state) {
+      state = {
+        conversationId,
+        filePath,
+        ino: 0,
+        mtimeMs: 0,
+        byteOffset: 0,
+        remainder: "",
+        decoder: new StringDecoder("utf8"),
+        entries: new Map(),
+      };
+    }
+    lruSet(_thinkingReaderCache, filePath, state, MAX_WORKLOG_CACHE);
+  }
+
+  try {
+    readNewTranscriptBytes(state, filePath);
+  } catch {
+    state.filePath = "";
+    if (usingSharedCache) _thinkingReaderCache.delete(filePath);
+    return new Map();
+  }
+
+  if (minStepIndex <= 0) {
+    return usingSharedCache ? new Map(state.entries) : state.entries;
+  }
+  const filtered = new Map();
+  for (const [idx, rec] of state.entries) {
+    if (idx >= minStepIndex) filtered.set(idx, rec);
+  }
+  return filtered;
+}
+
+function parseUsageLine(line, outMap) {
+  if (!line || !line.includes("PLANNER_RESPONSE")) return;
+  let obj;
+  try {
+    obj = JSON.parse(line);
+  } catch {
+    return;
+  }
+  if (obj.type !== "PLANNER_RESPONSE") return;
+  const idx = Number(obj.step_index ?? -1);
+  if (idx < 0) return;
+  const slice = extractRawUsageSlice(obj);
+  if (!slice || (!slice.hasAnyToken && !slice.model && !slice.durationMs)) return;
+  outMap.set(idx, {
+    step_index: idx,
+    model: obj.model || "",
+    input_tokens: obj.input_tokens ?? obj.usage?.input_tokens ?? 0,
+    cache_read_tokens: obj.cache_read_tokens ?? obj.usage?.cache_read_tokens ?? 0,
+    cache_creation_tokens: obj.cache_creation_tokens ?? obj.usage?.cache_creation_tokens ?? 0,
+    cached_tokens: obj.cached_tokens ?? obj.usage?.cached_tokens ?? 0,
+    output_tokens: obj.output_tokens ?? obj.usage?.output_tokens ?? 0,
+    thinking_tokens: obj.thinking_tokens ?? obj.usage?.thinking_tokens ?? 0,
+    total_tokens: obj.total_tokens ?? obj.usage?.total_tokens ?? 0,
+    duration_seconds: obj.duration_seconds ?? 0,
+    duration_ms: obj.duration_ms ?? 0,
+  });
+}
+
+function readNewTranscriptUsageBytes(state, filePath) {
+  if (state.filePath === filePath && state.byteOffset > 0) {
+    const quickStat = fs.statSync(filePath);
+    if (
+      quickStat.ino === state.ino &&
+      quickStat.size === state.byteOffset &&
+      quickStat.mtimeMs === state.mtimeMs
+    ) {
+      return;
+    }
+  }
+  let fd;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const stat = fs.fstatSync(fd);
+    const sameSizeRewritten = stat.size === state.byteOffset && stat.mtimeMs !== state.mtimeMs;
+    if (state.filePath !== filePath || state.ino !== stat.ino || stat.size < state.byteOffset || sameSizeRewritten) {
+      state.filePath = filePath;
+      state.ino = stat.ino;
+      state.mtimeMs = stat.mtimeMs;
+      state.byteOffset = 0;
+      state.remainder = "";
+      state.decoder = new StringDecoder("utf8");
+      state.entries.clear();
+    }
+    const delta = stat.size - state.byteOffset;
+    if (delta <= 0) {
+      state.mtimeMs = stat.mtimeMs;
+      return;
+    }
+
+    const buf = Buffer.allocUnsafe(delta);
+    let totalRead = 0;
+    while (totalRead < delta) {
+      const n = fs.readSync(fd, buf, totalRead, delta - totalRead, state.byteOffset + totalRead);
+      if (n <= 0) break;
+      totalRead += n;
+    }
+    state.byteOffset += totalRead;
+    state.mtimeMs = stat.mtimeMs;
+    if (totalRead <= 0) return;
+
+    const chunkStr = state.decoder.write(totalRead === delta ? buf : buf.subarray(0, totalRead));
+    const combined = state.remainder ? state.remainder + chunkStr : chunkStr;
+    let start = 0;
+    let nlIdx;
+    while ((nlIdx = combined.indexOf("\n", start)) >= 0) {
+      const line = combined.slice(start, nlIdx).trim();
+      start = nlIdx + 1;
+      if (line) parseUsageLine(line, state.entries);
+    }
+    state.remainder = start < combined.length ? combined.slice(start) : "";
+    if (state.remainder) {
+      const trimmedTail = state.remainder.trim();
+      if (trimmedTail.startsWith("{") && trimmedTail.endsWith("}")) {
+        try {
+          JSON.parse(trimmedTail);
+          parseUsageLine(trimmedTail, state.entries);
+          state.remainder = "";
+        } catch {
+          // Incomplete trailing JSONL line; keep for next incremental read
+        }
+      }
+    }
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close error
+      }
+    }
+  }
+}
+
+export function readTranscriptUsageByStep(
+  conversationId,
+  { minStepIndex = 0, brainDirs = DEFAULT_BRAIN_DIRS, readerState = null } = {},
+) {
+  const filePath =
+    readerState && readerState.conversationId === conversationId && readerState.filePath
+      ? readerState.filePath
+      : findTranscriptPath(conversationId, brainDirs);
+  if (!filePath) return new Map();
+
+  let state = readerState;
+  const usingSharedCache = !state;
+  if (state) {
+    if (state.conversationId !== conversationId) {
+      state.conversationId = conversationId;
+      state.filePath = "";
+      state.ino = 0;
+      state.mtimeMs = 0;
+      state.byteOffset = 0;
+      state.remainder = "";
+      state.decoder = new StringDecoder("utf8");
+      state.entries.clear();
+    }
+  } else {
+    state = _usageReaderCache.get(filePath);
+    if (!state) {
+      state = {
+        conversationId,
+        filePath,
+        ino: 0,
+        mtimeMs: 0,
+        byteOffset: 0,
+        remainder: "",
+        decoder: new StringDecoder("utf8"),
+        entries: new Map(),
+      };
+    }
+    lruSet(_usageReaderCache, filePath, state, MAX_WORKLOG_CACHE);
+  }
+
+  try {
+    readNewTranscriptUsageBytes(state, filePath);
+  } catch {
+    state.filePath = "";
+    if (usingSharedCache) _usageReaderCache.delete(filePath);
+    return new Map();
+  }
+
+  if (minStepIndex <= 0) {
+    return usingSharedCache ? new Map(state.entries) : state.entries;
+  }
+  const filtered = new Map();
+  for (const [idx, rec] of state.entries) {
+    if (idx >= minStepIndex) filtered.set(idx, rec);
+  }
+  return filtered;
+}
+
+function parseLastTranscriptRowFromText(raw) {
+  const lines = raw.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    try {
+      return { parsed: true, row: JSON.parse(line) };
+    } catch {
+      continue;
+    }
+  }
+  return { parsed: false, row: null };
+}
+
+export function readTranscriptFinalResponse(conversationId, { minStepIndex = 0, brainDirs = DEFAULT_BRAIN_DIRS } = {}) {
+  const filePath = findTranscriptPath(conversationId, brainDirs);
+  if (!filePath) return "";
+  try {
+    const stat = fs.statSync(filePath);
+    if (stat.size <= 0) return "";
+    const cached = _finalResponseRowCache.get(filePath);
+    let lastRow = null;
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size && cached.ino === stat.ino) {
+      lruSet(_finalResponseRowCache, filePath, cached, MAX_WORKLOG_CACHE);
+      lastRow = cached.row;
+    } else {
+      let parsedTail = { parsed: false, row: null };
+      const TAIL_BYTES = 65536;
+      let fd;
+      try {
+        fd = fs.openSync(filePath, "r");
+        const readLen = Math.min(stat.size, TAIL_BYTES);
+        const offset = stat.size - readLen;
+        const buf = Buffer.allocUnsafe(readLen);
+        let totalRead = 0;
+        while (totalRead < readLen) {
+          const n = fs.readSync(fd, buf, totalRead, readLen - totalRead, offset + totalRead);
+          if (n <= 0) break;
+          totalRead += n;
+        }
+        let tailText = (totalRead === readLen ? buf : buf.subarray(0, totalRead)).toString("utf8");
+        if (offset > 0) {
+          const firstNl = tailText.indexOf("\n");
+          tailText = firstNl >= 0 ? tailText.slice(firstNl + 1) : "";
+        }
+        if (tailText.trim()) {
+          parsedTail = parseLastTranscriptRowFromText(tailText);
+        }
+      } finally {
+        if (fd !== undefined) {
+          try {
+            fs.closeSync(fd);
+          } catch {
+            // Ignore close error
+          }
+        }
+      }
+
+      // Fallback to full read only if the final JSONL line exceeded 64KB and could not be parsed from the tail
+      lastRow = parsedTail.row;
+      if (!parsedTail.parsed && stat.size > TAIL_BYTES) {
+        const raw = fs.readFileSync(filePath, "utf8");
+        lastRow = parseLastTranscriptRowFromText(raw).row;
+      }
+      lruSet(
+        _finalResponseRowCache,
+        filePath,
+        { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino, row: lastRow },
+        MAX_WORKLOG_CACHE,
+      );
+    }
+
+    if (lastRow && Number(lastRow.step_index ?? -1) < minStepIndex) {
+      return "";
+    }
+
+    // Only recover when the very last step of this turn is a completed PLANNER_RESPONSE with final content (no trailing tool calls)
+    if (
+      lastRow &&
+      lastRow.type === "PLANNER_RESPONSE" &&
+      (!Array.isArray(lastRow.tool_calls) || lastRow.tool_calls.length === 0) &&
+      typeof lastRow.content === "string" &&
+      lastRow.content.trim()
+    ) {
+      return lastRow.content.trim();
+    }
+  } catch {
+    // Non-fatal
+  }
+  return "";
+}
+
+/**
+ * Parse a persisted agy transcript.jsonl into per-turn WorkLog structures (thinking + tool calls + outputs),
+ * allowing historical MR / subtask / auto-reply conversations to display full traces retroactively.
+ */
+export function readConversationTranscriptWorkLog(conversationId, { brainDirs = DEFAULT_BRAIN_DIRS, maxTurns = 16 } = {}) {
+  const filePath = findTranscriptPath(conversationId, brainDirs);
+  if (!filePath) return { found: false, conversationId, turns: [] };
+
+  try {
+    const stat = fs.statSync(filePath);
+    const cacheKey = `${filePath}\0${maxTurns}`;
+    const cached = _worklogTranscriptCache.get(cacheKey);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size && cached.ino === stat.ino) {
+      lruSet(_worklogTranscriptCache, cacheKey, cached, MAX_WORKLOG_CACHE);
+      return cached.value;
+    }
+
+    const raw = fs.readFileSync(filePath, "utf8");
+    const turns = [];
+    let current = null;
+    let pendingTools = [];
+
+    let start = 0;
+    const rawLen = raw.length;
+    while (start < rawLen) {
+      const nlIdx = raw.indexOf("\n", start);
+      const end = nlIdx >= 0 ? nlIdx : rawLen;
+      const line = raw.slice(start, end).trim();
+      start = end + 1;
+      if (!line) continue;
+
+      let row;
+      try {
+        row = JSON.parse(line);
+      } catch {
+        continue;
+      }
+
+      if (row.type === "USER_INPUT") {
+        if (current) turns.push(current);
+        const cleanUser = String(row.content || "")
+          .replace(/<ADDITIONAL_METADATA>[\s\S]*$/i, "")
+          .replace(/<\/?USER_REQUEST>/gi, "")
+          .trim();
+        current = {
+          turnIndex: turns.length + 1,
+          stepIndex: Number(row.step_index || 0),
+          createdAt: row.created_at || "",
+          userPreview: cleanUser.slice(0, 200),
+          workLog: [],
+          responsePreview: "",
+          _usageSteps: [],
+        };
+        pendingTools = [];
+        continue;
+      }
+
+      if (!current) {
+        current = {
+          turnIndex: 1,
+          stepIndex: 0,
+          createdAt: row.created_at || "",
+          userPreview: "",
+          workLog: [],
+          responsePreview: "",
+          _usageSteps: [],
+        };
+      }
+
+      if (row.type === "PLANNER_RESPONSE") {
+        if (
+          row.input_tokens ||
+          row.output_tokens ||
+          row.cache_read_tokens ||
+          row.thinking_tokens ||
+          row.usage
+        ) {
+          current._usageSteps.push(row);
+        }
+        if (typeof row.thinking === "string" && row.thinking.trim()) {
+          current.workLog.push({
+            id: `think_${row.step_index}`,
+            kind: "thinking",
+            stepIndex: Number(row.step_index || 0),
+            state: "done",
+            text: row.thinking.trim().slice(0, 3500),
+            durationMs: 0,
+            model: row.model || "",
+          });
+        }
+        if (Array.isArray(row.tool_calls) && row.tool_calls.length > 0) {
+          for (let i = 0; i < row.tool_calls.length; i++) {
+            const tc = row.tool_calls[i];
+            const entry = buildToolWorkLogEntry({
+              stepIndex: Number(row.step_index || 0) + 0.01 * (i + 1),
+              toolName: tc.name || "tool",
+              parameters: tc.args || {},
+              output: "",
+              state: "DONE",
+            });
+            current.workLog.push(entry);
+            pendingTools.push(entry);
+          }
+        }
+        if (typeof row.content === "string" && row.content.trim()) {
+          current.responsePreview = row.content.trim().slice(0, 600);
+        }
+      } else if (row.type === "GENERIC" && pendingTools.length > 0) {
+        const targetEntry = pendingTools.shift();
+        const outText = String(row.content || "").trim();
+        if (targetEntry && outText) {
+          const updated = buildToolWorkLogEntry({
+            stepIndex: targetEntry.stepIndex,
+            toolName: targetEntry.toolName,
+            parameters: {},
+            output: outText,
+            state: "DONE",
+          });
+          targetEntry.outputPreview = updated.outputPreview;
+          if (updated.fullOutput) targetEntry.fullOutput = updated.fullOutput;
+          targetEntry.exitCode = updated.exitCode;
+          targetEntry.state = updated.state;
+          if (!targetEntry.diffStats && updated.diffStats) targetEntry.diffStats = updated.diffStats;
+          if (!targetEntry.durationMs && updated.durationMs) targetEntry.durationMs = updated.durationMs;
+        }
+      }
+    }
+
+    if (current) turns.push(current);
+
+    const value = {
+      found: true,
+      conversationId,
+      turns: turns.slice(-maxTurns).map((t) => {
+        const usageSteps = Array.isArray(t._usageSteps) ? t._usageSteps : [];
+        const { _usageSteps, ...rest } = t;
+        return {
+          ...rest,
+          workLog: t.workLog.slice(-MAX_WORKLOG_ENTRIES),
+          diffStats: summarizeWorkLogDiffStats(t.workLog),
+          ...(usageSteps.length > 0 ? { usage: extractTurnUsage(null, usageSteps) } : {}),
+        };
+      }),
+    };
+    lruSet(
+      _worklogTranscriptCache,
+      cacheKey,
+      { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino, value },
+      MAX_WORKLOG_CACHE,
+    );
+    return value;
+  } catch (err) {
+    return { found: false, conversationId, error: err.message, turns: [] };
+  }
+}
+
+export function formatStepUpdateSummary(step) {
+  if (!step || typeof step !== "object") return "";
+  const stepType = String(step.step_type || "");
+  const state = String(step.state || "");
+  if (stepType === "tool") {
+    const toolName = String(step.tool_name || step.tool_info?.name || "tool");
+    const entry = buildToolWorkLogEntry({
+      stepIndex: step.step_index,
+      toolName,
+      parameters: step.tool_info?.parameters || {},
+      output: step.tool_info?.output || "",
+      durationSeconds: step.duration_seconds,
+      state,
+    });
+    const prefix = state === "DONE" ? "完成" : "执行";
+    const detail = entry.target && entry.target !== toolName ? `: ${entry.target}` : "";
+    return `${prefix} ${toolName}${detail}`;
+  }
+  if (stepType === "agent_response") {
+    return state === "DONE" ? "已完成阶段思考" : "正在思考与生成回复...";
+  }
+  return "";
+}
+
+export function extractAgyResultMeta(result = {}) {
+  const src = result && typeof result === "object" ? result : {};
+  const finishedReason = String(src.finished_reason || src.finish_reason || "").trim();
+  const rawStopReason = String(src.stop_reason || "").trim();
+  const stopReason = String(rawStopReason || finishedReason || src.reason || "").trim();
+  const timedOut = Boolean(
+    src.timed_out ||
+      src.timeout ||
+      String(src.status || "").toUpperCase() === "TIMEOUT" ||
+      /timeout/i.test(finishedReason) ||
+      /timeout/i.test(rawStopReason),
+  );
+  return {
+    status: String(src.status || ""),
+    stopReason,
+    timedOut,
+  };
+}
+
+/**
+ * Persistent `agy --input-format stream-json --output-format stream-json -p=` process.
+ * Pre-warming until the `init` event eliminates cold-start latency (~5s) and preserves
+ * backend prompt caching across turns (~3-6s per turn instead of ~20s).
+ */
+export class AgyStreamSession {
+  constructor({
+    agyBin = "agy",
+    args = [],
+    cwd = process.cwd(),
+    env,
+    initTimeoutMs = 30000,
+    onConversationId = null,
+    permissionMode = "",
+    model = "",
+    brainDirs = DEFAULT_BRAIN_DIRS,
+  } = {}) {
+    this.agyBin = agyBin;
+    this.permissionMode = String(permissionMode || "").trim();
+    this.args = this.permissionMode ? buildAgyPermissionArgs(this.permissionMode, args) : args;
+    this.model = String(model || "").trim() || extractModelFromArgs(this.args);
+    this.brainDirs = Array.isArray(brainDirs) && brainDirs.length > 0 ? brainDirs : DEFAULT_BRAIN_DIRS;
+    this.cwd = cwd;
+    this.env = env;
+    this.initTimeoutMs = initTimeoutMs;
+    this._onConversationId = typeof onConversationId === "function" ? onConversationId : null;
+
+    this.child = null;
+    this.alive = false;
+    this.ready = false;
+    this.conversationId = "";
+    this.turnCount = 0;
+    this.used = false;
+    this._buf = "";
+    this._stdoutDecoder = new StringDecoder("utf8");
+    this._stderrDecoder = new StringDecoder("utf8");
+    this._stderr = "";
+    this._pendingTurn = null;
+    this._closedByCaller = false;
+    this._closing = false;
+    this._killTimer = null;
+    this._forceTimer = null;
+    this._transcriptReader = {
+      conversationId: "",
+      filePath: "",
+      ino: 0,
+      mtimeMs: 0,
+      byteOffset: 0,
+      remainder: "",
+      decoder: new StringDecoder("utf8"),
+      entries: new Map(),
+    };
+    this._transcriptUsageReader = {
+      conversationId: "",
+      filePath: "",
+      ino: 0,
+      mtimeMs: 0,
+      byteOffset: 0,
+      remainder: "",
+      decoder: new StringDecoder("utf8"),
+      entries: new Map(),
+    };
+    this._exitResolve = null;
+    this._exitPromise = new Promise((resolve) => {
+      this._exitResolve = resolve;
+    });
+
+    this.readyPromise = this._start();
+    // Prevent unhandled rejection if a pre-warmed standby fails before anyone claims it
+    this.readyPromise.catch(() => {});
+  }
+
+  get hasPendingTurn() {
+    return Boolean(this._pendingTurn);
+  }
+
+  _notifyConversationId(rawId) {
+    const next = String(rawId || "").trim();
+    if (!next) return;
+    const changed = next !== this.conversationId;
+    this.conversationId = next;
+    if (!changed) return;
+    if (this._onConversationId) {
+      try {
+        this._onConversationId(next);
+      } catch {
+        // Ignore listener error
+      }
+    }
+    if (this._pendingTurn?.onConversationId) {
+      try {
+        this._pendingTurn.onConversationId(next);
+      } catch {
+        // Ignore listener error
+      }
+    }
+  }
+
+  _start() {
+    const fullArgs = [
+      ...this.args,
+      "--input-format",
+      "stream-json",
+      "--output-format",
+      "stream-json",
+      "-p=",
+    ];
+
+    const effectiveCwd = this.cwd || process.cwd();
+    try {
+      this.child = spawn(this.agyBin, fullArgs, {
+        cwd: effectiveCwd,
+        env: { ...process.env, ...(this.env || {}) },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+    } catch (err) {
+      this.alive = false;
+      this._exitResolve?.();
+      return Promise.reject(buildAgySpawnError(this.agyBin, effectiveCwd, err, { action: "spawn" }));
+    }
+    this.alive = true;
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const done = (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(initTimer);
+        if (err) reject(err);
+        else resolve(this);
+      };
+
+      const initTimer = setTimeout(() => {
+        this.close();
+        done(new Error(`agy stream-json init timeout after ${this.initTimeoutMs}ms`));
+      }, this.initTimeoutMs);
+      initTimer.unref?.();
+
+      const handleStdoutLine = (line) => {
+        if (!line) return;
+        let obj;
+        try {
+          obj = JSON.parse(line);
+        } catch {
+          return;
+        }
+        if (obj.event === "init") {
+          this._notifyConversationId(obj.conversation_id);
+          if (obj.model) this.model = String(obj.model).trim();
+          this.ready = true;
+          done(null);
+          return;
+        }
+        if (obj.event === "step_update") {
+          const step = obj.step_update || {};
+          if (step.model) this.model = String(step.model).trim();
+          const stepConvId = step.conversation_id || obj.conversation_id || "";
+          if (stepConvId) {
+            this._notifyConversationId(stepConvId);
+          }
+          if (!this._pendingTurn) return;
+          const pending = this._pendingTurn;
+          pending.resetIdleTimer?.();
+          pending.onActivity?.();
+          const stepIdx = Number(step.step_index ?? 0);
+          const stepType = String(step.step_type || "");
+          const stepState = String(step.state || "");
+
+          if (stepType === "user_input") {
+            if (pending.minStepIndex === null) pending.minStepIndex = stepIdx;
+            return;
+          }
+
+          this._recordStepUsage(pending, stepIdx, step);
+
+          let builtToolEntry = null;
+          let toolName = "";
+          if (stepType === "tool") {
+            toolName = String(step.tool_name || step.tool_info?.name || "tool");
+            const toolParams = step.tool_info?.parameters || {};
+            const toolOutput = step.tool_info?.output || "";
+            const extractedSteps = extractPlanStepsFromTool(toolName, toolParams);
+            if (extractedSteps && extractedSteps.length > 0) {
+              pending.planSteps = extractedSteps;
+            }
+            if (isAskUserQuestionToolName(toolName)) {
+              upsertCapturedAskUserQuestion(pending.askUserQuestions, {
+                stepIndex: stepIdx,
+                toolName,
+                parameters: toolParams,
+                output: toolOutput,
+                state: stepState,
+              });
+            }
+            builtToolEntry = buildToolWorkLogEntry({
+              stepIndex: stepIdx,
+              toolName,
+              parameters: toolParams,
+              output: toolOutput,
+              durationSeconds: step.duration_seconds,
+              state: stepState,
+            });
+            this._upsertWorkLogEntry(pending, builtToolEntry);
+          } else if (stepType === "agent_response" || stepType === "thinking") {
+            const directThink = String(step.thinking_delta || step.thinking || step.thought || "");
+            if (directThink) {
+              let existing = null;
+              for (let i = pending.workLog.length - 1; i >= 0; i--) {
+                const w = pending.workLog[i];
+                if (w.kind === "thinking" && w.stepIndex === stepIdx) {
+                  existing = w;
+                  break;
+                }
+              }
+              if (existing) {
+                existing.text = `${existing.text}${directThink}`.slice(0, 3500);
+                existing.state = stepState === "DONE" ? "done" : "running";
+                if (step.duration_seconds) existing.durationMs = Math.round(Number(step.duration_seconds) * 1000);
+              } else {
+                this._upsertWorkLogEntry(pending, {
+                  id: `think_${stepIdx}`,
+                  kind: "thinking",
+                  stepIndex: stepIdx,
+                  state: stepState === "DONE" ? "done" : "running",
+                  text: directThink.slice(0, 3500),
+                  durationMs: step.duration_seconds ? Math.round(Number(step.duration_seconds) * 1000) : 0,
+                  thinkingTokens: Number(step.usage?.thinking_tokens || 0),
+                });
+              }
+            } else if (stepState === "DONE") {
+              this._mergeTranscriptThinking(pending, stepIdx, step);
+            }
+          }
+
+          if (stepState === "DONE" || stepType === "agent_response") {
+            this._mergeTranscriptUsage(pending);
+          }
+
+          if (pending.onProgress) {
+            let summary = "";
+            if (builtToolEntry) {
+              const prefix = stepState === "DONE" ? "完成" : "执行";
+              const detail = builtToolEntry.target && builtToolEntry.target !== toolName ? `: ${builtToolEntry.target}` : "";
+              summary = `${prefix} ${toolName}${detail}`;
+            } else if (stepType === "agent_response") {
+              summary = stepState === "DONE" ? "已完成阶段思考" : "正在思考与生成回复...";
+            }
+            const hasPlanSteps = Array.isArray(pending.planSteps) && pending.planSteps.length > 0;
+            const liveUsage = this._computePendingUsage(pending, null);
+            const hasUsage = Boolean(liveUsage && liveUsage.totalTokens > 0);
+            if (summary || pending.workLog.length > 0 || hasPlanSteps || hasUsage) {
+              try {
+                pending.onProgress({
+                  summary,
+                  stepType,
+                  state: stepState,
+                  toolName: toolName || step.tool_name || step.tool_info?.name || "",
+                  stepIndex: stepIdx,
+                  conversationId: this.conversationId || "",
+                  workLog: pending.workLog.map((w) => ({ ...w })),
+                  planSteps: hasPlanSteps ? pending.planSteps.map((s) => ({ ...s })) : null,
+                  usage: liveUsage,
+                });
+              } catch {
+                // Ignore progress listener error
+              }
+            }
+          }
+          return;
+        }
+        if (obj.event === "result" && this._pendingTurn) {
+          const pending = this._pendingTurn;
+          this._pendingTurn = null;
+          if (pending.timer) clearTimeout(pending.timer);
+          if (pending.idleTimer) clearTimeout(pending.idleTimer);
+          const result = obj.result || {};
+          if (result.model || obj.model) {
+            this.model = String(result.model || obj.model).trim();
+          }
+          if (result.conversation_id || obj.conversation_id) {
+            this._notifyConversationId(result.conversation_id || obj.conversation_id);
+          }
+          this._mergeTranscriptThinking(pending, null, null);
+          this._mergeTranscriptUsage(pending);
+          const finalUsage = this._computePendingUsage(pending, result);
+          const finalWorkLog = pending.workLog
+            .map((w) => ({ ...w, state: w.state === "running" ? "done" : w.state }))
+            .slice(-MAX_WORKLOG_ENTRIES);
+          const finalPlanSteps = Array.isArray(pending.planSteps)
+            ? pending.planSteps.map((s) => ({ ...s }))
+            : [];
+          const finalPendingAskUserQuestions = finalizePendingAskUserQuestions(pending.askUserQuestions);
+          const { status: resultStatus, stopReason, timedOut } = extractAgyResultMeta(result);
+          if ((result.status && result.status !== "SUCCESS") || result.error || timedOut) {
+            const err = new Error(
+              result.error ||
+                (timedOut
+                  ? `agy stream-json turn timed out${stopReason ? ` (${stopReason})` : ""}`
+                  : `agy stream-json turn failed (status=${result.status})`),
+            );
+            err.workLog = finalWorkLog;
+            err.planSteps = finalPlanSteps;
+            err.pendingAskUserQuestions = finalPendingAskUserQuestions;
+            err.usage = finalUsage;
+            if (this.conversationId) err.conversationId = this.conversationId;
+            err.timedOut = timedOut;
+            err.streamError = true;
+            err.resultStatus = resultStatus;
+            err.stopReason = stopReason;
+            pending.reject(err);
+          } else {
+            this.turnCount++;
+            let recoveredResponse = "";
+            if (!String(result.response ?? result.text ?? "").trim() && this.conversationId) {
+              recoveredResponse = readTranscriptFinalResponse(this.conversationId, {
+                minStepIndex: pending.minStepIndex ?? 0,
+                brainDirs: this.brainDirs,
+              });
+            }
+            pending.resolve({
+              ...result,
+              ...(recoveredResponse ? { response: recoveredResponse, recoveredFromTranscript: true } : {}),
+              workLog: finalWorkLog,
+              planSteps: finalPlanSteps,
+              pendingAskUserQuestions: finalPendingAskUserQuestions,
+              usage: finalUsage,
+              _meta: {
+                status: resultStatus,
+                stopReason,
+                timedOut,
+                stepCount: finalWorkLog.length,
+                stderrTail: this._stderr.trim().slice(-400),
+              },
+            });
+          }
+        }
+      };
+
+      this.child.stderr.on("data", (chunk) => {
+        const decoded = this._stderrDecoder.write(chunk);
+        if (decoded) {
+          this._stderr = (this._stderr + decoded).slice(-2000);
+        }
+      });
+
+      this.child.stdout.on("data", (chunk) => {
+        const decoded = this._stdoutDecoder.write(chunk);
+        if (!decoded) return;
+        this._buf = this._buf ? this._buf + decoded : decoded;
+        let start = 0;
+        let idx;
+        while ((idx = this._buf.indexOf("\n", start)) >= 0) {
+          const line = this._buf.slice(start, idx).trim();
+          start = idx + 1;
+          if (line) handleStdoutLine(line);
+        }
+        if (start > 0) {
+          this._buf = start < this._buf.length ? this._buf.slice(start) : "";
+        }
+      });
+
+      this.child.stdout.on("end", () => {
+        const tailDecoded = this._stdoutDecoder.end();
+        const remaining = (this._buf + tailDecoded).trim();
+        this._buf = "";
+        if (remaining) {
+          for (const line of remaining.split(/\r?\n/)) {
+            const trimmed = line.trim();
+            if (trimmed) handleStdoutLine(trimmed);
+          }
+        }
+      });
+
+      this.child.on("error", (err) => {
+        this._clearCloseTimers();
+        this.alive = false;
+        this._exitResolve?.();
+        const wrapped = buildAgySpawnError(this.agyBin, effectiveCwd, err, { action: "spawn" });
+        done(wrapped);
+        if (this._pendingTurn) {
+          const pending = this._pendingTurn;
+          this._pendingTurn = null;
+          if (pending.timer) clearTimeout(pending.timer);
+          if (pending.idleTimer) clearTimeout(pending.idleTimer);
+          wrapped.workLog = pending.workLog.slice(-MAX_WORKLOG_ENTRIES);
+          wrapped.planSteps = Array.isArray(pending.planSteps) ? pending.planSteps.map((s) => ({ ...s })) : [];
+          wrapped.pendingAskUserQuestions = finalizePendingAskUserQuestions(pending.askUserQuestions);
+          pending.reject(wrapped);
+        }
+      });
+
+      this.child.on("close", (code) => {
+        this._clearCloseTimers();
+        const stderrTail = this._stderrDecoder.end();
+        if (stderrTail) this._stderr = (this._stderr + stderrTail).slice(-2000);
+        this.alive = false;
+        this._exitResolve?.();
+        const msg = this._closedByCaller
+          ? "agy stream-json session closed"
+          : `agy stream-json exited unexpectedly (code=${code})${this._stderr ? `: ${this._stderr.trim()}` : ""}`;
+        const err = new Error(msg);
+        if (!this._closedByCaller) {
+          err.streamError = true;
+          err.exitCode = code;
+        }
+        done(err);
+        if (this._pendingTurn) {
+          const pending = this._pendingTurn;
+          this._pendingTurn = null;
+          if (pending.timer) clearTimeout(pending.timer);
+          if (pending.idleTimer) clearTimeout(pending.idleTimer);
+          err.workLog = pending.workLog.slice(-MAX_WORKLOG_ENTRIES);
+          err.planSteps = Array.isArray(pending.planSteps) ? pending.planSteps.map((s) => ({ ...s })) : [];
+          err.pendingAskUserQuestions = finalizePendingAskUserQuestions(pending.askUserQuestions);
+          if (this.conversationId) err.conversationId = this.conversationId;
+          pending.reject(err);
+        }
+      });
+    });
+  }
+
+  async sendTurn(
+    content,
+    timeoutMs = 120000,
+    { onProgress = null, onConversationId = null, onActivity = null, idleTimeoutMs = 0 } = {},
+  ) {
+    await this.readyPromise;
+    if (!this.alive || !this.child?.stdin?.writable) {
+      throw new Error("agy stream-json session is not alive");
+    }
+    if (this._pendingTurn) {
+      throw new Error("agy stream-json session already has an in-flight turn");
+    }
+    this.used = true;
+    const convListener = typeof onConversationId === "function" ? onConversationId : null;
+    if (convListener && this.conversationId) {
+      try {
+        convListener(this.conversationId);
+      } catch {
+        // Ignore listener error
+      }
+    }
+
+    return new Promise((resolve, reject) => {
+      const pending = {
+        resolve,
+        reject,
+        timer: null,
+        idleTimer: null,
+        resetIdleTimer: null,
+        onProgress,
+        onConversationId: convListener,
+        onActivity: typeof onActivity === "function" ? onActivity : null,
+        workLog: [],
+        planSteps: null,
+        askUserQuestions: [],
+        stepUsageMap: new Map(),
+        startedAt: Date.now(),
+        minStepIndex: null,
+      };
+
+      if (timeoutMs > 0) {
+        pending.timer = setTimeout(() => {
+          if (this._pendingTurn === pending) {
+            this._pendingTurn = null;
+            if (pending.idleTimer) clearTimeout(pending.idleTimer);
+            this.close({ immediate: true });
+            const err = new Error(`agy stream-json turn timed out after ${timeoutMs}ms`);
+            err.workLog = pending.workLog.slice(-MAX_WORKLOG_ENTRIES);
+            err.planSteps = Array.isArray(pending.planSteps) ? pending.planSteps.map((s) => ({ ...s })) : [];
+            err.pendingAskUserQuestions = finalizePendingAskUserQuestions(pending.askUserQuestions);
+            if (this.conversationId) err.conversationId = this.conversationId;
+            err.timedOut = true;
+            reject(err);
+          }
+        }, timeoutMs);
+        pending.timer.unref?.();
+      }
+
+      if (idleTimeoutMs > 0) {
+        pending.resetIdleTimer = () => {
+          if (pending.idleTimer) clearTimeout(pending.idleTimer);
+          pending.idleTimer = setTimeout(() => {
+            if (this._pendingTurn === pending) {
+              this._pendingTurn = null;
+              if (pending.timer) clearTimeout(pending.timer);
+              this.close({ immediate: true });
+              const mins = Math.round(idleTimeoutMs / 60000);
+              const err = new Error(
+                `agy stream-json 连续 ${mins > 0 ? `${mins} 分钟` : `${idleTimeoutMs}ms`} 无任何步骤进展，已自动超时断开`,
+              );
+              err.workLog = pending.workLog.slice(-MAX_WORKLOG_ENTRIES);
+              err.planSteps = Array.isArray(pending.planSteps) ? pending.planSteps.map((s) => ({ ...s })) : [];
+              err.pendingAskUserQuestions = finalizePendingAskUserQuestions(pending.askUserQuestions);
+              if (this.conversationId) err.conversationId = this.conversationId;
+              err.timedOut = true;
+              reject(err);
+            }
+          }, idleTimeoutMs);
+          pending.idleTimer.unref?.();
+        };
+        pending.resetIdleTimer();
+      }
+
+      this._pendingTurn = pending;
+      const payload = JSON.stringify({ event: "user", message: { content: String(content) } }) + "\n";
+      this.child.stdin.write(payload, (err) => {
+        if (err && this._pendingTurn === pending) {
+          this._pendingTurn = null;
+          if (pending.timer) clearTimeout(pending.timer);
+          if (pending.idleTimer) clearTimeout(pending.idleTimer);
+          this.close({ immediate: true });
+          reject(new Error(`Failed to write to agy stdin: ${err.message}`));
+        }
+      });
+    });
+  }
+
+  async abortTurn(reason = "Turn aborted by caller") {
+    const pending = this._pendingTurn;
+    if (pending) {
+      this._pendingTurn = null;
+      if (pending.timer) clearTimeout(pending.timer);
+      if (pending.idleTimer) clearTimeout(pending.idleTimer);
+      const err = new Error(reason);
+      err.code = "TURN_ABORTED";
+      err.aborted = true;
+      err.workLog = pending.workLog.slice(-MAX_WORKLOG_ENTRIES);
+      err.planSteps = Array.isArray(pending.planSteps) ? pending.planSteps.map((s) => ({ ...s })) : [];
+      err.pendingAskUserQuestions = finalizePendingAskUserQuestions(pending.askUserQuestions);
+      pending.reject(err);
+    }
+    await this.closeAndWait({ immediate: true });
+  }
+
+  _clearCloseTimers() {
+    if (this._killTimer) {
+      clearTimeout(this._killTimer);
+      this._killTimer = null;
+    }
+    if (this._forceTimer) {
+      clearTimeout(this._forceTimer);
+      this._forceTimer = null;
+    }
+  }
+
+  close({ immediate = false } = {}) {
+    this._closedByCaller = true;
+    const child = this.child;
+    this.alive = false;
+    if (!child) {
+      this._clearCloseTimers();
+      this._exitResolve?.();
+      return;
+    }
+    const sendTerm = () => {
+      this._killTimer = null;
+      if (child.exitCode !== null) {
+        this._clearCloseTimers();
+        return;
+      }
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // Ignore
+      }
+      if (!this._forceTimer) {
+        this._forceTimer = setTimeout(() => {
+          this._forceTimer = null;
+          try {
+            if (child.exitCode === null) child.kill("SIGKILL");
+          } catch {
+            // Ignore
+          }
+        }, 1500);
+        this._forceTimer.unref?.();
+      }
+    };
+    if (this._closing) {
+      if (immediate && this._killTimer) {
+        clearTimeout(this._killTimer);
+        this._killTimer = null;
+        sendTerm();
+      }
+      return;
+    }
+    this._closing = true;
+    try {
+      if (child.stdin && !child.stdin.destroyed) {
+        child.stdin.end();
+      }
+    } catch {
+      // Ignore
+    }
+    if (child.exitCode !== null) {
+      this._clearCloseTimers();
+      return;
+    }
+    if (immediate) {
+      sendTerm();
+    } else {
+      this._killTimer = setTimeout(sendTerm, 500);
+      this._killTimer.unref?.();
+    }
+  }
+
+  async closeAndWait({ immediate = true, waitMs = 2500 } = {}) {
+    this.close({ immediate });
+    await Promise.race([
+      this._exitPromise,
+      new Promise((resolve) => {
+        const t = setTimeout(resolve, waitMs);
+        t.unref?.();
+      }),
+    ]);
+  }
+
+  _upsertWorkLogEntry(pending, entry) {
+    const wl = pending.workLog;
+    let idx = -1;
+    for (let i = wl.length - 1; i >= 0; i--) {
+      const w = wl[i];
+      if (w.id === entry.id || (w.kind === entry.kind && w.stepIndex === entry.stepIndex)) {
+        idx = i;
+        break;
+      }
+    }
+    if (idx >= 0) {
+      const prev = wl[idx];
+      const merged = { ...prev, ...entry };
+      if (entry.kind === "tool" || prev.kind === "tool") {
+        if (!merged.rawPath && prev.rawPath) merged.rawPath = prev.rawPath;
+        if (!merged.rawCommand && prev.rawCommand) merged.rawCommand = prev.rawCommand;
+        if (!merged.fullOutput && prev.fullOutput) merged.fullOutput = prev.fullOutput;
+      }
+      wl[idx] = merged;
+    } else {
+      const lastStep = wl.length > 0 ? wl[wl.length - 1].stepIndex || 0 : -Infinity;
+      wl.push(entry);
+      if ((entry.stepIndex || 0) < lastStep) {
+        wl.sort((a, b) => (a.stepIndex || 0) - (b.stepIndex || 0));
+      }
+      if (wl.length > MAX_WORKLOG_ENTRIES) {
+        wl.splice(0, wl.length - MAX_WORKLOG_ENTRIES);
+      }
+    }
+  }
+
+  _recordStepUsage(pending, stepIdx, stepObj) {
+    if (!pending || !stepObj || typeof stepObj !== "object") return;
+    const slice = extractRawUsageSlice(stepObj);
+    if (!slice || (!slice.hasAnyToken && !slice.durationMs && !slice.model)) return;
+    const key = Number.isFinite(stepIdx) && stepIdx >= 0 ? stepIdx : `anon_${pending.stepUsageMap.size}`;
+    pending.stepUsageMap.set(key, {
+      ...stepObj,
+      step_index: Number.isFinite(stepIdx) ? stepIdx : stepObj.step_index,
+    });
+  }
+
+  _mergeTranscriptUsage(pending) {
+    if (!this.conversationId || !pending) return;
+    const minIdx = pending.minStepIndex ?? 0;
+    const map = readTranscriptUsageByStep(this.conversationId, {
+      minStepIndex: minIdx,
+      brainDirs: this.brainDirs,
+      readerState: this._transcriptUsageReader,
+    });
+    for (const [idx, rec] of map) {
+      if (rec.model && !this.model) this.model = String(rec.model).trim();
+      const existing = pending.stepUsageMap.get(idx);
+      if (!existing) {
+        pending.stepUsageMap.set(idx, rec);
+      } else {
+        // Merge transcript fields into stream step record without losing thinking_tokens or duration
+        pending.stepUsageMap.set(idx, {
+          ...rec,
+          ...existing,
+          input_tokens: existing.usage?.input_tokens ?? existing.input_tokens ?? rec.input_tokens,
+          cache_read_tokens: existing.usage?.cache_read_tokens ?? existing.cache_read_tokens ?? rec.cache_read_tokens,
+          output_tokens: existing.usage?.output_tokens ?? existing.output_tokens ?? rec.output_tokens,
+          thinking_tokens: existing.usage?.thinking_tokens ?? existing.thinking_tokens ?? rec.thinking_tokens,
+          model: existing.model || rec.model || "",
+        });
+      }
+    }
+  }
+
+  _computePendingUsage(pending, resultObj = null) {
+    const steps = pending?.stepUsageMap ? [...pending.stepUsageMap.values()] : [];
+    const usage = extractTurnUsage(resultObj, steps, this.model);
+    if (!usage.durationMs && pending?.startedAt) {
+      usage.durationMs = Math.max(0, Date.now() - pending.startedAt);
+    }
+    return usage;
+  }
+
+  _mergeTranscriptThinking(pending, stepIdx, stepObj) {
+    if (!this.conversationId) return;
+    const minIdx = pending.minStepIndex ?? 0;
+    const map = readTranscriptThinkingByStep(this.conversationId, {
+      minStepIndex: minIdx,
+      brainDirs: this.brainDirs,
+      readerState: this._transcriptReader,
+    });
+    for (const [idx, rec] of map) {
+      let existing = null;
+      for (let i = pending.workLog.length - 1; i >= 0; i--) {
+        const w = pending.workLog[i];
+        if (w.kind === "thinking" && w.stepIndex === idx) {
+          existing = w;
+          break;
+        }
+      }
+      const durMs =
+        stepIdx === idx && stepObj?.duration_seconds
+          ? Math.round(Number(stepObj.duration_seconds) * 1000)
+          : existing?.durationMs || 0;
+      const thinkTok =
+        stepIdx === idx && stepObj?.usage?.thinking_tokens
+          ? Number(stepObj.usage.thinking_tokens)
+          : existing?.thinkingTokens || 0;
+      const slicedText = rec.thinking.slice(0, 3500);
+      if (
+        existing &&
+        existing.state === "done" &&
+        existing.text === slicedText &&
+        existing.durationMs === durMs &&
+        existing.thinkingTokens === thinkTok
+      ) {
+        continue;
+      }
+      this._upsertWorkLogEntry(pending, {
+        id: `think_${idx}`,
+        kind: "thinking",
+        stepIndex: idx,
+        state: "done",
+        text: slicedText,
+        durationMs: durMs,
+        thinkingTokens: thinkTok,
+      });
+    }
+    // If model reported thinking_tokens > 0 on this step but transcript hasn't written a summary yet, record duration/tokens
+    if (stepIdx !== null && stepObj?.usage?.thinking_tokens > 0 && !map.has(stepIdx)) {
+      let existing = null;
+      for (let i = pending.workLog.length - 1; i >= 0; i--) {
+        const w = pending.workLog[i];
+        if (w.kind === "thinking" && w.stepIndex === stepIdx) {
+          existing = w;
+          break;
+        }
+      }
+      if (!existing) {
+        this._upsertWorkLogEntry(pending, {
+          id: `think_${stepIdx}`,
+          kind: "thinking",
+          stepIndex: stepIdx,
+          state: "done",
+          text: "",
+          durationMs: stepObj.duration_seconds ? Math.round(Number(stepObj.duration_seconds) * 1000) : 0,
+          thinkingTokens: Number(stepObj.usage.thinking_tokens || 0),
+        });
+      }
+    }
+  }
+}
+
+/**
+ * Manages warm persistent `agy` stream-json processes:
+ * - Warm LRU map keyed by conversationId for zero-cold-start multi-turn reuse
+ * - Background pre-warmed standby process for zero-cold-start new conversations
+ * - Persistent lightweight router process (rotated every N turns & auto-cleaned)
+ */
+export class AgySessionPool {
+  constructor(options = {}) {
+    this.agyBin = options.agyBin || "agy";
+    this.cwd = options.cwd || process.cwd();
+    this.permissionMode = String(options.permissionMode || "").trim();
+    this.mainBaseArgs = Array.isArray(options.mainBaseArgs) ? options.mainBaseArgs : [];
+    this.routerBaseArgs = Array.isArray(options.routerBaseArgs) ? options.routerBaseArgs : [];
+    this.triageBaseArgs = Array.isArray(options.triageBaseArgs) ? options.triageBaseArgs : [];
+    this.mrTriageBaseArgs = Array.isArray(options.mrTriageBaseArgs) ? options.mrTriageBaseArgs : [];
+    this.botTriageBaseArgs = Array.isArray(options.botTriageBaseArgs) ? options.botTriageBaseArgs : [];
+    this.routerCwd = options.routerCwd || os.tmpdir();
+    this.maxWarmSessions = Math.max(1, Number(options.maxWarmSessions ?? 4));
+    this.warmIdleTtlMs = Number(options.warmIdleTtlMs ?? 15 * 60 * 1000);
+    this.enableStandby = options.enableStandby ?? true;
+    this.routerMaxTurns = Math.max(1, Number(options.routerMaxTurns ?? 15));
+    this.triageMaxTurns = Math.max(1, Number(options.triageMaxTurns ?? 15));
+    this.mrTriageMaxTurns = Math.max(1, Number(options.mrTriageMaxTurns ?? 15));
+    this.botTriageMaxTurns = Math.max(1, Number(options.botTriageMaxTurns ?? 15));
+    this.cleanupConversation = options.cleanupConversation || null;
+    this.logger = options.logger || console;
+
+    this.warmSessions = new Map(); // conversationId -> { session, lastUsedAt }
+    this.standby = null;
+    this._standbyRetryTimer = null;
+    this._standbyCrashCount = 0;
+    this.routerSession = null;
+    this.routerLastUsedAt = 0;
+    this._routerChain = Promise.resolve();
+    this.triageSession = null;
+    this.triageLastUsedAt = 0;
+    this._triageChain = Promise.resolve();
+    this.mrTriageSession = null;
+    this.mrTriageLastUsedAt = 0;
+    this._mrTriageChain = Promise.resolve();
+    this.botTriageSession = null;
+    this.botTriageLastUsedAt = 0;
+    this._botTriageChain = Promise.resolve();
+    this._closed = false;
+
+    this._sweepTimer = setInterval(() => this._sweepIdle(), 60 * 1000);
+    this._sweepTimer.unref?.();
+  }
+
+  prewarmStandby() {
+    if (this._closed || !this.enableStandby) return;
+    if (this.standby && this.standby.alive) return;
+    if (this._standbyRetryTimer) {
+      clearTimeout(this._standbyRetryTimer);
+      this._standbyRetryTimer = null;
+    }
+    const sb = new AgyStreamSession({
+      agyBin: this.agyBin,
+      args: this.mainBaseArgs,
+      cwd: this.cwd,
+      ...(this.permissionMode ? { permissionMode: this.permissionMode } : {}),
+    });
+    this.standby = sb;
+    let becameReady = false;
+    sb.readyPromise
+      .then(() => {
+        becameReady = true;
+        this._standbyCrashCount = 0;
+      })
+      .catch(() => {});
+    sb._exitPromise.then(() => {
+      if (this._closed || !this.enableStandby) return;
+      if (this.standby !== sb || sb.used || sb._closedByCaller) return;
+      this.standby = null;
+      if (sb.conversationId && this.cleanupConversation) {
+        this.cleanupConversation(sb.conversationId);
+      }
+      // Auto-replenish only if the binary was healthy (previously became ready) to avoid tight crash loops on broken bins
+      if (!becameReady) return;
+      this._standbyCrashCount = Math.min(this._standbyCrashCount + 1, 5);
+      const delayMs = Math.min(30000, 1000 * 2 ** (this._standbyCrashCount - 1));
+      this._standbyRetryTimer = setTimeout(() => {
+        this._standbyRetryTimer = null;
+        this.prewarmStandby();
+      }, delayMs);
+      this._standbyRetryTimer.unref?.();
+    });
+  }
+
+  _evictOverflow() {
+    while (this.warmSessions.size > this.maxWarmSessions) {
+      let oldestId = null;
+      let oldestTime = Infinity;
+      for (const [cid, entry] of this.warmSessions) {
+        if (entry.session?.hasPendingTurn) continue;
+        if (entry.lastUsedAt < oldestTime) {
+          oldestTime = entry.lastUsedAt;
+          oldestId = cid;
+        }
+      }
+      if (!oldestId) break;
+      const entry = this.warmSessions.get(oldestId);
+      this.warmSessions.delete(oldestId);
+      entry?.session?.close();
+    }
+  }
+
+  _sweepSingletonSlot(sessionProp, lastUsedProp, now) {
+    const sess = this[sessionProp];
+    if (!sess) return;
+    if (sess.hasPendingTurn) return;
+    if (!sess.alive || now - this[lastUsedProp] > this.warmIdleTtlMs) {
+      this[sessionProp] = null;
+      sess.close();
+      if (sess.conversationId && this.cleanupConversation) {
+        this.cleanupConversation(sess.conversationId);
+      }
+    }
+  }
+
+  _sweepIdle() {
+    const now = Date.now();
+    if (this.enableStandby && !this._closed && this.standby && !this.standby.alive && !this.standby.used) {
+      const deadSb = this.standby;
+      this.standby = null;
+      if (deadSb.conversationId && this.cleanupConversation) {
+        this.cleanupConversation(deadSb.conversationId);
+      }
+      if (deadSb.ready) {
+        this.prewarmStandby();
+      }
+    }
+    if (this.warmIdleTtlMs > 0) {
+      for (const [cid, entry] of this.warmSessions) {
+        if (entry.session.hasPendingTurn) continue;
+        if (!entry.session.alive || now - entry.lastUsedAt > this.warmIdleTtlMs) {
+          this.warmSessions.delete(cid);
+          entry.session.close();
+        }
+      }
+      this._sweepSingletonSlot("routerSession", "routerLastUsedAt", now);
+      this._sweepSingletonSlot("triageSession", "triageLastUsedAt", now);
+      this._sweepSingletonSlot("mrTriageSession", "mrTriageLastUsedAt", now);
+      this._sweepSingletonSlot("botTriageSession", "botTriageLastUsedAt", now);
+    }
+  }
+
+  async runMainTurn({
+    prompt,
+    resumeConversationId,
+    timeoutMs = 0,
+    idleTimeoutMs = 0,
+    onProgress = null,
+    permissionMode = "",
+  }) {
+    if (this._closed) throw new Error("AgySessionPool is closed");
+
+    const effectivePermMode = String(permissionMode || this.permissionMode || "").trim();
+    let session = null;
+    let warmHit = false;
+
+    if (resumeConversationId) {
+      const cached = this.warmSessions.get(resumeConversationId);
+      if (
+        cached &&
+        cached.session.alive &&
+        !cached.session.hasPendingTurn &&
+        (!permissionMode || cached.session.permissionMode === effectivePermMode)
+      ) {
+        session = cached.session;
+        cached.lastUsedAt = Date.now();
+        warmHit = true;
+      } else {
+        if (cached && (!cached.session.alive || (permissionMode && cached.session.permissionMode !== effectivePermMode))) {
+          this.warmSessions.delete(resumeConversationId);
+          cached.session.close();
+        }
+        session = new AgyStreamSession({
+          agyBin: this.agyBin,
+          args: [...this.mainBaseArgs, "--resume", resumeConversationId],
+          cwd: this.cwd,
+          ...(effectivePermMode ? { permissionMode: effectivePermMode } : {}),
+        });
+      }
+    } else {
+      if (
+        this.standby &&
+        this.standby.alive &&
+        !this.standby.hasPendingTurn &&
+        (!permissionMode || this.standby.permissionMode === effectivePermMode)
+      ) {
+        session = this.standby;
+        warmHit = session.ready;
+        this.standby = null;
+        this.prewarmStandby();
+      } else {
+        session = new AgyStreamSession({
+          agyBin: this.agyBin,
+          args: this.mainBaseArgs,
+          cwd: this.cwd,
+          ...(effectivePermMode ? { permissionMode: effectivePermMode } : {}),
+        });
+        this.prewarmStandby();
+      }
+    }
+
+    const onActivity = () => {
+      const activeCid = resumeConversationId || session.conversationId;
+      if (!activeCid) return;
+      const cur = this.warmSessions.get(activeCid);
+      if (cur && cur.session === session) {
+        cur.lastUsedAt = Date.now();
+      }
+    };
+
+    try {
+      const result = await session.sendTurn(prompt, timeoutMs, { onProgress, onActivity, idleTimeoutMs });
+      const cid = String(result.conversation_id || session.conversationId || resumeConversationId || "");
+      if (cid && session.alive) {
+        const prev = this.warmSessions.get(cid);
+        if (prev && prev.session !== session && !prev.session.hasPendingTurn) {
+          prev.session.close();
+        }
+        if (!prev || prev.session === session || !prev.session.hasPendingTurn) {
+          this.warmSessions.set(cid, { session, lastUsedAt: Date.now() });
+          this._evictOverflow();
+        } else {
+          // Existing warm session for this cid is still in-flight; close this extra session so it never leaks
+          session.close();
+        }
+      } else if (session.alive) {
+        session.close();
+      }
+      return { result, warmHit };
+    } catch (err) {
+      if (resumeConversationId) {
+        const cur = this.warmSessions.get(resumeConversationId);
+        if (cur && cur.session === session) {
+          this.warmSessions.delete(resumeConversationId);
+        }
+      }
+      session.close();
+      throw err;
+    }
+  }
+
+  async _runSingletonTurn(
+    { chainProp, sessionProp, lastUsedProp, baseArgsProp, maxTurnsProp },
+    prompt,
+    timeoutMs = 30000,
+  ) {
+    if (this._closed) throw new Error("AgySessionPool is closed");
+    const task = this[chainProp].catch(() => {}).then(async () => {
+      if (this._closed) throw new Error("AgySessionPool is closed");
+      const maxTurns = this[maxTurnsProp];
+      const existing = this[sessionProp];
+      if (existing && (!existing.alive || existing.turnCount >= maxTurns)) {
+        this[sessionProp] = null;
+        existing.close();
+        if (existing.conversationId && this.cleanupConversation) {
+          this.cleanupConversation(existing.conversationId);
+        }
+      }
+
+      if (!this[sessionProp]) {
+        this[sessionProp] = new AgyStreamSession({
+          agyBin: this.agyBin,
+          args: this[baseArgsProp],
+          cwd: this.routerCwd,
+        });
+      }
+
+      const session = this[sessionProp];
+      const warmHit = session.ready;
+      this[lastUsedProp] = Date.now();
+
+      try {
+        const result = await session.sendTurn(prompt, timeoutMs);
+        this[lastUsedProp] = Date.now();
+
+        // Proactive background rotation once maxTurns is reached so the next caller hits a pre-warmed session (0ms cold start)
+        if (!this._closed && this[sessionProp] === session && session.turnCount >= maxTurns) {
+          this[sessionProp] = new AgyStreamSession({
+            agyBin: this.agyBin,
+            args: this[baseArgsProp],
+            cwd: this.routerCwd,
+          });
+          this[lastUsedProp] = Date.now();
+          session.close();
+          if (session.conversationId && this.cleanupConversation) {
+            this.cleanupConversation(session.conversationId);
+          }
+        }
+        return { result, warmHit };
+      } catch (err) {
+        if (this[sessionProp] === session) {
+          this[sessionProp] = null;
+        }
+        session.close();
+        if (session.conversationId && this.cleanupConversation) {
+          this.cleanupConversation(session.conversationId);
+        }
+        throw err;
+      }
+    });
+    this[chainProp] = task.catch(() => {});
+    return task;
+  }
+
+  runRouterTurn(prompt, timeoutMs = 30000) {
+    return this._runSingletonTurn(
+      {
+        chainProp: "_routerChain",
+        sessionProp: "routerSession",
+        lastUsedProp: "routerLastUsedAt",
+        baseArgsProp: "routerBaseArgs",
+        maxTurnsProp: "routerMaxTurns",
+      },
+      prompt,
+      timeoutMs,
+    );
+  }
+
+  runTriageTurn(prompt, timeoutMs = 30000) {
+    return this._runSingletonTurn(
+      {
+        chainProp: "_triageChain",
+        sessionProp: "triageSession",
+        lastUsedProp: "triageLastUsedAt",
+        baseArgsProp: "triageBaseArgs",
+        maxTurnsProp: "triageMaxTurns",
+      },
+      prompt,
+      timeoutMs,
+    );
+  }
+
+  runMrTriageTurn(prompt, timeoutMs = 30000) {
+    return this._runSingletonTurn(
+      {
+        chainProp: "_mrTriageChain",
+        sessionProp: "mrTriageSession",
+        lastUsedProp: "mrTriageLastUsedAt",
+        baseArgsProp: "mrTriageBaseArgs",
+        maxTurnsProp: "mrTriageMaxTurns",
+      },
+      prompt,
+      timeoutMs,
+    );
+  }
+
+  runBotTriageTurn(prompt, timeoutMs = 30000) {
+    return this._runSingletonTurn(
+      {
+        chainProp: "_botTriageChain",
+        sessionProp: "botTriageSession",
+        lastUsedProp: "botTriageLastUsedAt",
+        baseArgsProp: "botTriageBaseArgs",
+        maxTurnsProp: "botTriageMaxTurns",
+      },
+      prompt,
+      timeoutMs,
+    );
+  }
+
+  dropWarmSession(conversationId) {
+    if (!conversationId) return;
+    const cached = this.warmSessions.get(conversationId);
+    if (cached) {
+      this.warmSessions.delete(conversationId);
+      cached.session.close();
+    }
+  }
+
+  getStatus() {
+    const warmConversations = [];
+    for (const [cid, entry] of this.warmSessions) {
+      warmConversations.push({
+        conversationId: cid,
+        alive: Boolean(entry.session?.alive),
+        ready: Boolean(entry.session?.ready),
+        turnCount: entry.session?.turnCount || 0,
+        lastUsedAt: entry.lastUsedAt || 0,
+      });
+    }
+    return {
+      enabled: !this._closed,
+      enableStandby: this.enableStandby,
+      standbyAlive: Boolean(this.standby?.alive),
+      standbyReady: Boolean(this.standby?.ready),
+      standbyConversationId: this.standby?.conversationId || "",
+      warmCount: warmConversations.length,
+      maxWarmSessions: this.maxWarmSessions,
+      warmConversations,
+      routerAlive: Boolean(this.routerSession?.alive),
+      routerReady: Boolean(this.routerSession?.ready),
+      routerTurns: this.routerSession?.turnCount || 0,
+      triageAlive: Boolean(this.triageSession?.alive),
+      triageReady: Boolean(this.triageSession?.ready),
+      triageTurns: this.triageSession?.turnCount || 0,
+      mrTriageAlive: Boolean(this.mrTriageSession?.alive),
+      mrTriageReady: Boolean(this.mrTriageSession?.ready),
+      mrTriageTurns: this.mrTriageSession?.turnCount || 0,
+      botTriageAlive: Boolean(this.botTriageSession?.alive),
+      botTriageReady: Boolean(this.botTriageSession?.ready),
+      botTriageTurns: this.botTriageSession?.turnCount || 0,
+    };
+  }
+
+  closeAll() {
+    this._closed = true;
+    if (this._sweepTimer) {
+      clearInterval(this._sweepTimer);
+      this._sweepTimer = null;
+    }
+    if (this._standbyRetryTimer) {
+      clearTimeout(this._standbyRetryTimer);
+      this._standbyRetryTimer = null;
+    }
+    for (const [, entry] of this.warmSessions) {
+      entry.session.close();
+    }
+    this.warmSessions.clear();
+
+    if (this.standby) {
+      const sb = this.standby;
+      this.standby = null;
+      sb.close();
+      if (!sb.used && sb.conversationId && this.cleanupConversation) {
+        this.cleanupConversation(sb.conversationId);
+      }
+    }
+
+    if (this.routerSession) {
+      const rs = this.routerSession;
+      this.routerSession = null;
+      rs.close();
+      if (rs.conversationId && this.cleanupConversation) {
+        this.cleanupConversation(rs.conversationId);
+      }
+    }
+
+    if (this.triageSession) {
+      const ts = this.triageSession;
+      this.triageSession = null;
+      ts.close();
+      if (ts.conversationId && this.cleanupConversation) {
+        this.cleanupConversation(ts.conversationId);
+      }
+    }
+
+    if (this.mrTriageSession) {
+      const mts = this.mrTriageSession;
+      this.mrTriageSession = null;
+      mts.close();
+      if (mts.conversationId && this.cleanupConversation) {
+        this.cleanupConversation(mts.conversationId);
+      }
+    }
+
+    if (this.botTriageSession) {
+      const bts = this.botTriageSession;
+      this.botTriageSession = null;
+      bts.close();
+      if (bts.conversationId && this.cleanupConversation) {
+        this.cleanupConversation(bts.conversationId);
+      }
+    }
+  }
+}
