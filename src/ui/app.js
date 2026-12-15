@@ -87,6 +87,7 @@ const state = {
   newChat: {
     workspaceId: loadStrPref("workbench_new_chat_workspace", ""),
     cwd: loadStrPref("workbench_new_chat_cwd", ""),
+    provider: loadStrPref("workbench_new_chat_provider", ""),
     model: loadStrPref("workbench_new_chat_model", ""),
     effort: loadStrPref("workbench_new_chat_effort", ""),
     mode: loadStrPref("workbench_new_chat_mode", "auto") || "auto",
@@ -122,7 +123,7 @@ const state = {
   chatSystemPillExpandState: new Map(), // chatId -> Map(msgId -> boolean)
   liveBarExpanded: new Set(), // chatId set when >3 parallel workers attached bar is expanded
   openQueuePopover: null, // { chatId, memberId } | null
-  liveStepsExpanded: new Set(), // "${chatId}:${memberId}" live bubble mini steps open state
+  liveStepsCollapsed: new Set(), // "${chatId}:${memberId}" live bubble mini steps manually collapsed state (default expanded)
   drawerStepsExpanded: new Set(), // "${chatId}:${memberId}" workbench member drawer steps open state
   liveLastPercent: new Map(), // "${chatId}:${memberId}" -> last animated percent for smooth bar transitions
   chatRecoveryActionInFlight: new Map(), // chatId -> "resuming" | "discarding"
@@ -157,6 +158,14 @@ const state = {
   // T3 Code Composer shared state (models, attachments, slash, history, expand)
   models: [],
   providers: [],
+  defaultProvider: "",
+  cliProvidersUi: {
+    detecting: false,
+    busyIds: new Set(),
+    expandedPaths: new Set(),
+    expandedModels: new Set(),
+    draftPaths: new Map(), // providerId -> { binPath, codexHome }
+  },
   extensionTemplates: [],
   inboxCount: 0,
   automationsActiveCount: 0,
@@ -167,6 +176,7 @@ const state = {
   rewindLoading: false,
   chatCheckpointsCache: new Map(), // chatId -> checkpoint[]
   compactingChats: new Set(),
+  retryingMsgKeys: new Set(),
   draftAttachments: new Map(), // draftKey -> Attachment[]
   inputHistory: new Map(), // draftKey -> string[]
   inputHistoryCursor: new Map(), // draftKey -> number
@@ -262,24 +272,52 @@ const SVG = {
   settings: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>',
 };
 
+const CLI_PROVIDER_ORDER = ["agy", "codex", "claude"];
+
+const CLI_PROVIDER_META = {
+  agy: { id: "agy", name: "Antigravity", shortLabel: "Antigravity" },
+  codex: { id: "codex", name: "Codex CLI", shortLabel: "Codex" },
+  claude: { id: "claude", name: "Claude Code", shortLabel: "Claude" },
+};
+
 const DEFAULT_MODELS_UI = [
-  { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", baseId: "gemini-2.5-pro", baseLabel: "Gemini 2.5 Pro", effort: "", provider: "Google" },
-  { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash", baseId: "gemini-2.5-flash", baseLabel: "Gemini 2.5 Flash", effort: "", provider: "Google" },
-  { id: "claude-opus-4-1", label: "Claude Opus 4.1", baseId: "claude-opus-4-1", baseLabel: "Claude Opus 4.1", effort: "", provider: "Anthropic" },
-  { id: "claude-sonnet-4-5", label: "Claude Sonnet 4.5", baseId: "claude-sonnet-4-5", baseLabel: "Claude Sonnet 4.5", effort: "", provider: "Anthropic" },
-  { id: "gpt-5", label: "GPT-5", baseId: "gpt-5", baseLabel: "GPT-5", effort: "", provider: "OpenAI" },
-  { id: "gpt-5-codex", label: "GPT-5 Codex", baseId: "gpt-5-codex", baseLabel: "GPT-5 Codex", effort: "", provider: "OpenAI" },
-  { id: "o3", label: "OpenAI o3", baseId: "o3", baseLabel: "OpenAI o3", effort: "", provider: "OpenAI" },
-  { id: "o4-mini", label: "OpenAI o4-mini", baseId: "o4-mini", baseLabel: "OpenAI o4-mini", effort: "", provider: "OpenAI" },
+  { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", baseId: "gemini-2.5-pro", baseLabel: "Gemini 2.5 Pro", effort: "", effortMode: "suffix", provider: "Google", cliProvider: "agy" },
+  { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash", baseId: "gemini-2.5-flash", baseLabel: "Gemini 2.5 Flash", effort: "", effortMode: "suffix", provider: "Google", cliProvider: "agy" },
+  { id: "claude-opus-4-1", label: "Claude Opus 4.1", baseId: "claude-opus-4-1", baseLabel: "Claude Opus 4.1", effort: "", effortMode: "suffix", provider: "Anthropic", cliProvider: "agy" },
+  { id: "claude-sonnet-4-5", label: "Claude Sonnet 4.5", baseId: "claude-sonnet-4-5", baseLabel: "Claude Sonnet 4.5", effort: "", effortMode: "suffix", provider: "Anthropic", cliProvider: "agy" },
+  { id: "gpt-5", label: "GPT-5", baseId: "gpt-5", baseLabel: "GPT-5", effort: "", effortMode: "suffix", provider: "OpenAI", cliProvider: "agy" },
+  { id: "gpt-5-codex", label: "GPT-5 Codex", baseId: "gpt-5-codex", baseLabel: "GPT-5 Codex", effort: "", effortMode: "suffix", provider: "OpenAI", cliProvider: "agy" },
+  { id: "o3", label: "OpenAI o3", baseId: "o3", baseLabel: "OpenAI o3", effort: "", effortMode: "suffix", provider: "OpenAI", cliProvider: "agy" },
+  { id: "o4-mini", label: "OpenAI o4-mini", baseId: "o4-mini", baseLabel: "OpenAI o4-mini", effort: "", effortMode: "suffix", provider: "OpenAI", cliProvider: "agy" },
 ];
 
+const EFFORT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
+
 const EFFORT_LABELS = {
+  none: "None",
+  minimal: "Minimal",
   low: "Low",
   medium: "Medium",
   high: "High",
   xhigh: "XHigh",
   max: "Max",
+  ultra: "Ultra",
+  persistent: "Persistent",
 };
+
+const SHORT_EFFORT_LABELS = {
+  none: "None",
+  minimal: "Min",
+  low: "Low",
+  medium: "Med",
+  high: "High",
+  xhigh: "XHigh",
+  max: "Max",
+  ultra: "Ultra",
+  persistent: "Persist",
+};
+
+const EFFORT_SUFFIX_RE = /^(.*)-(none|minimal|low|medium|high|xhigh|max|ultra|persistent)$/i;
 
 const MODE_META = {
   auto: { label: "Auto", desc: "全自动执行（自主调研、改代码与调用工具）" },
@@ -431,14 +469,16 @@ function isWindowDragTarget(target) {
 function ensureWorkbenchDragRegions() {
   const wbPane = document.getElementById("workbenchPane");
   if (!wbPane) return;
-  const tabbar = wbPane.querySelector(".wb-tabbar");
-  if (tabbar && !tabbar.hasAttribute("data-window-drag-region")) {
-    tabbar.setAttribute("data-window-drag-region", "");
-  }
-  const tabsScroll = wbPane.querySelector(".wb-tabs-scroll, .wb-tabs, [data-wb-tabs]");
-  if (tabsScroll && !tabsScroll.hasAttribute("data-window-drag-region")) {
-    tabsScroll.setAttribute("data-window-drag-region", "");
-  }
+  wbPane.querySelectorAll(".wb-tabbar").forEach((tabbar) => {
+    if (!tabbar.hasAttribute("data-window-drag-region")) {
+      tabbar.setAttribute("data-window-drag-region", "");
+    }
+  });
+  wbPane.querySelectorAll(".wb-tabs-scroll, .wb-tabs, [data-wb-tabs]").forEach((tabsScroll) => {
+    if (!tabsScroll.hasAttribute("data-window-drag-region")) {
+      tabsScroll.setAttribute("data-window-drag-region", "");
+    }
+  });
 }
 
 function applySidebarCollapsed(collapsed, { persist = true, notifyLayout = true } = {}) {
@@ -3711,7 +3751,7 @@ function openPluginView(navId, { force = false } = {}) {
   state.splitView = false;
   state.secondaryView = null;
   state.groupMembersOpen = false;
-  window.AgentWorkbench?.close?.();
+  (window.AgentWorkbench?.suspend || window.AgentWorkbench?.close)?.();
   state.activeView = { kind: "plugin", id: cleanId };
   renderSidebar();
   renderWorkspace({ force });
@@ -3742,7 +3782,7 @@ function openInboxPage({ force = false } = {}) {
   state.splitView = false;
   state.secondaryView = null;
   state.groupMembersOpen = false;
-  window.AgentWorkbench?.close?.();
+  (window.AgentWorkbench?.suspend || window.AgentWorkbench?.close)?.();
   state.activeView = { kind: "inbox", id: "inbox" };
   renderSidebar();
   renderWorkspace({ force });
@@ -3754,7 +3794,7 @@ function openAutomationsPage({ force = false } = {}) {
   state.splitView = false;
   state.secondaryView = null;
   state.groupMembersOpen = false;
-  window.AgentWorkbench?.close?.();
+  (window.AgentWorkbench?.suspend || window.AgentWorkbench?.close)?.();
   state.activeView = { kind: "automations", id: "automations" };
   renderSidebar();
   renderWorkspace({ force });
@@ -3840,7 +3880,7 @@ function openNewChatHome({ focus = true, workspaceId } = {}) {
   state.splitView = false;
   state.secondaryView = null;
   state.groupMembersOpen = false;
-  window.AgentWorkbench?.close?.();
+  (window.AgentWorkbench?.suspend || window.AgentWorkbench?.close)?.();
   const alreadyHome = state.activeView?.kind === "new";
   if (!alreadyHome) {
     state.activeView = { kind: "new", id: "new" };
@@ -4142,7 +4182,7 @@ function toggleSplitView(nextVal) {
     }
     state.secondaryView = sec;
     state.groupMembersOpen = false;
-    window.AgentWorkbench?.close?.();
+    (window.AgentWorkbench?.suspend || window.AgentWorkbench?.close)?.();
   }
   state.splitView = want;
   renderSidebar();
@@ -4166,7 +4206,7 @@ function openInSplitView(view) {
   state.secondaryView = { kind: view.kind, id: view.id };
   state.splitView = true;
   state.groupMembersOpen = false;
-  window.AgentWorkbench?.close?.();
+  (window.AgentWorkbench?.suspend || window.AgentWorkbench?.close)?.();
   if (view.kind === "chat") {
     const c = state.chats.find((x) => x.id === view.id);
     if (c && c.unreadCount > 0) {
@@ -6653,14 +6693,25 @@ function getEffectiveNewChatSettings() {
     state.config?.collab?.cwd ||
     state.config?.agent?.cwd ||
     "";
+  const provider = normalizeCliProviderId(
+    state.newChat.provider ||
+      getDefaultCliProviderId() ||
+      state.config?.collab?.moderatorProvider ||
+      state.config?.agent?.provider ||
+      "agy",
+  );
   const model =
     state.newChat.model ||
-    state.config?.collab?.moderatorModel ||
-    state.config?.agent?.model ||
-    "";
-  const effort = state.newChat.effort || "";
+    (provider === "agy"
+      ? state.config?.collab?.moderatorModel ||
+        state.config?.agent?.model ||
+        getProviderDefaultModel("agy")
+      : getProviderDefaultModel(provider));
+  const effort =
+    state.newChat.effort ||
+    (provider !== "agy" ? getProviderDefaultEffort(provider, model) : "");
   const mode = MODE_META[state.newChat.mode] ? state.newChat.mode : "auto";
-  return { workspaceId, workspace, explicitNoWorkspace, cwd, model, effort, mode };
+  return { workspaceId, workspace, explicitNoWorkspace, cwd, provider, model, effort, mode };
 }
 
 function updateNewChatSettings(patch = {}) {
@@ -6687,12 +6738,16 @@ function updateNewChatSettings(patch = {}) {
     state.newChat.cwd = String(patch.cwd || "").trim();
     savePref("workbench_new_chat_cwd", state.newChat.cwd);
   }
+  if (patch.provider !== undefined) {
+    state.newChat.provider = normalizeCliProviderId(patch.provider);
+    savePref("workbench_new_chat_provider", state.newChat.provider);
+  }
   if (patch.model !== undefined) {
     state.newChat.model = String(patch.model || "").trim();
     savePref("workbench_new_chat_model", state.newChat.model);
   }
   if (patch.effort !== undefined) {
-    state.newChat.effort = String(patch.effort || "").trim();
+    state.newChat.effort = String(patch.effort || "").trim().toLowerCase();
     savePref("workbench_new_chat_effort", state.newChat.effort);
   }
   if (patch.mode !== undefined) {
@@ -6731,12 +6786,13 @@ function computeViewRenderKey(view) {
       wsSig,
       state.workspaces.length,
       eff.cwd,
+      eff.provider,
       eff.model,
       eff.effort,
       eff.mode,
       rolesSig,
       state.newChat.submitting ? 1 : 0,
-      state.models.length,
+      getModelsCatalogRenderSig(),
     ].join("|");
   }
   if (view.kind === "plugin") {
@@ -6758,7 +6814,7 @@ function computeViewRenderKey(view) {
     const membersSig = (c.members || [])
       .map(
         (m) =>
-          `${m.id}:${m.role}:${m.label}:${m.specialty || ""}:${(m.ownedPaths || []).join(";")}:${m.currentTask || ""}:${m.dynamic ? 1 : 0}:${m.allocatedBy || ""}:${m.instanceIndex || 0}:${m.isolateWorktree ? 1 : 0}:${m.worktreePath || ""}:${m.status}:${m.runtime?.busy ? m.runtime?.startedAt || 1 : 0}:${m.runtime?.activeBatchId || ""}:${m.effectiveModel || ""}:${m.effort || ""}:${m.mode || ""}:${m.effectiveCwd || ""}:${extractReviewerUserId(m.mr?.currentReviewer)}:${m.mr?.autoMerge ? 1 : 0}:${m.mr?.round || 0}:${m.mr?.checkpointsSummary?.checkedAt || 0}`,
+          `${m.id}:${m.role}:${m.label}:${m.specialty || ""}:${(m.ownedPaths || []).join(";")}:${m.currentTask || ""}:${m.dynamic ? 1 : 0}:${m.allocatedBy || ""}:${m.instanceIndex || 0}:${m.isolateWorktree ? 1 : 0}:${m.worktreePath || ""}:${m.status}:${m.runtime?.busy ? m.runtime?.startedAt || 1 : 0}:${m.runtime?.activeBatchId || ""}:${m.provider || ""}:${m.effectiveModel || ""}:${m.effort || ""}:${m.mode || ""}:${m.effectiveCwd || ""}:${extractReviewerUserId(m.mr?.currentReviewer)}:${m.mr?.autoMerge ? 1 : 0}:${m.mr?.round || 0}:${m.mr?.checkpointsSummary?.checkedAt || 0}`,
       )
       .join(",");
     const dispatchSig = c.activeDispatch
@@ -6929,6 +6985,7 @@ function renderNewChatPane(container) {
     draftKey,
     containerClass: "new-chat-composer-container",
     placeholder: "描述你想推进的任务或问题...",
+    provider: eff.provider,
     model: eff.model,
     effort: eff.effort,
     mode: eff.mode,
@@ -7022,8 +7079,13 @@ function renderNewChatPane(container) {
           initialRoles: [...state.newChat.roles],
           initialPrompt: text,
           initialAttachments: attachments.map(({ localText, ...rest }) => rest),
+          provider: curEff.provider,
+          moderatorProvider: curEff.provider,
+          model: curEff.model,
           moderatorModel: curEff.model,
+          effort: curEff.effort || "",
           moderatorEffort: curEff.effort || "",
+          mode: curEff.mode || "auto",
           moderatorMode: curEff.mode || "auto",
         }),
       });
@@ -7056,6 +7118,7 @@ function renderNewChatPane(container) {
   t3Ctrl = bindT3Composer(container, {
     draftKey,
     paneKind: "new",
+    provider: eff.provider,
     model: eff.model,
     effort: eff.effort,
     mode: eff.mode,
@@ -7448,6 +7511,11 @@ function renderWorkspace({ force = false } = {}) {
       secondary.classList.add("hidden");
       renderSlot("primary", primary, state.activeView, { force });
       window.WorkbenchVoiceInput?.stopIfDetached?.();
+      window.AgentWorkbench?.onWorkspaceRendered?.();
+      if (typeof reapplyPendingTimelineScroll === "function") {
+        reapplyPendingTimelineScroll(primary);
+      }
+      ensureWorkbenchDragRegions();
       return;
     }
     state.secondaryView = secView;
@@ -8105,7 +8173,7 @@ function renderLiveProgressBlockHtml(chat, m) {
   if ((!prog || prog.source === "idle" || (!hasSteps && targetPct === null)) && !hasActiveVer) {
     return "";
   }
-  const stepsExpanded = hasSteps && state.liveStepsExpanded.has(stepKey);
+  const stepsExpanded = hasSteps && !state.liveStepsCollapsed?.has(stepKey);
   if (targetPct !== null) state.liveLastPercent.set(stepKey, targetPct);
   const headline = formatMemberStepHeadline(prog) || (hasActiveVer ? (ver.status === "retrying" ? "自检未达预期，自动续跑中" : ver.status === "checking" ? "正在核验执行结果" : ver.summary || "处理中") : "处理中");
   const hasRatio = Boolean(prog && prog.totalSteps > 0 && prog.currentStepIndex > 0 && prog.status !== "done");
@@ -8165,9 +8233,10 @@ function bindLiveProgressInteractions(rootEl) {
       ev.stopPropagation();
       const key = btn.getAttribute("data-toggle-live-steps");
       if (!key) return;
-      const willOpen = !state.liveStepsExpanded.has(key);
-      if (willOpen) state.liveStepsExpanded.add(key);
-      else state.liveStepsExpanded.delete(key);
+      const collapsedSet = state.liveStepsCollapsed || (state.liveStepsCollapsed = new Set());
+      const willOpen = collapsedSet.has(key);
+      if (willOpen) collapsedSet.delete(key);
+      else collapsedSet.add(key);
       btn.setAttribute("aria-expanded", willOpen ? "true" : "false");
       btn.querySelector(".gc-live-prog-chev")?.classList.toggle("is-open", willOpen);
       const panel = btn.closest("[data-live-progress]")?.querySelector("[data-live-steps-panel]");
@@ -8472,7 +8541,7 @@ function updateLiveAreaForSlot(slotName, container, view, { skipAutoScroll = fal
     ...busyMembers.map((m) => {
       const rt = m.runtime || {};
       const wl = Array.isArray(rt.liveWorkLog) ? rt.liveWorkLog : [];
-      const stepsOpen = state.liveStepsExpanded.has(`${chat.id}:${m.id}`) ? 1 : 0;
+      const stepsOpen = !state.liveStepsCollapsed?.has(`${chat.id}:${m.id}`) ? 1 : 0;
       const diffSig = rt.diffStats ? `${rt.diffStats.added || 0}/${rt.diffStats.removed || 0}` : "";
       return `${m.id}:${m.specialty || ""}:${m.currentTask || ""}:${rt.busy ? 1 : 0}:${rt.inTurn ? 1 : 0}:${rt.startedAt || 0}:${rt.depsWarming ? 1 : 0}:${computePendingJobsSig(rt)}:${rt.lastActivity || ""}:${diffSig}:${computeLiveWorkLogSig(wl, rt.lastActivity)}:${stepsOpen}:${computeMemberProgressSig(m)}`;
     }),
@@ -8482,6 +8551,10 @@ function updateLiveAreaForSlot(slotName, container, view, { skipAutoScroll = fal
       return `${m.id}:${m.status || ""}:${m.runtime?.busy ? 1 : 0}:${p?.source || ""}:${p?.percent ?? ""}:${p?.status || ""}:${p?.currentStepIndex || 0}:${p?.currentDetail || ""}:${v?.status || ""}:${v?.attempts || 0}:${v?.checkedAt || 0}`;
     }),
   ].join("||");
+  if (typeof syncFailedMessageRetryButtons === "function") {
+    syncFailedMessageRetryButtons(container, chat);
+  }
+
   const liveKey = `chat:${chat.id}|f:${activeFilter}|${liveSig}`;
   const barNeedsHydration = Boolean(bar && busyMembers.length > 0 && !hasAttachedBarContent(bar));
   if (state.liveRenderKeys[slotName] === liveKey && !barNeedsHydration) {
@@ -8603,7 +8676,7 @@ function updateLiveAreaForSlot(slotName, container, view, { skipAutoScroll = fal
       const wl = Array.isArray(rt.liveWorkLog) ? rt.liveWorkLog : [];
       const liveGroupId = `live:chat:${chat.id}:${m.id}`;
       const isGroupOpen = state.workGroupState.get(liveGroupId) ? 1 : 0;
-      const stepsOpen = state.liveStepsExpanded.has(`${chat.id}:${m.id}`) ? 1 : 0;
+      const stepsOpen = !state.liveStepsCollapsed?.has(`${chat.id}:${m.id}`) ? 1 : 0;
       const qPopOpen =
         state.openQueuePopover &&
         state.openQueuePopover.chatId === chat.id &&
@@ -8646,6 +8719,7 @@ function updateLiveAreaForSlot(slotName, container, view, { skipAutoScroll = fal
   for (const m of chat.members || []) {
     if (!m.runtime?.busy && !m.runtime?.inTurn) {
       state.liveLastPercent.delete(`${chat.id}:${m.id}`);
+      state.liveStepsCollapsed?.delete?.(`${chat.id}:${m.id}`);
       const liveGroupId = `live:chat:${chat.id}:${m.id}`;
       state.workGroupState.delete(liveGroupId);
       const rowPrefix = `${liveGroupId}:`;
@@ -8842,6 +8916,13 @@ function renderOwnedPathsHtml(paths, { max = 3 } = {}) {
 function getMemberTooltip(m) {
   if (!m) return "";
   const lines = [`${m.label}${m.roleTag ? ` (${m.roleTag})` : ""}`];
+  if (m.engine !== "mr_gateway") {
+    const prov = normalizeCliProviderId(m.provider || "agy");
+    const mdl = m.effectiveModel || m.model || "";
+    if (mdl || prov !== "agy") {
+      lines.push(`模型: ${formatProviderModelDisplay(prov, mdl, m.effort || "")}`);
+    }
+  }
   if (m.specialty) lines.push(`分工方向: ${m.specialty}`);
   if (m.currentTask) lines.push(`当前任务: ${m.currentTask}`);
   if (Array.isArray(m.ownedPaths) && m.ownedPaths.length) lines.push(`负责路径: ${m.ownedPaths.join(", ")}`);
@@ -9468,6 +9549,7 @@ function renderWorkerSummaryCardHtml(
     actionsHtml,
     quoteHtml,
     subtitleHtml,
+    retryBtnHtml = "",
     mentionBtn,
     sendChannelBtn,
     snippet,
@@ -9553,6 +9635,7 @@ function renderWorkerSummaryCardHtml(
               }
               ${showBadge ? `<span class="gc-role-badge gc-role-${esc(role)}">${esc(sender.roleTag)}</span>` : ""}
               ${subtitleHtml}
+              ${retryBtnHtml}
               ${stepPillHtml}
               ${elapsedPillHtml}
               ${diffHtml}
@@ -10214,6 +10297,31 @@ function renderCollabMemberDrawerHtml(chat) {
       </div>`;
     }
 
+    const memberProvider = normalizeCliProviderId(m.provider || "agy");
+    const memberModelDisplay = formatProviderModelDisplay(memberProvider, m.effectiveModel || m.model || "", m.effort || "");
+    const memberEditProviders = getSortedProvidersList().filter(
+      (p) => p.available !== false || p.id === memberProvider || p.id === "agy",
+    );
+    const memberEffortVal = String(m.effort || "").trim().toLowerCase();
+    const memberEditEfforts = sortEffortLevels([
+      ...EFFORT_ORDER,
+      ...(memberEffortVal ? [memberEffortVal] : []),
+    ]);
+
+    const memberEditCatalog = getModelCatalogForProvider(memberProvider);
+    const memberEditDatalistId = `memberEditModels_${String(m.id || "").replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+    const memberEditDatalistOptions = (() => {
+      const seenIds = new Set();
+      const opts = [];
+      for (const item of memberEditCatalog) {
+        if (!item?.id || seenIds.has(item.id)) continue;
+        seenIds.add(item.id);
+        const lbl = [item.label && item.label !== item.id ? item.label : "", item.isDefault ? "默认" : ""].filter(Boolean).join(" · ");
+        opts.push(`<option value="${esc(item.id)}"${lbl ? ` label="${esc(lbl)}"` : ""}></option>`);
+      }
+      return opts.join("");
+    })();
+
     const editFormHtml = isEditing
       ? `<form class="gc-drawer-inline-form" data-member-edit-form="${esc(m.id)}">
            ${
@@ -10229,17 +10337,34 @@ function renderCollabMemberDrawerHtml(chat) {
                   </label>`
                : ""
            }
-           <label>模型（留空沿用默认）
-             <input type="text" name="model" class="input mono" list="modelSuggestions" value="${esc(m.model || "")}" placeholder="${esc(m.effectiveModel || "")}" />
-           </label>
+           <div class="form-row-2">
+             <label>CLI 引擎
+               <select name="provider" class="input" data-prev-provider="${esc(memberProvider)}">
+                 ${memberEditProviders
+                   .map((p) => {
+                     const avail = p.available !== false;
+                     const label = `${getCliProviderDisplayName(p.id)}${!avail ? "（不可用）" : ""}`;
+                     return `<option value="${esc(p.id)}" ${p.id === memberProvider ? "selected" : ""}${!avail && p.id !== memberProvider ? " disabled" : ""}>${esc(label)}</option>`;
+                   })
+                   .join("")}
+               </select>
+             </label>
+             <label>模型（留空沿用默认）
+               <input type="text" name="model" class="input mono" list="${esc(memberEditDatalistId)}" value="${esc(m.model || "")}" placeholder="${esc(m.effectiveModel || getProviderDefaultModel(memberProvider) || "")}" />
+               <datalist id="${esc(memberEditDatalistId)}" data-member-edit-datalist>${memberEditDatalistOptions}</datalist>
+             </label>
+           </div>
+           <div class="member-edit-model-hint hidden" data-member-edit-model-hint></div>
            <div class="form-row-2">
              <label>思考强度
                <select name="effort" class="input">
-                 <option value="" ${!m.effort ? "selected" : ""}>默认</option>
-                 <option value="low" ${m.effort === "low" ? "selected" : ""}>low</option>
-                 <option value="medium" ${m.effort === "medium" ? "selected" : ""}>medium</option>
-                 <option value="high" ${m.effort === "high" ? "selected" : ""}>high</option>
-                 <option value="xhigh" ${m.effort === "xhigh" ? "selected" : ""}>xhigh</option>
+                 <option value="" ${!memberEffortVal ? "selected" : ""}>默认</option>
+                 ${memberEditEfforts
+                   .map(
+                     (lv) =>
+                       `<option value="${esc(lv)}" ${memberEffortVal === lv ? "selected" : ""}>${esc(EFFORT_LABELS[lv] || lv)}</option>`,
+                   )
+                   .join("")}
                </select>
              </label>
              <label>执行模式
@@ -10297,7 +10422,7 @@ function renderCollabMemberDrawerHtml(chat) {
       ? rt.lastActivity || "处理中..."
       : isInterrupted
         ? recMember?.lastActivity || "断点中断 · 等待恢复"
-        : m.effectiveModel || "默认模型";
+        : memberModelDisplay;
 
     return `
     <div class="gc-drawer-card${m.dynamic ? " is-dynamic" : ""}${busy ? " is-busy" : ""}${isInterrupted ? " is-interrupted" : ""}${isError ? " is-error" : ""}" data-member-card="${esc(m.id)}">
@@ -10313,13 +10438,14 @@ function renderCollabMemberDrawerHtml(chat) {
               ${renderSpecialtyPillHtml(m.specialty, { compact: true })}
               ${m.dynamic ? `<span class="gc-dynamic-badge" title="${esc(m.allocationReason || "主管理按工作量动态分配")}">主管分配</span>` : ""}
             </div>
-            <div class="${isInterrupted ? "gc-drawer-sub-interrupted" : "muted"} truncate" style="font-size:11px;">${esc(subText)}</div>
+            <div class="${isInterrupted ? "gc-drawer-sub-interrupted" : "muted"} truncate" style="font-size:11px;" title="${esc(subText)}">${esc(subText)}</div>
           </div>
         </div>
         <span class="gc-member-state-dot ${stateDotCls}" title="${esc(stateDotTitle)}"></span>
       </div>
       ${renderMemberDrawerProgressHtml(chat, m)}
       <div class="gc-drawer-card-meta">
+        ${memberProvider !== "agy" ? `<div class="gc-drawer-model-meta mono truncate" title="${esc(getCliProviderDisplayName(memberProvider))} · ${esc(m.effectiveModel || m.model || "默认模型")}">模型: ${esc(memberModelDisplay)}</div>` : ""}
         ${m.currentTask ? `<div class="gc-drawer-task" title="${esc(m.currentTask)}">任务: ${esc(m.currentTask)}</div>` : ""}
         ${ownedPathsHtml}
         ${m.allocationReason ? `<div class="truncate" title="${esc(m.allocationReason)}">分配原因: ${esc(m.allocationReason)}</div>` : ""}
@@ -10373,74 +10499,1254 @@ function renderCollabMemberDrawerHtml(chat) {
 
 // ==================== T3 Code Unified Composer Engine ====================
 
-function getModelCatalog() {
-  return Array.isArray(state.models) && state.models.length ? state.models : DEFAULT_MODELS_UI;
+function normalizeCliProviderId(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  if (!s || s === "antigravity" || s === "agy") return "agy";
+  if (s === "codex" || s === "codex-cli") return "codex";
+  if (s === "claude" || s === "claude-code") return "claude";
+  return s;
 }
 
-function getModelFamilies() {
-  const catalog = getModelCatalog();
-  const byBase = new Map();
-  for (const m of catalog) {
-    const key = m.baseId || m.id;
-    if (!byBase.has(key)) {
-      byBase.set(key, {
-        baseId: key,
-        baseLabel: m.baseLabel || m.label || m.id,
-        provider: m.provider || "Other",
-        variants: [],
+function getProviderInfo(providerId) {
+  const id = normalizeCliProviderId(providerId);
+  return (Array.isArray(state.providers) ? state.providers : []).find(
+    (p) => normalizeCliProviderId(p?.id) === id,
+  ) || null;
+}
+
+function getCliProviderShortName(providerId) {
+  const id = normalizeCliProviderId(providerId);
+  if (CLI_PROVIDER_META[id]?.shortLabel) return CLI_PROVIDER_META[id].shortLabel;
+  const info = getProviderInfo(id);
+  if (info?.name) return String(info.name).trim();
+  return id ? id.charAt(0).toUpperCase() + id.slice(1) : "Antigravity";
+}
+
+function getCliProviderDisplayName(providerId) {
+  const id = normalizeCliProviderId(providerId);
+  if (CLI_PROVIDER_META[id]?.name) return CLI_PROVIDER_META[id].name;
+  const info = getProviderInfo(id);
+  if (info?.name) return String(info.name).trim();
+  return getCliProviderShortName(id);
+}
+
+function getDefaultCliProviderId() {
+  if (state.defaultProvider) return normalizeCliProviderId(state.defaultProvider);
+  const def = (Array.isArray(state.providers) ? state.providers : []).find((p) => p?.isDefault);
+  if (def?.id) return normalizeCliProviderId(def.id);
+  const cfgDef = state.config?.providers?.defaultProvider;
+  if (cfgDef) return normalizeCliProviderId(cfgDef);
+  return "agy";
+}
+
+function isProviderConnected(p) {
+  if (!p || typeof p !== "object") return false;
+  if (typeof p.connected === "boolean") return p.connected;
+  if (typeof p.enabled === "boolean") return p.enabled && p.available !== false;
+  return p.available !== false;
+}
+
+function isProviderDefault(p) {
+  if (!p || typeof p !== "object") return false;
+  if (typeof p.isDefault === "boolean") return p.isDefault;
+  return normalizeCliProviderId(p.id) === getDefaultCliProviderId();
+}
+
+function formatCliVersionShort(version) {
+  const raw = String(version || "").trim();
+  if (!raw) return "";
+  const m = raw.match(/\bv?(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?)/);
+  if (m) return `v${m[1]}`;
+  return raw.split(/\s+/)[0];
+}
+
+function getSortedProvidersList() {
+  const raw = Array.isArray(state.providers) && state.providers.length > 0
+    ? state.providers
+    : [
+        { id: "agy", name: "Antigravity", available: true, enabled: true, connected: true, isDefault: true, version: "", defaultModel: "", defaultEffort: "", models: [] },
+      ];
+  const defId = getDefaultCliProviderId();
+  const byId = new Map();
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const id = normalizeCliProviderId(item.id);
+    if (!byId.has(id)) {
+      const avail = item.available !== false;
+      const connected =
+        typeof item.connected === "boolean"
+          ? item.connected
+          : typeof item.enabled === "boolean"
+            ? item.enabled && avail
+            : avail;
+      byId.set(id, {
+        ...item,
+        id,
+        name: String(item.name || getCliProviderDisplayName(id)).trim(),
+        available: avail,
+        enabled: typeof item.enabled === "boolean" ? item.enabled : connected,
+        connected,
+        isDefault: typeof item.isDefault === "boolean" ? item.isDefault : id === defId,
       });
     }
-    byBase.get(key).variants.push(m);
   }
-  return [...byBase.values()];
+  if (!byId.has("agy")) {
+    byId.set("agy", {
+      id: "agy",
+      name: "Antigravity",
+      available: true,
+      enabled: true,
+      connected: true,
+      isDefault: defId === "agy",
+      version: "",
+      defaultModel: "",
+      defaultEffort: "",
+      models: [],
+    });
+  }
+  return [...byId.values()].sort((a, b) => {
+    const ia = CLI_PROVIDER_ORDER.indexOf(a.id);
+    const ib = CLI_PROVIDER_ORDER.indexOf(b.id);
+    if (ia !== -1 || ib !== -1) return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+    return a.id.localeCompare(b.id);
+  });
 }
 
-function describeActiveModel(modelId, explicitEffort = "") {
-  const rawId = String(modelId || "").trim() || "gemini-2.5-pro";
-  const catalog = getModelCatalog();
-  const exact = catalog.find((m) => m.id === rawId);
-  if (exact) {
-    const fam = getModelFamilies().find((f) => f.baseId === exact.baseId);
-    const availableEfforts = (fam?.variants || []).map((v) => v.effort).filter(Boolean);
+function normalizeModelEntry(raw, fallbackCliProvider = "agy") {
+  if (!raw) return null;
+  if (typeof raw === "string") {
+    const id = raw.trim();
+    if (!id) return null;
+    const cli = normalizeCliProviderId(fallbackCliProvider);
     return {
-      id: exact.id,
-      baseId: exact.baseId,
-      baseLabel: exact.baseLabel || exact.label,
-      label: exact.label,
-      effort: explicitEffort || exact.effort || "",
-      provider: exact.provider || "Other",
-      availableEfforts,
+      id,
+      label: id,
+      baseId: id,
+      baseLabel: id,
+      effort: "",
+      defaultEffort: "",
+      effortMode: cli === "agy" ? "suffix" : "flag",
+      provider: getCliProviderDisplayName(cli),
+      cliProvider: cli,
+      contextWindowMax: 0,
+      isDefault: false,
+      description: "",
     };
   }
-  const effMatch = rawId.match(/^(.*)-(low|medium|high|xhigh|max)$/i);
-  const effort = explicitEffort || (effMatch ? effMatch[2].toLowerCase() : "");
-  const baseId = effMatch ? effMatch[1] : rawId;
+  if (typeof raw !== "object") return null;
+  const id = String(raw.id || "").trim();
+  if (!id) return null;
+  const cli = normalizeCliProviderId(raw.cliProvider || fallbackCliProvider);
+  const effortMode =
+    raw.effortMode === "flag" || raw.effortMode === "suffix"
+      ? raw.effortMode
+      : cli === "agy"
+        ? "suffix"
+        : "flag";
+  const supportedEfforts = Array.isArray(raw.supportedEfforts)
+    ? [...new Set(raw.supportedEfforts.map((e) => String(e || "").trim().toLowerCase()).filter(Boolean))]
+    : undefined;
+  const baseId = String(raw.baseId || id).trim() || id;
+  const label = String(raw.label || id).trim() || id;
+  const baseLabel = String(raw.baseLabel || label || baseId).trim() || baseId;
   return {
-    id: rawId,
+    id,
+    label,
     baseId,
-    baseLabel: baseId,
-    label: rawId,
-    effort,
-    provider: "Other",
-    availableEfforts: effort ? ["low", "medium", "high", "xhigh"] : [],
+    baseLabel,
+    effort: String(raw.effort || "").trim().toLowerCase(),
+    defaultEffort: String(raw.defaultEffort || "").trim().toLowerCase(),
+    ...(supportedEfforts !== undefined ? { supportedEfforts } : {}),
+    effortMode,
+    provider: String(raw.provider || (cli === "agy" ? "Other" : getCliProviderDisplayName(cli))).trim(),
+    cliProvider: cli,
+    contextWindowMax: Number(raw.contextWindowMax || 0) || 0,
+    isDefault: Boolean(raw.isDefault),
+    description: String(raw.description || "").trim(),
   };
 }
 
-function resolveModelForFamilyAndEffort(baseId, desiredEffort = "") {
-  const fam = getModelFamilies().find((f) => f.baseId === baseId);
-  if (!fam || !fam.variants.length) {
-    return { model: desiredEffort ? `${baseId}-${desiredEffort}` : baseId, effort: desiredEffort };
+function mergeNormalizedModelEntry(prev, next) {
+  if (!prev) return next;
+  if (!next) return prev;
+  const supportedEfforts =
+    Array.isArray(next.supportedEfforts) && next.supportedEfforts.length > 0
+      ? next.supportedEfforts
+      : Array.isArray(prev.supportedEfforts)
+        ? prev.supportedEfforts
+        : next.supportedEfforts;
+  return {
+    ...prev,
+    ...next,
+    label: next.label && next.label !== next.id ? next.label : prev.label || next.label,
+    baseLabel: next.baseLabel && next.baseLabel !== next.baseId ? next.baseLabel : prev.baseLabel || next.baseLabel,
+    effort: next.effort || prev.effort || "",
+    defaultEffort: next.defaultEffort || prev.defaultEffort || "",
+    ...(supportedEfforts !== undefined ? { supportedEfforts } : {}),
+    effortMode: next.effortMode || prev.effortMode || (next.cliProvider === "agy" ? "suffix" : "flag"),
+    provider: next.provider && next.provider !== "Other" ? next.provider : prev.provider || next.provider,
+    contextWindowMax: next.contextWindowMax || prev.contextWindowMax || 0,
+    isDefault: Boolean(prev.isDefault || next.isDefault),
+    description: next.description || prev.description || "",
+  };
+}
+
+function getUnifiedModelCatalog() {
+  const byKey = new Map();
+  const pushEntry = (raw, fallbackCli = "agy") => {
+    const norm = normalizeModelEntry(raw, fallbackCli);
+    if (!norm) return;
+    const key = `${norm.cliProvider}::${norm.id}`;
+    byKey.set(key, mergeNormalizedModelEntry(byKey.get(key), norm));
+  };
+
+  let hasAgyFromModels = false;
+  if (Array.isArray(state.models)) {
+    for (const m of state.models) {
+      const norm = normalizeModelEntry(m, "agy");
+      if (!norm) continue;
+      if (norm.cliProvider === "agy") hasAgyFromModels = true;
+      pushEntry(norm, norm.cliProvider);
+    }
   }
-  if (desiredEffort) {
-    const exact = fam.variants.find((v) => v.effort === desiredEffort);
-    if (exact) return { model: exact.id, effort: exact.effort };
+  if (Array.isArray(state.providers)) {
+    for (const p of state.providers) {
+      const cli = normalizeCliProviderId(p?.id);
+      if (cli === "agy" && hasAgyFromModels) continue;
+      if (Array.isArray(p?.models)) {
+        for (const m of p.models) pushEntry(m, cli);
+      }
+    }
+  }
+
+  let hasAgy = false;
+  for (const m of byKey.values()) {
+    if (m.cliProvider === "agy") {
+      hasAgy = true;
+      break;
+    }
+  }
+  if (!hasAgy) {
+    for (const m of DEFAULT_MODELS_UI) pushEntry(m, "agy");
+  }
+
+  // Enrich default model / default effort hints from /api/providers metadata
+  const list = [...byKey.values()];
+  if (Array.isArray(state.providers)) {
+    for (const p of state.providers) {
+      const cli = normalizeCliProviderId(p?.id);
+      const provDefaultModel = String(p?.defaultModel || "").trim();
+      const provDefaultEffort = String(p?.defaultEffort || "").trim().toLowerCase();
+      const cliModels = list.filter((m) => m.cliProvider === cli);
+      const hasMarkedDefault = cliModels.some((m) => m.isDefault);
+      for (const m of cliModels) {
+        if (!hasMarkedDefault && provDefaultModel && (m.id === provDefaultModel || m.baseId === provDefaultModel)) {
+          m.isDefault = true;
+        }
+        if (m.effortMode === "flag" && !m.defaultEffort && provDefaultEffort) {
+          m.defaultEffort = provDefaultEffort;
+        }
+      }
+    }
+  }
+  return list;
+}
+
+function getModelCatalogForProvider(cliProvider = "agy") {
+  const target = normalizeCliProviderId(cliProvider);
+  const all = getUnifiedModelCatalog();
+  return all.filter((m) => m.cliProvider === target);
+}
+
+function getModelCatalog(cliProvider = "") {
+  const raw = String(cliProvider || "").trim().toLowerCase();
+  if (raw && raw !== "all") return getModelCatalogForProvider(raw);
+  return getUnifiedModelCatalog();
+}
+
+function getProviderDefaultModel(cliProvider = "agy") {
+  const cli = normalizeCliProviderId(cliProvider);
+  const pInfo = getProviderInfo(cli);
+  const catalog = getModelCatalogForProvider(cli);
+  if (pInfo?.defaultModel) return String(pInfo.defaultModel).trim();
+  const marked = catalog.find((m) => m.isDefault);
+  if (marked?.id) return marked.id;
+  if (catalog[0]?.id) return catalog[0].id;
+  return cli === "agy" ? "gemini-2.5-pro" : "";
+}
+
+function getProviderDefaultEffort(cliProvider = "agy", modelId = "") {
+  const cli = normalizeCliProviderId(cliProvider);
+  const cleanId = String(modelId || "").trim();
+  const catalog = getModelCatalogForProvider(cli);
+  if (cleanId) {
+    const exact = catalog.find((m) => m.id === cleanId || m.baseId === cleanId);
+    if (exact?.defaultEffort) return exact.defaultEffort;
+    if (exact?.effort) return exact.effort;
+  }
+  const pInfo = getProviderInfo(cli);
+  return String(pInfo?.defaultEffort || "").trim().toLowerCase();
+}
+
+function getModelFamilies(cliProvider = "agy") {
+  const raw = String(cliProvider || "").trim().toLowerCase();
+  const isAll = raw === "all";
+  const target = isAll ? "" : normalizeCliProviderId(raw || "agy");
+  const catalog = isAll ? getUnifiedModelCatalog() : getModelCatalogForProvider(target);
+  const byKey = new Map();
+  for (const m of catalog) {
+    const baseId = m.baseId || m.id;
+    const key = isAll ? `${m.cliProvider}::${baseId}` : baseId;
+    if (!byKey.has(key)) {
+      byKey.set(key, {
+        baseId,
+        baseLabel: m.baseLabel || m.label || m.id,
+        provider: m.provider || (m.cliProvider === "agy" ? "Other" : getCliProviderDisplayName(m.cliProvider)),
+        cliProvider: m.cliProvider,
+        effortMode: m.effortMode || (m.cliProvider === "agy" ? "suffix" : "flag"),
+        defaultEffort: m.defaultEffort || "",
+        supportedEfforts: Array.isArray(m.supportedEfforts) ? [...m.supportedEfforts] : undefined,
+        isDefault: Boolean(m.isDefault),
+        description: m.description || "",
+        contextWindowMax: m.contextWindowMax || 0,
+        variants: [],
+      });
+    }
+    const fam = byKey.get(key);
+    fam.variants.push(m);
+    if (m.isDefault) fam.isDefault = true;
+    if (!fam.description && m.description) fam.description = m.description;
+    if (!fam.defaultEffort && m.defaultEffort) fam.defaultEffort = m.defaultEffort;
+    if (!fam.contextWindowMax && m.contextWindowMax) fam.contextWindowMax = m.contextWindowMax;
+    if (Array.isArray(m.supportedEfforts)) {
+      if (!Array.isArray(fam.supportedEfforts)) {
+        fam.supportedEfforts = [...m.supportedEfforts];
+      } else {
+        for (const e of m.supportedEfforts) {
+          if (!fam.supportedEfforts.includes(e)) fam.supportedEfforts.push(e);
+        }
+      }
+    }
+  }
+  return [...byKey.values()];
+}
+
+function sortEffortLevels(levels = []) {
+  return [...new Set((levels || []).map((e) => String(e || "").trim().toLowerCase()).filter(Boolean))].sort((a, b) => {
+    const ia = EFFORT_ORDER.indexOf(a);
+    const ib = EFFORT_ORDER.indexOf(b);
+    return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+  });
+}
+
+function describeActiveModel(modelId, explicitEffort = "", cliProvider = "") {
+  const cleanExplicitProv = String(cliProvider || "").trim();
+  const cleanExplicitEffort = String(explicitEffort || "").trim().toLowerCase();
+  const rawInputId = String(modelId || "").trim();
+
+  let resolvedCli = cleanExplicitProv ? normalizeCliProviderId(cleanExplicitProv) : "";
+  if (!resolvedCli && rawInputId) {
+    const all = getUnifiedModelCatalog();
+    const agyHit = all.find((m) => m.cliProvider === "agy" && m.id === rawInputId);
+    const anyHit = agyHit || all.find((m) => m.id === rawInputId || m.baseId === rawInputId);
+    resolvedCli = anyHit ? anyHit.cliProvider : "agy";
+  }
+  if (!resolvedCli) resolvedCli = "agy";
+
+  const pInfo = getProviderInfo(resolvedCli);
+  const rawId = rawInputId || getProviderDefaultModel(resolvedCli);
+  const catalog = getModelCatalogForProvider(resolvedCli);
+  const exact = rawId
+    ? catalog.find((m) => m.id === rawId) || catalog.find((m) => m.effortMode === "flag" && m.baseId === rawId)
+    : null;
+
+  if (exact) {
+    const effMode = exact.effortMode || (resolvedCli === "agy" ? "suffix" : "flag");
+    const fam = getModelFamilies(resolvedCli).find((f) => f.baseId === (exact.baseId || exact.id));
+    if (effMode === "flag") {
+      const explicitSupported = Array.isArray(exact.supportedEfforts)
+        ? exact.supportedEfforts
+        : Array.isArray(fam?.supportedEfforts)
+          ? fam.supportedEfforts
+          : undefined;
+      const resolvedEffort =
+        cleanExplicitEffort ||
+        exact.defaultEffort ||
+        exact.effort ||
+        String(pInfo?.defaultEffort || "").trim().toLowerCase() ||
+        "";
+      let availableEfforts = [];
+      if (explicitSupported !== undefined) {
+        availableEfforts = sortEffortLevels(
+          resolvedEffort && explicitSupported.length > 0 && !explicitSupported.includes(resolvedEffort)
+            ? [...explicitSupported, resolvedEffort]
+            : explicitSupported,
+        );
+      } else if (resolvedEffort) {
+        availableEfforts = sortEffortLevels(["low", "medium", "high", resolvedEffort]);
+      }
+      return {
+        id: exact.id,
+        baseId: exact.baseId || exact.id,
+        baseLabel: exact.baseLabel || exact.label || exact.id,
+        label: exact.label || exact.id,
+        effort: availableEfforts.length > 0 || explicitSupported === undefined ? resolvedEffort : "",
+        defaultEffort: exact.defaultEffort || "",
+        effortMode: "flag",
+        provider: exact.provider || getCliProviderDisplayName(resolvedCli),
+        cliProvider: resolvedCli,
+        availableEfforts,
+        isDefault: Boolean(exact.isDefault),
+        description: exact.description || "",
+        contextWindowMax: exact.contextWindowMax || 0,
+      };
+    }
+
+    const availableEfforts = sortEffortLevels((fam?.variants || []).map((v) => v.effort).filter(Boolean));
+    return {
+      id: exact.id,
+      baseId: exact.baseId || exact.id,
+      baseLabel: exact.baseLabel || exact.label || exact.id,
+      label: exact.label || exact.id,
+      effort: cleanExplicitEffort || exact.effort || "",
+      defaultEffort: exact.defaultEffort || "",
+      effortMode: "suffix",
+      provider: exact.provider || "Other",
+      cliProvider: resolvedCli,
+      availableEfforts,
+      isDefault: Boolean(exact.isDefault),
+      description: exact.description || "",
+      contextWindowMax: exact.contextWindowMax || 0,
+    };
+  }
+
+  // Fallback when active model ID is custom / not yet in catalog
+  if (resolvedCli !== "agy") {
+    const fallbackEffort =
+      cleanExplicitEffort || String(pInfo?.defaultEffort || "").trim().toLowerCase() || "";
+    const fallbackEfforts = fallbackEffort
+      ? sortEffortLevels(["low", "medium", "high", "xhigh", fallbackEffort])
+      : [];
+    return {
+      id: rawId,
+      baseId: rawId,
+      baseLabel: rawId || "默认模型",
+      label: rawId || "默认模型",
+      effort: fallbackEffort,
+      defaultEffort: String(pInfo?.defaultEffort || "").trim().toLowerCase(),
+      effortMode: "flag",
+      provider: getCliProviderDisplayName(resolvedCli),
+      cliProvider: resolvedCli,
+      availableEfforts: fallbackEfforts,
+      isDefault: false,
+      description: "",
+      contextWindowMax: 0,
+    };
+  }
+
+  const fallbackAgyId = rawId || "gemini-2.5-pro";
+  const effMatch = fallbackAgyId.match(EFFORT_SUFFIX_RE);
+  const effort = cleanExplicitEffort || (effMatch ? effMatch[2].toLowerCase() : "");
+  const baseId = effMatch ? effMatch[1] : fallbackAgyId;
+  return {
+    id: fallbackAgyId,
+    baseId,
+    baseLabel: baseId,
+    label: fallbackAgyId,
+    effort,
+    defaultEffort: "",
+    effortMode: "suffix",
+    provider: "Other",
+    cliProvider: "agy",
+    availableEfforts: effort ? sortEffortLevels(["low", "medium", "high", "xhigh", effort]) : [],
+    isDefault: false,
+    description: "",
+    contextWindowMax: 0,
+  };
+}
+
+function resolveModelForFamilyAndEffort(baseId, desiredEffort = "", cliProvider = "agy") {
+  const targetCli = normalizeCliProviderId(cliProvider);
+  const cleanDesired = String(desiredEffort || "").trim().toLowerCase();
+  const fam = getModelFamilies(targetCli).find((f) => f.baseId === baseId);
+  const exactInCatalog = fam?.variants?.[0] || getModelCatalogForProvider(targetCli).find((m) => m.id === baseId || m.baseId === baseId) || null;
+  const effMode =
+    fam?.effortMode ||
+    exactInCatalog?.effortMode ||
+    (targetCli === "agy" ? "suffix" : "flag");
+
+  if (effMode === "flag") {
+    const modelId = exactInCatalog?.id || baseId;
+    const supported = Array.isArray(exactInCatalog?.supportedEfforts)
+      ? exactInCatalog.supportedEfforts
+      : Array.isArray(fam?.supportedEfforts)
+        ? fam.supportedEfforts
+        : undefined;
+    const provDefEff = getProviderDefaultEffort(targetCli, modelId);
+    const modelDefEff = exactInCatalog?.defaultEffort || fam?.defaultEffort || provDefEff;
+    let resolvedEffort = "";
+    if (supported !== undefined) {
+      if (supported.length === 0) {
+        resolvedEffort = "";
+      } else if (cleanDesired && supported.includes(cleanDesired)) {
+        resolvedEffort = cleanDesired;
+      } else if (modelDefEff && supported.includes(modelDefEff)) {
+        resolvedEffort = modelDefEff;
+      } else {
+        const pref = ["medium", "high", "low", "xhigh", "minimal", "none"];
+        resolvedEffort = pref.find((e) => supported.includes(e)) || supported[0];
+      }
+    } else {
+      resolvedEffort = cleanDesired || modelDefEff || "";
+    }
+    return { provider: targetCli, model: modelId, effort: resolvedEffort };
+  }
+
+  // effortMode === "suffix" (agy)
+  if (!fam || !fam.variants.length) {
+    return {
+      provider: targetCli,
+      model: cleanDesired ? `${baseId}-${cleanDesired}` : baseId,
+      effort: cleanDesired,
+    };
+  }
+  if (cleanDesired) {
+    const exact = fam.variants.find((v) => v.effort === cleanDesired);
+    if (exact) return { provider: targetCli, model: exact.id, effort: exact.effort };
   }
   const prefOrder = ["high", "medium", "xhigh", "low", ""];
   for (const e of prefOrder) {
     const hit = fam.variants.find((v) => v.effort === e);
-    if (hit) return { model: hit.id, effort: hit.effort };
+    if (hit) return { provider: targetCli, model: hit.id, effort: hit.effort };
   }
-  return { model: fam.variants[0].id, effort: fam.variants[0].effort || "" };
+  return {
+    provider: targetCli,
+    model: fam.variants[0].id,
+    effort: fam.variants[0].effort || "",
+  };
+}
+
+function formatProviderModelDisplay(cliProvider, modelId = "", effort = "") {
+  const cli = normalizeCliProviderId(cliProvider);
+  const rawModel = String(modelId || "").trim();
+  const baseText = rawModel || "默认模型";
+  const effShort = effort ? SHORT_EFFORT_LABELS[String(effort).trim().toLowerCase()] || effort : "";
+  const withEff = effShort && rawModel && !rawModel.toLowerCase().endsWith(`-${String(effort).trim().toLowerCase()}`)
+    ? `${baseText} · ${effShort}`
+    : baseText;
+  if (cli !== "agy") {
+    return `${getCliProviderShortName(cli)} · ${withEff}`;
+  }
+  return withEff;
+}
+
+function getModelsCatalogRenderSig() {
+  const pSig = (Array.isArray(state.providers) ? state.providers : [])
+    .map(
+      (p) =>
+        `${p?.id || ""}:${p?.available === false ? 0 : 1}:${isProviderConnected(p) ? 1 : 0}:${isProviderDefault(p) ? 1 : 0}:${p?.defaultModel || ""}:${p?.defaultEffort || ""}:${p?.modelCount ?? (Array.isArray(p?.models) ? p.models.length : 0)}`,
+    )
+    .join(",");
+  return `${state.defaultProvider || ""}|${state.models.length}|${pSig}`;
+}
+
+function syncSettingsModelSuggestions() {
+  const datalist = document.getElementById("modelSuggestions");
+  if (!datalist) return;
+  const unified = getUnifiedModelCatalog();
+  const seen = new Set();
+  const entries = [];
+  const push = (m) => {
+    const id = String(m?.id || "").trim();
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    const cli = normalizeCliProviderId(m.cliProvider || "agy");
+    const prefix = cli !== "agy" ? `${getCliProviderShortName(cli)} · ` : "";
+    const baseName = m.label && m.label !== id ? m.label : "";
+    const suffix = m.isDefault ? " (默认)" : "";
+    const hintLabel = prefix || baseName || suffix ? `${prefix}${baseName || id}${suffix}` : "";
+    entries.push({ id, hintLabel });
+  };
+  // Prefer models from connected providers first, then available providers, then remaining & baseline models
+  const sortedProvs = getSortedProvidersList();
+  const connectedSet = new Set(sortedProvs.filter((p) => isProviderConnected(p)).map((p) => p.id));
+  const availSet = new Set(sortedProvs.filter((p) => p.available !== false).map((p) => p.id));
+  for (const m of unified) {
+    if (connectedSet.has(m.cliProvider)) push(m);
+  }
+  for (const m of unified) {
+    if (availSet.has(m.cliProvider)) push(m);
+  }
+  for (const m of unified) push(m);
+  for (const m of DEFAULT_MODELS_UI) push(m);
+  datalist.innerHTML = entries
+    .map((e) => `<option value="${esc(e.id)}"${e.hintLabel ? ` label="${esc(e.hintLabel)}"` : ""}></option>`)
+    .join("");
+}
+
+let _modelsAndProvidersLoadPromise = null;
+
+function isRicherAgyCatalog(candidate = [], existing = []) {
+  if (!Array.isArray(candidate) || candidate.length === 0) return false;
+  if (!Array.isArray(existing) || existing.length === 0) return true;
+  const candHasEffort = candidate.some((m) => Boolean(m?.effort));
+  const existHasEffort = existing.some((m) => Boolean(m?.effort));
+  if (existHasEffort && !candHasEffort) return false;
+  if (candHasEffort && !existHasEffort) return true;
+  return candidate.length >= existing.length;
+}
+
+function applyModelsAndProvidersPayload(mRes, pRes) {
+  const prevModelsNorm = (Array.isArray(state.models) ? state.models : [])
+    .map((m) => normalizeModelEntry(m, "agy"))
+    .filter(Boolean);
+  const prevAgyModels = prevModelsNorm.filter((m) => m.cliProvider === "agy");
+
+  const nextDefaultRaw = String(
+    pRes?.defaultProvider || mRes?.defaultProvider || pRes?.config?.providers?.defaultProvider || "",
+  ).trim();
+  if (nextDefaultRaw) {
+    state.defaultProvider = normalizeCliProviderId(nextDefaultRaw);
+  }
+  if (pRes?.config && typeof pRes.config === "object") {
+    state.config = pRes.config;
+  } else if (mRes?.config && typeof mRes.config === "object") {
+    state.config = mRes.config;
+  }
+
+  const hasExplicitModels = Array.isArray(mRes?.models);
+  const mResModelsNorm = hasExplicitModels
+    ? mRes.models.map((m) => normalizeModelEntry(m, "agy")).filter(Boolean)
+    : [];
+  const mResAgyModels = mResModelsNorm.filter((m) => m.cliProvider === "agy");
+
+  const rawProviders = Array.isArray(pRes?.providers)
+    ? pRes.providers
+    : Array.isArray(pRes)
+      ? pRes
+      : Array.isArray(mRes?.providers)
+        ? mRes.providers
+        : null;
+
+  let resolvedAgyModels = mResAgyModels.length > 0 ? mResAgyModels : prevAgyModels;
+
+  if (rawProviders && rawProviders.length > 0) {
+    const resolvedDef =
+      state.defaultProvider ||
+      normalizeCliProviderId(rawProviders.find((x) => x?.isDefault)?.id || state.config?.providers?.defaultProvider || "agy");
+    if (!state.defaultProvider && resolvedDef) {
+      state.defaultProvider = resolvedDef;
+    }
+    state.providers = rawProviders.map((p) => {
+      const cli = normalizeCliProviderId(p?.id);
+      const avail = p?.available !== false;
+      const connected =
+        typeof p?.connected === "boolean"
+          ? p.connected
+          : typeof p?.enabled === "boolean"
+            ? p.enabled && avail
+            : avail;
+      let normModels = Array.isArray(p?.models)
+        ? p.models.map((m) => normalizeModelEntry(m, cli)).filter(Boolean)
+        : [];
+      if (cli === "agy") {
+        if (mResAgyModels.length > 0) {
+          normModels = isRicherAgyCatalog(normModels, mResAgyModels) && normModels.length > mResAgyModels.length
+            ? normModels
+            : mResAgyModels;
+          resolvedAgyModels = normModels;
+        } else if (prevAgyModels.length > 0 && !isRicherAgyCatalog(normModels, prevAgyModels)) {
+          normModels = prevAgyModels;
+          resolvedAgyModels = prevAgyModels;
+        } else if (normModels.length > 0) {
+          resolvedAgyModels = normModels;
+        }
+      }
+      const computedCount =
+        cli === "agy" && normModels.length > 0
+          ? normModels.length
+          : Number.isFinite(Number(p?.modelCount))
+            ? Number(p.modelCount)
+            : normModels.length;
+      return {
+        ...p,
+        id: cli,
+        name: String(p?.name || getCliProviderDisplayName(cli)).trim(),
+        available: avail,
+        enabled: typeof p?.enabled === "boolean" ? p.enabled : connected,
+        connected,
+        isDefault: typeof p?.isDefault === "boolean" ? p.isDefault : cli === resolvedDef,
+        binary: String(p?.binary || cli).trim(),
+        binaryPath: String(p?.binaryPath || "").trim(),
+        binPath: String(p?.binPath || "").trim(),
+        codexHome: String(p?.codexHome || "").trim(),
+        version: String(p?.version || "").trim(),
+        defaultModel: String(p?.defaultModel || "").trim(),
+        defaultEffort: String(p?.defaultEffort || "").trim().toLowerCase(),
+        modelCount: computedCount,
+        configSource: String(p?.configSource || "").trim(),
+        catalogPath: String(p?.catalogPath || "").trim(),
+        error: String(p?.error || "").trim(),
+        models: normModels,
+      };
+    });
+  }
+
+  const byKey = new Map();
+  const push = (raw, fallbackCli = "agy") => {
+    const norm = normalizeModelEntry(raw, fallbackCli);
+    if (!norm) return;
+    const key = `${norm.cliProvider}::${norm.id}`;
+    byKey.set(key, mergeNormalizedModelEntry(byKey.get(key), norm));
+  };
+
+  // Authoritative agy list (preserves rich dynamic agy models against static preset overwrites)
+  for (const m of resolvedAgyModels) push(m, "agy");
+
+  if (hasExplicitModels) {
+    for (const m of mResModelsNorm) {
+      if (m.cliProvider !== "agy") push(m, m.cliProvider);
+    }
+    if (Array.isArray(state.providers)) {
+      for (const p of state.providers) {
+        if (p.id !== "agy" && isProviderConnected(p) && Array.isArray(p?.models)) {
+          for (const m of p.models) push(m, p.id);
+        }
+      }
+    }
+  } else {
+    const refreshedNonAgySet = new Set(
+      (Array.isArray(state.providers) ? state.providers : [])
+        .filter((p) => p.id !== "agy")
+        .map((p) => p.id),
+    );
+    for (const m of prevModelsNorm) {
+      if (m.cliProvider !== "agy" && !refreshedNonAgySet.has(m.cliProvider)) {
+        push(m, m.cliProvider);
+      }
+    }
+    if (Array.isArray(state.providers)) {
+      for (const p of state.providers) {
+        if (p.id !== "agy" && isProviderConnected(p) && Array.isArray(p?.models)) {
+          for (const m of p.models) push(m, p.id);
+        }
+      }
+    }
+  }
+
+  if (hasExplicitModels || byKey.size > 0) {
+    state.models = [...byKey.values()];
+  }
+
+  syncSettingsModelSuggestions();
+  populateInviteRoleProviderSelect();
+  syncInviteRoleModelSuggestions();
+  renderSettingsCliProvidersSection();
+}
+
+async function loadModelsAndProvidersCatalog({ force = false } = {}) {
+  if (!force && _modelsAndProvidersLoadPromise) {
+    return _modelsAndProvidersLoadPromise;
+  }
+  const providersUrl = force ? "/api/providers?refresh=1" : "/api/providers";
+  const modelsUrl = force ? "/api/models?refresh=1&provider=all" : "/api/models?provider=all";
+  const req = Promise.all([
+    api(modelsUrl).catch(() => null),
+    api(providersUrl).catch(() => null),
+  ])
+    .then(([mRes, pRes]) => {
+      applyModelsAndProvidersPayload(mRes, pRes);
+      scheduleUiFlush({ workspace: true });
+      return { models: state.models, providers: state.providers, defaultProvider: getDefaultCliProviderId() };
+    })
+    .finally(() => {
+      if (_modelsAndProvidersLoadPromise === req) _modelsAndProvidersLoadPromise = null;
+    });
+  _modelsAndProvidersLoadPromise = req;
+  return req;
+}
+
+async function detectCliProviders({ silent = false, providerId = "", binPath = "", codexHome = "" } = {}) {
+  if (state.cliProvidersUi.detecting && silent) {
+    renderSettingsCliProvidersSection();
+    return state.providers;
+  }
+  state.cliProvidersUi.detecting = true;
+  renderSettingsCliProvidersSection();
+  try {
+    const body = {};
+    if (providerId) body.providerId = normalizeCliProviderId(providerId);
+    if (binPath !== undefined && binPath !== "") body.binPath = String(binPath).trim();
+    if (codexHome !== undefined && codexHome !== "") body.codexHome = String(codexHome).trim();
+    const res = await api("/api/providers/detect", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    applyModelsAndProvidersPayload(null, res);
+    scheduleUiFlush({ workspace: true });
+    if (!silent) {
+      const availCount = getSortedProvidersList().filter((p) => p.available !== false).length;
+      showToast(`检测完成：发现 ${availCount} 个可用本地 CLI`);
+    }
+    return state.providers;
+  } catch (err) {
+    if (!silent) {
+      showToast(`检测本地 CLI 失败: ${err.message}`, true);
+    }
+    return state.providers;
+  } finally {
+    state.cliProvidersUi.detecting = false;
+    renderSettingsCliProvidersSection();
+  }
+}
+
+async function connectCliProvider(providerId, options = {}) {
+  const id = normalizeCliProviderId(providerId);
+  if (!id || state.cliProvidersUi.busyIds.has(id)) return { ok: false };
+  state.cliProvidersUi.busyIds.add(id);
+  renderSettingsCliProvidersSection();
+  try {
+    const body = {};
+    if ("binPath" in options) body.binPath = String(options.binPath || "").trim();
+    if ("codexHome" in options) body.codexHome = String(options.codexHome || "").trim();
+    if ("defaultModel" in options && options.defaultModel) body.defaultModel = String(options.defaultModel).trim();
+    if ("defaultEffort" in options && options.defaultEffort) body.defaultEffort = String(options.defaultEffort).trim();
+    if (options.setAsDefault) body.setAsDefault = true;
+
+    const res = await api(`/api/providers/${encodeURIComponent(id)}/connect`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    applyModelsAndProvidersPayload(res, res);
+    state.cliProvidersUi.expandedPaths.delete(id);
+    state.cliProvidersUi.draftPaths.delete(id);
+    scheduleUiFlush({ workspace: true });
+    const count =
+      Number.isFinite(Number(res?.provider?.modelCount))
+        ? Number(res.provider.modelCount)
+        : Array.isArray(res?.provider?.models)
+          ? res.provider.models.length
+          : getModelCatalogForProvider(id).length;
+    const isPathUpdate = Boolean(options._isPathUpdate);
+    showToast(
+      isPathUpdate
+        ? `已保存 ${getCliProviderDisplayName(id)} 路径配置${count > 0 ? `（${count} 个模型）` : ""}`
+        : `已接入 ${getCliProviderDisplayName(id)}${count > 0 ? `，导入 ${count} 个模型` : ""}`,
+    );
+    return { ok: true, res };
+  } catch (err) {
+    showToast(`接入 ${getCliProviderDisplayName(id)} 失败: ${err.message}`, true);
+    return { ok: false, error: err };
+  } finally {
+    state.cliProvidersUi.busyIds.delete(id);
+    renderSettingsCliProvidersSection();
+  }
+}
+
+async function disconnectCliProvider(providerId) {
+  const id = normalizeCliProviderId(providerId);
+  if (!id || id === "agy" || state.cliProvidersUi.busyIds.has(id)) return { ok: false };
+  state.cliProvidersUi.busyIds.add(id);
+  renderSettingsCliProvidersSection();
+  try {
+    const res = await api(`/api/providers/${encodeURIComponent(id)}/disconnect`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    applyModelsAndProvidersPayload(res, res);
+    state.cliProvidersUi.expandedModels.delete(id);
+    state.cliProvidersUi.expandedPaths.delete(id);
+    if (normalizeCliProviderId(state.newChat.provider) === id) {
+      const nextDef = getDefaultCliProviderId();
+      state.newChat.provider = nextDef === "agy" ? "" : nextDef;
+      state.newChat.model = "";
+      state.newChat.effort = "";
+      savePref("workbench_new_chat_provider", state.newChat.provider);
+      savePref("workbench_new_chat_model", "");
+      savePref("workbench_new_chat_effort", "");
+    }
+    scheduleUiFlush({ workspace: true });
+    showToast(`已停用 ${getCliProviderDisplayName(id)}`);
+    return { ok: true, res };
+  } catch (err) {
+    showToast(`停用 ${getCliProviderDisplayName(id)} 失败: ${err.message}`, true);
+    return { ok: false, error: err };
+  } finally {
+    state.cliProvidersUi.busyIds.delete(id);
+    renderSettingsCliProvidersSection();
+  }
+}
+
+async function setDefaultCliProvider(providerId) {
+  const id = normalizeCliProviderId(providerId);
+  if (!id || state.cliProvidersUi.busyIds.has(id)) return { ok: false };
+  state.cliProvidersUi.busyIds.add(id);
+  renderSettingsCliProvidersSection();
+  try {
+    const res = await api(`/api/providers/${encodeURIComponent(id)}/default`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    const nextDef = normalizeCliProviderId(res?.defaultProvider || id);
+    applyModelsAndProvidersPayload(null, { ...res, defaultProvider: nextDef });
+    // Sync New Chat provider preference and clear stale cross-engine model override
+    const prevNewModel = String(state.newChat.model || "").trim();
+    const nextCatalog = getModelCatalogForProvider(nextDef);
+    state.newChat.provider = nextDef;
+    savePref("workbench_new_chat_provider", nextDef);
+    if (prevNewModel && !nextCatalog.some((m) => m.id === prevNewModel || m.baseId === prevNewModel)) {
+      state.newChat.model = "";
+      state.newChat.effort = "";
+      savePref("workbench_new_chat_model", "");
+      savePref("workbench_new_chat_effort", "");
+    }
+    scheduleUiFlush({ workspace: true });
+    showToast(`已将 ${getCliProviderDisplayName(nextDef)} 设为默认引擎`);
+    return { ok: true, res };
+  } catch (err) {
+    showToast(`设置默认引擎失败: ${err.message}`, true);
+    return { ok: false, error: err };
+  } finally {
+    state.cliProvidersUi.busyIds.delete(id);
+    renderSettingsCliProvidersSection();
+  }
+}
+
+function getSettingsCliProvidersRenderList() {
+  const existing = getSortedProvidersList();
+  const byId = new Map(existing.map((p) => [p.id, p]));
+  const defId = getDefaultCliProviderId();
+  for (const baseId of CLI_PROVIDER_ORDER) {
+    if (!byId.has(baseId)) {
+      byId.set(baseId, {
+        id: baseId,
+        name: getCliProviderDisplayName(baseId),
+        available: baseId === "agy",
+        enabled: baseId === "agy",
+        connected: baseId === "agy",
+        isDefault: baseId === defId,
+        binary: baseId,
+        binaryPath: "",
+        binPath: "",
+        codexHome: "",
+        version: "",
+        defaultModel: "",
+        defaultEffort: "",
+        modelCount: 0,
+        configSource: "",
+        catalogPath: "",
+        error: baseId === "agy" ? "" : "尚未检测到该 CLI",
+        models: [],
+      });
+    }
+  }
+  return [...byId.values()].sort((a, b) => {
+    const ia = CLI_PROVIDER_ORDER.indexOf(a.id);
+    const ib = CLI_PROVIDER_ORDER.indexOf(b.id);
+    if (ia !== -1 || ib !== -1) return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+    return a.id.localeCompare(b.id);
+  });
+}
+
+function renderSettingsCliProvidersSection() {
+  const listEl = document.getElementById("cliProvidersList");
+  const detectBtn = document.getElementById("btnDetectCliProviders");
+  if (detectBtn) {
+    detectBtn.disabled = Boolean(state.cliProvidersUi.detecting);
+    detectBtn.textContent = state.cliProvidersUi.detecting ? "检测中..." : "重新检测";
+  }
+  if (!listEl) return;
+
+  const hasRealProviders = Array.isArray(state.providers) && state.providers.length > 0;
+  const isInitialDetecting = !hasRealProviders && Boolean(state.cliProvidersUi.detecting);
+  const providers = getSettingsCliProvidersRenderList();
+  const html = providers
+    .map((p) => {
+      const id = p.id;
+      const displayName = getCliProviderDisplayName(id);
+      const isPendingFirstDetect = isInitialDetecting && id !== "agy";
+      const avail = !isPendingFirstDetect && p.available !== false;
+      const connected = !isPendingFirstDetect && isProviderConnected(p);
+      const isDef = isProviderDefault(p);
+      const isBusy = state.cliProvidersUi.busyIds.has(id);
+      const pathOpen = !isPendingFirstDetect && state.cliProvidersUi.expandedPaths.has(id);
+      const modelsOpen = !isPendingFirstDetect && state.cliProvidersUi.expandedModels.has(id);
+
+      const dotCls = isPendingFirstDetect
+        ? "is-missing"
+        : connected
+          ? "is-connected"
+          : avail
+            ? "is-detected"
+            : "is-missing";
+      const statusText = isPendingFirstDetect
+        ? "检测中..."
+        : connected
+          ? "已接入"
+          : avail
+            ? "已检测到 · 未接入"
+            : "未安装";
+
+      const families = getModelFamilies(id);
+      const modelCount =
+        id === "agy" && families.length > 0
+          ? families.length
+          : Number.isFinite(Number(p.modelCount)) && Number(p.modelCount) > 0
+            ? Number(p.modelCount)
+            : Array.isArray(p.models) && p.models.length > 0
+              ? p.models.length
+              : families.length;
+
+      const verShort = formatCliVersionShort(p.version);
+      const resolvedBinPath = p.binaryPath || p.binPath || "";
+      const defModelId = p.defaultModel || getProviderDefaultModel(id);
+      const defModelEntry = families.find((f) => f.baseId === defModelId || f.variants.some((v) => v.id === defModelId));
+      const defModelLabel = defModelEntry?.baseLabel || defModelId;
+      const defEffortLabel = p.defaultEffort ? EFFORT_LABELS[p.defaultEffort] || p.defaultEffort : "";
+
+      const metaLines = [];
+      if (isPendingFirstDetect) {
+        metaLines.push('<div class="cli-provider-meta-line">正在扫描本机安装与配置文件...</div>');
+      } else if (avail) {
+        const line1Parts = [];
+        if (verShort) line1Parts.push(`<span>${esc(verShort)}</span>`);
+        if (modelCount > 0 || defModelLabel) {
+          const modelSummary = [
+            modelCount > 0 ? `${modelCount} 个模型` : "",
+            defModelLabel ? `默认 ${defModelLabel}${defEffortLabel ? ` (${defEffortLabel})` : ""}` : "",
+          ]
+            .filter(Boolean)
+            .join(" · ");
+          if (modelSummary) line1Parts.push(`<span>${esc(modelSummary)}</span>`);
+        }
+        if (line1Parts.length) {
+          metaLines.push(`<div class="cli-provider-meta-line">${line1Parts.join('<span class="cli-meta-sep" aria-hidden="true">·</span>')}</div>`);
+        }
+        const pathParts = [];
+        if (resolvedBinPath) {
+          pathParts.push(`<span class="cli-provider-path mono" title="可执行文件：${esc(resolvedBinPath)}">${esc(resolvedBinPath)}</span>`);
+        }
+        const sourceText = p.configSource || p.catalogPath || p.codexHome || "";
+        if (sourceText) {
+          pathParts.push(`<span class="cli-provider-source mono" title="配置来源：${esc(sourceText)}">来源 ${esc(sourceText)}</span>`);
+        }
+        if (pathParts.length) {
+          metaLines.push(`<div class="cli-provider-meta-line is-paths">${pathParts.join('<span class="cli-meta-sep" aria-hidden="true">·</span>')}</div>`);
+        }
+      } else {
+        const errText = p.error || "未检测到可执行文件，可手动指定本地路径";
+        metaLines.push(`<div class="cli-provider-meta-line is-error-note" title="${esc(errText)}">${esc(errText)}</div>`);
+      }
+
+      let actionsHtml = "";
+      if (isPendingFirstDetect) {
+        actionsHtml = "";
+      } else if (avail && !connected) {
+        actionsHtml = `
+          <button type="button" class="btn btn-primary btn-xs" data-cli-connect="${esc(id)}"${isBusy ? " disabled" : ""}>${isBusy ? "接入中..." : "一键接入"}</button>
+          <button type="button" class="btn btn-ghost btn-xs${pathOpen ? " is-active" : ""}" data-cli-toggle-path="${esc(id)}">自定义路径</button>`;
+      } else if (connected) {
+        actionsHtml = `
+          ${!isDef ? `<button type="button" class="btn btn-secondary btn-xs" data-cli-set-default="${esc(id)}"${isBusy ? " disabled" : ""}>设为默认</button>` : ""}
+          <button type="button" class="btn btn-ghost btn-xs${modelsOpen ? " is-active" : ""}" data-cli-toggle-models="${esc(id)}">模型列表 (${modelCount})</button>
+          <button type="button" class="btn btn-ghost btn-xs${pathOpen ? " is-active" : ""}" data-cli-toggle-path="${esc(id)}">路径配置</button>
+          ${id !== "agy" ? `<button type="button" class="btn btn-ghost btn-xs cli-btn-disconnect" data-cli-disconnect="${esc(id)}"${isBusy ? " disabled" : ""}>停用</button>` : ""}`;
+      } else {
+        actionsHtml = `
+          <button type="button" class="btn btn-secondary btn-xs${pathOpen ? " is-active" : ""}" data-cli-toggle-path="${esc(id)}">指定路径</button>`;
+      }
+
+      const draft = state.cliProvidersUi.draftPaths.get(id) || {
+        binPath: p.binPath || "",
+        codexHome: p.codexHome || "",
+      };
+
+      const pathDrawerHtml = pathOpen
+        ? `<div class="cli-provider-drawer" data-cli-path-form="${esc(id)}">
+             <div class="${id === "codex" ? "form-row-2" : ""}">
+               <div class="field-group">
+                 <label class="field-label">CLI 可执行文件路径（留空自动探测）</label>
+                 <input type="text" class="input mono" data-cli-bin-input="${esc(id)}" value="${esc(draft.binPath || "")}" placeholder="${esc(resolvedBinPath || `/usr/local/bin/${p.binary || id}`)}" />
+               </div>
+               ${
+                 id === "codex"
+                   ? `<div class="field-group">
+                        <label class="field-label">Codex 配置目录 CODEX_HOME（可选）</label>
+                        <input type="text" class="input mono" data-cli-codex-home-input="${esc(id)}" value="${esc(draft.codexHome || "")}" placeholder="留空默认 ~/.codex" />
+                      </div>`
+                   : ""
+               }
+             </div>
+             <div class="cli-provider-drawer-actions">
+               <button type="button" class="btn btn-ghost btn-xs" data-cli-close-path="${esc(id)}">取消</button>
+               <button type="button" class="btn btn-primary btn-xs" data-cli-save-path="${esc(id)}" data-cli-is-connected="${connected ? "1" : "0"}"${isBusy ? " disabled" : ""}>${isBusy ? "处理中..." : connected ? "保存路径" : "检测并接入"}</button>
+             </div>
+           </div>`
+        : "";
+
+      let modelsPanelHtml = "";
+      if (modelsOpen) {
+        if (families.length === 0) {
+          modelsPanelHtml = `<div class="cli-provider-models-panel"><div class="cli-model-preview-empty">暂未发现模型，可点击右上角「重新检测」扫描本地配置</div></div>`;
+        } else {
+          const rowsHtml = families
+            .map((f) => {
+              const effList =
+                f.effortMode === "flag"
+                  ? sortEffortLevels(f.supportedEfforts || [])
+                  : sortEffortLevels((f.variants || []).map((v) => v.effort).filter(Boolean));
+              const effText = effList.length
+                ? effList.map((lv) => SHORT_EFFORT_LABELS[lv] || lv).join(" / ")
+                : "";
+              const showId = f.baseId && f.baseId !== f.baseLabel;
+              return `<div class="cli-model-preview-row" title="${esc([f.baseId, f.description].filter(Boolean).join(" — "))}">
+                <div class="cli-model-preview-main">
+                  <span class="cli-model-preview-name">${esc(f.baseLabel)}</span>
+                  ${showId ? `<span class="cli-model-preview-id mono">${esc(f.baseId)}</span>` : ""}
+                  ${f.isDefault ? '<span class="cli-model-preview-default">默认</span>' : ""}
+                </div>
+                ${effText ? `<span class="cli-model-preview-efforts mono">${esc(effText)}</span>` : ""}
+              </div>`;
+            })
+            .join("");
+          modelsPanelHtml = `<div class="cli-provider-models-panel">${rowsHtml}</div>`;
+        }
+      }
+
+      return `
+        <div class="cli-provider-row${connected ? " is-connected" : ""}${!avail ? " is-missing" : ""}" data-cli-provider-row="${esc(id)}">
+          <div class="cli-provider-main">
+            <div class="cli-provider-info">
+              <div class="cli-provider-title-row">
+                <span class="cli-provider-name">${esc(displayName)}</span>
+                <span class="cli-provider-dot ${dotCls}" aria-hidden="true"></span>
+                <span class="cli-provider-status">${esc(statusText)}</span>
+                ${isDef ? '<span class="cli-provider-default-label">默认</span>' : ""}
+              </div>
+              <div class="cli-provider-meta">${metaLines.join("")}</div>
+            </div>
+            <div class="cli-provider-actions">${actionsHtml}</div>
+          </div>
+          ${pathDrawerHtml}
+          ${modelsPanelHtml}
+        </div>`;
+    })
+    .join("");
+
+  listEl.innerHTML = html;
+
+  // Bind row interactions
+  listEl.querySelectorAll("[data-cli-connect]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const pid = btn.getAttribute("data-cli-connect");
+      if (pid) void connectCliProvider(pid);
+    });
+  });
+
+  listEl.querySelectorAll("[data-cli-set-default]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const pid = btn.getAttribute("data-cli-set-default");
+      if (pid) void setDefaultCliProvider(pid);
+    });
+  });
+
+  listEl.querySelectorAll("[data-cli-disconnect]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const pid = btn.getAttribute("data-cli-disconnect");
+      if (pid) void disconnectCliProvider(pid);
+    });
+  });
+
+  listEl.querySelectorAll("[data-cli-toggle-models]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const pid = btn.getAttribute("data-cli-toggle-models");
+      if (!pid) return;
+      if (state.cliProvidersUi.expandedModels.has(pid)) {
+        state.cliProvidersUi.expandedModels.delete(pid);
+      } else {
+        state.cliProvidersUi.expandedModels.add(pid);
+      }
+      renderSettingsCliProvidersSection();
+    });
+  });
+
+  listEl.querySelectorAll("[data-cli-toggle-path]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const pid = btn.getAttribute("data-cli-toggle-path");
+      if (!pid) return;
+      if (state.cliProvidersUi.expandedPaths.has(pid)) {
+        state.cliProvidersUi.expandedPaths.delete(pid);
+      } else {
+        state.cliProvidersUi.expandedPaths.add(pid);
+        if (!state.cliProvidersUi.draftPaths.has(pid)) {
+          const pInfo = getProviderInfo(pid);
+          state.cliProvidersUi.draftPaths.set(pid, {
+            binPath: pInfo?.binPath || "",
+            codexHome: pInfo?.codexHome || "",
+          });
+        }
+      }
+      renderSettingsCliProvidersSection();
+      if (state.cliProvidersUi.expandedPaths.has(pid)) {
+        setTimeout(() => listEl.querySelector(`[data-cli-bin-input="${CSS.escape(pid)}"]`)?.focus(), 10);
+      }
+    });
+  });
+
+  listEl.querySelectorAll("[data-cli-close-path]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const pid = btn.getAttribute("data-cli-close-path");
+      if (!pid) return;
+      state.cliProvidersUi.expandedPaths.delete(pid);
+      state.cliProvidersUi.draftPaths.delete(pid);
+      renderSettingsCliProvidersSection();
+    });
+  });
+
+  listEl.querySelectorAll("[data-cli-bin-input]").forEach((inp) => {
+    inp.addEventListener("input", () => {
+      const pid = inp.getAttribute("data-cli-bin-input");
+      if (!pid) return;
+      const prev = state.cliProvidersUi.draftPaths.get(pid) || {};
+      state.cliProvidersUi.draftPaths.set(pid, { ...prev, binPath: inp.value });
+    });
+    inp.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        const pid = inp.getAttribute("data-cli-bin-input");
+        listEl.querySelector(`[data-cli-save-path="${CSS.escape(pid)}"]`)?.click();
+      }
+    });
+  });
+
+  listEl.querySelectorAll("[data-cli-codex-home-input]").forEach((inp) => {
+    inp.addEventListener("input", () => {
+      const pid = inp.getAttribute("data-cli-codex-home-input");
+      if (!pid) return;
+      const prev = state.cliProvidersUi.draftPaths.get(pid) || {};
+      state.cliProvidersUi.draftPaths.set(pid, { ...prev, codexHome: inp.value });
+    });
+    inp.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        const pid = inp.getAttribute("data-cli-codex-home-input");
+        listEl.querySelector(`[data-cli-save-path="${CSS.escape(pid)}"]`)?.click();
+      }
+    });
+  });
+
+  listEl.querySelectorAll("[data-cli-save-path]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const pid = btn.getAttribute("data-cli-save-path");
+      if (!pid) return;
+      const isConnected = btn.getAttribute("data-cli-is-connected") === "1";
+      const binVal = listEl.querySelector(`[data-cli-bin-input="${CSS.escape(pid)}"]`)?.value?.trim() || "";
+      const codexHomeEl = listEl.querySelector(`[data-cli-codex-home-input="${CSS.escape(pid)}"]`);
+      const opts = { binPath: binVal, _isPathUpdate: isConnected };
+      if (codexHomeEl) opts.codexHome = codexHomeEl.value.trim();
+      void connectCliProvider(pid, opts);
+    });
+  });
 }
 
 function fmtBytes(bytes) {
@@ -11022,7 +12328,9 @@ function createChatMentionController({
                 ? m.runtime.lastActivity || m.currentTask || "处理中..."
                 : m.currentTask ||
                   (Array.isArray(m.ownedPaths) && m.ownedPaths.length ? `负责: ${m.ownedPaths.slice(0, 2).join(", ")}` : "") ||
-                  m.effectiveModel ||
+                  (m.effectiveModel || m.model || normalizeCliProviderId(m.provider || "agy") !== "agy"
+                    ? formatProviderModelDisplay(m.provider || "agy", m.effectiveModel || m.model || "")
+                    : "") ||
                   "待命";
         listParts.push(`
           <button type="button" class="gc-mention-option${activeCls}" data-mention-idx="${idx}" role="option" aria-selected="${idx === mm.activeIndex ? "true" : "false"}">
@@ -11450,13 +12758,58 @@ function renderComposerAttachmentStripHtml(attachments) {
     .join("");
 }
 
+function buildComposerModelTriggerMeta({
+  provider = "agy",
+  model = "",
+  effort = "",
+  mode = "auto",
+  targetMemberLabel = "",
+} = {}) {
+  const cliProvider = normalizeCliProviderId(provider);
+  const modelInfo = describeActiveModel(model, effort, cliProvider);
+  const effLabel = EFFORT_LABELS[modelInfo.effort] || "";
+  const modeInfo = MODE_META[mode] || MODE_META.auto;
+  const isPlan = mode === "plan";
+  const isEdits = mode === "accept-edits";
+  const unifiedModelLabel = effLabel ? `${modelInfo.baseLabel} · ${effLabel}` : modelInfo.baseLabel;
+  const providerPrefix = cliProvider !== "agy" ? getCliProviderShortName(cliProvider) : "";
+  const buttonInnerHtml = `${
+    providerPrefix
+      ? `<span class="t3-model-provider-prefix">${esc(providerPrefix)}</span><span class="t3-model-provider-sep" aria-hidden="true">·</span>`
+      : ""
+  }<span class="t3-pill-label">${esc(unifiedModelLabel)}</span>${SVG.chevronDown}`;
+  const titleParts = [];
+  if (targetMemberLabel) titleParts.push(`目标成员 @${targetMemberLabel}`);
+  titleParts.push(`模型与执行配置 (⌘⇧M / ⇧Tab)：${getCliProviderDisplayName(cliProvider)} · ${modelInfo.id || "默认模型"}${effLabel ? ` (${effLabel})` : ""} · ${modeInfo.label}`);
+  const modeBadgeHtml = isPlan
+    ? `<button type="button" class="t3-mode-badge is-plan" data-t3-mode-badge title="${esc(modeInfo.desc)} (Shift+Tab 切回 Auto)">${SVG.compass}<span>Plan</span></button>`
+    : isEdits
+      ? `<button type="button" class="t3-mode-badge is-edits" data-t3-mode-badge title="${esc(modeInfo.desc)}">${SVG.bolt}<span>Accept Edits</span></button>`
+      : "";
+  return {
+    cliProvider,
+    modelInfo,
+    effLabel,
+    modeInfo,
+    isPlan,
+    isEdits,
+    unifiedModelLabel,
+    providerPrefix,
+    buttonInnerHtml,
+    title: titleParts.join(" · "),
+    modeBadgeHtml,
+  };
+}
+
 function renderT3ComposerHtml({
   draftKey,
   containerClass = "",
   placeholder = "",
+  provider = "agy",
   model = "",
   effort = "",
   mode = "auto",
+  targetMemberLabel = "",
   cwd = "",
   branch = "",
   cwdEditable = false,
@@ -11479,29 +12832,24 @@ function renderT3ComposerHtml({
   sendBtnTitle = "发送 (Enter)",
   sendBtnAttr = "data-t3-send",
 }) {
-  const modelInfo = describeActiveModel(model, effort);
-  const effLabel = EFFORT_LABELS[modelInfo.effort] || "";
-  const modeInfo = MODE_META[mode] || MODE_META.auto;
-  const isPlan = mode === "plan";
-  const isEdits = mode === "accept-edits";
+  const triggerMeta = buildComposerModelTriggerMeta({
+    provider,
+    model,
+    effort,
+    mode,
+    targetMemberLabel,
+  });
+  const isPlan = triggerMeta.isPlan;
   const isExpanded = state.composerExpanded.has(draftKey);
   const attachments = getDraftAttachments(draftKey);
-
-  const unifiedModelLabel = effLabel ? `${modelInfo.baseLabel} · ${effLabel}` : modelInfo.baseLabel;
-  const modeBadgeHtml = isPlan
-    ? `<button type="button" class="t3-mode-badge is-plan" data-t3-mode-badge title="${esc(modeInfo.desc)} (Shift+Tab 切回 Auto)">${SVG.compass}<span>Plan</span></button>`
-    : isEdits
-      ? `<button type="button" class="t3-mode-badge is-edits" data-t3-mode-badge title="${esc(modeInfo.desc)}">${SVG.bolt}<span>Accept Edits</span></button>`
-      : "";
 
   const modelControlsHtml = showModelControls
     ? `
       <span class="t3-sep" aria-hidden="true"></span>
-      <button type="button" class="t3-pill t3-model-pill" data-t3-model-btn title="模型与执行配置 (⌘⇧M / ⇧Tab)：${esc(modelInfo.id)} · ${esc(modeInfo.label)}">
-        <span class="t3-pill-label">${esc(unifiedModelLabel)}</span>
-        ${SVG.chevronDown}
+      <button type="button" class="t3-pill t3-model-pill" data-t3-model-btn title="${esc(triggerMeta.title)}">
+        ${triggerMeta.buttonInnerHtml}
       </button>
-      ${modeBadgeHtml}`
+      <span class="t3-mode-badge-slot" data-t3-mode-badge-slot>${triggerMeta.modeBadgeHtml}</span>`
     : "";
 
   const cwdExtraHtml = cwdExtraCount > 0 ? `<span class="t3-cwd-extra-badge" title="当前工作区共 ${cwdExtraCount + 1} 个目录">+${cwdExtraCount}</span>` : "";
@@ -11599,9 +12947,11 @@ function bindT3Composer(
   {
     draftKey,
     paneKind,
+    provider = "agy",
     model = "",
     effort = "",
     mode = "auto",
+    targetMemberLabel = "",
     cwd = "",
     activeWorkspace = null,
     allowAttachments = true,
@@ -11635,8 +12985,15 @@ function bindT3Composer(
       refreshAttachments: () => {},
       syncExpandBtnVisibility: () => {},
       syncSendState: () => {},
+      syncModelSettings: () => {},
     };
   }
+
+  let curProvider = normalizeCliProviderId(provider);
+  let curModel = String(model || "").trim();
+  let curEffort = String(effort || "").trim().toLowerCase();
+  let curMode = MODE_META[mode] ? mode : "auto";
+  let curTargetLabel = String(targetMemberLabel || "").trim();
 
   let openPopoverKind = "";
 
@@ -11660,15 +13017,104 @@ function bindT3Composer(
         !t3Popover.classList.contains("hidden"),
     );
 
+  let modelPopoverResizeHandler = null;
+
+  const resetModelPopoverLayout = () => {
+    if (
+      modelPopoverResizeHandler &&
+      typeof window !== "undefined" &&
+      typeof window.removeEventListener === "function"
+    ) {
+      window.removeEventListener("resize", modelPopoverResizeHandler);
+      modelPopoverResizeHandler = null;
+    }
+    if (t3Popover) {
+      t3Popover.classList.remove("is-model-popover", "is-flip-up", "is-flip-down");
+      if (t3Popover.style) t3Popover.style.maxHeight = "";
+    }
+  };
+
+  const resolvePopoverClipBounds = (anchorEl) => {
+    const vh =
+      (typeof window !== "undefined" && Number(window.innerHeight)) ||
+      (typeof document !== "undefined" && Number(document.documentElement?.clientHeight)) ||
+      0;
+    let top = 0;
+    let bottom = vh;
+    if (!anchorEl || typeof window === "undefined" || typeof window.getComputedStyle !== "function") {
+      return { top, bottom, vh };
+    }
+    let cur = anchorEl.parentElement;
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      const st = window.getComputedStyle(cur);
+      const oy = st?.overflowY || st?.overflow || "";
+      if (oy === "hidden" || oy === "auto" || oy === "scroll" || oy === "clip") {
+        const r = cur.getBoundingClientRect?.();
+        if (r && r.height > 0) {
+          top = Math.max(top, r.top);
+          bottom = Math.min(bottom, r.bottom);
+        }
+      }
+      cur = cur.parentElement;
+    }
+    return { top, bottom, vh };
+  };
+
+  const fitModelPopoverToViewport = ({ allowFlip = true } = {}) => {
+    if (openPopoverKind !== "model" || !t3Popover || t3Popover.classList.contains("hidden")) return;
+    const anchorEl = t3Popover.offsetParent || t3Popover.parentElement || box;
+    const rect = anchorEl?.getBoundingClientRect?.();
+    const { top: clipTop, bottom: clipBottom, vh } = resolvePopoverClipBounds(anchorEl);
+    if (!rect || !vh || (rect.width === 0 && rect.height === 0)) return;
+
+    const gap = 8;
+    const edgePad = 14;
+    const spaceAbove = Math.max(0, rect.top - clipTop - gap - edgePad);
+    const spaceBelow = Math.max(0, clipBottom - rect.bottom - gap - edgePad);
+    const isDefaultDownward = Boolean(
+      anchorEl?.classList?.contains?.("new-chat-composer-container") ||
+        t3Popover.closest?.(".new-chat-composer-container"),
+    );
+
+    if (t3Popover.style) t3Popover.style.maxHeight = "";
+    const naturalHeight = Number(t3Popover.scrollHeight || t3Popover.offsetHeight || 0);
+    const desiredHeight = naturalHeight > 0 ? Math.min(460, naturalHeight) : 340;
+
+    let openDownward = isDefaultDownward;
+    if (allowFlip) {
+      if (isDefaultDownward) {
+        const shouldFlipUp = spaceBelow < desiredHeight && spaceBelow < 280 && spaceAbove > spaceBelow + 16;
+        openDownward = !shouldFlipUp;
+        t3Popover.classList.toggle("is-flip-up", shouldFlipUp);
+        t3Popover.classList.remove("is-flip-down");
+      } else {
+        const shouldFlipDown = spaceAbove < desiredHeight && spaceAbove < 280 && spaceBelow > spaceAbove + 16;
+        openDownward = shouldFlipDown;
+        t3Popover.classList.toggle("is-flip-down", shouldFlipDown);
+        t3Popover.classList.remove("is-flip-up");
+      }
+    } else if (isDefaultDownward) {
+      openDownward = !t3Popover.classList.contains("is-flip-up");
+    } else {
+      openDownward = t3Popover.classList.contains("is-flip-down");
+    }
+
+    const availSpace = openDownward ? spaceBelow : spaceAbove;
+    if (t3Popover.style && availSpace > 0) {
+      const clampedMaxH = Math.max(120, Math.floor(availSpace));
+      t3Popover.style.maxHeight = `${clampedMaxH}px`;
+    }
+  };
+
   const closeT3Popover = () => {
     openPopoverKind = "";
     if (plusBtn) {
       plusBtn.classList.remove("active");
       plusBtn.setAttribute("aria-expanded", "false");
     }
+    resetModelPopoverLayout();
     if (t3Popover) {
       t3Popover.classList.add("hidden");
-      t3Popover.classList.remove("is-model-popover");
       t3Popover.innerHTML = "";
     }
   };
@@ -11865,7 +13311,8 @@ function bindT3Composer(
 
   const openLocalPathAttachView = () => {
     openPopoverKind = "plus";
-    t3Popover.classList.remove("hidden", "is-model-popover");
+    resetModelPopoverLayout();
+    t3Popover.classList.remove("hidden");
     t3Popover.innerHTML = `
       <div class="t3-pop-head">
         <button type="button" class="t3-pop-back" data-pop-back-plus>← 返回</button>
@@ -11921,7 +13368,8 @@ function bindT3Composer(
       plusBtn.classList.add("active");
       plusBtn.setAttribute("aria-expanded", "true");
     }
-    t3Popover.classList.remove("hidden", "is-model-popover");
+    resetModelPopoverLayout();
+    t3Popover.classList.remove("hidden");
     t3Popover.innerHTML = `
       <div class="t3-pop-list t3-plus-menu" role="menu">
         ${
@@ -12018,7 +13466,7 @@ function bindT3Composer(
     renderPlusMenuPopover();
   });
 
-  // Unified Model / Reasoning Effort / Execution Mode Config popover (⌘⇧M)
+  // Unified Model / CLI Engine / Reasoning Effort / Execution Mode Config popover (⌘⇧M)
   const toggleUnifiedModelConfigPopover = (ev) => {
     ev?.stopPropagation?.();
     if (isPopoverOpen("model")) {
@@ -12031,138 +13479,321 @@ function bindT3Composer(
       plusBtn.classList.remove("active");
       plusBtn.setAttribute("aria-expanded", "false");
     }
+    if (!t3Popover) return;
+    resetModelPopoverLayout();
     openPopoverKind = "model";
-    const activeInfo = describeActiveModel(model, effort);
-    const activeMode = MODE_META[mode] ? mode : "auto";
-    const families = getModelFamilies();
-    const EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max"];
-    const SHORT_EFFORT_LABELS = { low: "Low", medium: "Med", high: "High", xhigh: "XHigh", max: "Max" };
+    t3Popover.classList.add("is-model-popover");
+    t3Popover.classList.remove("hidden");
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      modelPopoverResizeHandler = () => {
+        if (!box.isConnected || !isPopoverOpen("model")) {
+          resetModelPopoverLayout();
+          return;
+        }
+        fitModelPopoverToViewport({ allowFlip: true });
+      };
+      window.addEventListener("resize", modelPopoverResizeHandler);
+    }
     const SHORT_MODE_LABELS = { auto: "Auto", plan: "Plan", "accept-edits": "Edits" };
-    const rawEfforts = activeInfo.availableEfforts.length
-      ? activeInfo.availableEfforts
-      : activeInfo.effort
-        ? ["low", "medium", "high", "xhigh"]
-        : [];
-    const effortLevels = [...new Set(rawEfforts)].sort((a, b) => {
-      const ia = EFFORT_ORDER.indexOf(a);
-      const ib = EFFORT_ORDER.indexOf(b);
-      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
-    });
-    const showSearch = families.length > 10;
+    let viewingCliProvider = describeActiveModel(curModel, curEffort, curProvider).cliProvider;
+    let searchQuery = "";
+    let isRefreshing = false;
 
-    const renderModelList = (filterQ = "") => {
-      const q = filterQ.trim().toLowerCase();
-      const knownProviders = ["Google", "Anthropic", "Orchestrator", "Other"];
-      const extraProviders = [...new Set(families.map((f) => f.provider).filter((p) => p && !knownProviders.includes(p)))];
-      const providers = [...knownProviders, ...extraProviders];
-      const listWrap = t3Popover.querySelector("[data-pop-model-list]");
-      if (!listWrap) return;
-      const groups = providers
-        .map((prov) =>
-          families.filter(
-            (f) =>
-              (f.provider || "Other") === prov &&
-              (!q || `${f.baseLabel} ${f.baseId} ${f.provider}`.toLowerCase().includes(q)),
-          ),
-        )
-        .filter((items) => items.length > 0);
-      const html = groups
-        .map((items) =>
-          items
-            .map((f) => {
-              const isActive = f.baseId === activeInfo.baseId;
-              return `<button type="button" class="t3-mc-item ${isActive ? "active" : ""}" data-pick-family="${esc(f.baseId)}" role="option" aria-selected="${isActive ? "true" : "false"}">
-                <span class="t3-mc-item-label">${esc(f.baseLabel)}</span>
-                ${isActive ? `<span class="t3-mc-check" aria-hidden="true">${SVG.check}</span>` : ""}
-              </button>`;
-            })
-            .join(""),
-        )
-        .join('<div class="t3-mc-divider" role="separator"></div>');
-      listWrap.innerHTML = html || '<div class="t3-mc-empty">无匹配模型</div>';
-      listWrap.querySelectorAll("[data-pick-family]").forEach((btn) => {
+    const renderPopoverView = ({ focusSearch = false } = {}) => {
+      if (openPopoverKind !== "model" || !t3Popover) return;
+      const activeInfo = describeActiveModel(curModel, curEffort, curProvider);
+      const activeMode = MODE_META[curMode] ? curMode : "auto";
+      const allProviders = getSortedProvidersList();
+      const visibleProviders = allProviders.filter(
+        (p) =>
+          isProviderConnected(p) ||
+          p.available !== false ||
+          p.id === activeInfo.cliProvider ||
+          p.id === viewingCliProvider,
+      );
+      if (!visibleProviders.some((p) => p.id === viewingCliProvider)) {
+        viewingCliProvider = visibleProviders[0]?.id || "agy";
+      }
+      const viewingProviderInfo =
+        visibleProviders.find((p) => p.id === viewingCliProvider) || getProviderInfo(viewingCliProvider);
+      const isViewingUnconnected = Boolean(
+        viewingProviderInfo &&
+          viewingProviderInfo.available !== false &&
+          !isProviderConnected(viewingProviderInfo),
+      );
+      const families = getModelFamilies(viewingCliProvider);
+      const isViewingActiveProvider = viewingCliProvider === activeInfo.cliProvider;
+      const effortLevels =
+        isViewingActiveProvider && !isViewingUnconnected ? sortEffortLevels(activeInfo.availableEfforts) : [];
+
+      const providerTabsHtml = visibleProviders
+        .map((p) => {
+          const isTabActive = p.id === viewingCliProvider;
+          const isUnavail = p.available === false;
+          const isUnconnected = !isUnavail && !isProviderConnected(p);
+          const displayName = getCliProviderDisplayName(p.id);
+          const verShort = formatCliVersionShort(p.version);
+          const tabTipParts = [displayName];
+          if (verShort) tabTipParts.push(verShort);
+          if (isUnavail) {
+            tabTipParts.push(p.error || "未检测到本地 CLI，请检查安装与配置");
+          } else if (isUnconnected) {
+            const cnt = Number.isFinite(Number(p.modelCount)) ? Number(p.modelCount) : Array.isArray(p.models) ? p.models.length : 0;
+            tabTipParts.push(cnt > 0 ? `已检测到（${cnt} 个模型），点击一键接入` : "已检测到，点击一键接入");
+          } else if (p.defaultModel) {
+            tabTipParts.push(`默认模型: ${p.defaultModel}`);
+          }
+          return `<button type="button" class="t3-mc-provider-tab${isTabActive ? " active" : ""}${isUnavail ? " is-unavailable" : ""}${isUnconnected ? " is-unconnected" : ""}" role="tab" aria-selected="${isTabActive ? "true" : "false"}" data-pop-cli-provider="${esc(p.id)}" title="${esc(tabTipParts.join(" · "))}"><span>${esc(displayName)}</span>${isUnconnected ? '<span class="t3-mc-provider-dot" aria-hidden="true"></span>' : ""}</button>`;
+        })
+        .join("");
+
+      t3Popover.classList.add("is-model-popover");
+      t3Popover.classList.remove("hidden");
+      t3Popover.innerHTML = `
+        <div class="t3-mc-header">
+          <div class="t3-mc-provider-tabs" role="tablist" aria-label="CLI 引擎">${providerTabsHtml}</div>
+          <button type="button" class="t3-mc-refresh-btn" data-pop-refresh-models${isRefreshing ? " disabled" : ""} title="重新扫描本地 CLI 与模型列表" aria-label="刷新模型列表">${SVG.refresh}</button>
+        </div>
+        ${
+          curTargetLabel
+            ? `<div class="t3-mc-target-hint">配置对象：@${esc(curTargetLabel)}</div>`
+            : ""
+        }
+        ${
+          !isViewingUnconnected
+            ? `<div class="t3-mc-search">
+                 <input type="search" class="t3-mc-search-input" data-pop-model-search value="${esc(searchQuery)}" placeholder="搜索 ${esc(getCliProviderDisplayName(viewingCliProvider))} 模型..." aria-label="搜索模型" />
+               </div>`
+            : ""
+        }
+        <div class="t3-mc-list" role="listbox" aria-label="模型" data-pop-model-list></div>
+        <div class="t3-mc-footer">
+          ${
+            effortLevels.length
+              ? `<div class="t3-mc-row">
+                   <span class="t3-mc-row-label">推理</span>
+                   <div class="t3-mc-opts" role="radiogroup" aria-label="推理深度">
+                     ${effortLevels
+                       .map((lv) => {
+                         const isAct = activeInfo.effort === lv;
+                         const fullLabel = EFFORT_LABELS[lv] || lv;
+                         return `<button type="button" class="t3-mc-opt ${isAct ? "active" : ""}" role="radio" aria-checked="${isAct ? "true" : "false"}" data-pick-effort="${esc(lv)}" title="${esc(fullLabel)}">${esc(SHORT_EFFORT_LABELS[lv] || fullLabel)}</button>`;
+                       })
+                       .join("")}
+                   </div>
+                 </div>`
+              : ""
+          }
+          <div class="t3-mc-row">
+            <span class="t3-mc-row-label">模式</span>
+            <div class="t3-mc-opts" role="radiogroup" aria-label="执行模式">
+              ${["auto", "plan", "accept-edits"]
+                .map((mKey) => {
+                  const info = MODE_META[mKey];
+                  const isAct = activeMode === mKey;
+                  const toneCls = mKey === "plan" ? "is-plan" : mKey === "accept-edits" ? "is-edits" : "";
+                  return `<button type="button" class="t3-mc-opt ${isAct ? "active" : ""} ${toneCls}" role="radio" aria-checked="${isAct ? "true" : "false"}" data-pick-mode="${esc(mKey)}" title="${esc(info.desc)}">${esc(SHORT_MODE_LABELS[mKey] || info.label)}</button>`;
+                })
+                .join("")}
+            </div>
+          </div>
+        </div>`;
+
+      const renderModelList = (filterQ = "") => {
+        const listWrap = t3Popover.querySelector("[data-pop-model-list]");
+        if (!listWrap) return;
+
+        if (isViewingUnconnected) {
+          const displayName = getCliProviderDisplayName(viewingCliProvider);
+          const verShort = formatCliVersionShort(viewingProviderInfo.version);
+          const detectedCount =
+            Number.isFinite(Number(viewingProviderInfo.modelCount)) && Number(viewingProviderInfo.modelCount) > 0
+              ? Number(viewingProviderInfo.modelCount)
+              : Array.isArray(viewingProviderInfo.models) && viewingProviderInfo.models.length > 0
+                ? viewingProviderInfo.models.length
+                : families.length;
+          const metaText = [
+            verShort,
+            detectedCount > 0 ? `发现 ${detectedCount} 个模型` : "可读取本地配置与模型",
+          ]
+            .filter(Boolean)
+            .join("，");
+          const binPath = viewingProviderInfo.binaryPath || viewingProviderInfo.binPath || "";
+          const isConnectingHere = state.cliProvidersUi.busyIds.has(viewingCliProvider);
+          listWrap.innerHTML = `
+            <div class="t3-mc-connect-panel">
+              <div class="t3-mc-connect-title">已检测到本机 ${esc(displayName)}${metaText ? `（${esc(metaText)}）` : ""}</div>
+              ${binPath ? `<div class="t3-mc-connect-path mono truncate" title="${esc(binPath)}">${esc(binPath)}</div>` : ""}
+              <div class="t3-mc-connect-actions">
+                <button type="button" class="btn btn-primary btn-xs" data-pop-connect-provider="${esc(viewingCliProvider)}"${isConnectingHere ? " disabled" : ""}>${isConnectingHere ? "接入中..." : "一键接入"}</button>
+                <button type="button" class="btn btn-ghost btn-xs" data-pop-open-cli-settings>前往配置</button>
+              </div>
+            </div>`;
+          const popConnectBtn = listWrap.querySelector("[data-pop-connect-provider]");
+          popConnectBtn?.addEventListener("click", async (e) => {
+            e.stopPropagation();
+            const pid = popConnectBtn.getAttribute("data-pop-connect-provider");
+            if (!pid) return;
+            popConnectBtn.disabled = true;
+            popConnectBtn.textContent = "接入中...";
+            const res = await connectCliProvider(pid);
+            if (isPopoverOpen("model")) {
+              renderPopoverView({ focusSearch: Boolean(res?.ok) });
+            }
+          });
+          listWrap.querySelector("[data-pop-open-cli-settings]")?.addEventListener("click", (e) => {
+            e.stopPropagation();
+            closeT3Popover();
+            openSettingsModal("config");
+            setTimeout(() => {
+              document.getElementById("cliProvidersSection")?.scrollIntoView({ behavior: "smooth", block: "start" });
+            }, 60);
+          });
+          return;
+        }
+
+        const q = filterQ.trim().toLowerCase();
+        const knownProviders = ["Google", "Anthropic", "OpenAI", "Orchestrator", "Other"];
+        const extraProviders = [...new Set(families.map((f) => f.provider).filter((p) => p && !knownProviders.includes(p)))];
+        const subProviders = [...knownProviders, ...extraProviders];
+
+        const noticeHtml =
+          viewingProviderInfo?.available === false
+            ? `<div class="t3-mc-notice">${esc(viewingProviderInfo.error || `${getCliProviderDisplayName(viewingCliProvider)} 当前不可用，请检查本地 CLI 安装与配置`)}</div>`
+            : "";
+
+        const matchFamily = (f) => {
+          if (!q) return true;
+          const variantHaystack = (f.variants || [])
+            .map((v) => `${v.id || ""} ${v.label || ""} ${v.description || ""}`)
+            .join(" ");
+          return `${f.baseLabel} ${f.baseId} ${f.description || ""} ${f.provider || ""} ${variantHaystack}`
+            .toLowerCase()
+            .includes(q);
+        };
+
+        const groups = subProviders
+          .map((prov) => families.filter((f) => (f.provider || "Other") === prov && matchFamily(f)))
+          .filter((items) => items.length > 0);
+
+        const html = groups
+          .map((items) =>
+            items
+              .map((f) => {
+                const isActive = isViewingActiveProvider && f.baseId === activeInfo.baseId;
+                const itemTitle = [f.baseId, f.description].filter(Boolean).join(" — ");
+                return `<button type="button" class="t3-mc-item ${isActive ? "active" : ""}" data-pick-family="${esc(f.baseId)}" role="option" aria-selected="${isActive ? "true" : "false"}" title="${esc(itemTitle)}">
+                  <span class="t3-mc-item-main">
+                    <span class="t3-mc-item-top">
+                      <span class="t3-mc-item-label">${esc(f.baseLabel)}</span>
+                      ${f.isDefault ? '<span class="t3-mc-default-tag">默认</span>' : ""}
+                    </span>
+                    ${f.description ? `<span class="t3-mc-item-desc">${esc(f.description)}</span>` : ""}
+                  </span>
+                  ${isActive ? `<span class="t3-mc-check" aria-hidden="true">${SVG.check}</span>` : ""}
+                </button>`;
+              })
+              .join(""),
+          )
+          .join('<div class="t3-mc-divider" role="separator"></div>');
+
+        const emptyText =
+          families.length === 0
+            ? viewingProviderInfo?.available === false
+              ? "未发现可用模型"
+              : "未发现可用模型，点击右上角刷新重试"
+            : "无匹配模型";
+        listWrap.innerHTML = `${noticeHtml}${html || `<div class="t3-mc-empty">${esc(emptyText)}</div>`}`;
+
+        listWrap.querySelectorAll("[data-pick-family]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            const baseId = btn.getAttribute("data-pick-family");
+            const pickedFam = families.find((x) => x.baseId === baseId);
+            const desiredEffort = isViewingActiveProvider
+              ? activeInfo.effort
+              : pickedFam?.defaultEffort || getProviderDefaultEffort(viewingCliProvider, baseId) || "";
+            const resolved = resolveModelForFamilyAndEffort(baseId, desiredEffort, viewingCliProvider);
+            closeT3Popover();
+            if (onUpdateSettings) {
+              await onUpdateSettings({
+                provider: resolved.provider,
+                model: resolved.model,
+                effort: resolved.effort,
+              });
+            }
+            focusComposerInput();
+          });
+        });
+      };
+
+      t3Popover.querySelectorAll("[data-pop-cli-provider]").forEach((tabBtn) => {
+        tabBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const nextCli = normalizeCliProviderId(tabBtn.getAttribute("data-pop-cli-provider"));
+          if (nextCli === viewingCliProvider) return;
+          viewingCliProvider = nextCli;
+          searchQuery = "";
+          renderPopoverView({ focusSearch: false });
+        });
+      });
+
+      t3Popover.querySelector("[data-pop-refresh-models]")?.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        if (isRefreshing) return;
+        isRefreshing = true;
+        renderPopoverView({ focusSearch: false });
+        try {
+          await loadModelsAndProvidersCatalog({ force: true });
+          showToast("已刷新本地引擎与模型目录");
+        } catch (err) {
+          showToast(`刷新模型目录失败: ${err.message}`, true);
+        } finally {
+          isRefreshing = false;
+          if (isPopoverOpen("model")) {
+            renderPopoverView({ focusSearch: false });
+          }
+        }
+      });
+
+      t3Popover.querySelectorAll("[data-pick-mode]").forEach((btn) => {
         btn.addEventListener("click", async () => {
-          const baseId = btn.getAttribute("data-pick-family");
-          const resolved = resolveModelForFamilyAndEffort(baseId, activeInfo.effort);
+          const nextMode = btn.getAttribute("data-pick-mode");
           closeT3Popover();
           if (onUpdateSettings) {
-            await onUpdateSettings({ model: resolved.model, effort: resolved.effort });
+            await onUpdateSettings({ mode: nextMode });
           }
           focusComposerInput();
         });
       });
-    };
 
-    t3Popover.classList.add("is-model-popover");
-    t3Popover.classList.remove("hidden");
-    t3Popover.innerHTML = `
-      ${
-        showSearch
-          ? `<div class="t3-mc-search">
-               <input type="search" class="t3-mc-search-input" data-pop-model-search placeholder="搜索模型..." aria-label="搜索模型" />
-             </div>`
-          : ""
-      }
-      <div class="t3-mc-list" role="listbox" aria-label="模型" data-pop-model-list></div>
-      <div class="t3-mc-footer">
-        ${
-          effortLevels.length
-            ? `<div class="t3-mc-row">
-                 <span class="t3-mc-row-label">推理</span>
-                 <div class="t3-mc-opts" role="radiogroup" aria-label="推理深度">
-                   ${effortLevels
-                     .map((lv) => {
-                       const isAct = activeInfo.effort === lv;
-                       const fullLabel = EFFORT_LABELS[lv] || lv;
-                       return `<button type="button" class="t3-mc-opt ${isAct ? "active" : ""}" role="radio" aria-checked="${isAct ? "true" : "false"}" data-pick-effort="${esc(lv)}" title="${esc(fullLabel)}">${esc(SHORT_EFFORT_LABELS[lv] || fullLabel)}</button>`;
-                     })
-                     .join("")}
-                 </div>
-               </div>`
-            : ""
-        }
-        <div class="t3-mc-row">
-          <span class="t3-mc-row-label">模式</span>
-          <div class="t3-mc-opts" role="radiogroup" aria-label="执行模式">
-            ${["auto", "plan", "accept-edits"]
-              .map((mKey) => {
-                const info = MODE_META[mKey];
-                const isAct = activeMode === mKey;
-                const toneCls = mKey === "plan" ? "is-plan" : mKey === "accept-edits" ? "is-edits" : "";
-                return `<button type="button" class="t3-mc-opt ${isAct ? "active" : ""} ${toneCls}" role="radio" aria-checked="${isAct ? "true" : "false"}" data-pick-mode="${esc(mKey)}" title="${esc(info.desc)}">${esc(SHORT_MODE_LABELS[mKey] || info.label)}</button>`;
-              })
-              .join("")}
-          </div>
-        </div>
-      </div>`;
-
-    t3Popover.querySelectorAll("[data-pick-mode]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const nextMode = btn.getAttribute("data-pick-mode");
-        closeT3Popover();
-        if (onUpdateSettings) {
-          await onUpdateSettings({ mode: nextMode });
-        }
-        focusComposerInput();
+      t3Popover.querySelectorAll("[data-pick-effort]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const lv = btn.getAttribute("data-pick-effort");
+          closeT3Popover();
+          if (onUpdateSettings) {
+            if (activeInfo.effortMode === "flag") {
+              await onUpdateSettings({ effort: lv });
+            } else {
+              const resolved = resolveModelForFamilyAndEffort(activeInfo.baseId, lv, activeInfo.cliProvider);
+              await onUpdateSettings({
+                provider: resolved.provider,
+                model: resolved.model,
+                effort: resolved.effort || lv,
+              });
+            }
+          }
+          focusComposerInput();
+        });
       });
-    });
 
-    t3Popover.querySelectorAll("[data-pick-effort]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const lv = btn.getAttribute("data-pick-effort");
-        const resolved = resolveModelForFamilyAndEffort(activeInfo.baseId, lv);
-        closeT3Popover();
-        if (onUpdateSettings) {
-          await onUpdateSettings({ model: resolved.model, effort: resolved.effort || lv });
-        }
-        focusComposerInput();
-      });
-    });
-
-    renderModelList("");
-    if (showSearch) {
+      renderModelList(searchQuery);
+      fitModelPopoverToViewport({ allowFlip: true });
       const searchEl = t3Popover.querySelector("[data-pop-model-search]");
-      searchEl?.addEventListener("input", () => renderModelList(searchEl.value));
+      searchEl?.addEventListener("input", () => {
+        searchQuery = searchEl.value;
+        renderModelList(searchQuery);
+        fitModelPopoverToViewport({ allowFlip: false });
+      });
       searchEl?.addEventListener("keydown", (e) => {
         if (e.key === "Escape") {
           e.preventDefault();
@@ -12171,10 +13802,45 @@ function bindT3Composer(
           focusComposerInput();
         }
       });
-      if (!isMobileTouchDevice()) {
+      if (focusSearch && !isMobileTouchDevice()) {
         setTimeout(() => searchEl?.focus(), 10);
       }
+    };
+
+    renderPopoverView({ focusSearch: true });
+    if (!Array.isArray(state.providers) || state.providers.length === 0) {
+      void loadModelsAndProvidersCatalog().then(() => {
+        if (isPopoverOpen("model")) renderPopoverView({ focusSearch: false });
+      });
     }
+  };
+
+  const syncModelSettings = (next = {}) => {
+    if (!next || typeof next !== "object") return;
+    if (next.provider !== undefined) curProvider = normalizeCliProviderId(next.provider);
+    if (next.model !== undefined) curModel = String(next.model || "").trim();
+    if (next.effort !== undefined) curEffort = String(next.effort || "").trim().toLowerCase();
+    if (next.mode !== undefined) curMode = MODE_META[next.mode] ? next.mode : "auto";
+    if (next.targetMemberLabel !== undefined) curTargetLabel = String(next.targetMemberLabel || "").trim();
+
+    const triggerMeta = buildComposerModelTriggerMeta({
+      provider: curProvider,
+      model: curModel,
+      effort: curEffort,
+      mode: curMode,
+      targetMemberLabel: curTargetLabel,
+    });
+    const modelBtnEl = container.querySelector("[data-t3-model-btn]");
+    if (modelBtnEl) {
+      modelBtnEl.innerHTML = triggerMeta.buttonInnerHtml;
+      modelBtnEl.title = triggerMeta.title;
+    }
+    const modeSlot = container.querySelector("[data-t3-mode-badge-slot]");
+    if (modeSlot) {
+      modeSlot.innerHTML = triggerMeta.modeBadgeHtml;
+      modeSlot.querySelector("[data-t3-mode-badge]")?.addEventListener("click", toggleUnifiedModelConfigPopover);
+    }
+    box.classList.toggle("is-plan-mode", triggerMeta.isPlan);
   };
 
   container.querySelector("[data-t3-model-btn]")?.addEventListener("click", toggleUnifiedModelConfigPopover);
@@ -12232,7 +13898,8 @@ function bindT3Composer(
         </div>`
       : "";
 
-    t3Popover.classList.remove("hidden", "is-model-popover");
+    resetModelPopoverLayout();
+    t3Popover.classList.remove("hidden");
     t3Popover.innerHTML = `
       <div class="t3-pop-head">
         <span>工作区与目录</span>
@@ -12537,7 +14204,7 @@ function bindT3Composer(
     // 1. Shift+Tab -> fast Plan <-> Auto mode toggle (T3 Code / Claude Code shortcut)
     if (ev.key === "Tab" && ev.shiftKey && onUpdateSettings) {
       ev.preventDefault();
-      const nextMode = (mode || "auto") === "plan" ? "auto" : "plan";
+      const nextMode = (curMode || "auto") === "plan" ? "auto" : "plan";
       await onUpdateSettings({ mode: nextMode });
       return;
     }
@@ -12649,6 +14316,7 @@ function bindT3Composer(
     refreshAttachments,
     syncExpandBtnVisibility,
     syncSendState: syncT3SendState,
+    syncModelSettings,
     stopVoice: () => voiceCtrl?.stop?.(),
     handleSubmit,
   };
@@ -12699,6 +14367,7 @@ function extractChatUsageSnapshot(chat) {
   }
   const modMember = members.find((m) => m.role === "moderator") || members[0];
   const modelName = modMember?.effectiveModel || modMember?.model || state.config?.agent?.model || "";
+  const modelMeta = describeActiveModel(modelName, modMember?.effort || "", modMember?.provider || "agy");
   const isGemini = /gemini|orchestrator/i.test(modelName);
   const isGpt = /gpt|codex|^o[134]\b/i.test(modelName);
   return {
@@ -12708,7 +14377,7 @@ function extractChatUsageSnapshot(chat) {
     thinkingTokens: 0,
     totalTokens: 0,
     contextTokens: 0,
-    contextWindowMax: isGemini ? 1_000_000 : isGpt ? 272_000 : 200_000,
+    contextWindowMax: modelMeta?.contextWindowMax || (isGemini ? 1_000_000 : isGpt ? 272_000 : 200_000),
     contextUsagePct: 0,
     durationMs: 0,
     model: modelName,
@@ -12827,6 +14496,126 @@ async function forkCollabChatAtMessage(chatId, messageId = "") {
     }
   } catch (err) {
     showToast(`分叉对话失败: ${err.message}`, true);
+  }
+}
+
+function isRetryableFailedMemberItem(item, liveMember = null, chat = null) {
+  if (!item || item.kind !== "member" || item.level !== "error") return false;
+  if (chat?.status === "archived") return false;
+  if (!liveMember) return false;
+  if (liveMember.engine && liveMember.engine !== "agy") return false;
+  if (liveMember.role === "mr_review" && liveMember.engine === "mr_gateway") return false;
+  const sub = String(item.subtitle || "").trim();
+  if (sub === "执行失败") return true;
+  if (item.meta?.retry && typeof item.meta.retry === "object") return true;
+  if (item.meta?.verification?.status === "failed") return true;
+  return !sub;
+}
+
+function renderFailedMessageRetryBtnHtml(chat, item, sender, liveMember) {
+  if (!isRetryableFailedMemberItem(item, liveMember, chat)) return "";
+  const reqKey = `${chat.id}:${item.id}`;
+  const isSubmitting = state.retryingMsgKeys.has(reqKey);
+  const isBusy = Boolean(liveMember?.runtime?.busy || liveMember?.runtime?.inTurn);
+  const disabled = isSubmitting || isBusy;
+  const memberLabel = liveMember?.label || sender?.label || "该成员";
+  const tip = isSubmitting
+    ? "正在发起重试..."
+    : isBusy
+      ? `${memberLabel}正在执行中，请等待完成或中止后再重试`
+      : `继续「${memberLabel}」的原对话重试执行`;
+  const cls = [
+    "gc-retry-btn",
+    isSubmitting ? "is-submitting" : "",
+    !isSubmitting && isBusy ? "is-member-busy" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+  return `<button type="button" class="${cls}" data-retry-msg-id="${esc(item.id)}" data-retry-member-id="${esc(liveMember.id || sender?.memberId || "")}" title="${esc(tip)}" aria-label="${esc(`重试 ${memberLabel}`)}"${disabled ? " disabled" : ""}>${SVG.refresh}<span data-retry-btn-label>${isSubmitting ? "重试中" : "重试"}</span></button>`;
+}
+
+function syncFailedMessageRetryButtons(container, chat) {
+  if (!container || !chat) return;
+  const pane = container.querySelector(".gc-pane");
+  if (pane && pane.getAttribute("data-chat-pane-id") !== chat.id) return;
+  const memberById = new Map((chat.members || []).map((m) => [m.id, m]));
+  const isArchived = chat.status === "archived";
+  container.querySelectorAll("[data-retry-msg-id]").forEach((btn) => {
+    const msgId = btn.getAttribute("data-retry-msg-id") || "";
+    const mid = btn.getAttribute("data-retry-member-id") || "";
+    const member = !isArchived && mid ? memberById.get(mid) : null;
+    if (!member || (member.engine && member.engine !== "agy")) {
+      btn.hidden = true;
+      btn.classList.add("hidden");
+      btn.disabled = true;
+      return;
+    }
+    btn.hidden = false;
+    btn.classList.remove("hidden");
+    const reqKey = `${chat.id}:${msgId}`;
+    const isSubmitting = state.retryingMsgKeys.has(reqKey);
+    const isBusy = Boolean(member.runtime?.busy || member.runtime?.inTurn);
+    btn.disabled = isSubmitting || isBusy;
+    btn.classList.toggle("is-submitting", isSubmitting);
+    btn.classList.toggle("is-member-busy", !isSubmitting && isBusy);
+    const labelEl = btn.querySelector("[data-retry-btn-label]");
+    if (labelEl) {
+      labelEl.textContent = isSubmitting ? "重试中" : "重试";
+    }
+    const memberLabel = member.label || "该成员";
+    btn.title = isSubmitting
+      ? "正在发起重试..."
+      : isBusy
+        ? `${memberLabel}正在执行中，请等待完成或中止后再重试`
+        : `继续「${memberLabel}」的原对话重试执行`;
+  });
+}
+
+async function retryCollabFailedMessage(chatId, msgId) {
+  const cid = String(chatId || "").trim();
+  const mid = String(msgId || "").trim();
+  if (!cid || !mid) return;
+  const reqKey = `${cid}:${mid}`;
+  if (state.retryingMsgKeys.has(reqKey)) return;
+
+  const localChat = state.chats.find((c) => c.id === cid);
+  const localMsg = (localChat?.timeline || []).find((ev) => ev && ev.id === mid);
+  const localMember = localMsg?.sender?.memberId
+    ? (localChat?.members || []).find((m) => m && m.id === localMsg.sender.memberId)
+    : null;
+  if (localMember && (localMember.runtime?.busy || localMember.runtime?.inTurn)) {
+    showToast(`「${localMember.label || "该成员"}」正在执行中，请等待完成后再重试`, true);
+    return;
+  }
+
+  const syncAllPanes = (targetChat) => {
+    if (!targetChat) return;
+    syncFailedMessageRetryButtons(document.getElementById("primaryPane"), targetChat);
+    if (state.splitView) {
+      syncFailedMessageRetryButtons(document.getElementById("secondaryPane"), targetChat);
+    }
+  };
+
+  state.retryingMsgKeys.add(reqKey);
+  syncAllPanes(localChat);
+  try {
+    const res = await api(`/api/chats/${encodeURIComponent(cid)}/messages/${encodeURIComponent(mid)}/retry`, {
+      method: "POST",
+      body: "{}",
+    });
+    if (res?.chat) upsertChatInState(res.chat);
+    const who = res?.memberLabel || localMember?.label || "成员";
+    showToast(
+      res?.reusedConversationId
+        ? `已继续「${who}」的原对话重试执行`
+        : `已重新触发「${who}」继续执行`,
+    );
+  } catch (err) {
+    showToast(err?.message || "重试执行失败", true);
+  } finally {
+    state.retryingMsgKeys.delete(reqKey);
+    const updatedChat = state.chats.find((c) => c.id === cid);
+    syncAllPanes(updatedChat);
   }
 }
 
@@ -13160,6 +14949,7 @@ function renderCollabTimelineItemsHtml({
             ? "tag-green"
             : "";
     const subtitleHtml = item.subtitle ? `<span class="tag ${subtitleCls}">${esc(item.subtitle)}</span>` : "";
+    const retryBtnHtml = renderFailedMessageRetryBtnHtml(chat, item, sender, liveMember);
     const elapsedHtml = item.meta?.elapsedMs ? `<span class="gc-msg-meta-item">· ${fmtDuration(item.meta.elapsedMs)}</span>` : "";
     const snippet = String(item.text || "").replace(/\s+/g, " ").trim().slice(0, 140);
 
@@ -13186,6 +14976,7 @@ function renderCollabTimelineItemsHtml({
           actionsHtml: expanded ? undefined : undefined,
           quoteHtml,
           subtitleHtml,
+          retryBtnHtml,
           mentionBtn,
           sendChannelBtn,
           snippet,
@@ -13219,6 +15010,8 @@ function renderCollabTimelineItemsHtml({
       prevTs &&
       item.ts - prevTs < 3 * 60 * 1000 &&
       !item.subtitle &&
+      !retryBtnHtml &&
+      item.level !== "error" &&
       !item.replyTo;
 
     const senderSpecialty = sender.specialty || liveMember?.specialty || "";
@@ -13266,6 +15059,7 @@ function renderCollabTimelineItemsHtml({
             }
             ${showBadge ? `<span class="gc-role-badge gc-role-${esc(role)}">${esc(sender.roleTag)}</span>` : ""}
             ${subtitleHtml}
+            ${retryBtnHtml}
             <span class="gc-msg-time" title="${esc(fmtTime(item.ts))}">${fmtTimeShort(item.ts)}</span>
             ${elapsedHtml}
             ${renderDiffStatHtml(wlMeta.diffStats)}
@@ -13358,19 +15152,23 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
 
   const activeBusyMembers = getSortedBusyMembers(chat, { activeFilter, onlyActiveBubble: true });
 
-  const modModel = modMember?.effectiveModel || state.config?.agent?.model || "gemini-2.5-pro";
-  const modEffort = modMember?.effort || "";
+  const modProvider = normalizeCliProviderId(modMember?.provider || "agy");
+  const modModel =
+    modMember?.effectiveModel ||
+    modMember?.model ||
+    (modProvider === "agy" ? state.config?.agent?.model || getProviderDefaultModel("agy") : getProviderDefaultModel(modProvider));
+  const modEffort = modMember?.effort || (modProvider !== "agy" ? getProviderDefaultEffort(modProvider, modModel) : "");
   const modMode = modMember?.mode || "auto";
   const chatWorkspace = resolveChatWorkspace(chat);
   const linkedSession = getLinkedSession(chat);
-  const wbOpen = Boolean(window.AgentWorkbench?.isOpen?.() && !state.splitView && !isSecondary);
+  const wbOpen = Boolean(window.AgentWorkbench?.isOpen?.(chat.id) && !state.splitView && !isSecondary);
   const ovPinned = Boolean(window.AgentWorkbench?.isOverviewPinned?.());
   const resCount = Array.isArray(chat.resources) ? chat.resources.filter((r) => r && !r.hidden).length : 0;
 
   const membersChromeSig = members
     .map(
       (m) =>
-        `${m.id}:${m.role}:${m.label}:${m.specialty || ""}:${m.dynamic ? 1 : 0}:${m.instanceIndex || 0}:${m.effectiveModel || ""}:${m.effort || ""}:${m.mode || ""}:${m.effectiveCwd || ""}`,
+        `${m.id}:${m.role}:${m.label}:${m.specialty || ""}:${m.dynamic ? 1 : 0}:${m.instanceIndex || 0}:${m.provider || ""}:${m.effectiveModel || ""}:${m.effort || ""}:${m.mode || ""}:${m.effectiveCwd || ""}`,
     )
     .join(",");
   const chromeSig = [
@@ -13396,10 +15194,12 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
     wbOpen ? 1 : 0,
     ovPinned ? 1 : 0,
     resCount,
+    modProvider,
     modModel,
     modEffort,
     modMode,
     membersChromeSig,
+    getModelsCatalogRenderSig(),
   ].join("|");
 
   const computeTimelineItemMutSig = (item) =>
@@ -13668,7 +15468,34 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
        </div>`
     : "";
 
+  const resolveTargetComposerMember = (targetChat, text = "") => {
+    const curMembers = targetChat?.members || [];
+    const fallbackMod = curMembers.find((m) => m.role === "moderator") || curMembers[0] || null;
+    const resolvedTargets = resolveOwnerTargetMembers(targetChat, text);
+    const editableTarget = resolvedTargets.find((m) => m && m.engine !== "mr_gateway");
+    return editableTarget || fallbackMod;
+  };
+
+  const getTargetComposerSettings = (member) => {
+    const prov = normalizeCliProviderId(member?.provider || "agy");
+    const mdl =
+      member?.effectiveModel ||
+      member?.model ||
+      (prov === "agy" ? state.config?.agent?.model || getProviderDefaultModel("agy") : getProviderDefaultModel(prov));
+    const eff = member?.effort || (prov !== "agy" ? getProviderDefaultEffort(prov, mdl) : "");
+    const md = MODE_META[member?.mode] ? member.mode : "auto";
+    return {
+      member,
+      provider: prov,
+      model: mdl,
+      effort: eff,
+      mode: md,
+      targetMemberLabel: member && member.role !== "moderator" ? member.label || "" : "",
+    };
+  };
+
   const draftVal = state.drafts.get(draftKey) || "";
+  const initialComposerTarget = getTargetComposerSettings(resolveTargetComposerMember(chat, draftVal));
   const explicitTarget = computeExplicitTargetHint(chat, draftVal);
   const targetHintBarHtml = `
     <div class="gc-target-bar ${explicitTarget ? `gc-route-${esc(explicitTarget.mode)}${explicitTarget.hasBusyTarget ? " is-busy-target" : ""}` : "hidden"}" data-target-hint-bar>
@@ -13693,9 +15520,11 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
     draftKey,
     containerClass: "gc-composer-container",
     placeholder: "发消息给主管理，输入 @ 点名/文件或 / 快捷命令",
-    model: modModel,
-    effort: modEffort,
-    mode: modMode,
+    provider: initialComposerTarget.provider,
+    model: initialComposerTarget.model,
+    effort: initialComposerTarget.effort,
+    mode: initialComposerTarget.mode,
+    targetMemberLabel: initialComposerTarget.targetMemberLabel,
     cwd: "",
     cwdEditable: false,
     busy: anyBusy || anyQueued,
@@ -14054,6 +15883,16 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
       return;
     }
 
+    const retryBtn = target.closest("[data-retry-msg-id]");
+    if (retryBtn) {
+      ev.stopPropagation();
+      if (!retryBtn.disabled) {
+        const msgId = retryBtn.getAttribute("data-retry-msg-id") || "";
+        void retryCollabFailedMessage(chat.id, msgId);
+      }
+      return;
+    }
+
     const forkBtn = target.closest("[data-fork-msg-id]");
     if (forkBtn) {
       const msgId = forkBtn.getAttribute("data-fork-msg-id") || "";
@@ -14197,6 +16036,8 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
       const hasReply = Boolean(container.querySelector("[data-reply-bar]"));
       t3Box.classList.toggle("has-reply-bar", hasReply || Boolean(hint));
     }
+    const targetSettings = getTargetComposerSettings(resolveTargetComposerMember(latestChat, input.value));
+    t3Ctrl?.syncModelSettings?.(targetSettings);
     t3Ctrl?.syncSendState?.();
   };
 
@@ -14381,14 +16222,26 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
         showToast(`默认工作目录已更新为 ${patch.cwd}`);
         return;
       }
-      if (modMember) {
-        const res = await api(`/api/chats/${encodeURIComponent(chat.id)}/members/${encodeURIComponent(modMember.id)}`, {
+      const latestChat = state.chats.find((c) => c.id === chat.id) || chat;
+      const targetMember = resolveTargetComposerMember(latestChat, input?.value || "");
+      if (targetMember) {
+        const res = await api(`/api/chats/${encodeURIComponent(chat.id)}/members/${encodeURIComponent(targetMember.id)}`, {
           method: "PATCH",
           body: JSON.stringify(patch),
         });
         if (res.chat) upsertChatInState(res.chat);
-        if ("mode" in patch) showToast(`已切换为 ${(MODE_META[patch.mode] || MODE_META.auto).label} 模式`);
-        else if ("model" in patch) showToast(`主管理模型已切换为 ${patch.model}`);
+        const who = targetMember.label || "主管理";
+        if ("mode" in patch) {
+          showToast(`${who} 已切换为 ${(MODE_META[patch.mode] || MODE_META.auto).label} 模式`);
+        } else if ("model" in patch || "provider" in patch) {
+          const nextProv = normalizeCliProviderId(patch.provider || targetMember.provider || "agy");
+          const nextModel = patch.model || targetMember.effectiveModel || targetMember.model || "";
+          const nextEff = "effort" in patch ? patch.effort : targetMember.effort || "";
+          showToast(`${who} 模型已切换为 ${formatProviderModelDisplay(nextProv, nextModel, nextEff)}`);
+        } else if ("effort" in patch) {
+          const effName = EFFORT_LABELS[String(patch.effort || "").toLowerCase()] || patch.effort || "默认";
+          showToast(`${who} 推理深度已切换为 ${effName}`);
+        }
       }
     } catch (err) {
       showToast(`更新设置失败: ${err.message}`, true);
@@ -14447,6 +16300,7 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
           t3Ctrl?.refreshAttachments();
           t3Ctrl?.syncExpandBtnVisibility?.();
         }
+        const activeSendTarget = resolveTargetComposerMember(latestChat, finalText);
         const res = await api(`/api/chats/${encodeURIComponent(chat.id)}/messages`, {
           method: "POST",
           body: JSON.stringify({
@@ -14456,7 +16310,7 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
             mentions: mentionsToSend,
             replyTo: replyToToSend,
             attachments: attachmentsToSend.map(({ localText, ...rest }) => rest),
-            mode: modMode,
+            mode: getTargetComposerSettings(activeSendTarget).mode,
             async: true,
           }),
         });
@@ -14517,9 +16371,11 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
   t3Ctrl = bindT3Composer(container, {
     draftKey,
     paneKind: "chat",
-    model: modModel,
-    effort: modEffort,
-    mode: modMode,
+    provider: initialComposerTarget.provider,
+    model: initialComposerTarget.model,
+    effort: initialComposerTarget.effort,
+    mode: initialComposerTarget.mode,
+    targetMemberLabel: initialComposerTarget.targetMemberLabel,
     cwd: chatCwd,
     activeWorkspace: chatWorkspace,
     allowAttachments: true,
@@ -14654,6 +16510,7 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
     insertMentionById,
     refreshRoutePreview,
   });
+  refreshRoutePreview();
 
   container.querySelectorAll("[data-starter]").forEach((btn) => {
     btn.addEventListener("click", () => sendMessage(btn.getAttribute("data-starter")));
@@ -16220,6 +18077,11 @@ function linesToArray(str) {
 }
 
 function fillConfigForm(cfg) {
+  if (cfg?.providers?.defaultProvider && !state.defaultProvider && typeof normalizeCliProviderId === "function") {
+    state.defaultProvider = normalizeCliProviderId(cfg.providers.defaultProvider);
+  }
+  if (typeof syncSettingsModelSuggestions === "function") syncSettingsModelSuggestions();
+  if (typeof renderSettingsCliProvidersSection === "function") renderSettingsCliProvidersSection();
   if (!cfg) return;
   document.getElementById("cfgAllowAll").checked = Boolean(cfg.allowAllSessions);
   const groupOnlyMrEl = document.getElementById("cfgGroupOnlyMrReview");
@@ -16467,6 +18329,11 @@ function readConfigFromForm() {
     minDeltaMessages: clampInt(document.getElementById("cfgMemoryMinDelta")?.value, 6, 2, 50),
   };
 
+  // Preserve local CLI providers config slice verbatim (managed via /api/providers/* actions)
+  if (state.config?.providers && typeof state.config.providers === "object") {
+    base.providers = JSON.parse(JSON.stringify(state.config.providers));
+  }
+
   // Preserve plugin-owned config slices verbatim while stripping transient client-only token flags
   for (const item of getPluginNavItems()) {
     const key = String(item?.statusKey || "").trim();
@@ -16507,8 +18374,8 @@ function cleanupRemovedChatState(chatId) {
   state.timelineScrollState?.delete?.(`secondary:${draftKey}`);
 
   const memberPrefix = `${chatId}:`;
-  for (const k of state.liveStepsExpanded) {
-    if (String(k).startsWith(memberPrefix)) state.liveStepsExpanded.delete(k);
+  for (const k of state.liveStepsCollapsed || []) {
+    if (String(k).startsWith(memberPrefix)) state.liveStepsCollapsed.delete(k);
   }
   for (const k of state.drawerStepsExpanded) {
     if (String(k).startsWith(memberPrefix)) state.drawerStepsExpanded.delete(k);
@@ -16626,37 +18493,121 @@ async function loadProvidersCatalog({ force = false } = {}) {
   if (!force && Array.isArray(state.providers) && state.providers.length > 0) {
     return state.providers;
   }
-  try {
-    const res = await api("/api/providers");
-    const list = Array.isArray(res?.providers) ? res.providers : Array.isArray(res) ? res : [];
-    if (list.length > 0) state.providers = list;
-  } catch {}
+  await loadModelsAndProvidersCatalog({ force });
   return state.providers;
 }
 
-function populateInviteRoleProviderSelect() {
+function populateInviteRoleProviderSelect({ preferDefault = false } = {}) {
   const sel = document.getElementById("inviteRoleProvider");
   if (!sel) return;
-  const prev = sel.value || "agy";
+  const prev = normalizeCliProviderId(sel.value || "agy");
+  const defId = getDefaultCliProviderId();
   const providers = Array.isArray(state.providers) && state.providers.length > 0
-    ? state.providers
+    ? getSettingsCliProvidersRenderList()
     : [
-        { id: "agy", name: "Antigravity (agy)", available: true, version: "" },
-        { id: "claude", name: "Claude Code", available: true, version: "" },
-        { id: "codex", name: "Codex CLI", available: true, version: "" },
+        { id: "agy", name: "Antigravity (agy)", available: true, connected: true, isDefault: true, version: "" },
+        { id: "codex", name: "Codex CLI", available: true, connected: false, isDefault: false, version: "" },
+        { id: "claude", name: "Claude Code", available: true, connected: false, isDefault: false, version: "" },
       ];
   sel.innerHTML = providers
     .map((p) => {
       const avail = p.available !== false;
-      const ver = p.version ? ` · ${p.version.split(/\s+/)[0]}` : "";
-      const suffix = p.id === "agy" ? (avail ? `${ver} · 默认` : " · 未检测到") : avail ? ver : " · 不可用";
-      return `<option value="${esc(p.id)}"${!avail && p.id !== "agy" ? " disabled" : ""}>${esc(p.name || p.id)}${esc(suffix)}</option>`;
+      const connected = isProviderConnected(p);
+      const isDef = isProviderDefault(p);
+      const ver = formatCliVersionShort(p.version);
+      const verPart = ver ? ` · ${ver}` : "";
+      let suffix = "";
+      if (!avail) {
+        suffix = " · 不可用";
+      } else if (connected) {
+        suffix = `${verPart} · 已接入${isDef ? " · 默认" : ""}`;
+      } else {
+        suffix = `${verPart} · 未接入（可选用或去配置页一键接入）`;
+      }
+      return `<option value="${esc(p.id)}"${!avail && p.id !== "agy" ? " disabled" : ""}>${esc(p.name || getCliProviderDisplayName(p.id))}${esc(suffix)}</option>`;
     })
     .join("");
-  if (providers.some((p) => p.id === prev && (p.available !== false || p.id === "agy"))) {
-    sel.value = prev;
+  const desired = preferDefault ? defId : prev;
+  if (providers.some((p) => p.id === desired && (p.available !== false || p.id === "agy"))) {
+    sel.value = desired;
+  } else if (providers.some((p) => p.id === defId && (p.available !== false || p.id === "agy"))) {
+    sel.value = defId;
   } else {
     sel.value = "agy";
+  }
+  sel.dataset.prevProvider = sel.value;
+}
+
+function syncInviteRoleModelSuggestions({ previousProvider = "", resetHint = false } = {}) {
+  const sel = document.getElementById("inviteRoleProvider");
+  const modelEl = document.getElementById("inviteRoleModel");
+  const datalist = document.getElementById("inviteRoleModelSuggestions");
+  const hintEl = document.getElementById("inviteRoleModelHint");
+  if (!sel || !modelEl) return;
+
+  const curProvider = normalizeCliProviderId(sel.value || "agy");
+  const curProvInfo = getProviderInfo(curProvider);
+  const catalog = getModelCatalogForProvider(curProvider);
+  const seen = new Set();
+  const options = [];
+  for (const m of catalog) {
+    if (!m?.id || seen.has(m.id)) continue;
+    seen.add(m.id);
+    const labelText = [m.label && m.label !== m.id ? m.label : "", m.isDefault ? "默认" : ""].filter(Boolean).join(" · ");
+    options.push(`<option value="${esc(m.id)}"${labelText ? ` label="${esc(labelText)}"` : ""}></option>`);
+  }
+  if (datalist) {
+    datalist.innerHTML = options.join("");
+  }
+
+  const defaultModel = getProviderDefaultModel(curProvider);
+  modelEl.placeholder = defaultModel
+    ? `留空沿用默认：${defaultModel}`
+    : `留空沿用 ${getCliProviderDisplayName(curProvider)} 默认模型`;
+
+  if (resetHint && hintEl) {
+    hintEl.textContent = "";
+    hintEl.classList.add("hidden");
+  }
+
+  let hasSpecificHint = false;
+  const prevProvider = previousProvider ? normalizeCliProviderId(previousProvider) : "";
+  if (prevProvider && prevProvider !== curProvider) {
+    const curVal = modelEl.value.trim();
+    if (curVal) {
+      const belongsToCur = catalog.some((m) => m.id === curVal || m.baseId === curVal);
+      const prevCatalog = getModelCatalogForProvider(prevProvider);
+      const belongsToPrev = prevCatalog.some((m) => m.id === curVal || m.baseId === curVal);
+      const belongsToAnyOther = getUnifiedModelCatalog().some(
+        (m) => m.cliProvider !== curProvider && (m.id === curVal || m.baseId === curVal),
+      );
+      const isManual = modelEl.dataset.manualInput === "1";
+
+      if (!belongsToCur && (!isManual || belongsToPrev || belongsToAnyOther)) {
+        modelEl.value = "";
+        delete modelEl.dataset.manualInput;
+        if (hintEl) {
+          hintEl.textContent = `已切换至 ${getCliProviderDisplayName(curProvider)}，原 ${getCliProviderShortName(prevProvider)} 模型「${curVal}」已清空（留空将使用 ${defaultModel || "默认模型"}）`;
+          hintEl.classList.remove("hidden");
+          hasSpecificHint = true;
+        }
+      } else if (!belongsToCur && hintEl) {
+        hintEl.textContent = `当前引擎为 ${getCliProviderDisplayName(curProvider)}，请确认自定义模型「${curVal}」受该引擎支持`;
+        hintEl.classList.remove("hidden");
+        hasSpecificHint = true;
+      } else if (hintEl) {
+        hintEl.textContent = "";
+        hintEl.classList.add("hidden");
+      }
+    } else if (hintEl) {
+      hintEl.textContent = "";
+      hintEl.classList.add("hidden");
+    }
+  }
+
+  if (!hasSpecificHint && hintEl && curProvInfo && curProvInfo.available !== false && !isProviderConnected(curProvInfo)) {
+    hintEl.textContent = `提示：${getCliProviderDisplayName(curProvider)} 已检测到但尚未接入，可直接选用，或前往「设置 → 本地 CLI 引擎与模型」一键接入。`;
+    hintEl.classList.remove("hidden");
   }
 }
 
@@ -16676,8 +18627,17 @@ function openInviteRoleModal(chatId, initialRole = "dev") {
   state.inviteRoleModalChatId = chatId;
   const chat = state.chats.find((c) => c.id === chatId);
   populateReviewerSelect();
-  populateInviteRoleProviderSelect();
-  void loadProvidersCatalog().then(() => populateInviteRoleProviderSelect());
+  populateInviteRoleProviderSelect({ preferDefault: true });
+  const modelElPre = document.getElementById("inviteRoleModel");
+  if (modelElPre) {
+    modelElPre.value = "";
+    delete modelElPre.dataset.manualInput;
+  }
+  syncInviteRoleModelSuggestions({ resetHint: true });
+  void loadProvidersCatalog().then(() => {
+    populateInviteRoleProviderSelect();
+    syncInviteRoleModelSuggestions();
+  });
   const quotaEl = document.getElementById("inviteRoleQuotaHint");
   if (quotaEl) {
     if (chat) {
@@ -16938,6 +18898,9 @@ function switchSettingsTab(tab) {
   });
   const heading = document.getElementById("settingsPanelHeading");
   if (heading) heading.textContent = SETTINGS_HEADINGS[tab] || "设置";
+  if (tab === "config") {
+    void detectCliProviders({ silent: true });
+  }
   if (tab === "audit") renderAudit();
   if (tab === "logs") hydrateLogConsoleFromState();
   if (tab === "memory") window.WorkbenchMemoryPanel?.onOpenTab?.();
@@ -17597,9 +19560,10 @@ async function ensureDeferredInitialData() {
     api("/api/config").catch(() => null),
     api("/api/audit?limit=200").catch(() => null),
     api("/api/logs?limit=150").catch(() => null),
-    api("/api/models").catch(() => null),
+    api("/api/models?provider=all").catch(() => null),
+    api("/api/providers").catch(() => null),
   ])
-    .then(([cf, au, lg, mRes]) => {
+    .then(([cf, au, lg, mRes, pRes]) => {
       _deferredDataLoaded = true;
       if (cf?.config) {
         state.config = cf.config;
@@ -17641,11 +19605,8 @@ async function ensureDeferredInitialData() {
           hydrateLogConsoleFromState();
         }
       }
-      if (Array.isArray(mRes?.models) && mRes.models.length) {
-        state.models = mRes.models;
-        scheduleUiFlush({ workspace: true });
-      }
-      void loadProvidersCatalog();
+      applyModelsAndProvidersPayload(mRes, pRes);
+      scheduleUiFlush({ workspace: true });
       void loadExtensionTemplates();
       void window.WorkbenchInboxPanel?.refresh?.({ silent: true });
       void window.WorkbenchAutomationsPanel?.refresh?.();
@@ -17939,10 +19900,12 @@ function connectSse() {
         if (state.activeView?.kind === "chat" && state.activeView.id === chat.id) {
           syncPermissionDockForContainer(document.getElementById("primaryPane"), chat);
           syncContextMeterForContainer(document.getElementById("primaryPane"), chat);
+          syncFailedMessageRetryButtons(document.getElementById("primaryPane"), chat);
         }
         if (state.splitView && state.secondaryView?.kind === "chat" && state.secondaryView.id === chat.id) {
           syncPermissionDockForContainer(document.getElementById("secondaryPane"), chat);
           syncContextMeterForContainer(document.getElementById("secondaryPane"), chat);
+          syncFailedMessageRetryButtons(document.getElementById("secondaryPane"), chat);
         }
       }
       window.WorkbenchInboxPanel?.handleEvent?.({ type: "chat_updated", chatId: chat.id, chat });
@@ -18691,6 +20654,25 @@ function bindEvents() {
   document.getElementById("inviteMrMode")?.addEventListener("change", () => {
     syncInviteRoleModalFields(state.inviteRoleModalRole || "mr_review");
   });
+  document.getElementById("inviteRoleProvider")?.addEventListener("change", (ev) => {
+    const sel = ev.currentTarget;
+    const prev = sel?.dataset?.prevProvider || "agy";
+    if (sel) sel.dataset.prevProvider = sel.value || "agy";
+    syncInviteRoleModelSuggestions({ previousProvider: prev });
+  });
+  document.getElementById("inviteRoleModel")?.addEventListener("input", (ev) => {
+    const el = ev.currentTarget;
+    if (!el) return;
+    const val = el.value.trim();
+    const curProv = normalizeCliProviderId(document.getElementById("inviteRoleProvider")?.value || "agy");
+    const isInCurCatalog = val && getModelCatalogForProvider(curProv).some((m) => m.id === val || m.baseId === val);
+    el.dataset.manualInput = val && !isInCurCatalog ? "1" : "";
+    const hintEl = document.getElementById("inviteRoleModelHint");
+    if (hintEl) {
+      hintEl.textContent = "";
+      hintEl.classList.add("hidden");
+    }
+  });
 
   document.getElementById("btnSubmitInviteRole").addEventListener("click", async () => {
     const chatId = state.inviteRoleModalChatId;
@@ -18716,6 +20698,7 @@ function bindEvents() {
         payload.requestInitialReview = document.getElementById("inviteMrRequestInitial").checked;
       } else {
         payload.cwd = document.getElementById("inviteRoleCwd").value.trim();
+        payload.provider = document.getElementById("inviteRoleProvider")?.value?.trim() || "agy";
         payload.model = document.getElementById("inviteRoleModel").value.trim();
         payload.initialMessage = document.getElementById("inviteRoleInitialMsg").value.trim();
       }
@@ -18993,6 +20976,10 @@ function bindEvents() {
   document.getElementById("auditSearch").addEventListener("input", (ev) => {
     state.auditSearch = ev.target.value;
     renderAudit();
+  });
+
+  document.getElementById("btnDetectCliProviders")?.addEventListener("click", () => {
+    void detectCliProviders({ silent: false });
   });
 
   document.getElementById("btnReloadConfig").addEventListener("click", async () => {
@@ -19475,6 +21462,69 @@ function bindCollabMemberDrawer(rootEl, chat, { onMention = null } = {}) {
   rootEl.querySelectorAll("[data-member-edit-form]").forEach((form) => {
     if (form.dataset.boundMem) return;
     form.dataset.boundMem = "1";
+    const provSel = form.querySelector('select[name="provider"]');
+    const modelInput = form.querySelector('input[name="model"]');
+    const datalistEl = form.querySelector("[data-member-edit-datalist]");
+    const hintEl = form.querySelector("[data-member-edit-model-hint]");
+    if (provSel && !provSel.dataset.prevProvider) {
+      provSel.dataset.prevProvider = normalizeCliProviderId(provSel.value || "agy");
+    }
+    modelInput?.addEventListener("input", () => {
+      const val = modelInput.value.trim();
+      const curProv = normalizeCliProviderId(provSel?.value || "agy");
+      const isInCurCatalog = val && getModelCatalogForProvider(curProv).some((m) => m.id === val || m.baseId === val);
+      modelInput.dataset.manualInput = val && !isInCurCatalog ? "1" : "";
+      if (hintEl) {
+        hintEl.textContent = "";
+        hintEl.classList.add("hidden");
+      }
+    });
+    provSel?.addEventListener("change", () => {
+      if (!modelInput) return;
+      const prevProv = normalizeCliProviderId(provSel.dataset.prevProvider || "agy");
+      const nextProv = normalizeCliProviderId(provSel.value || "agy");
+      provSel.dataset.prevProvider = nextProv;
+      const nextCatalog = getModelCatalogForProvider(nextProv);
+      const defModel = getProviderDefaultModel(nextProv);
+      modelInput.placeholder = defModel || "";
+      if (datalistEl) {
+        const seenIds = new Set();
+        const opts = [];
+        for (const item of nextCatalog) {
+          if (!item?.id || seenIds.has(item.id)) continue;
+          seenIds.add(item.id);
+          const lbl = [item.label && item.label !== item.id ? item.label : "", item.isDefault ? "默认" : ""].filter(Boolean).join(" · ");
+          opts.push(`<option value="${esc(item.id)}"${lbl ? ` label="${esc(lbl)}"` : ""}></option>`);
+        }
+        datalistEl.innerHTML = opts.join("");
+      }
+      const curVal = modelInput.value.trim();
+      if (curVal && prevProv !== nextProv) {
+        const belongsToNext = nextCatalog.some((x) => x.id === curVal || x.baseId === curVal);
+        const belongsToPrev = getModelCatalogForProvider(prevProv).some((x) => x.id === curVal || x.baseId === curVal);
+        const belongsToAnyOther = getUnifiedModelCatalog().some(
+          (x) => x.cliProvider !== nextProv && (x.id === curVal || x.baseId === curVal),
+        );
+        const isManual = modelInput.dataset.manualInput === "1";
+        if (!belongsToNext && (!isManual || belongsToPrev || belongsToAnyOther)) {
+          modelInput.value = "";
+          delete modelInput.dataset.manualInput;
+          if (hintEl) {
+            hintEl.textContent = `已切换至 ${getCliProviderDisplayName(nextProv)}，原 ${getCliProviderShortName(prevProv)} 模型「${curVal}」已清空（留空将使用 ${defModel || "默认模型"}）`;
+            hintEl.classList.remove("hidden");
+          }
+        } else if (!belongsToNext && hintEl) {
+          hintEl.textContent = `当前引擎为 ${getCliProviderDisplayName(nextProv)}，请确认自定义模型「${curVal}」受该引擎支持`;
+          hintEl.classList.remove("hidden");
+        } else if (hintEl) {
+          hintEl.textContent = "";
+          hintEl.classList.add("hidden");
+        }
+      } else if (hintEl) {
+        hintEl.textContent = "";
+        hintEl.classList.add("hidden");
+      }
+    });
     form.addEventListener("submit", async (ev) => {
       ev.preventDefault();
       const mid = form.getAttribute("data-member-edit-form");
@@ -19485,6 +21535,7 @@ function bindCollabMemberDrawer(rootEl, chat, { onMention = null } = {}) {
         mode: String(fd.get("mode") || "auto").trim(),
         cwd: String(fd.get("cwd") || "").trim(),
       };
+      if (fd.has("provider")) patch.provider = normalizeCliProviderId(fd.get("provider"));
       if (fd.has("specialty")) patch.specialty = String(fd.get("specialty") || "").trim();
       if (fd.has("ownedPaths")) patch.ownedPaths = parseOwnedPathsInput(fd.get("ownedPaths"));
       if (fd.has("currentTask")) patch.currentTask = String(fd.get("currentTask") || "").trim();

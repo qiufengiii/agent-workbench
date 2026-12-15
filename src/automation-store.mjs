@@ -5,6 +5,8 @@ import { writeJsonAtomic } from "./chat-store.mjs";
 
 export const AUTOMATION_STORE_VERSION = 1;
 export const MAX_RUN_HISTORY = 100;
+export const MIN_INTERVAL_MINUTES = 1;
+export const MAX_INTERVAL_MINUTES = 525_600;
 export const SCHEDULE_TYPES = Object.freeze(["cron", "interval", "once"]);
 export const PERMISSION_MODES = Object.freeze(["", "readonly", "safe_auto", "full_auto"]);
 
@@ -32,6 +34,26 @@ function parseStrictInt(raw) {
   if (typeof raw !== "string" || !/^\d+$/.test(raw)) return null;
   const n = Number(raw);
   return Number.isSafeInteger(n) ? n : null;
+}
+
+export function parseStrictIntervalMinutes(value) {
+  const errMsg = `intervalMinutes 必须为 ${MIN_INTERVAL_MINUTES} 至 ${MAX_INTERVAL_MINUTES} 之间的正整数`;
+  let mins;
+  if (typeof value === "number") {
+    mins = value;
+  } else if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!/^[1-9]\d*$/.test(trimmed)) {
+      throw createHttpError(errMsg, 400);
+    }
+    mins = Number(trimmed);
+  } else {
+    throw createHttpError(errMsg, 400);
+  }
+  if (!Number.isSafeInteger(mins) || mins < MIN_INTERVAL_MINUTES || mins > MAX_INTERVAL_MINUTES) {
+    throw createHttpError(errMsg, 400);
+  }
+  return mins;
 }
 
 function parseCronField(token, spec) {
@@ -528,11 +550,11 @@ export class AutomationStore {
     return this.list();
   }
 
-  _persist() {
+  _persist(tasks = this._tasks) {
     const payload = {
       version: AUTOMATION_STORE_VERSION,
       updatedAt: Date.now(),
-      tasks: this._tasks.map((t) => ({ ...t })),
+      tasks: tasks.map((t) => ({ ...t })),
       runs: this._runs.slice(0, this.maxRuns).map((r) => ({ ...r })),
     };
     writeJsonAtomic(this.filePath, payload);
@@ -574,10 +596,7 @@ export class AutomationStore {
       };
     }
     if (scheduleType === "interval") {
-      const mins = Number(intervalMinutes);
-      if (!Number.isFinite(mins) || !Number.isInteger(mins) || mins < 1 || mins > 525_600) {
-        throw createHttpError("intervalMinutes 必须为 1 至 525600 之间的整数", 400);
-      }
+      const mins = parseStrictIntervalMinutes(intervalMinutes);
       return {
         scheduleType,
         cronExpr: "",
@@ -651,9 +670,9 @@ export class AutomationStore {
     };
     record.nextRunAt = computeNextRunAt(record, now);
 
+    this._persist([...this._tasks, record]);
     this._tasks.push(record);
     this._taskById.set(record.id, record);
-    this._persist();
     const out = cloneTask(record);
     this._emit("created", { task: out, taskId: record.id });
     return out;

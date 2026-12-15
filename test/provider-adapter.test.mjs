@@ -13,6 +13,7 @@ import {
   detectAvailableProviders,
   registerModelPresets,
   runWithProvider,
+  sanitizeProviderSpawnEnv,
 } from "../src/provider-adapter.mjs";
 import { createPluginHost } from "../src/plugin-host.mjs";
 
@@ -174,7 +175,82 @@ test("CLI arg builders map resume, model, effort, cwd, and permissionMode accura
     "--sandbox",
     "workspace-write",
     "-c",
+    'approval_policy="never"',
+    "-c",
     'model_reasoning_effort="high"',
+    "-",
+  ]);
+
+  const codexReadonlyArgs = buildCodexCliArgs({
+    cwd: "/tmp/repo",
+    model: "gpt-5-codex",
+    permissionMode: "readonly",
+  });
+  assert.deepEqual(codexReadonlyArgs, [
+    "exec",
+    "--json",
+    "-C",
+    "/tmp/repo",
+    "--model",
+    "gpt-5-codex",
+    "--sandbox",
+    "read-only",
+    "-c",
+    'approval_policy="never"',
+    "-",
+  ]);
+
+  // Explicit approval_policy override in extraArgs should not be duplicated
+  const codexCustomApprovalArgs = buildCodexCliArgs({
+    cwd: "/tmp/repo",
+    model: "gpt-5-codex",
+    permissionMode: "safe_auto",
+    extraArgs: ["-c", 'approval_policy="on-request"'],
+  });
+  assert.deepEqual(codexCustomApprovalArgs, [
+    "exec",
+    "--json",
+    "-C",
+    "/tmp/repo",
+    "--model",
+    "gpt-5-codex",
+    "--sandbox",
+    "workspace-write",
+    "-c",
+    'approval_policy="on-request"',
+    "-",
+  ]);
+
+  // full_auto / bypass on fresh session also passes --dangerously-bypass-approvals-and-sandbox
+  const codexFullAutoNewArgs = buildCodexCliArgs({
+    cwd: "/tmp/repo",
+    model: "gpt-5-codex",
+    permissionMode: "full_auto",
+  });
+  assert.deepEqual(codexFullAutoNewArgs, [
+    "exec",
+    "--json",
+    "-C",
+    "/tmp/repo",
+    "--model",
+    "gpt-5-codex",
+    "--dangerously-bypass-approvals-and-sandbox",
+    "-",
+  ]);
+
+  const codexBypassNewArgs = buildCodexCliArgs({
+    cwd: "/tmp/repo",
+    model: "gpt-5-codex",
+    permissionMode: "bypass",
+  });
+  assert.deepEqual(codexBypassNewArgs, [
+    "exec",
+    "--json",
+    "-C",
+    "/tmp/repo",
+    "--model",
+    "gpt-5-codex",
+    "--dangerously-bypass-approvals-and-sandbox",
     "-",
   ]);
 
@@ -433,4 +509,241 @@ test("runWithProvider delegates agy turns to an injected AgySessionPool when ava
   assert.equal(res.conversationId, "agy-pool-88");
   assert.equal(res.response, "delegated via pool");
   assert.equal(res.usage.totalTokens, 3200);
+});
+
+test("sanitizeProviderSpawnEnv strips nested CODEX_* pollution while preserving CODEX_HOME, OPENAI_*, and explicit overrides", async () => {
+  const dirtyKeys = [
+    "CODEX_SESSION_ID",
+    "CODEX_TOOL_CALL_ID",
+    "CODEX_APP_TOOLS_PIPE_PATH",
+    "CODEX_MCP_PARENT_BINDING",
+    "CODEX_MCP_PARENT_PID",
+    "CODEX_SANDBOX_NETWORK_DISABLED",
+    "CODEX_SHELL",
+    "CODEX_CI",
+    "CODEX_VERSION",
+    "CODEX_APP_RUNTIME_CLI_PATH",
+    "CODEX_TASK_WORKSPACE_VERIFYING_IDENTITY",
+    "CODEX_TECTONIC_PATH",
+    "BROWSER_USE_ACCESS_PIPE_PATH",
+  ];
+  const baseEnv = {
+    PATH: "/usr/bin",
+    HOME: "/tmp/fake-home",
+    CODEX_HOME: "/tmp/inherited-codex-home",
+    OPENAI_API_KEY: "sk-test-keep",
+    OPENAI_BASE_URL: "https://api.example.invalid/v1",
+  };
+  for (const key of dirtyKeys) {
+    baseEnv[key] = `dirty_${key}`;
+  }
+
+  // Inherited CODEX_HOME and OPENAI_* stay intact; all dirty nested keys are stripped
+  const cleanedDefault = sanitizeProviderSpawnEnv("codex", baseEnv, {
+    WORKBENCH_CHAT_ID: "chat_clean_1",
+  });
+  for (const key of dirtyKeys) {
+    assert.equal(key in cleanedDefault, false, `Expected ${key} to be stripped`);
+  }
+  assert.equal(cleanedDefault.CODEX_HOME, "/tmp/inherited-codex-home");
+  assert.equal(cleanedDefault.OPENAI_API_KEY, "sk-test-keep");
+  assert.equal(cleanedDefault.OPENAI_BASE_URL, "https://api.example.invalid/v1");
+  assert.equal(cleanedDefault.WORKBENCH_CHAT_ID, "chat_clean_1");
+
+  // Explicit overrideEnv wins (e.g., custom CODEX_HOME)
+  const cleanedOverride = sanitizeProviderSpawnEnv("codex", baseEnv, {
+    CODEX_HOME: "/tmp/override-codex-home",
+    WORKBENCH_MEMBER_ID: "mem_1",
+  });
+  assert.equal(cleanedOverride.CODEX_HOME, "/tmp/override-codex-home");
+  assert.equal(cleanedOverride.WORKBENCH_MEMBER_ID, "mem_1");
+  assert.equal("CODEX_SESSION_ID" in cleanedOverride, false);
+
+  // End-to-end subprocess check: real spawned codex child never inherits polluted process.env keys
+  const dir = makeTempDir("workbench-codex-env-");
+  const capturedEnvPath = path.join(dir, "captured-env.json");
+  const fakeCodex = writeExecutableScript(
+    dir,
+    "fake-codex-env.mjs",
+    `
+import fs from "node:fs";
+process.stdin.resume();
+process.stdin.on("end", () => {
+  fs.writeFileSync(${JSON.stringify(capturedEnvPath)}, JSON.stringify(process.env));
+  console.log(JSON.stringify({ type: "thread.started", thread_id: "thr_env" }));
+  console.log(JSON.stringify({ type: "item.completed", item: { id: "m1", type: "agent_message", text: "env ok" } }));
+  console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10, output_tokens: 5 } }));
+});
+`,
+  );
+
+  const savedEnv = new Map();
+  const injectedKeys = [
+    "CODEX_SESSION_ID",
+    "CODEX_SANDBOX_NETWORK_DISABLED",
+    "CODEX_APP_TOOLS_PIPE_PATH",
+    "BROWSER_USE_ACCESS_PIPE_PATH",
+    "OPENAI_API_KEY",
+  ];
+  for (const k of injectedKeys) {
+    savedEnv.set(k, Object.prototype.hasOwnProperty.call(process.env, k) ? process.env[k] : undefined);
+  }
+
+  try {
+    process.env.CODEX_SESSION_ID = "nested-session-dirty";
+    process.env.CODEX_SANDBOX_NETWORK_DISABLED = "1";
+    process.env.CODEX_APP_TOOLS_PIPE_PATH = "/tmp/dirty.sock";
+    process.env.BROWSER_USE_ACCESS_PIPE_PATH = "/tmp/dirty-browser.sock";
+    process.env.OPENAI_API_KEY = "sk-keep-real-key";
+
+    const customCodexHome = path.join(dir, ".codex");
+    fs.mkdirSync(customCodexHome, { recursive: true });
+    const res = await runWithProvider({
+      provider: "codex",
+      bin: fakeCodex,
+      prompt: "check env",
+      cwd: dir,
+      env: {
+        CODEX_HOME: customCodexHome,
+        WORKBENCH_CHAT_ID: "chat_env_test",
+      },
+    });
+    assert.equal(res.response, "env ok");
+
+    const childEnv = JSON.parse(fs.readFileSync(capturedEnvPath, "utf8"));
+    assert.equal(childEnv.CODEX_SESSION_ID, undefined);
+    assert.equal(childEnv.CODEX_SANDBOX_NETWORK_DISABLED, undefined);
+    assert.equal(childEnv.CODEX_APP_TOOLS_PIPE_PATH, undefined);
+    assert.equal(childEnv.BROWSER_USE_ACCESS_PIPE_PATH, undefined);
+    assert.equal(childEnv.CODEX_HOME, customCodexHome);
+    assert.equal(childEnv.OPENAI_API_KEY, "sk-keep-real-key");
+    assert.equal(childEnv.WORKBENCH_CHAT_ID, "chat_env_test");
+  } finally {
+    for (const [k, v] of savedEnv.entries()) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("runWithProvider enforces idleTimeoutMs watchdog on codex & claude subprocesses and resets timer on stdout/stderr output", async () => {
+  const dir = makeTempDir("workbench-idle-timeout-");
+  const fakeCodex = writeExecutableScript(
+    dir,
+    "fake-codex-idle.mjs",
+    `
+let stdinData = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (c) => (stdinData += c));
+process.stdin.on("end", () => {
+  if (stdinData.includes("STALL_AFTER_STEP")) {
+    console.log(JSON.stringify({ type: "thread.started", thread_id: "codex-idle-1" }));
+    console.log(JSON.stringify({
+      type: "item.completed",
+      item: { id: "cmd1", type: "command_execution", command: "npm test", aggregated_output: "running", exit_code: 0, status: "completed" },
+    }));
+    setInterval(() => {}, 10_000);
+    return;
+  }
+  if (stdinData.includes("ACTIVE_LONGER_THAN_IDLE")) {
+    console.log(JSON.stringify({ type: "thread.started", thread_id: "codex-active-1" }));
+    setTimeout(() => {
+      process.stderr.write("still working via stderr...\\n");
+    }, 280);
+    setTimeout(() => {
+      console.log(JSON.stringify({ type: "item.completed", item: { id: "c1", type: "agent_message", phase: "commentary", text: "心跳正常" } }));
+    }, 560);
+    setTimeout(() => {
+      console.log(JSON.stringify({ type: "item.completed", item: { id: "m1", type: "agent_message", phase: "final_answer", text: "Slow turn succeeded." } }));
+      console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 1200, output_tokens: 80 } }));
+      process.exit(0);
+    }, 840);
+  }
+});
+`,
+  );
+
+  const fakeClaude = writeExecutableScript(
+    dir,
+    "fake-claude-idle.mjs",
+    `
+process.stdin.resume();
+process.stdin.on("end", () => {
+  console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "claude-idle-1", model: "claude-sonnet-4-5" }));
+  console.log(JSON.stringify({
+    type: "assistant",
+    session_id: "claude-idle-1",
+    message: {
+      model: "claude-sonnet-4-5",
+      usage: { input_tokens: 500, output_tokens: 40 },
+      content: [{ type: "tool_use", id: "tu_idle", name: "Bash", input: { command: "sleep 60" } }],
+    },
+  }));
+  setInterval(() => {}, 10_000);
+});
+`,
+  );
+
+  try {
+    // 1) Codex stalls after emitting thread + tool step -> idleTimeoutMs triggers with timedOut, idleTimedOut, workLog, usage, conversationId
+    await assert.rejects(
+      () =>
+        runWithProvider({
+          provider: "codex",
+          bin: fakeCodex,
+          prompt: "STALL_AFTER_STEP",
+          cwd: dir,
+          timeoutMs: 0,
+          idleTimeoutMs: 650,
+        }),
+      (err) => {
+        assert.equal(err.timedOut, true);
+        assert.equal(err.idleTimedOut, true);
+        assert.equal(err.conversationId, "codex-idle-1");
+        assert.match(err.message, /codex 长时间无响应，已自动中止（静默超过 .+s）/);
+        assert.ok(Array.isArray(err.workLog) && err.workLog.length === 1);
+        assert.equal(err.workLog[0].toolName, "run_command");
+        assert.ok(err.usage && typeof err.usage === "object");
+        return true;
+      },
+    );
+
+    // 2) Active stdout/stderr resets idle watchdog so total duration (> idleTimeoutMs) still succeeds
+    const activeRes = await runWithProvider({
+      provider: "codex",
+      bin: fakeCodex,
+      prompt: "ACTIVE_LONGER_THAN_IDLE",
+      cwd: dir,
+      timeoutMs: 0,
+      idleTimeoutMs: 650,
+    });
+    assert.equal(activeRes.conversationId, "codex-active-1");
+    assert.equal(activeRes.response, "Slow turn succeeded.");
+
+    // 3) Claude stalls -> idleTimeoutMs triggers cleanly with collected state
+    await assert.rejects(
+      () =>
+        runWithProvider({
+          provider: "claude",
+          bin: fakeClaude,
+          prompt: "hang claude",
+          cwd: dir,
+          timeoutMs: 0,
+          idleTimeoutMs: 650,
+        }),
+      (err) => {
+        assert.equal(err.timedOut, true);
+        assert.equal(err.idleTimedOut, true);
+        assert.equal(err.conversationId, "claude-idle-1");
+        assert.match(err.message, /claude 长时间无响应，已自动中止（静默超过 .+s）/);
+        assert.ok(Array.isArray(err.workLog) && err.workLog.length === 1);
+        assert.equal(err.workLog[0].toolName, "run_command");
+        assert.equal(err.usage?.inputTokens, 500);
+        return true;
+      },
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -39,6 +39,10 @@ import {
   applyPluginModelPresets,
   defaultProviderRegistry,
   detectAvailableProviders,
+  expandHomePath,
+  normalizeEffort,
+  normalizeModelEntry,
+  normalizeProvidersConfig,
 } from "./provider-adapter.mjs";
 import { InboxAggregator } from "./inbox-aggregator.mjs";
 import {
@@ -134,40 +138,47 @@ const FALLBACK_PUBLIC_MODELS = [
   { id: "claude-opus-4-1", label: "Claude Opus 4.1", baseId: "claude-opus-4-1", baseLabel: "Claude Opus 4.1", effort: "", provider: "Anthropic" },
 ];
 
-function inferModelCatalogEntry(model) {
+function inferModelCatalogEntry(model, options = {}) {
+  const cliProvider = String(model?.cliProvider || options?.cliProvider || "agy").trim().toLowerCase() || "agy";
+  const defaultModel = String(options?.defaultModel || "").trim();
+  const normalized = normalizeModelEntry(model, { cliProvider, defaultModel });
+  if (normalized) return normalized;
   const id = String(model?.id || "").trim();
   const label = String(model?.label || id).trim();
-  const effMatch = id.match(/^(.*)-(low|medium|high|xhigh|max)$/i);
-  const effort = String(model?.effort || (effMatch ? effMatch[2].toLowerCase() : ""));
-  const baseId = String(model?.baseId || (effMatch ? effMatch[1] : id));
-  const baseLabel = String(
-    model?.baseLabel ||
-      (effMatch ? label.replace(/\s*\((low|medium|high|xhigh|max)\)\s*$/i, "").trim() : label),
-  );
-  const provider =
-    model?.provider ||
-    (/^claude/i.test(id)
-      ? "Anthropic"
-      : /orchestrator/i.test(id)
-        ? "Orchestrator"
-        : /^gemini/i.test(id)
-          ? "Google"
-          : /^gpt|^o[134]/i.test(id)
-            ? "OpenAI"
-            : "Other");
-  return { id, label, baseId, baseLabel, effort, provider };
+  return {
+    id,
+    label,
+    baseId: id,
+    baseLabel: label,
+    effort: "",
+    defaultEffort: "",
+    supportedEfforts: [],
+    effortMode: "flag",
+    provider: "Other",
+    cliProvider,
+    contextWindowMax: 200_000,
+    isDefault: false,
+    description: "",
+  };
 }
 
 function buildDefaultModelCatalog() {
   const agyProvider = defaultProviderRegistry.get("agy");
+  const defaultModel = String(agyProvider?.defaultModel || "").trim();
   const registered = Array.isArray(agyProvider?.models) ? agyProvider.models : [];
   if (registered.length > 0) {
-    return registered.filter((m) => m && String(m.id || "").trim()).map(inferModelCatalogEntry);
+    return registered
+      .filter((m) => m && String(m.id || "").trim())
+      .map((m) => inferModelCatalogEntry(m, { cliProvider: "agy", defaultModel }));
   }
-  return FALLBACK_PUBLIC_MODELS.map((m) => ({ ...m }));
+  return FALLBACK_PUBLIC_MODELS.map((m) =>
+    inferModelCatalogEntry(m, { cliProvider: "agy", defaultModel: defaultModel || FALLBACK_PUBLIC_MODELS[0].id }),
+  );
 }
 
-function parseAgyModelsOutput(stdout) {
+export function parseAgyModelsOutput(stdout) {
+  const agyProvider = defaultProviderRegistry.get("agy");
+  const defaultModel = String(agyProvider?.defaultModel || "").trim();
   const clean = String(stdout || "")
     .replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "")
     .replace(/\r/g, "\n");
@@ -176,13 +187,13 @@ function parseAgyModelsOutput(stdout) {
   for (const rawLine of clean.split("\n")) {
     const line = rawLine.trim();
     if (!line || /Fetching available models/i.test(line)) continue;
-    const m = line.match(/^([a-z0-9][a-z0-9._-]{2,})\s{2,}(.+)$/i);
+    const m = line.match(/^([a-z0-9][a-z0-9._-]{2,})(?:\t+|\s{2,})(.+)$/i);
     if (!m) continue;
     const id = m[1].trim();
     const label = m[2].trim();
     if (seen.has(id)) continue;
     seen.add(id);
-    models.push(inferModelCatalogEntry({ id, label }));
+    models.push(inferModelCatalogEntry({ id, label }, { cliProvider: "agy", defaultModel }));
   }
   return models.length ? models : buildDefaultModelCatalog();
 }
@@ -2555,9 +2566,11 @@ export function createAdminServer(options = {}) {
       mrReviewConfig: rawConfig.mrReview || {},
       previewConfig: initialPreviewConfig,
       memoryConfig: initialMemoryConfig,
+      providersConfig: rawConfig.providers || null,
       memoryStore,
       memoryDistiller,
       workspaceStore,
+      automationStore,
       permissionGuard,
       checkpointManager,
       pluginHost,
@@ -3225,7 +3238,16 @@ export function createAdminServer(options = {}) {
       );
     }
     normalizedNext = normalizeConfigWithPlugins(normalizedNext, profile, pluginHost);
+    if (normalizedNext.providers !== undefined) {
+      normalizedNext.providers = normalizeProvidersConfig(normalizedNext.providers);
+    }
+    const prevProvidersJson = JSON.stringify(rawConfig?.providers || null);
+    const nextProvidersJson = JSON.stringify(normalizedNext?.providers || null);
     rawConfig = normalizedNext;
+    if (prevProvidersJson !== nextProvidersJson) {
+      cachedModels = null;
+      cachedModelsAt = 0;
+    }
     if (pluginHost && typeof pluginHost === "object") {
       pluginHost.config = rawConfig;
     }
@@ -3252,6 +3274,7 @@ export function createAdminServer(options = {}) {
       rawConfig.mrReview || {},
       nextPreviewConfig,
       nextMemoryConfig,
+      rawConfig.providers || null,
     );
     if (typeof resourceManager.applyConfig === "function") {
       resourceManager.applyConfig({
@@ -3285,6 +3308,7 @@ export function createAdminServer(options = {}) {
   collabChats.attach({
     bridge,
     pluginHost,
+    automationStore,
     codeReviewGateway,
     worktreeManager,
     resourceManager,
@@ -3299,6 +3323,255 @@ export function createAdminServer(options = {}) {
     saveAndReloadConfig,
     enrichSessionTitle,
   });
+
+  const fetchLiveAgyModels = async ({ forceRefresh = false, binOverride = undefined } = {}) => {
+    const now = Date.now();
+    const cleanOverride = binOverride !== undefined ? String(binOverride || "").trim() : "";
+    const useCustomBin = Boolean(cleanOverride);
+    if (!forceRefresh && !useCustomBin && cachedModels && now - cachedModelsAt < 5 * 60 * 1000) {
+      return cachedModels;
+    }
+    let agyModels;
+    try {
+      if (typeof options.fetchAgyModels === "function") {
+        const rawList = await options.fetchAgyModels({
+          forceRefresh: Boolean(forceRefresh),
+          ...(useCustomBin ? { binPath: expandHomePath(cleanOverride) } : {}),
+        });
+        agyModels =
+          Array.isArray(rawList) && rawList.length > 0
+            ? rawList.map((m) => inferModelCatalogEntry(m, { cliProvider: "agy" }))
+            : buildDefaultModelCatalog();
+      } else {
+        const rawAgyBin =
+          cleanOverride ||
+          String(rawConfig?.providers?.items?.agy?.binPath || "").trim() ||
+          rawConfig.agent?.agyBin ||
+          "agy";
+        const agyBin = expandHomePath(rawAgyBin) || "agy";
+        const r = await runCommandAsync(agyBin, ["models"], { timeoutMs: 8000 });
+        agyModels = r.code === 0 ? parseAgyModelsOutput(r.stdout) : buildDefaultModelCatalog();
+      }
+    } catch {
+      agyModels = buildDefaultModelCatalog();
+    }
+    if (!useCustomBin) {
+      cachedModels = agyModels;
+      cachedModelsAt = now;
+    }
+    return agyModels;
+  };
+
+  const detectProviderViews = async ({
+    forceRefresh = false,
+    providerId = "",
+    binPathOverride = undefined,
+    codexHomeOverride = undefined,
+    agyModels: preloadedAgyModels = null,
+  } = {}) => {
+    const providersCfg = normalizeProvidersConfig(rawConfig?.providers);
+    const cleanTargetId = String(providerId || "").trim().toLowerCase();
+    const binOverrides = {};
+    for (const [pid, item] of Object.entries(providersCfg.items || {})) {
+      const bp = String(item?.binPath || "").trim();
+      if (bp) binOverrides[pid] = bp;
+    }
+    let effectiveCodexHomeOverride = String(providersCfg.items?.codex?.codexHome || "").trim();
+
+    if (cleanTargetId && binPathOverride !== undefined) {
+      const cleanBin = String(binPathOverride || "").trim();
+      if (cleanBin) binOverrides[cleanTargetId] = cleanBin;
+      else delete binOverrides[cleanTargetId];
+    }
+    if ((!cleanTargetId || cleanTargetId === "codex") && codexHomeOverride !== undefined) {
+      effectiveCodexHomeOverride = String(codexHomeOverride || "").trim();
+    }
+
+    const detectOpts = { forceRefresh: Boolean(forceRefresh) };
+    if (Object.keys(binOverrides).length > 0) {
+      detectOpts.binOverrides = binOverrides;
+    }
+    if (effectiveCodexHomeOverride) {
+      detectOpts.codexHome = effectiveCodexHomeOverride;
+    }
+
+    let rawDetected = [];
+    try {
+      const probed = await detectProvidersFn(detectOpts);
+      rawDetected = Array.isArray(probed) ? probed : [];
+    } catch (err) {
+      logger.warn?.(`[admin] detectProviders failed: ${err?.message || err}`);
+      rawDetected = [];
+    }
+
+    const detectedAgyEntry = rawDetected.find(
+      (p) => String(p?.id || "").trim().toLowerCase() === "agy",
+    );
+    let liveAgyModels = Array.isArray(preloadedAgyModels) && preloadedAgyModels.length > 0
+      ? preloadedAgyModels
+      : null;
+    if (!liveAgyModels && detectedAgyEntry && detectedAgyEntry.available !== false) {
+      liveAgyModels = await fetchLiveAgyModels({
+        forceRefresh: Boolean(forceRefresh),
+        binOverride: cleanTargetId === "agy" ? binPathOverride : undefined,
+      });
+    }
+
+    const providers = rawDetected.map((p) => {
+      const pid = String(p?.id || "").trim().toLowerCase();
+      const itemCfg = providersCfg.items?.[pid] || {};
+      const enabled = pid === "agy" ? true : itemCfg.enabled === true;
+      const connected = enabled;
+      const isDefault = pid === providersCfg.defaultProvider;
+      const configuredBinPath =
+        cleanTargetId === pid && binPathOverride !== undefined
+          ? String(binPathOverride || "").trim()
+          : String(itemCfg.binPath || "").trim();
+      const configuredCodexHome =
+        pid === "codex"
+          ? codexHomeOverride !== undefined
+            ? String(codexHomeOverride || "").trim()
+            : String(itemCfg.codexHome || "").trim()
+          : "";
+
+      const detectedDefaultModel = String(p?.defaultModel || "").trim();
+      const detectedDefaultEffort = normalizeEffort(p?.defaultEffort || "");
+      const rawProviderModels =
+        pid === "agy" && Array.isArray(liveAgyModels) && liveAgyModels.length > 0
+          ? liveAgyModels
+          : Array.isArray(p?.models)
+            ? p.models
+            : [];
+      const models = rawProviderModels
+        .map((m) =>
+          normalizeModelEntry(m, {
+            cliProvider: pid || "agy",
+            defaultModel: detectedDefaultModel,
+            defaultEffort: detectedDefaultEffort,
+            fallbackContextWindowMax: p?.configContextWindow || 0,
+          }),
+        )
+        .filter(Boolean);
+
+      const savedDefaultModel = String(itemCfg.defaultModel || "").trim();
+      const savedDefaultEffort = normalizeEffort(itemCfg.defaultEffort || "");
+      const codexHomeChanged =
+        pid === "codex" &&
+        codexHomeOverride !== undefined &&
+        String(codexHomeOverride || "").trim() !== String(itemCfg.codexHome || "").trim();
+      const savedModelInCatalog =
+        Boolean(savedDefaultModel) &&
+        (models.length === 0 ||
+          models.some((m) => m.id === savedDefaultModel || m.baseId === savedDefaultModel));
+      const useSavedModel = Boolean(savedDefaultModel) && (!codexHomeChanged || savedModelInCatalog);
+      const useSavedEffort =
+        Boolean(savedDefaultEffort) && (!codexHomeChanged || !savedDefaultModel || savedModelInCatalog);
+
+      let effectiveDefaultModel = useSavedModel ? savedDefaultModel : detectedDefaultModel;
+      if (
+        !useSavedModel &&
+        models.length > 0 &&
+        (!effectiveDefaultModel || !models.some((m) => m.id === effectiveDefaultModel))
+      ) {
+        effectiveDefaultModel = models[0]?.id || effectiveDefaultModel;
+      }
+      if (!effectiveDefaultModel) {
+        effectiveDefaultModel = models[0]?.id || "";
+      }
+
+      if (effectiveDefaultModel && models.some((m) => m.id === effectiveDefaultModel)) {
+        for (const m of models) m.isDefault = m.id === effectiveDefaultModel;
+      }
+      const matchedDefaultEntry = models.find((m) => m.id === effectiveDefaultModel) || models[0] || null;
+      const effectiveDefaultEffort =
+        (useSavedEffort ? savedDefaultEffort : "") ||
+        detectedDefaultEffort ||
+        matchedDefaultEntry?.defaultEffort ||
+        "";
+
+      return {
+        id: pid || String(p?.id || ""),
+        name: String(p?.name || pid || ""),
+        available: Boolean(p?.available),
+        enabled,
+        connected,
+        isDefault,
+        binary: String(p?.binary || pid || ""),
+        binaryPath: String(p?.binaryPath || ""),
+        binPath: configuredBinPath,
+        codexHome: configuredCodexHome,
+        version: String(p?.version || ""),
+        defaultModel: effectiveDefaultModel,
+        defaultEffort: effectiveDefaultEffort,
+        modelCount: models.length,
+        configSource: String(p?.configSource || "preset"),
+        configPath: String(p?.configPath || ""),
+        catalogPath: String(p?.catalogPath || ""),
+        ...(p?.configContextWindow > 0 ? { configContextWindow: p.configContextWindow } : {}),
+        models,
+        capabilities: p?.capabilities && typeof p.capabilities === "object" ? { ...p.capabilities } : {},
+        connectedAt: Number(itemCfg.connectedAt || 0),
+        error: String(p?.error || ""),
+      };
+    });
+
+    return {
+      defaultProvider: providersCfg.defaultProvider,
+      providers,
+    };
+  };
+
+  const buildAggregatedModelsResponse = async ({ forceRefresh = false, providerFilter = "all" } = {}) => {
+    const cleanFilter = String(providerFilter || "all").trim().toLowerCase() || "all";
+    const needAgyModels = cleanFilter === "all" || cleanFilter === "agy";
+    const agyModels = needAgyModels ? await fetchLiveAgyModels({ forceRefresh }) : [];
+
+    const { defaultProvider, providers } = await detectProviderViews({
+      forceRefresh,
+      agyModels: agyModels.length > 0 ? agyModels : null,
+    });
+
+    const aggregated = [];
+    const seenKeys = new Set();
+    const appendModel = (entry) => {
+      if (!entry || !entry.id) return;
+      const cli = String(entry.cliProvider || "agy").trim().toLowerCase() || "agy";
+      const key = `${cli}:${entry.id}`;
+      if (seenKeys.has(key)) return;
+      seenKeys.add(key);
+      aggregated.push({
+        ...entry,
+        cliProvider: cli,
+        supportedEfforts: Array.isArray(entry.supportedEfforts) ? [...entry.supportedEfforts] : [],
+      });
+    };
+
+    if (needAgyModels) {
+      for (const m of agyModels) {
+        appendModel(inferModelCatalogEntry(m, { cliProvider: "agy" }));
+      }
+    }
+
+    for (const p of providers) {
+      if (!p || !p.id || p.id === "agy") continue;
+      if (cleanFilter === "all") {
+        if (!p.available || !p.connected) continue;
+      } else if (p.id === cleanFilter) {
+        if (!p.available) continue;
+      } else {
+        continue;
+      }
+      for (const m of p.models) {
+        appendModel(m);
+      }
+    }
+
+    return {
+      defaultProvider,
+      models: aggregated,
+      providers,
+    };
+  };
 
   const resolveRepoCwdFromConfig = (repoName = "", fallbackText = "") => {
     const repoMap = rawConfig.mrReview?.repoMap;
@@ -3924,8 +4197,198 @@ export function createAdminServer(options = {}) {
     if (method === "GET" && pathname === "/api/providers") {
       const forceRefresh =
         urlObj.searchParams.get("refresh") === "1" || urlObj.searchParams.get("refresh") === "true";
-      const providers = await detectProvidersFn({ forceRefresh });
-      return sendJson(res, 200, { ok: true, providers });
+      if (forceRefresh) {
+        cachedModels = null;
+        cachedModelsAt = 0;
+      }
+      const { defaultProvider, providers } = await detectProviderViews({ forceRefresh });
+      return sendJson(res, 200, { ok: true, defaultProvider, providers });
+    }
+
+    if (method === "POST" && pathname === "/api/providers/detect") {
+      const body = await readJsonBody(req);
+      const targetProviderId = String(body?.providerId || body?.id || "").trim().toLowerCase();
+      const binPathOverride =
+        body && Object.prototype.hasOwnProperty.call(body, "binPath")
+          ? String(body.binPath || "").trim()
+          : undefined;
+      const codexHomeOverride =
+        body && Object.prototype.hasOwnProperty.call(body, "codexHome")
+          ? String(body.codexHome || "").trim()
+          : undefined;
+      const { defaultProvider, providers } = await detectProviderViews({
+        forceRefresh: true,
+        providerId: targetProviderId,
+        binPathOverride,
+        codexHomeOverride,
+      });
+      return sendJson(res, 200, { ok: true, defaultProvider, providers });
+    }
+
+    const providerActionMatch = pathname.match(/^\/api\/providers\/([^/]+)\/(connect|disconnect|default)$/);
+    if (method === "POST" && providerActionMatch) {
+      let providerId = "";
+      try {
+        providerId = decodeURIComponent(providerActionMatch[1]).trim().toLowerCase();
+      } catch {
+        return sendJson(res, 400, { ok: false, error: "无效的 CLI 引擎标识" });
+      }
+      const action = providerActionMatch[2];
+      const body = await readJsonBody(req);
+      const currentProvidersCfg = normalizeProvidersConfig(rawConfig?.providers);
+
+      if (action === "connect") {
+        const prevItem = currentProvidersCfg.items?.[providerId] || {};
+        const candidateBinPath =
+          body && Object.prototype.hasOwnProperty.call(body, "binPath")
+            ? String(body.binPath || "").trim()
+            : String(prevItem.binPath || "").trim();
+        const candidateCodexHome =
+          providerId === "codex"
+            ? body && Object.prototype.hasOwnProperty.call(body, "codexHome")
+              ? String(body.codexHome || "").trim()
+              : String(prevItem.codexHome || "").trim()
+            : undefined;
+
+        const probed = await detectProviderViews({
+          forceRefresh: true,
+          providerId,
+          binPathOverride: candidateBinPath,
+          codexHomeOverride: candidateCodexHome,
+        });
+        const target = probed.providers.find((p) => p.id === providerId);
+        if (!target) {
+          return sendJson(res, 400, { ok: false, error: `不支持的本地 CLI 引擎: ${providerId}`, provider: null });
+        }
+        if (!target.available) {
+          const detail = target.error || "可执行文件不存在或无法执行";
+          const msg = candidateBinPath
+            ? `未能检测到可用的 ${target.name}（自定义路径：${candidateBinPath}）：${detail}`
+            : `未在本机检测到可用的 ${target.name}：${detail}`;
+          return sendJson(res, 400, { ok: false, error: msg, provider: target });
+        }
+
+        const nextProvidersCfg = normalizeProvidersConfig(rawConfig?.providers);
+        const explicitModel =
+          body && Object.prototype.hasOwnProperty.call(body, "defaultModel")
+            ? String(body.defaultModel || "").trim()
+            : "";
+        const explicitEffort =
+          body && Object.prototype.hasOwnProperty.call(body, "defaultEffort")
+            ? normalizeEffort(body.defaultEffort)
+            : "";
+        const prevCodexHome = providerId === "codex" ? String(prevItem.codexHome || "").trim() : "";
+        const codexHomeChanged = providerId === "codex" && (candidateCodexHome || "") !== prevCodexHome;
+        const prevModel = String(prevItem.defaultModel || "").trim();
+        const targetModels = Array.isArray(target.models) ? target.models : [];
+        const prevModelMatchesTarget =
+          Boolean(prevModel) &&
+          targetModels.some((m) => m && (m.id === prevModel || m.baseId === prevModel));
+        const prevEffort = normalizeEffort(prevItem.defaultEffort || "");
+        const keepPrevModel = Boolean(prevModel) && (!codexHomeChanged || prevModelMatchesTarget);
+        const keepPrevEffort =
+          Boolean(prevEffort) && (!codexHomeChanged || !prevModel || prevModelMatchesTarget);
+        const nextDefaultModel =
+          explicitModel ||
+          (keepPrevModel ? prevModel : "") ||
+          String(target.defaultModel || "").trim();
+        const nextDefaultEffort =
+          explicitEffort ||
+          (keepPrevEffort ? prevEffort : "") ||
+          normalizeEffort(target.defaultEffort || "");
+
+        nextProvidersCfg.items[providerId] = {
+          ...(nextProvidersCfg.items[providerId] || {}),
+          enabled: true,
+          binPath: candidateBinPath,
+          ...(providerId === "codex" ? { codexHome: candidateCodexHome || "" } : {}),
+          defaultModel: nextDefaultModel,
+          defaultEffort: nextDefaultEffort,
+          connectedAt: Date.now(),
+        };
+        if (body?.setAsDefault === true) {
+          nextProvidersCfg.defaultProvider = providerId;
+        }
+
+        await saveAndReloadConfig({ ...rawConfig, providers: nextProvidersCfg });
+        cachedModels = null;
+        cachedModelsAt = 0;
+
+        const aggregated = await buildAggregatedModelsResponse({ forceRefresh: true, providerFilter: "all" });
+        const updatedProvider = aggregated.providers.find((p) => p.id === providerId) || target;
+        return sendJson(res, 200, {
+          ok: true,
+          provider: updatedProvider,
+          defaultProvider: aggregated.defaultProvider,
+          providers: aggregated.providers,
+          models: aggregated.models,
+          config: redactConfigForClient(rawConfig),
+        });
+      }
+
+      if (action === "disconnect") {
+        if (providerId === "agy") {
+          return sendJson(res, 400, { ok: false, error: "Antigravity (agy) 是内置主引擎，不可停用" });
+        }
+        const nextProvidersCfg = normalizeProvidersConfig(rawConfig?.providers);
+        if (!defaultProviderRegistry.has(providerId) && !(providerId in (nextProvidersCfg.items || {}))) {
+          return sendJson(res, 400, { ok: false, error: `不支持的本地 CLI 引擎: ${providerId}` });
+        }
+        nextProvidersCfg.items[providerId] = {
+          ...(nextProvidersCfg.items[providerId] || {}),
+          enabled: false,
+        };
+        if (nextProvidersCfg.defaultProvider === providerId) {
+          nextProvidersCfg.defaultProvider = "agy";
+        }
+
+        await saveAndReloadConfig({ ...rawConfig, providers: nextProvidersCfg });
+        cachedModels = null;
+        cachedModelsAt = 0;
+
+        const aggregated = await buildAggregatedModelsResponse({ forceRefresh: true, providerFilter: "all" });
+        const updatedProvider = aggregated.providers.find((p) => p.id === providerId) || null;
+        return sendJson(res, 200, {
+          ok: true,
+          provider: updatedProvider,
+          defaultProvider: aggregated.defaultProvider,
+          providers: aggregated.providers,
+          models: aggregated.models,
+          config: redactConfigForClient(rawConfig),
+        });
+      }
+
+      if (action === "default") {
+        const probed = await detectProviderViews({ forceRefresh: true });
+        const target = probed.providers.find((p) => p.id === providerId);
+        if (!target) {
+          return sendJson(res, 400, { ok: false, error: `不支持的本地 CLI 引擎: ${providerId}` });
+        }
+        if (providerId !== "agy" && !target.connected) {
+          return sendJson(res, 400, {
+            ok: false,
+            error: `${target.name} 尚未接入，请先一键接入后再设为默认引擎`,
+          });
+        }
+        if (providerId !== "agy" && !target.available) {
+          return sendJson(res, 400, {
+            ok: false,
+            error: `${target.name} 当前不可用，无法设为默认引擎：${target.error || "未检测到可执行文件"}`,
+          });
+        }
+
+        const nextProvidersCfg = normalizeProvidersConfig(rawConfig?.providers);
+        nextProvidersCfg.defaultProvider = providerId;
+        await saveAndReloadConfig({ ...rawConfig, providers: nextProvidersCfg });
+
+        const nextView = await detectProviderViews({ forceRefresh: false });
+        return sendJson(res, 200, {
+          ok: true,
+          defaultProvider: nextView.defaultProvider,
+          providers: nextView.providers,
+          config: redactConfigForClient(rawConfig),
+        });
+      }
     }
 
     // Unified Inbox endpoints (actionable questions, approvals, MR attention, errors, failed automations)
@@ -4134,20 +4597,19 @@ export function createAdminServer(options = {}) {
 
     // Models discovery & Attachments endpoints (T3 Code Composer)
     if (method === "GET" && pathname === "/api/models") {
-      const force = urlObj.searchParams.get("refresh") === "1";
-      const now = Date.now();
-      if (!force && cachedModels && now - cachedModelsAt < 5 * 60 * 1000) {
-        return sendJson(res, 200, { ok: true, models: cachedModels });
-      }
-      try {
-        const agyBin = rawConfig.agent?.agyBin || "agy";
-        const r = await runCommandAsync(agyBin, ["models"], { timeoutMs: 8000 });
-        cachedModels = r.code === 0 ? parseAgyModelsOutput(r.stdout) : buildDefaultModelCatalog();
-      } catch {
-        cachedModels = buildDefaultModelCatalog();
-      }
-      cachedModelsAt = now;
-      return sendJson(res, 200, { ok: true, models: cachedModels });
+      const force =
+        urlObj.searchParams.get("refresh") === "1" || urlObj.searchParams.get("refresh") === "true";
+      const providerFilter = String(urlObj.searchParams.get("provider") || "all").trim().toLowerCase() || "all";
+      const aggregated = await buildAggregatedModelsResponse({
+        forceRefresh: force,
+        providerFilter,
+      });
+      return sendJson(res, 200, {
+        ok: true,
+        defaultProvider: aggregated.defaultProvider,
+        models: aggregated.models,
+        providers: aggregated.providers,
+      });
     }
 
     if (method === "POST" && pathname === "/api/attachments") {
@@ -4478,6 +4940,10 @@ export function createAdminServer(options = {}) {
         permissionMode = normalized;
       }
       const provider = typeof body.provider === "string" ? body.provider.trim() : "";
+      const moderatorProvider = typeof body.moderatorProvider === "string" ? body.moderatorProvider.trim() : "";
+      const model = typeof body.model === "string" ? body.model.trim() : "";
+      const effort = typeof body.effort === "string" ? body.effort.trim() : "";
+      const mode = typeof body.mode === "string" ? body.mode.trim() : "";
       const initialPrompt =
         typeof body.initialPrompt === "string"
           ? body.initialPrompt
@@ -4502,7 +4968,10 @@ export function createAdminServer(options = {}) {
         initialChatRefs,
         moderatorModel: body.moderatorModel || "",
         moderatorEffort: body.moderatorEffort || "",
-        moderatorMode: body.moderatorMode || "",
+        moderatorMode: body.moderatorMode || mode,
+        moderatorProvider,
+        model,
+        effort,
         permissionMode,
         provider,
         scaling: body.scaling || null,
@@ -4724,6 +5193,15 @@ export function createAdminServer(options = {}) {
         source: body.source || "api",
       });
       return sendJson(res, 201, { ok: true, ...result });
+    }
+
+    const chatMessageRetryMatch = pathname.match(/^\/api\/chats\/([^/]+)\/messages\/([^/]+)\/retry$/);
+    if (method === "POST" && chatMessageRetryMatch) {
+      const chatId = decodeURIComponent(chatMessageRetryMatch[1]);
+      const msgId = decodeURIComponent(chatMessageRetryMatch[2]);
+      const result = await collabChats.retryFailedMessage(chatId, msgId);
+      const { _turnPromise, ...payload } = result;
+      return sendJson(res, 200, { ok: true, ...payload });
     }
 
     const chatActionMatch = pathname.match(/^\/api\/chats\/([^/]+)\/(messages|read|send-external)$/);
@@ -6260,6 +6738,11 @@ export function createAdminServer(options = {}) {
         return sendJson(res, 400, { ok: false, error: "Config must be a JSON object" });
       }
       const nextCfg = { ...incoming };
+      if (nextCfg.providers === undefined && rawConfig?.providers) {
+        nextCfg.providers = normalizeProvidersConfig(rawConfig.providers);
+      } else if (nextCfg.providers && typeof nextCfg.providers === "object" && !Array.isArray(nextCfg.providers)) {
+        nextCfg.providers = normalizeProvidersConfig(nextCfg.providers);
+      }
       const existingHash = String(rawConfig?.remoteAccess?.passwordHash || "").trim();
       if (nextCfg.remoteAccess && typeof nextCfg.remoteAccess === "object" && !Array.isArray(nextCfg.remoteAccess)) {
         const nextRemote = { ...nextCfg.remoteAccess };

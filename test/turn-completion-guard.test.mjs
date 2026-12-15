@@ -6,6 +6,8 @@ import path from "node:path";
 
 import {
   DEFAULT_VERIFY_MAX_ATTEMPTS,
+  automationCreationIntent,
+  claimsAutomationCreated,
   createVerificationState,
   hasUnclosedCodeFence,
   inspectTurnCompletion,
@@ -591,4 +593,158 @@ test("inspectTurnCompletion handles clause-level negation, strips code/quotes be
   assert.equal(nonRetryableMeta.ok, false);
   assert.equal(nonRetryableMeta.retryable, false);
   assert.equal(nonRetryableMeta.repairPrompt, "");
+});
+
+test("automationCreationIntent blocks colloquial vetoes while preserving contrastive positive creation requests (Defect A)", () => {
+  const forbiddenCases = [
+    "不要给我创建任何定时任务",
+    "别替我建任何定时任务",
+    "先不要在 App 里给我新建定时任务",
+    "不要顺便去给我设置定时任务",
+    "禁止私自给我添加任何自动化任务",
+    "请勿擅自就帮我建个定时任务",
+    "不要在当前对话里给我新建定时任务",
+    "不需要你给我创建定时任务",
+    "不要把这个定时任务保存到 App 里",
+    "不要再提醒我了",
+    "不用给我安排定时执行",
+    "只需要查看定时任务列表",
+    "不要重复创建定时任务",
+    "不需要定时任务，现在直接执行",
+  ];
+  for (const text of forbiddenCases) {
+    assert.equal(
+      automationCreationIntent(text),
+      "forbidden",
+      `Expected "${text}" to be forbidden`,
+    );
+  }
+
+  const requestedCases = [
+    "不要用会话计时器，帮我创建一个每天 9 点的定时任务",
+    "不要用会话计时器帮我创建一个每天 9 点的定时任务",
+    "不要设置会话定时器，帮我创建一个每天 9 点的定时任务",
+    "不要创建重复任务，帮我创建一个每天 9 点的定时任务",
+    "帮我创建一个每天 9 点的定时任务，不要创建重复任务",
+    "帮我创建一个每天 9 点的定时任务，不要重复给我创建",
+    "不要建两个定时任务，帮我建一个每天 9 点的定时任务",
+    "帮我创建一个每天 9 点检查构建是否失败的定时任务",
+    "帮我创建一个排查未完成任务的定时任务",
+    "分别创建两个定时任务：明天 9 点和后天 9 点",
+    "要不帮我创建一个每天 9 点的定时任务",
+    "帮我创建一个定时任务，不要定时任务发通知",
+  ];
+  for (const text of requestedCases) {
+    assert.equal(
+      automationCreationIntent(text),
+      "requested",
+      `Expected "${text}" to be requested`,
+    );
+  }
+
+  const neutralCases = [
+    "明天上午 9 点吧",
+    "查看一下之前创建的定时任务",
+    "排查一下定时任务为什么没有触发",
+    "要不要帮我创建一个定时任务？",
+    "识别创建定时任务时的日志",
+  ];
+  for (const text of neutralCases) {
+    assert.equal(
+      automationCreationIntent(text),
+      "",
+      `Expected "${text}" to be neutral ("")`,
+    );
+  }
+});
+
+test("claimsAutomationCreated and inspectTurnCompletion catch false success with business failure/unfinished/question words without false positives (Defect B)", () => {
+  const falseSuccessClaims = [
+    "已为您创建每天 9 点检查构建是否失败的定时任务。",
+    "已创建「排查未完成任务」定时任务",
+    "已为你创建“检查没有响应的接口”定时任务",
+    "已成功添加每天检测服务是否无法访问的定时提醒",
+    "已设置每天 8 点排查准备发布分支是否失败的定时任务",
+    "已为您创建失败时自动告警的定时任务",
+    "定时任务「排查构建失败」已创建成功",
+    "检查构建是否失败的定时任务已为您创建好",
+    "已为您把「检查构建是否失败」添加到定时任务",
+    "已创建定时任务：每天 9 点检查构建是否失败",
+    "已创建",
+  ];
+  for (const prose of falseSuccessClaims) {
+    assert.equal(
+      claimsAutomationCreated(prose),
+      true,
+      `Expected "${prose}" to be detected as claiming creation`,
+    );
+    const check = inspectTurnCompletion({
+      member: { role: "moderator" },
+      ownerText: "帮我创建一个每天 9 点检查构建是否失败的定时任务",
+      cleanText: prose,
+      parsedActions: [],
+      actionResults: [],
+    });
+    assert.equal(check.ok, false, `Expected missedAutomation failure for "${prose}"`);
+    assert.equal(check.missedAutomation, true, `Expected missedAutomation=true for "${prose}"`);
+    assert.equal(check.retryable, true);
+    assert.match(check.repairPrompt, /create_automation/);
+  }
+
+  const nonClaims = [
+    "未能创建定时任务，请补充执行时间。",
+    "没有创建定时任务。",
+    "创建定时任务失败：权限不足。",
+    "保存定时任务失败，请稍后重试。",
+    "无法创建定时任务，当前处于只读模式。",
+    "不能创建定时任务。",
+    "准备为您创建每天 9 点检查构建是否失败的定时任务，请确认时间。",
+    "是否需要为您创建每天 9 点检查构建是否失败的定时任务？",
+    "定时任务尚未创建完成。",
+    "定时任务没有创建成功。",
+    "已为您创建定时任务失败。",
+    "已创建定时任务但保存失败。",
+    "已创建「排查未完成任务」定时任务，但保存失败。",
+    "已创建「排查未完成任务」定时任务（保存失败）",
+    "请确认定时任务是否已创建。",
+    "检查构建是否失败的定时任务是否已创建。",
+    "已尝试创建定时任务，但创建失败。",
+    "已收到，准备为您创建每天 9 点检查构建是否失败的定时任务。",
+    "已为您创建定时任务了吗？",
+    "之前已创建过这个定时任务。",
+    "已保存您的偏好设置。",
+  ];
+  for (const prose of nonClaims) {
+    assert.equal(
+      claimsAutomationCreated(prose),
+      false,
+      `Expected "${prose}" NOT to be flagged as claiming creation`,
+    );
+    const check = inspectTurnCompletion({
+      member: { role: "moderator" },
+      ownerText: "帮我创建一个每天 9 点检查构建是否失败的定时任务",
+      cleanText: prose,
+      parsedActions: [],
+      actionResults: [],
+    });
+    assert.equal(check.ok, true, `Expected no false positive for "${prose}"`);
+  }
+
+  // Failed create_automation marks turn failed; partial success disables auto-retry to avoid duplicate replay
+  const partialFail = inspectTurnCompletion({
+    member: { role: "moderator" },
+    ownerText: "帮我创建两个定时任务",
+    cleanText: "已处理",
+    parsedActions: [
+      { type: "create_automation", name: "t1" },
+      { type: "create_automation", name: "t2" },
+    ],
+    actionResults: [
+      { type: "create_automation", ok: true, label: "已创建定时任务「t1」", summary: "auto_1" },
+      { type: "create_automation", ok: false, label: "创建定时任务「t2」失败", summary: "runAt 无效" },
+    ],
+  });
+  assert.equal(partialFail.ok, false);
+  assert.equal(partialFail.retryable, false);
+  assert.match(partialFail.issues[0], /创建定时任务失败/);
 });

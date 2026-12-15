@@ -465,6 +465,15 @@ export function buildForkChatData(chat, { messageId = "", title = "" } = {}) {
     slicedTimeline = structuredClone(sourceTimeline);
   }
 
+  // Strip source-chat runtime session/batch bindings from copied retry metadata so forked chats remain isolated
+  for (const item of slicedTimeline) {
+    if (item?.meta?.retry && typeof item.meta.retry === "object") {
+      delete item.meta.retry.conversationId;
+      delete item.meta.retry.batchId;
+      delete item.meta.retry.batchTaskId;
+    }
+  }
+
   const lastForkedMsg = slicedTimeline[slicedTimeline.length - 1] || null;
   const baseTitle = String(chat.title || "协作对话")
     .trim()

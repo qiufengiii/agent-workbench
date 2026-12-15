@@ -266,6 +266,18 @@
                 </div>
               </div>
 
+              <!-- 0.5 Local CLI Providers & Models -->
+              <div class="section-block" id="cliProvidersSection">
+                <div class="section-head cli-providers-head">
+                  <div class="cli-providers-head-text">
+                    <h3>本地 CLI 引擎与模型</h3>
+                    <p class="cli-providers-desc">自动检测本机已安装的 CLI 工具，一键接入本地模型目录并在对话中切换使用</p>
+                  </div>
+                  <button type="button" class="btn btn-secondary btn-xs" id="btnDetectCliProviders">重新检测</button>
+                </div>
+                <div class="cli-providers-list" id="cliProvidersList"></div>
+              </div>
+
               <!-- 1. Scope -->
               <div class="section-block">
                 <h3>会话范围与防回环</h3>
@@ -1004,8 +1016,10 @@
             </div>
           </div>
           <div class="field-group">
-            <label class="field-label">模型（可选）</label>
-            <input type="text" id="inviteRoleModel" class="input mono" list="modelSuggestions" placeholder="留空沿用角色默认模型" />
+            <label class="field-label" for="inviteRoleModel">模型（可选）</label>
+            <input type="text" id="inviteRoleModel" class="input mono" list="inviteRoleModelSuggestions" placeholder="留空沿用角色默认模型" />
+            <datalist id="inviteRoleModelSuggestions"></datalist>
+            <div class="invite-model-hint hidden" id="inviteRoleModelHint"></div>
           </div>
           <label class="toggle-row" id="inviteIsolateWorktreeWrap">
             <input type="checkbox" id="inviteRoleIsolateWorktree" />

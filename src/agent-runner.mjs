@@ -99,6 +99,7 @@ export const BOT_TRIAGE_JSON_SCHEMA = JSON.stringify({
 
 export const MR_TRIAGE_KINDS = new Set([
   "mr_dispatch",
+  "precheck_block",
   "deploy_notice",
   "author_followup",
   "offline_rejection",
@@ -115,6 +116,7 @@ export const MR_TRIAGE_JSON_SCHEMA = JSON.stringify({
       type: "string",
       enum: [
         "mr_dispatch",
+        "precheck_block",
         "deploy_notice",
         "author_followup",
         "offline_rejection",
@@ -1060,7 +1062,11 @@ export function buildMrGroupTriagePrompt(
     )
     .join("\n");
 
-  const rawText = String(message.text || "").trim();
+  const rawText = String(
+    message.isBotChannel && typeof message.cleanText === "string" && message.cleanText.trim()
+      ? message.cleanText
+      : message.text || "",
+  ).trim();
   const displayText =
     rawText.length > 2600
       ? `${rawText.slice(0, 1600)}\n...(中间略去 ${rawText.length - 2500} 字)...\n${rawText.slice(-900)}`
@@ -1071,16 +1077,17 @@ export function buildMrGroupTriagePrompt(
   const rules = isDispatcher
     ? [
         `你是代码评审群「${effectiveDispatcherName}」协调机器人消息语义分类器。不要调用任何工具，直接输出严格 JSON。`,
-        `输出格式: {"kind":"mr_dispatch"|"ack_only"|"review_feedback"|"approved"|"deploy_notice"|"author_followup"|"unrelated","mrId":"纯数字或空","repoId":"纯数字或空","repoName":"仓库名或空","assignedReviewerName":"被派审的评审Agent名或${effectiveDispatcherName}或空","authorName":"作者名或空","reason":"15~30字中文理由"}`,
+        `输出格式: {"kind":"mr_dispatch"|"precheck_block"|"ack_only"|"review_feedback"|"approved"|"deploy_notice"|"author_followup"|"unrelated","mrId":"纯数字或空","repoId":"纯数字或空","repoName":"仓库名或空","assignedReviewerName":"被派审的评审Agent名或${effectiveDispatcherName}或空","authorName":"作者名或空","reason":"15~30字中文理由"}`,
         "",
-        "分类标准（仅在以下 7 项中选择）：",
+        "分类标准（仅在以下 8 项中选择）：",
         `1. mr_dispatch：包含两类场景：(a) ${effectiveDispatcherName} 向某位外部评审 Agent（如 ${reviewerExamples}）派发新 PR/MR、复审或分支同步的评审/核准请求，此时 assignedReviewerName 必须填被指派的外部评审 Agent 名字（不是结尾被顺带 @ 的作者）；(b) ${effectiveDispatcherName} 自己直接承接并转入自动评审（未 @ 其他外部评审 Agent），此时 assignedReviewerName 填「${effectiveDispatcherName}」。`,
-        `2. ack_only：${effectiveDispatcherName} 作为当前评审方发出的纯接单/复审进度确认回执（无实质评审结论、阻塞项或最终核准结果）。`,
-        `3. review_feedback：${effectiveDispatcherName} 直接给出的正式评审结论、退回修改意见、阻塞项、前置检查不通过或待修复问题清单。`,
-        `4. approved：${effectiveDispatcherName} 明确宣布该 PR/MR 已完成 +1 核准 / 已核准 / 核准通过可合入（注意：「条件 +1 核准」「修复后再核准」「暂不核准」不属于 approved）。`,
-        "5. deploy_notice：部署公告、发布启动、线上发布、流水线构建通知（即便正文中顺带列出了包含的 PR/MR 编号或链接，也不是派审或评审结论）。",
-        `6. author_followup：${effectiveDispatcherName} 仅作为协调者 @作者 催促跟进其他评审人进度或同步一般状态（非亲自给出的正式评审结论）。`,
-        "7. unrelated：其他普通通知、明确指向非我方作者的 PR/MR 或无关群消息。",
+        `2. precheck_block：${effectiveDispatcherName} 通知作者先处理 PR/MR 的前置门控或前置检查阻塞（如待确认自动评审评论、合并冲突、未解决讨论、CI/流水线前置失败、暂未派发正式评审等）。`,
+        `3. ack_only：${effectiveDispatcherName} 作为当前评审方发出的纯接单/复审进度确认回执（无实质评审结论、阻塞项或最终核准结果）。`,
+        `4. review_feedback：${effectiveDispatcherName} 直接给出的正式评审结论、退回修改意见、阻塞项、前置检查不通过或待修复问题清单。`,
+        `5. approved：${effectiveDispatcherName} 明确宣布该 PR/MR 已完成 +1 核准 / 已核准 / 核准通过可合入（注意：「条件 +1 核准」「修复后再核准」「暂不核准」不属于 approved）。`,
+        "6. deploy_notice：部署公告、发布启动、线上发布、流水线构建通知（即便正文中顺带列出了包含的 PR/MR 编号或链接，也不是派审或评审结论）。",
+        `7. author_followup：${effectiveDispatcherName} 仅作为协调者 @作者 催促跟进其他评审人进度或同步一般状态（非亲自给出的正式评审结论）。`,
+        "8. unrelated：其他普通通知、明确指向非我方作者的 PR/MR 或无关群消息。",
       ].join("\n")
     : [
         "你是代码评审群「评审 Agent」机器人消息语义分类器。不要调用任何工具，直接输出严格 JSON。",

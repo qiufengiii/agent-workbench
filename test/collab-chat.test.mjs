@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { CollabChatManager, extractGroupActionsFromText, sanitizeMemberLabel } from "../src/collab-chat-manager.mjs";
+import { AutomationStore } from "../src/automation-store.mjs";
 import { WorktreeManager } from "../src/worktree-manager.mjs";
 import { createAdminServer } from "../src/admin-server.mjs";
 import { AgentBridge } from "../src/bridge.mjs";
@@ -4021,4 +4022,633 @@ test("Continuous 10+ allocate_roles waves, batch fan-in callbacks & handoffs are
     await mgr.stop();
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("dispatcher_precheck attaches to existing chat via moderator MR mention or specific branch, picks repo-matched dev, skips round increment & avoids bootstrap double-wake, and reuses existing binding", async () => {
+  const dir = makeTempDir("wb-precheck-test-");
+  const gatewayListeners = new Set();
+  const reviewerA = { name: "Reviewer-A·Agent", id: "rev_a_2001" };
+
+  const mockGateway = {
+    config: {
+      defaultGroupSessionId: "4_review_group",
+      defaultAutoMerge: true,
+      autoAttachFromDispatcher: true,
+      dispatcherBotName: "ReviewDispatcher",
+      reviewers: [reviewerA],
+    },
+    setBindingsProvider() {},
+    setChatMatcher() {},
+    onEvent(fn) {
+      gatewayListeners.add(fn);
+      return () => gatewayListeners.delete(fn);
+    },
+    emit(ev) {
+      for (const fn of gatewayListeners) fn(ev);
+    },
+    buildReviewerOrder() {
+      return [{ ...reviewerA }];
+    },
+    resolveReviewerSpec(id) {
+      return id === reviewerA.id || id === reviewerA.name ? { ...reviewerA } : null;
+    },
+    fetchMrDetail: async (_repoId, mrId) => ({
+      repoName: "demo-server",
+      title: `fix: precheck item ${mrId}`,
+      sourceBranch: mrId === "888" ? "fix/branch-match-99" : "fix/walkthrough-1214",
+      targetBranch: "release_1214",
+      state: "open",
+    }),
+    fetchMrCheckpoints: async () => ({
+      allPass: false,
+      approvedUsers: [],
+      checkpoints: [],
+    }),
+    // Return 2 pending AI comments during bootstrap to prove skipInitialHygiene prevents double-waking dev!
+    fetchPendingAiComments: async () => [
+      { noteId: "n1", filePath: "src/a.ts", body: "nit: style" },
+      { noteId: "n2", filePath: "src/b.ts", body: "nit: naming" },
+    ],
+    stop() {},
+  };
+
+  const devPrompts = [];
+  const sessionFactory = createFakeSessionFactory(async ({ role, memberId, prompt }) => {
+    if (role === "dev") {
+      devPrompts.push({ memberId, prompt });
+      return "已核查并清零全部 2 条待确认智能评审评论。";
+    }
+    return "收到";
+  });
+
+  const mgr = new CollabChatManager({
+    rootDir: dir,
+    sessionFactory,
+    logger: { log() {}, warn() {}, error() {} },
+  });
+  mgr.attach({ codeReviewGateway: mockGateway });
+
+  try {
+    // Chat 1: Moderator (not dev!) mentions demo-server !521; has two devs (other-repo vs demo-server)
+    const chatMod = mgr.createChat({
+      title: "引导流程修复",
+      defaultCwd: "/tmp/workspace/demo-server",
+    });
+    const rawChatMod = mgr.getRawChat(chatMod.id);
+    const devOther = mgr._addAgyMemberSync(rawChatMod, {
+      role: "dev",
+      label: "研发·前端",
+      cwd: "/tmp/workspace/other-repo",
+      repoPath: "/tmp/workspace/other-repo",
+    });
+    const devTarget = mgr._addAgyMemberSync(rawChatMod, {
+      role: "dev",
+      label: "研发·后端",
+      cwd: "/tmp/workspace/demo-server",
+      repoPath: "/tmp/workspace/demo-server",
+    });
+    const modMember = rawChatMod.members.find((m) => m.role === "moderator");
+    mgr._appendTimeline(rawChatMod, {
+      kind: "member",
+      sender: { memberId: modMember.id, role: "moderator", label: modMember.label, roleTag: "主管理" },
+      text: "请跟进 demo-server !521 的发布准备。",
+    });
+
+    // Chat 2: Matches by specific worktree.branch ("fix/branch-match-99"), no !888 mention in timeline
+    const chatBranch = mgr.createChat({
+      title: "分支匹配测试",
+      defaultCwd: "/tmp/workspace/demo-server",
+    });
+    const rawChatBranch = mgr.getRawChat(chatBranch.id);
+    rawChatBranch.worktree = {
+      repoPath: "/tmp/workspace/demo-server",
+      worktreePath: "/tmp/worktrees/demo-server-888",
+      branch: "fix/branch-match-99",
+      owned: false,
+    };
+    const devBranch = mgr._addAgyMemberSync(rawChatBranch, {
+      role: "dev",
+      label: "研发·分支",
+      cwd: "/tmp/worktrees/demo-server-888",
+      repoPath: "/tmp/workspace/demo-server",
+    });
+
+    // Chat 3: Generic branch ("main") must NOT be matched by branch fallback
+    const chatMain = mgr.createChat({
+      title: "主分支日常",
+      defaultCwd: "/tmp/workspace/demo-server",
+    });
+    mgr.getRawChat(chatMain.id).worktree = {
+      repoPath: "/tmp/workspace/demo-server",
+      worktreePath: "/tmp/workspace/demo-server",
+      branch: "main",
+      owned: false,
+    };
+
+    // Generic branch must return null
+    assert.equal(
+      mgr.findMatchingMrChat({
+        repoId: "470110",
+        mrId: "999",
+        repoName: "demo-server",
+        sourceBranch: "main",
+      }),
+      null,
+    );
+
+    // 1. Emit dispatcher_precheck (existing=false) for !521 -> attaches to chatMod, pairs with devTarget (not devOther), wakes dev ONCE
+    mockGateway.emit({
+      type: "dispatcher_precheck",
+      existing: false,
+      mrKey: "mr_470110_521",
+      precheck: {
+        repoId: "470110",
+        mrId: "521",
+        repoName: "demo-server",
+        mrUrl: "https://git.example.com/demo-server/-/merge_requests?mrId=521&repoId=470110",
+        title: "fix: precheck item 521",
+        sourceBranch: "fix/walkthrough-1214",
+        targetBranch: "release_1214",
+      },
+      prefetchedDetail: {
+        repoName: "demo-server",
+        title: "fix: precheck item 521",
+        sourceBranch: "fix/walkthrough-1214",
+        targetBranch: "release_1214",
+        state: "open",
+      },
+      dedupIds: ["bot-pre-521"],
+      msg: {
+        sessionId: "4_review_group",
+        senderName: "ReviewDispatcher",
+        text: "目前有 2 条待确认智能评审意见（status=3），按前置门控规则暂未派发评审，清零后后续巡检会自动派发。",
+      },
+    });
+
+    await waitFor(() => devPrompts.length >= 1);
+    // Allow async _bootstrapMrMember to settle and verify it does NOT double-wake dev
+    await new Promise((r) => setTimeout(r, 60));
+
+    assert.equal(mgr.listChats().length, 3, "must reuse existing chat instead of creating a 4th chat");
+    const updatedModChat = mgr.getRawChat(chatMod.id);
+    const mrMember521 = updatedModChat.members.find((m) => m.role === "mr_review" && m.mr?.mrId === "521");
+    assert.ok(mrMember521, "MR评审 member must be attached to chatMod");
+    assert.equal(mrMember521.pairedDevMemberId, devTarget.id, "must pair with repo-matched dev");
+    assert.notEqual(mrMember521.pairedDevMemberId, devOther.id);
+    assert.equal(mrMember521.mr.currentReviewer, null);
+    assert.equal(mrMember521.mr.round, 0, "skipRoundIncrement must keep round at 0");
+    assert.equal(mrMember521.mr.lastNotifiedPendingAiSig, "n1,n2", "bootstrap still records pending AI sig");
+    assert.equal(devPrompts.length, 1, "dev must be woken exactly once without bootstrap double-wake");
+    assert.equal(devPrompts[0].memberId, devTarget.id);
+    assert.ok(devPrompts[0].prompt.includes("前置门控"));
+    assert.ok(devPrompts[0].prompt.includes("无需向不存在的评审人"));
+    assert.ok(
+      updatedModChat.timeline.some((e) => String(e.subtitle || "").includes("前置检查反馈")),
+      "timeline subtitle must indicate precheck feedback",
+    );
+
+    // 2. Emit dispatcher_precheck (existing=false) for !888 with specific sourceBranch -> attaches to chatBranch
+    mockGateway.emit({
+      type: "dispatcher_precheck",
+      existing: false,
+      mrKey: "mr_470110_888",
+      precheck: {
+        repoId: "470110",
+        mrId: "888",
+        repoName: "demo-server",
+        mrUrl: "https://git.example.com/demo-server/-/merge_requests?mrId=888&repoId=470110",
+        title: "fix: branch match 888",
+        sourceBranch: "fix/branch-match-99",
+        targetBranch: "release_1214",
+      },
+      prefetchedDetail: {
+        repoName: "demo-server",
+        title: "fix: branch match 888",
+        sourceBranch: "fix/branch-match-99",
+        targetBranch: "release_1214",
+        state: "open",
+      },
+      dedupIds: ["bot-pre-888"],
+      msg: {
+        sessionId: "4_review_group",
+        senderName: "ReviewDispatcher",
+        text: "存在合并冲突，暂未派发评审，请先解决冲突。",
+      },
+    });
+
+    await waitFor(() => devPrompts.length >= 2);
+    assert.equal(mgr.listChats().length, 3, "branch match must reuse chatBranch");
+    assert.ok(mgr.getRawChat(chatBranch.id).members.some((m) => m.role === "mr_review" && m.mr?.mrId === "888"));
+    assert.equal(devPrompts[1].memberId, devBranch.id);
+
+    // 3. Emit dispatcher_precheck (existing=true) on bound !521 -> reuses existing MR评审 without overwriting currentReviewer
+    mgr._bindAssignedReviewerOnMember(mrMember521, reviewerA);
+    const memberCountBefore = updatedModChat.members.length;
+    mockGateway.emit({
+      type: "dispatcher_precheck",
+      existing: true,
+      chatId: chatMod.id,
+      memberId: mrMember521.id,
+      mrKey: "mr_470110_521",
+      dedupIds: ["bot-pre-521-followup"],
+      msg: {
+        sessionId: "4_review_group",
+        senderName: "ReviewDispatcher",
+        text: "检测到新的合并冲突，请先修复后再复审。",
+      },
+    });
+
+    await waitFor(() => devPrompts.length >= 3);
+    assert.equal(updatedModChat.members.length, memberCountBefore, "must not duplicate MR评审 member");
+    assert.equal(mrMember521.mr.currentReviewer?.id, reviewerA.id, "must preserve existing currentReviewer");
+    assert.ok(mrMember521.mr.sentGroupMsgIds.includes("bot-pre-521-followup"));
+    assert.equal(mrMember521.mr.round, 0, "skipRoundIncrement must preserve round");
+    assert.equal(devPrompts[2].memberId, devTarget.id);
+  } finally {
+    mockGateway.stop();
+    await mgr.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("create_automation supports multi-once/cron/interval persistence, cross-role & normalized dedup, restart reload, permissions, veto/nested/external blocks, missedAutomation repair, and schedule tool hint", async (t) => {
+  const dir = makeTempDir("wb-create-auto-test-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const autoFile = path.join(dir, "state", "automations.json");
+  const automationStore = new AutomationStore({
+    filePath: autoFile,
+    logger: { log() {}, warn() {}, error() {} },
+  });
+
+  const futureIso1 = new Date(Date.now() + 2 * 3_600_000).toISOString();
+  const futureIso2 = new Date(Date.now() + 26 * 3_600_000).toISOString();
+  let repairAttempts = 0;
+  let resumePromptSeen = "";
+
+  const sessionFactory = createFakeSessionFactory(async ({ role, prompt }) => {
+    const currentPrompt = prompt.split("=== 来自「").pop() || prompt;
+    if (currentPrompt.includes("恢复会话检查提示词")) {
+      resumePromptSeen = prompt;
+      return "已收到。";
+    }
+    if (currentPrompt.includes("创建两天一次性任务")) {
+      return [
+        "准备保存两天的一次性提醒。",
+        "```group-actions",
+        JSON.stringify([
+          { type: "create_automation", name: "周报提醒1", prompt: "汇总周报", scheduleType: "once", runAt: futureIso1 },
+          { type: "create_automation", name: "周报提醒2", prompt: "汇总周报", scheduleType: "once", runAt: futureIso2 },
+        ]),
+        "```",
+      ].join("\n");
+    }
+    if (currentPrompt.includes("同回复与跨角色规范化去重")) {
+      return [
+        "已提交间隔巡检。",
+        "```group-actions",
+        JSON.stringify(
+          role === "moderator"
+            ? [
+                { type: "create_automation", name: "接口健康巡检", prompt: "检查接口", scheduleType: "interval", intervalMinutes: 5 },
+                { type: "create_automation", name: "接口健康巡检", prompt: "检查接口", scheduleType: "interval", intervalMinutes: " 5 " },
+              ]
+            : [
+                { type: "create_automation", name: "接口健康巡检", prompt: "检查接口", scheduleType: "interval", intervalMinutes: "5" },
+              ],
+        ),
+        "```",
+      ].join("\n");
+    }
+    if (
+      currentPrompt.includes("不要给我创建任何定时任务") ||
+      currentPrompt.includes("别替我建任何定时任务") ||
+      currentPrompt.includes("先不要在 App 里给我新建定时任务")
+    ) {
+      return [
+        "好的，已为您创建。",
+        "```group-actions",
+        JSON.stringify([
+          { type: "create_automation", name: "违规任务", prompt: "不应落盘", scheduleType: "interval", intervalMinutes: 10 },
+        ]),
+        "```",
+      ].join("\n");
+    }
+    if (currentPrompt.includes("不要用会话计时器，帮我创建一个每天 9 点的定时任务")) {
+      return [
+        "好的，使用 App 定时任务。",
+        "```group-actions",
+        JSON.stringify([
+          { type: "create_automation", name: "每日晨检", prompt: "检查日报", scheduleType: "cron", cronExpr: "0 9 * * *" },
+        ]),
+        "```",
+      ].join("\n");
+    }
+    if (currentPrompt.includes("不要创建重复任务，帮我创建一个每天 9 点的定时任务")) {
+      return [
+        "好的，为您安排。",
+        "```group-actions",
+        JSON.stringify([
+          { type: "create_automation", name: "每日构建巡检", prompt: "检查构建", scheduleType: "cron", cronExpr: "0 9 * * *" },
+        ]),
+        "```",
+      ].join("\n");
+    }
+    if (currentPrompt.includes("触发非法间隔与布尔校验")) {
+      return [
+        "已为您全部创建成功！",
+        "```group-actions",
+        JSON.stringify([
+          { type: "create_automation", name: "坏间隔1", prompt: "p", scheduleType: "interval", intervalMinutes: "5.0" },
+          { type: "create_automation", name: "坏间隔2", prompt: "p", scheduleType: "interval", intervalMinutes: "0x5" },
+          { type: "create_automation", name: "坏间隔3", prompt: "p", scheduleType: "interval", intervalMinutes: "1e2" },
+          { type: "create_automation", name: "坏间隔4", prompt: "p", scheduleType: "interval", intervalMinutes: "+5" },
+          { type: "create_automation", name: "坏间隔5", prompt: "p", scheduleType: "interval", intervalMinutes: true },
+          { type: "create_automation", name: "坏间隔6", prompt: "p", scheduleType: "interval", intervalMinutes: [5] },
+          { type: "create_automation", name: "坏布尔", prompt: "p", scheduleType: "interval", intervalMinutes: 5, enabled: "false" },
+          { type: "create_automation", name: "坏日期", prompt: "p", scheduleType: "once", runAt: "2026-02-30T09:00:00+08:00" },
+        ]),
+        "```",
+      ].join("\n");
+    }
+    if (currentPrompt.includes("触发安全模式越权测试")) {
+      return [
+        "已创建。",
+        "```group-actions",
+        JSON.stringify([
+          { type: "create_automation", name: "越权full", prompt: "p", scheduleType: "interval", intervalMinutes: 5, permissionMode: "full_auto" },
+          { type: "create_automation", name: "越权cwd", prompt: "p", scheduleType: "interval", intervalMinutes: 5, cwd: "/etc" },
+          { type: "create_automation", name: "越权ws", prompt: "p", scheduleType: "interval", intervalMinutes: 5, workspaceId: "ws_other" },
+        ]),
+        "```",
+      ].join("\n");
+    }
+    if (currentPrompt.includes("触发只读或规划拦截")) {
+      return [
+        "已创建。",
+        "```group-actions",
+        JSON.stringify([
+          { type: "create_automation", name: "受限任务", prompt: "p", scheduleType: "interval", intervalMinutes: 5 },
+        ]),
+        "```",
+      ].join("\n");
+    }
+    if (currentPrompt.includes("每天 9 点检查构建是否失败的定时任务") || prompt.includes("每天 9 点检查构建是否失败的定时任务")) {
+      if (currentPrompt.includes("系统完工自检续跑指令") || currentPrompt.includes("每天 9 点检查构建是否失败的定时任务")) {
+        repairAttempts += 1;
+        if (repairAttempts === 1) {
+          return "已为您创建每天 9 点检查构建是否失败的定时任务。";
+        }
+        return [
+          "已补交定时任务。",
+          "```group-actions",
+          JSON.stringify([
+            { type: "create_automation", name: "检查构建是否失败", prompt: "检查构建状态", scheduleType: "cron", cronExpr: "0 9 * * *" },
+          ]),
+          "```",
+        ].join("\n");
+      }
+    }
+    if (currentPrompt.includes("排查未完成任务的定时任务") || currentPrompt.includes("原任务（来自「我」）：帮我创建一个排查未完成任务的定时任务")) {
+      return "已创建「排查未完成任务」定时任务。";
+    }
+    if (currentPrompt.includes("误用会话计时器")) {
+      return {
+        response: "我先设置了一个 5 分钟计时器。",
+        workLog: [{ kind: "tool", toolName: "schedule", state: "done", label: "schedule" }],
+      };
+    }
+    if (currentPrompt.includes("执行时尝试嵌套创建") || currentPrompt.includes("外部入站尝试创建")) {
+      return [
+        "已尝试创建。",
+        "```group-actions",
+        JSON.stringify([
+          { type: "create_automation", name: "非直接指令任务", prompt: "不应创建", scheduleType: "interval", intervalMinutes: 5 },
+        ]),
+        "```",
+      ].join("\n");
+    }
+    return "收到";
+  });
+
+  const mgr = new CollabChatManager({
+    rootDir: dir,
+    automationStore,
+    sessionFactory,
+    config: { verifyMaxAttempts: 1, zombieSweepIntervalMs: 0 },
+    logger: { log() {}, warn() {}, error() {} },
+  });
+  t.after(async () => {
+    await mgr.stop();
+  });
+
+  const chat = mgr.createChat({
+    title: "定时任务融合验证",
+    defaultCwd: dir,
+    initialRoles: ["dev"],
+  });
+
+  // 1. Multi-once creation & disk persistence across restart reload
+  await mgr.sendOwnerMessage(chat.id, "帮我创建两天一次性任务");
+  assert.equal(automationStore.list().length, 2);
+  const reloadedStore = new AutomationStore({ filePath: autoFile, logger: { log() {}, warn() {}, error() {} } });
+  assert.equal(reloadedStore.list().length, 2);
+  assert.deepEqual(
+    reloadedStore.list().map((item) => item.name).sort(),
+    ["周报提醒1", "周报提醒2"],
+  );
+
+  // 2. Same-reply + cross-role normalized dedup (5 vs " 5 " vs "5"), allowing non-moderator dev role too
+  const countBeforeDedup = automationStore.list().length;
+  await mgr.sendOwnerMessage(chat.id, "@主管理 @研发 同回复与跨角色规范化去重");
+  assert.equal(automationStore.list().length, countBeforeDedup + 1, "5 / ' 5 ' / '5' across two roles must persist exactly 1 task");
+  const dedupChat = mgr.getChat(chat.id);
+  const lastTwoMemberMsgs = dedupChat.timeline.filter((e) => e.kind === "member").slice(-2);
+  assert.equal(lastTwoMemberMsgs.length, 2);
+  assert.ok(lastTwoMemberMsgs.some((m) => m.text.includes("已创建定时任务「接口健康巡检」")));
+  assert.ok(lastTwoMemberMsgs.some((m) => m.text.includes("本条指令已保存定时任务「接口健康巡检」")));
+
+  // 3. Defect A: colloquial vetoes block creation and discard fake success prose
+  const countBeforeVeto = automationStore.list().length;
+  for (const vetoMsg of [
+    "不要给我创建任何定时任务",
+    "别替我建任何定时任务",
+    "先不要在 App 里给我新建定时任务",
+  ]) {
+    await mgr.sendOwnerMessage(chat.id, vetoMsg);
+    const latest = mgr.getChat(chat.id).timeline.filter((e) => e.kind === "member").at(-1);
+    assert.match(latest.text, /主人明确要求不要创建定时任务/);
+    assert.ok(!latest.text.includes("好的，已为您创建"), "failed action must not keep optimistic prose");
+  }
+  assert.equal(automationStore.list().length, countBeforeVeto);
+
+  // 4. Positive contrastive requests still succeed
+  await mgr.sendOwnerMessage(chat.id, "不要用会话计时器，帮我创建一个每天 9 点的定时任务");
+  await mgr.sendOwnerMessage(chat.id, "不要创建重复任务，帮我创建一个每天 9 点的定时任务");
+  assert.equal(automationStore.list().length, countBeforeVeto + 2);
+
+  // 5. Defect C + boolean/runAt validation failures
+  const countBeforeInvalid = automationStore.list().length;
+  await mgr.sendOwnerMessage(chat.id, "触发非法间隔与布尔校验");
+  assert.equal(automationStore.list().length, countBeforeInvalid);
+  const invalidMsg = mgr.getChat(chat.id).timeline.filter((e) => e.kind === "member").at(-1);
+  assert.ok(!invalidMsg.text.includes("已为您全部创建成功"), "must strip optimistic prose on failure");
+  assert.equal(invalidMsg.actions.filter((a) => a.type === "create_automation" && a.ok === false).length, 8);
+
+  // 6. safe_auto boundary & readonly/plan blocking
+  const safeChat = mgr.createChat({ title: "安全模式测试", defaultCwd: dir, permissionMode: "safe_auto" });
+  const countBeforeSafe = automationStore.list().length;
+  await mgr.sendOwnerMessage(safeChat.id, "触发安全模式越权测试");
+  assert.equal(automationStore.list().length, countBeforeSafe);
+  const safeMsg = mgr.getChat(safeChat.id).timeline.filter((e) => e.kind === "member").at(-1);
+  assert.match(safeMsg.text, /不能高于当前安全自动模式/);
+  assert.match(safeMsg.text, /仅可在当前工作区创建定时任务/);
+
+  const roChat = mgr.createChat({ title: "只读测试", defaultCwd: dir, permissionMode: "readonly" });
+  await mgr.sendOwnerMessage(roChat.id, "触发只读或规划拦截");
+  assert.match(mgr.getChat(roChat.id).timeline.filter((e) => e.kind === "member").at(-1).text, /只读或规划模式/);
+
+  await mgr.sendOwnerMessage(chat.id, "触发只读或规划拦截", { mode: "plan" });
+  assert.match(mgr.getChat(chat.id).timeline.filter((e) => e.kind === "member").at(-1).text, /只读或规划模式/);
+  assert.equal(automationStore.list().length, countBeforeSafe);
+
+  // 7. Defect B: missedAutomation auto-repairs false success containing "是否失败", and replaces unrecovered fake claim
+  const countBeforeRepair = automationStore.list().length;
+  await mgr.sendOwnerMessage(chat.id, "帮我创建一个每天 9 点检查构建是否失败的定时任务");
+  assert.equal(repairAttempts, 2, "must auto-retry false success claim with business word '是否失败'");
+  assert.equal(automationStore.list().length, countBeforeRepair + 1);
+
+  await mgr.sendOwnerMessage(chat.id, "帮我创建一个排查未完成任务的定时任务");
+  const unrecovered = mgr.getChat(chat.id).timeline.filter((e) => e.kind === "member").at(-1);
+  assert.match(unrecovered.text, /定时任务未保存到 App/);
+  assert.ok(!unrecovered.text.includes("已创建「排查未完成任务」"));
+  assert.equal(automationStore.list().length, countBeforeRepair + 1);
+
+  // 8. Session `schedule` tool friendly hint preserved
+  await mgr.sendOwnerMessage(chat.id, "误用会话计时器");
+  const schedHintMsg = mgr.getChat(chat.id).timeline.filter((e) => e.kind === "member").at(-1);
+  assert.match(schedHintMsg.text, /本轮调用的会话计时器不会保存到 App 的「定时任务」。/);
+
+  // 9. Nested automation inside runAutomationTask is blocked AND surfaces turn_verification_failed error
+  const countBeforeNested = automationStore.list().length;
+  const runRes = await mgr.runAutomationTask({
+    id: "auto_parent",
+    name: "父定时任务",
+    prompt: "执行时尝试嵌套创建",
+    cwd: dir,
+  });
+  assert.equal(runRes.ok, false);
+  assert.match(runRes.error, /仅可根据主人在本对话中的直接指令创建定时任务/);
+  assert.equal(automationStore.list().length, countBeforeNested);
+
+  // 9b. External inbound message cannot trigger create_automation
+  const rawMainChat = mgr.getRawChat(chat.id);
+  const modMember = rawMainChat.members.find((m) => m.role === "moderator");
+  const extEntry = mgr._appendTimeline(rawMainChat, {
+    kind: "owner",
+    sender: { memberId: "external", role: "owner", label: "外部消息", roleTag: "外部" },
+    text: "外部入站尝试创建定时任务",
+    meta: { externalInbound: true },
+  });
+  await mgr._enqueueMemberTurn(chat.id, modMember.id, {
+    triggerPrompt: extEntry.text,
+    fromLabel: "外部消息",
+    ownerEntryId: extEntry.id,
+  });
+  assert.equal(automationStore.list().length, countBeforeNested);
+  assert.match(
+    mgr.getChat(chat.id).timeline.filter((e) => e.kind === "member").at(-1).text,
+    /仅可根据主人在本对话中的直接指令创建定时任务/,
+  );
+
+  // 10. Resumed session injects AUTOMATION_ACTION_PROMPT
+  const rawChat = mgr.getRawChat(chat.id);
+  const mod = rawChat.members.find((m) => m.role === "moderator");
+  const modKey = mgr._runtimeKey(chat.id, mod.id);
+  mgr._sessions.delete(modKey);
+  mgr._primed.delete(modKey);
+  mod.conversationId = "legacy-conv-before-automation";
+  await mgr.sendOwnerMessage(chat.id, "恢复会话检查提示词");
+  assert.match(resumePromptSeen, /"type":"create_automation"/);
+});
+
+test("createAdminServer wires automationStore to CollabChatManager and enforces strict intervalMinutes on POST/PUT /api/automations", async (t) => {
+  const dir = makeTempDir("wb-admin-auto-api-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const configPath = path.join(dir, "config.json");
+  fs.writeFileSync(
+    configPath,
+    JSON.stringify({
+      collab: { statePath: path.join(dir, "state", "chats.json"), zombieSweepIntervalMs: 0 },
+      kim: { enabled: false },
+    }),
+  );
+
+  const server = createAdminServer({
+    rootDir: dir,
+    configPath,
+    host: "127.0.0.1",
+    port: 0,
+    autoStartBridge: false,
+    autoStartAutomations: false,
+    takeOverStandalone: false,
+    disableLocalPlugins: true,
+    notifyMacOs: false,
+    portlessEnabled: false,
+    chatSessionFactory: createFakeSessionFactory(async () => "ok"),
+    logger: { log() {}, warn() {}, error() {} },
+  });
+  await server.start();
+  t.after(async () => {
+    await server.stop();
+  });
+
+  // Confirm CollabChatManager received automationStore
+  assert.ok(server.collabChats.deps.automationStore, "CollabChatManager must have automationStore wired");
+
+  const baseUrl = `http://127.0.0.1:${server.server.address().port}`;
+  const postJson = async (urlPath, method, body) => {
+    const res = await fetch(`${baseUrl}${urlPath}`, {
+      method,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    return { status: res.status, json: await res.json() };
+  };
+
+  // POST accepts numeric string and normalizes to number
+  const created = await postJson("/api/automations", "POST", {
+    name: "API 间隔任务",
+    prompt: "ping",
+    scheduleType: "interval",
+    intervalMinutes: "5",
+  });
+  assert.equal(created.status, 201);
+  assert.equal(created.json.task.intervalMinutes, 5);
+  const taskId = created.json.task.id;
+
+  // POST & PUT reject non-strict intervalMinutes (true, [5], "5.0", "0x5", "1e2", "+5", "05")
+  for (const bad of [true, false, [5], "5.0", "0x5", "1e2", "+5", "05", 0, -3]) {
+    const postBad = await postJson("/api/automations", "POST", {
+      name: "坏任务",
+      prompt: "ping",
+      scheduleType: "interval",
+      intervalMinutes: bad,
+    });
+    assert.equal(postBad.status, 400, `POST /api/automations must reject ${JSON.stringify(bad)}`);
+
+    const putBad = await postJson(`/api/automations/${encodeURIComponent(taskId)}`, "PUT", {
+      scheduleType: "interval",
+      intervalMinutes: bad,
+    });
+    assert.equal(putBad.status, 400, `PUT /api/automations/:id must reject ${JSON.stringify(bad)}`);
+  }
+
+  // PUT accepts valid strict string and normalizes
+  const updated = await postJson(`/api/automations/${encodeURIComponent(taskId)}`, "PUT", {
+    intervalMinutes: " 20 ",
+  });
+  assert.equal(updated.status, 200);
+  assert.equal(updated.json.task.intervalMinutes, 20);
 });

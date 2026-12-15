@@ -507,6 +507,7 @@
       liveEventIds: new Set(),
       cols: 100,
       rows: 30,
+      stickToBottom: true,
       cmdHistory: [],
       cmdHistoryIdx: -1,
       resizeObserver: null,
@@ -602,9 +603,15 @@
       }
       const tid = active.termId || active.id;
       const scr = getScreen(tid);
-      const wasNearBottom = vpEl.scrollHeight - vpEl.scrollTop - vpEl.clientHeight < 42;
+      const isViewportVisible = vpEl.clientHeight > 0;
+      const wasNearBottom = isViewportVisible
+        ? (vpEl.scrollHeight - vpEl.scrollTop - vpEl.clientHeight < 42 || inst.stickToBottom)
+        : inst.stickToBottom;
+      if (isViewportVisible) {
+        inst.stickToBottom = wasNearBottom;
+      }
       preEl.innerHTML = scr.renderHtml() || '<span class="kt-placeholder">终端已就绪，点击此处或下方输入框键入命令...</span>';
-      if (wasNearBottom) {
+      if (isViewportVisible && wasNearBottom) {
         vpEl.scrollTop = vpEl.scrollHeight;
       }
       if (statusEl) {
@@ -989,6 +996,12 @@
       void sendInput(text);
     });
 
+    inst.dom.viewport?.addEventListener("scroll", () => {
+      const vp = inst.dom.viewport;
+      if (!vp || vp.clientHeight <= 0) return;
+      inst.stickToBottom = vp.scrollHeight - vp.scrollTop - vp.clientHeight < 42;
+    });
+
     // Command input bar (IME-friendly)
     let composing = false;
     inst.dom.cmdInput?.addEventListener("compositionstart", () => { composing = true; });
@@ -1042,6 +1055,31 @@
       inst.resizeObserver.observe(inst.dom.viewport);
     }
 
+    inst.fit = ({ forceResize = false } = {}) => {
+      if (inst.destroyed) return false;
+      if (inst.outputDirty) {
+        cancelScheduledOutputFlush();
+        flushOutput();
+      }
+      const vp = inst.dom.viewport;
+      if (vp && vp.clientHeight > 0 && inst.stickToBottom) {
+        vp.scrollTop = vp.scrollHeight;
+      }
+      const rect = vp?.getBoundingClientRect ? vp.getBoundingClientRect() : { width: 0, height: 0 };
+      const w = Math.max(0, (rect.width || vp?.clientWidth || 0) - 24);
+      const h = Math.max(0, (rect.height || vp?.clientHeight || 0) - 18);
+      if (w < 80 || h < 60) {
+        // Hidden slot or unlaid-out viewport: keep last valid cols/rows and never shrink PTY to 0x0
+        return false;
+      }
+      const next = measureGrid();
+      if (forceResize || next.cols !== inst.cols || next.rows !== inst.rows) {
+        void sendResize(next.cols, next.rows);
+        return true;
+      }
+      return false;
+    };
+
     inst.handleEvent = (ev) => {
       if (inst.destroyed || !ev || typeof ev !== "object") return;
       const payload = ev.payload && typeof ev.payload === "object" ? ev.payload : ev;
@@ -1050,6 +1088,9 @@
       const evTermId = String(payload.termId || payload.id || "");
       if (!evTermId) return;
       if (evChatId && evChatId !== inst.chatId) return;
+      if (!evChatId && inst.terminals.length > 0 && !inst.terminals.some((t) => (t.termId || t.id) === evTermId)) {
+        return;
+      }
 
       if (type === "terminal_output") {
         inst.liveEventIds.add(evTermId);
@@ -1134,6 +1175,13 @@
     }
   }
 
+  function fit(hostEl, opts = {}) {
+    if (!hostEl) return false;
+    const inst = mountedInstances.get(hostEl);
+    if (!inst || inst.destroyed) return false;
+    return inst.fit(opts);
+  }
+
   function handleEvent(ev) {
     for (const [hostEl, inst] of [...mountedInstances.entries()]) {
       if (hostEl && hostEl.isConnected === false) {
@@ -1148,6 +1196,7 @@
   window.WorkbenchTerminalTab = {
     mount,
     unmount,
+    fit,
     handleEvent,
     _renderAnsiToHtml: renderAnsiToHtml,
     _stripAnsi: stripAnsi,

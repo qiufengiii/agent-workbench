@@ -7,10 +7,13 @@ import vm from "node:vm";
 
 import {
   AutomationStore,
+  MAX_INTERVAL_MINUTES,
   MAX_RUN_HISTORY,
+  MIN_INTERVAL_MINUTES,
   computeNextCronRun,
   computeNextCronRuns,
   parseCronExpression,
+  parseStrictIntervalMinutes,
   validateCronExpression,
 } from "../src/automation-store.mjs";
 import { AutomationRunner } from "../src/automation-runner.mjs";
@@ -392,4 +395,107 @@ test("window.WorkbenchAutomationsPanel exposes required API contract and tracks 
   panel.handleEvent({ type: "automation_updated", action: "deleted", taskId: "a1" });
   assert.equal(panel.getActiveCount(), 1);
   assert.equal(observedCount, 1);
+});
+
+test("parseStrictIntervalMinutes and AutomationStore.create/update strictly validate intervalMinutes (Defect C) and keep atomic persist on failure", (t) => {
+  const tmpDir = makeTempDir();
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  // Valid positive safe integers & strict decimal positive integer strings normalize to number
+  assert.equal(parseStrictIntervalMinutes(MIN_INTERVAL_MINUTES), 1);
+  assert.equal(parseStrictIntervalMinutes(5), 5);
+  assert.equal(parseStrictIntervalMinutes("5"), 5);
+  assert.equal(parseStrictIntervalMinutes("  30  "), 30);
+  assert.equal(parseStrictIntervalMinutes(MAX_INTERVAL_MINUTES), 525_600);
+  assert.equal(parseStrictIntervalMinutes("525600"), 525_600);
+
+  const invalidValues = [
+    true,
+    false,
+    null,
+    undefined,
+    [5],
+    ["5"],
+    { valueOf: () => 5 },
+    "",
+    "   ",
+    "0",
+    "05",
+    "5.0",
+    "5.5",
+    "0x5",
+    "0b101",
+    "0o7",
+    "1e2",
+    "+5",
+    "-5",
+    "5min",
+    0,
+    -0,
+    -5,
+    1.5,
+    NaN,
+    Infinity,
+    -Infinity,
+    MAX_INTERVAL_MINUTES + 1,
+    "525601",
+    Number.MAX_SAFE_INTEGER + 1,
+  ];
+
+  const filePath = path.join(tmpDir, "state", "automations.json");
+  const store = new AutomationStore({ filePath, logger: makeSilentLogger() });
+  const created = store.create({
+    name: "合法间隔任务",
+    prompt: "检查服务",
+    scheduleType: "interval",
+    intervalMinutes: " 5 ",
+  });
+  assert.equal(created.intervalMinutes, 5);
+  assert.equal(typeof created.intervalMinutes, "number");
+
+  for (const bad of invalidValues) {
+    assert.throws(
+      () => parseStrictIntervalMinutes(bad),
+      (e) => e.statusCode === 400,
+      `parseStrictIntervalMinutes should reject ${JSON.stringify(bad)}`,
+    );
+    assert.throws(
+      () => store.create({ name: "坏间隔", prompt: "ping", scheduleType: "interval", intervalMinutes: bad }),
+      (e) => e.statusCode === 400,
+      `store.create should reject intervalMinutes=${JSON.stringify(bad)}`,
+    );
+    if (bad !== undefined) {
+      assert.throws(
+        () => store.update(created.id, { scheduleType: "interval", intervalMinutes: bad }),
+        (e) => e.statusCode === 400,
+        `store.update should reject intervalMinutes=${JSON.stringify(bad)}`,
+      );
+    }
+  }
+
+  // Switching a cron task to interval without providing intervalMinutes must also throw 400
+  const cronTask = store.create({ name: "切换测试", prompt: "ping", scheduleType: "cron", cronExpr: "0 9 * * *" });
+  assert.throws(
+    () => store.update(cronTask.id, { scheduleType: "interval" }),
+    (e) => e.statusCode === 400,
+  );
+  store.delete(cronTask.id);
+
+  // Update with valid decimal string normalizes to number
+  const updated = store.update(created.id, { intervalMinutes: "15" });
+  assert.equal(updated.intervalMinutes, 15);
+  assert.equal(typeof updated.intervalMinutes, "number");
+
+  // Atomic create rollback: if _persist fails, no phantom task is left in memory
+  const origPersist = store._persist.bind(store);
+  store._persist = () => {
+    throw new Error("disk full");
+  };
+  assert.throws(
+    () => store.create({ name: "写盘失败任务", prompt: "ping", scheduleType: "interval", intervalMinutes: 10 }),
+    /disk full/,
+  );
+  store._persist = origPersist;
+  assert.equal(store.list().length, 1);
+  assert.equal(store.list()[0].id, created.id);
 });

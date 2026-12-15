@@ -13,9 +13,26 @@ import {
 
 export const DEFAULT_PROVIDER_ID = "agy";
 
+export const VALID_EFFORT_LEVELS = Object.freeze([
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "ultra",
+  "persistent",
+]);
+const VALID_EFFORT_SET = new Set(VALID_EFFORT_LEVELS);
+const EFFORT_ORDER_MAP = new Map(VALID_EFFORT_LEVELS.map((level, idx) => [level, idx]));
+const AGY_EFFORT_SUFFIX_RE = /^(.*)-(low|medium|high|xhigh|max)$/i;
+const AGY_EFFORT_LABEL_SUFFIX_RE = /\s*\((low|medium|high|xhigh|max)\)\s*$/i;
+
 const MAX_WORKLOG_ENTRIES = 48;
 const DEFAULT_DETECT_TIMEOUT_MS = 3500;
 const DEFAULT_DETECT_CACHE_TTL_MS = 30_000;
+const DEFAULT_CODEX_DISCOVERY_TTL_MS = 15_000;
 
 const COMMON_BIN_DIRS = [
   path.join(os.homedir(), ".local", "bin"),
@@ -83,10 +100,10 @@ export const PROVIDER_PRESETS = Object.freeze({
       warmPool: false,
     },
     models: [
-      { id: "gpt-5", label: "GPT-5", baseId: "gpt-5", effort: "", provider: "OpenAI", contextWindowMax: 272_000 },
-      { id: "gpt-5-codex", label: "GPT-5 Codex", baseId: "gpt-5-codex", effort: "", provider: "OpenAI", contextWindowMax: 272_000 },
-      { id: "o3", label: "OpenAI o3", baseId: "o3", effort: "", provider: "OpenAI", contextWindowMax: 272_000 },
-      { id: "o4-mini", label: "OpenAI o4-mini", baseId: "o4-mini", effort: "", provider: "OpenAI", contextWindowMax: 272_000 },
+      { id: "gpt-5", label: "GPT-5", baseId: "gpt-5", baseLabel: "GPT-5", effort: "", defaultEffort: "medium", supportedEfforts: ["low", "medium", "high", "xhigh"], effortMode: "flag", provider: "OpenAI", cliProvider: "codex", contextWindowMax: 272_000, isDefault: true, description: "" },
+      { id: "gpt-5-codex", label: "GPT-5 Codex", baseId: "gpt-5-codex", baseLabel: "GPT-5 Codex", effort: "", defaultEffort: "medium", supportedEfforts: ["low", "medium", "high", "xhigh"], effortMode: "flag", provider: "OpenAI", cliProvider: "codex", contextWindowMax: 272_000, isDefault: false, description: "" },
+      { id: "o3", label: "OpenAI o3", baseId: "o3", baseLabel: "OpenAI o3", effort: "", defaultEffort: "medium", supportedEfforts: ["low", "medium", "high"], effortMode: "flag", provider: "OpenAI", cliProvider: "codex", contextWindowMax: 272_000, isDefault: false, description: "" },
+      { id: "o4-mini", label: "OpenAI o4-mini", baseId: "o4-mini", baseLabel: "OpenAI o4-mini", effort: "", defaultEffort: "medium", supportedEfforts: ["low", "medium", "high"], effortMode: "flag", provider: "OpenAI", cliProvider: "codex", contextWindowMax: 272_000, isDefault: false, description: "" },
     ],
   },
 });
@@ -107,7 +124,7 @@ function isExecutableFile(filePath) {
  * and common macOS/Linux user binary directories (helps when launched from .app bundle).
  */
 export function resolveBinaryPath(bin, { env = process.env, extraDirs = COMMON_BIN_DIRS } = {}) {
-  const raw = String(bin || "").trim();
+  const raw = expandHomePath(String(bin || "").trim(), env?.HOME || os.homedir());
   if (!raw) return "";
   if (raw.includes(path.sep) || (process.platform === "win32" && raw.includes("/"))) {
     const resolved = path.resolve(raw);
@@ -177,10 +194,721 @@ function killChildGracefully(child, forceDelayMs = 1500) {
   forceTimer.unref?.();
 }
 
-function normalizeEffort(effort) {
+export function normalizeEffort(effort) {
   const e = String(effort || "").trim().toLowerCase();
-  if (["none", "low", "medium", "high", "xhigh", "max"].includes(e)) return e;
+  if (VALID_EFFORT_SET.has(e)) return e;
   return "";
+}
+
+export function sortEfforts(efforts = []) {
+  const seen = new Set();
+  const out = [];
+  for (const raw of Array.isArray(efforts) ? efforts : []) {
+    const val = normalizeEffort(typeof raw === "string" ? raw : raw?.effort ?? raw?.level ?? raw?.id ?? "");
+    if (!val || seen.has(val)) continue;
+    seen.add(val);
+    out.push(val);
+  }
+  out.sort((a, b) => (EFFORT_ORDER_MAP.get(a) ?? 999) - (EFFORT_ORDER_MAP.get(b) ?? 999));
+  return out;
+}
+
+function toPositiveInt(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+}
+
+function inferModelVendor(id = "", explicitProvider = "", cliProvider = "") {
+  const cleanExplicit = String(explicitProvider || "").trim();
+  if (cleanExplicit) return cleanExplicit;
+  const raw = String(id || "").trim();
+  const tail = raw.includes("/") ? raw.slice(raw.lastIndexOf("/") + 1) : raw;
+  if (/claude|^(?:opus|sonnet|haiku)\b/i.test(tail)) return "Anthropic";
+  if (/orchestrator/i.test(tail)) return "Orchestrator";
+  if (/gemini/i.test(tail)) return "Google";
+  if (/^(?:gpt|o[134](?:$|[-_.])|codex)/i.test(tail) || /codex/i.test(tail)) return "OpenAI";
+  if (cliProvider === "codex") return "Codex";
+  if (cliProvider === "claude") return "Anthropic";
+  return "Other";
+}
+
+export function normalizeModelEntry(
+  raw,
+  { cliProvider = DEFAULT_PROVIDER_ID, defaultModel = "", defaultEffort = "", fallbackContextWindowMax = 0 } = {},
+) {
+  const cleanCliProvider = String(raw?.cliProvider || cliProvider || DEFAULT_PROVIDER_ID).trim().toLowerCase() || DEFAULT_PROVIDER_ID;
+  const id = String(raw?.id || raw?.slug || "").trim();
+  if (!id) return null;
+  const label = String(raw?.label || raw?.display_name || raw?.displayName || id).trim() || id;
+  const rawSupported =
+    raw?.supportedEfforts ??
+    raw?.supported_reasoning_levels ??
+    raw?.supportedReasoningLevels ??
+    [];
+  const supportedEfforts = sortEfforts(rawSupported);
+  const rawDefaultEffort = normalizeEffort(
+    raw?.defaultEffort ?? raw?.default_reasoning_level ?? raw?.defaultReasoningLevel ?? defaultEffort ?? "",
+  );
+  const explicitWindow = toPositiveInt(
+    raw?.contextWindowMax ?? raw?.context_window ?? raw?.max_context_window ?? raw?.maxContextWindow,
+  );
+  const contextWindowMax =
+    explicitWindow || toPositiveInt(fallbackContextWindowMax) || resolveContextWindowMax(id);
+  const description = String(raw?.description || "").trim();
+  const isDefault = Boolean(raw?.isDefault || (defaultModel && id === defaultModel));
+
+  if (cleanCliProvider === "codex") {
+    return {
+      id,
+      label,
+      baseId: id,
+      baseLabel: label,
+      effort: "",
+      defaultEffort: rawDefaultEffort,
+      supportedEfforts,
+      effortMode: "flag",
+      provider: inferModelVendor(id, raw?.provider, "codex"),
+      cliProvider: "codex",
+      contextWindowMax,
+      isDefault,
+      description,
+    };
+  }
+
+  if (cleanCliProvider === "agy") {
+    const effMatch = id.match(AGY_EFFORT_SUFFIX_RE);
+    const effort = normalizeEffort(raw?.effort || (effMatch ? effMatch[2] : ""));
+    const baseId = String(raw?.baseId || (effMatch ? effMatch[1] : id)).trim() || id;
+    const baseLabel =
+      String(
+        raw?.baseLabel ||
+          (effMatch ? label.replace(AGY_EFFORT_LABEL_SUFFIX_RE, "").trim() : label),
+      ).trim() || label;
+    const effortMode = String(raw?.effortMode || (effMatch ? "suffix" : "flag")).trim() || "flag";
+    return {
+      id,
+      label,
+      baseId,
+      baseLabel,
+      effort,
+      defaultEffort: rawDefaultEffort || effort,
+      supportedEfforts,
+      effortMode,
+      provider: inferModelVendor(id, raw?.provider, "agy"),
+      cliProvider: "agy",
+      contextWindowMax,
+      isDefault,
+      description,
+    };
+  }
+
+  const effort = normalizeEffort(raw?.effort || "");
+  const baseId = String(raw?.baseId || id).trim() || id;
+  const baseLabel = String(raw?.baseLabel || label).trim() || label;
+  const effortMode = String(raw?.effortMode || "flag").trim() || "flag";
+  const finalSupported =
+    supportedEfforts.length > 0
+      ? supportedEfforts
+      : cleanCliProvider === "claude"
+        ? ["low", "medium", "high", "max"]
+        : [];
+  return {
+    id,
+    label,
+    baseId,
+    baseLabel,
+    effort,
+    defaultEffort: rawDefaultEffort,
+    supportedEfforts: finalSupported,
+    effortMode,
+    provider: inferModelVendor(id, raw?.provider, cleanCliProvider),
+    cliProvider: cleanCliProvider,
+    contextWindowMax,
+    isDefault,
+    description,
+  };
+}
+
+// ==================== Local Codex CLI Config & Model Catalog Discovery ====================
+
+export function expandHomePath(rawPath = "", homeDir = os.homedir()) {
+  const clean = String(rawPath || "").trim();
+  if (!clean) return "";
+  const home = String(homeDir || os.homedir() || "").trim();
+  if (clean === "~") return home || clean;
+  if (clean.startsWith("~/") || clean.startsWith("~\\")) {
+    return home ? path.join(home, clean.slice(2)) : clean;
+  }
+  return clean;
+}
+
+export function resolveCodexHome({ codexHome = "", env = process.env, homeDir = "" } = {}) {
+  const resolvedHome = String(homeDir || env?.HOME || os.homedir() || "").trim();
+  const explicit = String(codexHome || "").trim();
+  if (explicit) return path.resolve(expandHomePath(explicit, resolvedHome));
+  const envCodexHome = String(env?.CODEX_HOME || "").trim();
+  if (envCodexHome) return path.resolve(expandHomePath(envCodexHome, resolvedHome));
+  return path.join(resolvedHome || os.homedir(), ".codex");
+}
+
+function stripTomlComment(line = "") {
+  let inDouble = false;
+  let inSingle = false;
+  let escaped = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (inDouble) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+    } else if (ch === "'") {
+      inSingle = true;
+    } else if (ch === "#") {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
+function parseTomlStringValue(rawValue = "") {
+  const trimmed = String(rawValue || "").trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return trimmed.slice(1, -1).replace(/\\(["\\])/g, "$1");
+    }
+  }
+  if (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+function parseTomlStringArray(rawValue = "") {
+  const text = String(rawValue || "").trim();
+  if (!text) return [];
+  const start = text.indexOf("[");
+  const end = text.lastIndexOf("]");
+  const inner = start >= 0 && end > start ? text.slice(start + 1, end) : text;
+  const items = [];
+  let i = 0;
+  while (i < inner.length) {
+    const ch = inner[i];
+    if (ch === '"') {
+      let j = i + 1;
+      let escaped = false;
+      while (j < inner.length) {
+        if (escaped) {
+          escaped = false;
+        } else if (inner[j] === "\\") {
+          escaped = true;
+        } else if (inner[j] === '"') {
+          break;
+        }
+        j++;
+      }
+      if (j < inner.length) {
+        items.push(parseTomlStringValue(inner.slice(i, j + 1)));
+        i = j + 1;
+        continue;
+      }
+      break;
+    }
+    if (ch === "'") {
+      const j = inner.indexOf("'", i + 1);
+      if (j > i) {
+        items.push(inner.slice(i + 1, j));
+        i = j + 1;
+        continue;
+      }
+      break;
+    }
+    i++;
+  }
+  return items;
+}
+
+function hasBalancedTomlBrackets(text = "") {
+  let depth = 0;
+  let inDouble = false;
+  let inSingle = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inDouble) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (ch === '"') inDouble = true;
+    else if (ch === "'") inSingle = true;
+    else if (ch === "[") depth++;
+    else if (ch === "]") depth--;
+  }
+  return depth <= 0;
+}
+
+export function parseCodexConfigToml(content = "") {
+  const result = {
+    model: "",
+    modelReasoningEffort: "",
+    modelContextWindow: 0,
+    modelCatalogJson: "",
+    modelProvider: "",
+    enabledReasoningEfforts: [],
+  };
+  const lines = String(content || "").split(/\r?\n/);
+  let currentSection = "";
+
+  for (let i = 0; i < lines.length; i++) {
+    const stripped = stripTomlComment(lines[i]).trim();
+    if (!stripped) continue;
+
+    if (stripped.startsWith("[")) {
+      const secMatch = stripped.match(/^\[\[?\s*(.+?)\s*\]\]?$/);
+      if (secMatch) {
+        currentSection = secMatch[1].trim().replace(/^["']|["']$/g, "").toLowerCase();
+      }
+      continue;
+    }
+
+    const eqIdx = stripped.indexOf("=");
+    if (eqIdx <= 0) continue;
+    const rawKey = stripped.slice(0, eqIdx).trim().replace(/^["']|["']$/g, "");
+    let rawVal = stripped.slice(eqIdx + 1).trim();
+
+    if (rawVal.startsWith("[") && !hasBalancedTomlBrackets(rawVal)) {
+      const parts = [rawVal];
+      while (i + 1 < lines.length && !hasBalancedTomlBrackets(parts.join("\n"))) {
+        i++;
+        const nextStripped = stripTomlComment(lines[i]).trim();
+        if (nextStripped) parts.push(nextStripped);
+      }
+      rawVal = parts.join(" ");
+    }
+
+    const key = rawKey.toLowerCase();
+    if (currentSection === "") {
+      if (key === "model") {
+        result.model = parseTomlStringValue(rawVal).trim();
+      } else if (key === "model_reasoning_effort") {
+        result.modelReasoningEffort = normalizeEffort(parseTomlStringValue(rawVal));
+      } else if (key === "model_context_window") {
+        const cleanedNum = rawVal.replace(/_/g, "").replace(/^["']|["']$/g, "").trim();
+        result.modelContextWindow = toPositiveInt(cleanedNum);
+      } else if (key === "model_catalog_json") {
+        result.modelCatalogJson = parseTomlStringValue(rawVal).trim();
+      } else if (key === "model_provider") {
+        result.modelProvider = parseTomlStringValue(rawVal).trim();
+      } else if (key === "enabled-reasoning-efforts" || key === "enabled_reasoning_efforts") {
+        const parsed = sortEfforts(parseTomlStringArray(rawVal));
+        if (parsed.length > 0 && result.enabledReasoningEfforts.length === 0) {
+          result.enabledReasoningEfforts = parsed;
+        }
+      }
+    } else if (currentSection === "desktop") {
+      if (key === "enabled-reasoning-efforts" || key === "enabled_reasoning_efforts") {
+        const parsed = sortEfforts(parseTomlStringArray(rawVal));
+        if (parsed.length > 0) {
+          result.enabledReasoningEfforts = parsed;
+        }
+      }
+    }
+  }
+
+  return result;
+}
+
+function readJsonFileSafe(filePath) {
+  try {
+    if (!filePath || !fs.existsSync(filePath)) return null;
+    const raw = fs.readFileSync(filePath, "utf8");
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+export function parseCodexCatalogJson(rawObj) {
+  const rawModels = Array.isArray(rawObj)
+    ? rawObj
+    : Array.isArray(rawObj?.models)
+      ? rawObj.models
+      : [];
+  const indexed = [];
+  for (let i = 0; i < rawModels.length; i++) {
+    const m = rawModels[i];
+    if (!m || typeof m !== "object") continue;
+    const visibility = String(m.visibility ?? "").trim().toLowerCase();
+    if (visibility === "hide") continue;
+    const id = String(m.slug || m.id || "").trim();
+    if (!id) continue;
+    const priorityNum = Number(m.priority);
+    const hasPriority = m.priority !== undefined && m.priority !== null && m.priority !== "" && Number.isFinite(priorityNum);
+    indexed.push({
+      raw: m,
+      id,
+      index: i,
+      hasPriority,
+      priority: hasPriority ? priorityNum : Number.MAX_SAFE_INTEGER,
+    });
+  }
+
+  indexed.sort((a, b) => {
+    if (a.hasPriority !== b.hasPriority) return a.hasPriority ? -1 : 1;
+    if (a.priority !== b.priority) return a.priority - b.priority;
+    return a.index - b.index;
+  });
+
+  const entries = [];
+  const seen = new Set();
+  for (const { raw, id } of indexed) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const label = String(raw.display_name || raw.displayName || raw.label || id).trim() || id;
+    const description = String(raw.description || "").trim();
+    const defaultEffort = normalizeEffort(
+      raw.default_reasoning_level || raw.defaultReasoningLevel || raw.defaultEffort || "",
+    );
+    const supportedEfforts = sortEfforts(
+      raw.supported_reasoning_levels || raw.supportedReasoningLevels || raw.supportedEfforts || [],
+    );
+    const contextWindowMax = toPositiveInt(
+      raw.context_window ?? raw.contextWindow ?? raw.max_context_window ?? raw.maxContextWindow,
+    );
+    entries.push({
+      id,
+      label,
+      description,
+      defaultEffort,
+      supportedEfforts,
+      contextWindowMax,
+      provider: String(raw.provider || "").trim(),
+    });
+  }
+  return entries;
+}
+
+export function discoverLocalCodexModels({
+  codexHome = "",
+  env = process.env,
+  homeDir = "",
+  fallbackModels = PROVIDER_PRESETS.codex.models,
+  fallbackDefaultModel = PROVIDER_PRESETS.codex.defaultModel,
+} = {}) {
+  const resolvedHome = String(homeDir || env?.HOME || os.homedir() || "").trim() || os.homedir();
+  const resolvedCodexHome = resolveCodexHome({ codexHome, env, homeDir: resolvedHome });
+  const configPath = path.join(resolvedCodexHome, "config.toml");
+
+  let hasConfigToml = false;
+  let config = {
+    model: "",
+    modelReasoningEffort: "",
+    modelContextWindow: 0,
+    modelCatalogJson: "",
+    modelProvider: "",
+    enabledReasoningEfforts: [],
+  };
+  try {
+    if (fs.existsSync(configPath)) {
+      config = parseCodexConfigToml(fs.readFileSync(configPath, "utf8"));
+      hasConfigToml = true;
+    }
+  } catch {
+    // Ignore unreadable config.toml and fall back safely
+  }
+
+  let catalogPath = "";
+  let catalogEntries = [];
+  if (config.modelCatalogJson) {
+    const expanded = expandHomePath(config.modelCatalogJson, resolvedHome);
+    catalogPath = path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(resolvedCodexHome, expanded);
+    const parsedCatalog = readJsonFileSafe(catalogPath);
+    if (parsedCatalog) {
+      catalogEntries = parseCodexCatalogJson(parsedCatalog);
+    }
+  }
+
+  const cachePath = path.join(resolvedCodexHome, "models_cache.json");
+  let cacheEntries = [];
+  if (!catalogPath || path.resolve(cachePath) !== path.resolve(catalogPath)) {
+    const parsedCache = readJsonFileSafe(cachePath);
+    if (parsedCache) {
+      cacheEntries = parseCodexCatalogJson(parsedCache);
+    }
+  }
+
+  const hasCatalog = catalogEntries.length > 0;
+  const hasCache = cacheEntries.length > 0;
+  const effectiveCatalogPath = hasCatalog ? catalogPath : hasCache ? cachePath : "";
+  const effectiveConfigPath = hasConfigToml ? configPath : "";
+  const configSource = hasCatalog && hasCache
+    ? "model_catalog_json+models_cache"
+    : hasCatalog
+      ? "model_catalog_json"
+      : hasCache
+        ? "models_cache"
+        : hasConfigToml && config.model
+          ? "config.toml"
+          : "preset";
+
+  // Merge primary catalog (highest priority) + secondary models_cache.json (enrichment + additional models)
+  const merged = [];
+  const mergedById = new Map();
+  for (const item of catalogEntries) {
+    const copy = { ...item, supportedEfforts: [...item.supportedEfforts] };
+    mergedById.set(copy.id, copy);
+    merged.push(copy);
+  }
+  for (const item of cacheEntries) {
+    const existing = mergedById.get(item.id);
+    if (existing) {
+      if (!existing.description && item.description) existing.description = item.description;
+      if (!existing.contextWindowMax && item.contextWindowMax) existing.contextWindowMax = item.contextWindowMax;
+      if (!existing.defaultEffort && item.defaultEffort) existing.defaultEffort = item.defaultEffort;
+      if (existing.supportedEfforts.length === 0 && item.supportedEfforts.length > 0) {
+        existing.supportedEfforts = [...item.supportedEfforts];
+      }
+      if (!existing.provider && item.provider) existing.provider = item.provider;
+    } else {
+      const copy = { ...item, supportedEfforts: [...item.supportedEfforts] };
+      mergedById.set(copy.id, copy);
+      merged.push(copy);
+    }
+  }
+
+  const safeFallbacks = Array.isArray(fallbackModels) && fallbackModels.length > 0
+    ? fallbackModels
+    : PROVIDER_PRESETS.codex.models;
+
+  if (merged.length === 0 && !config.model) {
+    const defaultModel = String(fallbackDefaultModel || safeFallbacks[0]?.id || "gpt-5").trim();
+    const enabledSet = new Set(config.enabledReasoningEfforts);
+    const normalized = safeFallbacks
+      .map((m) => {
+        const entry = normalizeModelEntry(m, {
+          cliProvider: "codex",
+          defaultModel,
+          fallbackContextWindowMax: config.modelContextWindow,
+        });
+        if (!entry) return null;
+        if (enabledSet.size > 0 && entry.supportedEfforts.length > 0) {
+          const filtered = entry.supportedEfforts.filter((e) => enabledSet.has(e));
+          if (filtered.length > 0) entry.supportedEfforts = sortEfforts(filtered);
+        }
+        if (entry.isDefault && config.modelReasoningEffort) {
+          entry.defaultEffort = config.modelReasoningEffort;
+          if (entry.supportedEfforts.length > 0 && !entry.supportedEfforts.includes(entry.defaultEffort)) {
+            entry.supportedEfforts = sortEfforts([...entry.supportedEfforts, entry.defaultEffort]);
+          }
+        }
+        return entry;
+      })
+      .filter(Boolean);
+    const defIdx = normalized.findIndex((m) => m.id === defaultModel);
+    if (defIdx > 0) {
+      const [defItem] = normalized.splice(defIdx, 1);
+      normalized.unshift(defItem);
+    }
+    const defaultEffort = config.modelReasoningEffort || normalized[0]?.defaultEffort || "";
+    return {
+      models: normalized,
+      modelCount: normalized.length,
+      defaultModel: normalized[0]?.id || defaultModel,
+      defaultEffort,
+      configSource: "preset",
+      configPath: effectiveConfigPath,
+      catalogPath: effectiveCatalogPath,
+      configContextWindow: config.modelContextWindow || 0,
+      config,
+      codexHome: resolvedCodexHome,
+    };
+  }
+
+  // Ensure config.toml current model is always included (prepended if absent from catalogs)
+  if (config.model && !mergedById.has(config.model)) {
+    const synthesized = {
+      id: config.model,
+      label: config.model,
+      description: "",
+      defaultEffort: config.modelReasoningEffort || "",
+      supportedEfforts:
+        config.enabledReasoningEfforts.length > 0
+          ? [...config.enabledReasoningEfforts]
+          : ["low", "medium", "high", "xhigh"],
+      contextWindowMax: config.modelContextWindow || resolveContextWindowMax(config.model),
+      provider: "",
+    };
+    merged.unshift(synthesized);
+    mergedById.set(synthesized.id, synthesized);
+  }
+
+  // When only config.toml existed without any catalog/cache JSON, append non-duplicate built-in presets after config.model
+  if (!hasCatalog && !hasCache) {
+    for (const fb of safeFallbacks) {
+      const fbId = String(fb?.id || "").trim();
+      if (!fbId || mergedById.has(fbId)) continue;
+      const copy = {
+        id: fbId,
+        label: String(fb.label || fbId).trim(),
+        description: String(fb.description || "").trim(),
+        defaultEffort: normalizeEffort(fb.defaultEffort || ""),
+        supportedEfforts: sortEfforts(fb.supportedEfforts || []),
+        contextWindowMax: toPositiveInt(fb.contextWindowMax) || resolveContextWindowMax(fbId),
+        provider: String(fb.provider || "").trim(),
+      };
+      mergedById.set(fbId, copy);
+      merged.push(copy);
+    }
+  }
+
+  const defaultModel = config.model || merged[0]?.id || String(fallbackDefaultModel || "gpt-5").trim();
+  const enabledSet = new Set(config.enabledReasoningEfforts);
+
+  const normalized = merged
+    .map((item) => {
+      const isDefault = item.id === defaultModel;
+      let supportedEfforts = sortEfforts(item.supportedEfforts || []);
+      if (enabledSet.size > 0) {
+        if (supportedEfforts.length > 0) {
+          const filtered = supportedEfforts.filter((e) => enabledSet.has(e));
+          if (filtered.length > 0) supportedEfforts = sortEfforts(filtered);
+        } else {
+          supportedEfforts = sortEfforts(config.enabledReasoningEfforts);
+        }
+      }
+
+      let modelDefaultEffort = normalizeEffort(
+        (isDefault && config.modelReasoningEffort) ? config.modelReasoningEffort : item.defaultEffort,
+      );
+      if (modelDefaultEffort && supportedEfforts.length > 0 && !supportedEfforts.includes(modelDefaultEffort)) {
+        if (isDefault && modelDefaultEffort === config.modelReasoningEffort) {
+          supportedEfforts = sortEfforts([...supportedEfforts, modelDefaultEffort]);
+        } else if (enabledSet.size > 0) {
+          modelDefaultEffort = supportedEfforts.includes("medium")
+            ? "medium"
+            : supportedEfforts[0] || "";
+        } else {
+          supportedEfforts = sortEfforts([...supportedEfforts, modelDefaultEffort]);
+        }
+      } else if (!modelDefaultEffort && supportedEfforts.length > 0) {
+        modelDefaultEffort =
+          (config.modelReasoningEffort && supportedEfforts.includes(config.modelReasoningEffort))
+            ? config.modelReasoningEffort
+            : supportedEfforts.includes("medium")
+              ? "medium"
+              : supportedEfforts[0];
+      }
+
+      const fallbackCtx = isDefault ? config.modelContextWindow : 0;
+      return normalizeModelEntry(
+        {
+          ...item,
+          defaultEffort: modelDefaultEffort,
+          supportedEfforts,
+          isDefault,
+        },
+        {
+          cliProvider: "codex",
+          defaultModel,
+          fallbackContextWindowMax: fallbackCtx,
+        },
+      );
+    })
+    .filter(Boolean);
+
+  // Move default model to index 0 and ensure exactly one isDefault: true
+  const defIdx = normalized.findIndex((m) => m.id === defaultModel);
+  if (defIdx > 0) {
+    const [defItem] = normalized.splice(defIdx, 1);
+    normalized.unshift(defItem);
+  }
+  for (let i = 0; i < normalized.length; i++) {
+    normalized[i].isDefault = i === 0;
+  }
+
+  const defaultEffort = config.modelReasoningEffort || normalized[0]?.defaultEffort || "";
+  return {
+    models: normalized,
+    modelCount: normalized.length,
+    defaultModel: normalized[0]?.id || defaultModel,
+    defaultEffort,
+    configSource,
+    configPath: effectiveConfigPath,
+    catalogPath: effectiveCatalogPath,
+    configContextWindow: config.modelContextWindow || 0,
+    config,
+    codexHome: resolvedCodexHome,
+  };
+}
+
+export function normalizeProvidersConfig(rawProviders = null) {
+  const src =
+    rawProviders && typeof rawProviders === "object" && !Array.isArray(rawProviders)
+      ? rawProviders
+      : {};
+  const rawItems =
+    src.items && typeof src.items === "object" && !Array.isArray(src.items) ? src.items : {};
+
+  const normalizeItem = (id, rawItem = {}) => {
+    const cleanId = String(id || "").trim().toLowerCase();
+    const item = rawItem && typeof rawItem === "object" && !Array.isArray(rawItem) ? rawItem : {};
+    const connectedAtNum = Number(item.connectedAt || 0);
+    const connectedAt =
+      Number.isFinite(connectedAtNum) && connectedAtNum > 0 ? Math.round(connectedAtNum) : 0;
+    const defaultModel = String(item.defaultModel || "").trim();
+    const defaultEffort = normalizeEffort(item.defaultEffort || "");
+    return {
+      enabled: cleanId === DEFAULT_PROVIDER_ID ? true : item.enabled === true,
+      binPath: String(item.binPath || "").trim(),
+      ...(cleanId === "codex" ? { codexHome: String(item.codexHome || "").trim() } : {}),
+      ...(cleanId !== DEFAULT_PROVIDER_ID || defaultModel ? { defaultModel } : {}),
+      ...(cleanId !== DEFAULT_PROVIDER_ID || defaultEffort ? { defaultEffort } : {}),
+      ...(connectedAt > 0 ? { connectedAt } : {}),
+    };
+  };
+
+  const items = {
+    agy: normalizeItem("agy", rawItems.agy),
+    codex: normalizeItem("codex", rawItems.codex),
+    claude: normalizeItem("claude", rawItems.claude),
+  };
+
+  for (const [k, v] of Object.entries(rawItems)) {
+    const cleanId = String(k || "").trim().toLowerCase();
+    if (!cleanId || cleanId in items) continue;
+    items[cleanId] = normalizeItem(cleanId, v);
+  }
+
+  let defaultProvider =
+    String(src.defaultProvider || DEFAULT_PROVIDER_ID).trim().toLowerCase() || DEFAULT_PROVIDER_ID;
+  if (defaultProvider !== DEFAULT_PROVIDER_ID && items[defaultProvider]?.enabled !== true) {
+    defaultProvider = DEFAULT_PROVIDER_ID;
+  }
+
+  return {
+    defaultProvider,
+    items,
+  };
 }
 
 // ==================== CLI Arg Builders ====================
@@ -236,36 +964,66 @@ export function buildClaudeCliArgs({
   return args;
 }
 
+function hasCodexApprovalPolicyOverride(extras = []) {
+  for (let i = 0; i < extras.length; i++) {
+    const token = String(extras[i] || "").trim();
+    if (!token) continue;
+    if (token === "-a" || token === "--ask-for-approval" || token.startsWith("--ask-for-approval=")) {
+      return true;
+    }
+    if ((token === "-c" || token === "--config") && i + 1 < extras.length) {
+      const next = String(extras[i + 1] || "").trim();
+      if (/^approval_policy\s*=/.test(next)) return true;
+    }
+    if (/^(?:-c|--config)=approval_policy\s*=/.test(token)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function buildCodexCliArgs({
   cwd = "",
   model = "",
   effort = "",
   permissionMode = "",
   resumeId = "",
+  skipGitRepoCheck = false,
   extraArgs = [],
 } = {}) {
   const cleanResume = String(resumeId || "").trim();
   const cleanModel = String(model || "").trim();
   const cleanEffort = normalizeEffort(effort);
   const codexSandbox = mapPermissionModeForCodex(permissionMode);
+  const extras = Array.isArray(extraArgs) ? extraArgs.map((a) => String(a)) : [];
   const args = cleanResume ? ["exec", "resume", "--json"] : ["exec", "--json"];
 
+  if (skipGitRepoCheck && !extras.includes("--skip-git-repo-check")) {
+    args.push("--skip-git-repo-check");
+  }
   if (!cleanResume && cwd) {
     args.push("-C", String(cwd));
   }
   if (cleanModel) {
     args.push("--model", cleanModel);
   }
-  if (!cleanResume && codexSandbox) {
+  if (codexSandbox === "danger-full-access") {
+    if (!extras.includes("--dangerously-bypass-approvals-and-sandbox")) {
+      args.push("--dangerously-bypass-approvals-and-sandbox");
+    }
+  } else if (!cleanResume && codexSandbox) {
     args.push("--sandbox", codexSandbox);
-  } else if (cleanResume && codexSandbox === "danger-full-access") {
-    args.push("--dangerously-bypass-approvals-and-sandbox");
+    if (!hasCodexApprovalPolicyOverride(extras)) {
+      args.push("-c", 'approval_policy="never"');
+    }
+  } else if (cleanResume && codexSandbox) {
+    args.push("-c", `sandbox_mode="${codexSandbox}"`);
   }
-  if (cleanEffort && cleanEffort !== "none") {
+  if (cleanEffort) {
     args.push("-c", `model_reasoning_effort="${cleanEffort}"`);
   }
-  if (Array.isArray(extraArgs) && extraArgs.length > 0) {
-    args.push(...extraArgs.map((a) => String(a)));
+  if (extras.length > 0) {
+    args.push(...extras);
   }
   if (cleanResume) {
     args.push(cleanResume);
@@ -504,14 +1262,16 @@ export function parseClaudeStreamEvent(obj, state) {
   return null;
 }
 
-export function createCodexStreamState(initialModel = "") {
+export function createCodexStreamState(initialModel = "", { contextWindowMax = 0 } = {}) {
   return {
     conversationId: "",
     model: String(initialModel || "").trim(),
+    contextWindowMax: toPositiveInt(contextWindowMax),
     stepSeq: 0,
     workLog: [],
     planSteps: null,
     textByItemId: new Map(),
+    commentaryByItemId: new Map(),
     usageSteps: [],
     finalResultObj: null,
     error: "",
@@ -522,10 +1282,12 @@ export function createCodexStreamState(initialModel = "") {
 export function parseCodexStreamEvent(obj, state) {
   if (!obj || typeof obj !== "object") return null;
   const type = String(obj.type || "").trim();
+  const usageOpts = state.contextWindowMax > 0 ? { contextWindowMax: state.contextWindowMax } : null;
 
   if (type === "thread.started") {
     const tid = String(obj.thread_id || obj.session_id || "").trim();
     if (tid) state.conversationId = tid;
+    if (obj.model) state.model = String(obj.model).trim();
     return null;
   }
 
@@ -539,7 +1301,7 @@ export function parseCodexStreamEvent(obj, state) {
       conversationId: state.conversationId,
       workLog: state.workLog.map((w) => ({ ...w })),
       planSteps: state.planSteps ? state.planSteps.map((s) => ({ ...s })) : null,
-      usage: extractTurnUsage(null, state.usageSteps, state.model),
+      usage: extractTurnUsage(null, state.usageSteps, state.model, usageOpts),
     };
   }
 
@@ -556,11 +1318,53 @@ export function parseCodexStreamEvent(obj, state) {
 
     if (itemType === "agent_message" || itemType === "message") {
       const txt = typeof item.text === "string" ? item.text : extractTextContent(item.content);
-      if (txt) state.textByItemId.set(itemId, txt);
-      stepType = "agent_response";
-      summary = isDone ? "已完成阶段回复" : "正在生成回复...";
+      const phase = String(item.phase || "").trim().toLowerCase();
+      if (!(state.commentaryByItemId instanceof Map)) {
+        state.commentaryByItemId = new Map();
+      }
+      const isCommentary = phase === "commentary" || (!phase && state.commentaryByItemId.has(itemId));
+      if (isCommentary) {
+        let currentText = state.commentaryByItemId.get(itemId) || "";
+        if (txt) {
+          currentText = txt;
+        } else if (typeof item.delta === "string" && item.delta) {
+          currentText = `${currentText}${item.delta}`;
+        }
+        state.commentaryByItemId.set(itemId, currentText);
+        const cleanText = currentText.trim();
+        if (cleanText) {
+          upsertWorkLog(state.workLog, {
+            id: `commentary_${itemId}`,
+            kind: "thinking",
+            stepIndex,
+            state: isDone ? "done" : "running",
+            text: cleanText.slice(0, 1500),
+            durationMs: 0,
+          });
+        }
+        stepType = "agent_response";
+        const compactSummary = cleanText.replace(/\s+/g, " ").trim();
+        summary = compactSummary
+          ? compactSummary.length > 96
+            ? `${compactSummary.slice(0, 95)}…`
+            : compactSummary
+          : isDone
+            ? "已完成阶段说明"
+            : "正在分析进展...";
+      } else {
+        if (phase && state.commentaryByItemId.has(itemId)) {
+          state.commentaryByItemId.delete(itemId);
+        }
+        if (txt) {
+          state.textByItemId.set(itemId, txt);
+        } else if (typeof item.delta === "string" && item.delta) {
+          state.textByItemId.set(itemId, `${state.textByItemId.get(itemId) || ""}${item.delta}`);
+        }
+        stepType = "agent_response";
+        summary = isDone ? "已完成阶段回复" : "正在生成回复...";
+      }
     } else if (itemType === "reasoning") {
-      const txt = String(item.text || item.summary || "").trim();
+      const txt = extractTextContent(item.text ?? item.summary ?? item.content).trim();
       if (txt) {
         upsertWorkLog(state.workLog, {
           id: `think_${itemId}`,
@@ -634,11 +1438,25 @@ export function parseCodexStreamEvent(obj, state) {
         status: it.completed ? "done" : "pending",
       }));
       summary = `更新计划步骤 (${state.planSteps.filter((s) => s.status === "done").length}/${state.planSteps.length})`;
+    } else if (itemType === "error") {
+      const msg = String(item.message || item.text || "").trim();
+      if (msg) {
+        upsertWorkLog(state.workLog, {
+          id: `err_${itemId}`,
+          kind: "thinking",
+          stepIndex,
+          state: "done",
+          text: `[Codex] ${msg}`.slice(0, 1500),
+          durationMs: 0,
+        });
+      }
+      stepType = "agent_response";
+      summary = msg ? `Codex 提示: ${msg.slice(0, 80)}` : "Codex 运行提示";
     } else {
       return null;
     }
 
-    const usage = extractTurnUsage(null, state.usageSteps, state.model);
+    const usage = extractTurnUsage(null, state.usageSteps, state.model, usageOpts);
     if (!usage.durationMs) usage.durationMs = Math.max(0, Date.now() - state.startedAt);
     return {
       summary,
@@ -655,6 +1473,9 @@ export function parseCodexStreamEvent(obj, state) {
 
   if (type === "turn.completed") {
     state.finalResultObj = obj;
+    // A completed turn supersedes any earlier transient reconnect error event
+    state.error = "";
+    if (obj.model) state.model = String(obj.model).trim();
     if (obj.usage && typeof obj.usage === "object") {
       state.usageSteps.push({
         step_index: ++state.stepSeq,
@@ -675,6 +1496,73 @@ export function parseCodexStreamEvent(obj, state) {
 
 // ==================== Generic Subprocess JSONL Runner ====================
 
+const CODEX_DIRTY_ENV_KEYS = new Set([
+  "CODEX_SESSION_ID",
+  "CODEX_THREAD_ID",
+  "CODEX_TOOL_CALL_ID",
+  "CODEX_APP_TOOLS_PIPE_PATH",
+  "CODEX_MCP_PARENT_BINDING",
+  "CODEX_MCP_PARENT_PID",
+  "CODEX_SANDBOX_NETWORK_DISABLED",
+  "CODEX_SANDBOX",
+  "CODEX_SHELL",
+  "CODEX_CI",
+  "CODEX_VERSION",
+  "CODEX_APP_RUNTIME_CLI_PATH",
+  "CODEX_TASK_WORKSPACE_VERIFYING_IDENTITY",
+  "CODEX_TECTONIC_PATH",
+  "CODEX_INTERNAL_ORIGINATOR_OVERRIDE",
+  "CODEX_MANAGED_BY_NPM",
+  "CODEX_MANAGED_BY_BUN",
+  "BROWSER_USE_ACCESS_PIPE_PATH",
+]);
+const CODEX_DIRTY_ENV_PREFIXES = [
+  "CODEX_APP_",
+  "CODEX_MCP_",
+  "CODEX_SANDBOX_",
+  "CODEX_TASK_",
+  "CODEX_SESSION_",
+  "CODEX_THREAD_",
+  "CODEX_TOOL_",
+];
+const CODEX_PRESERVED_ENV_KEYS = new Set(["CODEX_HOME"]);
+
+function isDirtyCodexInheritedEnvKey(key) {
+  const k = String(key || "").trim();
+  if (!k || CODEX_PRESERVED_ENV_KEYS.has(k)) return false;
+  if (CODEX_DIRTY_ENV_KEYS.has(k)) return true;
+  return CODEX_DIRTY_ENV_PREFIXES.some((prefix) => k.startsWith(prefix));
+}
+
+export function sanitizeProviderSpawnEnv(providerId, baseEnv = process.env, overrideEnv = null) {
+  const cleanProvider = String(providerId || "").trim().toLowerCase();
+  const result = { ...(baseEnv && typeof baseEnv === "object" ? baseEnv : {}) };
+  if (cleanProvider === "codex") {
+    for (const key of Object.keys(result)) {
+      if (isDirtyCodexInheritedEnvKey(key)) {
+        delete result[key];
+      }
+    }
+  }
+  if (overrideEnv && typeof overrideEnv === "object") {
+    for (const [k, v] of Object.entries(overrideEnv)) {
+      if (v === undefined) continue;
+      result[k] = v;
+    }
+  }
+  return result;
+}
+
+function formatIdleTimeoutSeconds(ms) {
+  const num = Number(ms);
+  if (!Number.isFinite(num) || num <= 0) return "0s";
+  if (num >= 1000) {
+    const secs = num / 1000;
+    return Number.isInteger(secs) ? `${secs}s` : `${Number(secs.toFixed(1))}s`;
+  }
+  return `${Math.max(0.01, Number((num / 1000).toFixed(2)))}s`;
+}
+
 function runJsonlSubprocess({
   providerId,
   bin,
@@ -684,21 +1572,28 @@ function runJsonlSubprocess({
   env,
   signal,
   timeoutMs = 0,
+  idleTimeoutMs = 0,
   spawnFn = spawn,
   onLine,
   onClose,
+  getTimeoutContext = null,
 }) {
   if (signal?.aborted) {
     return Promise.reject(makeAbortError(signal.reason || `${providerId} turn aborted before start`));
   }
 
+  const effectiveTimeoutMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? Number(timeoutMs) : 0;
+  const effectiveIdleTimeoutMs =
+    Number.isFinite(Number(idleTimeoutMs)) && Number(idleTimeoutMs) > 0 ? Number(idleTimeoutMs) : 0;
+
   return new Promise((resolve, reject) => {
     let child;
     const effectiveCwd = cwd || process.cwd();
+    const spawnEnv = sanitizeProviderSpawnEnv(providerId, process.env, env);
     try {
       child = spawnFn(bin, args, {
         cwd: effectiveCwd,
-        env: { ...process.env, ...(env || {}) },
+        env: spawnEnv,
         stdio: ["pipe", "pipe", "pipe"],
       });
     } catch (err) {
@@ -712,11 +1607,16 @@ function runJsonlSubprocess({
     const stdoutDecoder = new StringDecoder("utf8");
     const stderrDecoder = new StringDecoder("utf8");
     let timer = null;
+    let idleTimer = null;
 
     const cleanup = () => {
       if (timer) {
         clearTimeout(timer);
         timer = null;
+      }
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
       }
       if (signal && onAbort) {
         signal.removeEventListener("abort", onAbort);
@@ -731,6 +1631,20 @@ function runJsonlSubprocess({
       else resolve(value);
     };
 
+    const attachTimeoutContext = (err) => {
+      if (typeof getTimeoutContext !== "function") return;
+      try {
+        const ctx = getTimeoutContext();
+        if (!ctx || typeof ctx !== "object") return;
+        if (Array.isArray(ctx.workLog)) err.workLog = ctx.workLog;
+        if (Array.isArray(ctx.planSteps)) err.planSteps = ctx.planSteps;
+        if (ctx.usage && typeof ctx.usage === "object") err.usage = ctx.usage;
+        if (ctx.conversationId) err.conversationId = String(ctx.conversationId);
+      } catch {
+        // Ignore timeout context collection errors
+      }
+    };
+
     const onAbort = () => {
       killChildGracefully(child);
       finish(makeAbortError(signal?.reason || `${providerId} turn aborted by signal`));
@@ -740,15 +1654,33 @@ function runJsonlSubprocess({
       signal.addEventListener("abort", onAbort, { once: true });
     }
 
-    if (timeoutMs > 0) {
+    if (effectiveTimeoutMs > 0) {
       timer = setTimeout(() => {
         killChildGracefully(child);
-        const err = new Error(`${providerId} turn timed out after ${timeoutMs}ms`);
+        const err = new Error(`${providerId} turn timed out after ${effectiveTimeoutMs}ms`);
         err.timedOut = true;
+        attachTimeoutContext(err);
         finish(err);
-      }, timeoutMs);
+      }, effectiveTimeoutMs);
       timer.unref?.();
     }
+
+    const resetIdleTimer = () => {
+      if (!(effectiveIdleTimeoutMs > 0) || settled) return;
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        if (settled) return;
+        killChildGracefully(child);
+        const secText = formatIdleTimeoutSeconds(effectiveIdleTimeoutMs);
+        const err = new Error(`${providerId} 长时间无响应，已自动中止（静默超过 ${secText}）`);
+        err.timedOut = true;
+        err.idleTimedOut = true;
+        attachTimeoutContext(err);
+        finish(err);
+      }, effectiveIdleTimeoutMs);
+      idleTimer.unref?.();
+    };
+    resetIdleTimer();
 
     const processLine = (rawLine) => {
       const line = rawLine.trim();
@@ -767,6 +1699,7 @@ function runJsonlSubprocess({
     };
 
     child.stdout?.on("data", (chunk) => {
+      if (chunk && chunk.length > 0) resetIdleTimer();
       const decoded = stdoutDecoder.write(chunk);
       if (!decoded) return;
       buf = buf ? buf + decoded : decoded;
@@ -780,6 +1713,7 @@ function runJsonlSubprocess({
     });
 
     child.stderr?.on("data", (chunk) => {
+      if (chunk && chunk.length > 0) resetIdleTimer();
       const decoded = stderrDecoder.write(chunk);
       if (decoded) stderr = (stderr + decoded).slice(-2500);
     });
@@ -824,6 +1758,7 @@ function createAgyAdapter() {
   const preset = PROVIDER_PRESETS.agy;
   return {
     ...preset,
+    _isBuiltIn: true,
     async run({
       prompt,
       cwd = process.cwd(),
@@ -871,7 +1806,7 @@ function createAgyAdapter() {
         };
       }
 
-      const agyBin = String(bin || "").trim() || resolveBinaryPath(preset.binary, { env }) || preset.binary;
+      const agyBin = expandHomePath(String(bin || "").trim(), env?.HOME) || resolveBinaryPath(preset.binary, { env }) || preset.binary;
       const cliArgs = buildAgyCliArgs({ model, effort, permissionMode, resumeId, extraArgs });
       const session = new AgyStreamSession({
         agyBin,
@@ -917,6 +1852,7 @@ function createClaudeAdapter() {
   const preset = PROVIDER_PRESETS.claude;
   return {
     ...preset,
+    _isBuiltIn: true,
     async run({
       prompt,
       cwd = process.cwd(),
@@ -927,12 +1863,13 @@ function createClaudeAdapter() {
       onProgress = null,
       signal = null,
       timeoutMs = 120_000,
+      idleTimeoutMs = 0,
       bin = "",
       env = null,
       extraArgs = [],
       spawnFn = spawn,
     } = {}) {
-      const claudeBin = String(bin || "").trim() || resolveBinaryPath(preset.binary, { env }) || preset.binary;
+      const claudeBin = expandHomePath(String(bin || "").trim(), env?.HOME) || resolveBinaryPath(preset.binary, { env }) || preset.binary;
       const args = buildClaudeCliArgs({ model, effort, permissionMode, resumeId, extraArgs });
       const defaultModel = this?.defaultModel || preset.defaultModel;
       const state = createClaudeStreamState(model || defaultModel);
@@ -946,7 +1883,18 @@ function createClaudeAdapter() {
         env,
         signal,
         timeoutMs,
+        idleTimeoutMs,
         spawnFn,
+        getTimeoutContext() {
+          const usage = extractTurnUsage(state.finalResultObj, state.usageSteps, state.model || model || defaultModel);
+          if (!usage.durationMs) usage.durationMs = Math.max(0, Date.now() - state.startedAt);
+          return {
+            workLog: state.workLog.map((w) => ({ ...w })).slice(-MAX_WORKLOG_ENTRIES),
+            planSteps: Array.isArray(state.planSteps) ? state.planSteps.map((s) => ({ ...s })) : [],
+            usage,
+            conversationId: state.conversationId || "",
+          };
+        },
         onLine(obj) {
           const prog = parseClaudeStreamEvent(obj, state);
           if (prog && typeof onProgress === "function") {
@@ -996,6 +1944,8 @@ function createCodexAdapter() {
   const preset = PROVIDER_PRESETS.codex;
   return {
     ...preset,
+    _isBuiltIn: true,
+    _isBuiltInCodex: true,
     async run({
       prompt,
       cwd = process.cwd(),
@@ -1006,15 +1956,53 @@ function createCodexAdapter() {
       onProgress = null,
       signal = null,
       timeoutMs = 120_000,
+      idleTimeoutMs = 0,
       bin = "",
       env = null,
+      skipGitRepoCheck = true,
+      contextWindowMax = 0,
       extraArgs = [],
       spawnFn = spawn,
     } = {}) {
-      const codexBin = String(bin || "").trim() || resolveBinaryPath(preset.binary, { env }) || preset.binary;
-      const args = buildCodexCliArgs({ cwd, model, effort, permissionMode, resumeId, extraArgs });
-      const defaultModel = this?.defaultModel || preset.defaultModel;
-      const state = createCodexStreamState(model || defaultModel);
+      const codexBin = expandHomePath(String(bin || "").trim(), env?.HOME) || resolveBinaryPath(preset.binary, { env }) || preset.binary;
+      const args = buildCodexCliArgs({
+        cwd,
+        model,
+        effort,
+        permissionMode,
+        resumeId,
+        skipGitRepoCheck: Boolean(skipGitRepoCheck),
+        extraArgs,
+      });
+
+      let discovery = null;
+      if (env?.CODEX_HOME) {
+        discovery = discoverLocalCodexModels({
+          env: { ...process.env, ...env },
+          fallbackModels: this?.models || preset.models,
+          fallbackDefaultModel: this?.defaultModel || preset.defaultModel,
+        });
+      } else if (this?._discovered) {
+        discovery = this._discovered;
+      }
+
+      const defaultModel = discovery?.defaultModel || this?.defaultModel || preset.defaultModel;
+      const targetModel = String(model || defaultModel || "").trim();
+      const catalogList = discovery?.models || this?.models || preset.models;
+      const matchedEntry = Array.isArray(catalogList)
+        ? catalogList.find((m) => m && (m.id === targetModel || m.baseId === targetModel))
+        : null;
+      const isConfiguredDefaultModel =
+        !model ||
+        (discovery?.config?.model && targetModel === discovery.config.model) ||
+        (discovery?.defaultModel && targetModel === discovery.defaultModel);
+      const resolvedContextWindowMax =
+        toPositiveInt(contextWindowMax) ||
+        toPositiveInt(matchedEntry?.contextWindowMax) ||
+        (isConfiguredDefaultModel ? toPositiveInt(discovery?.configContextWindow ?? this?.configContextWindow) : 0) ||
+        0;
+
+      const state = createCodexStreamState(targetModel, { contextWindowMax: resolvedContextWindowMax });
 
       return runJsonlSubprocess({
         providerId: "codex",
@@ -1025,7 +2013,23 @@ function createCodexAdapter() {
         env,
         signal,
         timeoutMs,
+        idleTimeoutMs,
         spawnFn,
+        getTimeoutContext() {
+          const usage = extractTurnUsage(
+            state.finalResultObj,
+            state.usageSteps,
+            state.model || targetModel,
+            resolvedContextWindowMax > 0 ? { contextWindowMax: resolvedContextWindowMax } : null,
+          );
+          if (!usage.durationMs) usage.durationMs = Math.max(0, Date.now() - state.startedAt);
+          return {
+            workLog: state.workLog.map((w) => ({ ...w })).slice(-MAX_WORKLOG_ENTRIES),
+            planSteps: Array.isArray(state.planSteps) ? state.planSteps.map((s) => ({ ...s })) : [],
+            usage,
+            conversationId: state.conversationId || "",
+          };
+        },
         onLine(obj) {
           const prog = parseCodexStreamEvent(obj, state);
           if (prog && typeof onProgress === "function") {
@@ -1040,7 +2044,12 @@ function createCodexAdapter() {
           const finalWorkLog = state.workLog
             .map((w) => ({ ...w, state: w.state === "running" ? "done" : w.state }))
             .slice(-MAX_WORKLOG_ENTRIES);
-          const usage = extractTurnUsage(state.finalResultObj, state.usageSteps, state.model || model || defaultModel);
+          const usage = extractTurnUsage(
+            state.finalResultObj,
+            state.usageSteps,
+            state.model || targetModel,
+            resolvedContextWindowMax > 0 ? { contextWindowMax: resolvedContextWindowMax } : null,
+          );
           if (!usage.durationMs) usage.durationMs = Math.max(0, Date.now() - state.startedAt);
 
           if (state.error || (code !== 0 && !state.finalResultObj)) {
@@ -1054,7 +2063,20 @@ function createCodexAdapter() {
             throw err;
           }
 
-          const response = [...state.textByItemId.values()].join("\n\n").trim();
+          const finalResponse = [...state.textByItemId.values()]
+            .map((s) => String(s || "").trim())
+            .filter(Boolean)
+            .join("\n\n")
+            .trim();
+          const commentaryFallback =
+            !finalResponse && state.commentaryByItemId instanceof Map
+              ? [...state.commentaryByItemId.values()]
+                  .map((s) => String(s || "").trim())
+                  .filter(Boolean)
+                  .join("\n\n")
+                  .trim()
+              : "";
+          const response = finalResponse || commentaryFallback;
           return {
             provider: "codex",
             conversationId: state.conversationId || String(resumeId || ""),
@@ -1072,6 +2094,14 @@ function createCodexAdapter() {
 }
 
 // ==================== ProviderRegistry ====================
+
+function cloneModelEntry(m) {
+  if (!m || typeof m !== "object") return m;
+  return {
+    ...m,
+    supportedEfforts: Array.isArray(m.supportedEfforts) ? [...m.supportedEfforts] : [],
+  };
+}
 
 export class ProviderRegistry {
   constructor({ registerDefaults = true } = {}) {
@@ -1096,18 +2126,27 @@ export class ProviderRegistry {
     if (!adapter || typeof adapter.run !== "function") {
       throw new Error(`Provider adapter "${cleanId}" must implement run(options)`);
     }
+    const defaultModel = String(adapter.defaultModel || "").trim();
+    const defaultEffort = normalizeEffort(adapter.defaultEffort || "");
+    const normalizedModels = Array.isArray(adapter.models)
+      ? adapter.models
+          .map((m) => normalizeModelEntry(m, { cliProvider: cleanId, defaultModel }))
+          .filter(Boolean)
+      : [];
     this._adapters.set(cleanId, {
       id: cleanId,
       name: String(adapter.name || cleanId),
       binary: String(adapter.binary || cleanId),
       versionArgs: Array.isArray(adapter.versionArgs) ? [...adapter.versionArgs] : ["--version"],
-      defaultModel: String(adapter.defaultModel || ""),
-      models: Array.isArray(adapter.models)
-        ? adapter.models.map((m) => ({
-            ...m,
-            contextWindowMax: m.contextWindowMax || resolveContextWindowMax(m.id),
-          }))
-        : [],
+      defaultModel,
+      defaultEffort,
+      configSource: String(adapter.configSource || "preset"),
+      configContextWindow: toPositiveInt(adapter.configContextWindow),
+      _isBuiltIn: Boolean(adapter._isBuiltIn),
+      _isBuiltInCodex: Boolean(adapter._isBuiltInCodex),
+      _discovered: null,
+      _discoveredAt: 0,
+      models: normalizedModels,
       capabilities: {
         streaming: true,
         resume: true,
@@ -1135,22 +2174,21 @@ export class ProviderRegistry {
       return { ok: false, providerId: cleanId, added: 0, updated: 0, total: 0, models: [] };
     }
 
+    const cleanDefaultModel = String(defaultModel || "").trim();
+    const effectiveDefault = cleanDefaultModel || adapter.defaultModel;
+
     const incoming = [];
     const incomingIds = new Set();
     for (const rawModel of Array.isArray(models) ? models : []) {
       if (!rawModel || typeof rawModel !== "object") continue;
-      const modelId = String(rawModel.id || "").trim();
+      const modelId = String(rawModel.id || rawModel.slug || "").trim();
       if (!modelId || incomingIds.has(modelId)) continue;
       incomingIds.add(modelId);
-      incoming.push({
-        ...rawModel,
-        id: modelId,
-        label: String(rawModel.label || modelId).trim(),
-        baseId: String(rawModel.baseId || modelId).trim(),
-        effort: String(rawModel.effort || ""),
-        provider: String(rawModel.provider || ""),
-        contextWindowMax: rawModel.contextWindowMax || resolveContextWindowMax(modelId),
+      const entry = normalizeModelEntry(rawModel, {
+        cliProvider: cleanId,
+        defaultModel: effectiveDefault,
       });
+      if (entry) incoming.push(entry);
     }
 
     let added = 0;
@@ -1168,7 +2206,7 @@ export class ProviderRegistry {
       const remaining = adapter.models.filter((m) => !incomingIds.has(m.id));
       adapter.models = [...incoming, ...remaining];
     } else {
-      const nextModels = adapter.models.map((m) => ({ ...m }));
+      const nextModels = adapter.models.map(cloneModelEntry);
       const indexById = new Map(nextModels.map((m, i) => [m.id, i]));
       for (const m of incoming) {
         if (indexById.has(m.id)) {
@@ -1183,9 +2221,11 @@ export class ProviderRegistry {
       adapter.models = nextModels;
     }
 
-    const cleanDefaultModel = String(defaultModel || "").trim();
     if (cleanDefaultModel) {
       adapter.defaultModel = cleanDefaultModel;
+      for (const m of adapter.models) {
+        m.isDefault = m.id === cleanDefaultModel;
+      }
     }
 
     this._detectCache = null;
@@ -1195,7 +2235,7 @@ export class ProviderRegistry {
       added,
       updated,
       total: adapter.models.length,
-      models: adapter.models.map((m) => ({ ...m })),
+      models: adapter.models.map(cloneModelEntry),
     };
   }
 
@@ -1215,12 +2255,128 @@ export class ProviderRegistry {
       name: a.name,
       binary: a.binary,
       defaultModel: a.defaultModel,
-      models: a.models.map((m) => ({ ...m })),
+      defaultEffort: a.defaultEffort || "",
+      configSource: a.configSource || "preset",
+      models: a.models.map(cloneModelEntry),
       capabilities: { ...a.capabilities },
     }));
   }
 
-  async detectOne(id, { binOverride = "", env = process.env, whichFn = null, execFileFn = defaultExecFile, timeoutMs = DEFAULT_DETECT_TIMEOUT_MS } = {}) {
+  _getCodexDiscovery(
+    adapter,
+    { env = process.env, codexHome = "", homeDir = "", forceRefresh = false, allowCacheWrite = true } = {},
+  ) {
+    if (!adapter || !adapter._isBuiltInCodex) return null;
+    const isDefaultTarget = allowCacheWrite && !codexHome && !homeDir && env === process.env;
+    const now = Date.now();
+    if (
+      isDefaultTarget &&
+      !forceRefresh &&
+      adapter._discovered &&
+      now - (adapter._discoveredAt || 0) < DEFAULT_CODEX_DISCOVERY_TTL_MS
+    ) {
+      return adapter._discovered;
+    }
+    const discovery = discoverLocalCodexModels({
+      codexHome,
+      env,
+      homeDir,
+      fallbackModels: adapter.models,
+      fallbackDefaultModel: adapter.defaultModel,
+    });
+    if (isDefaultTarget) {
+      adapter._discovered = discovery;
+      adapter._discoveredAt = now;
+      adapter.configSource = discovery.configSource;
+      adapter.configContextWindow = discovery.configContextWindow || 0;
+    }
+    return discovery;
+  }
+
+  resolveDefaultModel(providerId, opts = {}) {
+    const adapter = this.get(providerId);
+    if (!adapter) return "";
+    if (adapter._isBuiltInCodex) {
+      const discovery = this._getCodexDiscovery(adapter, opts);
+      if (discovery?.defaultModel) return discovery.defaultModel;
+    }
+    return String(adapter.defaultModel || adapter.models?.[0]?.id || "").trim();
+  }
+
+  resolveDefaultEffort(providerId, opts = {}) {
+    const adapter = this.get(providerId);
+    if (!adapter) return "";
+    if (adapter._isBuiltInCodex) {
+      const discovery = this._getCodexDiscovery(adapter, opts);
+      if (discovery?.defaultEffort !== undefined) return discovery.defaultEffort;
+    }
+    return normalizeEffort(adapter.defaultEffort || "");
+  }
+
+  resolveModelEntry(providerId, modelId, opts = {}) {
+    const cleanModel = String(modelId || "").trim();
+    const adapter = this.get(providerId);
+    if (!adapter || !cleanModel) return null;
+    const models = adapter._isBuiltInCodex
+      ? this._getCodexDiscovery(adapter, opts)?.models || adapter.models
+      : adapter.models;
+    const found = (Array.isArray(models) ? models : []).find(
+      (m) => m && (m.id === cleanModel || m.baseId === cleanModel),
+    );
+    return found ? cloneModelEntry(found) : null;
+  }
+
+  resolveModelContextWindow(providerId, modelId, opts = {}) {
+    const adapter = this.get(providerId);
+    if (!adapter) return 0;
+    const cleanModel = String(modelId || "").trim();
+    if (adapter._isBuiltInCodex) {
+      const discovery = this._getCodexDiscovery(adapter, opts);
+      const models = discovery?.models || adapter.models;
+      if (cleanModel) {
+        const matched = (Array.isArray(models) ? models : []).find(
+          (m) => m && (m.id === cleanModel || m.baseId === cleanModel),
+        );
+        if (toPositiveInt(matched?.contextWindowMax) > 0) {
+          return toPositiveInt(matched.contextWindowMax);
+        }
+      }
+      const isConfiguredModel =
+        !cleanModel ||
+        (discovery?.config?.model && cleanModel === discovery.config.model) ||
+        (discovery?.defaultModel && cleanModel === discovery.defaultModel);
+      if (isConfiguredModel && toPositiveInt(discovery?.configContextWindow) > 0) {
+        return toPositiveInt(discovery.configContextWindow);
+      }
+      return 0;
+    }
+    if (cleanModel) {
+      const matched = (Array.isArray(adapter.models) ? adapter.models : []).find(
+        (m) => m && (m.id === cleanModel || m.baseId === cleanModel),
+      );
+      if (toPositiveInt(matched?.contextWindowMax) > 0) {
+        return toPositiveInt(matched.contextWindowMax);
+      }
+    }
+    if (toPositiveInt(adapter.configContextWindow) > 0) {
+      return toPositiveInt(adapter.configContextWindow);
+    }
+    return 0;
+  }
+
+  async detectOne(
+    id,
+    {
+      binOverride = "",
+      env = process.env,
+      codexHome = "",
+      homeDir = "",
+      whichFn = null,
+      execFileFn = defaultExecFile,
+      timeoutMs = DEFAULT_DETECT_TIMEOUT_MS,
+      forceRefresh = false,
+    } = {},
+  ) {
     const adapter = this.get(id);
     if (!adapter) {
       return {
@@ -1231,29 +2387,69 @@ export class ProviderRegistry {
         binaryPath: "",
         version: "",
         defaultModel: "",
+        defaultEffort: "",
+        modelCount: 0,
+        configSource: "",
+        configPath: "",
+        catalogPath: "",
+        codexHome: "",
         models: [],
         capabilities: {},
         error: `Unknown provider: ${id}`,
       };
     }
 
-    const binName = String(binOverride || adapter.binary || adapter.id).trim();
+    const codexDiscovery = adapter._isBuiltInCodex
+      ? this._getCodexDiscovery(adapter, {
+          env,
+          codexHome,
+          homeDir,
+          forceRefresh,
+          allowCacheWrite: !whichFn && execFileFn === defaultExecFile,
+        })
+      : null;
+    const resolvedModels = codexDiscovery
+      ? codexDiscovery.models.map(cloneModelEntry)
+      : adapter.models.map(cloneModelEntry);
+    const resolvedDefaultModel = codexDiscovery ? codexDiscovery.defaultModel : adapter.defaultModel;
+    const resolvedDefaultEffort = codexDiscovery
+      ? codexDiscovery.defaultEffort
+      : adapter.defaultEffort || "";
+    const resolvedConfigSource = codexDiscovery
+      ? codexDiscovery.configSource
+      : adapter.configSource || "preset";
+    const resolvedConfigPath = codexDiscovery ? codexDiscovery.configPath || "" : "";
+    const resolvedCatalogPath = codexDiscovery ? codexDiscovery.catalogPath || "" : "";
+    const resolvedCodexHome = codexDiscovery ? codexDiscovery.codexHome || "" : "";
+    const resolvedConfigContextWindow = codexDiscovery
+      ? codexDiscovery.configContextWindow || 0
+      : adapter.configContextWindow || 0;
+
+    const rawBinName = String(binOverride || adapter.binary || adapter.id).trim();
+    const expandedBinName = expandHomePath(rawBinName, homeDir || env?.HOME);
     const binaryPath = typeof whichFn === "function"
-      ? String((await whichFn(binName)) || "").trim()
-      : resolveBinaryPath(binName, { env });
+      ? String((await whichFn(expandedBinName)) || "").trim()
+      : resolveBinaryPath(expandedBinName, { env });
 
     if (!binaryPath) {
       return {
         id: adapter.id,
         name: adapter.name,
         available: false,
-        binary: binName,
+        binary: rawBinName,
         binaryPath: "",
         version: "",
-        defaultModel: adapter.defaultModel,
-        models: adapter.models.map((m) => ({ ...m })),
+        defaultModel: resolvedDefaultModel,
+        defaultEffort: resolvedDefaultEffort,
+        modelCount: resolvedModels.length,
+        configSource: resolvedConfigSource,
+        configPath: resolvedConfigPath,
+        catalogPath: resolvedCatalogPath,
+        ...(resolvedCodexHome ? { codexHome: resolvedCodexHome } : {}),
+        ...(resolvedConfigContextWindow > 0 ? { configContextWindow: resolvedConfigContextWindow } : {}),
+        models: resolvedModels,
         capabilities: { ...adapter.capabilities },
-        error: `CLI binary "${binName}" not found in PATH`,
+        error: `CLI binary "${rawBinName}" not found in PATH`,
       };
     }
 
@@ -1266,11 +2462,18 @@ export class ProviderRegistry {
         id: adapter.id,
         name: adapter.name,
         available: true,
-        binary: binName,
+        binary: rawBinName,
         binaryPath,
         version: parseVersionLine(stdout, stderr),
-        defaultModel: adapter.defaultModel,
-        models: adapter.models.map((m) => ({ ...m })),
+        defaultModel: resolvedDefaultModel,
+        defaultEffort: resolvedDefaultEffort,
+        modelCount: resolvedModels.length,
+        configSource: resolvedConfigSource,
+        configPath: resolvedConfigPath,
+        catalogPath: resolvedCatalogPath,
+        ...(resolvedCodexHome ? { codexHome: resolvedCodexHome } : {}),
+        ...(resolvedConfigContextWindow > 0 ? { configContextWindow: resolvedConfigContextWindow } : {}),
+        models: resolvedModels,
         capabilities: { ...adapter.capabilities },
         error: "",
       };
@@ -1279,13 +2482,20 @@ export class ProviderRegistry {
         id: adapter.id,
         name: adapter.name,
         available: false,
-        binary: binName,
+        binary: rawBinName,
         binaryPath,
         version: "",
-        defaultModel: adapter.defaultModel,
-        models: adapter.models.map((m) => ({ ...m })),
+        defaultModel: resolvedDefaultModel,
+        defaultEffort: resolvedDefaultEffort,
+        modelCount: resolvedModels.length,
+        configSource: resolvedConfigSource,
+        configPath: resolvedConfigPath,
+        catalogPath: resolvedCatalogPath,
+        ...(resolvedCodexHome ? { codexHome: resolvedCodexHome } : {}),
+        ...(resolvedConfigContextWindow > 0 ? { configContextWindow: resolvedConfigContextWindow } : {}),
+        models: resolvedModels,
         capabilities: { ...adapter.capabilities },
-        error: err?.message || `Failed to execute ${binName} --version`,
+        error: err?.message || `Failed to execute ${rawBinName} --version`,
       };
     }
   }
@@ -1293,19 +2503,29 @@ export class ProviderRegistry {
   async detectAll({
     providers = null,
     binOverrides = {},
+    providerOverrides = {},
     env = process.env,
+    codexHome = "",
+    homeDir = "",
     whichFn = null,
     execFileFn = defaultExecFile,
     cacheTtlMs = DEFAULT_DETECT_CACHE_TTL_MS,
     forceRefresh = false,
     timeoutMs = DEFAULT_DETECT_TIMEOUT_MS,
   } = {}) {
-    const canUseCache =
-      !forceRefresh &&
+    const isDefaultScope =
       !providers &&
       !whichFn &&
+      !codexHome &&
+      !homeDir &&
+      env === process.env &&
       execFileFn === defaultExecFile &&
       Object.keys(binOverrides || {}).length === 0 &&
+      Object.keys(providerOverrides || {}).length === 0;
+
+    const canUseCache =
+      !forceRefresh &&
+      isDefaultScope &&
       cacheTtlMs > 0 &&
       this._detectCache &&
       Date.now() - this._detectCacheAt < cacheTtlMs;
@@ -1313,7 +2533,7 @@ export class ProviderRegistry {
     if (canUseCache) {
       return this._detectCache.map((item) => ({
         ...item,
-        models: item.models.map((m) => ({ ...m })),
+        models: item.models.map(cloneModelEntry),
         capabilities: { ...item.capabilities },
       }));
     }
@@ -1323,24 +2543,28 @@ export class ProviderRegistry {
       : [...this._adapters.keys()];
 
     const results = await Promise.all(
-      ids.map((id) =>
-        this.detectOne(id, {
-          binOverride: binOverrides?.[id] || "",
+      ids.map((id) => {
+        const pOv = providerOverrides?.[id] || {};
+        return this.detectOne(id, {
+          binOverride: pOv.binPath || binOverrides?.[id] || "",
           env,
+          codexHome: id === "codex" ? (pOv.codexHome || codexHome) : codexHome,
+          homeDir,
           whichFn,
           execFileFn,
           timeoutMs,
-        }),
-      ),
+          forceRefresh,
+        });
+      }),
     );
 
-    if (!providers && !whichFn && execFileFn === defaultExecFile && Object.keys(binOverrides || {}).length === 0) {
+    if (isDefaultScope) {
       this._detectCache = results;
       this._detectCacheAt = Date.now();
     }
     return results.map((item) => ({
       ...item,
-      models: item.models.map((m) => ({ ...m })),
+      models: item.models.map(cloneModelEntry),
       capabilities: { ...item.capabilities },
     }));
   }

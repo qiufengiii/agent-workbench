@@ -439,21 +439,30 @@ function toNonNegMs(msVal, secVal) {
 /**
  * Resolve reasonable default context window limit (in tokens) by model name.
  * Gemini -> 1_000_000, Claude -> 200_000, GPT/o1/o3/o4/Codex -> 272_000, unknown -> 200_000.
+ * An explicit numeric override or options object `{ contextWindowMax }` takes precedence when positive.
  */
-export function resolveContextWindowMax(modelName) {
+export function resolveContextWindowMax(modelName, override = null) {
+  const overrideVal =
+    typeof override === "number"
+      ? toNonNegInt(override)
+      : override && typeof override === "object"
+        ? toNonNegInt(override.contextWindowMax ?? override.context_window ?? override.maxContextWindow)
+        : 0;
+  if (overrideVal > 0) return overrideVal;
+
   const raw = String(modelName || "").trim().toLowerCase();
   if (!raw) return DEFAULT_CONTEXT_WINDOW_MAX;
   if (raw.includes("gemini") || raw.includes("orchestrator")) {
     return GEMINI_CONTEXT_WINDOW_MAX;
   }
-  if (raw.includes("claude") || /^(?:opus|sonnet|haiku)\b/.test(raw)) {
+  if (raw.includes("claude") || /(?:^|\/)(?:opus|sonnet|haiku)\b/.test(raw)) {
     if (/(?:^|[-_[\s])1m(?:$|[-_\]\s])/.test(raw)) return 1_000_000;
     return CLAUDE_CONTEXT_WINDOW_MAX;
   }
   if (
     raw.includes("gpt") ||
     raw.includes("codex") ||
-    /^o[134](?:$|[-_.])/.test(raw)
+    /(?:^|\/)o[134](?:$|[-_.])/.test(raw)
   ) {
     return GPT_CONTEXT_WINDOW_MAX;
   }
@@ -573,7 +582,7 @@ function extractRawUsageSlice(obj) {
  * Extract and aggregate turn token/cache/context usage from a result object and/or step events.
  * Always returns a normalized usage object with contextWindowMax and contextUsagePct.
  */
-export function extractTurnUsage(resultObj = null, steps = [], modelName = "") {
+export function extractTurnUsage(resultObj = null, steps = [], modelName = "", options = null) {
   const resultSlice = extractRawUsageSlice(resultObj);
   const stepList = Array.isArray(steps) ? steps : [];
 
@@ -657,10 +666,18 @@ export function extractTurnUsage(resultObj = null, steps = [], modelName = "") {
     }
   }
 
+  const fallbackWindowMax =
+    typeof options === "number"
+      ? toNonNegInt(options)
+      : options && typeof options === "object"
+        ? toNonNegInt(options.contextWindowMax ?? options.context_window ?? options.maxContextWindow)
+        : 0;
+
   const contextWindowMax =
     resultSlice?.explicitWindowMax ||
     modelUsageWindow ||
     stepWindowMax ||
+    fallbackWindowMax ||
     resolveContextWindowMax(resolvedModel);
 
   let inputTokens = 0;

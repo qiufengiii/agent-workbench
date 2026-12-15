@@ -74,7 +74,7 @@ function loadLiveWorkLogHarness() {
       workGroupState: new Map(),
       workRowState: new Map(),
       liveRenderKeys: { primary: "", secondary: "" },
-      liveStepsExpanded: new Set(),
+      liveStepsCollapsed: new Set(),
       liveBarExpanded: new Set(),
       liveLastPercent: new Map(),
       openQueuePopover: null,
@@ -96,6 +96,8 @@ function loadLiveWorkLogHarness() {
     fmtAgo: (ts) => `AGO:${ts}`,
     renderDiffStatHtml: (d) => (d && (d.added || d.removed) ? `<span class="diff-stat">+${d.added || 0}/-${d.removed || 0}</span>` : ""),
     getOwnerAvatarText: () => "我",
+    normalizeCliProviderId: (raw) => String(raw || "agy").trim().toLowerCase() || "agy",
+    formatProviderModelDisplay: (p, m) => (String(p || "agy").toLowerCase() === "agy" ? String(m || "默认模型") : `${p} · ${m || "默认模型"}`),
     getMemberInstanceBadge: () => "",
     getMemberTooltip: (m) => m.label || "",
     shouldShowRoleBadge: () => true,
@@ -117,7 +119,8 @@ function loadLiveWorkLogHarness() {
     focusMemberInChat: () => {},
     resolveChatWorkspace: () => null,
     computeChatRecoverySig: () => "",
-    getEffectiveNewChatSettings: () => ({ workspace: null, workspaceId: "", cwd: "", model: "", effort: "", mode: "" }),
+    getEffectiveNewChatSettings: () => ({ workspace: null, workspaceId: "", cwd: "", provider: "agy", model: "", effort: "", mode: "" }),
+    getModelsCatalogRenderSig: () => "0|",
     getMergedAutoReplyChats: () => sandbox.state.mergedAutoReplyChats,
     captureComposerState: () => ({}),
     restoreComposerState: () => {},
@@ -627,7 +630,7 @@ function loadMemberProgressUiHarness() {
       workGroupState: new Map(),
       workRowState: new Map(),
       liveRenderKeys: { primary: "", secondary: "" },
-      liveStepsExpanded: new Set(),
+      liveStepsCollapsed: new Set(),
       drawerStepsExpanded: new Set(),
       liveBarExpanded: new Set(),
       liveLastPercent: new Map(),
@@ -640,6 +643,8 @@ function loadMemberProgressUiHarness() {
     fmtTimeShort: (ts) => `SHORT:${ts}`,
     renderDiffStatHtml: (d) => (d && (d.added || d.removed) ? `<span class="diff-stat">+${d.added || 0}/-${d.removed || 0}</span>` : ""),
     getOwnerAvatarText: () => "我",
+    normalizeCliProviderId: (raw) => String(raw || "agy").trim().toLowerCase() || "agy",
+    formatProviderModelDisplay: (p, m) => (String(p || "agy").toLowerCase() === "agy" ? String(m || "默认模型") : `${p} · ${m || "默认模型"}`),
     getMemberInstanceBadge: () => "",
     shouldShowRoleBadge: () => true,
     normalizeChatRecovery: () => null,
@@ -833,6 +838,74 @@ test("moderator activity-only progress preserves percent=null, skips live progre
   assert.match(stepsLiveHtml, /分派并行研发/);
   assert.match(stepsLiveHtml, /还差 1 步：验收汇总/);
   assert.match(stepsLiveHtml, /data-toggle-live-steps="chat_mod_1:m_mod"/);
+  // Steps checklist defaults to expanded
+  assert.match(stepsLiveHtml, /data-toggle-live-steps="chat_mod_1:m_mod"\s+aria-expanded="true"/);
+  assert.match(stepsLiveHtml, /class="gc-live-prog-chev is-open"/);
+  assert.match(stepsLiveHtml, /class="gc-steps-panel\s*"\s+data-live-steps-panel="chat_mod_1:m_mod"/);
+
+  // Manual collapse hides the panel and re-expanding restores it via bindLiveProgressInteractions
+  let clickHandler = null;
+  const attrs = { "data-toggle-live-steps": "chat_mod_1:m_mod", "aria-expanded": "true" };
+  const chevClasses = new Set(["gc-live-prog-chev", "is-open"]);
+  const panelClasses = new Set(["gc-steps-panel"]);
+  const mockBtn = {
+    dataset: {},
+    getAttribute: (k) => attrs[k] || "",
+    setAttribute: (k, v) => {
+      attrs[k] = String(v);
+    },
+    addEventListener: (ev, fn) => {
+      if (ev === "click") clickHandler = fn;
+    },
+    querySelector: (sel) =>
+      sel === ".gc-live-prog-chev"
+        ? {
+            classList: {
+              toggle: (c, force) => {
+                if (force) chevClasses.add(c);
+                else chevClasses.delete(c);
+              },
+            },
+          }
+        : null,
+    closest: (sel) =>
+      sel === "[data-live-progress]"
+        ? {
+            querySelector: (s2) =>
+              s2 === "[data-live-steps-panel]"
+                ? {
+                    classList: {
+                      toggle: (c, force) => {
+                        if (force) panelClasses.add(c);
+                        else panelClasses.delete(c);
+                      },
+                    },
+                  }
+                : null,
+          }
+        : null,
+  };
+  sb.bindLiveProgressInteractions({
+    querySelectorAll: (sel) => (sel === "[data-toggle-live-steps]" ? [mockBtn] : []),
+  });
+  assert.equal(typeof clickHandler, "function");
+
+  // 1st click: collapse
+  clickHandler({ stopPropagation() {} });
+  assert.equal(sb.state.liveStepsCollapsed.has("chat_mod_1:m_mod"), true);
+  assert.equal(attrs["aria-expanded"], "false");
+  assert.equal(chevClasses.has("is-open"), false);
+  assert.equal(panelClasses.has("hidden"), true);
+  const collapsedHtml = sb.renderLiveProgressBlockHtml(chat, modWithSteps);
+  assert.match(collapsedHtml, /aria-expanded="false"/);
+  assert.match(collapsedHtml, /class="gc-steps-panel hidden"\s+data-live-steps-panel="chat_mod_1:m_mod"/);
+
+  // 2nd click: re-expand
+  clickHandler({ stopPropagation() {} });
+  assert.equal(sb.state.liveStepsCollapsed.has("chat_mod_1:m_mod"), false);
+  assert.equal(attrs["aria-expanded"], "true");
+  assert.equal(chevClasses.has("is-open"), true);
+  assert.equal(panelClasses.has("hidden"), false);
 
   const stepsDrawerHtml = sb.renderMemberDrawerProgressHtml(chat, modWithSteps);
   assert.match(stepsDrawerHtml, /48%/);

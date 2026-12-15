@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -8,7 +9,14 @@ import {
   resolveContextWindowMax,
   summarizeWorkLogDiffStats,
 } from "./agy-pool.mjs";
-import { DEFAULT_PROVIDER_ID, defaultProviderRegistry } from "./provider-adapter.mjs";
+import {
+  DEFAULT_PROVIDER_ID,
+  VALID_EFFORT_LEVELS,
+  defaultProviderRegistry,
+  expandHomePath,
+  normalizeProvidersConfig,
+  resolveBinaryPath,
+} from "./provider-adapter.mjs";
 import { PERMISSION_MODES, PermissionGuard, normalizePermissionMode } from "./permission-guard.mjs";
 import { CheckpointManager, buildCompactPrompt, buildForkChatData } from "./checkpoint-manager.mjs";
 import { parseJsonFromLlmText } from "./agent-runner.mjs";
@@ -22,10 +30,12 @@ import { WORKSPACE_NONE, invalidateDirCache, isExistingDir, isPathInsideFolder, 
 import { computeMemberProgress, formatProgressInlineSummary, normalizePlanSteps } from "./member-progress.mjs";
 import {
   DEFAULT_VERIFY_MAX_ATTEMPTS,
+  automationCreationIntent,
   createVerificationState,
   inspectTurnCompletion,
   isNonRetryableError,
 } from "./turn-completion-guard.mjs";
+import { parseStrictIntervalMinutes } from "./automation-store.mjs";
 import {
   buildChatReferenceContext,
   formatChatLookupResultForPrompt,
@@ -301,7 +311,7 @@ const CHECKPOINT_PROGRESS_PERSIST_MS = 4000;
 const CHECKPOINT_WORKLOG_TAIL_LIMIT = 10;
 const VALID_CHECKPOINT_STATUSES = new Set(["live", "pending", "resuming", "paused", "failed"]);
 
-const VALID_EFFORTS = new Set(["", "low", "medium", "high", "xhigh", "max"]);
+const VALID_EFFORTS = new Set(["", ...VALID_EFFORT_LEVELS]);
 const VALID_MODES = new Set(["auto", "plan", "accept-edits"]);
 const PROTECTED_ENV_KEYS = new Set([
   "PATH",
@@ -354,8 +364,9 @@ function hasGitDirInAncestors(dirPath) {
   return false;
 }
 
-function normalizeUsageSnapshot(raw, fallbackModel = "") {
+function normalizeUsageSnapshot(raw, fallbackModel = "", fallbackContextWindowMax = 0) {
   if (!raw || typeof raw !== "object") return null;
+  const fallbackCtx = Math.max(0, Math.round(Number(fallbackContextWindowMax || 0)) || 0);
   const hasCanonical =
     raw.inputTokens !== undefined ||
     raw.outputTokens !== undefined ||
@@ -374,14 +385,24 @@ function normalizeUsageSnapshot(raw, fallbackModel = "") {
         durationMs: Math.max(0, Math.round(Number(raw.durationMs || 0)) || 0),
         model: String(raw.model || fallbackModel || "").trim(),
       }
-    : extractTurnUsage(raw, [], fallbackModel);
+    : extractTurnUsage(
+        raw,
+        [],
+        fallbackModel,
+        fallbackCtx > 0 ? { contextWindowMax: fallbackCtx } : null,
+      );
   if (!base) return null;
   const totalTokens =
     base.totalTokens > 0
       ? base.totalTokens
       : base.inputTokens + base.outputTokens + base.thinkingTokens;
   const contextTokens = base.contextTokens > 0 ? base.contextTokens : base.inputTokens || totalTokens;
-  const contextWindowMax = base.contextWindowMax > 0 ? base.contextWindowMax : resolveContextWindowMax(base.model || fallbackModel);
+  const contextWindowMax =
+    base.contextWindowMax > 0
+      ? base.contextWindowMax
+      : fallbackCtx > 0
+        ? fallbackCtx
+        : resolveContextWindowMax(base.model || fallbackModel);
   const rawPct =
     raw.contextUsagePct !== undefined && Number.isFinite(Number(raw.contextUsagePct))
       ? Number(raw.contextUsagePct)
@@ -403,9 +424,10 @@ function normalizeUsageSnapshot(raw, fallbackModel = "") {
   };
 }
 
-function accumulateMemberUsage(prev, turnUsage) {
+function accumulateMemberUsage(prev, turnUsage, fallbackContextWindowMax = 0) {
   if (!turnUsage) return prev || null;
   const p = prev && typeof prev === "object" ? prev : null;
+  const fallbackCtx = Math.max(0, Math.round(Number(fallbackContextWindowMax || 0)) || 0);
   const inputTokens = (Number(p?.inputTokens) || 0) + (Number(turnUsage.inputTokens) || 0);
   const outputTokens = (Number(p?.outputTokens) || 0) + (Number(turnUsage.outputTokens) || 0);
   const cachedTokens = (Number(p?.cachedTokens) || 0) + (Number(turnUsage.cachedTokens) || 0);
@@ -418,7 +440,8 @@ function accumulateMemberUsage(prev, turnUsage) {
   const contextWindowMax =
     turnUsage.contextWindowMax > 0
       ? turnUsage.contextWindowMax
-      : Number(p?.contextWindowMax || 0) || resolveContextWindowMax(model);
+      : Number(p?.contextWindowMax || 0) ||
+        (fallbackCtx > 0 ? fallbackCtx : resolveContextWindowMax(model));
   const rawPct = contextWindowMax > 0 ? (contextTokens / contextWindowMax) * 100 : 0;
   const contextUsagePct = Math.min(100, Math.max(0, Math.round(rawPct * 10) / 10));
   return {
@@ -599,6 +622,30 @@ function buildWorkLogSummaryForCheckpoint(workLog = []) {
     lines.push(line);
   }
   return lines.join("\n").slice(0, 1200);
+}
+
+const CORRUPTED_RESUME_ERROR_RE =
+  /(?:conversation|session|thread)\s*(?:id\s*)?(?:not\s+found|does\s+not\s+exist|missing|expired|invalid|corrupt(?:ed)?|unknown|gone|deleted)|(?:invalid|unknown|corrupt(?:ed)?|expired|missing|stale)\s+(?:conversation|session|thread)|failed\s+to\s+resume|cannot\s+resume|unable\s+to\s+resume|resume\s+failed|no\s+such\s+(?:conversation|session|thread)/i;
+
+const TRANSIENT_UPSTREAM_ERROR_RE =
+  /(?:(?:http|status|code|error)\s*[:=\s(]*|\()\b(?:429|502|503|504)\b|\b(?:429|502|503|504)\s*(?:[:)\]]|too\s+many|bad\s+gateway|service\s+(?:temporarily\s+)?unavailable|gateway\s+timeout)|service\s+temporarily\s+unavailable|temporarily\s+unavailable|stream\s+disconnected|rate\s*limit(?:ed)?|too\s+many\s+requests|overloaded|bad\s+gateway|gateway\s+timeout|econnreset|etimedout|econnrefused|epipe|enetunreach|ehostunreach|socket\s+hang\s+up|network\s+error|you\s+can\s+retry/i;
+
+export function isTransientUpstreamError(error) {
+  if (!error) return false;
+  const msg = String(error.message || error);
+  if (CORRUPTED_RESUME_ERROR_RE.test(msg)) return false;
+  if (error.timedOut) return true;
+  return TRANSIENT_UPSTREAM_ERROR_RE.test(msg);
+}
+
+function isRetryableFailedMemberMessage(msg) {
+  if (!msg || typeof msg !== "object") return false;
+  if (msg.kind !== "member" || msg.level !== "error") return false;
+  const sub = String(msg.subtitle || "").trim();
+  if (sub === "执行失败") return true;
+  if (msg.meta?.retry && typeof msg.meta.retry === "object") return true;
+  if (msg.meta?.verification?.status === "failed") return true;
+  return !sub;
 }
 
 function serializeQueuedJobForCheckpoint(job) {
@@ -1331,6 +1378,33 @@ export function extractGroupActionsFromText(text) {
   return { cleanText, actions, parseErrors, hadActionFence };
 }
 
+const AUTOMATION_ACTION_PROMPT = [
+  '- 仅当主人在本对话中明确要求创建定时任务时，在回复末尾的 ```group-actions JSON 数组中提交 {"type":"create_automation","name":"任务名称","prompt":"到时要执行的具体指令","scheduleType":"once","runAt":"带时区的 ISO 时间或毫秒时间戳"}，保存到 App「定时任务」。',
+  '  * 指定日期、有限次数的计划按每个执行时间分别创建一次性任务（once）。长期周期任务用 "scheduleType":"cron" 和五字段 cronExpr（本机时间），或 "scheduleType":"interval" 和正整数 intervalMinutes。时间不明确时先询问。',
+  "  * runAt 必须晚于当前时间。默认沿用来源对话的工作区、工作目录与权限，可选 workspaceId、cwd、permissionMode、model、effort。enabled、isolateWorktree、notifyMacOs 只能填布尔值。只读或规划模式禁止创建。",
+  "  * 讨论、排查、引用历史或执行已有任务时禁止自行创建。严禁用会话计时器、sleep 或后台脚本代替。仅创建任务时可省略正文。以 App 落盘后的回执（任务 ID 和时间）为准，收到回执前禁止宣称创建成功，失败时说明原因，勿重复提交已成功的任务。",
+].join("\n");
+
+function parseAutomationRunAt(value) {
+  let runAt = typeof value === "string" ? value.trim() : value;
+  if (typeof runAt === "string") {
+    if (/^\d+$/.test(runAt)) {
+      runAt = Number(runAt);
+    } else {
+      const iso = /^(\d{4}-\d{2}-\d{2})T(?:[01]\d|2[0-3]):\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$/i.exec(runAt);
+      runAt = Date.parse(runAt);
+      // Date.parse normalizes invalid calendar days such as February 30.
+      if (!iso || !Number.isFinite(runAt) || new Date(iso[1]).toISOString().slice(0, 10) !== iso[1]) {
+        throw new Error("单次任务 runAt 须为有效的带时区 ISO 时间或毫秒时间戳");
+      }
+    }
+  }
+  if (!Number.isInteger(runAt) || !Number.isFinite(new Date(runAt).getTime()) || runAt <= Date.now()) {
+    throw new Error("单次任务 runAt 须为未来的有效时间，请使用毫秒时间戳或带时区的 ISO 时间");
+  }
+  return runAt;
+}
+
 export function buildRoleSystemPrompt(
   chat,
   member,
@@ -1448,6 +1522,7 @@ export function buildRoleSystemPrompt(
     "- 保存高价值可复用长期经验（当主人要求记住某流程/规范，或总结出稳定 SOP/避坑教训时）：{\"type\":\"save_memory\",\"kind\":\"workflow|pitfall|preference|repo_knowledge\",\"scope\":\"global|repo\",\"repoKey\":\"可选仓库名\",\"roles\":[\"all\"],\"title\":\"标题\",\"summary\":\"一句话摘要\",\"trigger\":\"适用场景\",\"content\":\"详细步骤或要点\",\"antiPatterns\":[\"可选避坑禁区\"],\"tags\":[\"标签\"]}",
     "- 纠偏过时记忆（执行中发现已注入的某条记忆过时或与最新代码冲突时）：{\"type\":\"flag_memory\",\"memoryId\":\"<mem_xxx>\",\"reason\":\"说明为何过时及新事实\"}",
     "- 向用户发起结构化询问（仅在真正需要用户做方案决策、偏好确认或补充关键外部信息时克制使用，可自行判断的常规工程细节严禁频繁弹窗打扰；优先使用本协议而非原生 ask_question）：{\"type\":\"ask_user_question\",\"title\":\"可选标题\",\"context\":\"可选简短上下文\",\"questions\":[{\"header\":\"短标签\",\"question\":\"问题正文\",\"multiSelect\":false,\"allowOther\":true,\"options\":[{\"label\":\"(Recommended) 推荐方案\",\"description\":\"简短说明\",\"recommended\":true},{\"label\":\"备选方案\"}]}]}",
+    AUTOMATION_ACTION_PROMPT,
     ...pluginHints,
   ];
 
@@ -1762,12 +1837,14 @@ export class CollabChatManager {
       previewRepoCommands: {},
     };
     this._memoryConfig = normalizeMemoryConfig(options.memoryConfig || {});
+    this._providersConfig = options.providersConfig || null;
     this.applyConfig(
       options.config || {},
       options.agentConfig || {},
       options.mrReviewConfig || {},
       options.previewConfig || options.config?.preview || null,
       options.memoryConfig || null,
+      options.providersConfig || null,
     );
 
     this.pluginHost = options.pluginHost || null;
@@ -1781,6 +1858,7 @@ export class CollabChatManager {
       memoryStore: options.memoryStore || null,
       memoryDistiller: options.memoryDistiller || null,
       workspaceStore: options.workspaceStore || null,
+      automationStore: options.automationStore || null,
       permissionGuard: options.permissionGuard || null,
       checkpointManager: options.checkpointManager || null,
       providerRegistry: options.providerRegistry || null,
@@ -1931,6 +2009,7 @@ export class CollabChatManager {
     }
     if (this.deps.mrGateway) {
       this.deps.mrGateway.setBindingsProvider?.(() => this.getAllMrBindings());
+      this.deps.mrGateway.setChatMatcher?.((input) => Boolean(this.findMatchingMrChat(input)));
       if (this._offGateway) this._offGateway();
       this._offGateway =
         typeof this.deps.mrGateway.onEvent === "function"
@@ -1941,9 +2020,12 @@ export class CollabChatManager {
     }
   }
 
-  applyConfig(collabCfg = {}, agentCfg = {}, mrCfg = {}, previewCfg = null, memoryCfg = null) {
+  applyConfig(collabCfg = {}, agentCfg = {}, mrCfg = {}, previewCfg = null, memoryCfg = null, providersCfg = null) {
     if (memoryCfg && typeof memoryCfg === "object") {
       this._memoryConfig = normalizeMemoryConfig(memoryCfg);
+    }
+    if (providersCfg !== null && providersCfg !== undefined && typeof providersCfg === "object") {
+      this._providersConfig = providersCfg;
     }
     const pv =
       previewCfg && typeof previewCfg === "object"
@@ -2094,20 +2176,103 @@ export class CollabChatManager {
     });
   }
 
-  getEffectiveModel(member, chat = null) {
-    if (member?.model) return String(member.model).trim();
-    const provider = normalizeProviderId(member?.provider);
-    if (provider !== DEFAULT_PROVIDER_ID) {
+  _getProvidersConfig() {
+    const raw = this.deps?.getRawConfig?.()?.providers ?? this._providersConfig ?? null;
+    return normalizeProvidersConfig(raw);
+  }
+
+  _resolveProviderRuntimeOverrides(providerId) {
+    const pid = normalizeProviderId(providerId);
+    const pCfg = this._getProvidersConfig();
+    const item = pCfg.items?.[pid] || {};
+    const rawBin = String(item.binPath || "").trim();
+    const rawCodexHome = pid === "codex" ? String(item.codexHome || "").trim() : "";
+    return {
+      enabled: pid === DEFAULT_PROVIDER_ID ? true : item.enabled === true,
+      bin: rawBin ? expandHomePath(rawBin) : "",
+      codexHome: rawCodexHome ? expandHomePath(rawCodexHome) : "",
+      defaultModel: String(item.defaultModel || "").trim(),
+      defaultEffort: normalizeEffort(item.defaultEffort || ""),
+    };
+  }
+
+  _resolveDefaultChatProvider() {
+    const pCfg = this._getProvidersConfig();
+    const candidate = normalizeProviderId(pCfg.defaultProvider);
+    if (candidate === DEFAULT_PROVIDER_ID) return DEFAULT_PROVIDER_ID;
+    const item = pCfg.items?.[candidate];
+    if (!item || item.enabled !== true) return DEFAULT_PROVIDER_ID;
+    const adapter = this.providerRegistry?.get?.(candidate);
+    if (!adapter) return DEFAULT_PROVIDER_ID;
+    if (adapter._isBuiltIn) {
+      const binTarget = String(item.binPath || adapter.binary || candidate).trim();
+      if (!resolveBinaryPath(binTarget)) return DEFAULT_PROVIDER_ID;
+    }
+    return candidate;
+  }
+
+  _resolveProviderDefaultModel(providerId) {
+    const pid = normalizeProviderId(providerId);
+    const overrides = this._resolveProviderRuntimeOverrides(pid);
+    if (overrides.defaultModel) return overrides.defaultModel;
+    const discoverOpts = overrides.codexHome ? { codexHome: overrides.codexHome } : {};
+    if (typeof this.providerRegistry?.resolveDefaultModel === "function") {
+      const resolved = String(this.providerRegistry.resolveDefaultModel(pid, discoverOpts) || "").trim();
+      if (resolved) return resolved;
+    }
+    const adapter = this.providerRegistry?.get?.(pid);
+    return String(adapter?.defaultModel || "").trim();
+  }
+
+  _resolveProviderDefaultEffort(providerId) {
+    const pid = normalizeProviderId(providerId);
+    const overrides = this._resolveProviderRuntimeOverrides(pid);
+    if (overrides.defaultEffort) return overrides.defaultEffort;
+    const discoverOpts = overrides.codexHome ? { codexHome: overrides.codexHome } : {};
+    if (typeof this.providerRegistry?.resolveDefaultEffort === "function") {
+      return normalizeEffort(this.providerRegistry.resolveDefaultEffort(pid, discoverOpts));
+    }
+    const adapter = this.providerRegistry?.get?.(pid);
+    return normalizeEffort(adapter?.defaultEffort || "");
+  }
+
+  _resolveMemberContextWindowMax(member, chat = null, modelName = "") {
+    const provider = normalizeProviderId(member?.provider || chat?.provider);
+    const model = String(modelName || this._resolveMemberModel(member, chat) || "").trim();
+    const overrides = this._resolveProviderRuntimeOverrides(provider);
+    const discoverOpts = overrides.codexHome ? { codexHome: overrides.codexHome } : {};
+    if (typeof this.providerRegistry?.resolveModelContextWindow === "function") {
+      const fromRegistry = Number(this.providerRegistry.resolveModelContextWindow(provider, model, discoverOpts) || 0);
+      if (Number.isFinite(fromRegistry) && fromRegistry > 0) return Math.round(fromRegistry);
+    } else {
       const adapter = this.providerRegistry?.get?.(provider);
-      if (adapter?.defaultModel) return String(adapter.defaultModel).trim();
+      const matched = Array.isArray(adapter?.models)
+        ? adapter.models.find((m) => m && (m.id === model || m.baseId === model))
+        : null;
+      if (matched?.contextWindowMax > 0) return Math.round(Number(matched.contextWindowMax));
+      if (adapter?.configContextWindow > 0) return Math.round(Number(adapter.configContextWindow));
+    }
+    return resolveContextWindowMax(model);
+  }
+
+  _resolveMemberModel(member, chat = null) {
+    if (member?.model) return String(member.model).trim();
+    const provider = normalizeProviderId(member?.provider || chat?.provider);
+    if (provider !== DEFAULT_PROVIDER_ID) {
+      const resolved = this._resolveProviderDefaultModel(provider);
+      if (resolved) return resolved;
     }
     const ws = chat ? this._resolveChatWorkspace(chat) : null;
     if (ws?.defaultModel) return String(ws.defaultModel).trim();
-    const defaultProviderModel = String(this.providerRegistry?.get?.(DEFAULT_PROVIDER_ID)?.defaultModel || "").trim();
+    const defaultProviderModel = this._resolveProviderDefaultModel(DEFAULT_PROVIDER_ID);
     if (member?.role === "moderator") {
       return this._config.moderatorModel || this._config.fallbackModel || defaultProviderModel;
     }
     return this._config.roleModel || this._config.mrDevModel || this._config.fallbackModel || defaultProviderModel;
+  }
+
+  getEffectiveModel(member, chat = null) {
+    return this._resolveMemberModel(member, chat);
   }
 
   _getEffectivePermissionMode(chat, member = null) {
@@ -3449,6 +3614,7 @@ export class CollabChatManager {
       } = chat;
       return {
         ...publicMeta,
+        provider: normalizeProviderId(chat.provider),
         _summary: true,
         archived: chat.status === "archived",
         pinned,
@@ -3485,6 +3651,7 @@ export class CollabChatManager {
     const { checkpoint: _internalCheckpoint, ...publicChat } = chat;
     return {
       ...publicChat,
+      provider: normalizeProviderId(chat.provider),
       pinned,
       pinnedAt,
       timeline: stripTimelineFullOutputForApi(rawTimeline),
@@ -3770,9 +3937,18 @@ export class CollabChatManager {
       resolvedDefaultCwd = resolvedWs.folders[0];
     }
 
-    const effectiveModModel = String(moderatorModel || model || resolvedWs?.defaultModel || "").trim();
-    const effectiveModEffort = String(moderatorEffort || effort || resolvedWs?.defaultEffort || "").trim();
-    const effectiveModProvider = normalizeProviderId(moderatorProvider || provider);
+    const explicitChatProvider = String(provider || "").trim();
+    const effectiveChatProvider = explicitChatProvider
+      ? normalizeProviderId(explicitChatProvider)
+      : this._resolveDefaultChatProvider();
+    const effectiveModProvider = normalizeProviderId(moderatorProvider || effectiveChatProvider);
+    const inheritWsDefaults = effectiveModProvider === DEFAULT_PROVIDER_ID;
+    const effectiveModModel = String(
+      moderatorModel || model || (inheritWsDefaults ? resolvedWs?.defaultModel : "") || "",
+    ).trim();
+    const effectiveModEffort = String(
+      moderatorEffort || effort || (inheritWsDefaults ? resolvedWs?.defaultEffort : "") || "",
+    ).trim();
     const effectivePermissionMode = normalizePermissionMode(
       permissionMode || resolvedWs?.defaultPermissionMode || "full_auto",
       "full_auto",
@@ -3809,6 +3985,7 @@ export class CollabChatManager {
       pinnedAt: 0,
       workspaceId: resolvedWorkspaceId,
       defaultCwd: resolvedDefaultCwd,
+      provider: effectiveChatProvider,
       permissionMode: effectivePermissionMode,
       previewDomain: resolvedDomain,
       worktree: null,
@@ -3837,8 +4014,11 @@ export class CollabChatManager {
     // Optional initial roles (e.g., ["dev", "qa"] or structured objects)
     const invitedAsync = [];
     for (const rawRole of Array.isArray(initialRoles) ? initialRoles : []) {
-      const spec = typeof rawRole === "string" ? { role: rawRole } : rawRole;
+      const spec = typeof rawRole === "string" ? { role: rawRole } : { ...rawRole };
       if (!spec?.role || spec.role === "moderator") continue;
+      if (!spec.provider && effectiveChatProvider !== DEFAULT_PROVIDER_ID) {
+        spec.provider = effectiveChatProvider;
+      }
       if (spec.role === "mr_review") {
         invitedAsync.push(this.inviteMember(chat.id, spec, { silent: true }).catch(() => {}));
       } else {
@@ -4263,6 +4443,8 @@ export class CollabChatManager {
     });
     const lastMsg = chat.timeline[chat.timeline.length - 1];
     const ws = this._resolveChatWorkspace(chat);
+    const memberProvider = normalizeProviderId(spec.provider || chat?.provider);
+    const inheritWsDefaults = memberProvider === DEFAULT_PROVIDER_ID;
     const member = {
       id: this._nextId("mem"),
       role,
@@ -4270,9 +4452,9 @@ export class CollabChatManager {
       roleTag: String(spec.roleTag || (role === "custom" ? label : tpl.roleTag)),
       builtin: false,
       engine: "agy",
-      provider: normalizeProviderId(spec.provider),
-      model: String(spec.model || ws?.defaultModel || "").trim(),
-      effort: normalizeEffort(spec.effort || ws?.defaultEffort || ""),
+      provider: memberProvider,
+      model: String(spec.model || (inheritWsDefaults ? ws?.defaultModel : "") || "").trim(),
+      effort: normalizeEffort(spec.effort || (inheritWsDefaults ? ws?.defaultEffort : "") || ""),
       mode: normalizeMode(spec.mode),
       ...(spec.permissionMode ? { permissionMode: normalizePermissionMode(spec.permissionMode, "full_auto") } : {}),
       cwd,
@@ -4337,14 +4519,20 @@ export class CollabChatManager {
     return { allowed: true, code: "", reason: "" };
   }
 
-  _findReusableIdleMember(chat, { role, label = "", specialty = "", cwd = "", excludeIds = null } = {}) {
+  _findReusableIdleMember(chat, { role, label = "", specialty = "", cwd = "", provider = "", excludeIds = null } = {}) {
     const excluded = excludeIds instanceof Set ? excludeIds : new Set();
     const cleanLabel = sanitizeMemberLabel(label).toLowerCase();
     const cleanSpec = normalizeSpecialty(specialty).toLowerCase();
     const cleanCwd = String(cwd || "").trim();
+    const cleanProvider = String(provider || "").trim().toLowerCase();
 
     const candidates = (chat.members || []).filter(
-      (m) => m.role === role && m.engine === "agy" && !excluded.has(m.id) && this._isMemberIdle(chat.id, m.id),
+      (m) =>
+        m.role === role &&
+        m.engine === "agy" &&
+        !excluded.has(m.id) &&
+        (!cleanProvider || normalizeProviderId(m.provider) === cleanProvider) &&
+        this._isMemberIdle(chat.id, m.id),
     );
     if (candidates.length === 0) return null;
 
@@ -4414,6 +4602,7 @@ export class CollabChatManager {
         label: spec.label || spec.name || "",
         specialty,
         cwd: spec.cwd || "",
+        provider: spec.provider || "",
       });
       if (reusable) {
         if (specialty) reusable.specialty = specialty;
@@ -4630,7 +4819,7 @@ export class CollabChatManager {
       pairedDev = chat.members.find((m) => m.id === mrSpec.pairedDevMemberId && m.role === "dev") || null;
     }
     if (!pairedDev) {
-      pairedDev = chat.members.find((m) => m.role === "dev") || null;
+      pairedDev = this._selectPreferredDevForMr(chat, { parsed, repoName, sourceBranch });
     }
     if (!pairedDev && mrSpec.ensureDev !== false) {
       const resolvedRepoPath =
@@ -4732,7 +4921,9 @@ export class CollabChatManager {
     }
 
     // Async bootstrap: optional initial review request + live checkpoint & AI comment check
-    void this._bootstrapMrMember(chat.id, member.id).catch((err) => {
+    void this._bootstrapMrMember(chat.id, member.id, {
+      skipInitialHygiene: Boolean(mrSpec.skipInitialHygiene),
+    }).catch((err) => {
       this.logger.warn?.(`[collab] MR bootstrap error (${chat.id}/${member.id}): ${err.message}`);
     });
 
@@ -4942,7 +5133,7 @@ export class CollabChatManager {
     return { chat: this._formatChatForApi(chat), member: this._formatMemberForApi(chat, member), existed: false };
   }
 
-  async _bootstrapMrMember(chatId, memberId) {
+  async _bootstrapMrMember(chatId, memberId, { skipInitialHygiene = false } = {}) {
     const mrGateway = this.deps.mrGateway;
     if (!mrGateway) return;
     const chat = this._getRawChat(chatId);
@@ -4973,16 +5164,18 @@ export class CollabChatManager {
         .sort()
         .join(",");
       mr.lastNotifiedPendingAiSig = sig;
-      const preview = pendingAi
-        .slice(0, 6)
-        .map((c, i) => `${i + 1}. [noteId=${c.noteId}] ${c.filePath ? `(${c.filePath}) ` : ""}${c.body.replace(/\s+/g, " ").slice(0, 140)}`)
-        .join("\n");
-      await this._forwardMrFeedbackToDev(chat, member, {
-        source: "initial_hygiene",
-        reviewerName: "CR 助手",
-        feedbackText: `检测到 ${pendingAi.length} 条待确认 (status=3) 的 CR 助手评论，请先做卫生分诊（纯风格直接 MARK_IGNORED，真实逻辑缺陷修复后 MARK_RESOLVED）：\n${preview}`,
-        skipRoundIncrement: true,
-      });
+      if (!skipInitialHygiene) {
+        const preview = pendingAi
+          .slice(0, 6)
+          .map((c, i) => `${i + 1}. [noteId=${c.noteId}] ${c.filePath ? `(${c.filePath}) ` : ""}${c.body.replace(/\s+/g, " ").slice(0, 140)}`)
+          .join("\n");
+        await this._forwardMrFeedbackToDev(chat, member, {
+          source: "initial_hygiene",
+          reviewerName: "CR 助手",
+          feedbackText: `检测到 ${pendingAi.length} 条待确认 (status=3) 的 CR 助手评论，请先做卫生分诊（纯风格直接 MARK_IGNORED，真实逻辑缺陷修复后 MARK_RESOLVED）：\n${preview}`,
+          skipRoundIncrement: true,
+        });
+      }
     }
 
     // 3. Only send initial review ping if explicitly requested
@@ -5033,11 +5226,29 @@ export class CollabChatManager {
         if (!rawPm) delete member.permissionMode;
         else if (PERMISSION_MODES.includes(rawPm)) member.permissionMode = rawPm;
       }
-      if ("model" in patch) member.model = String(patch.model || "").trim();
+      const nextProvider = normalizeProviderId(member.provider);
+      const providerChanged = nextProvider !== prevProvider;
+
+      if ("model" in patch) {
+        const nextModel = String(patch.model || "").trim();
+        if (nextModel) {
+          member.model = nextModel;
+        } else if (providerChanged) {
+          member.model = this._resolveProviderDefaultModel(nextProvider);
+        } else {
+          member.model = "";
+        }
+      } else if (providerChanged) {
+        member.model = this._resolveProviderDefaultModel(nextProvider);
+      }
+
       if ("effort" in patch) {
         const eff = String(patch.effort || "").trim().toLowerCase();
         member.effort = VALID_EFFORTS.has(eff) ? eff : "";
+      } else if (providerChanged) {
+        member.effort = this._resolveProviderDefaultEffort(nextProvider);
       }
+
       if ("mode" in patch) {
         const md = String(patch.mode || "auto").trim().toLowerCase();
         member.mode = VALID_MODES.has(md) ? md : "auto";
@@ -5045,7 +5256,6 @@ export class CollabChatManager {
       if ("cwd" in patch) member.cwd = String(patch.cwd || "").trim();
       if ("systemPrompt" in patch) member.systemPrompt = String(patch.systemPrompt || "").trim();
 
-      const providerChanged = normalizeProviderId(member.provider) !== prevProvider;
       const changed =
         providerChanged ||
         (member.model || "") !== prevModel ||
@@ -5603,6 +5813,11 @@ export class CollabChatManager {
       kind: "system",
       sender: { memberId: "system", role: "system", label: "系统", roleTag: "" },
       text: `已重置「${member.label}」的 Antigravity 会话上下文（保留群聊记录）`,
+      meta: {
+        eventType: "member_context_reset",
+        memberId: member.id,
+        memberLabel: member.label,
+      },
     });
     return this._formatChatForApi(chat);
   }
@@ -6129,6 +6344,323 @@ export class CollabChatManager {
     };
   }
 
+  _inferLegacyRetryContext(chat, member, failedMsg) {
+    const timeline = Array.isArray(chat?.timeline) ? chat.timeline : [];
+    const failedIdx = timeline.findIndex((item) => item && item.id === failedMsg?.id);
+    const searchEnd = failedIdx >= 0 ? failedIdx - 1 : timeline.length - 1;
+    const memberLabel = String(member?.label || "").trim();
+    const memberId = String(member?.id || "").trim();
+
+    for (let i = searchEnd; i >= Math.max(0, searchEnd - 40); i--) {
+      const ev = timeline[i];
+      if (!ev) continue;
+      if (ev.kind === "owner") {
+        const mentions = Array.isArray(ev.mentions) ? ev.mentions : [];
+        const mentionsMember =
+          mentions.some((m) => m && (m.memberId === memberId || (memberLabel && m.label === memberLabel))) ||
+          (memberLabel && String(ev.text || "").includes(`@${memberLabel}`));
+        if (mentionsMember || (member?.role === "moderator" && mentions.length === 0)) {
+          const text = String(ev.text || "").trim().slice(0, 4000);
+          if (text) return { triggerText: text, senderLabel: "我", ownerEntryId: String(ev.id || "") };
+        }
+      } else if (ev.kind === "member" && Array.isArray(ev.actions) && ev.actions.length > 0) {
+        for (const act of ev.actions) {
+          if (!act || act.ok === false) continue;
+          const actLabel = String(act.label || "").trim();
+          const actSummary = String(act.summary || "").trim();
+          if (
+            (act.type === "handoff" || act.type === "invite_role" || act.type === "allocate_roles") &&
+            ((memberLabel && (actLabel.includes(memberLabel) || actSummary.includes(memberLabel))) ||
+              (memberId && act.memberId === memberId))
+          ) {
+            const text = String(member?.currentTask || actSummary || ev.text || "").trim().slice(0, 4000);
+            if (text) {
+              return {
+                triggerText: text,
+                senderLabel: String(ev.sender?.label || "主管理").trim().slice(0, 80),
+                ownerEntryId: "",
+              };
+            }
+          }
+        }
+      }
+    }
+
+    const fallbackTask = String(member?.currentTask || "").trim().slice(0, 4000);
+    return {
+      triggerText: fallbackTask,
+      senderLabel: member?.role === "moderator" ? "我" : "主管理",
+      ownerEntryId: "",
+    };
+  }
+
+  _reattachBatchTaskForRetry(chat, member, failedMsg = null, retryMeta = null) {
+    const empty = { batchId: null, batchTaskId: "", batchTaskSummary: "" };
+    if (!chat || !member) return empty;
+
+    const findRunningBatchById = (bid) => {
+      if (!bid) return null;
+      const entry = this._activeBatches.get(bid);
+      if (entry && entry.chatId === chat.id && entry.batch?.id === bid && entry.batch?.status === "running") {
+        return entry.batch;
+      }
+      if (chat.activeDispatch?.id === bid && chat.activeDispatch.status === "running") {
+        this._activeBatches.set(bid, { chatId: chat.id, batch: chat.activeDispatch });
+        return chat.activeDispatch;
+      }
+      return null;
+    };
+
+    let targetBatch = null;
+    let targetTask = null;
+
+    if (retryMeta && typeof retryMeta === "object") {
+      // Modern failed message carries explicit batch ownership metadata:
+      // strictly match its exact batchId + batchTaskId and NEVER fall back to another running batch.
+      const metaBatchId = String(retryMeta.batchId || "").trim();
+      const metaTaskId = String(retryMeta.batchTaskId || "").trim();
+      if (!metaBatchId || !metaTaskId) return empty;
+      const b = findRunningBatchById(metaBatchId);
+      const t = b?.tasks?.find((x) => x && x.taskId === metaTaskId && x.memberId === member.id);
+      if (!b || !t || t.status !== "error") return empty;
+      targetBatch = b;
+      targetTask = t;
+    } else {
+      // Backwards-compatible fallback ONLY for historical failed messages without meta.retry.
+      // Enforce temporal causality and ensure no newer failed message for this member supersedes failedMsg.
+      const timeline = Array.isArray(chat.timeline) ? chat.timeline : [];
+      const failedIdx = failedMsg?.id ? timeline.findIndex((ev) => ev && ev.id === failedMsg.id) : -1;
+      if (failedIdx >= 0) {
+        const hasNewerMemberFailure = timeline
+          .slice(failedIdx + 1)
+          .some((ev) => isRetryableFailedMemberMessage(ev) && ev.sender?.memberId === member.id);
+        if (hasNewerMemberFailure) return empty;
+      }
+      const failedTs = Number(failedMsg?.ts || 0);
+      const runningBatches = this._getRunningBatchesForChat(chat);
+      for (let i = runningBatches.length - 1; i >= 0; i--) {
+        const b = runningBatches[i];
+        const t = (b.tasks || []).find((x) => {
+          if (!x || x.memberId !== member.id || x.status !== "error") return false;
+          const lowerBoundTs = Number(x.startedAt || b.createdAt || 0);
+          if (failedTs > 0 && lowerBoundTs > 0 && failedTs < lowerBoundTs) return false;
+          const finishedTs = Number(x.finishedAt || 0);
+          if (failedTs > 0 && finishedTs > 0 && Math.abs(finishedTs - failedTs) > 5000) return false;
+          return true;
+        });
+        if (t) {
+          if (!this._activeBatches.has(b.id)) {
+            this._activeBatches.set(b.id, { chatId: chat.id, batch: b });
+          }
+          targetBatch = b;
+          targetTask = t;
+          break;
+        }
+      }
+    }
+
+    if (!targetBatch || !targetTask) return empty;
+
+    targetTask.status = "running";
+    targetTask.finishedAt = 0;
+    targetTask.resultSnippet = "";
+    if (chat.checkpoint) {
+      this._syncCheckpointActiveBatch(chat, chat.checkpoint);
+    }
+    return {
+      batchId: targetBatch.id,
+      batchTaskId: targetTask.taskId,
+      batchTaskSummary: normalizeCurrentTask(retryMeta?.batchTaskSummary || targetTask.taskSummary || member.currentTask),
+    };
+  }
+
+  _buildRetryFailedMessagePrompt(
+    chat,
+    member,
+    failedMsg,
+    { triggerText = "", senderLabel = "我", conversationId = "", planSteps = [], workLogSummary = "" } = {},
+  ) {
+    const failureReason = String(failedMsg?.text || "上次执行异常中断").replace(/\s+/g, " ").trim().slice(0, 400);
+    const cleanOrigTask = String(triggerText || "").trim().slice(0, 4000);
+    const normPlanSteps = normalizePlanSteps(planSteps);
+    const cleanWorkLogSummary = String(workLogSummary || "").trim();
+
+    const lines = [
+      "【手动重试 · 从上次执行失败处继续】",
+      `- 上次失败原因：${failureReason}`,
+      conversationId
+        ? `- 会话续跑模式：已复用原会话（${conversationId.slice(0, 12)}）继续上下文`
+        : "- 会话续跑模式：原失败轮次未保留可复用会话 ID，已基于原任务与进展摘要继续执行",
+    ];
+
+    if (cleanOrigTask) {
+      lines.push("", `【原任务（来自「${senderLabel || "我"}」）】`, cleanOrigTask);
+    }
+
+    const progressLines = [];
+    if (normPlanSteps.length > 0) {
+      progressLines.push(
+        "- 失败前步骤清单：",
+        ...normPlanSteps.map((s, idx) => `  ${idx + 1}. [${s.status}] ${s.title}`),
+      );
+    }
+    if (cleanWorkLogSummary) {
+      progressLines.push("- 失败前最近执行的工具/步骤摘要：", cleanWorkLogSummary);
+    }
+    if (progressLines.length > 0) {
+      lines.push("", "【失败前已有进展】", ...progressLines);
+    }
+
+    lines.push(
+      "",
+      "请直接基于已有上下文与上述进展继续完成剩余工作，不要重头重复已经完成的步骤；若不确定中断前最后一步是否已生效，请先做轻量只读核查后再推进直至完整交付。",
+    );
+
+    return lines.join("\n");
+  }
+
+  async retryFailedMessage(chatId, msgId) {
+    const cleanChatId = String(chatId || "").trim();
+    const cleanMsgId = String(msgId || "").trim();
+    const chat = this._getRawChat(cleanChatId);
+    if (!chat) {
+      const err = new Error(`协作对话不存在: ${cleanChatId}`);
+      err.statusCode = 404;
+      throw err;
+    }
+    if (chat.status === "archived") {
+      const err = new Error("已归档对话不支持重试消息");
+      err.statusCode = 400;
+      throw err;
+    }
+    if (!cleanMsgId) {
+      const err = new Error("缺少目标消息 ID");
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const msg = (chat.timeline || []).find((item) => item && item.id === cleanMsgId);
+    if (!msg) {
+      const err = new Error(`目标消息不存在: ${cleanMsgId}`);
+      err.statusCode = 404;
+      throw err;
+    }
+    if (!isRetryableFailedMemberMessage(msg)) {
+      const err = new Error("仅支持重试成员执行失败的消息");
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const senderMemberId = String(msg.sender?.memberId || "").trim();
+    const member = (chat.members || []).find((m) => m && m.id === senderMemberId) || null;
+    if (!member) {
+      const err = new Error(`目标成员「${msg.sender?.label || senderMemberId || "未知"}」已不在当前协作群中，无法重试`);
+      err.statusCode = 404;
+      throw err;
+    }
+    if (member.engine !== "agy") {
+      const err = new Error(`目标成员「${member.label}」不支持会话重试`);
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const key = this._runtimeKey(chat.id, member.id);
+    if (this._runtimes.get(key)?.busy && !this._draining.has(key)) {
+      this.sweepZombieBusyMembers();
+    }
+    const existingRt = this._runtimes.get(key);
+    if (existingRt?.busy || existingRt?.inTurn || this._draining.has(key)) {
+      const err = new Error(`「${member.label}」当前正在执行中，请等待本轮完成或先中止后再重试`);
+      err.statusCode = 409;
+      throw err;
+    }
+
+    const retryMeta = msg.meta?.retry && typeof msg.meta.retry === "object" ? msg.meta.retry : null;
+    // Never backfill/resurrect retryMeta.conversationId when member.conversationId was cleared
+    // (e.g. by forkChat, resetMemberContext, compactMemberContext, provider switch, or resume fallback).
+    // member.conversationId is the single source of truth for the member's currently valid conversation.
+    const targetConvId = String(member.conversationId || "").trim();
+
+    const prevSession = this._sessions.get(key);
+    if (prevSession && (!prevSession.alive || (targetConvId && prevSession.conversationId !== targetConvId))) {
+      this._sessions.delete(key);
+      try {
+        prevSession.close?.({ immediate: true });
+      } catch {
+        // Ignore close errors
+      }
+    }
+
+    const legacyCtx = !retryMeta?.triggerText ? this._inferLegacyRetryContext(chat, member, msg) : null;
+    const origTask = String(retryMeta?.triggerText || legacyCtx?.triggerText || "").trim().slice(0, 4000);
+    const senderLabel = String(retryMeta?.senderLabel || legacyCtx?.senderLabel || "我").trim().slice(0, 80);
+    const ownerEntryId = String(retryMeta?.ownerEntryId || legacyCtx?.ownerEntryId || "");
+    const workLogSummary = buildWorkLogSummaryForCheckpoint(msg.workLog);
+    const planSteps = normalizePlanSteps(retryMeta?.planSteps || []);
+    const batchInfo = this._reattachBatchTaskForRetry(chat, member, msg, retryMeta);
+
+    const retryPrompt = this._buildRetryFailedMessagePrompt(chat, member, msg, {
+      triggerText: origTask,
+      senderLabel,
+      conversationId: targetConvId,
+      planSteps,
+      workLogSummary,
+    });
+
+    this._appendTimeline(chat, {
+      kind: "system",
+      sender: { memberId: "system", role: "system", label: "重试执行", roleTag: "" },
+      text: targetConvId
+        ? `已手动重试「@${member.label}」的失败任务，正在复用原会话 ${targetConvId.slice(0, 8)} 继续执行...`
+        : `已手动重试「@${member.label}」的失败任务，正在基于上下文继续执行...`,
+      level: "info",
+      meta: {
+        eventType: "collab_message_retry",
+        sourceMsgId: msg.id,
+        memberId: member.id,
+        memberLabel: member.label,
+        reusedConversationId: Boolean(targetConvId),
+        ...(targetConvId ? { conversationId: targetConvId } : {}),
+        ...(batchInfo.batchId ? { batchId: batchInfo.batchId, batchTaskId: batchInfo.batchTaskId } : {}),
+      },
+    });
+
+    const turnPromise = this._enqueueMemberTurn(chat.id, member.id, {
+      triggerPrompt: retryPrompt,
+      originalTriggerPrompt: origTask || retryPrompt,
+      fromLabel: senderLabel || "我",
+      ownerEntryId,
+      replyToForAnswer: retryMeta?.replyToForAnswer || null,
+      interrupt: false,
+      clearQueue: false,
+      isAutoHandoff: Boolean(retryMeta?.isAutoHandoff),
+      isVerificationEscalation: Boolean(retryMeta?.isVerificationEscalation),
+      modeOverride: String(retryMeta?.modeOverride || ""),
+      mrContext: retryMeta?.mrContext || null,
+      batchId: batchInfo.batchId || null,
+      batchTaskId: batchInfo.batchTaskId || "",
+      batchTaskSummary: batchInfo.batchTaskSummary || "",
+      isRetryTurn: true,
+      retryWorkLogSummary: workLogSummary,
+    });
+    turnPromise.catch((err) => {
+      this.logger.warn?.(`[collab] retried turn failed for ${chat.id}/${member.id} (${msg.id}): ${err.message}`);
+    });
+
+    return {
+      ok: true,
+      retried: true,
+      msgId: msg.id,
+      memberId: member.id,
+      memberLabel: member.label,
+      conversationId: targetConvId,
+      reusedConversationId: Boolean(targetConvId),
+      batchReattached: Boolean(batchInfo.batchId),
+      chat: this._formatChatForApi(chat),
+      _turnPromise: turnPromise,
+    };
+  }
+
   // MARK: - Group Snapshot & Agy Member Execution
 
   _buildChatContextSnapshot(chat, currentMember, excludeMsgId = "") {
@@ -6624,7 +7156,7 @@ export class CollabChatManager {
       memberId: member.id,
       provider: normalizeProviderId(member.provider),
       permissionMode: effectivePermissionMode,
-      agyBin: this._config.agyBin,
+      agyBin: this._resolveProviderRuntimeOverrides(DEFAULT_PROVIDER_ID).bin || this._config.agyBin,
       args,
       cwd: effectiveCwd,
       env,
@@ -6665,6 +7197,8 @@ export class CollabChatManager {
       isRecoveryTurn = false,
       resumeAttempts = 0,
       recoveryItem = null,
+      isRetryTurn = false,
+      retryWorkLogSummary = "",
       deferDrain = false,
     } = {},
   ) {
@@ -6730,6 +7264,8 @@ export class CollabChatManager {
         isRecoveryTurn: Boolean(isRecoveryTurn),
         resumeAttempts: Math.max(0, Number(resumeAttempts || 0)),
         recoveryItem: recoveryItem || null,
+        isRetryTurn: Boolean(isRetryTurn),
+        retryWorkLogSummary: String(retryWorkLogSummary || "").slice(0, 1200),
         queuedAt: resolvedQueuedAt,
         snippet: cleanOriginalPrompt.replace(/\s+/g, " ").trim().slice(0, 300),
         resolve,
@@ -6776,6 +7312,9 @@ export class CollabChatManager {
           break;
         }
         const job = queue.shift();
+        const trigger = job.ownerEntryId && chat.timeline.findLast((entry) => entry.id === job.ownerEntryId);
+        const scheduled = chat.automationMeta && trigger === chat.timeline.find((entry) => entry.kind === "owner");
+        const ownerEntry = trigger?.kind === "owner" && !trigger.meta?.externalInbound && !scheduled ? trigger : null;
         const startedAt = Date.now();
         const maxVerifyAttempts = this._getVerifyMaxAttempts();
         let lastProgressEmit = 0;
@@ -6800,7 +7339,9 @@ export class CollabChatManager {
         rt.lastProgressAt = startedAt;
         rt.lastActivity = job.isRecoveryTurn
           ? `${member.label} 正在从断点恢复上下文并继续执行...`
-          : `${member.label} 正在思考与准备上下文...`;
+          : job.isRetryTurn
+            ? `${member.label} 正在继续原对话重试执行...`
+            : `${member.label} 正在思考与准备上下文...`;
         rt.liveWorkLog = [];
         rt.planSteps = [];
         rt.progress = null;
@@ -6892,6 +7433,7 @@ export class CollabChatManager {
             const isExternalProvider = memberProvider !== DEFAULT_PROVIDER_ID;
             const effectiveCwd = this.getEffectiveCwd(chat, member);
             const effectiveModel = this.getEffectiveModel(member, chat);
+            const memberContextWindowMax = this._resolveMemberContextWindowMax(member, chat, effectiveModel);
             const effectivePermissionMode = this._getEffectivePermissionMode(chat, member);
             const workspace = this._resolveChatWorkspace(chat);
 
@@ -7002,6 +7544,9 @@ export class CollabChatManager {
                   this.logger.warn?.(`[collab] memory retrieval failed for ${member.label}: ${memErr.message}`);
                 }
               }
+            } else if (!isExternalProvider && attemptedResumeId) {
+              // Resumed sessions can predate the App scheduling protocol.
+              promptParts.push(AUTOMATION_ACTION_PROMPT);
             }
             promptParts.push(`=== 当前协作群状态与增量消息 ===\n${snapshot}`);
             if (verifyAttempts > 0 && repairPrompt) {
@@ -7033,7 +7578,7 @@ export class CollabChatManager {
                 if (p.workLog.length > 0) lastCapturedWorkLog = [...p.workLog];
               }
               if (p?.usage && typeof p.usage === "object") {
-                const liveNorm = normalizeUsageSnapshot(p.usage, effectiveModel);
+                const liveNorm = normalizeUsageSnapshot(p.usage, effectiveModel, memberContextWindowMax);
                 if (liveNorm) {
                   rt.liveUsage = liveNorm;
                   member.lastUsage = liveNorm;
@@ -7096,6 +7641,11 @@ export class CollabChatManager {
               const abortCtrl = new AbortController();
               this._providerAborts.set(key, abortCtrl);
               try {
+                const providerRuntime = this._resolveProviderRuntimeOverrides(memberProvider);
+                const memberEnv = this._buildMemberEnv(chat, member);
+                if (memberProvider === "codex" && providerRuntime.codexHome) {
+                  memberEnv.CODEX_HOME = providerRuntime.codexHome;
+                }
                 const adapterRes = await this.providerRegistry.run({
                   provider: memberProvider,
                   prompt: fullPrompt,
@@ -7104,9 +7654,12 @@ export class CollabChatManager {
                   effort: member.effort || "",
                   permissionMode: effectivePermissionMode,
                   resumeId: String(member.conversationId || "").trim(),
-                  env: this._buildMemberEnv(chat, member),
+                  contextWindowMax: memberContextWindowMax,
+                  ...(providerRuntime.bin ? { bin: providerRuntime.bin } : {}),
+                  env: memberEnv,
                   signal: abortCtrl.signal,
                   timeoutMs: this._config.turnTimeoutMs,
+                  idleTimeoutMs: this._config.idleTimeoutMs,
                   onProgress: handleTurnProgress,
                 });
                 result = {
@@ -7167,13 +7720,13 @@ export class CollabChatManager {
             resumeFallbackPrompt = "";
 
             const turnUsage = result?.usage
-              ? normalizeUsageSnapshot(result.usage, effectiveModel)
+              ? normalizeUsageSnapshot(result.usage, effectiveModel, memberContextWindowMax)
               : rt.liveUsage
                 ? { ...rt.liveUsage }
                 : null;
             if (turnUsage) {
               member.lastUsage = turnUsage;
-              member.cumulativeUsage = accumulateMemberUsage(member.cumulativeUsage, turnUsage);
+              member.cumulativeUsage = accumulateMemberUsage(member.cumulativeUsage, turnUsage, memberContextWindowMax);
               rt.liveUsage = turnUsage;
             }
 
@@ -7257,6 +7810,7 @@ export class CollabChatManager {
             const busyBeforeActions = this._collectBusyOrQueuedMemberIds(chat);
             const preCheck = inspectTurnCompletion({
               member,
+              ownerText: ownerEntry?.text,
               turnResult: result,
               progress: preTerminalProgress,
               parsedActions: actions,
@@ -7317,7 +7871,16 @@ export class CollabChatManager {
             rt.progress = doneProgress;
             member.status = preCheck.ok ? "idle" : "error";
 
-            const replyText = cleanText || (actions.length > 0 ? `已执行 ${actions.length} 项协作动作。` : rawResponse);
+            const hasAutomation = actions.some((a) => String(a?.type || "").trim() === "create_automation");
+            let replyText = preCheck.missedAutomation
+              ? "定时任务未保存到 App。本轮回复缺少 create_automation 动作。"
+              : cleanText || (actions.length > 0 ? `已执行 ${actions.length} 项协作动作。` : rawResponse);
+            if (
+              !hasAutomation &&
+              turnWorkLog.some((w) => w.kind === "tool" && w.toolName === "schedule" && w.state === "done")
+            ) {
+              replyText += "\n\n本轮调用的会话计时器不会保存到 App 的「定时任务」。";
+            }
 
             // Record message BEFORE executing handoffs so target roles see this message in their delta.
             // Defer disk write until turn completion settles actions + checkpoint + resource sync (collapses 5-7 writes into 1).
@@ -7332,7 +7895,7 @@ export class CollabChatManager {
                   roleTag: member.roleTag,
                   ...(member.specialty ? { specialty: member.specialty } : {}),
                 },
-                text: replyText,
+                text: hasAutomation ? "正在向 App 提交定时任务。" : replyText,
                 actions: [],
                 workLog: turnWorkLog,
                 ...(turnUsage ? { usage: turnUsage } : {}),
@@ -7352,13 +7915,26 @@ export class CollabChatManager {
             member.lastSeenMsgId = msgEntry.id;
 
             const actionResults = [];
-            const turnCtx = { handoffTargets: new Set(), askedUserQuestion: false };
+            const turnCtx = {
+              handoffTargets: new Set(),
+              askedUserQuestion: false,
+              ownerEntry,
+              mode: job.modeOverride || member.mode,
+            };
             if (actions.length > 0) {
               for (const act of actions) {
                 const resAct = await this._executeGroupAction(chat, member, act, msgEntry, turnCtx);
+                if (resAct.deduplicated && actionResults.some((r) => r.taskId === resAct.taskId)) continue;
                 actionResults.push(resAct);
               }
               msgEntry.actions = actionResults;
+              if (hasAutomation) {
+                const tasks = actionResults.filter((r) => r.type === "create_automation");
+                const receipts = tasks.map((task) => `${task.label}：${task.summary}`);
+                // Model prose precedes the write and may claim success even for a failed task.
+                if (cleanText && tasks.every((task) => task.ok)) receipts.unshift(cleanText);
+                msgEntry.text = receipts.join("\n\n");
+              }
               this._emitChatUpdated(chat, { persist: false });
             }
 
@@ -7401,6 +7977,7 @@ export class CollabChatManager {
               actions.length > 0 || !preCheck.ok
                 ? inspectTurnCompletion({
                     member,
+                    ownerText: ownerEntry?.text,
                     turnResult: result,
                     progress: preTerminalProgress,
                     parsedActions: actions,
@@ -7463,12 +8040,12 @@ export class CollabChatManager {
               const failSummary =
                 verifyAttempts > 0
                   ? `连续 ${verifyAttempts} 次未闭环${member.role !== "moderator" ? "，已升级主管理" : ""}`
-                  : `完工自检未通过：${finalCheck.summary}`;
+                  : "完工自检未通过";
               rt.verification = createVerificationState({
                 status: "failed",
                 attempts: verifyAttempts,
                 maxAttempts: maxVerifyAttempts,
-                summary: failSummary,
+                summary: verifyAttempts > 0 ? failSummary : `${failSummary}：${finalCheck.summary}`,
                 issues: finalCheck.issues,
                 checkedAt: Date.now(),
               });
@@ -7546,7 +8123,7 @@ export class CollabChatManager {
 
             let batchStillActive = false;
             if (job.batchId && job.batchTaskId) {
-              this._settleBatchTask(chat, job.batchId, job.batchTaskId, finalCheck.ok ? "done" : "error", replyText);
+              this._settleBatchTask(chat, job.batchId, job.batchTaskId, finalCheck.ok ? "done" : "error", msgEntry.text);
               batchStillActive = this._activeBatches.has(job.batchId);
             }
 
@@ -7654,13 +8231,17 @@ export class CollabChatManager {
               }
             }
 
-            // If launching a fresh session with --resume failed before completing any turn,
+            // If launching a fresh session with --resume failed before completing any turn
+            // and before making any progress (excluding transient upstream/network errors),
             // clear the corrupted conversationId and fall back once to a clean session with full context.
+            const hadTurnProgressBeforeError = capturedWorkLog.length > 0;
             if (
               !resumeFallbackUsed &&
               !hadLiveSessionBefore &&
               attemptedResumeId &&
               !isNonRetryableError(err) &&
+              !isTransientUpstreamError(err) &&
+              !hadTurnProgressBeforeError &&
               Number(activeSession?.turnCount || 0) === 0
             ) {
               resumeFallbackUsed = true;
@@ -7702,7 +8283,8 @@ export class CollabChatManager {
                 });
               } else {
                 const origTask = String(job.originalTriggerPrompt || job.triggerPrompt || "");
-                const summaryBlock = buildWorkLogSummaryForCheckpoint(capturedWorkLog);
+                const summaryBlock =
+                  buildWorkLogSummaryForCheckpoint(capturedWorkLog) || String(job.retryWorkLogSummary || "");
                 resumeFallbackPrompt = [
                   `=== 来自「${job.fromLabel}」的新消息 / 指令（原会话恢复失败，已降级重建上下文） ===`,
                   origTask,
@@ -7781,6 +8363,27 @@ export class CollabChatManager {
             });
             member.status = "error";
             this._clearCheckpointInFlight(chat, member.id);
+            const retryTriggerText = String(job.originalTriggerPrompt || job.triggerPrompt || "").trim().slice(0, 4000);
+            const retryConvId = String(member.conversationId || errConvId || attemptedResumeId || "").trim();
+            const retryPlanSteps = normalizePlanSteps(rt.planSteps);
+            const retryMeta = {
+              ...(retryTriggerText ? { triggerText: retryTriggerText } : {}),
+              senderLabel: String(job.fromLabel || "我").trim().slice(0, 80),
+              ...(job.ownerEntryId ? { ownerEntryId: String(job.ownerEntryId) } : {}),
+              ...(job.replyToForAnswer && typeof job.replyToForAnswer === "object"
+                ? { replyToForAnswer: { ...job.replyToForAnswer } }
+                : {}),
+              ...(job.isAutoHandoff ? { isAutoHandoff: true } : {}),
+              ...(job.isVerificationEscalation ? { isVerificationEscalation: true } : {}),
+              ...(job.modeOverride ? { modeOverride: String(job.modeOverride) } : {}),
+              ...(job.mrContext && typeof job.mrContext === "object" ? { mrContext: { ...job.mrContext } } : {}),
+              ...(job.batchId ? { batchId: String(job.batchId) } : {}),
+              ...(job.batchTaskId ? { batchTaskId: String(job.batchTaskId) } : {}),
+              ...(job.batchTaskSummary ? { batchTaskSummary: normalizeCurrentTask(job.batchTaskSummary) } : {}),
+              ...(retryConvId ? { conversationId: retryConvId } : {}),
+              provider: normalizeProviderId(member.provider),
+              ...(retryPlanSteps.length > 0 ? { planSteps: retryPlanSteps } : {}),
+            };
             this._appendTimeline(
               chat,
               {
@@ -7797,9 +8400,10 @@ export class CollabChatManager {
                 ...(capturedWorkLog.length ? { workLog: capturedWorkLog } : {}),
                 meta: {
                   elapsedMs: failedElapsedMs,
-                  model: this.getEffectiveModel(member),
+                  model: this.getEffectiveModel(member, chat),
                   diffStats: summarizeWorkLogDiffStats(capturedWorkLog),
                   verification: rt.verification,
+                  retry: retryMeta,
                 },
                 level: "error",
               },
@@ -8097,6 +8701,7 @@ export class CollabChatManager {
           label: raw.label || raw.name || "",
           specialty,
           cwd,
+          provider: raw.provider || "",
           excludeIds: claimedIds,
         });
         if (idleMember) {
@@ -8310,6 +8915,98 @@ export class CollabChatManager {
       switch (type) {
         case "allocate_roles": {
           return this._executeAllocateRoles(chat, actor, action, sourceEntry, turnCtx);
+        }
+
+        case "create_automation": {
+          const store = this.deps.automationStore;
+          if (!store) throw new Error("App 定时任务存储不可用");
+          const mode = this._getEffectivePermissionMode(chat, actor);
+          if (mode === "readonly" || turnCtx?.mode === "plan") {
+            throw new Error("只读或规划模式下无法创建定时任务");
+          }
+          const ownerEntry = turnCtx?.ownerEntry;
+          if (!ownerEntry) {
+            throw new Error("仅可根据主人在本对话中的直接指令创建定时任务");
+          }
+          if (automationCreationIntent(ownerEntry.text) === "forbidden") {
+            throw new Error("主人明确要求不要创建定时任务");
+          }
+
+          const permissionMode = String(action.permissionMode || "").trim() || mode;
+          const workspaceId = String(action.workspaceId || "").trim() || chat.workspaceId;
+          const sourceCwd = this.getEffectiveCwd(chat);
+          const cwd = String(action.cwd || "").trim() || sourceCwd;
+          if (mode === "safe_auto") {
+            if (permissionMode === "full_auto") throw new Error("定时任务权限不能高于当前安全自动模式");
+            const folders = [sourceCwd, ...this.getEffectiveAddDirs(chat, null, sourceCwd)];
+            if (workspaceId !== chat.workspaceId || !folders.some((dir) => isSameOrInsideNormalizedPath(cwd, dir))) {
+              throw new Error("安全自动模式下仅可在当前工作区创建定时任务");
+            }
+          }
+
+          for (const field of ["enabled", "isolateWorktree", "notifyMacOs"]) {
+            if (action[field] !== undefined && typeof action[field] !== "boolean") {
+              throw new Error(`${field} 必须为布尔值 true 或 false`);
+            }
+          }
+          const scheduleType = String(action.scheduleType || "cron").trim();
+          const input = {
+            name: String(action.name ?? "").trim(),
+            prompt: String(action.prompt ?? "").trim(),
+            scheduleType,
+            runAt: scheduleType === "once" ? parseAutomationRunAt(action.runAt) : 0,
+            cronExpr:
+              scheduleType === "cron" && typeof action.cronExpr === "string"
+                ? action.cronExpr.trim().replace(/\s+/g, " ")
+                : "",
+            intervalMinutes: scheduleType === "interval" ? parseStrictIntervalMinutes(action.intervalMinutes) : 0,
+            enabled: action.enabled ?? true,
+            workspaceId,
+            cwd,
+            permissionMode,
+            model: String(action.model || "").trim(),
+            effort: String(action.effort || "").trim(),
+            isolateWorktree: action.isolateWorktree ?? false,
+            notifyMacOs: action.notifyMacOs ?? false,
+          };
+          // All roles responding to one owner message share its saved task IDs.
+          const key = createHash("sha256").update(JSON.stringify(input)).digest("hex");
+          const savedId = ownerEntry.meta?.automationTaskIds?.[key];
+          let task = savedId && store.get(savedId);
+          if (!task) {
+            const existingIds = new Set(store.list().map((item) => item.id));
+            try {
+              task = store.create(input);
+            } catch (err) {
+              const unsaved = store.list().find((item) => !existingIds.has(item.id));
+              if (unsaved) {
+                try {
+                  store.delete(unsaved.id);
+                } catch {}
+              }
+              throw err;
+            }
+            ownerEntry.meta ??= {};
+            ownerEntry.meta.automationTaskIds ??= {};
+            ownerEntry.meta.automationTaskIds[key] = task.id;
+          }
+          const time = new Date(task.nextRunAt || task.runAt || task.createdAt).toLocaleString("zh-CN", {
+            hour12: false,
+            timeZoneName: "short",
+          });
+          const timeLabel = task.enabled ? "下次执行" : task.runAt ? "未启用，计划时间" : "未启用，保存于";
+          return {
+            ...base,
+            ok: true,
+            deduplicated: task.id === savedId,
+            label: task.id === savedId ? `本条指令已保存定时任务「${task.name}」` : `已创建定时任务「${task.name}」`,
+            summary: `${task.id} · ${timeLabel} ${time}`,
+            taskId: task.id,
+            scheduleType: task.scheduleType,
+            enabled: task.enabled,
+            runAt: task.runAt,
+            nextRunAt: task.nextRunAt,
+          };
         }
 
         case "dismiss_role": {
@@ -9135,6 +9832,10 @@ export class CollabChatManager {
         }
       }
     } catch (err) {
+      if (type === "create_automation") {
+        const name = String(action?.name || "").trim().slice(0, 120);
+        return { ...base, ok: false, label: name ? `创建定时任务「${name}」失败` : "创建定时任务失败", summary: err.message };
+      }
       return { ...base, ok: false, label: `执行失败 (${type})`, summary: err.message };
     }
   }
@@ -9645,17 +10346,20 @@ export class CollabChatManager {
     const candidateRound = skipRoundIncrement ? mr.round || 0 : (mr.round || 0) + 1;
     const candidateDeepAudit =
       !skipRoundIncrement && (candidateRound >= 3 || (mr.sameRootCauseStreak || 0) >= 2);
+    const isPrecheck = source === "dispatcher_precheck";
 
-    const fwdText =
-      `${targetMember ? `@${targetMember.label} ` : ""}` +
-      `收到评审反馈（${reviewerName} · ${mr.repoName} !${mr.mrId}）：\n${feedbackText}`;
+    const fwdText = isPrecheck
+      ? `${targetMember ? `@${targetMember.label} ` : ""}` +
+        `收到前置检查反馈（${reviewerName} · ${mr.repoName} !${mr.mrId}）：\n${feedbackText}`
+      : `${targetMember ? `@${targetMember.label} ` : ""}` +
+        `收到评审反馈（${reviewerName} · ${mr.repoName} !${mr.mrId}）：\n${feedbackText}`;
 
     const fwdEntry = this._appendTimeline(
       chat,
       {
         kind: "member",
         sender: { memberId: mrMember.id, role: "mr_review", label: mrMember.label, roleTag: "MR 评审" },
-        subtitle: `转发 ${reviewerName} 反馈`,
+        subtitle: isPrecheck ? `前置检查反馈 · ${reviewerName}` : `转发 ${reviewerName} 反馈`,
         text: fwdText,
         mentions: targetMember ? [{ memberId: targetMember.id, role: targetMember.role, label: targetMember.label }] : [],
         meta: { mrId: mr.mrId, source, reviewerName },
@@ -9682,21 +10386,45 @@ export class CollabChatManager {
         ].join("\n")
       : "";
 
-    const devPrompt = [
-      deepBanner,
-      `【${mrMember.label} 转发评审结果 | 来源=${source} | 评审人=${reviewerName}】`,
-      `MR：${mr.repoName} !${mr.mrId} — ${mr.title} (${mr.mrUrl})`,
-      `repoId=${mr.repoId} | mrId=${mr.mrId} | 分支：${mr.sourceBranch} → ${mr.targetBranch}`,
-      mr.note ? `交接说明：${mr.note}` : "",
-      `最新评审卡点：${JSON.stringify(mr.checkpointsSummary || {})}`,
-      "",
-      `评审反馈原文：\n${feedbackText}`,
-      "",
-      `请按工程纪律处理（核查评审评论与待确认项、先做边界 case 评估，必要时修复并 \`git push origin HEAD:${mr.sourceBranch}\` 且解决评论）。`,
-      `处理完毕后，请用 \`group-actions\` 中的 \`{"type":"handoff","target":"${mrMember.label}","message":"!${mr.mrId} 已修复...，请复审核准"}\` 让「${mrMember.label}」代发干净纯文本到外部评审群。`,
-    ]
-      .filter(Boolean)
-      .join("\n");
+    const hasAssignedReviewer = Boolean(mr.currentReviewer?.name || getReviewerId(mr.currentReviewer));
+    const autoDispatchHint = /(?:自动派发|自动进入评审|后续巡检会自动|暂未派发)/i.test(feedbackText);
+
+    const devPrompt = isPrecheck
+      ? [
+          `【${mrMember.label} 转发前置检查/前置门控反馈 | 来源=${source} | 通知方=${reviewerName}】`,
+          `MR：${mr.repoName} !${mr.mrId} — ${mr.title} (${mr.mrUrl})`,
+          `repoId=${mr.repoId} | mrId=${mr.mrId} | 分支：${mr.sourceBranch} → ${mr.targetBranch} | 当前评审人：${hasAssignedReviewer ? mr.currentReviewer.name || getReviewerId(mr.currentReviewer) : "暂未分配"}`,
+          mr.note ? `交接说明：${mr.note}` : "",
+          `最新评审卡点：${JSON.stringify(mr.checkpointsSummary || {})}`,
+          "",
+          `前置检查反馈原文：\n${feedbackText}`,
+          "",
+          `这是一条前置门控/前置检查阻塞通知（可能尚未派发正式评审人）。请先通过代码托管平台 CLI/API 核查真实评论与检查项状态：`,
+          `- 对待确认（status=3）的智能 CR 评论，纯风格/可读性类直接忽略清零，真实逻辑缺陷按推前质量门禁修复、\`git push origin HEAD:${mr.sourceBranch}\` 并标记已解决；`,
+          `- 若存在合并冲突、未解决讨论或 CI/流水线前置失败，一并修复并推送。`,
+          !hasAssignedReviewer
+            ? autoDispatchHint
+              ? `当前尚未分配正式评审人，且原消息提示清零后巡检会自动派发：处理完成后直接在本协作群汇报清零/修复结果即可，无需向不存在的评审人发送「请复审核准」；仅在确需向外部评审群同步说明时，再通过 \`group-actions\` 中的 \`handoff\` 让「${mrMember.label}」代发。`
+              : `当前尚未分配正式评审人：处理完成后直接在本协作群汇报清零/修复结果即可（无需向不存在的评审人发送「请复审核准」；仅在确需向外部评审群同步时，通过 \`group-actions\` 中的 \`handoff\` 让「${mrMember.label}」代发）。`
+            : `处理完成后，请按需通过 \`group-actions\` 中的 \`{"type":"handoff","target":"${mrMember.label}","message":"!${mr.mrId} 已清零前置检查项/完成修复，请继续评审或复审核准"}\` 让「${mrMember.label}」代发干净纯文本到外部评审群。`,
+        ]
+          .filter(Boolean)
+          .join("\n")
+      : [
+          deepBanner,
+          `【${mrMember.label} 转发评审结果 | 来源=${source} | 评审人=${reviewerName}】`,
+          `MR：${mr.repoName} !${mr.mrId} — ${mr.title} (${mr.mrUrl})`,
+          `repoId=${mr.repoId} | mrId=${mr.mrId} | 分支：${mr.sourceBranch} → ${mr.targetBranch}`,
+          mr.note ? `交接说明：${mr.note}` : "",
+          `最新评审卡点：${JSON.stringify(mr.checkpointsSummary || {})}`,
+          "",
+          `评审反馈原文：\n${feedbackText}`,
+          "",
+          `请按工程纪律处理（核查评审评论与待确认项、先做边界 case 评估，必要时修复并 \`git push origin HEAD:${mr.sourceBranch}\` 且解决评论）。`,
+          `处理完毕后，请用 \`group-actions\` 中的 \`{"type":"handoff","target":"${mrMember.label}","message":"!${mr.mrId} 已修复...，请复审核准"}\` 让「${mrMember.label}」代发干净纯文本到外部评审群。`,
+        ]
+          .filter(Boolean)
+          .join("\n");
 
     void this._enqueueMemberTurn(chat.id, targetMember.id, {
       triggerPrompt: devPrompt,
@@ -9719,6 +10447,190 @@ export class CollabChatManager {
     }).catch((err) => {
       this.logger.error?.(`[collab] wake dev on MR feedback failed (${chat.id}): ${err.message}`);
     });
+  }
+
+  _pathMatchesRepoName(filePath, repoNameLower) {
+    const normalized = String(filePath || "")
+      .replace(/\\/g, "/")
+      .replace(/\/+$/, "")
+      .toLowerCase();
+    if (!normalized || !repoNameLower) return false;
+    const base = path.posix.basename(normalized);
+    if (base === repoNameLower || base.startsWith(`${repoNameLower}-`)) return true;
+    return normalized.includes(`/${repoNameLower}/`) || normalized.endsWith(`/${repoNameLower}`);
+  }
+
+  _collectMatchableChatTexts(chat, { limit = 50, memberId = "" } = {}) {
+    const matchRoles = new Set(["dev", "moderator", "qa", "owner"]);
+    const entries = (chat?.timeline || []).filter((e) => {
+      if (!e || !String(e.text || "").trim()) return false;
+      if (memberId) {
+        return e.sender?.memberId === memberId;
+      }
+      if (e.kind === "system") {
+        return e.sender?.label === "上下文压缩" || String(e.text || "").includes("上下文压缩");
+      }
+      return e.kind === "owner" || matchRoles.has(e.sender?.role);
+    });
+    const texts = entries.slice(-limit).map((e) => String(e.text || ""));
+    for (const m of chat?.members || []) {
+      if (memberId && m.id !== memberId) continue;
+      if (!memberId && !matchRoles.has(m.role)) continue;
+      if (typeof m.compactedSummary === "string" && m.compactedSummary.trim()) {
+        texts.push(m.compactedSummary);
+      }
+    }
+    return texts;
+  }
+
+  _textMatchesExactMr(text, { rawUrl = "", mrId = "", repoId = "", repoNameLower = "", chatMatchesRepo = false } = {}) {
+    const t = String(text || "");
+    if (!t) return false;
+    if (rawUrl && t.includes(rawUrl)) return true;
+    const esc = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    if (mrId && repoId) {
+      if (new RegExp(`\\bmrId=${esc(mrId)}\\b`, "i").test(t) && new RegExp(`\\brepoId=${esc(repoId)}\\b`, "i").test(t)) {
+        return true;
+      }
+    }
+    if (mrId) {
+      const repoOk = !repoNameLower || chatMatchesRepo || t.toLowerCase().includes(repoNameLower);
+      if (repoOk && new RegExp(`(?:merge_requests|pull)/${esc(mrId)}(?![0-9])`, "i").test(t)) {
+        return true;
+      }
+      if (repoOk && new RegExp(`(?<![A-Za-z0-9_])!${esc(mrId)}(?![0-9])`).test(t)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  _textMatchesSpecificBranch(text, sourceBranch) {
+    const t = String(text || "");
+    const branch = String(sourceBranch || "").trim();
+    if (!t || !branch) return false;
+    const esc = branch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`(?<![A-Za-z0-9_/-])${esc}(?![A-Za-z0-9_/-])`).test(t);
+  }
+
+  _chatMatchesRepoName(chat, repoNameLower, texts = []) {
+    if (!repoNameLower) return true;
+    const pathsToCheck = [
+      chat?.defaultCwd,
+      chat?.worktree?.repoPath,
+      chat?.worktree?.worktreePath,
+      ...(chat?.members || []).flatMap((m) => [m.repoPath, m.worktreePath, m.cwd]),
+    ].filter(Boolean);
+    if (pathsToCheck.some((p) => this._pathMatchesRepoName(p, repoNameLower))) {
+      return true;
+    }
+    if (String(chat?.title || "").toLowerCase().includes(repoNameLower)) return true;
+    if (String(chat?.workspaceName || "").toLowerCase().includes(repoNameLower)) return true;
+    return texts.some((t) => String(t || "").toLowerCase().includes(repoNameLower));
+  }
+
+  _selectPreferredDevForMr(chat, { parsed = {}, repoName = "", sourceBranch = "" } = {}) {
+    const devs = (chat?.members || []).filter((m) => m.role === "dev");
+    if (devs.length === 0) return null;
+    if (devs.length === 1) return devs[0];
+
+    const repoNameLower = String(repoName || parsed?.repoName || "").trim().toLowerCase();
+    const branch = String(sourceBranch || "").trim();
+    const genericBranches = new Set(["main", "master", "develop", "dev", "release"]);
+    const isSpecificBranch = Boolean(branch) && !genericBranches.has(branch.toLowerCase());
+    const mrId = String(parsed?.mrId || "").trim();
+    const repoId = String(parsed?.repoId || "").trim();
+    const rawUrl = String(parsed?.rawUrl || "").trim();
+
+    const devProfiles = devs.map((dev) => {
+      const texts = this._collectMatchableChatTexts(chat, { limit: 50, memberId: dev.id });
+      const repoMatched = repoNameLower
+        ? [dev.repoPath, dev.worktreePath, dev.cwd].some((p) => this._pathMatchesRepoName(p, repoNameLower))
+        : false;
+      const exactMrMatched = texts.some((t) =>
+        this._textMatchesExactMr(t, { rawUrl, mrId, repoId, repoNameLower, chatMatchesRepo: repoMatched }),
+      );
+      const branchMatched = isSpecificBranch && texts.some((t) => this._textMatchesSpecificBranch(t, branch));
+      return { dev, exactMrMatched, branchMatched, repoMatched };
+    });
+
+    return (
+      devProfiles.find((p) => p.exactMrMatched)?.dev ||
+      devProfiles.find((p) => p.branchMatched)?.dev ||
+      devProfiles.find((p) => p.repoMatched)?.dev ||
+      devs[0]
+    );
+  }
+
+  findMatchingMrChat(input = {}) {
+    const parsed = parseGenericReviewInput(input, this.pluginHost);
+    const mrId = String(parsed.mrId || input.mrId || "").trim();
+    const repoId = String(parsed.repoId || input.repoId || "").trim();
+    const rawUrl = String(parsed.rawUrl || input.mrUrl || input.url || "").trim();
+    const repoName = String(parsed.repoName || input.repoName || "").trim();
+    const repoNameLower = repoName.toLowerCase();
+    const sourceBranch = String(
+      input.sourceBranch || input.prefetchedDetail?.sourceBranch || input.prefetchedDetail?.source_branch || "",
+    ).trim();
+    const genericBranches = new Set(["main", "master", "develop", "dev", "release"]);
+    const isSpecificBranch = Boolean(sourceBranch) && !genericBranches.has(sourceBranch.toLowerCase());
+
+    if (!mrId && !rawUrl && !isSpecificBranch) return null;
+
+    const activeChats = (this.state.chats || [])
+      .filter((c) => c && c.status !== "archived")
+      .sort((a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0));
+
+    const candidates = [];
+    for (const c of activeChats) {
+      // Skip chats that explicitly host a peer_review member for this exact MR
+      if (
+        mrId &&
+        (c.members || []).some(
+          (m) =>
+            m.role === "mr_review" &&
+            m.mrReviewMode === "peer_review" &&
+            String(m.peerMr?.mrId || "") === mrId &&
+            (!repoId || !m.peerMr?.repoId || String(m.peerMr.repoId) === repoId),
+        )
+      ) {
+        continue;
+      }
+      const texts = this._collectMatchableChatTexts(c, { limit: 50 });
+      const repoMatched = this._chatMatchesRepoName(c, repoNameLower, texts);
+      candidates.push({ chat: c, texts, repoMatched });
+    }
+
+    // Priority 1: Exact MR ref match (rawUrl, mrId+repoId, merge_requests/X, or !X with repo match)
+    if (mrId || rawUrl) {
+      for (const item of candidates) {
+        const matchOpts = { rawUrl, mrId, repoId, repoNameLower, chatMatchesRepo: item.repoMatched };
+        if (
+          this._textMatchesExactMr(item.chat.title, matchOpts) ||
+          item.texts.some((t) => this._textMatchesExactMr(t, matchOpts))
+        ) {
+          return item.chat;
+        }
+      }
+    }
+
+    // Priority 2: Specific sourceBranch match in same repo (worktree.branch or recent message mention)
+    if (isSpecificBranch) {
+      for (const item of candidates) {
+        if (repoNameLower && !item.repoMatched) continue;
+        if (String(item.chat.worktree?.branch || "").trim() === sourceBranch) {
+          return item.chat;
+        }
+        if (
+          this._textMatchesSpecificBranch(item.chat.title, sourceBranch) ||
+          item.texts.some((t) => this._textMatchesSpecificBranch(t, sourceBranch))
+        ) {
+          return item.chat;
+        }
+      }
+    }
+
+    return null;
   }
 
   /**
@@ -9763,25 +10675,33 @@ export class CollabChatManager {
       }
     }
 
-    // 3. Smart association: did an active collaboration chat recently create/mention this exact MR URL or mrId?
-    const urlNeedle = `mrId=${parsed.mrId}`;
-    const altNeedle = `!${parsed.mrId}`;
-    for (const c of this.state.chats) {
-      if (c.status === "archived") continue;
-      const recent = (c.timeline || []).slice(-15);
-      const mentionedByDev = recent.some(
-        (e) =>
-          e.sender?.role === "dev" &&
-          ((parsed.rawUrl && String(e.text || "").includes(parsed.rawUrl)) ||
-            (String(e.text || "").includes(urlNeedle) && String(e.text || "").includes(`repoId=${parsed.repoId}`)) ||
-            (parsed.repoName &&
-              String(e.text || "").includes(parsed.repoName) &&
-              String(e.text || "").includes(altNeedle))),
+    // 3. Smart association: match active collaboration chat by exact MR ref or specific sourceBranch
+    const matchedChat = this.findMatchingMrChat({
+      ...input,
+      mrUrl: parsed.rawUrl || input.mrUrl || "",
+      repoId: parsed.repoId,
+      mrId: parsed.mrId,
+      repoName: parsed.repoName || input.repoName || "",
+    });
+    if (matchedChat) {
+      const preferredDev = !input.pairedDevMemberId
+        ? this._selectPreferredDevForMr(matchedChat, {
+            parsed,
+            repoName: parsed.repoName || input.repoName || "",
+            sourceBranch:
+              input.sourceBranch || input.prefetchedDetail?.sourceBranch || input.prefetchedDetail?.source_branch || "",
+          })
+        : null;
+      const res = await this.inviteMember(
+        matchedChat.id,
+        {
+          role: "mr_review",
+          ...input,
+          ...(preferredDev ? { pairedDevMemberId: preferredDev.id } : {}),
+        },
+        { invitedBy: "自动关联" },
       );
-      if (mentionedByDev) {
-        const res = await this.inviteMember(c.id, { role: "mr_review", ...input }, { invitedBy: "自动关联" });
-        return { chat: res.chat, member: res.member, existed: false, attachedExistingChat: true };
-      }
+      return { chat: res.chat, member: res.member, existed: Boolean(res.existed), attachedExistingChat: true };
     }
 
     // 4. Auto-create a brand new collaboration chat for this external MR (with 主管理 + MR评审 + lazy 研发)
@@ -9843,6 +10763,77 @@ export class CollabChatManager {
           subtitle: `评审群动态 · ${ev.msg?.senderName || "成员"}`,
           text: String(ev.msg?.text || ""),
         });
+      }
+      return;
+    }
+
+    if (ev.type === "dispatcher_precheck") {
+      const reviewerName = String(
+        ev.msg?.senderName || this.deps.mrGateway?.config?.dispatcherBotName || "调度器",
+      ).trim();
+      const feedbackText = String(ev.msg?.text || ev.msg?.cleanText || "").trim();
+
+      if (ev.existing) {
+        const chat = this._getRawChat(ev.chatId);
+        const member = chat?.members?.find((m) => m.id === ev.memberId);
+        if (!chat || !member?.mr) return;
+        if (ev.dedupIds?.length) {
+          const set = new Set(member.mr.sentGroupMsgIds || []);
+          for (const id of ev.dedupIds) set.add(String(id));
+          member.mr.sentGroupMsgIds = [...set].slice(-100);
+        }
+        if (ev.msg?.sessionId && (!member.mr.groupSessionId || String(ev.msg.sessionId).startsWith("4_"))) {
+          member.mr.groupSessionId = String(ev.msg.sessionId);
+        }
+        this._persistChat(chat);
+        await this._forwardMrFeedbackToDev(chat, member, {
+          source: "dispatcher_precheck",
+          reviewerName,
+          feedbackText,
+          skipRoundIncrement: true,
+        });
+        return;
+      }
+
+      const pre = ev.precheck || {};
+      const detail = ev.prefetchedDetail || ev.detail || null;
+      try {
+        const attached = await this.attachOrCreateMrChat({
+          mrUrl: pre.mrUrl || "",
+          repoId: pre.repoId || "",
+          mrId: pre.mrId || "",
+          repoName: pre.repoName || detail?.repoName || detail?.projectName || "",
+          title: pre.title || detail?.title || detail?.name || "",
+          sourceBranch: pre.sourceBranch || detail?.sourceBranch || detail?.source_branch || "",
+          targetBranch: pre.targetBranch || detail?.targetBranch || detail?.target_branch || "",
+          groupSessionId: ev.msg?.sessionId || "",
+          assignedReviewer: null,
+          requestInitialReview: false,
+          assignedByDispatcher: true,
+          initialDispatchMsgIds: ev.dedupIds || [],
+          prefetchedDetail: detail,
+          skipInitialHygiene: true,
+        });
+        const rawChat = this._getRawChat(attached?.chat?.id);
+        const rawMember = rawChat?.members?.find((m) => m.id === attached?.member?.id);
+        if (rawChat && rawMember?.mr) {
+          if (ev.dedupIds?.length) {
+            const set = new Set(rawMember.mr.sentGroupMsgIds || []);
+            for (const id of ev.dedupIds) set.add(String(id));
+            rawMember.mr.sentGroupMsgIds = [...set].slice(-100);
+          }
+          if (ev.msg?.sessionId && !rawMember.mr.groupSessionId) {
+            rawMember.mr.groupSessionId = String(ev.msg.sessionId);
+          }
+          await this._forwardMrFeedbackToDev(rawChat, rawMember, {
+            source: "dispatcher_precheck",
+            reviewerName,
+            feedbackText,
+            skipRoundIncrement: true,
+          });
+        }
+      } catch (err) {
+        this.logger.error?.(`[collab] dispatcher precheck attach failed for ${ev.mrKey || ""}: ${err.message}`);
       }
       return;
     }
@@ -12075,6 +13066,7 @@ export class CollabChatManager {
       pinnedAt: 0,
       workspaceId: String(forkData.workspaceId || ""),
       defaultCwd: String(forkData.defaultCwd || ""),
+      provider: normalizeProviderId(sourceChat.provider),
       permissionMode: normalizePermissionMode(forkData.permissionMode || sourceChat.permissionMode, "full_auto"),
       previewDomain,
       worktree: null,
@@ -12145,10 +13137,16 @@ export class CollabChatManager {
     const memberProvider = normalizeProviderId(member.provider);
     const effectiveCwd = this.getEffectiveCwd(chat, member);
     const effectiveModel = this.getEffectiveModel(member, chat);
+    const memberContextWindowMax = this._resolveMemberContextWindowMax(member, chat, effectiveModel);
 
     let summary = "";
     try {
       if (memberProvider !== DEFAULT_PROVIDER_ID) {
+        const providerRuntime = this._resolveProviderRuntimeOverrides(memberProvider);
+        const memberEnv = this._buildMemberEnv(chat, member);
+        if (memberProvider === "codex" && providerRuntime.codexHome) {
+          memberEnv.CODEX_HOME = providerRuntime.codexHome;
+        }
         const res = await this.providerRegistry.run({
           provider: memberProvider,
           prompt: compactPrompt,
@@ -12157,8 +13155,11 @@ export class CollabChatManager {
           effort: member.effort || "",
           permissionMode: "readonly",
           resumeId: String(member.conversationId || "").trim(),
-          env: this._buildMemberEnv(chat, member),
+          contextWindowMax: memberContextWindowMax,
+          ...(providerRuntime.bin ? { bin: providerRuntime.bin } : {}),
+          env: memberEnv,
           timeoutMs: Math.min(120_000, this._config.turnTimeoutMs || 120_000),
+          idleTimeoutMs: Math.min(120_000, this._config.idleTimeoutMs || 120_000),
         });
         summary = String(res?.response ?? res?.text ?? "").trim();
       } else {
@@ -12296,15 +13297,18 @@ export class CollabChatManager {
       const timeline = Array.isArray(rawChat?.timeline) ? rawChat.timeline : [];
       const memberMsgs = timeline.filter((m) => m && m.kind === "member" && String(m.text || "").trim());
       const lastMemberMsg = memberMsgs[memberMsgs.length - 1] || null;
-      const errMsgs = timeline.filter((m) => m && m.kind === "system" && m.level === "error");
-      const lastErrMsg = errMsgs[errMsgs.length - 1] || null;
+      const lastErrMsg = timeline.findLast(
+        (m) =>
+          m?.kind === "system" &&
+          (m.meta?.eventType === "turn_verification_failed" || (!lastMemberMsg && m.level === "error")),
+      );
 
-      if (!lastMemberMsg && lastErrMsg) {
+      if (lastErrMsg) {
         return {
           ok: false,
           chatId,
-          summary: "",
-          error: String(lastErrMsg.text || "定时任务执行异常").trim(),
+          summary: lastMemberMsg?.text || "",
+          error: String(lastErrMsg.meta?.issues?.join("；") || lastErrMsg.text || "定时任务执行异常").trim(),
         };
       }
 

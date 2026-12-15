@@ -1360,16 +1360,25 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     func windowDidDeminiaturize(_ notification: Notification) {
         repositionTrafficLights()
         scheduleTrafficLightsReposition()
+        if lastBrowserVisible {
+            applyBrowserBounds()
+        }
     }
 
     func windowDidChangeBackingProperties(_ notification: Notification) {
         repositionTrafficLights()
         scheduleTrafficLightsReposition()
+        if lastBrowserVisible {
+            applyBrowserBounds()
+        }
     }
 
     func windowDidChangeScreen(_ notification: Notification) {
         repositionTrafficLights()
         scheduleTrafficLightsReposition()
+        if lastBrowserVisible {
+            applyBrowserBounds()
+        }
     }
 
     func windowWillEnterFullScreen(_ notification: Notification) {
@@ -2476,6 +2485,16 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         }
 
         let wasHidden = bwv.isHidden
+        if !isWorkbenchResizing, let fg = bwv as? ForegroundBrowserWebView, fg.passThroughMouseEvents {
+            fg.passThroughMouseEvents = false
+        }
+        if let mainWV = webView,
+           mainWV.superview === container,
+           let mainIdx = container.subviews.firstIndex(of: mainWV),
+           let bwvIdx = container.subviews.firstIndex(of: bwv),
+           bwvIdx < mainIdx {
+            container.addSubview(bwv, positioned: .above, relativeTo: mainWV)
+        }
         bwv.frame = clamped
         bwv.isHidden = false
         if wasHidden && bwv.url != nil {
@@ -2504,6 +2523,16 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             lastBrowserBoundsCSS = (x: x, y: y, width: width, height: height)
         }
         applyBrowserBounds()
+
+        // Fallback load: if syncBounds reveals a freshly created/unloaded slot with a known target URL, load it immediately
+        if let rawUrl = dict["url"] as? String,
+           let slot = browserSlots[activeChatId],
+           slot.webView.url == nil,
+           !slot.webView.isLoading,
+           let targetUrl = normalizeBrowserURL(rawUrl, allowAbout: true) {
+            slot.lastError = ""
+            slot.webView.load(URLRequest(url: targetUrl))
+        }
     }
 
     private func normalizeBrowserURL(_ raw: String, allowAbout: Bool) -> URL? {

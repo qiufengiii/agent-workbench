@@ -256,7 +256,7 @@ function loadComposerAttachedBarHarness() {
   const liveEnd = appSrc.indexOf("// ==================== Multi-Role Collaboration Chat Helpers ====================", liveStart);
   assert.ok(liveStart >= 0 && liveEnd > liveStart, "live worklog / attached bar section not found");
 
-  const composerStart = appSrc.indexOf("function renderT3ComposerHtml(");
+  const composerStart = appSrc.indexOf("function buildComposerModelTriggerMeta(");
   const composerEnd = appSrc.indexOf("function bindT3Composer(", composerStart);
   assert.ok(composerStart >= 0 && composerEnd > composerStart, "renderT3ComposerHtml not found");
 
@@ -300,7 +300,7 @@ function loadComposerAttachedBarHarness() {
       workGroupState: new Map(),
       workRowState: new Map(),
       liveRenderKeys: { primary: "", secondary: "" },
-      liveStepsExpanded: new Set(),
+      liveStepsCollapsed: new Set(),
       liveBarExpanded: new Set(),
       liveLastPercent: new Map(),
       openQueuePopover: null,
@@ -319,12 +319,29 @@ function loadComposerAttachedBarHarness() {
     ],
     COLLAB_STARTERS: [],
     WORKSPACE_NONE: "__none__",
-    describeActiveModel: (model, effort) => ({ id: model || "gemini-2.5-pro", baseLabel: "Gemini 2.5 Pro", effort: effort || "" }),
+    normalizeCliProviderId: (raw) => String(raw || "agy").trim().toLowerCase() || "agy",
+    getCliProviderShortName: (id) => (String(id || "").toLowerCase() === "codex" ? "Codex" : "Antigravity"),
+    getCliProviderDisplayName: (id) => (String(id || "").toLowerCase() === "codex" ? "Codex CLI" : "Antigravity"),
+    getProviderDefaultModel: () => "gemini-2.5-pro",
+    getProviderDefaultEffort: () => "",
+    getModelsCatalogRenderSig: () => "0|",
+    formatProviderModelDisplay: (_p, m) => String(m || "默认模型"),
+    resolveOwnerTargetMembers: (chat) => {
+      const members = chat?.members || [];
+      const mod = members.find((m) => m.role === "moderator") || members[0];
+      return mod ? [mod] : [];
+    },
+    describeActiveModel: (model, effort, cliProvider = "agy") => ({
+      id: model || "gemini-2.5-pro",
+      baseLabel: "Gemini 2.5 Pro",
+      effort: effort || "",
+      cliProvider: cliProvider || "agy",
+    }),
     getDraftAttachments: () => [],
     setDraftAttachments: () => {},
     renderComposerAttachmentStripHtml: (list) => (list && list.length ? list.map((a) => `<span>${a.name}</span>`).join("") : ""),
     shortDirLabel: (p) => String(p || "").split("/").pop() || "",
-    getEffectiveNewChatSettings: () => ({ workspace: null, workspaceId: "", cwd: "", model: "gemini-2.5-pro", effort: "", mode: "auto" }),
+    getEffectiveNewChatSettings: () => ({ workspace: null, workspaceId: "", cwd: "", provider: "agy", model: "gemini-2.5-pro", effort: "", mode: "auto" }),
     captureComposerState: () => ({}),
     restoreComposerState: () => {},
     renderMobileNavBtnHtml: () => "",

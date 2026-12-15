@@ -1078,7 +1078,7 @@ function createAppIntegrationSandbox({ apiImpl } = {}) {
   const escEnd = appSrc.indexOf("function fmtTime(", escStart);
   assert.ok(escStart >= 0 && escEnd > escStart, "esc helper not found");
 
-  const composerStart = appSrc.indexOf("function renderT3ComposerHtml(");
+  const composerStart = appSrc.indexOf("function buildComposerModelTriggerMeta(");
   const composerEnd = appSrc.indexOf("// ==================== Wave 2 Governance", composerStart);
   assert.ok(composerStart >= 0 && composerEnd > composerStart, "T3 composer section not found");
 
@@ -1147,7 +1147,7 @@ function createAppIntegrationSandbox({ apiImpl } = {}) {
       workGroupState: new Map(),
       workRowState: new Map(),
       liveRenderKeys: { primary: "", secondary: "" },
-      liveStepsExpanded: new Set(),
+      liveStepsCollapsed: new Set(),
       drawerStepsExpanded: new Set(),
       liveBarExpanded: new Set(),
       liveLastPercent: new Map(),
@@ -1164,7 +1164,19 @@ function createAppIntegrationSandbox({ apiImpl } = {}) {
       conversationTraces: new Map(),
       timelineScrollState: new Map(),
     },
-    describeActiveModel: (model, effort) => ({ id: model || "gemini-2.5-pro", baseLabel: "Gemini 2.5 Pro", effort: effort || "" }),
+    normalizeCliProviderId: (raw) => String(raw || "agy").trim().toLowerCase() || "agy",
+    getCliProviderShortName: (id) => (String(id || "").toLowerCase() === "codex" ? "Codex" : "Antigravity"),
+    getCliProviderDisplayName: (id) => (String(id || "").toLowerCase() === "codex" ? "Codex CLI" : "Antigravity"),
+    getProviderDefaultModel: () => "gemini-2.5-pro",
+    getProviderDefaultEffort: () => "",
+    getModelsCatalogRenderSig: () => "0|",
+    formatProviderModelDisplay: (_p, m) => String(m || "默认模型"),
+    describeActiveModel: (model, effort, cliProvider = "agy") => ({
+      id: model || "gemini-2.5-pro",
+      baseLabel: "Gemini 2.5 Pro",
+      effort: effort || "",
+      cliProvider: cliProvider || "agy",
+    }),
     getDraftAttachments: (k) => sandbox.state.draftAttachments.get(k) || [],
     setDraftAttachments: (k, list) => {
       if (list && list.length) sandbox.state.draftAttachments.set(k, list);

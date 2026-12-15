@@ -29,6 +29,8 @@ import {
 import {
   AgentRunner,
   ConversationStateStore,
+  MR_TRIAGE_JSON_SCHEMA,
+  MR_TRIAGE_KINDS,
   buildBotMessageTriagePrompt,
   buildMrGroupTriagePrompt,
   buildPinnedGroupTriagePrompt,
@@ -769,6 +771,175 @@ test("AgentBridge handles end-to-end channel flow, human cooldown + /agent deleg
     assert.equal(store.findByQuotedMsgIds("s1", ["out1"])?.conversationId, "c1");
     store.removeConversation("s1", "c1");
     assert.equal(store.findByQuotedMsgIds("s1", ["out1"]), null);
+
+    await bridge.stop();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AgentBridge._handleBindingBotMessage silently routes gateway-consumed messages with shouldAck=true, respects dryRun, and falls through for non-consumed peer messages", async () => {
+  assert.equal(MR_TRIAGE_KINDS.has("precheck_block"), true);
+  assert.equal(JSON.parse(MR_TRIAGE_JSON_SCHEMA).properties.kind.enum.includes("precheck_block"), true);
+
+  const dir = makeTempDir("workbench-bot-gw-bridge-");
+  try {
+    let agentCalls = 0;
+    const sentReplies = [];
+    const botChannel = {
+      id: "mock-bot-channel",
+      isConnected: () => true,
+      getStatus: () => ({ running: true, connected: true }),
+      parseInboundText(raw) {
+        const m = String(raw || "").match(/^\[PeerBot · ([^\]]+) #([a-z0-9_-]+)\]\n\n([\s\S]*)$/i);
+        if (!m) return { header: "", cleanText: String(raw || "").trim(), source: null };
+        return {
+          header: `[PeerBot · ${m[1]} #${m[2]}]`,
+          cleanText: m[3].trim(),
+          source: { kind: "bot", name: m[1].trim(), questionId: m[2].trim().toLowerCase() },
+        };
+      },
+      async sendMessage(sessionId, text, opts) {
+        sentReplies.push({ sessionId, text, opts });
+        return { ok: true, id: `bot_out_${sentReplies.length}` };
+      },
+      async start() {},
+      async stop() {},
+    };
+
+    const mockRunner = new AgentRunner({
+      useWarmPool: false,
+      stateFile: path.join(dir, "sessions.json"),
+      logger: createSilentLogger(),
+      async execAgy() {
+        agentCalls++;
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            status: "SUCCESS",
+            conversation_id: "conv_bot_1",
+            response: "Reviewed colleague PR",
+          }),
+          stderr: "",
+        };
+      },
+    });
+
+    const bridge = new AgentBridge(
+      {
+        dryRun: false,
+        auditLogPath: path.join(dir, "audit.jsonl"),
+        agent: { useWarmPool: false, processTimeoutMs: 0, idleTimeoutMs: 45_000 },
+      },
+      {
+        channels: { "mock-bot-channel": botChannel },
+        agentRunner: mockRunner,
+        logger: createSilentLogger(),
+      },
+    );
+
+    const gatewaySeen = [];
+    bridge.setCodeReviewGateway({
+      async handleChannelMessage(msg) {
+        gatewaySeen.push(msg);
+        if (String(msg.cleanText || "").includes("!521")) {
+          return {
+            consumed: true,
+            taskId: "mr_470110_521",
+            kind: "dispatcher_precheck",
+            chatId: "chat_521",
+            memberId: "mem_mr_521",
+          };
+        }
+        return { consumed: false };
+      },
+    });
+
+    const binding = {
+      bindingId: "bind_1",
+      groupId: "9001",
+      groupName: "Review Group",
+      botId: "bot_self",
+      botName: "Alice·Agent",
+    };
+
+    // 1. Gateway consumes precheck message -> NO agent execution, NO external reply, shouldAck=true, audit=escalated
+    const res1 = await bridge.handleChannelMessage("mock-bot-channel", {
+      binding,
+      message: {
+        messageId: "m_pre_1",
+        senderUserId: "bot:dispatcher",
+        senderName: "ReviewDispatcher",
+        text: "[PeerBot · ReviewDispatcher #q123456]\n\nPrecheck failed on demo-server !521: 2 pending status=3 comments.",
+      },
+    });
+    assert.equal(res1.handled, true);
+    assert.equal(res1.shouldAck, true);
+    assert.equal(res1.mrReviewTaskId, "mr_470110_521");
+    assert.equal(res1.kind, "dispatcher_precheck");
+    assert.equal(res1.chatId, "chat_521");
+    assert.equal(res1.memberId, "mem_mr_521");
+    assert.equal(agentCalls, 0);
+    assert.equal(sentReplies.length, 0);
+    assert.equal(gatewaySeen.length, 1);
+    assert.equal(gatewaySeen[0].isBotChannel, true);
+    assert.equal(gatewaySeen[0].channelMeta?.source?.questionId, "q123456");
+
+    const audit1 = bridge.getAuditEntryById(res1.auditId);
+    assert.equal(audit1.status, "escalated");
+    assert.equal(audit1.reason, "dispatcher_precheck");
+    assert.equal(audit1.escalatedChatId, "chat_521");
+
+    // 2. Gateway still intercepts even when bridge auto-reply is paused
+    bridge.pause();
+    const resPaused = await bridge.handleChannelMessage("mock-bot-channel", {
+      binding,
+      message: {
+        messageId: "m_pre_2",
+        senderUserId: "bot:dispatcher",
+        senderName: "ReviewDispatcher",
+        text: "[PeerBot · ReviewDispatcher #q123457]\n\nPrecheck failed on demo-server !521 again.",
+      },
+    });
+    assert.equal(resPaused.handled, true);
+    assert.equal(resPaused.shouldAck, true);
+    assert.equal(agentCalls, 0);
+    assert.equal(sentReplies.length, 0);
+    bridge.resume();
+
+    // 3. dryRun without dryRunInvokeAgent returns dryRun=true and does NOT set shouldAck=true
+    bridge.dryRun = true;
+    bridge.dryRunInvokeAgent = false;
+    const resDry = await bridge.handleChannelMessage("mock-bot-channel", {
+      binding,
+      message: {
+        messageId: "m_pre_3",
+        senderUserId: "bot:dispatcher",
+        senderName: "ReviewDispatcher",
+        text: "[PeerBot · ReviewDispatcher #q123458]\n\nPrecheck failed on demo-server !521 in dryRun.",
+      },
+    });
+    assert.equal(resDry.handled, true);
+    assert.equal(resDry.dryRun, true);
+    assert.equal(resDry.shouldAck, undefined);
+    assert.equal(bridge.getAuditEntryById(resDry.auditId).status, "dry_run");
+    assert.equal(agentCalls, 0);
+    assert.equal(sentReplies.length, 0);
+    bridge.dryRun = false;
+
+    // 4. Non-consumed message (e.g. colleague's PR !600) falls through to normal bot agent reply
+    const resOther = await bridge.handleChannelMessage("mock-bot-channel", {
+      binding,
+      message: {
+        messageId: "m_other_600",
+        senderUserId: "bot:dispatcher",
+        senderName: "ReviewDispatcher",
+        text: "[PeerBot · ReviewDispatcher #q600001]\n\nPlease review colleague PR !600.",
+      },
+    });
+    assert.equal(resOther.handled, true);
+    assert.equal(agentCalls, 1);
+    assert.equal(sentReplies.length, 1);
 
     await bridge.stop();
   } finally {

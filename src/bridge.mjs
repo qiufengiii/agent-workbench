@@ -1797,6 +1797,55 @@ export class AgentBridge {
       return { handled: true, skipped: true, reason: "empty_text", shouldAck: true };
     }
 
+    // Give attached code-review gateway first crack at bot-channel review/precheck callbacks
+    if (this.codeReviewGateway) {
+      try {
+        const gwRes = await invokeGatewayMessageHandler(this.codeReviewGateway, msg);
+        if (gwRes?.consumed) {
+          const isDryRunOnly = this.dryRun && !this.dryRunInvokeAgent;
+          const escalatedChatId = gwRes.chatId ? String(gwRes.chatId) : "";
+          const auditObj = this._createAuditObject(msg, {
+            status: isDryRunOnly ? "dry_run" : "escalated",
+            reason: gwRes.kind || "code_review_gateway",
+            rawMsg: message,
+          });
+          if (escalatedChatId) auditObj.escalatedChatId = escalatedChatId;
+          const entry = this._recordAuditEntry(auditObj);
+          if (!isDryRunOnly) {
+            this._stats.escalated++;
+          }
+          this._emitStatus();
+          if (this.verbose) {
+            this.logger.log?.(
+              `[bridge] routed ${channelId} message to code-review gateway task=${gwRes.taskId || ""} (${gwRes.kind || ""}) sender=${msg.senderName}`,
+            );
+          }
+          if (isDryRunOnly) {
+            return {
+              handled: true,
+              dryRun: true,
+              mrReviewTaskId: gwRes.taskId,
+              kind: gwRes.kind,
+              ...(escalatedChatId ? { chatId: escalatedChatId } : {}),
+              ...(gwRes.memberId ? { memberId: gwRes.memberId } : {}),
+              auditId: entry.id,
+            };
+          }
+          return {
+            handled: true,
+            shouldAck: true,
+            mrReviewTaskId: gwRes.taskId,
+            kind: gwRes.kind,
+            ...(escalatedChatId ? { chatId: escalatedChatId } : {}),
+            ...(gwRes.memberId ? { memberId: gwRes.memberId } : {}),
+            auditId: entry.id,
+          };
+        }
+      } catch (err) {
+        this.logger.warn?.(`[bridge] codeReviewGateway callback error (${channelId}): ${err.message}`);
+      }
+    }
+
     if (this._paused) {
       this._stats.paused++;
       const entry = this._recordAuditEntry(

@@ -120,6 +120,201 @@ function hasPositiveDispatchClaim(proseText) {
   return false;
 }
 
+const AUTOMATION_CLAUSES = /[。！？；，,;!?\n]+/;
+
+const AUTOMATION_VETO_MODIFIER =
+  "(?:再|立刻|马上|继续|现在|目前|暂时|暂且|实际|真正|自动|直接|先|就|去|来|急着|私自|擅自|自行|顺便|顺手|随便|随意|主动|偷偷|悄悄|额外|另外|单独|重复|多余|" +
+  "你(?:们)?|" +
+  "(?:给|替|帮|为|代)(?:我们?|大家|主人|用户|本对话|当前对话|App|应用)?|" +
+  "(?:在|往|到)(?:App|应用|任务中心|定时任务(?:列表|中心)?|系统|本地|后台|这里|这儿|这[个条]?对话|本对话|当前对话)[里中上]?)";
+
+const AUTOMATION_VETO_RE = new RegExp(
+  `(?:(?<!要)不要|(?<![分特个识区判辨甄级类告离临])别|无需|无须|不用|不必|不需要|禁止|不允许|不准|不得|请勿|切勿|勿|(?<!要)不)` +
+    `(${AUTOMATION_VETO_MODIFIER}*)` +
+    `(?:(创建|新建|添加|新增|设置|设定|安排|保存|建|加)|(提醒))(.*)`,
+  "i",
+);
+
+const AUTOMATION_BA_VETO_RE = new RegExp(
+  `(?:(?<!要)不要|(?<![分特个识区判辨甄级类告离临])别|无需|无须|不用|不必|不需要|禁止|不允许|不准|不得|请勿|切勿|勿|(?<!要)不)` +
+    `(${AUTOMATION_VETO_MODIFIER}*)` +
+    `(?:把|将)(?:这[个条些]?|该|此|上述|任何)?(?:定时|一次性|周期性?|自动化|计划)?(?:任务|提醒|定时器|自动化|它|它们?)` +
+    `(${AUTOMATION_VETO_MODIFIER}*)` +
+    `(?:创建|新建|添加|新增|保存|写入|落盘|建|加|(?:设置|设定|安排)(?=$|了|出来|起来|到?(?:App|应用|任务中心|定时任务)))`,
+  "i",
+);
+
+const AUTOMATION_DIRECT_NO_TASK_RE = new RegExp(
+  `(?:(?<!要)不要|(?<![分特个识区判辨甄级类告离临])别|无需|无须|不用|不必|不需要|禁止|不允许|不准|不得|请勿|切勿|勿)` +
+    `(${AUTOMATION_VETO_MODIFIER}*)` +
+    `(?:用|使用|搞|弄)?(任何)?(?:(重复|相同|同名|多余|额外|其他|别的)的?)?(?:定时|一次性|周期性?|自动化|计划)任务(?:了|啦|吧|哦|哈|啊)?$`,
+  "i",
+);
+
+// A short follow-up can supply the time for a previous request. Only an explicit veto blocks an action.
+export function automationCreationIntent(ownerText) {
+  let intent = "";
+  for (const part of stripCodeFencesAndQuotes(ownerText).split(AUTOMATION_CLAUSES)) {
+    const clause = part.replace(/\s+/g, "");
+    const veto = AUTOMATION_VETO_RE.exec(clause);
+    if (veto) {
+      const modifiers = veto[1] || "";
+      const remindVerb = veto[3] || "";
+      const target = veto[4] || "";
+      if (remindVerb) {
+        if (/^(?:我|我们|了|我了|任何(?:东西|记录|内容)?)?$/.test(target) || /任务|定时/.test(target)) {
+          return "forbidden";
+        }
+        continue;
+      }
+      if (/^(?:任何)?(?:会话|临时|内置|本地脚本|后台脚本|sleep)/i.test(target)) {
+        continue;
+      }
+      if (/重复|多余|额外/.test(modifiers) || /^(?:任何|多个?)?(?:重复|相同|同名|多余|额外|其他|别的)|^(?:多个|两[个条])/.test(target)) {
+        intent ||= "forbidden";
+      } else if (/任务|提醒|定时器|自动化|定时执行|定时计划/.test(target) || /^(?:了|它们?|任何(?:东西|记录)?)?$/.test(target)) {
+        return "forbidden";
+      }
+      continue;
+    }
+    const baVeto = AUTOMATION_BA_VETO_RE.exec(clause);
+    if (baVeto) {
+      if (/重复|多余|额外/.test(`${baVeto[1] || ""}${baVeto[2] || ""}`)) {
+        intent ||= "forbidden";
+      } else {
+        return "forbidden";
+      }
+      continue;
+    }
+    const directNoTask = AUTOMATION_DIRECT_NO_TASK_RE.exec(clause);
+    if (directNoTask) {
+      if (/重复|多余|额外/.test(directNoTask[1] || "") || Boolean(directNoTask[3])) {
+        intent ||= "forbidden";
+      } else {
+        return "forbidden";
+      }
+      continue;
+    }
+    if (!/(?:定时|一次性|周期性?|自动化|计划)任务|定时执行|提醒/.test(clause)) continue;
+    // “查看日报” after “创建” describes the work, whereas “查看创建的任务” is a query.
+    const verb = clause.search(/(?:创建|新建|添加|新增|设置|设定|安排|[建设]一?[个条]|提醒我)(?!的)/);
+    const prefix = verb < 0 ? clause : clause.slice(0, verb);
+    if (/(?:只|仅)(?:需要|想要|需|要|想)?(?:查看|查询|列出|看看?)/.test(prefix)) return "forbidden";
+    if (verb < 0 || /查看|查询|检查|识别|分析|测试|验证|是否|要不要|需不需要|应不应该|如何|怎么|历史|之前|上次|讨论|排查|修复|已经?$/.test(prefix)) continue;
+    intent = "requested";
+  }
+  return intent;
+}
+
+const AUTOMATION_CLAUSE_SPLIT_RE = /([^。！？；，,;!?\n]*)([。！？；，,;!?\n]*)/g;
+
+const AUTOMATION_QUOTED_SPAN_RE =
+  /「[^」\n]{1,120}」|『[^』\n]{1,120}』|《[^》\n]{1,120}》|“[^”\n]{1,120}”|"[^"\n]{1,120}"|‘[^’\n]{1,120}’|'[^'\n]{1,120}'|【[^】\n]{1,120}】|`[^`\n]{1,120}`/g;
+
+const AUTOMATION_CLAIM_RE =
+  /(?:(?:已经?|成功)(.{0,50}?)(创建|新建|添加|新增|设置|设定|安排|保存|[建设]好)(?:成功|完成|好了|好|了)?|(创建|新建|添加|新增|设置|设定|安排|保存)(?:成功|完成|好了))/g;
+
+const AUTOMATION_TASK_NOUN_PHRASE_RE =
+  /的(?:定时|一次性|周期性?|自动化|计划)?(?:任务|提醒|排期|监控|巡检)/g;
+
+const AUTOMATION_CLAUSE_CONDITIONAL_START_RE =
+  /^\s*(?:如果|若|假如|假设|要是|一旦|请问|请确认)/;
+
+const AUTOMATION_BEFORE_DISQUALIFIER_RE =
+  /(?:未(?!来)|没(?:有|能)?|并未|尚未|还未|暂未|无法|不能|未能|不(?:会|能|再|要|曾|算)|无须|无需|不必|不用|是否|有没有|能否|可否|准备|打算|计划|即将|将(?:要)?|尝试|取消|放弃|失败)\s*(?:能|会|要|再|先|直接|立即|马上|为您|为你|帮您|帮你|给我|替我|把「(?:任务)?」|将「(?:任务)?」|在[^，。；]{0,10})*\s*$/;
+
+const AUTOMATION_BEFORE_FRAMING_RE =
+  /(?:历史|之前|上次|此前|曾经|提过|引用|如果|若|假如|假设|要是|一旦|查询|查看|列出|检查|核实|核查|请问|请确认)/;
+
+const AUTOMATION_MIDDLE_BA_OBJECT_RE =
+  /(?:把|将)[^，。；]*?的(?:定时|一次性|周期性?|自动化|计划)?(?:任务|提醒|排期|监控|巡检)/g;
+
+const AUTOMATION_MIDDLE_DISQUALIFIER_RE =
+  /(?:未(?!来)|没(?:有|能)?|并未|尚未|还未|暂未|无法|不能|未能|不(?:会|能|再|要|予)|无须|无需|不必|不用|禁止|阻止|避免|取消|放弃|停止|跳过|拒绝|暂缓|暂停|尝试|准备|打算|计划|拟(?:定)?|即将|将(?:要|在|于|为)?|待|需要|需(?:先)?|是否|有没有|能否|可否|失败|报错|出错|历史|之前|上次|此前|曾经|提过|引用|原本|原来|原有)/;
+
+const AUTOMATION_MIDDLE_NON_ACTION_RE =
+  /(?:收到|理解|了解|知悉|查看|查询|列出|检索|搜索|排查|检查|核查|核对|发现|看到|读取)(?!.*(?:并|且|已))/;
+
+const AUTOMATION_AFTER_DIRECT_FAIL_RE =
+  /^\s*(?:这[个条]?|该|此)?(?:定时|一次性|周期性?|自动化|计划)?(?:任务|提醒|排期)?\s*(?:失败|报错|出错|异常|未成功|没有成功|不成功|未生效|未保存|未落盘)(?:了|啦)?\s*$/;
+
+const AUTOMATION_AFTER_CONTRAST_FAIL_RE =
+  /(?:但|但是|却|不过|然而|可惜|结果)[^，。；]*?(?:失败|报错|出错|异常|未(?:成功|保存|落盘|生效|创建|完成)|没有(?:成功|保存|落盘|生效|创建)|无法|不能)/;
+
+const AUTOMATION_AFTER_PAREN_FAIL_RE =
+  /[（(][^）)\n]{0,20}(?:失败|未成功|未保存|未落盘|未创建|未生效|没有创建|尚未创建)[^）)\n]{0,10}[）)]/;
+
+const AUTOMATION_AFTER_QUESTION_RE = /(?:吗|么)\s*$/;
+
+const AUTOMATION_NEXT_CLAUSE_CONTRADICT_RE =
+  /^(?:但|但是|却|不过|然而|可惜|实际上?|结果)?(?:创建|新建|添加|新增|设置|设定|安排|保存|写入|落盘)?(?:失败|报错|出错|未成功|没有成功|不成功|未保存|未落盘|未生效|未能保存|未能创建|没有保存|没有创建)/;
+
+export function claimsAutomationCreated(prose) {
+  const maskedProse = String(prose ?? "").replace(AUTOMATION_QUOTED_SPAN_RE, (quoted) =>
+    /任务|提醒|排期|定时/.test(quoted) ? "「任务」" : "「」",
+  );
+  const segments = [];
+  AUTOMATION_CLAUSE_SPLIT_RE.lastIndex = 0;
+  let seg;
+  while ((seg = AUTOMATION_CLAUSE_SPLIT_RE.exec(maskedProse)) !== null) {
+    if (!seg[0]) break;
+    segments.push({ clause: seg[1].trim(), delim: seg[2] || "" });
+  }
+  for (let i = 0; i < segments.length; i++) {
+    const { clause, delim } = segments[i];
+    if (!clause || /[？?]/.test(delim)) continue;
+    const nextClause = segments[i + 1]?.clause || "";
+    const contradictedByNext =
+      !/[。！!\n]/.test(delim) && Boolean(nextClause) && AUTOMATION_NEXT_CLAUSE_CONTRADICT_RE.test(nextClause);
+
+    let searchFrom = 0;
+    while (searchFrom < clause.length) {
+      AUTOMATION_CLAIM_RE.lastIndex = searchFrom;
+      const claim = AUTOMATION_CLAIM_RE.exec(clause);
+      if (!claim) break;
+      searchFrom = claim.index + 1;
+
+      if (contradictedByNext) continue;
+
+      const before = clause.slice(0, claim.index);
+      const middle = claim[1] || "";
+      const after = clause.slice(claim.index + claim[0].length);
+
+      if (AUTOMATION_CLAUSE_CONDITIONAL_START_RE.test(before)) continue;
+
+      let beforeScope = before;
+      AUTOMATION_TASK_NOUN_PHRASE_RE.lastIndex = 0;
+      let nounMatch;
+      let lastNounEnd = -1;
+      while ((nounMatch = AUTOMATION_TASK_NOUN_PHRASE_RE.exec(before)) !== null) {
+        lastNounEnd = nounMatch.index + nounMatch[0].length;
+      }
+      if (lastNounEnd >= 0) {
+        beforeScope = before.slice(lastNounEnd);
+      }
+
+      if (AUTOMATION_BEFORE_DISQUALIFIER_RE.test(beforeScope)) continue;
+      if (AUTOMATION_BEFORE_FRAMING_RE.test(beforeScope)) continue;
+
+      const middleScope = middle.replace(AUTOMATION_MIDDLE_BA_OBJECT_RE, "");
+      if (AUTOMATION_MIDDLE_DISQUALIFIER_RE.test(middleScope)) continue;
+      if (AUTOMATION_MIDDLE_NON_ACTION_RE.test(middleScope)) continue;
+
+      const afterHead = after.split(/[:：]/, 1)[0];
+      if (AUTOMATION_AFTER_DIRECT_FAIL_RE.test(afterHead)) continue;
+      if (AUTOMATION_AFTER_CONTRAST_FAIL_RE.test(afterHead)) continue;
+      if (AUTOMATION_AFTER_PAREN_FAIL_RE.test(afterHead)) continue;
+      if (AUTOMATION_AFTER_QUESTION_RE.test(afterHead.trim())) continue;
+
+      // Allow an implicit object in “已创建”, but preserve unrelated answers such as “已保存偏好”.
+      if (/任务|提醒|排期|定时/.test(clause) || !after.trim()) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function isNonRetryableError(error) {
   if (!error) return false;
   if (error.spawnError || error.nonRetryable) return true;
@@ -156,6 +351,7 @@ function buildRepairPrompt({
   parseErrors = [],
   unfinishedSteps = [],
   missedDispatch = false,
+  missedAutomation = false,
   failedActions = [],
   hadError = false,
   truncated = false,
@@ -193,6 +389,9 @@ function buildRepairPrompt({
       "- 你在正文中声明已拉入/派发/交接给对应角色，但系统未检测到生效的 group-actions 动作且目标角色并未启动；请立即在末尾补充合法的 ```group-actions JSON 块（invite_role / allocate_roles / handoff）真正唤醒目标角色！",
     );
   }
+  if (missedAutomation) {
+    lines.push("- 请核对主人本轮的创建指令。时间明确后用 create_automation 提交到 App，指定多个日期时逐个提交 once。仅讨论或信息不足时请说明情况，勿宣称已创建。");
+  }
   lines.push("- 完成后请给出简洁明确的最终结论。");
   return lines.join("\n");
 }
@@ -205,6 +404,7 @@ function buildRepairPrompt({
  */
 export function inspectTurnCompletion({
   member = {},
+  ownerText = "",
   turnResult = null,
   error = null,
   progress = null,
@@ -329,8 +529,25 @@ export function inspectTurnCompletion({
     retryable = true;
   }
 
+  const missedAutomation = Boolean(
+    !error &&
+      ownerText &&
+      effectiveClean &&
+      !safeActions.some((a) => String(a?.type || "").trim() === "create_automation") &&
+      !safeResults.some((r) => r?.type === "create_automation") &&
+      claimsAutomationCreated(getProseClean()) &&
+      automationCreationIntent(ownerText) === "requested",
+  );
+  if (missedAutomation) {
+    issues.push("未提交 create_automation 动作，定时任务未保存到 App");
+    retryable = true;
+  }
+
   for (const r of safeResults) {
     if (!r || typeof r !== "object") continue;
+    if (r.type === "create_automation" && r.ok === false) {
+      issues.push(`创建定时任务失败：${r.summary || r.label}`);
+    }
     if (CRITICAL_ACTION_TYPES.has(r.type) && r.ok === false && !isGuardrailPausedAction(r)) {
       failedActions.push(r);
       issues.push(`关键协作动作 ${r.type} 执行失败：${r.summary || r.label || "未知错误"}`);
@@ -382,6 +599,9 @@ export function inspectTurnCompletion({
     };
   }
 
+  // A repair turn can repeat the full action block, including tasks already saved for other dates.
+  if (safeResults.some((r) => r?.type === "create_automation" && r.ok)) retryable = false;
+
   const repairPrompt = retryable
     ? buildRepairPrompt({
         member,
@@ -389,6 +609,7 @@ export function inspectTurnCompletion({
         parseErrors: safeParseErrors,
         unfinishedSteps,
         missedDispatch,
+        missedAutomation,
         failedActions,
         hadError,
         truncated,
@@ -398,6 +619,7 @@ export function inspectTurnCompletion({
   return {
     ok: false,
     retryable,
+    missedAutomation,
     issues,
     summary: issues.length === 1 ? issues[0] : `检出 ${issues.length} 项异常：${issues[0]}`,
     repairPrompt,
