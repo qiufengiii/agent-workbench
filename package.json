@@ -19,6 +19,7 @@
     "build:dev": "bash macos/build.sh --mode dev",
     "build:release": "bash macos/build.sh --mode release",
     "build:macos": "bash macos/build.sh --mode release",
+    "setup:codesign": "bash macos/setup-local-codesign.sh",
     "release": "node scripts/app-ctl.mjs release",
     "release:open": "node scripts/app-ctl.mjs open --mode release",
     "release:restart": "node scripts/app-ctl.mjs restart --mode release",

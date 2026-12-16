@@ -26,6 +26,7 @@
    - 仅重新打包安装到 `~/Applications/AgentWorkbench.app`（不中断当前运行）：`npm run build:release`
    - 打包并平滑重启正式版切换到最新构建：`npm run release`
    - 查看双环境状态：`npm run status`
+   - 固化 macOS 本地代码签名证书（一次性，避免每次 `npm run release` 因 ad-hoc 签名 `cdhash` 变更导致 macOS TCC / App 管理反复弹窗）：`npm run setup:codesign`（只读状态检查用 `npm run setup:codesign -- --check`）；`macos/build.sh` 自动优先使用 `AgentWorkbench Local CodeSign`（支持 `WORKBENCH_CODESIGN_IDENTITY` 覆盖或设 `-` 回退 ad-hoc、`WORKBENCH_CODESIGN_KEYCHAIN` 指定隔离钥匙串）。
 4. **开源安全门禁与插件边界**：
    - 私有或组织专属集成一律放在 gitignored 的 `local-plugins/` 目录，严禁硬编码到核心 `src/` 或开源文档中。
    - 初次克隆仓库后建议运行 `npm run prepare:hooks` 启用 `.githooks/pre-commit` 防泄漏钩子；提交或推送前可运行 `npm run check:public` 与 `npm run test:oss` 验证开源安全性与纯开源模式兼容性。

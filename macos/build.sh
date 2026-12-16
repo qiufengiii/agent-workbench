@@ -23,6 +23,12 @@ Options:
   --port <port>          Default admin HTTP port (release: 18765, dev: 18766)
   --no-install           For release mode, write to dist/release/ instead of ~/Applications
   -h, --help             Show this help
+
+Environment variables:
+  WORKBENCH_CODESIGN_IDENTITY   Explicit codesign identity (CN, SHA-1, or '-' for ad-hoc).
+                                Defaults to auto-detecting "AgentWorkbench Local CodeSign",
+                                falling back to ad-hoc signing when unavailable.
+  WORKBENCH_CODESIGN_KEYCHAIN   Optional macOS keychain path to search and pass to codesign.
 EOF
 }
 
@@ -113,6 +119,116 @@ if [[ -n "$OUT_BUNDLE" ]]; then
 else
   TARGET_DIR="${INSTALL_DIR:-$DEFAULT_INSTALL_DIR}"
   TARGET_BUNDLE="${TARGET_DIR}/${APP_NAME}.app"
+fi
+
+# Resolve code signing identity upfront (fail fast before compiling Swift / bundling)
+DEFAULT_CODESIGN_IDENTITY="AgentWorkbench Local CodeSign"
+CODESIGN_IDENTITY_ENV="${WORKBENCH_CODESIGN_IDENTITY:-}"
+CODESIGN_KEYCHAIN="${WORKBENCH_CODESIGN_KEYCHAIN:-}"
+
+RESOLVED_SIGN_STATUS="missing"
+RESOLVED_SIGN_HASH=""
+RESOLVED_SIGN_CN=""
+
+resolve_codesign_identity() {
+  local target="$1"
+  local kc="$2"
+  local target_upper
+  target_upper="$(printf '%s' "$target" | tr '[:lower:]' '[:upper:]')"
+
+  RESOLVED_SIGN_STATUS="missing"
+  RESOLVED_SIGN_HASH=""
+  RESOLVED_SIGN_CN=""
+
+  local find_args_valid=(-v -p codesigning)
+  local find_args_all=(-p codesigning)
+  if [[ -n "$kc" ]]; then
+    find_args_valid+=("$kc")
+    find_args_all+=("$kc")
+  fi
+
+  local line hash cn reason hash_upper
+  local re_valid='^[[:space:]]*[0-9]+\)[[:space:]]+([0-9A-Fa-f]{40})[[:space:]]+"(.*)"[[:space:]]*$'
+  local re_any='^[[:space:]]*[0-9]+\)[[:space:]]+([0-9A-Fa-f]{40})[[:space:]]+"(.*)"([[:space:]]+\(([^)]+)\))?[[:space:]]*$'
+
+  # Priority A: valid & trusted code signing identities
+  while IFS= read -r line; do
+    if [[ "$line" =~ $re_valid ]]; then
+      hash="${BASH_REMATCH[1]}"
+      cn="${BASH_REMATCH[2]}"
+      hash_upper="$(printf '%s' "$hash" | tr '[:lower:]' '[:upper:]')"
+      if [[ "$cn" == "$target" || "$hash_upper" == "$target_upper" ]]; then
+        RESOLVED_SIGN_STATUS="trusted"
+        RESOLVED_SIGN_HASH="$hash_upper"
+        RESOLVED_SIGN_CN="$cn"
+        return 0
+      fi
+    fi
+  done < <(security find-identity "${find_args_valid[@]}" 2>/dev/null || true)
+
+  # Priority B: self-signed local identity present in keychain without trustRoot (CSSMERR_TP_NOT_TRUSTED)
+  # Explicitly excludes expired, revoked, or otherwise invalid certificates.
+  while IFS= read -r line; do
+    if [[ "$line" == *"Valid identities only"* ]]; then
+      break
+    fi
+    if [[ "$line" =~ $re_any ]]; then
+      hash="${BASH_REMATCH[1]}"
+      cn="${BASH_REMATCH[2]}"
+      reason="${BASH_REMATCH[4]:-}"
+      hash_upper="$(printf '%s' "$hash" | tr '[:lower:]' '[:upper:]')"
+      if [[ "$cn" == "$target" || "$hash_upper" == "$target_upper" ]]; then
+        if [[ -z "$reason" || "$reason" == "CSSMERR_TP_NOT_TRUSTED" ]]; then
+          RESOLVED_SIGN_STATUS="untrusted"
+          RESOLVED_SIGN_HASH="$hash_upper"
+          RESOLVED_SIGN_CN="$cn"
+          return 0
+        fi
+      fi
+    fi
+  done < <(security find-identity "${find_args_all[@]}" 2>/dev/null || true)
+}
+
+SIGN_MODE="adhoc"
+SIGN_HASH=""
+SIGN_LABEL=""
+SIGN_TRUST=""
+SIGN_SUMMARY=""
+
+if [[ "$CODESIGN_IDENTITY_ENV" == "-" ]]; then
+  SIGN_MODE="adhoc"
+  SIGN_SUMMARY="ad-hoc (forced via WORKBENCH_CODESIGN_IDENTITY=-)"
+else
+  if [[ -n "$CODESIGN_KEYCHAIN" && ! -f "$CODESIGN_KEYCHAIN" ]]; then
+    echo "[build] error: WORKBENCH_CODESIGN_KEYCHAIN does not exist: ${CODESIGN_KEYCHAIN}" >&2
+    exit 1
+  fi
+
+  if [[ -n "$CODESIGN_IDENTITY_ENV" ]]; then
+    resolve_codesign_identity "$CODESIGN_IDENTITY_ENV" "$CODESIGN_KEYCHAIN"
+    if [[ "$RESOLVED_SIGN_STATUS" == "missing" ]]; then
+      echo "[build] error: requested signing identity not found: \"${CODESIGN_IDENTITY_ENV}\"${CODESIGN_KEYCHAIN:+ (keychain: ${CODESIGN_KEYCHAIN})}" >&2
+      echo "[build] hint : run 'npm run setup:codesign' to create a local certificate, or set WORKBENCH_CODESIGN_IDENTITY=- for ad-hoc signing." >&2
+      exit 1
+    fi
+    SIGN_MODE="cert"
+    SIGN_HASH="$RESOLVED_SIGN_HASH"
+    SIGN_LABEL="$RESOLVED_SIGN_CN"
+    SIGN_TRUST="$RESOLVED_SIGN_STATUS"
+    SIGN_SUMMARY="\"${SIGN_LABEL}\" (${SIGN_HASH}, ${SIGN_TRUST})"
+  else
+    resolve_codesign_identity "$DEFAULT_CODESIGN_IDENTITY" "$CODESIGN_KEYCHAIN"
+    if [[ "$RESOLVED_SIGN_STATUS" != "missing" ]]; then
+      SIGN_MODE="cert"
+      SIGN_HASH="$RESOLVED_SIGN_HASH"
+      SIGN_LABEL="$RESOLVED_SIGN_CN"
+      SIGN_TRUST="$RESOLVED_SIGN_STATUS"
+      SIGN_SUMMARY="\"${SIGN_LABEL}\" (${SIGN_HASH}, ${SIGN_TRUST})"
+    else
+      SIGN_MODE="adhoc"
+      SIGN_SUMMARY="ad-hoc (no \"${DEFAULT_CODESIGN_IDENTITY}\" identity found; run 'npm run setup:codesign' to keep macOS TCC permissions across rebuilds)"
+    fi
+  fi
 fi
 
 STAGING_ROOT="$(mktemp -d)"
@@ -267,8 +383,44 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# 5. Ad-hoc sign app bundle so macOS Keychain & Local Network permissions work reliably
-codesign --force --deep --sign - "$APP_BUNDLE"
+# 5. Sign app bundle (prefer persistent local code signing certificate to keep macOS TCC grants stable)
+if [[ "$SIGN_MODE" == "cert" ]]; then
+  CODESIGN_ARGS=(--force --deep)
+  if [[ -n "$CODESIGN_KEYCHAIN" ]]; then
+    CODESIGN_ARGS+=(--keychain "$CODESIGN_KEYCHAIN")
+  fi
+
+  echo "[build] codesign: ${SIGN_SUMMARY}${CODESIGN_KEYCHAIN:+ [keychain: ${CODESIGN_KEYCHAIN}]}"
+  if [[ "$SIGN_TRUST" == "untrusted" ]]; then
+    echo "[build] codesign: note: identity lacks codeSign trustRoot (CSSMERR_TP_NOT_TRUSTED); run 'npm run setup:codesign' interactively to mark it trusted"
+  fi
+
+  if ! codesign "${CODESIGN_ARGS[@]}" --sign "$SIGN_HASH" "$APP_BUNDLE"; then
+    if [[ -n "$CODESIGN_KEYCHAIN" ]]; then
+      echo "[build] hint : macOS codesign --keychain requires the custom keychain to also be on the user keychain search list (security list-keychains)." >&2
+    fi
+    exit 1
+  fi
+
+  # Guarantee Designated Requirement is pinned to Bundle ID + certificate leaf (never per-build cdhash)
+  DESIGNATED_REQ="$(codesign -d -r- "$APP_BUNDLE" 2>&1 || true)"
+  if printf '%s\n' "$DESIGNATED_REQ" | grep -qi "cdhash"; then
+    STABLE_REQ="designated => identifier \"${BUNDLE_ID}\" and certificate leaf = H\"${SIGN_HASH}\""
+    echo "[build] codesign: pinning stable Designated Requirement (${STABLE_REQ})"
+    codesign "${CODESIGN_ARGS[@]}" --sign "$SIGN_HASH" -r="$STABLE_REQ" "$APP_BUNDLE"
+    DESIGNATED_REQ="$(codesign -d -r- "$APP_BUNDLE" 2>&1 || true)"
+  fi
+
+  codesign --verify --deep --strict "$APP_BUNDLE"
+  DESIGNATED_LINE="$(printf '%s\n' "$DESIGNATED_REQ" | grep -E 'designated =>' | head -n 1 || true)"
+  if [[ -n "$DESIGNATED_LINE" ]]; then
+    echo "[build] codesign: ${DESIGNATED_LINE}"
+  fi
+else
+  echo "[build] codesign: ${SIGN_SUMMARY}"
+  codesign --force --deep --sign - "$APP_BUNDLE"
+  codesign --verify --deep --strict "$APP_BUNDLE"
+fi
 
 # 6. Atomically install built bundle to target path
 TARGET_PARENT="$(dirname "$TARGET_BUNDLE")"

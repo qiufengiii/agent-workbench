@@ -113,6 +113,7 @@ npm run dev:app          # Build (if needed) and launch AgentWorkbenchDev.app
 npm run dev:stop         # Stop development app and :18766 server
 
 # === Release Packaging & Lifecycle (:18765) ===
+npm run setup:codesign   # (macOS, one-time) Create & trust local code signing certificate
 npm run build:release    # Build snapshot into ~/Applications/AgentWorkbench.app
 npm run release          # Verify build and smoothly restart the release app
 npm run release:open     # Launch ~/Applications/AgentWorkbench.app
@@ -122,6 +123,29 @@ npm run release:stop     # Stop release app and :18765 server
 # === Status Check ===
 npm run status           # Show status of both Release and Dev instances
 ```
+
+### Persistent Local Code Signing (macOS)
+
+By default, ad-hoc signing (`codesign --sign -`) generates a per-build `cdhash` Designated Requirement, which causes macOS TCC permissions (such as **App Management**, **Local Network**, **Microphone**, or **Speech Recognition**) to re-prompt after every `npm run release`.
+
+To keep permissions stable across rebuilds, create a persistent local self-signed Code Signing certificate once:
+
+```bash
+# 1. Create and trust "AgentWorkbench Local CodeSign" in ~/Library/Keychains/login.keychain-db
+npm run setup:codesign
+
+# Optional: read-only status check (or --force to recreate, --no-trust for headless tests)
+npm run setup:codesign -- --check
+
+# 2. Rebuild and restart the Release app with the persistent certificate
+npm run release
+```
+
+After the first certificate-signed `npm run release`, toggle **Agent Workbench** off and back on once in **System Settings → Privacy & Security → App Management** (or approve the prompt once). Subsequent builds automatically detect `AgentWorkbench Local CodeSign`, emit a stable certificate-pinned Designated Requirement (`identifier "..." and certificate leaf = H"..."`), and fall back to ad-hoc signing when no local certificate is installed.
+
+Environment overrides supported by `macos/build.sh` and `scripts/app-ctl.mjs`:
+- `WORKBENCH_CODESIGN_IDENTITY`: Custom certificate Common Name or SHA-1 fingerprint, or `-` to force ad-hoc signing.
+- `WORKBENCH_CODESIGN_KEYCHAIN`: Optional macOS keychain path to search and pass to `codesign --keychain`.
 
 ---
 
