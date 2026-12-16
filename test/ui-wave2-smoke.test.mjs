@@ -338,6 +338,8 @@ test("index.html omits hardcoded bots-page and company panels and wires dynamic 
   const allowedCoreStyles = new Set([
     "/styles.css",
     "/workbench.css",
+    "/browser-watch-ui.css",
+    "/vendor/xterm/xterm.css",
     "/terminal-tab.css",
     "/automations-panel.css",
     "/extensions-panel.css",
@@ -358,7 +360,11 @@ test("index.html omits hardcoded bots-page and company panels and wires dynamic 
 
   const allowedCoreScripts = new Set([
     "/mermaid-lite.js",
+    "/vendor/xterm/xterm.js",
+    "/vendor/xterm/addon-fit.js",
+    "/vendor/xterm/addon-web-links.js",
     "/terminal-tab.js",
+    "/browser-watch-ui.js",
     "/workbench.js",
     "/automations-panel.js",
     "/extensions-panel.js",

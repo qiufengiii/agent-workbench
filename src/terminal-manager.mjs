@@ -34,8 +34,9 @@ function buildCleanTerminalEnv(extraEnv = {}, { stripBridgeEnv = true } = {}) {
     if (v === undefined) continue;
     env[k] = v;
   }
-  env.TERM = env.TERM || "xterm-256color";
-  env.COLORTERM = env.COLORTERM || "truecolor";
+  env.TERM = "xterm-256color";
+  env.COLORTERM = "truecolor";
+  env.TERM_PROGRAM = "AgentWorkbench";
   if (!env.LANG && !env.LC_ALL) {
     env.LANG = "en_US.UTF-8";
   }
@@ -327,23 +328,37 @@ export class TerminalManager {
       stderrTail: "",
       child,
       killTimer: null,
+      subscribers: new Set(),
     };
 
     chatMap.set(termId, session);
+
+    const emitToSessionSubscribers = (event) => {
+      if (!session.subscribers || session.subscribers.size === 0) return;
+      for (const fn of [...session.subscribers]) {
+        try {
+          fn(event);
+        } catch {
+          // Never allow subscriber errors to break PTY streaming
+        }
+      }
+    };
 
     const pushOutput = (text) => {
       if (!text) return;
       session.lastActivityAt = Date.now();
       session.ring.append(text);
       session.outputSeq += 1;
-      this._emit({
+      const ev = {
         type: "terminal_output",
         chatId: session.chatId,
         termId: session.termId,
         data: text,
         seq: session.outputSeq,
         ts: session.lastActivityAt,
-      });
+      };
+      emitToSessionSubscribers(ev);
+      this._emit(ev);
     };
 
     child.stdout.on("data", (chunk) => {
@@ -372,7 +387,7 @@ export class TerminalManager {
       session.signal = sig || null;
       session.exitedAt = Date.now();
       session.lastActivityAt = session.exitedAt;
-      this._emit({
+      const ev = {
         type: "terminal_exit",
         chatId: session.chatId,
         termId: session.termId,
@@ -380,7 +395,10 @@ export class TerminalManager {
         signal: session.signal,
         exitedAt: session.exitedAt,
         ts: session.exitedAt,
-      });
+      };
+      emitToSessionSubscribers(ev);
+      this._emit(ev);
+      session.subscribers.clear();
     };
 
     child.on("error", (err) => {
@@ -431,6 +449,43 @@ export class TerminalManager {
       truncated: session.ring.truncated,
       seq: session.outputSeq,
       lastActivityAt: session.lastActivityAt,
+    };
+  }
+
+  /**
+   * Atomically capture the current ring-buffer snapshot and subscribe to live
+   * output/exit events for a specific terminal session (gap-free replay + stream).
+   */
+  subscribeTerminal(chatId, termId, fn) {
+    if (typeof fn !== "function") {
+      throw new TypeError("subscribeTerminal listener must be a function");
+    }
+    const session = this._getSession(chatId, termId);
+    const snapshot = {
+      id: session.termId,
+      termId: session.termId,
+      chatId: session.chatId,
+      title: session.title,
+      cwd: session.cwd,
+      status: session.status,
+      cols: session.cols,
+      rows: session.rows,
+      exitCode: session.exitCode,
+      signal: session.signal,
+      buffer: session.ring.toString(),
+      bytes: session.ring.totalBytes,
+      truncated: session.ring.truncated,
+      seq: session.outputSeq,
+      lastActivityAt: session.lastActivityAt,
+    };
+    if (session.status === "running") {
+      session.subscribers.add(fn);
+    }
+    return {
+      snapshot,
+      unsubscribe: () => {
+        session.subscribers.delete(fn);
+      },
     };
   }
 

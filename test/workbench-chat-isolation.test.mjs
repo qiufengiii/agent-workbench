@@ -382,24 +382,121 @@ function createIsolationHarness({
         dropdown.setAttribute("data-wb-url-dropdown", "");
         bodyEl.appendChild(dropdown);
 
+        const bgPill = createMockElement("button", elementOpts);
+        bgPill.classList.add("wb-btn", "wb-bg-pill");
+        const bgPillTag = s.match(/<button[^>]*data-wb-bg-pill[^>]*>/i)?.[0] || "";
+        if (/\bhidden\b/.test(bgPillTag)) bgPill.classList.add("hidden");
+        if (/\bis-live\b/.test(bgPillTag)) bgPill.classList.add("is-live");
+        if (/\bis-busy\b/.test(bgPillTag)) bgPill.classList.add("is-busy");
+        if (/\bis-paused\b/.test(bgPillTag)) bgPill.classList.add("is-paused");
+        bgPill.disabled = /\bdisabled\b/.test(bgPillTag);
+        bgPill.setAttribute("data-wb-bg-pill", "");
+        bgPill.setAttribute("data-wb-sync-bg", "");
+        const bgDot = createMockElement("span", elementOpts);
+        bgDot.setAttribute("data-wb-bg-dot", "");
+        const bgText = createMockElement("span", elementOpts);
+        bgText.setAttribute("data-wb-bg-pill-text", "");
+        const bgLblMatch = s.match(/data-wb-bg-pill-text>([^<]*)</i);
+        bgText.textContent = bgLblMatch ? bgLblMatch[1] : "";
+        bgPill.appendChild(bgDot);
+        bgPill.appendChild(bgText);
+        bodyEl.appendChild(bgPill);
+
         const inspectBtn = createMockElement("button", elementOpts);
         inspectBtn.classList.add("wb-btn");
         if (s.includes('class="wb-btn active" data-wb-browser-inspect')) inspectBtn.classList.add("active");
         inspectBtn.setAttribute("data-wb-browser-inspect", "");
         bodyEl.appendChild(inspectBtn);
 
-        const helperBar = createMockElement("div", elementOpts);
-        helperBar.classList.add("wb-browser-helper-bar");
-        helperBar.setAttribute("data-wb-browser-helper", "");
-        const helperMsg = createMockElement("span", elementOpts);
-        helperMsg.setAttribute("data-wb-helper-msg", "");
-        helperBar.appendChild(helperMsg);
-        bodyEl.appendChild(helperBar);
+        const moreBtn = createMockElement("button", elementOpts);
+        moreBtn.classList.add("wb-btn", "wb-browser-more-btn");
+        const moreBtnTag = s.match(/<button[^>]*data-wb-browser-more-btn[^>]*>/i)?.[0] || "";
+        if (/\bactive\b/.test(moreBtnTag)) moreBtn.classList.add("active");
+        moreBtn.setAttribute("data-wb-browser-more-btn", "");
+        const moreDot = createMockElement("span", elementOpts);
+        moreDot.classList.add("wb-browser-more-dot");
+        const moreDotTag = s.match(/<span[^>]*data-wb-browser-more-dot[^>]*>/i)?.[0] || "";
+        if (/\bhidden\b/.test(moreDotTag)) moreDot.classList.add("hidden");
+        moreDot.setAttribute("data-wb-browser-more-dot", "");
+        moreBtn.appendChild(moreDot);
+        bodyEl.appendChild(moreBtn);
 
+        const moreMenu = createMockElement("div", elementOpts);
+        moreMenu.classList.add("wb-browser-dropdown", "wb-browser-more-menu", "hidden");
+        moreMenu.setAttribute("data-wb-browser-more-menu", "");
+
+        const devtoolsBtn = createMockElement("button", elementOpts);
+        devtoolsBtn.setAttribute("data-wb-browser-devtools", "");
         const badge = createMockElement("span", elementOpts);
         badge.classList.add("wb-dt-badge", "hidden");
         badge.setAttribute("data-wb-devtools-badge", "");
-        bodyEl.appendChild(badge);
+        devtoolsBtn.appendChild(badge);
+        moreMenu.appendChild(devtoolsBtn);
+
+        const snapBtn = createMockElement("button", elementOpts);
+        snapBtn.setAttribute("data-wb-browser-snap", "");
+        moreMenu.appendChild(snapBtn);
+
+        const serversBtn = createMockElement("button", elementOpts);
+        serversBtn.setAttribute("data-wb-browser-servers", "");
+        const serversCount = createMockElement("span", elementOpts);
+        serversCount.classList.add("wb-more-meta");
+        const srvCountTag = s.match(/<span[^>]*data-wb-servers-count[^>]*>([^<]*)</i);
+        if (srvCountTag) {
+          if (/\bhidden\b/.test(srvCountTag[0])) serversCount.classList.add("hidden");
+          serversCount.textContent = srvCountTag[1];
+        } else {
+          serversCount.classList.add("hidden");
+        }
+        serversCount.setAttribute("data-wb-servers-count", "");
+        serversBtn.appendChild(serversCount);
+        moreMenu.appendChild(serversBtn);
+
+        const externalBtn = createMockElement("button", elementOpts);
+        externalBtn.setAttribute("data-wb-browser-external", "");
+        moreMenu.appendChild(externalBtn);
+
+        const bgMenuSync = createMockElement("button", elementOpts);
+        const bgMenuTag = s.match(/<button[^>]*data-wb-bg-menu-sync[^>]*>/i)?.[0] || "";
+        if (/\bhidden\b/.test(bgMenuTag)) bgMenuSync.classList.add("hidden");
+        bgMenuSync.disabled = /\bdisabled\b/.test(bgMenuTag);
+        bgMenuSync.setAttribute("data-wb-bg-menu-sync", "");
+        bgMenuSync.setAttribute("data-wb-sync-bg", "");
+        const bgMenuDot = createMockElement("span", elementOpts);
+        bgMenuDot.setAttribute("data-wb-bg-menu-dot", "");
+        const bgMenuLabel = createMockElement("span", elementOpts);
+        bgMenuLabel.setAttribute("data-wb-bg-menu-label", "");
+        const bgMenuState = createMockElement("span", elementOpts);
+        bgMenuState.setAttribute("data-wb-bg-menu-state", "");
+        bgMenuSync.appendChild(bgMenuDot);
+        bgMenuSync.appendChild(bgMenuLabel);
+        bgMenuSync.appendChild(bgMenuState);
+        moreMenu.appendChild(bgMenuSync);
+
+        const moreNewTabBtn = createMockElement("button", elementOpts);
+        moreNewTabBtn.setAttribute("data-wb-more-new-browser-tab", "");
+        moreMenu.appendChild(moreNewTabBtn);
+        bodyEl.appendChild(moreMenu);
+
+        const helperBar = createMockElement("div", elementOpts);
+        helperBar.classList.add("wb-browser-helper-bar");
+        const helperTag = s.match(/<div[^>]*data-wb-browser-helper[^>]*>/i)?.[0] || "";
+        if (/\bhidden\b/.test(helperTag)) helperBar.classList.add("hidden");
+        if (/\bis-inspect\b/.test(helperTag)) helperBar.classList.add("is-inspect");
+        if (/\bis-error\b/.test(helperTag)) helperBar.classList.add("is-error");
+        helperBar.setAttribute("data-wb-browser-helper", "");
+        const helperMsg = createMockElement("span", elementOpts);
+        helperMsg.setAttribute("data-wb-helper-msg", "");
+        const helperMsgMatch = s.match(/data-wb-helper-msg>([^<]*)</i);
+        helperMsg.textContent = helperMsgMatch ? helperMsgMatch[1] : "";
+        const exitInspectBtn = createMockElement("button", elementOpts);
+        exitInspectBtn.classList.add("wb-helper-exit-btn");
+        const exitTag = s.match(/<button[^>]*data-wb-exit-inspect[^>]*>/i)?.[0] || "";
+        if (/\bhidden\b/.test(exitTag)) exitInspectBtn.classList.add("hidden");
+        exitInspectBtn.setAttribute("data-wb-exit-inspect", "");
+        helperBar.appendChild(helperMsg);
+        helperBar.appendChild(exitInspectBtn);
+        bodyEl.appendChild(helperBar);
 
         const drawer = createMockElement("section", elementOpts);
         drawer.classList.add("wb-devtools-drawer", "hidden");
@@ -772,6 +869,11 @@ function createIsolationHarness({
     dispatchWindowMessage(ev) {
       for (const fn of [...(windowListeners.get("message") || [])]) {
         fn(ev);
+      }
+    },
+    dispatchDocEvent(type, ev = {}) {
+      for (const fn of [...(docListeners.get(type) || [])]) {
+        fn({ type, ...ev });
       }
     },
     switchChat(chatId) {
@@ -1696,4 +1798,247 @@ test("Static contract: app.js drag regions support multi-slot, workbench.css def
   assert.match(swiftSrc, /if let rawUrl = dict\["url"\] as\? String[\s\S]*?slot\.webView\.url == nil[\s\S]*?slot\.webView\.load\(URLRequest\(url: targetUrl\)\)/);
   assert.match(swiftSrc, /windowDidDeminiaturize[\s\S]*?if lastBrowserVisible \{\s*applyBrowserBounds\(\)\s*\}/);
   assert.match(swiftSrc, /bwvIdx < mainIdx[\s\S]*?container\.addSubview\(bwv, positioned: \.above, relativeTo: mainWV\)/);
+});
+
+test("Slim tabbar & '+' quick-add dropdown: 2 top-level actions, native WKWebView avoidance, Escape/outside close, and compatibility attributes", async () => {
+  const h = createIsolationHarness({ native: true, activeChatId: "chat_a" });
+  h.wb.openTab("chat_a", { kind: "browser", url: "https://slim-tabbar.example/app", title: "App" });
+  await waitMs(25);
+
+  const slotA = h.getSlotEl("chat_a");
+  const actionsEl = slotA.querySelector(".wb-tabbar-actions");
+  assert.ok(actionsEl, "Tabbar must render .wb-tabbar-actions");
+  assert.equal(actionsEl.children.length, 2, "Tabbar actions must slim down to exactly 2 top-level controls (+ wrap & hide button)");
+
+  const addBtn = actionsEl.querySelector("[data-wb-tabbar-add-btn]");
+  const addMenu = actionsEl.querySelector("[data-wb-tabbar-add-menu]");
+  const hideBtn = actionsEl.querySelector("[data-wb-hide-panel]");
+  assert.ok(addBtn && addMenu && hideBtn);
+  assert.equal(addMenu.classList.contains("wb-browser-dropdown"), true, "'+' menu must carry .wb-browser-dropdown for native WKWebView avoidance");
+  assert.equal(addMenu.classList.contains("hidden"), true, "'+' menu starts closed");
+
+  // All expected quick-add compatibility selectors are inside the '+' menu
+  for (const attr of ["data-wb-new-browser-tab", "data-wb-open-terminal", "data-wb-open-files", "data-wb-open-review", "data-wb-new-tab"]) {
+    assert.ok(addMenu.querySelector(`[${attr}]`), `'+' menu must expose [${attr}]`);
+  }
+
+  // Opening '+' menu hides native WKWebView immediately
+  const beforeOpen = h.nativeMessages.length;
+  addBtn.dispatchEvent({ type: "click", stopPropagation() {} });
+  assert.equal(addMenu.classList.contains("hidden"), false);
+  assert.equal(addBtn.getAttribute("aria-expanded"), "true");
+  assert.ok(
+    h.nativeMessages.slice(beforeOpen).some((m) => m.action === "syncBounds" && m.visible === false),
+    "Opening '+' dropdown over native browser must hide WKWebView",
+  );
+
+  // Pressing Escape closes '+' menu and restores native WKWebView visibility
+  const beforeEsc = h.nativeMessages.length;
+  h.dispatchDocEvent("keydown", { key: "Escape" });
+  assert.equal(addMenu.classList.contains("hidden"), true);
+  assert.equal(addBtn.getAttribute("aria-expanded"), "false");
+  assert.ok(
+    h.nativeMessages.slice(beforeEsc).some((m) => m.action === "syncBounds" && m.visible === true),
+    "Closing '+' dropdown via Escape must restore WKWebView",
+  );
+
+  // Clicking menu items opens corresponding tabs and closes menu
+  addBtn.dispatchEvent({ type: "click", stopPropagation() {} });
+  addMenu.querySelector("[data-wb-open-files]").dispatchEvent({ type: "click" });
+  assert.equal(addMenu.classList.contains("hidden"), true);
+  assert.ok(h.wb._automation.getChatState("chat_a").tabs.some((t) => t.kind === "files"));
+
+  addMenu.querySelector("[data-wb-open-review]").dispatchEvent({ type: "click" });
+  assert.ok(h.wb._automation.getChatState("chat_a").tabs.some((t) => t.kind === "review"));
+});
+
+test("Slim browser top-right toolbar: 2 pure icon buttons, '···' menu with native avoidance, 6px error dot, live server count & bg sync sync", async () => {
+  const chats = [
+    {
+      id: "chat_a",
+      title: "对话 A",
+      resources: [],
+      previewServers: [{ id: "srv_1", status: "running", url: "https://ui.localhost", domain: "ui.localhost", port: 4321 }],
+      members: [],
+    },
+  ];
+  const h = createIsolationHarness({
+    native: true,
+    activeChatId: "chat_a",
+    chats,
+    onApi(rec) {
+      if (rec.url.includes("/preview-servers")) {
+        return { ok: true, servers: [...chats[0].previewServers] };
+      }
+      return undefined;
+    },
+  });
+  h.wb.openTab("chat_a", { kind: "browser", url: "https://ui.localhost/home", title: "UI" });
+  await waitMs(25);
+
+  const html = h.getActiveBodyHtml("chat_a");
+  assert.doesNotMatch(html, /data-wb-browser-inspect[^>]*>[\s\S]*?选取元素<\/span>/, "Inspect button must be pure icon without permanent '选取元素' text");
+
+  const slotA = h.getSlotEl("chat_a");
+  const moreBtn = slotA.querySelector("[data-wb-browser-more-btn]");
+  const moreDot = slotA.querySelector("[data-wb-browser-more-dot]");
+  const moreMenu = slotA.querySelector("[data-wb-browser-more-menu]");
+  const badge = slotA.querySelector("[data-wb-devtools-badge]");
+  const serversCount = slotA.querySelector("[data-wb-servers-count]");
+  const bgPill = slotA.querySelector("[data-wb-bg-pill]");
+  const bgMenuSync = slotA.querySelector("[data-wb-bg-menu-sync]");
+  assert.ok(moreBtn && moreDot && moreMenu && badge && serversCount && bgPill && bgMenuSync);
+
+  assert.equal(moreMenu.classList.contains("wb-browser-dropdown"), true);
+  assert.equal(moreDot.classList.contains("hidden"), true, "6px error dot stays hidden when zero errors");
+  assert.equal(serversCount.classList.contains("hidden"), false);
+  assert.equal(serversCount.textContent, "1");
+  assert.equal(bgPill.classList.contains("hidden"), true, "Inline bg pill stays hidden when idle");
+  assert.equal(bgMenuSync.classList.contains("hidden"), true, "Menu bg sync item stays hidden when no bg context");
+
+  // Open '···' menu -> hides native WKWebView; outside click closes and restores WKWebView
+  const beforeMore = h.nativeMessages.length;
+  moreBtn.dispatchEvent({ type: "click", stopPropagation() {} });
+  assert.equal(moreMenu.classList.contains("hidden"), false);
+  assert.equal(moreBtn.getAttribute("aria-expanded"), "true");
+  assert.ok(
+    h.nativeMessages.slice(beforeMore).some((m) => m.action === "syncBounds" && m.visible === false),
+    "Opening '···' menu must hide native WKWebView",
+  );
+
+  const beforeOutside = h.nativeMessages.length;
+  h.dispatchDocEvent("click", { target: { closest: () => null } });
+  assert.equal(moreMenu.classList.contains("hidden"), true);
+  assert.equal(moreBtn.getAttribute("aria-expanded"), "false");
+  assert.ok(
+    h.nativeMessages.slice(beforeOutside).some((m) => m.action === "syncBounds" && m.visible === true),
+    "Outside click closing '···' menu must restore native WKWebView",
+  );
+
+  // Console error telemetry lights up restrained 6px dot on '···' button and updates menu badge
+  h.wb.onBrowserTelemetryEvent({
+    chatId: "chat_a",
+    summary: { consoleTotal: 2, errorCount: 1, networkTotal: 1, failedNetworkCount: 0 },
+  });
+  assert.equal(moreDot.classList.contains("hidden"), false, "6px dot must appear when console/network errors exist");
+  assert.equal(badge.classList.contains("hidden"), false);
+  assert.equal(badge.classList.contains("is-err"), true);
+  assert.equal(badge.textContent, "1");
+
+  // Background URL while idle (bgBusy=false): inline pill stays hidden (zero toolbar clutter), while '···' menu sync item becomes visible
+  h.wb._automation.handleNativeBrowserEvent({
+    type: "navState",
+    chatId: "chat_a",
+    source: "background",
+    url: "https://bg.example/step",
+    title: "BG Step",
+    loading: false,
+  });
+  assert.equal(bgPill.classList.contains("hidden"), true, "Idle background page must keep inline bg pill hidden");
+  assert.equal(bgMenuSync.classList.contains("hidden"), false, "'···' menu must reveal background sync toggle when bgUrl exists");
+  assert.equal(bgMenuSync.disabled, false);
+
+  h.wb.onBrowserTelemetryEvent({ chatId: "chat_a", clearedScope: "all" });
+  assert.equal(moreDot.classList.contains("hidden"), true, "Clearing telemetry must hide 6px error dot");
+  assert.equal(badge.classList.contains("hidden"), true, "Clearing telemetry must hide devtools badge");
+  h.wb.onPreviewServerEvent({
+    chatId: "chat_a",
+    server: { id: "srv_2", status: "running", url: "https://ui2.localhost", domain: "ui2.localhost", port: 4322 },
+  });
+  assert.equal(serversCount.textContent, "2", "Running server count inside '···' menu updates live");
+});
+
+test("Zero-noise browser helper bar: hidden during normal Web/Native browsing, only visible in inspectMode (with exit button) or displayedError", async () => {
+  const chats = [
+    {
+      id: "chat_a",
+      title: "对话 A",
+      resources: [],
+      previewServers: [{ id: "srv_a", status: "running", url: "https://chat-a.localhost", domain: "chat-a.localhost", port: 4321 }],
+      members: [],
+    },
+  ];
+  const h = createIsolationHarness({ native: false, activeChatId: "chat_a", chats });
+
+  // 1. Same-origin proxied Web page -> helper bar must stay hidden (no proxy noise banner)
+  h.wb.openTab("chat_a", { kind: "browser", url: "https://chat-a.localhost/app", title: "Local" });
+  const slotA = h.getSlotEl("chat_a");
+  const helperBar = slotA.querySelector("[data-wb-browser-helper]");
+  const exitBtn = slotA.querySelector("[data-wb-exit-inspect]");
+  const inspectBtn = slotA.querySelector("[data-wb-browser-inspect]");
+  const iframeA = h.getIframe("chat_a");
+  assert.equal(helperBar.classList.contains("hidden"), true, "Normal same-origin proxied Web visit must hide helper bar");
+  assert.equal(exitBtn.classList.contains("hidden"), true);
+
+  // 2. Enabling inspect mode shows helper bar with exit button; clicking exit turns inspectMode off and re-hides bar
+  inspectBtn.dispatchEvent({ type: "click" });
+  assert.equal(helperBar.classList.contains("hidden"), false);
+  assert.equal(helperBar.classList.contains("is-inspect"), true);
+  assert.equal(exitBtn.classList.contains("hidden"), false);
+
+  exitBtn.dispatchEvent({ type: "click" });
+  assert.equal(h.wb._automation.getChatState("chat_a").browser.inspectMode, false);
+  assert.equal(helperBar.classList.contains("hidden"), true, "Exiting inspect mode must re-hide helper bar");
+  assert.equal(exitBtn.classList.contains("hidden"), true);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(iframeA.contentWindow.postedMessages.at(-1))),
+    { data: { type: "workbench-inspect-mode", enabled: false }, origin: h.win.location.origin },
+  );
+
+  // 3. Cross-origin Web page -> helper bar still hidden (no Web degradation noise banner)
+  h.wb.openTab("chat_a", { kind: "browser", url: "https://external.example/docs", title: "Ext", newTab: true });
+  const panes = slotA.querySelectorAll("[data-wb-browser-tab-pane]");
+  const extPane = panes[panes.length - 1];
+  const extHelper = extPane.querySelector("[data-wb-browser-helper]");
+  assert.equal(extHelper.classList.contains("hidden"), true, "Cross-origin Web visit must hide helper bar when no error");
+
+  // 4. Real load error shows helper bar in error state
+  const csA = h.wb._automation.getChatState("chat_a");
+  const extTab = csA.tabs.find((t) => t.id === csA.activeTabId);
+  const extBt = csA.browserTabs.get(extTab.id);
+  extBt.error = "ERR_CONNECTION_REFUSED";
+  h.wb.openTab("chat_a", { kind: "browser", url: "https://external.example/docs" });
+  h.wb.onWorkspaceRendered();
+  // Trigger toolbar update via navState error
+  h.wb._automation.handleNativeBrowserEvent({
+    type: "navState",
+    chatId: "chat_a",
+    tabId: extTab.id,
+    source: "foreground",
+    url: "https://external.example/docs",
+    error: "ERR_CONNECTION_REFUSED",
+    loading: false,
+  });
+  assert.equal(extHelper.classList.contains("hidden"), false, "Real load error must display helper bar");
+  assert.equal(extHelper.classList.contains("is-error"), true);
+});
+
+test("Calm Monochrome CSS contract: flat 7px tabs, overflow:visible tabbar, 6px more-dot, shadowless URL capsule, slim overview card, zero colored left rails", () => {
+  const wbCss = fs.readFileSync(WORKBENCH_CSS_PATH, "utf8");
+  assert.match(wbCss, /\.wb-tabbar\s*\{[^}]*overflow:\s*visible;/s);
+  assert.match(wbCss, /\.wb-tab\s*\{[^}]*height:\s*27px;[^}]*border-radius:\s*7px;/s);
+  assert.match(wbCss, /\.wb-tab-close\s*\{[^}]*opacity:\s*0;/s);
+  assert.match(wbCss, /\.wb-browser-more-dot\s*\{[^}]*width:\s*6px;[^}]*height:\s*6px;/s);
+  assert.match(wbCss, /\.wb-browser-url\s*\{[^}]*box-shadow:\s*none;/s);
+  assert.match(wbCss, /\.wb-overview-card\s*\{[^}]*width:\s*200px;/s);
+  assert.doesNotMatch(wbCss, /border-left:\s*[2-9]px\s+solid/i, "No colored/thick left rails allowed");
+
+  // Cascade regression guard: right-aligned dropdowns must override .wb-browser-dropdown (left: 0) via higher specificity AND later source order
+  const baseIdx = wbCss.indexOf(".wb-browser-dropdown {");
+  const addMenuIdx = wbCss.indexOf(".wb-browser-dropdown.wb-tabbar-add-menu {");
+  const moreMenuIdx = wbCss.indexOf(".wb-browser-dropdown.wb-browser-more-menu {");
+  assert.ok(baseIdx >= 0, ".wb-browser-dropdown base rule must exist");
+  assert.ok(addMenuIdx > baseIdx, ".wb-browser-dropdown.wb-tabbar-add-menu must come after .wb-browser-dropdown to prevent left:0 override");
+  assert.ok(moreMenuIdx > baseIdx, ".wb-browser-dropdown.wb-browser-more-menu must come after .wb-browser-dropdown");
+  assert.doesNotMatch(wbCss, /(?:^|\n)\.wb-tabbar-add-menu\s*\{/, "Must not define standalone low-specificity .wb-tabbar-add-menu");
+  assert.match(
+    wbCss,
+    /\.wb-browser-dropdown\.wb-tabbar-add-menu\s*\{[^}]*left:\s*auto;[^}]*right:\s*0;[^}]*z-index:\s*60;/s,
+    "Tabbar '+' menu must enforce left:auto, right:0, z-index:60",
+  );
+  assert.match(
+    wbCss,
+    /\.wb-browser-dropdown\.wb-browser-more-menu\s*\{[^}]*left:\s*auto;[^}]*right:\s*0;[^}]*z-index:\s*60;/s,
+    "Browser '···' menu must enforce left:auto, right:0, z-index:60",
+  );
 });

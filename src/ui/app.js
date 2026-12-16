@@ -4005,9 +4005,12 @@ function syncSidebarAutomationsPill(activeCount) {
   state.automationsActiveCount = n;
   const pill = document.getElementById("sidebarAutomationsPill");
   if (pill) {
-    pill.textContent = n > 0 ? `${n} 运行` : "0 启用";
-    pill.classList.toggle("is-running", n > 0);
-    pill.classList.toggle("is-stopped", n <= 0);
+    const hasActive = n > 0;
+    pill.textContent = hasActive ? `${n} 运行` : "";
+    pill.classList.toggle("hidden", !hasActive);
+    pill.classList.toggle("is-running", hasActive);
+    pill.classList.toggle("is-stopped", !hasActive);
+    pill.setAttribute("aria-hidden", hasActive ? "false" : "true");
   }
 }
 
@@ -5898,7 +5901,7 @@ function renderCollabChatRowHtml(c, { showMoveAction = false } = {}) {
         : c.lastMessagePreview?.text
           ? `${c.lastMessagePreview.author ? `${c.lastMessagePreview.author}: ` : ""}${c.lastMessagePreview.text}`
           : `${(c.members || []).map((m) => m.label).join(" · ")}`;
-  const rightMeta = c.status === "archived" ? "已归档" : `${(c.members || []).length}人`;
+  const rightMeta = c.status === "archived" ? "已归档" : "";
 
   const statusIndicatorHtml = renderStatusIndicator(busy || isRecovering, collabChatDotColor(c, { isActive }));
   const isPinned = Boolean(c.pinned);
@@ -5920,10 +5923,14 @@ function renderCollabChatRowHtml(c, { showMoveAction = false } = {}) {
       </div>
       <div class="thread-row-sub">
         <span class="thread-row-preview">${esc(preview)}</span>
-        <span class="sidebar-role-badges">
+        ${
+          pills.length || rightMeta
+            ? `<span class="sidebar-role-badges">
           ${pills.join("")}
-          <span class="thread-row-meta">${esc(rightMeta)}</span>
-        </span>
+          ${rightMeta ? `<span class="thread-row-meta">${esc(rightMeta)}</span>` : ""}
+        </span>`
+            : ""
+        }
       </div>
     </button>
     ${
@@ -6126,7 +6133,7 @@ function renderSidebar() {
             <span class="ws-name">${esc(ws.name)}</span>
             <span class="ws-meta-right">
               ${collapsedHint}
-              <span class="ws-count">${shownCount}</span>
+              ${shownCount > 0 ? `<span class="ws-count">${shownCount}</span>` : ""}
             </span>
           </button>
           <div class="ws-actions">
@@ -15800,7 +15807,7 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
         <div class="topbar-left">
           ${!isSecondary ? renderMobileNavBtnHtml() : ""}
           ${!isSecondary ? renderSidebarExpandBtnHtml() : ""}
-          <button type="button" class="topbar-title btn-link" data-rename-chat title="${esc(chat.title)}（点击重命名）" style="text-align:left;color:var(--text);font-weight:600;">${esc(chat.title)}</button>
+          <button type="button" class="topbar-title btn-link" data-rename-chat title="${esc(chat.title)}（点击重命名）">${esc(chat.title)}</button>
           <button type="button" class="gc-topbar-members-pill" data-toggle-members title="在右侧工作台查看或管理群成员 (${members.length} 人${anyBusy ? `，${busyCount} 运行中` : interruptedCount > 0 ? `，${interruptedCount} 断点中断` : ""})">
             <span class="gc-avatar-stack">${stackedAvatars}</span>
             <span class="gc-members-icon" aria-hidden="true">${SVG.users}</span>
@@ -15830,7 +15837,7 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
           ${
             isSecondary
               ? `<button type="button" class="icon-btn" data-close-split title="关闭分屏">${SVG.close}</button>`
-              : `<button type="button" class="tb-btn tb-split-btn ${state.splitView ? "active" : ""}" data-toggle-split title="分屏对照任意两个对话" aria-label="${state.splitView ? "退出分屏" : "分屏"}">${SVG.split}<span>${state.splitView ? "退出分屏" : "分屏"}</span></button>`
+              : `<button type="button" class="tb-btn tb-split-btn ${state.splitView ? "active" : ""}" data-toggle-split title="${state.splitView ? "退出分屏" : "分屏对照任意两个对话"}" aria-label="${state.splitView ? "退出分屏" : "分屏"}" aria-pressed="${state.splitView ? "true" : "false"}">${SVG.split}</button>`
           }
           <div class="tb-more-wrap" data-topbar-more-wrap>
             <button type="button" class="tb-btn tb-more-trigger" data-topbar-more-btn aria-haspopup="menu" aria-expanded="false" title="更多操作">
@@ -17515,7 +17522,7 @@ function renderAutoReplyPane(container, chat, { slotName = "", isSecondary = fal
           ${
             isSecondary
               ? `<button type="button" class="icon-btn" data-close-split title="关闭分屏">${SVG.close}</button>`
-              : `<button type="button" class="tb-btn tb-split-btn ${state.splitView ? "active" : ""}" data-toggle-split title="分屏对照任意两个对话" aria-label="${state.splitView ? "退出分屏" : "分屏"}">${SVG.split}<span>${state.splitView ? "退出分屏" : "分屏"}</span></button>`
+              : `<button type="button" class="tb-btn tb-split-btn ${state.splitView ? "active" : ""}" data-toggle-split title="${state.splitView ? "退出分屏" : "分屏对照任意两个对话"}" aria-label="${state.splitView ? "退出分屏" : "分屏"}" aria-pressed="${state.splitView ? "true" : "false"}">${SVG.split}</button>`
           }
         </div>
       </header>

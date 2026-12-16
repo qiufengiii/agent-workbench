@@ -17,7 +17,7 @@
   position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   height: 22px;
   padding: 0 5px;
   border-radius: 6px;
@@ -27,28 +27,32 @@
   font-size: 11px;
   font-variant-numeric: tabular-nums;
   line-height: 1;
+  opacity: 0.76;
   cursor: default;
   outline: none;
-  transition: background 0.12s ease, color 0.12s ease;
+  transition: background 0.12s ease, color 0.12s ease, opacity 0.12s ease;
 }
 .ctx-meter-pill:hover,
 .ctx-meter-pill:focus-visible {
   background: var(--topbar-hover);
   color: var(--text);
+  opacity: 1;
 }
 
 /* Subtle Semantic Text Colors Only (No Heavy Colored Borders or Pills) */
 .ctx-meter-pill.level-warn,
 html.dark .ctx-meter-pill.level-warn {
   color: var(--amber-fg);
+  opacity: 1;
 }
 .ctx-meter-pill.level-danger,
 html.dark .ctx-meter-pill.level-danger {
   color: var(--red-fg);
+  opacity: 1;
 }
 
 .ctx-meter-label {
-  font-weight: 500;
+  font-weight: 480;
   color: var(--text-muted);
 }
 
@@ -57,15 +61,15 @@ html.dark .ctx-meter-pill.level-danger {
 .ctx-meter-track {
   position: relative;
   display: inline-block;
-  width: 32px;
-  height: 3px;
+  width: 28px;
+  height: 2.5px;
   border-radius: 999px;
-  background: rgba(24, 24, 27, 0.12);
+  background: rgba(24, 24, 27, 0.09);
   overflow: hidden;
   flex-shrink: 0;
 }
 html.dark .ctx-meter-track {
-  background: rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.11);
 }
 
 .ctx-meter-fill {

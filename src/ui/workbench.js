@@ -21,6 +21,7 @@
     members: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>',
     pin: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>',
     dots: '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="12" cy="19" r="1.6"/></svg>',
+    dotsH: '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.65"/><circle cx="12" cy="12" r="1.65"/><circle cx="19" cy="12" r="1.65"/></svg>',
     search: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>',
     plus: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>',
     close: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>',
@@ -1254,9 +1255,10 @@
     if (document.querySelector("[data-slash-popover]:not(.hidden)")) return true;
     if (document.querySelector("[data-mention-popover]:not(.hidden)")) return true;
     const activeCid = chatId || wb.activeChatId;
+    const activeSlot = getChatSlot(activeCid);
+    if (activeSlot?.tabbarEl?.querySelector?.(".wb-browser-dropdown:not(.hidden)")) return true;
     const activePane = getBrowserTabPaneEl(activeCid);
     if (activePane && activePane.querySelector(".wb-browser-dropdown:not(.hidden)")) return true;
-    const activeSlot = getChatSlot(activeCid);
     if (activeSlot?.bodyEl && (activeSlot.browserPanes?.size || 0) <= 1) {
       const directDrop = activeSlot.bodyEl.querySelector?.(".wb-browser-dropdown:not(.hidden)");
       if (directDrop && (!activeSlot.browserPanesHostEl || !activeSlot.browserPanesHostEl.contains?.(directDrop))) {
@@ -1265,6 +1267,39 @@
     }
     if (document.querySelector(".wb-ov-menu:not(.hidden)")) return true;
     return false;
+  }
+
+  function closeSlotDropdowns(chatId = "", { exceptEl = null, syncBounds = false } = {}) {
+    const cid = chatId || wb.activeChatId;
+    const slotEl = getChatSlotEl(cid);
+    if (!slotEl || typeof slotEl.querySelectorAll !== "function") return false;
+    let closedBrowserOverlay = false;
+    const menuSelectors = [
+      "[data-wb-tabbar-add-menu]:not(.hidden)",
+      "[data-wb-url-dropdown]:not(.hidden)",
+      "[data-wb-browser-more-menu]:not(.hidden)",
+      "[data-wb-omni-menu]:not(.hidden)",
+    ];
+    for (const sel of menuSelectors) {
+      const nodes = slotEl.querySelectorAll(sel) || [];
+      nodes.forEach((m) => {
+        if (exceptEl && m === exceptEl) return;
+        m.classList?.add?.("hidden");
+        if (m.classList?.contains?.("wb-browser-dropdown")) closedBrowserOverlay = true;
+      });
+    }
+    if (!exceptEl || !exceptEl.hasAttribute?.("data-wb-tabbar-add-menu")) {
+      slotEl.querySelector?.("[data-wb-tabbar-add-btn]")?.setAttribute?.("aria-expanded", "false");
+    }
+    if (!exceptEl || !exceptEl.hasAttribute?.("data-wb-browser-more-menu")) {
+      (slotEl.querySelectorAll("[data-wb-browser-more-btn]") || []).forEach((btn) =>
+        btn.setAttribute?.("aria-expanded", "false"),
+      );
+    }
+    if (closedBrowserOverlay && syncBounds) {
+      syncNativeBrowserBounds({ force: true });
+    }
+    return closedBrowserOverlay;
   }
 
   let _nativeBoundsRaf = 0;
@@ -2905,7 +2940,7 @@
                        return `
                        <button type="button" class="wb-ov-worker-row" data-ov-jump-worker="${esc(m.id)}" title="${esc(fullTip)}">
                          <span class="wb-ov-worker-name">${esc(m.label)}</span>
-                         ${showVerFlag ? `<span class="wb-ov-worker-flag is-${esc(ver.status)}">${ver.status === "failed" ? "⚠" : "↻"}</span>` : ""}
+                         ${showVerFlag ? `<span class="wb-ov-worker-flag is-${esc(ver.status)}" aria-label="${ver.status === "failed" ? "需介入" : "重试中"}"></span>` : ""}
                          ${qCount > 0 ? `<span class="wb-ov-worker-q">排${qCount}</span>` : ""}
                          <span class="wb-ov-worker-trail">
                            ${pct !== null ? `<span class="wb-ov-worker-pct ${ver?.status === "retrying" ? "is-retrying" : tone === "is-error" ? "is-error" : ""}">${pct}%</span>` : ""}
@@ -3052,6 +3087,7 @@
 
   function onLeavingActiveTab(chatId, cs, prevTabId, nextTabId = "") {
     if (!cs || !prevTabId || prevTabId === nextTabId) return;
+    closeSlotDropdowns(chatId, { syncBounds: false });
     const prevTab = cs.tabs.find((t) => t && t.id === prevTabId) || null;
     const wasBrowser = prevTab?.kind === "browser" || Boolean(cs.browserTabs?.has(prevTabId));
     if (!wasBrowser) return;
@@ -3061,6 +3097,8 @@
       const prevPaneEl = slot.browserPanes?.get(prevTabId)?.paneEl;
       if (prevPaneEl && typeof prevPaneEl.querySelectorAll === "function") {
         prevPaneEl.querySelectorAll("[data-wb-url-dropdown]").forEach((m) => m.classList?.add?.("hidden"));
+        prevPaneEl.querySelectorAll("[data-wb-browser-more-menu]").forEach((m) => m.classList?.add?.("hidden"));
+        prevPaneEl.querySelectorAll("[data-wb-browser-more-btn]").forEach((b) => b.setAttribute?.("aria-expanded", "false"));
       }
     }
     if (cs.browserTabs?.get(prevTabId)?.inspectMode) {
@@ -3257,6 +3295,7 @@
     const prevCid = wb.activeChatId;
     wb.overviewMenuOpen = false;
     if (prevCid) {
+      closeSlotDropdowns(prevCid, { syncBounds: false });
       resetInspectModeForChat(prevCid);
       hideNativeBrowserImmediately(prevCid, { force: true });
     } else {
@@ -3284,6 +3323,7 @@
     }
     wb.overviewMenuOpen = false;
     if (targetCid) {
+      closeSlotDropdowns(targetCid, { syncBounds: false });
       resetInspectModeForChat(targetCid);
       hideNativeBrowserImmediately(targetCid, { force: true });
     } else {
@@ -3621,34 +3661,113 @@
     const actionsEl = document.createElement("div");
     actionsEl.classList.add("wb-tabbar-actions");
 
+    const addWrap = document.createElement("div");
+    addWrap.classList.add("wb-tabbar-add-wrap");
+
+    const addMenu = document.createElement("div");
+    addMenu.classList.add("wb-browser-dropdown", "wb-tabbar-add-menu", "hidden");
+    addMenu.setAttribute("data-wb-tabbar-add-menu", "");
+    addMenu.setAttribute("role", "menu");
+
+    const addBtn = createSlotActionBtn({
+      classes: ["icon-btn", "wb-tabbar-add-btn"],
+      attrs: { "data-wb-tabbar-add-btn": "", "aria-haspopup": "menu", "aria-expanded": "false" },
+      title: "新建标签或工具",
+      ariaLabel: "新建标签或工具",
+      html: WB_SVG.plus,
+      onClick: (ev) => {
+        ev?.stopPropagation?.();
+        const willOpen = addMenu.classList.contains("hidden");
+        closeSlotDropdowns(cid, { exceptEl: willOpen ? addMenu : null, syncBounds: false });
+        addMenu.classList.toggle("hidden", !willOpen);
+        addBtn.setAttribute("aria-expanded", String(willOpen));
+        syncNativeBrowserBounds({ force: true });
+      },
+    });
+
+    const closeAddMenu = () => {
+      const wasOpen = !addMenu.classList.contains("hidden");
+      addMenu.classList.add("hidden");
+      addBtn.setAttribute("aria-expanded", "false");
+      return wasOpen;
+    };
+
     const newBrowserBtn = createSlotActionBtn({
-      attrs: { "data-wb-new-browser-tab": "" },
+      classes: ["wb-ov-menu-item"],
+      attrs: { "data-wb-new-browser-tab": "", role: "menuitem" },
       title: "新建浏览器标签",
       ariaLabel: "新建浏览器标签",
-      html: WB_SVG.browser,
-      onClick: () =>
+      html: `${WB_SVG.browser}<span>新建浏览器标签</span>`,
+      onClick: () => {
+        closeAddMenu();
         openWorkbenchTab(
           cid,
           { kind: "browser", title: "浏览器", newTab: true },
           { replaceLauncher: false },
-        ),
+        );
+      },
     });
 
     const openTermBtn = createSlotActionBtn({
-      attrs: { "data-wb-open-terminal": "" },
+      classes: ["wb-ov-menu-item"],
+      attrs: { "data-wb-open-terminal": "", role: "menuitem" },
       title: "打开内置终端",
       ariaLabel: "打开内置终端",
-      html: WB_SVG.terminal,
-      onClick: () => openWorkbenchTab(cid, { kind: "terminal", title: "终端" }),
+      html: `${WB_SVG.terminal}<span>终端</span>`,
+      onClick: () => {
+        closeAddMenu();
+        openWorkbenchTab(cid, { kind: "terminal", title: "终端" });
+      },
     });
 
+    const openFilesBtn = createSlotActionBtn({
+      classes: ["wb-ov-menu-item"],
+      attrs: { "data-wb-open-files": "", role: "menuitem" },
+      title: "文件",
+      ariaLabel: "文件",
+      html: `${WB_SVG.files}<span>文件</span>`,
+      onClick: () => {
+        closeAddMenu();
+        openWorkbenchTab(cid, { kind: "files", title: "文件" });
+      },
+    });
+
+    const openReviewBtn = createSlotActionBtn({
+      classes: ["wb-ov-menu-item"],
+      attrs: { "data-wb-open-review": "", role: "menuitem" },
+      title: "变更评审",
+      ariaLabel: "变更评审",
+      html: `${WB_SVG.review}<span>变更评审</span>`,
+      onClick: () => {
+        closeAddMenu();
+        openWorkbenchTab(cid, { kind: "review", title: "变更评审" });
+      },
+    });
+
+    const addMenuDivider = document.createElement("div");
+    addMenuDivider.classList.add("wb-browser-dropdown-divider");
+
     const newTabBtn = createSlotActionBtn({
-      attrs: { "data-wb-new-tab": "" },
+      classes: ["wb-ov-menu-item"],
+      attrs: { "data-wb-new-tab": "", role: "menuitem" },
       title: "新建标签页",
       ariaLabel: "新建标签页",
-      html: WB_SVG.plus,
-      onClick: () => openWorkbenchTab(cid, { kind: "launcher", title: "新标签页" }, { replaceLauncher: false }),
+      html: `${WB_SVG.search}<span>新标签页</span>`,
+      onClick: () => {
+        closeAddMenu();
+        openWorkbenchTab(cid, { kind: "launcher", title: "新标签页" }, { replaceLauncher: false });
+      },
     });
+
+    addMenu.appendChild(newBrowserBtn);
+    addMenu.appendChild(openTermBtn);
+    addMenu.appendChild(openFilesBtn);
+    addMenu.appendChild(openReviewBtn);
+    addMenu.appendChild(addMenuDivider);
+    addMenu.appendChild(newTabBtn);
+
+    addWrap.appendChild(addBtn);
+    addWrap.appendChild(addMenu);
 
     const hidePanelBtn = createSlotActionBtn({
       classes: ["icon-btn", "wb-hide-panel-btn"],
@@ -3659,9 +3778,7 @@
       onClick: () => hideWorkbench(cid),
     });
 
-    actionsEl.appendChild(newBrowserBtn);
-    actionsEl.appendChild(openTermBtn);
-    actionsEl.appendChild(newTabBtn);
+    actionsEl.appendChild(addWrap);
     actionsEl.appendChild(hidePanelBtn);
 
     tabbarEl.appendChild(mobileBackBtn);
@@ -7458,8 +7575,8 @@
         </div>
         <div class="wb-devtools-tools-right">
           <input type="search" class="wb-dt-search" data-dt-search value="${esc(b.networkSearch || "")}" placeholder="过滤 URL / 状态..." />
-          <button type="button" class="wb-btn" style="height:22px;padding:0 7px;font-size:10.6px;" data-dt-quote-net title="将失败的网络请求引用到对话框">${WB_SVG.quote}<span>引用异常</span></button>
-          <button type="button" class="wb-btn" style="height:22px;padding:0 6px;font-size:10.6px;" data-dt-clear="network">清空</button>
+          <button type="button" class="wb-btn wb-dt-action-btn" data-dt-quote-net title="将失败的网络请求引用到对话框">${WB_SVG.quote}<span>引用异常</span></button>
+          <button type="button" class="wb-btn wb-dt-action-btn" data-dt-clear="network">清空</button>
         </div>`;
     }
     const f = b.consoleFilter || "all";
@@ -7472,8 +7589,8 @@
       </div>
       <div class="wb-devtools-tools-right">
         <input type="search" class="wb-dt-search" data-dt-search value="${esc(b.consoleSearch || "")}" placeholder="搜索日志..." />
-        <button type="button" class="wb-btn" style="height:22px;padding:0 7px;font-size:10.6px;" data-dt-quote-con title="将最近控制台报错引用到对话框">${WB_SVG.quote}<span>引用报错</span></button>
-        <button type="button" class="wb-btn" style="height:22px;padding:0 6px;font-size:10.6px;" data-dt-clear="console">清空</button>
+        <button type="button" class="wb-btn wb-dt-action-btn" data-dt-quote-con title="将最近控制台报错引用到对话框">${WB_SVG.quote}<span>引用报错</span></button>
+        <button type="button" class="wb-btn wb-dt-action-btn" data-dt-clear="console">清空</button>
       </div>`;
   }
 
@@ -7504,21 +7621,32 @@
     const counts = getDevtoolsCounts(cs.browserShared);
     const displayNum = counts.problemCount > 0 ? counts.problemCount : counts.consoleTotal + counts.networkTotal;
 
-    // 1. Update toolbar DevTools button badge across mounted browser panes (shared telemetry counts)
-    const updateBadge = (badgeEl) => {
-      if (!badgeEl) return;
-      badgeEl.textContent = String(displayNum > 99 ? "99+" : displayNum);
-      badgeEl.classList.toggle("is-err", counts.problemCount > 0);
-      badgeEl.classList.toggle("hidden", displayNum === 0);
+    // 1. Update toolbar DevTools badge (inside more menu) and restrained 6px indicator dot on '···' button across mounted panes
+    const updatePaneIndicators = (rootEl) => {
+      if (!rootEl || typeof rootEl.querySelector !== "function") return;
+      const badgeEl = rootEl.querySelector("[data-wb-devtools-badge]");
+      if (badgeEl) {
+        badgeEl.textContent = String(displayNum > 99 ? "99+" : displayNum);
+        badgeEl.classList.toggle("is-err", counts.problemCount > 0);
+        badgeEl.classList.toggle("hidden", displayNum === 0);
+      }
+      const moreDot = rootEl.querySelector("[data-wb-browser-more-dot]");
+      if (moreDot) {
+        moreDot.classList.toggle("hidden", counts.problemCount === 0);
+      }
+      const moreBtn = rootEl.querySelector("[data-wb-browser-more-btn]");
+      if (moreBtn) {
+        moreBtn.title = counts.problemCount > 0 ? `更多操作（${counts.problemCount} 项控制台/网络异常）` : "更多操作";
+      }
     };
     if (tabId) {
-      updateBadge(queryBrowserPane(chatId, tabId, "[data-wb-devtools-badge]"));
+      updatePaneIndicators(getBrowserTabPaneEl(chatId, tabId) || getChatSlotEl(chatId));
     } else if (slot.browserPanes && slot.browserPanes.size > 0) {
       for (const paneEntry of slot.browserPanes.values()) {
-        updateBadge(paneEntry.paneEl?.querySelector?.("[data-wb-devtools-badge]"));
+        updatePaneIndicators(paneEntry.paneEl);
       }
     } else {
-      updateBadge(queryBrowserPane(chatId, "", "[data-wb-devtools-badge]"));
+      updatePaneIndicators(getChatSlotEl(chatId));
     }
 
     const targetTabId = String(tabId || "").trim() || getActiveBrowserTab(cs)?.id || "";
@@ -7617,18 +7745,26 @@
     return "";
   }
 
+  function formatBgMenuLabel(b) {
+    if (!b) return "后台画面同步";
+    if (isBgSyncPaused(b)) return "恢复后台同步";
+    if (b.autoSyncBg !== false && (b.bgBusy || isViewingBackground(b))) return "暂停后台同步";
+    return "切回后台画面";
+  }
+
   function applyBgPillStateToEl(pill, b) {
     if (!pill || !b) return;
     const paused = isBgSyncPaused(b);
-    const visible = Boolean(b.bgBusy || b.bgUrl || paused);
+    const hasBgContext = Boolean(b.bgBusy || b.bgUrl || paused);
+    const inlineVisible = Boolean(b.bgBusy);
     const live = b.autoSyncBg !== false && Boolean(b.bgBusy || isViewingBackground(b));
     const busy = b.autoSyncBg !== false && Boolean(b.bgBusy);
     const label = formatBgPillLabel(b);
-    pill.classList.toggle("hidden", !visible);
+    pill.classList.toggle("hidden", !inlineVisible);
     pill.classList.toggle("is-busy", busy);
     pill.classList.toggle("is-live", live);
     pill.classList.toggle("is-paused", paused);
-    pill.disabled = !visible;
+    pill.disabled = !hasBgContext;
     pill.title = formatBgPillTitle(b);
     pill.setAttribute("aria-label", label || "后台实时同步");
     pill.setAttribute("aria-pressed", String(live));
@@ -7638,27 +7774,48 @@
     if (lbl) lbl.textContent = label;
   }
 
+  function applyBgMenuStateToEl(item, b) {
+    if (!item || !b) return;
+    const paused = isBgSyncPaused(b);
+    const hasBgContext = Boolean(b.bgBusy || b.bgUrl || paused);
+    const live = b.autoSyncBg !== false && Boolean(b.bgBusy || isViewingBackground(b));
+    const label = formatBgMenuLabel(b);
+    const stateText = formatBgPillLabel(b);
+    item.classList.toggle("hidden", !hasBgContext);
+    item.disabled = !hasBgContext;
+    item.title = formatBgPillTitle(b);
+    const dot = item.querySelector("[data-wb-bg-menu-dot]");
+    if (dot) dot.classList.toggle("is-active", live);
+    const lbl = item.querySelector("[data-wb-bg-menu-label]");
+    if (lbl) lbl.textContent = label;
+    const st = item.querySelector("[data-wb-bg-menu-state]");
+    if (st) st.textContent = stateText;
+  }
+
   function updateBackgroundStatusIndicatorInPlace(chatId, tabId = "") {
     if (!isVisibleWorkbenchForChat(chatId)) return;
     const cs = wb.chatStates.get(chatId);
     if (!cs) return;
+    const applyToPane = (rootEl, view) => {
+      if (!rootEl || typeof rootEl.querySelector !== "function") return;
+      const pill = rootEl.querySelector("[data-wb-bg-pill]");
+      if (pill) applyBgPillStateToEl(pill, view);
+      const menuSync = rootEl.querySelector("[data-wb-bg-menu-sync]");
+      if (menuSync) applyBgMenuStateToEl(menuSync, view);
+    };
     const tid = String(tabId || "").trim();
     if (tid) {
-      const pill = queryBrowserPane(chatId, tid, "[data-wb-bg-pill]");
-      if (!pill) return;
-      applyBgPillStateToEl(pill, getBrowserTabView(cs, tid));
+      applyToPane(getBrowserTabPaneEl(chatId, tid) || getChatSlotEl(chatId), getBrowserTabView(cs, tid));
       return;
     }
     const slot = getChatSlot(chatId);
     if (slot?.browserPanes && slot.browserPanes.size > 0) {
       for (const [bid, paneEntry] of slot.browserPanes.entries()) {
-        const pill = paneEntry.paneEl?.querySelector?.("[data-wb-bg-pill]");
-        if (pill) applyBgPillStateToEl(pill, getBrowserTabView(cs, bid));
+        applyToPane(paneEntry.paneEl, getBrowserTabView(cs, bid));
       }
       return;
     }
-    const pill = queryBrowserPane(chatId, "", "[data-wb-bg-pill]");
-    if (pill) applyBgPillStateToEl(pill, cs.browser);
+    applyToPane(getChatSlotEl(chatId), cs.browser);
   }
 
   function syncLiveBackgroundViewIfVisible(chatId, tabId = "") {
@@ -7924,6 +8081,7 @@
       b.devtoolsOpen = false;
       drawer.classList.add("hidden");
       paneEl.querySelector("[data-wb-browser-devtools]")?.classList.remove("active");
+      paneEl.querySelector("[data-wb-browser-more-btn]")?.classList.toggle("active", Boolean(b.devtoolsOpen || b.serversDrawerOpen));
       scheduleNativeBrowserBoundsSync({ force: true, defer: true });
     });
 
@@ -8042,13 +8200,32 @@
 
     const chat = getChatById(cid);
     const canInspect = canInspectDisplayedBrowser(chat, cs, targetTid);
+    const runningServers = getChatPreviewServers(chat, cs).filter((s) => s.status === "running" || s.status === "starting");
     const inspectBtn = q("[data-wb-browser-inspect]");
     if (inspectBtn) {
       inspectBtn.classList.toggle("active", Boolean(b.inspectMode));
       inspectBtn.disabled = !displayedUrl || !canInspect;
+      inspectBtn.setAttribute("aria-pressed", String(Boolean(b.inspectMode)));
       inspectBtn.title = canInspect
         ? "选取元素：开启后在页面点击元素并备注，加入底部对话框"
         : "Web 模式下仅同源本地预览服务支持选元素";
+    }
+    const moreBtn = q("[data-wb-browser-more-btn]");
+    if (moreBtn) {
+      moreBtn.classList.toggle("active", Boolean(b.devtoolsOpen || b.serversDrawerOpen));
+    }
+    const devtoolsBtn = q("[data-wb-browser-devtools]");
+    if (devtoolsBtn) {
+      devtoolsBtn.classList.toggle("active", Boolean(b.devtoolsOpen));
+    }
+    const serversBtn = q("[data-wb-browser-servers]");
+    if (serversBtn) {
+      serversBtn.classList.toggle("active", Boolean(b.serversDrawerOpen));
+    }
+    const serversCountEl = q("[data-wb-servers-count]");
+    if (serversCountEl) {
+      serversCountEl.textContent = String(runningServers.length);
+      serversCountEl.classList.toggle("hidden", runningServers.length === 0);
     }
     qAll("[data-wb-browser-snap]").forEach((btn) => {
       btn.disabled = !displayedUrl;
@@ -8061,34 +8238,25 @@
     if (helperBar) {
       const wasHidden = helperBar.classList.contains("hidden");
       const msgEl = helperBar.querySelector("[data-wb-helper-msg]");
-      let defaultMsg = helperBar.getAttribute("data-default-msg") || "";
-      if (displayedError) {
-        defaultMsg = `加载提示：${displayedError}`;
-      } else if (!native && displayedUrl) {
-        if (canInspect) {
-          const srv = matchPreviewServerForUrl(displayedUrl, getChatPreviewServers(chat, cs));
-          defaultMsg = srv?.domain
-            ? `已通过同源代理预览 ${srv.domain}${srv.port ? ` (→ 127.0.0.1:${srv.port})` : ""}，支持「选取元素」直接加入对话框`
-            : "已通过同源本地代理加载，支持「选取元素」直接加入对话框";
-        } else {
-          defaultMsg = "Web 降级视图：若外站禁止嵌入或需选元素，可使用原生客户端 / 系统浏览器 / Chrome 快照";
-        }
-      } else {
-        defaultMsg = "";
-      }
+      const exitBtn = helperBar.querySelector("[data-wb-exit-inspect]");
+      const defaultMsg = displayedError ? `加载失败：${displayedError}` : "";
       helperBar.setAttribute("data-default-msg", defaultMsg);
       if (b.inspectMode) {
-        helperBar.classList.remove("hidden");
+        helperBar.classList.remove("hidden", "is-error");
         helperBar.classList.add("is-inspect");
         if (msgEl) {
-          msgEl.textContent = "选取元素模式已开启：在页面中点击目标元素并输入备注，即可加入底部对话框（不直接发送）";
+          msgEl.textContent = "选取元素模式：点击页面元素并备注，将加入底部对话框";
         }
+        if (exitBtn) exitBtn.classList.remove("hidden");
       } else {
         helperBar.classList.remove("is-inspect");
+        if (exitBtn) exitBtn.classList.add("hidden");
         if (defaultMsg) {
           helperBar.classList.remove("hidden");
+          helperBar.classList.add("is-error");
           if (msgEl) msgEl.textContent = defaultMsg;
         } else {
+          helperBar.classList.remove("is-error");
           helperBar.classList.add("hidden");
         }
       }
@@ -8158,19 +8326,9 @@
       pushDrop({ title: r.title || shortUrlTitle(r.url), url: r.url, badge: resourceKindLabel(r.kind), active: false });
     }
 
-    let defaultHelperText = "";
-    if (displayedError) {
-      defaultHelperText = `加载提示：${displayedError}`;
-    } else if (!native && displayedUrl && !canInspect) {
-      defaultHelperText = "Web 降级视图：若外站禁止嵌入或需选元素，可使用原生客户端 / 系统浏览器 / Chrome 快照";
-    } else if (!native && displayedUrl && canInspect) {
-      const srv = iframeInfo.server || matchPreviewServerForUrl(displayedUrl, servers);
-      defaultHelperText = srv?.domain
-        ? `已通过同源代理预览 ${srv.domain}${srv.port ? ` (→ 127.0.0.1:${srv.port})` : ""}，支持「选取元素」直接加入对话框`
-        : "已通过同源本地代理加载，支持「选取元素」直接加入对话框";
-    }
+    const defaultHelperText = displayedError ? `加载失败：${displayedError}` : "";
     const helperText = b.inspectMode
-      ? "选取元素模式已开启：点击页面元素并输入备注，将作为元素引用芯片加入底部对话框"
+      ? "选取元素模式：点击页面元素并备注，将加入底部对话框"
       : defaultHelperText;
 
     const viewportMode = b.serversDrawerOpen ? "servers" : displayedUrl ? "live" : "empty";
@@ -8204,21 +8362,25 @@
     const dtCounts = getDevtoolsCounts(b);
     const dtBadgeNum = dtCounts.problemCount > 0 ? dtCounts.problemCount : dtCounts.consoleTotal + dtCounts.networkTotal;
     const bgPillPaused = isBgSyncPaused(b);
-    const bgPillVisible = Boolean(b.bgBusy || b.bgUrl || bgPillPaused);
+    const bgHasContext = Boolean(b.bgBusy || b.bgUrl || bgPillPaused);
+    const bgPillInlineVisible = Boolean(b.bgBusy);
     const bgPillLive = b.autoSyncBg !== false && Boolean(b.bgBusy || viewingBg);
     const bgPillBusy = b.autoSyncBg !== false && Boolean(b.bgBusy);
     const bgPillLabel = formatBgPillLabel(b);
+    const bgMenuLabel = formatBgMenuLabel(b);
 
     bodyEl.innerHTML = `
       <div class="wb-browser-wrap" data-wb-browser-tab-id="${esc(tab.id)}">
         <div class="wb-browser-bar">
-          <button type="button" class="icon-btn" data-wb-nav="back" ${native ? (!displayedCanGoBack ? "disabled" : "") : !displayedUrl ? "disabled" : ""} title="后退" aria-label="后退">${WB_SVG.back}</button>
-          <button type="button" class="icon-btn" data-wb-nav="forward" ${native ? (!displayedCanGoForward ? "disabled" : "") : !displayedUrl ? "disabled" : ""} title="前进" aria-label="前进">${WB_SVG.forward}</button>
-          <button type="button" class="icon-btn" data-wb-nav="reload" title="刷新" aria-label="刷新">${WB_SVG.reload}</button>
+          <div class="wb-browser-nav-group">
+            <button type="button" class="icon-btn" data-wb-nav="back" ${native ? (!displayedCanGoBack ? "disabled" : "") : !displayedUrl ? "disabled" : ""} title="后退" aria-label="后退">${WB_SVG.back}</button>
+            <button type="button" class="icon-btn" data-wb-nav="forward" ${native ? (!displayedCanGoForward ? "disabled" : "") : !displayedUrl ? "disabled" : ""} title="前进" aria-label="前进">${WB_SVG.forward}</button>
+            <button type="button" class="icon-btn" data-wb-nav="reload" title="刷新" aria-label="刷新">${WB_SVG.reload}</button>
+          </div>
 
           <div class="wb-browser-url-wrap">
             <input type="text" class="wb-browser-url" data-wb-browser-url value="${esc(displayedUrl)}" placeholder="${esc(boundUrl ? `输入网址或打开 ${boundUrl}` : "输入网址或选择本地服务...")}" spellcheck="false" />
-            <button type="button" class="wb-browser-url-drop-btn" data-wb-url-drop-btn title="本对话域名、本地服务与会话链接">${WB_SVG.chevDown}</button>
+            <button type="button" class="wb-browser-url-drop-btn" data-wb-url-drop-btn title="本对话域名、本地服务与会话链接" aria-label="快捷链接">${WB_SVG.chevDown}</button>
             <div class="wb-browser-dropdown hidden" data-wb-url-dropdown>
               ${
                 dropdownItems.length
@@ -8247,10 +8409,10 @@
 
           <button
             type="button"
-            class="wb-btn wb-bg-pill ${bgPillBusy ? "is-busy" : ""} ${bgPillLive ? "is-live" : ""} ${bgPillPaused ? "is-paused" : ""} ${bgPillVisible ? "" : "hidden"}"
+            class="wb-btn wb-bg-pill ${bgPillBusy ? "is-busy" : ""} ${bgPillLive ? "is-live" : ""} ${bgPillPaused ? "is-paused" : ""} ${bgPillInlineVisible ? "" : "hidden"}"
             data-wb-bg-pill
             data-wb-sync-bg
-            ${bgPillVisible ? "" : "disabled"}
+            ${bgHasContext ? "" : "disabled"}
             title="${esc(formatBgPillTitle(b))}"
             aria-label="${esc(bgPillLabel || "后台实时同步")}"
             aria-pressed="${String(bgPillLive)}"
@@ -8266,28 +8428,69 @@
             <span class="wb-bg-dot is-active" aria-hidden="true"></span>
             <span class="wb-bar-txt truncate shimmer-text" data-wb-agent-busy-text>${esc(b.agentActionLabel || "执行中...")}</span>
           </span>
-          <button type="button" class="wb-btn ${b.inspectMode ? "active" : ""}" data-wb-browser-inspect ${!displayedUrl || !canInspect ? "disabled" : ""} title="${canInspect ? "选取元素：开启后在页面点击元素并备注，加入底部对话框" : "Web 模式下仅同源本地预览服务支持选元素"}" aria-label="选取元素">${WB_SVG.inspect}<span class="wb-bar-txt">选取元素</span></button>
-          <button type="button" class="wb-btn ${b.devtoolsOpen ? "active" : ""}" data-wb-browser-devtools title="展开 / 收起控制台与网络调试面板" aria-label="控制台与网络">
-            ${WB_SVG.devtools}<span class="wb-bar-txt">控制台</span>
-            <span class="wb-dt-badge ${dtCounts.problemCount > 0 ? "is-err" : ""} ${dtBadgeNum === 0 ? "hidden" : ""}" data-wb-devtools-badge>${dtBadgeNum > 99 ? "99+" : dtBadgeNum}</span>
-          </button>
-          <button type="button" class="wb-btn" data-wb-browser-snap ${!displayedUrl ? "disabled" : ""} title="截取当前页面并收录为本对话佐证" aria-label="页面截图">${WB_SVG.camera}</button>
-          <button type="button" class="wb-btn ${b.serversDrawerOpen ? "active" : ""}" data-wb-browser-servers title="管理本对话隔离本地预览服务" aria-label="本地服务">${WB_SVG.server}${runningServers.length ? `<span>${runningServers.length}</span>` : ""}</button>
-          <button type="button" class="wb-btn" data-wb-browser-external ${!displayedUrl ? "disabled" : ""} title="在系统浏览器打开" aria-label="外部打开">${WB_SVG.external}</button>
+
+          <div class="wb-browser-actions">
+            <button type="button" class="wb-btn${b.inspectMode ? " active" : ""}" data-wb-browser-inspect ${!displayedUrl || !canInspect ? "disabled" : ""} title="${canInspect ? "选取元素：开启后在页面点击元素并备注，加入底部对话框" : "Web 模式下仅同源本地预览服务支持选元素"}" aria-label="选取元素" aria-pressed="${String(Boolean(b.inspectMode))}">${WB_SVG.inspect}</button>
+            <div class="wb-browser-more-wrap">
+              <button
+                type="button"
+                class="wb-btn wb-browser-more-btn${b.devtoolsOpen || b.serversDrawerOpen ? " active" : ""}"
+                data-wb-browser-more-btn
+                title="${dtCounts.problemCount > 0 ? `更多操作（${dtCounts.problemCount} 项控制台/网络异常）` : "更多操作"}"
+                aria-label="更多操作"
+                aria-haspopup="menu"
+                aria-expanded="false"
+              >
+                ${WB_SVG.dotsH}
+                <span class="wb-browser-more-dot ${dtCounts.problemCount > 0 ? "" : "hidden"}" data-wb-browser-more-dot aria-hidden="true"></span>
+              </button>
+              <div class="wb-browser-dropdown wb-browser-more-menu hidden" data-wb-browser-more-menu role="menu">
+                <button type="button" class="wb-ov-menu-item wb-more-item ${b.devtoolsOpen ? "active" : ""}" data-wb-browser-devtools role="menuitem" title="展开 / 收起控制台与网络调试面板">
+                  <span class="wb-more-icon">${WB_SVG.devtools}</span>
+                  <span class="wb-more-label">控制台与网络</span>
+                  <span class="wb-dt-badge ${dtCounts.problemCount > 0 ? "is-err" : ""} ${dtBadgeNum === 0 ? "hidden" : ""}" data-wb-devtools-badge>${dtBadgeNum > 99 ? "99+" : dtBadgeNum}</span>
+                </button>
+                <button type="button" class="wb-ov-menu-item wb-more-item" data-wb-browser-snap ${!displayedUrl ? "disabled" : ""} role="menuitem" title="截取当前页面并收录为本对话佐证">
+                  <span class="wb-more-icon">${WB_SVG.camera}</span>
+                  <span class="wb-more-label">截取页面佐证</span>
+                </button>
+                <button type="button" class="wb-ov-menu-item wb-more-item ${b.serversDrawerOpen ? "active" : ""}" data-wb-browser-servers role="menuitem" title="管理本对话隔离本地预览服务">
+                  <span class="wb-more-icon">${WB_SVG.server}</span>
+                  <span class="wb-more-label">本地预览服务</span>
+                  <span class="wb-more-meta ${runningServers.length ? "" : "hidden"}" data-wb-servers-count>${runningServers.length}</span>
+                </button>
+                <button type="button" class="wb-ov-menu-item wb-more-item" data-wb-browser-external ${!displayedUrl ? "disabled" : ""} role="menuitem" title="在系统浏览器打开">
+                  <span class="wb-more-icon">${WB_SVG.external}</span>
+                  <span class="wb-more-label">在系统浏览器打开</span>
+                </button>
+                <button
+                  type="button"
+                  class="wb-ov-menu-item wb-more-item ${bgHasContext ? "" : "hidden"}"
+                  data-wb-bg-menu-sync
+                  data-wb-sync-bg
+                  ${bgHasContext ? "" : "disabled"}
+                  role="menuitem"
+                  title="${esc(formatBgPillTitle(b))}"
+                >
+                  <span class="wb-more-icon"><span class="wb-bg-dot ${bgPillLive ? "is-active" : ""}" data-wb-bg-menu-dot></span></span>
+                  <span class="wb-more-label" data-wb-bg-menu-label>${esc(bgMenuLabel)}</span>
+                  <span class="wb-more-meta" data-wb-bg-menu-state>${esc(bgPillLabel)}</span>
+                </button>
+                <div class="wb-browser-dropdown-divider"></div>
+                <button type="button" class="wb-ov-menu-item wb-more-item" data-wb-more-new-browser-tab role="menuitem" title="新建浏览器标签">
+                  <span class="wb-more-icon">${WB_SVG.plus}</span>
+                  <span class="wb-more-label">新建浏览器标签</span>
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
 
         <div class="wb-watch-slot hidden" data-wb-browser-watch-slot></div>
 
-        <div class="wb-browser-helper-bar ${b.inspectMode ? "is-inspect" : ""} ${helperText ? "" : "hidden"}" data-wb-browser-helper data-default-msg="${esc(defaultHelperText)}">
+        <div class="wb-browser-helper-bar ${b.inspectMode ? "is-inspect" : displayedError ? "is-error" : ""} ${helperText ? "" : "hidden"}" data-wb-browser-helper data-default-msg="${esc(defaultHelperText)}">
           <span class="truncate" data-wb-helper-msg>${esc(helperText)}</span>
-          ${
-            !native && displayedUrl && !canInspect
-              ? `<div style="display:flex;gap:5px;flex-shrink:0;">
-                   <button type="button" class="wb-btn" style="height:21px;font-size:10.8px;" data-wb-browser-snap>Chrome 快照预览</button>
-                   <button type="button" class="wb-btn" style="height:21px;font-size:10.8px;" data-wb-browser-external>在系统浏览器打开</button>
-                 </div>`
-              : ""
-          }
+          <button type="button" class="wb-helper-exit-btn ${b.inspectMode ? "" : "hidden"}" data-wb-exit-inspect title="退出选取元素">退出</button>
         </div>
 
         <div class="wb-browser-viewport" data-wb-browser-viewport data-wb-viewport-mode="${viewportMode}">
@@ -8317,7 +8520,17 @@
 
     const urlInput = bodyEl.querySelector("[data-wb-browser-url]");
     const dropdown = bodyEl.querySelector("[data-wb-url-dropdown]");
+    const moreBtn = bodyEl.querySelector("[data-wb-browser-more-btn]");
+    const moreMenu = bodyEl.querySelector("[data-wb-browser-more-menu]");
     const iframe = bodyEl.querySelector("[data-wb-browser-iframe]");
+
+    const closeMoreMenu = ({ syncBounds = false } = {}) => {
+      const wasOpen = Boolean(moreMenu && !moreMenu.classList.contains("hidden"));
+      moreMenu?.classList.add("hidden");
+      moreBtn?.setAttribute("aria-expanded", "false");
+      if (wasOpen && syncBounds) syncNativeBrowserBounds({ force: true });
+      return wasOpen;
+    };
 
     const navigateToUrl = (raw) => {
       const next = normalizeNavUrl(raw);
@@ -8326,6 +8539,7 @@
         return;
       }
       dropdown?.classList.add("hidden");
+      closeMoreMenu({ syncBounds: false });
       if (isViewingBackground(b) && bt.boundBgTabId) {
         const bgTid = bt.boundBgTabId;
         upsertLocalBgTab(cs, bgTid, { url: next, loading: true, error: "" }, { makeActive: true, touch: true });
@@ -8387,14 +8601,32 @@
       renderWorkbenchShell({ forceBody: true });
     };
 
-    bodyEl.querySelector("[data-wb-sync-bg]")?.addEventListener("click", () => {
-      dropdown?.classList.add("hidden");
-      toggleBackgroundLiveSync(chat.id, tab.id);
+    bodyEl.querySelectorAll("[data-wb-sync-bg]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        dropdown?.classList.add("hidden");
+        const closedMore = closeMoreMenu({ syncBounds: false });
+        toggleBackgroundLiveSync(chat.id, tab.id);
+        if (closedMore) syncNativeBrowserBounds({ force: true });
+      });
     });
 
     bodyEl.querySelector("[data-wb-dropdown-new-browser-tab]")?.addEventListener("click", () => {
       dropdown?.classList.add("hidden");
       openWorkbenchTab(chat.id, { kind: "browser", title: "浏览器", newTab: true }, { replaceLauncher: false });
+    });
+
+    bodyEl.querySelector("[data-wb-more-new-browser-tab]")?.addEventListener("click", () => {
+      closeMoreMenu({ syncBounds: false });
+      openWorkbenchTab(chat.id, { kind: "browser", title: "浏览器", newTab: true }, { replaceLauncher: false });
+    });
+
+    moreBtn?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const willOpen = Boolean(moreMenu?.classList.contains("hidden"));
+      closeSlotDropdowns(chat.id, { exceptEl: willOpen ? moreMenu : null, syncBounds: false });
+      moreMenu?.classList.toggle("hidden", !willOpen);
+      moreBtn.setAttribute("aria-expanded", String(willOpen));
+      syncNativeBrowserBounds({ force: true });
     });
 
     urlInput?.addEventListener("keydown", (ev) => {
@@ -8403,13 +8635,15 @@
         navigateToUrl(urlInput.value);
       } else if (ev.key === "Escape") {
         dropdown?.classList.add("hidden");
+        closeMoreMenu({ syncBounds: false });
         syncNativeBrowserBounds({ force: true });
       }
     });
 
     bodyEl.querySelector("[data-wb-url-drop-btn]")?.addEventListener("click", (ev) => {
       ev.stopPropagation();
-      const willOpen = dropdown?.classList.contains("hidden");
+      const willOpen = Boolean(dropdown?.classList.contains("hidden"));
+      closeSlotDropdowns(chat.id, { exceptEl: willOpen ? dropdown : null, syncBounds: false });
       dropdown?.classList.toggle("hidden", !willOpen);
       syncNativeBrowserBounds({ force: true });
     });
@@ -8488,10 +8722,12 @@
     }
 
     bodyEl.querySelector("[data-wb-browser-devtools]")?.addEventListener("click", () => {
+      closeMoreMenu({ syncBounds: false });
       bt.devtoolsOpen = !bt.devtoolsOpen;
       const drawer = bodyEl.querySelector("[data-wb-devtools-drawer]");
       drawer?.classList.toggle("hidden", !bt.devtoolsOpen);
       bodyEl.querySelector("[data-wb-browser-devtools]")?.classList.toggle("active", bt.devtoolsOpen);
+      moreBtn?.classList.toggle("active", Boolean(bt.devtoolsOpen || bt.serversDrawerOpen));
       if (bt.devtoolsOpen) {
         void hydrateTelemetryIfNeeded(chat.id);
         updateDevtoolsInPlace(chat.id, tab.id);
@@ -8499,9 +8735,8 @@
       scheduleNativeBrowserBoundsSync({ force: true, defer: true });
     });
 
-    bodyEl.querySelector("[data-wb-browser-inspect]")?.addEventListener("click", () => {
-      if (!canInspectDisplayedBrowser(chat, cs, tab.id)) return;
-      bt.inspectMode = !bt.inspectMode;
+    const applyInspectToggle = (nextEnabled, { showToast = false } = {}) => {
+      bt.inspectMode = Boolean(nextEnabled);
       if (native) {
         const navTarget = getNativeCommandSlotAndTab(bt, tab.id);
         postNative(
@@ -8518,12 +8753,24 @@
         sendIframeInspect(bt.inspectMode);
       }
       updateBrowserToolbarInPlace(cs, chat.id, { tabId: tab.id });
-      if (bt.inspectMode) {
+      if (showToast && bt.inspectMode) {
         B.showToast("选取元素已开启：请在页面中点击元素并填写备注");
       }
+    };
+
+    bodyEl.querySelector("[data-wb-browser-inspect]")?.addEventListener("click", () => {
+      if (!canInspectDisplayedBrowser(chat, cs, tab.id)) return;
+      closeMoreMenu({ syncBounds: true });
+      applyInspectToggle(!bt.inspectMode, { showToast: true });
+    });
+
+    bodyEl.querySelector("[data-wb-exit-inspect]")?.addEventListener("click", () => {
+      if (!bt.inspectMode) return;
+      applyInspectToggle(false);
     });
 
     bodyEl.querySelector("[data-wb-browser-servers]")?.addEventListener("click", () => {
+      closeMoreMenu({ syncBounds: false });
       bt.serversDrawerOpen = !bt.serversDrawerOpen;
       if (bt.serversDrawerOpen) hideNativeBrowserImmediately(chat.id);
       renderWorkbenchShell({ forceBody: true });
@@ -8531,6 +8778,7 @@
 
     bodyEl.querySelectorAll("[data-wb-browser-external]").forEach((btn) => {
       btn.addEventListener("click", () => {
+        closeMoreMenu({ syncBounds: true });
         const safeUrl = normalizeNavUrl(getDisplayedBrowserUrl(b));
         if (!safeUrl) {
           B.showToast("仅支持在外部打开 http:// 或 https:// 网址", true);
@@ -8556,6 +8804,7 @@
 
     bodyEl.querySelectorAll("[data-wb-browser-snap]").forEach((btn) => {
       btn.addEventListener("click", async () => {
+        closeMoreMenu({ syncBounds: true });
         const snapUrl = getDisplayedBrowserUrl(b);
         const snapTitle = getDisplayedBrowserTitle(b);
         const slotName = getDisplayedBrowserSlot(b);
@@ -9083,25 +9332,61 @@
     document.addEventListener("visibilitychange", () => syncNativeBrowserBounds({ force: true }));
 
     document.addEventListener("click", (ev) => {
-      if (wb.overviewMenuOpen && !ev.target.closest("[data-ov-menu],[data-ov-menu-btn]")) {
+      const target = ev?.target;
+      const hit = (sel) => Boolean(target && typeof target.closest === "function" && target.closest(sel));
+      if (wb.overviewMenuOpen && !hit("[data-ov-menu],[data-ov-menu-btn]")) {
         wb.overviewMenuOpen = false;
         document.querySelectorAll("[data-ov-menu]").forEach((m) => m.classList.add("hidden"));
       }
       const activeSlotEl = getChatSlotEl(wb.activeChatId);
       if (activeSlotEl) {
+        let closedBrowserOverlay = false;
         activeSlotEl.querySelectorAll("[data-wb-omni-menu]:not(.hidden)").forEach((m) => {
-          if (!ev.target.closest("[data-wb-omni-menu],[data-wb-omni-menu-btn]")) m.classList.add("hidden");
+          if (!hit("[data-wb-omni-menu],[data-wb-omni-menu-btn]")) m.classList.add("hidden");
         });
-        activeSlotEl.querySelectorAll("[data-wb-url-dropdown]:not(.hidden)").forEach((m) => {
-          if (!ev.target.closest("[data-wb-url-dropdown],[data-wb-url-drop-btn]")) {
+        activeSlotEl.querySelectorAll("[data-wb-tabbar-add-menu]:not(.hidden)").forEach((m) => {
+          if (!hit("[data-wb-tabbar-add-menu],[data-wb-tabbar-add-btn]")) {
             m.classList.add("hidden");
-            syncNativeBrowserBounds({ force: true });
+            activeSlotEl.querySelector("[data-wb-tabbar-add-btn]")?.setAttribute("aria-expanded", "false");
+            closedBrowserOverlay = true;
           }
         });
+        activeSlotEl.querySelectorAll("[data-wb-browser-more-menu]:not(.hidden)").forEach((m) => {
+          if (!hit("[data-wb-browser-more-menu],[data-wb-browser-more-btn]")) {
+            m.classList.add("hidden");
+            activeSlotEl.querySelectorAll("[data-wb-browser-more-btn]").forEach((b) => b.setAttribute("aria-expanded", "false"));
+            closedBrowserOverlay = true;
+          }
+        });
+        activeSlotEl.querySelectorAll("[data-wb-url-dropdown]:not(.hidden)").forEach((m) => {
+          if (!hit("[data-wb-url-dropdown],[data-wb-url-drop-btn]")) {
+            m.classList.add("hidden");
+            closedBrowserOverlay = true;
+          }
+        });
+        if (closedBrowserOverlay) {
+          syncNativeBrowserBounds({ force: true });
+        }
       }
       if (wb.activeChatId) {
         const curCs = wb.chatStates.get(wb.activeChatId);
-        if (curCs?.diffBranchDropdownOpen && !ev.target.closest("[data-wb-branch-popover],[data-wb-branch-btn]")) {
+        if (curCs?.diffBranchDropdownOpen && !hit("[data-wb-branch-popover],[data-wb-branch-btn]")) {
+          curCs.diffBranchDropdownOpen = false;
+          rerenderIfActive(wb.activeChatId, "review");
+        }
+      }
+    });
+
+    document.addEventListener("keydown", (ev) => {
+      if (ev?.key !== "Escape") return;
+      if (wb.overviewMenuOpen) {
+        wb.overviewMenuOpen = false;
+        document.querySelectorAll("[data-ov-menu]").forEach((m) => m.classList.add("hidden"));
+      }
+      if (wb.activeChatId) {
+        closeSlotDropdowns(wb.activeChatId, { syncBounds: true });
+        const curCs = wb.chatStates.get(wb.activeChatId);
+        if (curCs?.diffBranchDropdownOpen) {
           curCs.diffBranchDropdownOpen = false;
           rerenderIfActive(wb.activeChatId, "review");
         }
@@ -9169,7 +9454,8 @@
     const cs = wb.chatStates.get(payload.chatId);
     if (!cs) return;
     if (payload.server) {
-      const list = Array.isArray(cs.previewServers) ? [...cs.previewServers] : [];
+      const baseList = getChatPreviewServers(getChatById(payload.chatId), cs);
+      const list = Array.isArray(baseList) ? [...baseList] : [];
       const idx = list.findIndex((s) => s.id === payload.server.id);
       if (idx >= 0) list[idx] = payload.server;
       else list.unshift(payload.server);
@@ -9224,13 +9510,30 @@
       const activeBView = activeBt ? activeBt.view : cs.browser;
       if (activeTab?.kind === "resources" || (activeTab?.kind === "browser" && (!getDisplayedBrowserUrl(activeBView) || activeBView.serversDrawerOpen))) {
         renderWorkbenchShell({ forceBody: true });
-      } else if (activeTab?.kind === "browser" && !isNativeBrowser() && !isViewingBackground(activeBView) && activeBt?.url) {
-        const matched = matchPreviewServerForUrl(activeBt.url, cs.previewServers);
-        const iframe = queryBrowserPane(payload.chatId, activeTab.id, "[data-wb-browser-iframe]");
-        const wantPrefix = matched ? `/api/preview-proxy/${encodeURIComponent(matched.id)}/` : "";
-        if (wantPrefix && iframe && !String(iframe.getAttribute("src") || "").startsWith(wantPrefix)) {
-          activeBt.navNonce++;
-          renderWorkbenchShell({ forceBody: true });
+      } else if (activeTab?.kind === "browser") {
+        const runningCount = getChatPreviewServers(getChatById(payload.chatId), cs).filter(
+          (s) => s.status === "running" || s.status === "starting",
+        ).length;
+        const slot = getChatSlot(payload.chatId);
+        const updateSrvCount = (rootEl) => {
+          const el = rootEl?.querySelector?.("[data-wb-servers-count]");
+          if (!el) return;
+          el.textContent = String(runningCount);
+          el.classList.toggle("hidden", runningCount === 0);
+        };
+        if (slot?.browserPanes?.size > 0) {
+          for (const pe of slot.browserPanes.values()) updateSrvCount(pe.paneEl);
+        } else {
+          updateSrvCount(getChatSlotEl(payload.chatId));
+        }
+        if (!isNativeBrowser() && !isViewingBackground(activeBView) && activeBt?.url) {
+          const matched = matchPreviewServerForUrl(activeBt.url, cs.previewServers);
+          const iframe = queryBrowserPane(payload.chatId, activeTab.id, "[data-wb-browser-iframe]");
+          const wantPrefix = matched ? `/api/preview-proxy/${encodeURIComponent(matched.id)}/` : "";
+          if (wantPrefix && iframe && !String(iframe.getAttribute("src") || "").startsWith(wantPrefix)) {
+            activeBt.navNonce++;
+            renderWorkbenchShell({ forceBody: true });
+          }
         }
       }
     } else {
@@ -10755,7 +11058,7 @@
         shared.networkLogs = [];
         cleared = true;
       }
-      if (cleared && isVisibleWorkbenchForChat(payload.chatId)) {
+      if ((cleared || !payload.summary) && isVisibleWorkbenchForChat(payload.chatId)) {
         updateDevtoolsInPlace(payload.chatId);
         return;
       }
@@ -10764,19 +11067,30 @@
     if (isVisibleWorkbenchForChat(payload.chatId) && sum && shared.consoleLogs.length === 0 && shared.networkLogs.length === 0) {
       const problems = Number(sum.errorCount || 0) + Number(sum.failedNetworkCount || 0);
       const total = problems > 0 ? problems : Number(sum.consoleTotal || 0) + Number(sum.networkTotal || 0);
-      const applyBadge = (badgeEl) => {
-        if (!badgeEl) return;
-        badgeEl.textContent = String(total > 99 ? "99+" : total);
-        badgeEl.classList.toggle("is-err", problems > 0);
-        badgeEl.classList.toggle("hidden", total === 0);
+      const applyIndicators = (rootEl) => {
+        if (!rootEl || typeof rootEl.querySelector !== "function") return;
+        const badgeEl = rootEl.querySelector("[data-wb-devtools-badge]");
+        if (badgeEl) {
+          badgeEl.textContent = String(total > 99 ? "99+" : total);
+          badgeEl.classList.toggle("is-err", problems > 0);
+          badgeEl.classList.toggle("hidden", total === 0);
+        }
+        const moreDot = rootEl.querySelector("[data-wb-browser-more-dot]");
+        if (moreDot) {
+          moreDot.classList.toggle("hidden", problems === 0);
+        }
+        const moreBtn = rootEl.querySelector("[data-wb-browser-more-btn]");
+        if (moreBtn) {
+          moreBtn.title = problems > 0 ? `更多操作（${problems} 项控制台/网络异常）` : "更多操作";
+        }
       };
       const slot = getChatSlot(payload.chatId);
       if (slot?.browserPanes && slot.browserPanes.size > 0) {
         for (const paneEntry of slot.browserPanes.values()) {
-          applyBadge(paneEntry.paneEl?.querySelector?.("[data-wb-devtools-badge]"));
+          applyIndicators(paneEntry.paneEl);
         }
       } else {
-        applyBadge(queryBrowserPane(payload.chatId, "", "[data-wb-devtools-badge]"));
+        applyIndicators(getChatSlotEl(payload.chatId));
       }
     }
   }
