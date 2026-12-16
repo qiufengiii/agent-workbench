@@ -106,40 +106,248 @@ function isAuthorMatchingAccount(authorRaw, { myUserName = "", myDisplayName = "
   return false;
 }
 
-function parseGenericReviewInput(input = {}, pluginHost = null) {
+function firstNonEmpty(...values) {
+  for (const val of values) {
+    if (val === undefined || val === null) continue;
+    const str = String(val).trim();
+    if (str) return str;
+  }
+  return "";
+}
+
+function copyCustomUserIdFields(target, sourceObj) {
+  if (!sourceObj || typeof sourceObj !== "object" || Array.isArray(sourceObj)) return;
+  for (const [key, val] of Object.entries(sourceObj)) {
+    if (/userid$/i.test(key) && val !== undefined && val !== null) {
+      const str = String(val).trim();
+      if (str) target[key] = str;
+    }
+  }
+}
+
+function hasMentionTargetId(target) {
+  if (!target || typeof target !== "object" || Array.isArray(target)) return false;
+  return Boolean(target.isAll || getReviewerId(target));
+}
+
+function hasValidMentionTarget(target) {
+  if (!target || typeof target !== "object" || Array.isArray(target)) return false;
+  return Boolean(target.isAll || getReviewerId(target) || firstNonEmpty(target.name));
+}
+
+function selectPreferredMentionCandidate(candidates = []) {
+  for (const cand of candidates) {
+    if (hasMentionTargetId(cand)) return cand;
+  }
+  for (const cand of candidates) {
+    if (hasValidMentionTarget(cand)) return cand;
+  }
+  return null;
+}
+
+function mergeMentionTargetIntoMentions(explicitMentions = [], target = null) {
+  const list = Array.isArray(explicitMentions) ? explicitMentions.filter((m) => m && typeof m === "object") : [];
+  if (!target || typeof target !== "object") return list;
+  const targetIsAll = Boolean(target.isAll || String(getReviewerId(target)).toLowerCase() === "all");
+  const targetUid = targetIsAll ? "all" : getReviewerId(target);
+  const targetName = firstNonEmpty(target.name, target.displayName, target.senderName)
+    .replace(/^@+/, "")
+    .toLowerCase();
+  if (!targetIsAll && !targetUid && !targetName) return list;
+
+  const exists = list.some((item) => {
+    const itemIsAll = Boolean(item.isAll || String(getReviewerId(item)).toLowerCase() === "all");
+    if (targetIsAll || itemIsAll) return targetIsAll && itemIsAll;
+    const itemUid = getReviewerId(item);
+    if (targetUid && itemUid) return targetUid === itemUid;
+    if (!targetUid && targetName) {
+      const itemName = firstNonEmpty(item.name, item.displayName, item.senderName).replace(/^@+/, "").toLowerCase();
+      return Boolean(itemName && itemName === targetName);
+    }
+    return false;
+  });
+  if (exists) return list;
+
+  if (targetUid && targetName) {
+    const nameOnlyIdx = list.findIndex((item) => {
+      const itemUid = getReviewerId(item);
+      if (itemUid || item.isAll) return false;
+      const itemName = firstNonEmpty(item.name, item.displayName, item.senderName).replace(/^@+/, "").toLowerCase();
+      return Boolean(itemName && itemName === targetName);
+    });
+    if (nameOnlyIdx >= 0) {
+      const next = list.slice();
+      next[nameOnlyIdx] = { ...list[nameOnlyIdx], ...target };
+      return next;
+    }
+  }
+
+  return [target, ...list];
+}
+
+function normalizeInboundSender(raw, { fallbackSpec = null, resolveReviewerSpec = null, source = "", at = 0 } = {}) {
+  const rawObj = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : null;
+  const fbObj = fallbackSpec && typeof fallbackSpec === "object" && !Array.isArray(fallbackSpec) ? fallbackSpec : null;
+
+  const rawName = firstNonEmpty(rawObj?.name, rawObj?.senderName, rawObj?.displayName);
+  let uid = getReviewerId(rawObj);
+  let matchedSpec = null;
+  if (!uid && rawName && typeof resolveReviewerSpec === "function") {
+    try {
+      const resolvedByName = resolveReviewerSpec(rawName);
+      if (resolvedByName && typeof resolvedByName === "object") {
+        const resolvedId = getReviewerId(resolvedByName);
+        if (resolvedId) {
+          uid = resolvedId;
+          matchedSpec = resolvedByName;
+        }
+      }
+    } catch {
+      // Ignore resolver errors
+    }
+  }
+  if (!uid && fbObj) {
+    uid = getReviewerId(fbObj);
+    if (uid) matchedSpec = fbObj;
+  }
+  if (uid && !matchedSpec && typeof resolveReviewerSpec === "function") {
+    try {
+      const resolved = resolveReviewerSpec(uid);
+      if (resolved && typeof resolved === "object") matchedSpec = resolved;
+    } catch {
+      // Ignore resolver errors
+    }
+  }
+  if (uid && !matchedSpec && fbObj && getReviewerId(fbObj) === uid) {
+    matchedSpec = fbObj;
+  }
+
+  const specName = firstNonEmpty(matchedSpec?.name);
+  const fbName = firstNonEmpty(fbObj?.name);
+  const name = rawName || (specName && specName !== uid ? specName : "") || fbName || specName || "";
+
+  if (!uid && !name) return null;
+
+  const effectiveSource = firstNonEmpty(source, rawObj?.source);
+  const rawAt = Number(at || rawObj?.at || 0);
+  const effectiveAt = Number.isFinite(rawAt) && rawAt > 0 ? rawAt : 0;
+
+  const out = {};
+  copyCustomUserIdFields(out, fbObj && (!uid || getReviewerId(fbObj) === uid) ? fbObj : null);
+  copyCustomUserIdFields(out, matchedSpec);
+  copyCustomUserIdFields(out, rawObj);
+  out.id = uid;
+  out.uid = uid;
+  out.userId = uid;
+  out.name = name;
+  out.source = effectiveSource;
+  out.at = effectiveAt;
+  return out;
+}
+
+export function parseGenericReviewInput(input = {}, pluginHost = null) {
   const src = typeof input === "string" ? { url: input } : input && typeof input === "object" ? input : {};
-  const rawUrl = String(src.mrUrl ?? src.prUrl ?? src.url ?? "").trim();
+  const rawUrl = firstNonEmpty(src.mrUrl, src.prUrl, src.url);
+
+  const parseUrlFallback = (urlStr) => {
+    const out = { repoId: "", mrId: "", repoName: "", repoPath: "" };
+    if (!urlStr) return out;
+    try {
+      const u = new URL(urlStr);
+      out.mrId = firstNonEmpty(u.searchParams.get("mrId"), u.searchParams.get("id"));
+      out.repoId = firstNonEmpty(u.searchParams.get("repoId"));
+      const ghMatch = u.pathname.match(/^\/([^/]+\/[^/]+)\/pull\/(\d+)/i);
+      if (ghMatch) {
+        out.repoPath = ghMatch[1];
+        out.repoName = ghMatch[1].split("/").pop() || "";
+        if (!out.mrId) out.mrId = ghMatch[2];
+        if (!out.repoId) out.repoId = ghMatch[1];
+      }
+      const glMatch = u.pathname.match(/^\/(.+?)\/-\/merge_requests(?:\/(\d+))?/i);
+      if (glMatch) {
+        const decoded = decodeURIComponent(glMatch[1]).replace(/^\/+|\/+$/g, "");
+        if (decoded.includes("/")) out.repoPath = decoded;
+        out.repoName = decoded.split("/").filter(Boolean).pop() || decoded;
+        if (!out.mrId && glMatch[2]) out.mrId = glMatch[2];
+      }
+      if (!out.mrId) {
+        const pathMr = u.pathname.match(/(?:merge_requests|pull)\/(\d+)/i);
+        if (pathMr?.[1]) out.mrId = pathMr[1];
+      }
+    } catch {
+      const mId = urlStr.match(/mrId=(\d+)/i) || urlStr.match(/(?:!|#)(\d+)/);
+      const rId = urlStr.match(/repoId=(\d+)/i);
+      if (mId?.[1]) out.mrId = mId[1];
+      if (rId?.[1]) out.repoId = rId[1];
+    }
+    return out;
+  };
+
+  const mergePluginParsed = (p, { fallbackUrl = "", platform = "" } = {}) => {
+    let repoId = firstNonEmpty(src.repoId, p?.repoId, p?.projectPath);
+    let mrId = firstNonEmpty(src.mrId, src.prNumber, src.number, p?.mrId, p?.prNumber, p?.number);
+    const repoName = firstNonEmpty(src.repoName, src.repo, p?.repoName, p?.repo);
+    const repoPath = firstNonEmpty(
+      src.repoPath,
+      src.pathWithNamespace,
+      src.projectPath,
+      p?.repoPath,
+      p?.pathWithNamespace,
+      p?.projectPath,
+    ).replace(/^\/+|\/+$/g, "");
+    const effectiveUrl = firstNonEmpty(rawUrl, fallbackUrl, p?.rawUrl, p?.url);
+    if (effectiveUrl && (!repoId || !mrId)) {
+      const fb = parseUrlFallback(effectiveUrl);
+      if (!repoId) repoId = fb.repoId;
+      if (!mrId) mrId = fb.mrId;
+    }
+    return {
+      repoId,
+      mrId,
+      repoName,
+      repoPath,
+      rawUrl: effectiveUrl,
+      platform,
+    };
+  };
 
   if (pluginHost) {
     const matched = rawUrl ? pluginHost.matchCodeReviewUrl?.(rawUrl) : null;
     if (matched?.parsed) {
       const p = matched.parsed;
-      return {
-        repoId: String(src.repoId ?? p.repoId ?? p.projectPath ?? "").trim(),
-        mrId: String(src.mrId ?? src.number ?? p.mrId ?? p.number ?? "").trim(),
-        repoName: String(src.repoName ?? p.repoName ?? p.repo ?? "").trim(),
-        repoPath: String(src.repoPath ?? src.pathWithNamespace ?? p.repoPath ?? p.projectPath ?? "")
-          .trim()
-          .replace(/^\/+|\/+$/g, ""),
-        rawUrl: rawUrl || String(matched.url || p.url || "").trim(),
-        platform: String(p.platform || matched.providerId || "").trim(),
-      };
+      return mergePluginParsed(p, {
+        fallbackUrl: matched.url,
+        platform: firstNonEmpty(p.platform, matched.providerId),
+      });
     }
     const primary = pluginHost.getPrimaryCodeReview?.();
     if (primary && typeof primary.parseInput === "function") {
       try {
-        const p = primary.parseInput(src);
+        const sanitized = { ...src };
+        if (rawUrl) {
+          sanitized.url = rawUrl;
+          sanitized.mrUrl = rawUrl;
+        }
+        for (const key of [
+          "repoId",
+          "mrId",
+          "prNumber",
+          "number",
+          "repoName",
+          "repo",
+          "repoPath",
+          "pathWithNamespace",
+          "projectPath",
+        ]) {
+          if (typeof sanitized[key] === "string" && !sanitized[key].trim()) {
+            delete sanitized[key];
+          }
+        }
+        const p = primary.parseInput(sanitized);
         if (p && (p.mrId || p.number || p.repoId || p.repoName || p.repo)) {
-          return {
-            repoId: String(src.repoId ?? p.repoId ?? p.projectPath ?? "").trim(),
-            mrId: String(src.mrId ?? src.number ?? p.mrId ?? p.number ?? "").trim(),
-            repoName: String(src.repoName ?? p.repoName ?? p.repo ?? "").trim(),
-            repoPath: String(src.repoPath ?? src.pathWithNamespace ?? p.repoPath ?? p.projectPath ?? "")
-              .trim()
-              .replace(/^\/+|\/+$/g, ""),
-            rawUrl: rawUrl || String(p.rawUrl || p.url || "").trim(),
-            platform: String(p.platform || primary.id || "").trim(),
-          };
+          return mergePluginParsed(p, {
+            platform: firstNonEmpty(p.platform, primary.id),
+          });
         }
       } catch {
         // Fallback to generic parser
@@ -147,42 +355,17 @@ function parseGenericReviewInput(input = {}, pluginHost = null) {
     }
   }
 
-  let repoId = String(src.repoId ?? "").trim();
-  let mrId = String(src.mrId ?? src.prNumber ?? src.number ?? "").trim();
-  let repoName = String(src.repoName ?? src.repo ?? "").trim();
-  let repoPath = String(src.repoPath ?? src.pathWithNamespace ?? src.projectPath ?? "")
-    .trim()
-    .replace(/^\/+|\/+$/g, "");
+  let repoId = firstNonEmpty(src.repoId);
+  let mrId = firstNonEmpty(src.mrId, src.prNumber, src.number);
+  let repoName = firstNonEmpty(src.repoName, src.repo);
+  let repoPath = firstNonEmpty(src.repoPath, src.pathWithNamespace, src.projectPath).replace(/^\/+|\/+$/g, "");
 
   if (rawUrl) {
-    try {
-      const u = new URL(rawUrl);
-      if (!mrId) mrId = u.searchParams.get("mrId") || u.searchParams.get("id") || "";
-      if (!repoId) repoId = u.searchParams.get("repoId") || "";
-      const ghMatch = u.pathname.match(/^\/([^/]+\/[^/]+)\/pull\/(\d+)/i);
-      if (ghMatch) {
-        if (!repoPath) repoPath = ghMatch[1];
-        if (!repoName) repoName = ghMatch[1].split("/").pop() || "";
-        if (!mrId) mrId = ghMatch[2];
-        if (!repoId) repoId = ghMatch[1];
-      }
-      const glMatch = u.pathname.match(/^\/(.+?)\/-\/merge_requests(?:\/(\d+))?/i);
-      if (glMatch) {
-        const decoded = decodeURIComponent(glMatch[1]).replace(/^\/+|\/+$/g, "");
-        if (!repoPath && decoded.includes("/")) repoPath = decoded;
-        if (!repoName) repoName = decoded.split("/").filter(Boolean).pop() || decoded;
-        if (!mrId && glMatch[2]) mrId = glMatch[2];
-      }
-      if (!mrId) {
-        const pathMr = u.pathname.match(/(?:merge_requests|pull)\/(\d+)/i);
-        if (pathMr?.[1]) mrId = pathMr[1];
-      }
-    } catch {
-      const mId = rawUrl.match(/mrId=(\d+)/i) || rawUrl.match(/(?:!|#)(\d+)/);
-      const rId = rawUrl.match(/repoId=(\d+)/i);
-      if (!mrId && mId?.[1]) mrId = mId[1];
-      if (!repoId && rId?.[1]) repoId = rId[1];
-    }
+    const fb = parseUrlFallback(rawUrl);
+    if (!mrId) mrId = fb.mrId;
+    if (!repoId) repoId = fb.repoId;
+    if (!repoPath) repoPath = fb.repoPath.replace(/^\/+|\/+$/g, "");
+    if (!repoName) repoName = fb.repoName;
   }
 
   return { repoId, mrId, repoName, repoPath, rawUrl };
@@ -2906,6 +3089,14 @@ export class CollabChatManager {
           }
           return {
             ...m,
+            ...(m.mr && typeof m.mr === "object"
+              ? {
+                  mr: {
+                    ...m.mr,
+                    lastInboundSender: normalizeInboundSender(m.mr.lastInboundSender),
+                  },
+                }
+              : {}),
             provider: m.engine === "agy" ? normalizeProviderId(m.provider) : String(m.provider || ""),
             ...(m.permissionMode ? { permissionMode: normalizePermissionMode(m.permissionMode, "full_auto") } : {}),
             ...(m.lastUsage && typeof m.lastUsage === "object" ? { lastUsage: m.lastUsage } : {}),
@@ -3181,6 +3372,7 @@ export class CollabChatManager {
         reviewers: Array.isArray(t.reviewers) ? t.reviewers : [],
         reviewerIndex: Number(t.reviewerIndex || 0),
         currentReviewer: t.currentReviewer || null,
+        lastInboundSender: normalizeInboundSender(t.lastInboundSender),
         triedReviewerIds: Array.isArray(t.triedReviewerIds) ? t.triedReviewerIds : [],
         round: Number(t.round || 0),
         sameRootCauseStreak: Number(t.sameRootCauseStreak || 0),
@@ -4760,6 +4952,10 @@ export class CollabChatManager {
         ACTIVE_MR_STATUSES.has(m.status),
     );
     if (existingInChat) {
+      if (mrSpec.lastInboundSender !== undefined) {
+        existingInChat.mr.lastInboundSender = normalizeInboundSender(mrSpec.lastInboundSender);
+        this._persistChat(chat);
+      }
       return {
         chat: this._formatChatForApi(chat),
         member: this._formatMemberForApi(chat, existingInChat),
@@ -4879,6 +5075,7 @@ export class CollabChatManager {
         reviewers: reviewerOrder,
         reviewerIndex,
         currentReviewer: initialReviewer,
+        lastInboundSender: normalizeInboundSender(mrSpec.lastInboundSender),
         triedReviewerIds: initialReviewerId ? [initialReviewerId] : [],
         round: 0,
         sameRootCauseStreak: 0,
@@ -6732,8 +6929,10 @@ export class CollabChatManager {
           ? `卡点=${m.mr.checkpointsSummary.allPass ? "全过" : "未过"} 核准=${(m.mr.checkpointsSummary.approvedUsers || []).join(",") || "无"}`
           : "卡点=待查";
         const dev = this._findPairedDev(chat, m);
+        const inboundName = firstNonEmpty(m.mr.lastInboundSender?.name);
+        const inboundInfo = inboundName ? ` | 最近反馈方=${inboundName}` : "";
         lines.push(
-          `  - @${m.label} (${m.roleTag}, id=${m.id}) | ${m.mr.repoName} !${m.mr.mrId} | repoId=${m.mr.repoId} | 分支=${m.mr.sourceBranch}->${m.mr.targetBranch} | status=${m.status}${progressInfo} | round=${m.mr.round || 0} | 评审人=${m.mr.currentReviewer?.name || "待分派"} | autoMerge=${m.mr.autoMerge} | 对应研发=${dev ? `@${dev.label}` : "未绑定"} | ${cp} | url=${m.mr.mrUrl}`,
+          `  - @${m.label} (${m.roleTag}, id=${m.id}) | ${m.mr.repoName} !${m.mr.mrId} | repoId=${m.mr.repoId} | 分支=${m.mr.sourceBranch}->${m.mr.targetBranch} | status=${m.status}${progressInfo} | round=${m.mr.round || 0} | 评审人=${m.mr.currentReviewer?.name || "待分派"}${inboundInfo} | autoMerge=${m.mr.autoMerge} | 对应研发=${dev ? `@${dev.label}` : "未绑定"} | ${cp} | url=${m.mr.mrUrl}`,
         );
       } else {
         const key = this._runtimeKey(chat.id, m.id);
@@ -9086,6 +9285,18 @@ export class CollabChatManager {
         }
 
         case "invite_role": {
+          const inviteMrUrl = firstNonEmpty(action.mrUrl, action.prUrl, action.url);
+          const inviteRepoId = firstNonEmpty(action.repoId);
+          const inviteMrId = firstNonEmpty(action.mrId, action.prNumber, action.number);
+          const inviteRepoName = firstNonEmpty(action.repoName, action.repo);
+          const inviteRepoPath = firstNonEmpty(action.repoPath);
+          const inviteAuthor = firstNonEmpty(action.author);
+          const inviteRequesterId = firstNonEmpty(action.requesterId);
+          const inviteRequesterName = firstNonEmpty(action.requesterName);
+          const inviteRequesterMsgId = firstNonEmpty(action.requesterMsgId);
+          const inviteReplySessionId = firstNonEmpty(action.replySessionId);
+          const invitePreferredReviewer = firstNonEmpty(action.preferredReviewer);
+          const inviteNote = firstNonEmpty(action.note);
           const res = await this.inviteMember(
             chat.id,
             {
@@ -9103,21 +9314,22 @@ export class CollabChatManager {
               provider: action.provider || "",
               permissionMode: action.permissionMode || "",
               systemPrompt: action.systemPrompt || "",
-              mrUrl: action.mrUrl || action.url || "",
-              repoId: action.repoId || "",
-              mrId: action.mrId || "",
-              repoName: action.repoName || "",
-              author: action.author || "",
-              requesterId: action.requesterId || "",
-              requesterName: action.requesterName || "",
-              requesterMsgId: action.requesterMsgId || "",
-              replySessionId: action.replySessionId || "",
+              ...(inviteMrUrl ? { mrUrl: inviteMrUrl } : {}),
+              ...(inviteRepoId ? { repoId: inviteRepoId } : {}),
+              ...(inviteMrId ? { mrId: inviteMrId } : {}),
+              ...(inviteRepoName ? { repoName: inviteRepoName } : {}),
+              ...(inviteRepoPath ? { repoPath: inviteRepoPath } : {}),
+              ...(inviteAuthor ? { author: inviteAuthor } : {}),
+              ...(inviteRequesterId ? { requesterId: inviteRequesterId } : {}),
+              ...(inviteRequesterName ? { requesterName: inviteRequesterName } : {}),
+              ...(inviteRequesterMsgId ? { requesterMsgId: inviteRequesterMsgId } : {}),
+              ...(inviteReplySessionId ? { replySessionId: inviteReplySessionId } : {}),
               allowApprove: action.allowApprove,
               prepareWorktree: Boolean(action.prepareWorktree),
               autoMerge: action.autoMerge,
-              preferredReviewer: action.preferredReviewer || "",
+              ...(invitePreferredReviewer ? { preferredReviewer: invitePreferredReviewer } : {}),
               requestInitialReview: action.requestInitialReview,
-              note: action.note || "",
+              ...(inviteNote ? { note: inviteNote } : {}),
               initialMessage: action.initialMessage || action.prompt || "",
             },
             {
@@ -9259,6 +9471,8 @@ export class CollabChatManager {
             preferredReviewer: action.preferredReviewer || action.reviewer || "",
             reason: action.reason || `${actor.label} 发起操作`,
             mentionReviewer: action.mentionReviewer ?? true,
+            mentionTarget: action.mentionTarget ?? null,
+            mentions: Array.isArray(action.mentions) ? action.mentions : undefined,
             silent: Boolean(action.silent),
           });
           return {
@@ -9872,9 +10086,83 @@ export class CollabChatManager {
     const changed = !mr.currentReviewer || getReviewerId(mr.currentReviewer) !== uid;
     mr.reviewerIndex = idx;
     mr.currentReviewer = mr.reviewers[idx];
+    mr.lastInboundSender = null;
     mr.triedReviewerIds = Array.isArray(mr.triedReviewerIds) ? mr.triedReviewerIds : [];
     if (!mr.triedReviewerIds.includes(uid)) mr.triedReviewerIds.push(uid);
     return changed;
+  }
+
+  _extractMrInboundSender(ev, { source = "", fallbackToDispatcher = false } = {}) {
+    const mrGateway = this.deps.mrGateway;
+    const replyTargetObj =
+      ev?.replyTarget && typeof ev.replyTarget === "object" && !Array.isArray(ev.replyTarget) ? ev.replyTarget : null;
+    const msgSenderId = firstNonEmpty(ev?.msg?.senderId);
+    const msgSenderName = firstNonEmpty(ev?.msg?.senderName);
+    const replyTargetId = getReviewerId(replyTargetObj);
+    const replyTargetName = firstNonEmpty(replyTargetObj?.name, replyTargetObj?.senderName, replyTargetObj?.displayName);
+    const mergedRaw =
+      replyTargetObj || msgSenderId || msgSenderName
+        ? {
+            ...(replyTargetObj || {}),
+            id: replyTargetId || msgSenderId,
+            name: replyTargetName || msgSenderName,
+          }
+        : null;
+    const fallbackSpec =
+      fallbackToDispatcher && typeof mrGateway?.getDispatcherReviewerSpec === "function"
+        ? mrGateway.getDispatcherReviewerSpec()
+        : null;
+    return normalizeInboundSender(mergedRaw, {
+      fallbackSpec,
+      resolveReviewerSpec:
+        typeof mrGateway?.resolveReviewerSpec === "function" ? (id) => mrGateway.resolveReviewerSpec(id) : null,
+      source,
+      at: Date.now(),
+    });
+  }
+
+  _normalizeMentionTarget(raw, mr, mrGateway) {
+    if (!raw) return null;
+    if (typeof raw === "string") {
+      const trimmed = raw.trim();
+      if (!trimmed) return null;
+      if (trimmed.toLowerCase() === "all") {
+        return { isAll: true, id: "all", uid: "all", userId: "all", name: "所有人" };
+      }
+      const resolved = this._resolveMrControlReviewer(mr, mrGateway, trimmed);
+      if (resolved) return resolved;
+      return { id: "", uid: "", userId: "", name: trimmed };
+    }
+    if (typeof raw !== "object" || Array.isArray(raw)) return null;
+    if (raw.isAll === true || String(getReviewerId(raw)).toLowerCase() === "all") {
+      return {
+        isAll: true,
+        id: "all",
+        uid: "all",
+        userId: "all",
+        name: firstNonEmpty(raw.name, raw.displayName, raw.senderName) || "所有人",
+      };
+    }
+    const uid = getReviewerId(raw);
+    const name = firstNonEmpty(raw.name, raw.displayName, raw.senderName);
+    if (!uid && !name) return null;
+    const known = uid
+      ? this._resolveMrControlReviewer(mr, mrGateway, uid)
+      : name
+        ? this._resolveMrControlReviewer(mr, mrGateway, name)
+        : null;
+    const finalUid = uid || getReviewerId(known);
+    const knownName = firstNonEmpty(known?.name);
+    const finalName = name || (knownName && knownName !== finalUid ? knownName : "") || knownName || "";
+    if (!finalUid && !finalName) return null;
+    const out = {};
+    copyCustomUserIdFields(out, known);
+    copyCustomUserIdFields(out, raw);
+    out.id = finalUid;
+    out.uid = finalUid;
+    out.userId = finalUid;
+    out.name = finalName;
+    return out;
   }
 
   _resolveMrControlReviewer(mr, mrGateway, preferredReviewer) {
@@ -9925,7 +10213,7 @@ export class CollabChatManager {
       });
     }
 
-    // Default: forward message to external review group with @currentReviewer!
+    // Default: forward message to external review group (auto-mentions lastInboundSender / currentReviewer / dispatcher)
     return this.mrControl(chat.id, mrMember.id, {
       action: "send_group",
       text: clean,
@@ -9945,6 +10233,8 @@ export class CollabChatManager {
       reviewer = "",
       reason = "",
       mentionReviewer = true,
+      mentionTarget = null,
+      mentions = undefined,
       silent = false,
       fromLabel = "我",
       replyTo = null,
@@ -9959,12 +10249,42 @@ export class CollabChatManager {
 
     switch (action) {
       case "send_group": {
+        const explicitMentions = Array.isArray(mentions) ? mentions.filter((m) => m && typeof m === "object") : [];
+        const rawMentionTarget =
+          mentionTarget ||
+          (mentionReviewer && typeof mentionReviewer === "object" && !Array.isArray(mentionReviewer)
+            ? mentionReviewer
+            : null);
+        const normalizedMentionTarget = this._normalizeMentionTarget(rawMentionTarget, mr, mrGateway);
+        const hasInlineUidPlaceholder = /@\{(?:\d+|all)\}/i.test(String(text || ""));
+        let resolvedTarget = null;
+        let outgoingMentions = explicitMentions;
+        if (mentionReviewer) {
+          if (explicitMentions.length > 0 || hasInlineUidPlaceholder) {
+            if (normalizedMentionTarget) {
+              outgoingMentions = mergeMentionTargetIntoMentions(explicitMentions, normalizedMentionTarget);
+            }
+            resolvedTarget = null;
+          } else if (normalizedMentionTarget) {
+            resolvedTarget = normalizedMentionTarget;
+          } else {
+            const autoCandidates = [mr.lastInboundSender, mr.currentReviewer];
+            if (
+              !autoCandidates.some((c) => hasMentionTargetId(c)) &&
+              typeof mrGateway.getDispatcherReviewerSpec === "function"
+            ) {
+              autoCandidates.push(mrGateway.getDispatcherReviewerSpec());
+            }
+            resolvedTarget = selectPreferredMentionCandidate(autoCandidates);
+          }
+        }
         const res = await mrGateway.sendGroupMessage({
           chatId: chat.id,
           memberId: member.id,
           groupSessionId: mr.groupSessionId,
           text,
-          mentionReviewer: mentionReviewer ? mr.currentReviewer : null,
+          mentionReviewer: resolvedTarget,
+          mentions: outgoingMentions,
           formatPlain: true,
         });
         if (res.ids?.length) {
@@ -10047,6 +10367,7 @@ export class CollabChatManager {
         if (!resolved) throw new Error(`未找到候选评审人: ${targetPref}`);
         const prevName = mr.currentReviewer?.name || "待分派";
         this._bindAssignedReviewerOnMember(member, resolved);
+        mr.lastInboundSender = null;
         this._appendTimeline(chat, {
           kind: "system",
           sender: { memberId: "system", role: "system", label: member.label, roleTag: "MR 评审" },
@@ -10081,6 +10402,7 @@ export class CollabChatManager {
             mr.triedReviewerIds.push(nextReviewerId);
           }
         }
+        mr.lastInboundSender = null;
 
         this._appendTimeline(chat, {
           kind: "system",
@@ -10404,9 +10726,9 @@ export class CollabChatManager {
           `- 若存在合并冲突、未解决讨论或 CI/流水线前置失败，一并修复并推送。`,
           !hasAssignedReviewer
             ? autoDispatchHint
-              ? `当前尚未分配正式评审人，且原消息提示清零后巡检会自动派发：处理完成后直接在本协作群汇报清零/修复结果即可，无需向不存在的评审人发送「请复审核准」；仅在确需向外部评审群同步说明时，再通过 \`group-actions\` 中的 \`handoff\` 让「${mrMember.label}」代发。`
-              : `当前尚未分配正式评审人：处理完成后直接在本协作群汇报清零/修复结果即可（无需向不存在的评审人发送「请复审核准」；仅在确需向外部评审群同步时，通过 \`group-actions\` 中的 \`handoff\` 让「${mrMember.label}」代发）。`
-            : `处理完成后，请按需通过 \`group-actions\` 中的 \`{"type":"handoff","target":"${mrMember.label}","message":"!${mr.mrId} 已清零前置检查项/完成修复，请继续评审或复审核准"}\` 让「${mrMember.label}」代发干净纯文本到外部评审群。`,
+              ? `当前尚未分配正式评审人，且原消息提示清零后巡检会自动派发：处理完成后直接在本协作群汇报清零/修复结果即可，无需向不存在的评审人发送「请复审核准」；仅在确需向外部评审群同步说明时，再通过 \`group-actions\` 中的 \`handoff\` 让「${mrMember.label}」代发（网关会自动 @ 本次通知方，正文写纯文本，不要手写裸 \`@{uid}\`）。`
+              : `当前尚未分配正式评审人：处理完成后直接在本协作群汇报清零/修复结果即可（无需向不存在的评审人发送「请复审核准」；仅在确需向外部评审群同步时，通过 \`group-actions\` 中的 \`handoff\` 让「${mrMember.label}」代发，网关会自动 @ 本次通知方，正文不要手写裸 \`@{uid}\`）。`
+            : `处理完成后，请按需通过 \`group-actions\` 中的 \`{"type":"handoff","target":"${mrMember.label}","message":"!${mr.mrId} 已清零前置检查项/完成修复，请继续评审或复审核准"}\` 让「${mrMember.label}」代发干净纯文本到外部评审群（网关会自动 @ 对应反馈方/评审人，不要手写裸 \`@{uid}\`；如需指定其他 @ 对象请使用 \`mr_control\` 的 \`mentions\` 数组）。`,
         ]
           .filter(Boolean)
           .join("\n")
@@ -10421,7 +10743,7 @@ export class CollabChatManager {
           `评审反馈原文：\n${feedbackText}`,
           "",
           `请按工程纪律处理（核查评审评论与待确认项、先做边界 case 评估，必要时修复并 \`git push origin HEAD:${mr.sourceBranch}\` 且解决评论）。`,
-          `处理完毕后，请用 \`group-actions\` 中的 \`{"type":"handoff","target":"${mrMember.label}","message":"!${mr.mrId} 已修复...，请复审核准"}\` 让「${mrMember.label}」代发干净纯文本到外部评审群。`,
+          `处理完毕后，请用 \`group-actions\` 中的 \`{"type":"handoff","target":"${mrMember.label}","message":"!${mr.mrId} 已修复...，请复审核准"}\` 让「${mrMember.label}」代发干净纯文本到外部评审群（网关会自动 @ 对应反馈方/评审人，不要手写裸 \`@{uid}\`；如需指定其他 @ 对象请使用 \`mr_control\` 的 \`mentions\` 数组）。`,
         ]
           .filter(Boolean)
           .join("\n");
@@ -10662,9 +10984,15 @@ export class CollabChatManager {
           (ACTIVE_MR_STATUSES.has(m.status) || m.status === "paused"),
       );
       if (hit) {
-        if (input.preferredReviewer && !hit.mr.currentReviewer) {
-          const spec = this.deps.mrGateway?.resolveReviewerSpec?.(input.preferredReviewer);
+        if ((input.preferredReviewer || input.assignedReviewer) && !hit.mr.currentReviewer) {
+          const spec =
+            (input.preferredReviewer ? this.deps.mrGateway?.resolveReviewerSpec?.(input.preferredReviewer) : null) ||
+            input.assignedReviewer ||
+            null;
           if (spec) this._bindAssignedReviewerOnMember(hit, spec);
+        }
+        if (input.lastInboundSender !== undefined) {
+          hit.mr.lastInboundSender = normalizeInboundSender(input.lastInboundSender);
         }
         if (input.autoMerge !== undefined) hit.mr.autoMerge = Boolean(input.autoMerge);
         if (input.note && !String(hit.mr.note || "").includes(String(input.note))) {
@@ -10768,8 +11096,12 @@ export class CollabChatManager {
     }
 
     if (ev.type === "dispatcher_precheck") {
+      const inboundSender = this._extractMrInboundSender(ev, {
+        source: "dispatcher_precheck",
+        fallbackToDispatcher: true,
+      });
       const reviewerName = String(
-        ev.msg?.senderName || this.deps.mrGateway?.config?.dispatcherBotName || "调度器",
+        inboundSender?.name || ev.msg?.senderName || this.deps.mrGateway?.config?.dispatcherBotName || "调度器",
       ).trim();
       const feedbackText = String(ev.msg?.text || ev.msg?.cleanText || "").trim();
 
@@ -10777,6 +11109,9 @@ export class CollabChatManager {
         const chat = this._getRawChat(ev.chatId);
         const member = chat?.members?.find((m) => m.id === ev.memberId);
         if (!chat || !member?.mr) return;
+        if (inboundSender) {
+          member.mr.lastInboundSender = inboundSender;
+        }
         if (ev.dedupIds?.length) {
           const set = new Set(member.mr.sentGroupMsgIds || []);
           for (const id of ev.dedupIds) set.add(String(id));
@@ -10808,6 +11143,7 @@ export class CollabChatManager {
           targetBranch: pre.targetBranch || detail?.targetBranch || detail?.target_branch || "",
           groupSessionId: ev.msg?.sessionId || "",
           assignedReviewer: null,
+          lastInboundSender: inboundSender,
           requestInitialReview: false,
           assignedByDispatcher: true,
           initialDispatchMsgIds: ev.dedupIds || [],
@@ -10817,6 +11153,9 @@ export class CollabChatManager {
         const rawChat = this._getRawChat(attached?.chat?.id);
         const rawMember = rawChat?.members?.find((m) => m.id === attached?.member?.id);
         if (rawChat && rawMember?.mr) {
+          if (inboundSender) {
+            rawMember.mr.lastInboundSender = inboundSender;
+          }
           if (ev.dedupIds?.length) {
             const set = new Set(rawMember.mr.sentGroupMsgIds || []);
             for (const id of ev.dedupIds) set.add(String(id));
@@ -10825,6 +11164,7 @@ export class CollabChatManager {
           if (ev.msg?.sessionId && !rawMember.mr.groupSessionId) {
             rawMember.mr.groupSessionId = String(ev.msg.sessionId);
           }
+          this._persistChat(rawChat);
           await this._forwardMrFeedbackToDev(rawChat, rawMember, {
             source: "dispatcher_precheck",
             reviewerName,
@@ -10846,6 +11186,7 @@ export class CollabChatManager {
         if (ev.dispatch?.assignedReviewer) {
           this._bindAssignedReviewerOnMember(member, ev.dispatch.assignedReviewer);
         }
+        member.mr.lastInboundSender = null;
         if (ev.dedupIds?.length) {
           const set = new Set(member.mr.sentGroupMsgIds || []);
           for (const id of ev.dedupIds) set.add(String(id));
@@ -10875,6 +11216,7 @@ export class CollabChatManager {
           groupSessionId: ev.msg.sessionId,
           preferredReviewer: getReviewerId(ev.dispatch.assignedReviewer),
           assignedReviewer: ev.dispatch.assignedReviewer || null,
+          lastInboundSender: null,
           requestInitialReview: false,
           assignedByDispatcher: true,
           initialDispatchMsgIds: ev.dedupIds || [],
@@ -10960,6 +11302,14 @@ export class CollabChatManager {
       const member = chat?.members?.find((m) => m.id === ev.memberId);
       if (!chat || !member?.mr) return;
       if (ev.resolvedReviewer) this._bindAssignedReviewerOnMember(member, ev.resolvedReviewer);
+      const inboundSender = this._extractMrInboundSender(ev, {
+        source: "reviewer_feedback",
+        fallbackToDispatcher: false,
+      });
+      if (inboundSender) {
+        member.mr.lastInboundSender = inboundSender;
+        this._persistChat(chat);
+      }
       if (ev.dedupIds?.length && member.mr) {
         const set = new Set(member.mr.sentGroupMsgIds || []);
         for (const id of ev.dedupIds) set.add(String(id));

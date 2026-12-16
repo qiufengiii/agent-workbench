@@ -5020,6 +5020,8 @@ export function createAdminServer(options = {}) {
         preferredReviewer: body.preferredReviewer || body.reviewer || "",
         reason: body.reason || "",
         mentionReviewer: body.mentionReviewer ?? true,
+        mentionTarget: body.mentionTarget ?? null,
+        mentions: Array.isArray(body.mentions) ? body.mentions : undefined,
         silent: Boolean(body.silent),
       });
       return sendJson(res, 200, { ok: true, ...result });
