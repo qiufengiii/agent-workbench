@@ -59,11 +59,11 @@
     width: loadWidth(LS_WB_WIDTH, DEFAULT_WB_WIDTH),
     activeChatId: "",
     chatStates: new Map(), // chatId -> per-chat workbench state (including per-chat `open`)
-    chatSlots: new Map(), // chatId -> per-chat persistent DOM slot { chatId, slotEl, tabbarEl, tabsEl, bodyEl, bodyRenderKey, mountedTerminalHost, browserResizeObserver }
+    chatSlots: new Map(), // chatId -> per-chat persistent DOM slot { chatId, slotEl, tabbarEl, tabsEl, bodyEl, nonBrowserStageEl, browserPanesHostEl, browserPanes, nonBrowserRenderKey, bodyRenderKey, mountedTerminalHost, browserResizeObserver }
     overviewSig: "",
     overviewMenuOpen: false,
     nativeLastBoundsKey: "",
-    nativeCurrentUrlByChat: new Map(), // chatId -> last navigated url
+    nativeCurrentUrlByChat: new Map(), // `${chatId}::${tabId}` (or chatId fallback) -> last navigated url
     pendingSnapshots: new Map(), // requestId -> { resolve, reject, timer }
     pendingNativeCommands: new Map(), // cmdId -> { resolve, reject, timer }
     pendingIframeCommands: new Map(), // cmdId -> { resolve, reject, timer }
@@ -73,6 +73,7 @@
     logSeq: 1,
     mutationObserver: null,
     dragCleanup: null,
+    isDraggingLayout: false,
     tabSeq: 1,
   };
 
@@ -162,12 +163,240 @@
     return slotEl && typeof slotEl.querySelectorAll === "function" ? slotEl.querySelectorAll(selector) : [];
   }
 
-  function disconnectBrowserResizeObserverForSlot(slot) {
-    if (!slot?.browserResizeObserver) return;
+  function nativeUrlKey(chatId, tabId = "") {
+    const cid = String(chatId || "default").trim() || "default";
+    const tid = String(tabId || "").trim();
+    return tid ? `${cid}::${tid}` : cid;
+  }
+
+  function deleteNativeUrlsForChat(chatId) {
+    const cid = String(chatId || "").trim();
+    if (!cid) return;
+    const prefix = `${cid}::`;
+    for (const k of [...wb.nativeCurrentUrlByChat.keys()]) {
+      if (k === cid || k.startsWith(prefix)) {
+        wb.nativeCurrentUrlByChat.delete(k);
+      }
+    }
+  }
+
+  function getBrowserTabs(cs) {
+    if (!cs || !Array.isArray(cs.tabs)) return [];
+    return cs.tabs.filter((t) => t && t.kind === "browser");
+  }
+
+  function getActiveBrowserTab(cs) {
+    if (!cs || !Array.isArray(cs.tabs)) return null;
+    const cur = cs.tabs.find((t) => t && t.id === cs.activeTabId);
+    if (cur?.kind === "browser") return cur;
+    if (cs.activeBrowserTabId) {
+      const last = cs.tabs.find((t) => t && t.id === cs.activeBrowserTabId && t.kind === "browser");
+      if (last) return last;
+    }
+    return cs.tabs.find((t) => t && t.kind === "browser") || null;
+  }
+
+  function getBrowserTabState(cs, tabId = "") {
+    if (!cs || !cs.browserTabs) return null;
+    const tid = String(tabId || "").trim();
+    if (tid && cs.browserTabs.has(tid)) return cs.browserTabs.get(tid);
+    return null;
+  }
+
+  function ensureBrowserTabState(cs, tabId, overrides = null) {
+    if (!cs) return null;
+    const tid = String(tabId || "").trim();
+    if (!tid) return getActiveOrPendingBrowserTabState(cs);
+    if (cs.browserTabs.has(tid)) {
+      return cs.browserTabs.get(tid);
+    }
+    let bt;
+    if (cs.browserTabs.size === 0 && cs.pendingBrowserTab) {
+      bt = cs.pendingBrowserTab;
+      bt.tabId = tid;
+      cs.pendingBrowserTab = null;
+      if (overrides && typeof overrides === "object") {
+        Object.assign(bt, overrides);
+      }
+    } else {
+      bt = createBrowserTabState(cs, tid, overrides || {});
+    }
+    if (!bt.view) {
+      bt.view = createBrowserFacade(cs, () => bt);
+    }
+    cs.browserTabs.set(tid, bt);
+    return bt;
+  }
+
+  function getActiveOrPendingBrowserTabState(cs) {
+    if (!cs) return null;
+    const tab = getActiveBrowserTab(cs);
+    if (tab) {
+      return ensureBrowserTabState(cs, tab.id);
+    }
+    if (!cs.pendingBrowserTab) {
+      cs.pendingBrowserTab = createBrowserTabState(cs, "");
+    }
+    return cs.pendingBrowserTab;
+  }
+
+  function getBrowserTabView(cs, tabId = "") {
+    if (!cs) return null;
+    const tid = String(tabId || "").trim();
+    if (tid && cs.browserTabs?.has(tid)) {
+      return cs.browserTabs.get(tid).view;
+    }
+    return getActiveOrPendingBrowserTabState(cs)?.view || cs.browser;
+  }
+
+  function hasAutoSyncBrowserTab(cs, excludeTabId = "") {
+    for (const t of getBrowserTabs(cs)) {
+      if (excludeTabId && t.id === excludeTabId) continue;
+      const bt = cs.browserTabs?.get(t.id);
+      if (bt?.autoSyncBg === true) return true;
+    }
+    return false;
+  }
+
+  function isBlankBrowserTab(cs, tab) {
+    if (!cs || !tab || tab.kind !== "browser") return false;
+    const bt = cs.browserTabs?.get(tab.id);
+    if (!bt) return true;
+    return !bt.url && !isViewingBackground(bt.view) && !bt.serversDrawerOpen;
+  }
+
+  function getBrowserTabPaneEntry(chatId, tabId = "") {
+    const slot = getChatSlot(chatId);
+    if (!slot || !slot.browserPanes) return null;
+    const cs = wb.chatStates.get(slot.chatId);
+    const tid = String(tabId || "").trim() || getActiveBrowserTab(cs)?.id || "";
+    if (!tid) return null;
+    return slot.browserPanes.get(tid) || null;
+  }
+
+  function getBrowserTabPaneEl(chatId, tabId = "") {
+    return getBrowserTabPaneEntry(chatId, tabId)?.paneEl || null;
+  }
+
+  function queryBrowserPane(chatId, tabId, selector) {
+    const paneEl = getBrowserTabPaneEl(chatId, tabId);
+    if (paneEl && typeof paneEl.querySelector === "function") {
+      const hit = paneEl.querySelector(selector);
+      if (hit) return hit;
+    }
+    const slot = getChatSlot(chatId);
+    if (slot?.bodyEl && (slot.browserPanes?.size || 0) <= 1 && typeof slot.bodyEl.querySelector === "function") {
+      const directHit = slot.bodyEl.querySelector(selector);
+      if (directHit && (!slot.browserPanesHostEl || !slot.browserPanesHostEl.contains?.(directHit))) {
+        return directHit;
+      }
+    }
+    return null;
+  }
+
+  function queryActiveTabContainer(chatId, selector) {
+    const slot = getChatSlot(chatId);
+    if (!slot) return null;
+    const cs = wb.chatStates.get(slot.chatId);
+    const activeTab = cs?.tabs?.find((t) => t && t.id === cs.activeTabId);
+    if (activeTab?.kind === "browser") {
+      return queryBrowserPane(chatId, activeTab.id, selector);
+    }
+    if (slot.nonBrowserStageEl && typeof slot.nonBrowserStageEl.querySelector === "function") {
+      const hit = slot.nonBrowserStageEl.querySelector(selector);
+      if (hit) return hit;
+    }
+    return queryChatSlot(chatId, selector);
+  }
+
+  function queryBrowserPaneAll(chatId, tabId, selector) {
+    const paneEl = getBrowserTabPaneEl(chatId, tabId);
+    if (paneEl && typeof paneEl.querySelectorAll === "function") {
+      const hits = paneEl.querySelectorAll(selector);
+      if (hits && hits.length) return hits;
+    }
+    const slot = getChatSlot(chatId);
+    if (slot?.bodyEl && (slot.browserPanes?.size || 0) <= 1 && typeof slot.bodyEl.querySelectorAll === "function") {
+      const directHits = [...slot.bodyEl.querySelectorAll(selector)].filter(
+        (node) => !slot.browserPanesHostEl || !slot.browserPanesHostEl.contains?.(node),
+      );
+      if (directHits.length) return directHits;
+    }
+    return [];
+  }
+
+  function disconnectBrowserResizeObserverForPane(paneEntry) {
+    if (!paneEntry?.resizeObserver) return;
     try {
-      slot.browserResizeObserver.disconnect();
+      paneEntry.resizeObserver.disconnect();
     } catch {}
-    slot.browserResizeObserver = null;
+    paneEntry.resizeObserver = null;
+  }
+
+  function disconnectBrowserResizeObserverForSlot(slot) {
+    if (slot?.browserResizeObserver) {
+      try {
+        slot.browserResizeObserver.disconnect();
+      } catch {}
+      slot.browserResizeObserver = null;
+    }
+    if (slot?.browserPanes) {
+      for (const paneEntry of slot.browserPanes.values()) {
+        disconnectBrowserResizeObserverForPane(paneEntry);
+      }
+    }
+  }
+
+  function ensureBrowserTabPane(slot, tabId) {
+    if (!slot || !tabId) return null;
+    if (!slot.browserPanes) slot.browserPanes = new Map();
+    const existing = slot.browserPanes.get(tabId);
+    if (existing?.paneEl && existing.paneEl.parentNode === slot.browserPanesHostEl) {
+      return existing;
+    }
+    if (existing) {
+      disconnectBrowserResizeObserverForPane(existing);
+      slot.browserPanes.delete(tabId);
+    }
+    const paneEl = document.createElement("div");
+    paneEl.classList.add("wb-browser-tab-pane");
+    paneEl.setAttribute("data-wb-browser-tab-pane", tabId);
+    if (Array.isArray(slot.legacyAdoptedBrowserNodes) && slot.legacyAdoptedBrowserNodes.length > 0) {
+      for (const node of slot.legacyAdoptedBrowserNodes) {
+        paneEl.appendChild(node);
+      }
+      slot.legacyAdoptedBrowserNodes = null;
+    }
+    if (slot.browserPanesHostEl) {
+      slot.browserPanesHostEl.appendChild(paneEl);
+    }
+    const entry = {
+      tabId,
+      paneEl,
+      renderKey: "",
+      viewportMode: "",
+      resizeObserver: null,
+      savedIframeScroll: null,
+    };
+    slot.browserPanes.set(tabId, entry);
+    return entry;
+  }
+
+  function destroyBrowserTabPane(slot, tabId) {
+    if (!slot || !tabId || !slot.browserPanes) return;
+    const entry = slot.browserPanes.get(tabId);
+    if (!entry) return;
+    slot.browserPanes.delete(tabId);
+    disconnectBrowserResizeObserverForPane(entry);
+    entry.renderKey = "";
+    entry.viewportMode = "";
+    entry.savedIframeScroll = null;
+    teardownForegroundBrowserIframes(entry.paneEl);
+    try {
+      if (entry.paneEl) entry.paneEl.innerHTML = "";
+      if (typeof entry.paneEl?.remove === "function") entry.paneEl.remove();
+      else if (entry.paneEl?.parentNode) entry.paneEl.parentNode.removeChild(entry.paneEl);
+    } catch {}
   }
 
   function unmountTerminalHostForSlot(slot) {
@@ -209,13 +438,20 @@
     });
   }
 
-  function snapshotForegroundIframeScrollForSlot(slot) {
+  function snapshotForegroundIframeScrollForPane(slot, tabId = "") {
     if (!slot || isNativeBrowser()) return null;
     const pane = typeof document !== "undefined" ? document.getElementById("workbenchPane") : null;
     if (pane?.classList?.contains?.("hidden")) return null;
     if (slot.slotEl?.classList?.contains?.("hidden")) return null;
-    const iframe = slot.slotEl?.querySelector?.("[data-wb-browser-iframe]");
+    if (slot.browserPanesHostEl?.classList?.contains?.("hidden")) return null;
+    const cs = wb.chatStates.get(slot.chatId);
+    const tid = String(tabId || "").trim() || getActiveBrowserTab(cs)?.id || "";
+    const paneEntry = tid ? slot.browserPanes?.get(tid) || null : null;
+    if (paneEntry?.paneEl?.classList?.contains?.("hidden")) return null;
+    const root = paneEntry?.paneEl || slot.slotEl;
+    const iframe = root?.querySelector?.("[data-wb-browser-iframe]");
     if (!iframe?.contentWindow) return null;
+    const prevSnap = paneEntry ? paneEntry.savedIframeScroll : slot.savedIframeScroll;
     try {
       const cw = iframe.contentWindow;
       const doc = iframe.contentDocument || cw.document;
@@ -235,33 +471,54 @@
       const y = Number.isFinite(rawY) ? Math.max(0, rawY) : 0;
       const src = String(iframe.getAttribute?.("src") || iframe.src || "");
       // If a reveal-restore rAF is still pending before layout settled and readback is still 0,0, keep prior snapshot
-      if (x === 0 && y === 0 && slot.savedIframeScroll?.pendingRestore && slot.savedIframeScroll.iframe === iframe) {
-        return slot.savedIframeScroll;
+      if (x === 0 && y === 0 && prevSnap?.pendingRestore && prevSnap.iframe === iframe) {
+        return prevSnap;
       }
-      slot.savedIframeScroll = { iframe, src, x, y, pendingRestore: false };
-      return slot.savedIframeScroll;
+      const nextSnap = { iframe, src, x, y, pendingRestore: false };
+      if (paneEntry) paneEntry.savedIframeScroll = nextSnap;
+      else slot.savedIframeScroll = nextSnap;
+      return nextSnap;
     } catch {
       // Cross-origin iframe: cannot access contentWindow scroll coordinates
       return null;
     }
   }
 
-  function restoreForegroundIframeScrollForSlot(slot) {
+  function snapshotForegroundIframeScrollForSlot(slot) {
+    if (!slot) return null;
+    const cs = wb.chatStates.get(slot.chatId);
+    const activeTab = cs?.tabs?.find((t) => t && t.id === cs.activeTabId);
+    if (activeTab?.kind === "browser") {
+      return snapshotForegroundIframeScrollForPane(slot, activeTab.id);
+    }
+    return null;
+  }
+
+  function restoreForegroundIframeScrollForPane(slot, tabId = "") {
     if (!slot || isNativeBrowser()) return false;
-    const snap = slot.savedIframeScroll;
+    const cs = wb.chatStates.get(slot.chatId);
+    const tid = String(tabId || "").trim() || getActiveBrowserTab(cs)?.id || "";
+    const paneEntry = tid ? slot.browserPanes?.get(tid) || null : null;
+    const snap = paneEntry ? paneEntry.savedIframeScroll : slot.savedIframeScroll;
+    const clearSnap = () => {
+      if (paneEntry) paneEntry.savedIframeScroll = null;
+      else slot.savedIframeScroll = null;
+    };
+    const getSnap = () => (paneEntry ? paneEntry.savedIframeScroll : slot.savedIframeScroll);
     if (!snap) return false;
     if (snap.x === 0 && snap.y === 0) {
-      slot.savedIframeScroll = null;
+      clearSnap();
       return false;
     }
-    const iframe = slot.slotEl?.querySelector?.("[data-wb-browser-iframe]");
+    const root = paneEntry?.paneEl || slot.slotEl;
+    const iframe = root?.querySelector?.("[data-wb-browser-iframe]");
     if (!iframe || iframe !== snap.iframe || !iframe.contentWindow) {
-      slot.savedIframeScroll = null;
+      clearSnap();
       return false;
     }
     const curSrc = String(iframe.getAttribute?.("src") || iframe.src || "");
     if (snap.src && curSrc && curSrc !== snap.src) {
-      slot.savedIframeScroll = null;
+      clearSnap();
       return false;
     }
 
@@ -270,6 +527,8 @@
       const pane = typeof document !== "undefined" ? document.getElementById("workbenchPane") : null;
       if (pane?.classList?.contains?.("hidden")) return false;
       if (slot.slotEl?.classList?.contains?.("hidden")) return false;
+      if (slot.browserPanesHostEl?.classList?.contains?.("hidden")) return false;
+      if (paneEntry?.paneEl?.classList?.contains?.("hidden")) return false;
       const cw = iframe.contentWindow;
       if (!cw) return false;
       try {
@@ -296,20 +555,30 @@
     const appliedNow = applyScroll();
     if (typeof requestAnimationFrame === "function") {
       requestAnimationFrame(() => {
-        if (slot.savedIframeScroll !== snap) return;
+        if (getSnap() !== snap) return;
         applyScroll();
         requestAnimationFrame(() => {
-          if (slot.savedIframeScroll !== snap) return;
+          if (getSnap() !== snap) return;
           applyScroll();
           snap.pendingRestore = false;
-          slot.savedIframeScroll = null;
+          clearSnap();
         });
       });
     } else {
       snap.pendingRestore = false;
-      slot.savedIframeScroll = null;
+      clearSnap();
     }
     return appliedNow;
+  }
+
+  function restoreForegroundIframeScrollForSlot(slot) {
+    if (!slot) return false;
+    const cs = wb.chatStates.get(slot.chatId);
+    const activeTab = cs?.tabs?.find((t) => t && t.id === cs.activeTabId);
+    if (activeTab?.kind === "browser") {
+      return restoreForegroundIframeScrollForPane(slot, activeTab.id);
+    }
+    return false;
   }
 
   function syncActiveChatSlotVisibility(visibleChatId = "") {
@@ -344,10 +613,23 @@
     unmountTerminalHostForSlot(slot);
     disconnectBrowserResizeObserverForSlot(slot);
     slot.bodyRenderKey = "";
+    slot.nonBrowserRenderKey = "";
+    slot.lastBrowserViewportMode = "";
     slot.savedIframeScroll = null;
+    slot.legacyAdoptedBrowserNodes = null;
+    if (slot.browserPanes) {
+      for (const paneEntry of [...slot.browserPanes.values()]) {
+        teardownForegroundBrowserIframes(paneEntry.paneEl);
+        paneEntry.savedIframeScroll = null;
+        paneEntry.renderKey = "";
+      }
+      slot.browserPanes.clear();
+    }
     teardownForegroundBrowserIframes(slot.slotEl);
     try {
       if (slot.tabsEl) slot.tabsEl.innerHTML = "";
+      if (slot.nonBrowserStageEl) slot.nonBrowserStageEl.innerHTML = "";
+      if (slot.browserPanesHostEl) slot.browserPanesHostEl.innerHTML = "";
       if (slot.bodyEl) slot.bodyEl.innerHTML = "";
     } catch {}
     try {
@@ -488,13 +770,138 @@
     return (B.state.chats || []).find((c) => c.id === chatId) || null;
   }
 
+  const SHARED_BROWSER_KEYS = [
+    "bgUrl",
+    "bgTitle",
+    "bgLoading",
+    "bgCanGoBack",
+    "bgCanGoForward",
+    "bgBusy",
+    "bgBusyCount",
+    "bgActionLabel",
+    "bgUpdatedAt",
+    "bgError",
+    "agentBusy",
+    "fgBusyCount",
+    "agentActionLabel",
+    "consoleLogs",
+    "networkLogs",
+    "telemetryHydrated",
+    "telemetryOutbox",
+    "telemetryFlushTimer",
+    "lastNavSentSig",
+    "lastBgNavSentSig",
+  ];
+
+  const PER_TAB_BROWSER_KEYS = [
+    "tabId",
+    "url",
+    "title",
+    "loading",
+    "canGoBack",
+    "canGoForward",
+    "error",
+    "inspectMode",
+    "dropdownOpen",
+    "serversDrawerOpen",
+    "navNonce",
+    "autoSyncBg",
+    "viewingBackground",
+    "bgFollowDetached",
+    "bgManualPause",
+    "devtoolsOpen",
+    "devtoolsTab",
+    "devtoolsHeight",
+    "consoleFilter",
+    "consoleSearch",
+    "networkFilter",
+    "networkSearch",
+    "expandedLogIds",
+  ];
+
+  function createBrowserFacade(cs, getTabStateFn) {
+    const facade = {};
+    for (const key of SHARED_BROWSER_KEYS) {
+      Object.defineProperty(facade, key, {
+        enumerable: true,
+        configurable: true,
+        get() {
+          return cs.browserShared[key];
+        },
+        set(v) {
+          cs.browserShared[key] = v;
+        },
+      });
+    }
+    for (const key of PER_TAB_BROWSER_KEYS) {
+      Object.defineProperty(facade, key, {
+        enumerable: true,
+        configurable: true,
+        get() {
+          return getTabStateFn()[key];
+        },
+        set(v) {
+          const tabState = getTabStateFn();
+          if (key === "autoSyncBg") {
+            const next = Boolean(v);
+            if (tabState.autoSyncBg && !next) {
+              tabState.bgManualPause = true;
+            } else if (next) {
+              tabState.bgManualPause = false;
+            }
+            tabState.autoSyncBg = next;
+            return;
+          }
+          tabState[key] = v;
+        },
+      });
+    }
+    return facade;
+  }
+
+  function createBrowserTabState(cs, tabId = "", overrides = {}) {
+    const bt = {
+      tabId: String(tabId || ""),
+      url: "",
+      title: "",
+      loading: false,
+      canGoBack: false,
+      canGoForward: false,
+      error: "",
+      inspectMode: false,
+      dropdownOpen: false,
+      serversDrawerOpen: false,
+      navNonce: 0,
+      autoSyncBg: true,
+      viewingBackground: false,
+      bgFollowDetached: false,
+      bgManualPause: false,
+      devtoolsOpen: false,
+      devtoolsTab: "console",
+      devtoolsHeight: loadDevtoolsHeight(220),
+      consoleFilter: "all",
+      consoleSearch: "",
+      networkFilter: "all",
+      networkSearch: "",
+      expandedLogIds: new Set(),
+      ...overrides,
+    };
+    if (cs) {
+      bt.view = createBrowserFacade(cs, () => bt);
+    }
+    return bt;
+  }
+
   function getOrCreateChatState(chatId) {
     if (!wb.chatStates.has(chatId)) {
       const launcherId = `tab-${wb.tabSeq++}`;
-      wb.chatStates.set(chatId, {
+      const cs = {
         open: false,
         tabs: [{ id: launcherId, kind: "launcher", title: "新标签页" }],
         activeTabId: launcherId,
+        browserTabs: new Map(), // tabId -> BrowserTabState
+        activeBrowserTabId: "",
+        pendingBrowserTab: null,
         workspaces: [],
         workspacesLoaded: false,
         lastWorkspacePathsSig: "",
@@ -538,44 +945,29 @@
         serverLogs: new Map(), // serverId -> { open, logs, loading }
         addResourceOpen: false,
         startServerOpen: false,
-        browser: {
-          url: "",
-          title: "",
-          loading: false,
-          canGoBack: false,
-          canGoForward: false,
-          error: "",
+        browserShared: {
           bgUrl: "",
           bgTitle: "",
           bgLoading: false,
+          bgCanGoBack: false,
+          bgCanGoForward: false,
           bgBusy: false,
           bgBusyCount: 0,
           bgActionLabel: "",
           bgUpdatedAt: 0,
           bgError: "",
-          inspectMode: false,
-          dropdownOpen: false,
-          serversDrawerOpen: false,
-          navNonce: 0,
-          consoleLogs: [],
-          networkLogs: [],
-          telemetryHydrated: false,
-          devtoolsOpen: false,
-          devtoolsTab: "console",
-          devtoolsHeight: loadDevtoolsHeight(220),
-          consoleFilter: "all",
-          consoleSearch: "",
-          networkFilter: "all",
-          networkSearch: "",
-          expandedLogIds: new Set(),
           agentBusy: false,
           fgBusyCount: 0,
           agentActionLabel: "",
+          consoleLogs: [],
+          networkLogs: [],
+          telemetryHydrated: false,
           telemetryOutbox: [],
           telemetryFlushTimer: null,
           lastNavSentSig: "",
           lastBgNavSentSig: "",
         },
+        browser: null,
         omniboxQuery: "",
         omniboxActiveIdx: 0,
         omniboxFiles: [],
@@ -583,9 +975,80 @@
         omniboxTimer: null,
         lastMembersSig: "",
         lastResSig: "",
-      });
+      };
+      cs.pendingBrowserTab = createBrowserTabState(cs, "");
+      cs.browser = createBrowserFacade(cs, () => getActiveOrPendingBrowserTabState(cs));
+      wb.chatStates.set(chatId, cs);
     }
     return wb.chatStates.get(chatId);
+  }
+
+  function isViewingBackground(b) {
+    return Boolean(b && b.viewingBackground && b.bgUrl);
+  }
+
+  function setBrowserViewingBackground(chatId, nextViewingBg, tabId = "") {
+    const cid = String(chatId || "").trim();
+    const cs = cid ? wb.chatStates.get(cid) : null;
+    if (!cs) return false;
+    const bt = tabId && cs.browserTabs?.has(tabId) ? cs.browserTabs.get(tabId) : getActiveOrPendingBrowserTabState(cs);
+    if (!bt) return false;
+    const b = bt.view;
+    const target = Boolean(nextViewingBg);
+    const prevSlot = getDisplayedBrowserSlot(b);
+    const nextSlot = target && b.bgUrl ? "background" : "foreground";
+    if (prevSlot !== nextSlot && bt.inspectMode) {
+      resetInspectModeForChat(cid, bt.tabId);
+    }
+    bt.viewingBackground = target;
+    return prevSlot !== nextSlot;
+  }
+
+  function getDisplayedBrowserSlot(b) {
+    return isViewingBackground(b) ? "background" : "foreground";
+  }
+
+  function getDisplayedBrowserUrl(b) {
+    if (!b) return "";
+    return isViewingBackground(b) ? b.bgUrl || "" : b.url || "";
+  }
+
+  function getDisplayedBrowserTitle(b) {
+    if (!b) return "";
+    return isViewingBackground(b) ? b.bgTitle || "" : b.title || "";
+  }
+
+  function getDisplayedBrowserError(b) {
+    if (!b) return "";
+    return isViewingBackground(b) ? b.bgError || "" : b.error || "";
+  }
+
+  function getDisplayedBrowserCanGoBack(b) {
+    if (!b) return false;
+    return isViewingBackground(b) ? Boolean(b.bgCanGoBack) : Boolean(b.canGoBack);
+  }
+
+  function getDisplayedBrowserCanGoForward(b) {
+    if (!b) return false;
+    return isViewingBackground(b) ? Boolean(b.bgCanGoForward) : Boolean(b.canGoForward);
+  }
+
+  function canInspectDisplayedBrowser(chat, cs, tabId = "") {
+    const b = getBrowserTabView(cs, tabId);
+    const displayedUrl = getDisplayedBrowserUrl(b);
+    if (!displayedUrl) return false;
+    if (isNativeBrowser()) return true;
+    const cid = chat?.id || "";
+    if (isViewingBackground(b)) {
+      const entry = cid ? wb.bgIframes.get(cid) : null;
+      if (entry?.src) return String(entry.src).startsWith("/api/preview-proxy/");
+    } else if (cid) {
+      const fgIframe = queryBrowserPane(cid, b?.tabId || tabId, "[data-wb-browser-iframe]");
+      const fgSrc = String(fgIframe?.getAttribute?.("src") || fgIframe?.src || "");
+      if (fgSrc.startsWith("/api/preview-proxy/")) return true;
+    }
+    const servers = getChatPreviewServers(chat, cs);
+    return Boolean(buildIframeSrcForUrl(displayedUrl, servers)?.proxied);
   }
 
   function getChatResources(chat, cs) {
@@ -737,8 +1200,16 @@
     if (document.querySelector("[data-t3-popover]:not(.hidden)")) return true;
     if (document.querySelector("[data-slash-popover]:not(.hidden)")) return true;
     if (document.querySelector("[data-mention-popover]:not(.hidden)")) return true;
-    const activeSlot = getChatSlotEl(chatId || wb.activeChatId);
-    if (activeSlot && activeSlot.querySelector(".wb-browser-dropdown:not(.hidden)")) return true;
+    const activeCid = chatId || wb.activeChatId;
+    const activePane = getBrowserTabPaneEl(activeCid);
+    if (activePane && activePane.querySelector(".wb-browser-dropdown:not(.hidden)")) return true;
+    const activeSlot = getChatSlot(activeCid);
+    if (activeSlot?.bodyEl && (activeSlot.browserPanes?.size || 0) <= 1) {
+      const directDrop = activeSlot.bodyEl.querySelector?.(".wb-browser-dropdown:not(.hidden)");
+      if (directDrop && (!activeSlot.browserPanesHostEl || !activeSlot.browserPanesHostEl.contains?.(directDrop))) {
+        return true;
+      }
+    }
     if (document.querySelector(".wb-ov-menu:not(.hidden)")) return true;
     return false;
   }
@@ -768,7 +1239,27 @@
   }
 
   function scheduleNativeBrowserBoundsSync({ force = false, defer = false } = {}) {
-    if (!isNativeBrowser()) return;
+    if (!isNativeBrowser()) {
+      if (wb.bgIframes.size === 0) return;
+      if (force && !defer) {
+        cancelPendingNativeBoundsSync();
+        syncWebBgIframeBounds();
+        return;
+      }
+      if (_nativeBoundsRaf) return;
+      const seq = ++_nativeBoundsSyncSeq;
+      const run = () => {
+        if (seq !== _nativeBoundsSyncSeq) return;
+        _nativeBoundsRaf = 0;
+        syncWebBgIframeBounds();
+      };
+      if (typeof requestAnimationFrame === "function") {
+        _nativeBoundsRaf = requestAnimationFrame(run);
+      } else {
+        run();
+      }
+      return;
+    }
     if (force && !defer) {
       cancelPendingNativeBoundsSync();
       syncNativeBrowserBounds({ force: true });
@@ -792,13 +1283,21 @@
   }
 
   function syncNativeBrowserBounds({ force = false } = {}) {
-    if (!isNativeBrowser()) return;
+    if (!isNativeBrowser()) {
+      syncWebBgIframeBounds();
+      return;
+    }
 
     const activeView = B?.state?.activeView;
     const isCollab = activeView?.kind === "chat" && Boolean(activeView.id);
     const cid = isCollab ? activeView.id : wb.activeChatId || "default";
     const cs = isCollab ? wb.chatStates.get(activeView.id) : null;
     const activeTab = cs ? cs.tabs.find((t) => t.id === cs.activeTabId) : null;
+    const activeTabId = activeTab?.kind === "browser" ? activeTab.id : "";
+    const activeBt = cs && activeTabId ? ensureBrowserTabState(cs, activeTabId) : null;
+    const activeBrowserView = activeBt ? activeBt.view : cs?.browser;
+    const displayedUrl = getDisplayedBrowserUrl(activeBrowserView);
+    const displaySlot = getDisplayedBrowserSlot(activeBrowserView);
 
     // Fast path: skip all 9 DOM queries (viewport + 8 overlay queries) when native browser is not active
     const browserTabReady =
@@ -806,8 +1305,8 @@
       !B?.state?.splitView &&
       isChatWorkbenchOpen(cid) &&
       activeTab?.kind === "browser" &&
-      Boolean(cs?.browser?.url) &&
-      !cs?.browser?.serversDrawerOpen;
+      Boolean(displayedUrl) &&
+      !activeBrowserView?.serversDrawerOpen;
 
     if (!browserTabReady) {
       _nativeBoundsRetryCount = 0;
@@ -818,12 +1317,16 @@
       const key = `hidden:${cid}`;
       if (force || wb.nativeLastBoundsKey !== key) {
         wb.nativeLastBoundsKey = key;
-        postNative({ action: "syncBounds", x: 0, y: 0, width: 0, height: 0, visible: false }, cid);
+        const hideTabId = activeTabId || cs?.activeBrowserTabId || "";
+        postNative(
+          { action: "syncBounds", ...(hideTabId ? { tabId: hideTabId } : {}), x: 0, y: 0, width: 0, height: 0, visible: false },
+          cid,
+        );
       }
       return;
     }
 
-    const viewport = queryChatSlot(cid, "[data-wb-browser-viewport]");
+    const viewport = queryBrowserPane(cid, activeTabId, "[data-wb-browser-viewport]");
     const shouldShow = Boolean(viewport) && !hasBlockingOverlayOpen(cid);
 
     if (!shouldShow) {
@@ -835,7 +1338,10 @@
       const key = `hidden:${cid}`;
       if (force || wb.nativeLastBoundsKey !== key) {
         wb.nativeLastBoundsKey = key;
-        postNative({ action: "syncBounds", x: 0, y: 0, width: 0, height: 0, visible: false }, cid);
+        postNative(
+          { action: "syncBounds", tabId: activeTabId, x: 0, y: 0, width: 0, height: 0, visible: false },
+          cid,
+        );
       }
       return;
     }
@@ -845,7 +1351,10 @@
       const key = `hidden:${cid}`;
       if (force || wb.nativeLastBoundsKey !== key) {
         wb.nativeLastBoundsKey = key;
-        postNative({ action: "syncBounds", x: 0, y: 0, width: 0, height: 0, visible: false }, cid);
+        postNative(
+          { action: "syncBounds", tabId: activeTabId, x: 0, y: 0, width: 0, height: 0, visible: false },
+          cid,
+        );
       }
       // Pane may have just unhidden or switched chats before layout settled; retry a few frames so WKWebView never gets stuck on placeholder
       if (_nativeBoundsRetryCount < _NATIVE_BOUNDS_MAX_RETRIES && !_nativeBoundsRetryTimer) {
@@ -867,19 +1376,23 @@
       _nativeBoundsRetryTimer = 0;
     }
 
-    // Ensure native slot has navigated to this chat's foreground URL before revealing it
-    navigateNativeIfNeeded(cid, cs.browser.url);
+    // Only navigate native foreground slot when displaying foreground
+    if (displaySlot === "foreground") {
+      navigateNativeIfNeeded(cid, displayedUrl, { tabId: activeTabId });
+    }
 
     const payload = {
       action: "syncBounds",
+      tabId: activeTabId,
       x: Math.round(r.left),
       y: Math.round(r.top),
       width: Math.round(r.width),
       height: Math.round(r.height),
       visible: true,
-      url: cs.browser.url,
+      url: displayedUrl,
+      displaySlot,
     };
-    const key = `${cid}:${payload.x}:${payload.y}:${payload.width}:${payload.height}:1`;
+    const key = `${cid}:${activeTabId}:${displaySlot}:${payload.x}:${payload.y}:${payload.width}:${payload.height}:1`;
     if (force || wb.nativeLastBoundsKey !== key) {
       wb.nativeLastBoundsKey = key;
       postNative(payload, cid);
@@ -887,48 +1400,112 @@
   }
 
   function hideNativeBrowserImmediately(chatId = "", { force = false } = {}) {
-    if (!isNativeBrowser()) return;
     cancelPendingNativeBoundsSync();
+    if (!isNativeBrowser()) {
+      for (const entry of wb.bgIframes.values()) {
+        hideWebBgIframeOffscreen(entry);
+      }
+      if (wb.bgHostEl) wb.bgHostEl.setAttribute("aria-hidden", "true");
+      return;
+    }
     const cid = chatId || wb.activeChatId || "default";
     const key = `hidden:${cid}`;
     if (force || wb.nativeLastBoundsKey !== key) {
       wb.nativeLastBoundsKey = key;
-      postNative({ action: "syncBounds", x: 0, y: 0, width: 0, height: 0, visible: false }, cid);
+      const cs = wb.chatStates.get(cid);
+      const hideTabId = getActiveBrowserTab(cs)?.id || cs?.activeBrowserTabId || "";
+      postNative(
+        { action: "syncBounds", ...(hideTabId ? { tabId: hideTabId } : {}), x: 0, y: 0, width: 0, height: 0, visible: false },
+        cid,
+      );
     }
   }
 
-  function resetInspectModeForChat(chatId) {
+  function resetInspectModeForChat(chatId, tabId = "") {
     const cid = chatId || wb.activeChatId || "";
     const cs = cid ? wb.chatStates.get(cid) : null;
-    const wasInspecting = Boolean(cs?.browser?.inspectMode);
-    if (cs?.browser?.inspectMode) {
-      cs.browser.inspectMode = false;
+    const tid = String(tabId || "").trim();
+
+    if (tid) {
+      const bt = cs?.browserTabs?.get(tid) || null;
+      const wasInspecting = Boolean(bt?.inspectMode);
+      if (bt?.inspectMode) {
+        bt.inspectMode = false;
+      }
+      if (isNativeBrowser()) {
+        postNative({ action: "setInspectMode", enabled: false, tabId: tid }, cid || "default");
+      } else if (cid) {
+        const fgIframe = queryBrowserPane(cid, tid, "[data-wb-browser-iframe]");
+        const bgIframe = wb.bgIframes.get(cid)?.iframe || null;
+        for (const iframe of [fgIframe, bgIframe]) {
+          if (!iframe?.contentWindow) continue;
+          const srcAttr = String(iframe.getAttribute?.("src") || iframe.src || "");
+          if (wasInspecting || srcAttr.startsWith("/api/preview-proxy/")) {
+            try {
+              iframe.contentWindow.postMessage({ type: "workbench-inspect-mode", enabled: false }, window.location.origin);
+            } catch {}
+          }
+        }
+      }
+      if (wasInspecting && cs) {
+        updateBrowserToolbarInPlace(cs, cid, { tabId: tid, syncBounds: false });
+      }
+      return;
+    }
+
+    let wasInspecting = false;
+    const resetTabIds = [];
+    if (cs) {
+      if (cs.browserTabs) {
+        for (const [id, bt] of cs.browserTabs.entries()) {
+          if (bt?.inspectMode) {
+            wasInspecting = true;
+            bt.inspectMode = false;
+            resetTabIds.push(id);
+          }
+        }
+      }
+      if (cs.pendingBrowserTab?.inspectMode) {
+        wasInspecting = true;
+        cs.pendingBrowserTab.inspectMode = false;
+      }
     }
     if (isNativeBrowser()) {
       postNative({ action: "setInspectMode", enabled: false }, cid || "default");
       return;
     }
     if (!cid) return;
-    const iframe = queryChatSlot(cid, "[data-wb-browser-iframe]");
-    if (!iframe?.contentWindow) return;
-    const srcAttr = String(iframe.getAttribute?.("src") || iframe.src || "");
-    if (wasInspecting || srcAttr.startsWith("/api/preview-proxy/")) {
-      try {
-        iframe.contentWindow.postMessage({ type: "workbench-inspect-mode", enabled: false }, window.location.origin);
-      } catch {}
+    const fgIframes = [...queryChatSlotAll(cid, "[data-wb-browser-iframe]")];
+    const bgIframe = wb.bgIframes.get(cid)?.iframe || null;
+    for (const iframe of [...fgIframes, bgIframe]) {
+      if (!iframe?.contentWindow) continue;
+      const srcAttr = String(iframe.getAttribute?.("src") || iframe.src || "");
+      if (wasInspecting || srcAttr.startsWith("/api/preview-proxy/")) {
+        try {
+          iframe.contentWindow.postMessage({ type: "workbench-inspect-mode", enabled: false }, window.location.origin);
+        } catch {}
+      }
+    }
+    if (wasInspecting && cs) {
+      for (const id of resetTabIds) {
+        updateBrowserToolbarInPlace(cs, cid, { tabId: id, syncBounds: false });
+      }
     }
   }
 
-  function navigateNativeIfNeeded(chatId, url, { force = false } = {}) {
+  function navigateNativeIfNeeded(chatId, url, { force = false, tabId = "" } = {}) {
     if (!isNativeBrowser() || !url) return;
     const cid = chatId || wb.activeChatId || "default";
-    if (force || wb.nativeCurrentUrlByChat.get(cid) !== url) {
-      wb.nativeCurrentUrlByChat.set(cid, url);
-      postNative({ action: "navigate", url }, cid);
+    const cs = wb.chatStates.get(cid);
+    const tid = String(tabId || "").trim() || getActiveBrowserTab(cs)?.id || "";
+    const key = nativeUrlKey(cid, tid);
+    if (force || wb.nativeCurrentUrlByChat.get(key) !== url) {
+      wb.nativeCurrentUrlByChat.set(key, url);
+      postNative({ action: "navigate", url, ...(tid ? { tabId: tid } : {}) }, cid);
     }
   }
 
-  async function handleElementPicked(chatId, element, screenshotBase64 = "") {
+  async function handleElementPicked(chatId, element, screenshotBase64 = "", tabId = "") {
     if (!B || !element) return;
     const targetChatId = chatId || wb.activeChatId || (B.state.activeView?.kind === "chat" ? B.state.activeView.id : "");
     if (!targetChatId) return;
@@ -954,8 +1531,9 @@
     }
 
     const cs = wb.chatStates.get(targetChatId);
-    const pageUrl = element.pageUrl || cs?.browser?.url || "";
-    const pageTitle = element.pageTitle || cs?.browser?.title || "";
+    const bView = getBrowserTabView(cs, tabId);
+    const pageUrl = element.pageUrl || getDisplayedBrowserUrl(bView) || "";
+    const pageTitle = element.pageTitle || getDisplayedBrowserTitle(bView) || "";
     const selector = String(element.selector || element.domPath || tag).trim();
     const userNote = String(element.userNote || "").trim();
 
@@ -987,18 +1565,50 @@
     B.showToast(`已将元素 <${tag}> 加入对话框${userNote ? `（${userNote.slice(0, 24)}）` : ""}，可继续点选或 @研发 发送`);
   }
 
+  function resolveNativeForegroundTab(cs, evTabId = "") {
+    if (!cs) return { tab: null, bt: null, stale: false };
+    const tid = String(evTabId || "").trim();
+    if (tid) {
+      const tab = cs.tabs.find((t) => t && t.id === tid && t.kind === "browser") || null;
+      const bt = cs.browserTabs?.get(tid) || null;
+      if (tab && bt) return { tab, bt, stale: false };
+      return { tab: null, bt: null, stale: true };
+    }
+    const activeTab = getActiveBrowserTab(cs);
+    const bt = activeTab ? ensureBrowserTabState(cs, activeTab.id) : getActiveOrPendingBrowserTabState(cs);
+    return { tab: activeTab, bt, stale: false };
+  }
+
+  function applyBackgroundUpdateToBrowserTabs(chatId, { activeCommand = false } = {}) {
+    const cs = wb.chatStates.get(chatId);
+    if (!cs) return;
+    const shared = cs.browserShared;
+    const targets =
+      cs.browserTabs && cs.browserTabs.size > 0
+        ? [...cs.browserTabs.values()]
+        : [getActiveOrPendingBrowserTabState(cs)];
+
+    for (const bt of targets) {
+      if (!bt) continue;
+      const canAutoSync = activeCommand
+        ? Boolean(bt.autoSyncBg === true && shared.bgUrl)
+        : Boolean(bt.autoSyncBg === true && !bt.bgFollowDetached && (bt.viewingBackground || shared.bgBusy) && shared.bgUrl);
+
+      if (canAutoSync) {
+        if (activeCommand) bt.bgFollowDetached = false;
+        setBrowserViewingBackground(chatId, true, bt.tabId);
+        syncLiveBackgroundViewIfVisible(chatId, bt.tabId);
+      } else {
+        updateBackgroundStatusIndicatorInPlace(chatId, bt.tabId);
+        if (isViewingBackground(bt.view)) {
+          updateBrowserToolbarInPlace(cs, chatId, { tabId: bt.tabId, syncBounds: false });
+        }
+      }
+    }
+  }
+
   function handleNativeBrowserEvent(ev) {
     if (!ev || typeof ev !== "object") return;
-    const chatId = ev.chatId && ev.chatId !== "default" ? ev.chatId : wb.activeChatId;
-    const cs = chatId ? getOrCreateChatState(chatId) : null;
-
-    if (ev.type === "telemetry") {
-      const src = ev.source === "background" ? "background" : "foreground";
-      if (chatId && Array.isArray(ev.events) && ev.events.length) {
-        ingestLocalTelemetry(chatId, ev.events, { source: src });
-      }
-      return;
-    }
 
     if (ev.type === "commandResult") {
       const pending = wb.pendingNativeCommands.get(ev.cmdId);
@@ -1011,50 +1621,6 @@
       return;
     }
 
-    if (ev.type === "navState") {
-      if (!cs) return;
-      const b = cs.browser;
-      const src = ev.source === "background" ? "background" : "foreground";
-      if (src === "background") {
-        if (typeof ev.url === "string" && ev.url) b.bgUrl = ev.url;
-        if (typeof ev.title === "string") b.bgTitle = ev.title;
-        b.bgLoading = Boolean(ev.loading);
-        if (typeof ev.error === "string") b.bgError = ev.error;
-        b.bgUpdatedAt = Date.now();
-        updateBackgroundStatusIndicatorInPlace(chatId);
-        sendNavStateTelemetry(
-          chatId,
-          { url: b.bgUrl, title: b.bgTitle, loading: b.bgLoading },
-          { source: "background" },
-        );
-        return;
-      }
-      if (typeof ev.url === "string" && ev.url) {
-        b.url = ev.url;
-        wb.nativeCurrentUrlByChat.set(chatId, ev.url);
-      }
-      if (typeof ev.title === "string") b.title = ev.title;
-      b.loading = Boolean(ev.loading);
-      b.canGoBack = Boolean(ev.canGoBack);
-      b.canGoForward = Boolean(ev.canGoForward);
-      b.error = ev.error || "";
-      updateBrowserToolbarInPlace(cs, chatId);
-      sendNavStateTelemetry(chatId, { url: b.url, title: b.title, loading: b.loading }, { source: "foreground" });
-      return;
-    }
-
-    if (ev.type === "inspectModeChanged") {
-      if (!cs) return;
-      cs.browser.inspectMode = Boolean(ev.enabled);
-      updateBrowserToolbarInPlace(cs, chatId);
-      return;
-    }
-
-    if (ev.type === "elementPicked") {
-      void handleElementPicked(chatId, ev.element, ev.screenshotBase64 || "");
-      return;
-    }
-
     if (ev.type === "snapshot") {
       const req = wb.pendingSnapshots.get(ev.requestId);
       if (req) {
@@ -1063,23 +1629,128 @@
         if (ev.error) req.reject(new Error(ev.error));
         else req.resolve(ev);
       }
+      return;
+    }
+
+    const chatId = ev.chatId && ev.chatId !== "default" ? ev.chatId : wb.activeChatId;
+    const cs = chatId ? getOrCreateChatState(chatId) : null;
+    const evTabId = String(ev.tabId || "").trim();
+
+    if (ev.type === "telemetry") {
+      const src = ev.source === "background" ? "background" : "foreground";
+      if (chatId && Array.isArray(ev.events) && ev.events.length) {
+        ingestLocalTelemetry(chatId, ev.events, { source: src, tabId: evTabId });
+      }
+      return;
+    }
+
+    if (ev.type === "navState") {
+      if (!cs) return;
+      const shared = cs.browserShared;
+      const src = ev.source === "background" ? "background" : "foreground";
+      if (src === "background") {
+        if (typeof ev.url === "string" && ev.url) shared.bgUrl = ev.url;
+        if (typeof ev.title === "string") shared.bgTitle = ev.title;
+        shared.bgLoading = Boolean(ev.loading);
+        if (ev.canGoBack !== undefined) shared.bgCanGoBack = Boolean(ev.canGoBack);
+        if (ev.canGoForward !== undefined) shared.bgCanGoForward = Boolean(ev.canGoForward);
+        if (typeof ev.error === "string") shared.bgError = ev.error;
+        shared.bgUpdatedAt = Date.now();
+        sendNavStateTelemetry(
+          chatId,
+          { url: shared.bgUrl, title: shared.bgTitle, loading: shared.bgLoading },
+          { source: "background" },
+        );
+        applyBackgroundUpdateToBrowserTabs(chatId, { activeCommand: false });
+        return;
+      }
+      const { tab, bt, stale } = resolveNativeForegroundTab(cs, evTabId);
+      if (stale || !bt) return;
+      if (typeof ev.url === "string" && ev.url) {
+        bt.url = ev.url;
+        if (tab) tab.url = ev.url;
+        wb.nativeCurrentUrlByChat.set(nativeUrlKey(chatId, bt.tabId), ev.url);
+      }
+      if (typeof ev.title === "string") bt.title = ev.title;
+      bt.loading = Boolean(ev.loading);
+      bt.canGoBack = Boolean(ev.canGoBack);
+      bt.canGoForward = Boolean(ev.canGoForward);
+      bt.error = ev.error || "";
+      const isActiveTab = !bt.tabId || cs.activeTabId === bt.tabId;
+      updateBrowserToolbarInPlace(cs, chatId, {
+        tabId: bt.tabId,
+        syncBounds: isActiveTab && !isViewingBackground(bt.view) && !bt.serversDrawerOpen,
+      });
+      sendNavStateTelemetry(
+        chatId,
+        { url: bt.url, title: bt.title, loading: bt.loading },
+        { source: "foreground", tabId: bt.tabId },
+      );
+      return;
+    }
+
+    if (ev.type === "inspectModeChanged") {
+      if (!cs) return;
+      const src = ev.source === "background" || ev.source === "foreground" ? ev.source : "";
+      if (src === "background") {
+        const activeBt = evTabId ? resolveNativeForegroundTab(cs, evTabId).bt : getActiveOrPendingBrowserTabState(cs);
+        if (!activeBt || getDisplayedBrowserSlot(activeBt.view) !== "background") return;
+        activeBt.inspectMode = Boolean(ev.enabled);
+        updateBrowserToolbarInPlace(cs, chatId, { tabId: activeBt.tabId, syncBounds: !activeBt.tabId || cs.activeTabId === activeBt.tabId });
+        return;
+      }
+      const { bt, stale } = resolveNativeForegroundTab(cs, evTabId);
+      if (stale || !bt) return;
+      if (src && src !== getDisplayedBrowserSlot(bt.view)) {
+        return;
+      }
+      if (evTabId && ev.enabled && getBrowserTabs(cs).length > 0 && cs.activeTabId !== bt.tabId) {
+        return;
+      }
+      bt.inspectMode = Boolean(ev.enabled);
+      updateBrowserToolbarInPlace(cs, chatId, { tabId: bt.tabId, syncBounds: !bt.tabId || cs.activeTabId === bt.tabId });
+      return;
+    }
+
+    if (ev.type === "elementPicked") {
+      const src = ev.source === "background" || ev.source === "foreground" ? ev.source : "";
+      if (cs) {
+        if (src === "background") {
+          const activeBt = evTabId ? resolveNativeForegroundTab(cs, evTabId).bt : getActiveOrPendingBrowserTabState(cs);
+          if (!activeBt || getDisplayedBrowserSlot(activeBt.view) !== "background") return;
+          void handleElementPicked(chatId, ev.element, ev.screenshotBase64 || "", activeBt.tabId || "");
+          return;
+        }
+        const { bt, stale } = resolveNativeForegroundTab(cs, evTabId);
+        if (stale || !bt) return;
+        if (evTabId && getBrowserTabs(cs).length > 0 && cs.activeTabId !== bt.tabId) {
+          return;
+        }
+        if (src && src !== getDisplayedBrowserSlot(bt.view)) {
+          return;
+        }
+        void handleElementPicked(chatId, ev.element, ev.screenshotBase64 || "", bt.tabId || "");
+        return;
+      }
+      void handleElementPicked(chatId, ev.element, ev.screenshotBase64 || "", evTabId);
+      return;
     }
   }
 
   // ==================== Browser Console & Network Telemetry Pipeline ====================
 
-  function sendNavStateTelemetry(chatId, navState, { source = "foreground" } = {}) {
+  function sendNavStateTelemetry(chatId, navState, { source = "foreground", tabId = "" } = {}) {
     if (!B || !chatId || !navState) return;
     const cs = wb.chatStates.get(chatId);
     if (!cs) return;
     const slot = source === "background" ? "background" : "foreground";
-    const sig = `${slot}|${navState.url || ""}|${navState.title || ""}|${navState.loading ? 1 : 0}`;
+    const sig = `${slot}|${tabId || ""}|${navState.url || ""}|${navState.title || ""}|${navState.loading ? 1 : 0}`;
     if (slot === "background") {
-      if (cs.browser.lastBgNavSentSig === sig) return;
-      cs.browser.lastBgNavSentSig = sig;
+      if (cs.browserShared.lastBgNavSentSig === sig) return;
+      cs.browserShared.lastBgNavSentSig = sig;
     } else {
-      if (cs.browser.lastNavSentSig === sig) return;
-      cs.browser.lastNavSentSig = sig;
+      if (cs.browserShared.lastNavSentSig === sig) return;
+      cs.browserShared.lastNavSentSig = sig;
     }
     B.api(`/api/chats/${encodeURIComponent(chatId)}/browser/telemetry`, {
       method: "POST",
@@ -1210,7 +1881,7 @@
       const err = n.error ? `\n  错误: ${redactSensitiveText(n.error, 300)}` : "";
       return `- [${st}] ${String(n.method || "GET").toUpperCase()} ${reqUrl}${n.durationMs ? ` (${Math.round(n.durationMs)}ms)` : ""}${err}${body}`;
     });
-    const safePage = redactSensitiveText(b?.url || "当前页面", 512);
+    const safePage = redactSensitiveText(getDisplayedBrowserUrl(b) || b?.url || "当前页面", 512);
     return `浏览器网络异常请求（${safePage}）：\n\`\`\`text\n${lines.join("\n")}\n\`\`\`\n`;
   }
 
@@ -1845,7 +2516,7 @@
       btn.addEventListener("click", () => {
         const k = btn.getAttribute("data-ov-open");
         const titles = { review: "变更评审", files: "文件", browser: "浏览器", terminal: "终端", members: "群成员", resources: "资源中心" };
-        if (k === "browser" && !cs.browser.url && runningServers[0]?.url) {
+        if (k === "browser" && !getDisplayedBrowserUrl(cs.browser) && runningServers[0]?.url) {
           openWorkbenchTab(chat.id, { kind: "browser", url: runningServers[0].url, title: runningServers[0].label || shortUrlTitle(runningServers[0].url) });
           return;
         }
@@ -1918,6 +2589,24 @@
     }
   }
 
+  function onLeavingActiveTab(chatId, cs, prevTabId, nextTabId = "") {
+    if (!cs || !prevTabId || prevTabId === nextTabId) return;
+    const prevTab = cs.tabs.find((t) => t && t.id === prevTabId) || null;
+    const wasBrowser = prevTab?.kind === "browser" || Boolean(cs.browserTabs?.has(prevTabId));
+    if (!wasBrowser) return;
+    const slot = getChatSlot(chatId);
+    if (slot) {
+      snapshotForegroundIframeScrollForPane(slot, prevTabId);
+      const prevPaneEl = slot.browserPanes?.get(prevTabId)?.paneEl;
+      if (prevPaneEl && typeof prevPaneEl.querySelectorAll === "function") {
+        prevPaneEl.querySelectorAll("[data-wb-url-dropdown]").forEach((m) => m.classList?.add?.("hidden"));
+      }
+    }
+    if (cs.browserTabs?.get(prevTabId)?.inspectMode) {
+      resetInspectModeForChat(chatId, prevTabId);
+    }
+  }
+
   function openWorkbenchTab(chatId, tabSpec, { replaceLauncher = true } = {}) {
     const cid = chatId || getCurrentActiveChatId();
     if (!cid) return;
@@ -1932,8 +2621,52 @@
 
     cs.open = true;
 
-    // Reuse singleton tabs (review, files, resources, members, terminal, browser if same kind, file if same path, resource if same resourceId, launcher when replaceLauncher !== false)
+    const prevActiveTabId = cs.activeTabId;
+    const activeTabBefore = cs.tabs.find((t) => t && t.id === cs.activeTabId) || null;
     const specKind = tabSpec?.kind || "launcher";
+    const requestedUrl = specKind === "browser" && tabSpec?.url ? normalizeNavUrl(tabSpec.url) : "";
+    const forceNewTab = Boolean(tabSpec?.newTab);
+    const fromLauncher = Boolean(tabSpec?.fromLauncher);
+    const existingBrowserTabs = specKind === "browser" ? getBrowserTabs(cs) : [];
+    const curBgUrl = specKind === "browser" ? normalizeNavUrl(cs.browserShared.bgUrl || "") : "";
+
+    const applyUrlToBrowserTab = (tab, bt, url, { hadOtherAutoSync = false } = {}) => {
+      if (!url || !bt) return;
+      if (curBgUrl && url === curBgUrl) {
+        bt.autoSyncBg = true;
+        bt.bgManualPause = false;
+        bt.bgFollowDetached = false;
+        setBrowserViewingBackground(cid, true, tab.id);
+        bt.serversDrawerOpen = false;
+      } else {
+        setBrowserViewingBackground(cid, false, tab.id);
+        if (hadOtherAutoSync) {
+          bt.autoSyncBg = false;
+          bt.bgManualPause = false;
+          bt.bgFollowDetached = false;
+        } else if (cs.browserShared.bgBusy) {
+          if (bt.autoSyncBg) {
+            bt.autoSyncBg = false;
+            bt.bgManualPause = true;
+          }
+          bt.bgFollowDetached = false;
+        } else if (bt.autoSyncBg) {
+          bt.bgFollowDetached = true;
+        }
+        bt.url = url;
+        bt.error = "";
+        bt.serversDrawerOpen = false;
+        bt.navNonce++;
+      }
+      tab.url = getDisplayedBrowserUrl(bt.view) || url;
+      tab.title = normalizeStandardTabTitle(
+        "browser",
+        tabSpec.title || shortUrlTitle(getDisplayedBrowserUrl(bt.view)) || "浏览器",
+      );
+    };
+
+    // Reuse singleton tabs (review, files, resources, members, terminal, file if same path, resource if same resourceId, launcher when replaceLauncher !== false).
+    // Browser tabs support multiple independent tabs per chat.
     let existing = null;
     if (["review", "files", "resources", "members", "terminal"].includes(specKind)) {
       existing = cs.tabs.find((t) => t.kind === specKind);
@@ -1942,39 +2675,93 @@
     } else if (specKind === "resource" && tabSpec.resourceId) {
       existing = cs.tabs.find((t) => t.kind === "resource" && t.resourceId === tabSpec.resourceId);
     } else if (specKind === "browser") {
-      existing = cs.tabs.find((t) => t.kind === "browser");
+      if (forceNewTab || (fromLauncher && !requestedUrl)) {
+        existing = null;
+      } else if (requestedUrl) {
+        existing =
+          existingBrowserTabs.find((t) => {
+            const bt = cs.browserTabs.get(t.id);
+            return bt && normalizeNavUrl(getDisplayedBrowserUrl(bt.view)) === requestedUrl;
+          }) || null;
+        if (!existing && !fromLauncher) {
+          existing = existingBrowserTabs.find((t) => isBlankBrowserTab(cs, t)) || null;
+        }
+      } else {
+        existing = getActiveBrowserTab(cs) || existingBrowserTabs[existingBrowserTabs.length - 1] || null;
+      }
     } else if (specKind === "launcher" && replaceLauncher !== false) {
       existing = cs.tabs.find((t) => t.kind === "launcher");
     }
 
     if (existing) {
-      if (tabSpec.kind === "browser" && tabSpec.url) {
-        cs.browser.url = normalizeNavUrl(tabSpec.url);
-        cs.browser.serversDrawerOpen = false;
-        cs.browser.navNonce++;
-        existing.title = normalizeStandardTabTitle("browser", tabSpec.title || shortUrlTitle(cs.browser.url) || "浏览器");
+      if (prevActiveTabId && prevActiveTabId !== existing.id) {
+        onLeavingActiveTab(cid, cs, prevActiveTabId, existing.id);
+      }
+      if (specKind === "browser") {
+        const bt = ensureBrowserTabState(cs, existing.id);
+        if (requestedUrl) {
+          const alreadyShowingSame = normalizeNavUrl(getDisplayedBrowserUrl(bt.view)) === requestedUrl;
+          if (alreadyShowingSame) {
+            if (bt.serversDrawerOpen) bt.serversDrawerOpen = false;
+            if (curBgUrl && requestedUrl === curBgUrl && !isViewingBackground(bt.view)) {
+              bt.autoSyncBg = true;
+              bt.bgManualPause = false;
+              bt.bgFollowDetached = false;
+              setBrowserViewingBackground(cid, true, existing.id);
+            }
+          } else {
+            applyUrlToBrowserTab(existing, bt, requestedUrl, {
+              hadOtherAutoSync: hasAutoSyncBrowserTab(cs, existing.id),
+            });
+          }
+        }
+        cs.activeBrowserTabId = existing.id;
       }
       cs.activeTabId = existing.id;
     } else {
-      const activeTab = cs.tabs.find((t) => t.id === cs.activeTabId);
-      const kind = tabSpec.kind || "launcher";
+      const kind = specKind;
       const newTab = {
         id: `tab-${wb.tabSeq++}`,
         kind,
         title: normalizeStandardTabTitle(kind, tabSpec.title || defaultTabTitle(tabSpec)),
         path: tabSpec.path || "",
         resourceId: tabSpec.resourceId || "",
-        url: tabSpec.url || "",
+        url: requestedUrl || tabSpec.url || "",
       };
-      if (tabSpec.kind === "browser" && tabSpec.url) {
-        cs.browser.url = normalizeNavUrl(tabSpec.url);
-        cs.browser.serversDrawerOpen = false;
-        cs.browser.navNonce++;
-        newTab.title = normalizeStandardTabTitle("browser", tabSpec.title || shortUrlTitle(cs.browser.url) || "浏览器");
+      if (prevActiveTabId && prevActiveTabId !== newTab.id) {
+        onLeavingActiveTab(cid, cs, prevActiveTabId, newTab.id);
       }
-      if (replaceLauncher && activeTab?.kind === "launcher" && tabSpec.kind !== "launcher") {
-        const idx = cs.tabs.indexOf(activeTab);
-        cs.tabs.splice(idx, 1, newTab);
+      if (kind === "browser") {
+        const isFirstBrowserTab = existingBrowserTabs.length === 0;
+        const otherHasAutoSync = hasAutoSyncBrowserTab(cs);
+        const bt = isFirstBrowserTab
+          ? ensureBrowserTabState(cs, newTab.id)
+          : ensureBrowserTabState(cs, newTab.id, {
+              autoSyncBg: !otherHasAutoSync,
+              bgManualPause: false,
+              viewingBackground: false,
+              bgFollowDetached: false,
+            });
+        if (requestedUrl) {
+          applyUrlToBrowserTab(newTab, bt, requestedUrl, {
+            hadOtherAutoSync: otherHasAutoSync,
+          });
+        } else {
+          const inheritedUrl = getDisplayedBrowserUrl(bt.view);
+          if (inheritedUrl) {
+            newTab.url = inheritedUrl;
+            newTab.title = normalizeStandardTabTitle(
+              "browser",
+              tabSpec.title || getDisplayedBrowserTitle(bt.view) || shortUrlTitle(inheritedUrl) || "浏览器",
+            );
+          }
+        }
+        cs.activeBrowserTabId = newTab.id;
+      }
+      if (replaceLauncher && activeTabBefore?.kind === "launcher" && kind !== "launcher") {
+        const idx = cs.tabs.indexOf(activeTabBefore);
+        if (idx >= 0) cs.tabs.splice(idx, 1, newTab);
+        else cs.tabs.push(newTab);
       } else {
         cs.tabs.push(newTab);
       }
@@ -2061,6 +2848,24 @@
     cs.tabs.splice(idx, 1);
 
     const slot = getChatSlot(chatId);
+    if (closedTab?.kind === "browser") {
+      if (wasActive || cs.browserTabs.get(tabId)?.inspectMode) {
+        resetInspectModeForChat(chatId, tabId);
+      }
+      cs.browserTabs.delete(tabId);
+      wb.nativeCurrentUrlByChat.delete(nativeUrlKey(chatId, tabId));
+      if (isNativeBrowser()) {
+        postNative({ action: "closeBrowserTab", tabId }, chatId);
+      }
+      if (cs.activeBrowserTabId === tabId) {
+        const remainingBrowsers = getBrowserTabs(cs);
+        cs.activeBrowserTabId = remainingBrowsers.length ? remainingBrowsers[remainingBrowsers.length - 1].id : "";
+      }
+      if (cs.browserTabs.size === 0) {
+        cs.pendingBrowserTab = createBrowserTabState(cs, "");
+      }
+    }
+
     if (!cs.tabs.length) {
       cs.activeTabId = "";
       cs.open = false;
@@ -2083,35 +2888,41 @@
     }
 
     if (closedTab?.kind === "browser") {
-      resetInspectModeForChat(chatId);
       if (slot) {
-        slot.savedIframeScroll = null;
-        disconnectBrowserResizeObserverForSlot(slot);
-        teardownForegroundBrowserIframes(slot.slotEl);
+        destroyBrowserTabPane(slot, tabId);
         if (wasActive) slot.bodyRenderKey = "";
-      }
-      if (isVisibleWorkbenchForChat(chatId)) {
-        hideNativeBrowserImmediately(chatId, { force: true });
       }
     } else if (closedTab?.kind === "terminal") {
       if (slot) {
         unmountTerminalHostForSlot(slot);
-        if (wasActive) slot.bodyRenderKey = "";
+        if (wasActive) {
+          slot.nonBrowserRenderKey = "";
+          slot.bodyRenderKey = "";
+        }
       }
+    } else if (wasActive && slot) {
+      slot.nonBrowserRenderKey = "";
+      slot.bodyRenderKey = "";
     }
 
     if (wasActive) {
       const next = cs.tabs[Math.min(idx, cs.tabs.length - 1)];
       cs.activeTabId = next.id;
+      if (next.kind === "browser") {
+        cs.activeBrowserTabId = next.id;
+      } else if (closedTab?.kind === "browser" && isVisibleWorkbenchForChat(chatId)) {
+        hideNativeBrowserImmediately(chatId, { force: true });
+      }
     }
     if (isVisibleWorkbenchForChat(chatId)) {
-      renderWorkbenchShell({ forceBody: wasActive });
+      renderWorkbenchShell({ forceBody: false });
       if (wasActive) {
         triggerTabDataLoad(chatId, cs.tabs.find((t) => t.id === cs.activeTabId));
       }
     } else if (slot) {
       renderTabBar(chatId);
-      if (wasActive) {
+      if (wasActive && closedTab?.kind !== "browser") {
+        slot.nonBrowserRenderKey = "";
         slot.bodyRenderKey = "";
       }
     }
@@ -2320,6 +3131,19 @@
     const actionsEl = document.createElement("div");
     actionsEl.classList.add("wb-tabbar-actions");
 
+    const newBrowserBtn = createSlotActionBtn({
+      attrs: { "data-wb-new-browser-tab": "" },
+      title: "新建浏览器标签",
+      ariaLabel: "新建浏览器标签",
+      html: WB_SVG.browser,
+      onClick: () =>
+        openWorkbenchTab(
+          cid,
+          { kind: "browser", title: "浏览器", newTab: true },
+          { replaceLauncher: false },
+        ),
+    });
+
     const openTermBtn = createSlotActionBtn({
       attrs: { "data-wb-open-terminal": "" },
       title: "打开内置终端",
@@ -2345,6 +3169,7 @@
       onClick: () => hideWorkbench(cid),
     });
 
+    actionsEl.appendChild(newBrowserBtn);
     actionsEl.appendChild(openTermBtn);
     actionsEl.appendChild(newTabBtn);
     actionsEl.appendChild(hidePanelBtn);
@@ -2361,6 +3186,22 @@
       pane.removeChild(bodyEl);
     }
 
+    const legacyAdoptedBrowserNodes =
+      adoptedBodyEl && adoptedBodyEl.children && adoptedBodyEl.children.length > 0
+        ? [...adoptedBodyEl.children]
+        : null;
+
+    const nonBrowserStageEl = document.createElement("div");
+    nonBrowserStageEl.classList.add("wb-non-browser-stage");
+    nonBrowserStageEl.setAttribute("data-wb-non-browser-stage", "");
+
+    const browserPanesHostEl = document.createElement("div");
+    browserPanesHostEl.classList.add("wb-browser-panes-host", "hidden");
+    browserPanesHostEl.setAttribute("data-wb-browser-panes-host", "");
+
+    bodyEl.appendChild(nonBrowserStageEl);
+    bodyEl.appendChild(browserPanesHostEl);
+
     slotEl.appendChild(tabbarEl);
     slotEl.appendChild(bodyEl);
     pane.appendChild(slotEl);
@@ -2371,10 +3212,16 @@
       tabbarEl,
       tabsEl,
       bodyEl,
+      nonBrowserStageEl,
+      browserPanesHostEl,
+      browserPanes: new Map(),
+      nonBrowserRenderKey: "",
       bodyRenderKey: "",
+      lastBrowserViewportMode: "",
       mountedTerminalHost: null,
       browserResizeObserver: null,
       savedIframeScroll: null,
+      legacyAdoptedBrowserNodes,
     };
     wb.chatSlots.set(cid, entry);
     return entry;
@@ -2404,10 +3251,12 @@
       document.body.style.webkitUserSelect = "none";
 
       // Prevent web iframes and native WKWebView from stealing drag events
+      wb.isDraggingLayout = true;
       const iframes = Array.from(queryChatSlotAll(wb.activeChatId, "iframe"));
       iframes.forEach((f) => {
         f.style.pointerEvents = "none";
       });
+      syncWebBgIframeBounds();
       postNative({ action: "setResizing", resizing: true });
 
       try {
@@ -2481,6 +3330,7 @@
           wb.dragCleanup = null;
         }
 
+        wb.isDraggingLayout = false;
         postNative({ action: "setResizing", resizing: false });
         if (moved) {
           saveLS(LS_WB_WIDTH, wb.width);
@@ -2547,9 +3397,15 @@
         if (ev.target.closest("[data-wb-close-tab]")) return;
         const tid = el.getAttribute("data-wb-tab");
         if (cs.activeTabId === tid) return;
+        const prevTid = cs.activeTabId;
+        onLeavingActiveTab(chatId, cs, prevTid, tid);
         cs.activeTabId = tid;
-        renderWorkbenchShell({ forceBody: true });
-        triggerTabDataLoad(chatId, cs.tabs.find((t) => t.id === tid));
+        const targetTab = cs.tabs.find((t) => t.id === tid);
+        if (targetTab?.kind === "browser") {
+          cs.activeBrowserTabId = tid;
+        }
+        renderWorkbenchShell({ forceBody: false });
+        triggerTabDataLoad(chatId, targetTab);
       });
     });
 
@@ -2565,27 +3421,57 @@
     });
   }
 
+  function onBrowserPaneRevealed(chat, cs, slot, tab, paneEntry) {
+    if (!chat || !cs || !slot || !tab || !paneEntry) return;
+    const bt = ensureBrowserTabState(cs, tab.id);
+    const b = bt.view;
+    const displayedUrl = getDisplayedBrowserUrl(b);
+    const viewingBg = isViewingBackground(b);
+    const wantMode = b.serversDrawerOpen ? "servers" : displayedUrl ? "live" : "empty";
+    if (paneEntry.viewportMode && paneEntry.viewportMode !== wantMode) {
+      renderWorkbenchShell({ forceBody: true });
+      return;
+    }
+    if (!isNativeBrowser() && !viewingBg && b.url && !b.serversDrawerOpen) {
+      const iframe = queryBrowserPane(chat.id, tab.id, "[data-wb-browser-iframe]");
+      if (!iframe) {
+        renderWorkbenchShell({ forceBody: true });
+        return;
+      }
+      const matched = matchPreviewServerForUrl(b.url, getChatPreviewServers(chat, cs));
+      const wantPrefix = matched ? `/api/preview-proxy/${encodeURIComponent(matched.id)}/` : "";
+      if (wantPrefix && !String(iframe.getAttribute?.("src") || "").startsWith(wantPrefix)) {
+        bt.navNonce++;
+        renderWorkbenchShell({ forceBody: true });
+        return;
+      }
+    }
+    slot.lastBrowserViewportMode = paneEntry.viewportMode || wantMode;
+    updateBrowserToolbarInPlace(cs, chat.id, { tabId: tab.id, syncBounds: false });
+    updateDevtoolsInPlace(chat.id, tab.id);
+    updateBackgroundStatusIndicatorInPlace(chat.id, tab.id);
+    updateAgentBusyIndicatorInPlace(chat.id, tab.id);
+    if (!viewingBg) {
+      restoreForegroundIframeScrollForPane(slot, tab.id);
+    }
+    if (isNativeBrowser()) {
+      scheduleNativeBrowserBoundsSync({ force: true, defer: true });
+    } else {
+      syncWebBgIframeBounds(chat.id);
+    }
+  }
+
   function onSlotRevealed(chat, cs, slot) {
     if (!chat || !cs || !slot) return;
     const activeTab = cs.tabs.find((t) => t.id === cs.activeTabId);
     if (!activeTab) return;
     if (activeTab.kind === "browser") {
-      if (!isNativeBrowser() && cs.browser.url && !cs.browser.serversDrawerOpen) {
-        const matched = matchPreviewServerForUrl(cs.browser.url, getChatPreviewServers(chat, cs));
-        const iframe = slot.slotEl?.querySelector?.("[data-wb-browser-iframe]");
-        const wantPrefix = matched ? `/api/preview-proxy/${encodeURIComponent(matched.id)}/` : "";
-        if (wantPrefix && iframe && !String(iframe.getAttribute?.("src") || "").startsWith(wantPrefix)) {
-          cs.browser.navNonce++;
-          renderWorkbenchShell({ forceBody: true });
-          return;
-        }
+      const paneEntry = slot.browserPanes?.get(activeTab.id) || null;
+      if (paneEntry) {
+        onBrowserPaneRevealed(chat, cs, slot, activeTab, paneEntry);
+      } else {
+        renderWorkbenchShell({ forceBody: true });
       }
-      updateBrowserToolbarInPlace(cs, chat.id);
-      updateDevtoolsInPlace(chat.id);
-      updateBackgroundStatusIndicatorInPlace(chat.id);
-      updateAgentBusyIndicatorInPlace(chat.id);
-      restoreForegroundIframeScrollForSlot(slot);
-      scheduleNativeBrowserBoundsSync({ force: true, defer: true });
     } else {
       hideNativeBrowserImmediately(chat.id);
       if (activeTab.kind === "terminal") {
@@ -2614,47 +3500,89 @@
     renderTabBar(chat.id);
     updateTopbarWorkbenchButton();
 
-    const bodyKey = [
+    const bodyEl = slot.bodyEl || slot.slotEl?.querySelector?.("[data-wb-body]");
+    if (!bodyEl) return { rendered: false, reused: false };
+
+    if (tab.kind === "browser") {
+      cs.activeBrowserTabId = tab.id;
+      const bt = ensureBrowserTabState(cs, tab.id);
+      const b = bt.view;
+      const viewportMode = b.serversDrawerOpen ? "servers" : getDisplayedBrowserUrl(b) ? "live" : "empty";
+      const paneKey = [chat.id, tab.id, b.navNonce, viewportMode].join("|");
+
+      unmountTerminalHostForSlot(slot);
+      slot.nonBrowserStageEl?.classList?.add?.("hidden");
+      slot.browserPanesHostEl?.classList?.remove?.("hidden");
+
+      const paneEntry = ensureBrowserTabPane(slot, tab.id);
+      if (!paneEntry) return { rendered: false, reused: false };
+
+      for (const [otherId, otherEntry] of slot.browserPanes.entries()) {
+        if (otherId !== tab.id) {
+          if (!otherEntry.paneEl?.classList?.contains?.("hidden")) {
+            snapshotForegroundIframeScrollForPane(slot, otherId);
+            otherEntry.paneEl?.querySelectorAll?.("[data-wb-url-dropdown]")?.forEach((m) => m.classList?.add?.("hidden"));
+            otherEntry.paneEl?.classList?.add?.("hidden");
+          }
+        }
+      }
+      paneEntry.paneEl.classList.remove("hidden");
+      slot.bodyRenderKey = paneKey;
+
+      if (!forceBody && paneEntry.renderKey === paneKey && (paneEntry.paneEl.firstElementChild || paneEntry.paneEl.innerHTML)) {
+        onBrowserPaneRevealed(chat, cs, slot, tab, paneEntry);
+        return { rendered: false, reused: true };
+      }
+
+      paneEntry.renderKey = paneKey;
+      paneEntry.savedIframeScroll = null;
+      teardownForegroundBrowserIframes(paneEntry.paneEl);
+      renderBrowserBody(chat, cs, tab, paneEntry.paneEl, paneEntry);
+      scheduleNativeBrowserBoundsSync({ force: true, defer: true });
+      return { rendered: true, reused: false };
+    }
+
+    // Non-browser tab: hide persistent browser panes host WITHOUT destroying any open browser tab panes or iframes
+    if (slot.browserPanesHostEl && !slot.browserPanesHostEl.classList?.contains?.("hidden")) {
+      for (const [bid, bEntry] of slot.browserPanes?.entries() || []) {
+        if (!bEntry.paneEl?.classList?.contains?.("hidden")) {
+          snapshotForegroundIframeScrollForPane(slot, bid);
+          bEntry.paneEl?.querySelectorAll?.("[data-wb-url-dropdown]")?.forEach((m) => m.classList?.add?.("hidden"));
+        }
+      }
+      slot.browserPanesHostEl.classList.add("hidden");
+    }
+    slot.nonBrowserStageEl?.classList?.remove?.("hidden");
+    resetInspectModeForChat(chat.id);
+    hideNativeBrowserImmediately(chat.id);
+
+    const stageKey = [
       chat.id,
       tab.id,
       tab.kind,
       tab.path || "",
       tab.resourceId || "",
-      tab.kind === "browser" ? cs.browser.navNonce : 0,
-      tab.kind === "browser" ? (cs.browser.serversDrawerOpen ? 1 : 0) : 0,
       tab.kind === "resources" ? `${cs.addResourceOpen ? 1 : 0}:${cs.startServerOpen ? 1 : 0}` : "",
     ].join("|");
-    const bodyEl = slot.bodyEl || slot.slotEl?.querySelector?.("[data-wb-body]");
-    if (!bodyEl) return { rendered: false, reused: false };
+    slot.bodyRenderKey = stageKey;
 
-    if (!forceBody && slot.bodyRenderKey === bodyKey && bodyEl.firstElementChild) {
+    const stageEl = slot.nonBrowserStageEl || bodyEl;
+    if (!forceBody && slot.nonBrowserRenderKey === stageKey && (stageEl.firstElementChild || stageEl.innerHTML)) {
       onSlotRevealed(chat, cs, slot);
       return { rendered: false, reused: true };
     }
-    slot.bodyRenderKey = bodyKey;
-    slot.savedIframeScroll = null;
-
-    teardownForegroundBrowserIframes(bodyEl);
-    if (tab.kind !== "browser") {
-      disconnectBrowserResizeObserverForSlot(slot);
-      resetInspectModeForChat(chat.id);
-      hideNativeBrowserImmediately(chat.id);
-    }
+    slot.nonBrowserRenderKey = stageKey;
     unmountTerminalHostForSlot(slot);
 
-    if (tab.kind === "launcher") renderLauncherBody(chat, cs, bodyEl);
-    else if (tab.kind === "review") renderReviewBody(chat, cs, bodyEl);
-    else if (tab.kind === "files") renderFilesBody(chat, cs, bodyEl);
-    else if (tab.kind === "file") renderFilePreviewBody(chat, cs, tab, bodyEl);
-    else if (tab.kind === "resources") renderResourcesBody(chat, cs, bodyEl);
-    else if (tab.kind === "resource") renderResourceDetailBody(chat, cs, tab, bodyEl);
-    else if (tab.kind === "browser") renderBrowserBody(chat, cs, tab, bodyEl);
-    else if (tab.kind === "terminal") renderTerminalBody(chat, cs, bodyEl);
-    else if (tab.kind === "members") renderMembersBody(chat, cs, bodyEl);
+    if (tab.kind === "launcher") renderLauncherBody(chat, cs, stageEl);
+    else if (tab.kind === "review") renderReviewBody(chat, cs, stageEl);
+    else if (tab.kind === "files") renderFilesBody(chat, cs, stageEl);
+    else if (tab.kind === "file") renderFilePreviewBody(chat, cs, tab, stageEl);
+    else if (tab.kind === "resources") renderResourcesBody(chat, cs, stageEl);
+    else if (tab.kind === "resource") renderResourceDetailBody(chat, cs, tab, stageEl);
+    else if (tab.kind === "terminal") renderTerminalBody(chat, cs, stageEl);
+    else if (tab.kind === "members") renderMembersBody(chat, cs, stageEl);
 
-    if (tab.kind === "browser") {
-      scheduleNativeBrowserBoundsSync({ force: true, defer: true });
-    }
     return { rendered: true, reused: false };
   }
 
@@ -2864,8 +3792,11 @@
         // On browser tab only rerender if active chat and no URL loaded or servers drawer open
         if (isVisibleWorkbenchForChat(chatId)) {
           const activeTab = cs.tabs.find((t) => t.id === cs.activeTabId);
-          if (activeTab?.kind === "browser" && (!cs.browser.url || cs.browser.serversDrawerOpen)) {
-            renderWorkbenchShell({ forceBody: true });
+          if (activeTab?.kind === "browser") {
+            const bView = getBrowserTabView(cs, activeTab.id);
+            if (!getDisplayedBrowserUrl(bView) || bView.serversDrawerOpen) {
+              renderWorkbenchShell({ forceBody: true });
+            }
           }
         }
         refreshOverviewIfCurrent(chatId);
@@ -3027,9 +3958,9 @@
   function executeOmniboxItem(chatId, item) {
     if (!item) return;
     if (item.type === "url") {
-      openWorkbenchTab(chatId, { kind: "browser", url: item.url, title: shortUrlTitle(item.url) });
+      openWorkbenchTab(chatId, { kind: "browser", url: item.url, title: shortUrlTitle(item.url), fromLauncher: true });
     } else if (item.type === "cmd") {
-      openWorkbenchTab(chatId, { kind: item.kind, title: defaultTabTitle({ kind: item.kind }) });
+      openWorkbenchTab(chatId, { kind: item.kind, title: defaultTabTitle({ kind: item.kind }), fromLauncher: true });
     } else if (item.type === "resource") {
       openResourceItem(chatId, item.resource);
     } else if (item.type === "file") {
@@ -3143,7 +4074,7 @@
         btn.addEventListener("click", () => {
           const u = btn.getAttribute("data-launch-url");
           const t = btn.getAttribute("data-launch-title");
-          if (u) openWorkbenchTab(chat.id, { kind: "browser", url: u, title: t });
+          if (u) openWorkbenchTab(chat.id, { kind: "browser", url: u, title: t, fromLauncher: true });
         });
       });
       listWrap.querySelectorAll("[data-launch-res]").forEach((btn) => {
@@ -3214,7 +4145,7 @@
         ev.preventDefault();
         const q = input.value.trim();
         if (looksLikeUrl(q)) {
-          openWorkbenchTab(chat.id, { kind: "browser", url: normalizeNavUrl(q), title: shortUrlTitle(normalizeNavUrl(q)) });
+          openWorkbenchTab(chat.id, { kind: "browser", url: normalizeNavUrl(q), title: shortUrlTitle(normalizeNavUrl(q)), fromLauncher: true });
           return;
         }
         if (curItems[cs.omniboxActiveIdx]) {
@@ -5234,7 +6165,7 @@
       cs.editingDomain = true;
       renderWorkbenchShell({ forceBody: true });
       setTimeout(() => {
-        const inp = queryChatSlot(chat.id, "[data-wb-domain-input]");
+        const inp = queryActiveTabContainer(chat.id, "[data-wb-domain-input]");
         inp?.focus();
         inp?.select();
       }, 10);
@@ -6070,25 +7001,38 @@
     }
   }
 
-  function updateDevtoolsInPlace(chatId) {
+  function updateDevtoolsInPlace(chatId, tabId = "") {
     if (!isVisibleWorkbenchForChat(chatId)) return;
     const cs = wb.chatStates.get(chatId);
     if (!cs) return;
-    const slotEl = getChatSlotEl(chatId);
-    if (!slotEl) return;
-    const b = cs.browser;
-    const counts = getDevtoolsCounts(b);
+    const slot = getChatSlot(chatId);
+    if (!slot) return;
+    const counts = getDevtoolsCounts(cs.browserShared);
+    const displayNum = counts.problemCount > 0 ? counts.problemCount : counts.consoleTotal + counts.networkTotal;
 
-    // 1. Update toolbar DevTools button badge
-    const badgeEl = slotEl.querySelector("[data-wb-devtools-badge]");
-    if (badgeEl) {
-      const displayNum = counts.problemCount > 0 ? counts.problemCount : counts.consoleTotal + counts.networkTotal;
+    // 1. Update toolbar DevTools button badge across mounted browser panes (shared telemetry counts)
+    const updateBadge = (badgeEl) => {
+      if (!badgeEl) return;
       badgeEl.textContent = String(displayNum > 99 ? "99+" : displayNum);
       badgeEl.classList.toggle("is-err", counts.problemCount > 0);
       badgeEl.classList.toggle("hidden", displayNum === 0);
+    };
+    if (tabId) {
+      updateBadge(queryBrowserPane(chatId, tabId, "[data-wb-devtools-badge]"));
+    } else if (slot.browserPanes && slot.browserPanes.size > 0) {
+      for (const paneEntry of slot.browserPanes.values()) {
+        updateBadge(paneEntry.paneEl?.querySelector?.("[data-wb-devtools-badge]"));
+      }
+    } else {
+      updateBadge(queryBrowserPane(chatId, "", "[data-wb-devtools-badge]"));
     }
 
-    const drawer = slotEl.querySelector("[data-wb-devtools-drawer]");
+    const targetTabId = String(tabId || "").trim() || getActiveBrowserTab(cs)?.id || "";
+    const bt = targetTabId && cs.browserTabs?.has(targetTabId) ? cs.browserTabs.get(targetTabId) : getActiveOrPendingBrowserTabState(cs);
+    if (!bt) return;
+    const b = bt.view;
+
+    const drawer = queryBrowserPane(chatId, targetTabId, "[data-wb-devtools-drawer]");
     if (!drawer || drawer.classList.contains("hidden")) return;
 
     // 2. Update sub-tab labels
@@ -6111,6 +7055,7 @@
       listEl.innerHTML = renderDevtoolsListHtml(b);
       if (!listEl.dataset.dtClickBound) {
         listEl.dataset.dtClickBound = "1";
+        const boundTabId = bt.tabId;
         listEl.addEventListener("click", (ev) => {
           const row = ev.target instanceof Element ? ev.target.closest("[data-dt-row]") : null;
           if (!row) return;
@@ -6118,94 +7063,290 @@
           if (!lid) return;
           const targetCs = wb.chatStates.get(chatId);
           if (!targetCs) return;
-          if (targetCs.browser.expandedLogIds.has(lid)) targetCs.browser.expandedLogIds.delete(lid);
-          else targetCs.browser.expandedLogIds.add(lid);
-          updateDevtoolsInPlace(chatId);
+          const targetBt = (boundTabId && targetCs.browserTabs?.get(boundTabId)) || getActiveOrPendingBrowserTabState(targetCs);
+          if (!targetBt) return;
+          if (targetBt.expandedLogIds.has(lid)) targetBt.expandedLogIds.delete(lid);
+          else targetBt.expandedLogIds.add(lid);
+          updateDevtoolsInPlace(chatId, boundTabId);
         });
       }
       listEl.scrollTop = wasAtBottom ? listEl.scrollHeight : prevTop;
     }
   }
 
+  function isBgSyncPaused(b) {
+    if (!b || b.autoSyncBg !== false) return false;
+    return b.bgManualPause !== false;
+  }
+
   function formatBgPillLabel(b) {
     if (!b) return "";
-    if (b.bgBusy && b.bgUrl) return "后台运行 · 同步";
-    if (b.bgBusy) return "后台运行中";
-    if (b.bgUrl) return "同步后台页面";
+    if (isBgSyncPaused(b)) return "已暂停同步";
+    if (b.autoSyncBg === false) {
+      if (b.bgBusy) return "后台运行中";
+      if (b.bgUrl) return "后台页面";
+      return "";
+    }
+    if (b.bgBusy) return "实时同步中";
+    if (isViewingBackground(b)) return "实时同步";
+    if (b.bgUrl) return "后台页面";
     return "";
   }
 
   function formatBgPillTitle(b) {
     if (!b) return "";
-    if (b.bgBusy && b.bgUrl) {
-      return `Agent 后台运行中 (${b.bgActionLabel || "执行中..."}) · 点击将后台页面同步到前景: ${b.bgUrl}`;
+    const bgDesc = b.bgUrl ? `${b.bgTitle || shortUrlTitle(b.bgUrl)} (${b.bgUrl})` : "";
+    if (isBgSyncPaused(b)) {
+      if (b.bgBusy) {
+        return `已暂停自动同步 · Agent 后台运行中 (${b.bgActionLabel || "执行中..."})${bgDesc ? ` · ${bgDesc}` : ""} · 点击立即恢复自动实时同步`;
+      }
+      return `已暂停自动同步${bgDesc ? ` · 后台页面: ${bgDesc}` : ""} · 点击立即恢复自动实时同步`;
+    }
+    if (b.autoSyncBg === false) {
+      if (b.bgBusy) {
+        return `Agent 后台运行中 (${b.bgActionLabel || "执行中..."})${bgDesc ? ` · ${bgDesc}` : ""} · 本标签独立浏览未跟随 · 点击可切换查看实时后台画面`;
+      }
+      if (b.bgUrl) {
+        return `后台自动化页面: ${bgDesc} · 本标签独立浏览 · 点击可切换查看后台画面`;
+      }
+      return "";
     }
     if (b.bgBusy) {
-      return `Agent 后台运行中: ${b.bgActionLabel || "执行中..."}（不影响当前前景页面）`;
+      return `已默认实时同步后台任务 (${b.bgActionLabel || "执行中..."})${bgDesc ? ` · ${bgDesc}` : ""} · 点击可暂停自动同步`;
+    }
+    if (isViewingBackground(b)) {
+      return `已开启后台页面实时同步${bgDesc ? `: ${bgDesc}` : ""} · 点击可暂停自动同步并切回独立浏览`;
     }
     if (b.bgUrl) {
-      return `后台自动化页面: ${b.bgTitle || shortUrlTitle(b.bgUrl)} (${b.bgUrl}) · 点击同步到前景浏览器`;
+      return `后台自动化页面: ${bgDesc} · 点击立即切回后台画面（下次新后台任务将自动实时同步）`;
     }
     return "";
   }
 
-  function updateBackgroundStatusIndicatorInPlace(chatId) {
+  function applyBgPillStateToEl(pill, b) {
+    if (!pill || !b) return;
+    const paused = isBgSyncPaused(b);
+    const visible = Boolean(b.bgBusy || b.bgUrl || paused);
+    const live = b.autoSyncBg !== false && Boolean(b.bgBusy || isViewingBackground(b));
+    const busy = b.autoSyncBg !== false && Boolean(b.bgBusy);
+    const label = formatBgPillLabel(b);
+    pill.classList.toggle("hidden", !visible);
+    pill.classList.toggle("is-busy", busy);
+    pill.classList.toggle("is-live", live);
+    pill.classList.toggle("is-paused", paused);
+    pill.disabled = !visible;
+    pill.title = formatBgPillTitle(b);
+    pill.setAttribute("aria-label", label || "后台实时同步");
+    pill.setAttribute("aria-pressed", String(live));
+    const dot = pill.querySelector("[data-wb-bg-dot]");
+    if (dot) dot.classList.toggle("is-active", live);
+    const lbl = pill.querySelector("[data-wb-bg-pill-text]");
+    if (lbl) lbl.textContent = label;
+  }
+
+  function updateBackgroundStatusIndicatorInPlace(chatId, tabId = "") {
     if (!isVisibleWorkbenchForChat(chatId)) return;
     const cs = wb.chatStates.get(chatId);
     if (!cs) return;
-    const pill = queryChatSlot(chatId, "[data-wb-bg-pill]");
-    if (!pill) return;
-    const b = cs.browser;
-    const visible = Boolean(b.bgBusy || b.bgUrl);
-    pill.classList.toggle("hidden", !visible);
-    pill.classList.toggle("is-busy", Boolean(b.bgBusy));
-    pill.disabled = !b.bgUrl;
-    pill.title = formatBgPillTitle(b);
-    const dot = pill.querySelector("[data-wb-bg-dot]");
-    if (dot) dot.classList.toggle("is-active", Boolean(b.bgBusy));
-    const lbl = pill.querySelector("[data-wb-bg-pill-text]");
-    if (lbl) lbl.textContent = formatBgPillLabel(b);
+    const tid = String(tabId || "").trim();
+    if (tid) {
+      const pill = queryBrowserPane(chatId, tid, "[data-wb-bg-pill]");
+      if (!pill) return;
+      applyBgPillStateToEl(pill, getBrowserTabView(cs, tid));
+      return;
+    }
+    const slot = getChatSlot(chatId);
+    if (slot?.browserPanes && slot.browserPanes.size > 0) {
+      for (const [bid, paneEntry] of slot.browserPanes.entries()) {
+        const pill = paneEntry.paneEl?.querySelector?.("[data-wb-bg-pill]");
+        if (pill) applyBgPillStateToEl(pill, getBrowserTabView(cs, bid));
+      }
+      return;
+    }
+    const pill = queryBrowserPane(chatId, "", "[data-wb-bg-pill]");
+    if (pill) applyBgPillStateToEl(pill, cs.browser);
   }
 
-  function syncBackgroundToForeground(chatId) {
-    const cid = chatId || wb.activeChatId;
+  function syncLiveBackgroundViewIfVisible(chatId, tabId = "") {
+    const cid = String(chatId || "").trim();
     if (!cid) return false;
     const cs = wb.chatStates.get(cid);
-    const bgUrl = normalizeNavUrl(cs?.browser?.bgUrl || "");
-    if (!cs || !bgUrl) return false;
-    const b = cs.browser;
-    b.url = bgUrl;
-    b.error = "";
-    b.serversDrawerOpen = false;
-    b.navNonce++;
-    if (isNativeBrowser()) {
-      navigateNativeIfNeeded(cid, bgUrl, { force: true });
-    } else {
-      sendNavStateTelemetry(cid, { url: bgUrl, title: shortUrlTitle(bgUrl), loading: true }, { source: "foreground" });
-    }
-    if (isVisibleWorkbenchForChat(cid)) {
+    if (!cs) return false;
+    const tid = String(tabId || "").trim();
+    const bt = tid && cs.browserTabs?.has(tid) ? cs.browserTabs.get(tid) : getActiveOrPendingBrowserTabState(cs);
+    if (!bt) return false;
+    const b = bt.view;
+
+    // Non-intrusive updates that never open workbench, switch tabs, close drawers, or invoke syncBounds
+    updateBrowserToolbarInPlace(cs, cid, { tabId: bt.tabId, syncBounds: false });
+    updateBackgroundStatusIndicatorInPlace(cid, bt.tabId);
+
+    if (!isVisibleWorkbenchForChat(cid)) return false;
+    const activeTab = cs.tabs.find((t) => t.id === cs.activeTabId);
+    if (activeTab?.kind !== "browser") return false;
+    if (bt.tabId && activeTab.id !== bt.tabId) return false;
+    if (bt.serversDrawerOpen) return false;
+    if (!isViewingBackground(b)) return false;
+
+    const slot = getChatSlot(cid);
+    const paneEntry = slot?.browserPanes?.get(activeTab.id) || null;
+    const viewport = queryBrowserPane(cid, activeTab.id, "[data-wb-browser-viewport]");
+    const isEmptyStage =
+      !viewport ||
+      viewport.getAttribute?.("data-wb-viewport-mode") === "empty" ||
+      Boolean(viewport.querySelector?.("[data-wb-browser-empty]")) ||
+      paneEntry?.viewportMode === "empty" ||
+      (!paneEntry && slot?.lastBrowserViewportMode === "empty");
+
+    if (isEmptyStage) {
       renderWorkbenchShell({ forceBody: true });
+      return true;
+    }
+
+    if (isNativeBrowser()) {
+      syncNativeBrowserBounds({ force: true });
+    } else {
+      syncWebBgIframeBounds(cid);
     }
     return true;
   }
 
-  function updateAgentBusyIndicatorInPlace(chatId) {
-    if (!isVisibleWorkbenchForChat(chatId)) return;
-    const cs = wb.chatStates.get(chatId);
-    const bar = queryChatSlot(chatId, "[data-wb-agent-busy-bar]");
-    if (!cs || !bar) return;
-    const busy = Boolean(cs.browser.agentBusy);
-    bar.classList.toggle("hidden", !busy);
-    const lbl = bar.querySelector("[data-wb-agent-busy-text]");
-    if (lbl && busy) {
-      lbl.textContent = cs.browser.agentActionLabel || "执行中...";
+  function syncBackgroundToForeground(chatId, tabId = "") {
+    const cid = chatId || wb.activeChatId;
+    if (!cid) return false;
+    const cs = wb.chatStates.get(cid);
+    const bgUrl = normalizeNavUrl(cs?.browserShared?.bgUrl || "");
+    if (!cs || !bgUrl) return false;
+    const tid = String(tabId || "").trim();
+    const bt = tid && cs.browserTabs?.has(tid) ? cs.browserTabs.get(tid) : getActiveOrPendingBrowserTabState(cs);
+    if (!bt) return false;
+    cs.browserShared.bgUrl = bgUrl;
+    bt.autoSyncBg = true;
+    bt.bgManualPause = false;
+    bt.bgFollowDetached = false;
+    setBrowserViewingBackground(cid, true, bt.tabId);
+    const wasServersDrawerOpen = Boolean(bt.serversDrawerOpen);
+    bt.serversDrawerOpen = false;
+    updateBackgroundStatusIndicatorInPlace(cid, bt.tabId);
+    updateBrowserToolbarInPlace(cs, cid, { tabId: bt.tabId, syncBounds: false });
+    if (isVisibleWorkbenchForChat(cid)) {
+      const activeTab = cs.tabs.find((t) => t.id === cs.activeTabId);
+      if (activeTab?.kind === "browser" && (!bt.tabId || activeTab.id === bt.tabId)) {
+        const slot = getChatSlot(cid);
+        const paneEntry = slot?.browserPanes?.get(activeTab.id) || null;
+        const viewport = queryBrowserPane(cid, activeTab.id, "[data-wb-browser-viewport]");
+        const needRerender =
+          wasServersDrawerOpen ||
+          !viewport ||
+          viewport.getAttribute?.("data-wb-viewport-mode") === "empty" ||
+          viewport.getAttribute?.("data-wb-viewport-mode") === "servers" ||
+          paneEntry?.viewportMode === "empty" ||
+          paneEntry?.viewportMode === "servers" ||
+          (!paneEntry && (slot?.lastBrowserViewportMode === "empty" || slot?.lastBrowserViewportMode === "servers"));
+        if (needRerender) {
+          renderWorkbenchShell({ forceBody: true });
+        } else if (isNativeBrowser()) {
+          syncNativeBrowserBounds({ force: true });
+        } else {
+          syncWebBgIframeBounds(cid);
+        }
+      }
     }
-    bar.title = busy ? `Agent 正在操作前景浏览器: ${cs.browser.agentActionLabel || "执行中..."}` : "";
+    return true;
   }
 
-  function bindDevtoolsDrawer(chat, cs, bodyEl) {
-    const b = cs.browser;
-    const drawer = bodyEl.querySelector("[data-wb-devtools-drawer]");
+  function toggleBackgroundLiveSync(chatId, tabId = "") {
+    const cid = chatId || wb.activeChatId;
+    if (!cid) return false;
+    const cs = wb.chatStates.get(cid);
+    if (!cs) return false;
+    const tid = String(tabId || "").trim();
+    const bt = tid && cs.browserTabs?.has(tid) ? cs.browserTabs.get(tid) : getActiveOrPendingBrowserTabState(cs);
+    if (!bt) return false;
+    const b = bt.view;
+
+    // 1. Paused or independent tab -> enable automatic live sync immediately
+    if (bt.autoSyncBg === false) {
+      bt.autoSyncBg = true;
+      bt.bgManualPause = false;
+      bt.bgFollowDetached = false;
+      if (cs.browserShared.bgUrl) {
+        return syncBackgroundToForeground(cid, bt.tabId);
+      }
+      updateBackgroundStatusIndicatorInPlace(cid, bt.tabId);
+      return true;
+    }
+
+    // 2. Idle & viewing foreground while auto-sync is still on -> switch back to background page immediately
+    if (!cs.browserShared.bgBusy && !isViewingBackground(b) && cs.browserShared.bgUrl) {
+      return syncBackgroundToForeground(cid, bt.tabId);
+    }
+
+    // 3. Currently live-syncing (busy or viewing background) -> pause auto-sync and return to foreground browsing
+    bt.autoSyncBg = false;
+    bt.bgManualPause = true;
+    bt.bgFollowDetached = false;
+    setBrowserViewingBackground(cid, false, bt.tabId);
+    updateBackgroundStatusIndicatorInPlace(cid, bt.tabId);
+    updateBrowserToolbarInPlace(cs, cid, { tabId: bt.tabId, syncBounds: false });
+
+    if (!isNativeBrowser()) {
+      syncWebBgIframeBounds(cid);
+    }
+
+    if (isVisibleWorkbenchForChat(cid)) {
+      const activeTab = cs.tabs.find((t) => t.id === cs.activeTabId);
+      if (activeTab?.kind === "browser" && (!bt.tabId || activeTab.id === bt.tabId) && !bt.serversDrawerOpen) {
+        if (!bt.url) {
+          renderWorkbenchShell({ forceBody: true });
+        } else if (isNativeBrowser()) {
+          syncNativeBrowserBounds({ force: true });
+        } else {
+          const fgIframe = queryBrowserPane(cid, activeTab.id, "[data-wb-browser-iframe]");
+          if (!fgIframe) {
+            renderWorkbenchShell({ forceBody: true });
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  function updateAgentBusyIndicatorInPlace(chatId, tabId = "") {
+    if (!isVisibleWorkbenchForChat(chatId)) return;
+    const cs = wb.chatStates.get(chatId);
+    if (!cs) return;
+    const shared = cs.browserShared;
+    const applyBar = (bar) => {
+      if (!bar) return;
+      const busy = Boolean(shared.agentBusy);
+      bar.classList.toggle("hidden", !busy);
+      const lbl = bar.querySelector("[data-wb-agent-busy-text]");
+      if (lbl && busy) {
+        lbl.textContent = shared.agentActionLabel || "执行中...";
+      }
+      bar.title = busy ? `Agent 正在操作前景浏览器: ${shared.agentActionLabel || "执行中..."}` : "";
+    };
+    const tid = String(tabId || "").trim();
+    if (tid) {
+      applyBar(queryBrowserPane(chatId, tid, "[data-wb-agent-busy-bar]"));
+      return;
+    }
+    const slot = getChatSlot(chatId);
+    if (slot?.browserPanes && slot.browserPanes.size > 0) {
+      for (const paneEntry of slot.browserPanes.values()) {
+        applyBar(paneEntry.paneEl?.querySelector?.("[data-wb-agent-busy-bar]"));
+      }
+      return;
+    }
+    applyBar(queryBrowserPane(chatId, "", "[data-wb-agent-busy-bar]"));
+  }
+
+  function bindDevtoolsDrawer(chat, cs, paneEl, tabId = "") {
+    const bt = tabId && cs.browserTabs?.has(tabId) ? cs.browserTabs.get(tabId) : getActiveOrPendingBrowserTabState(cs);
+    const b = bt.view;
+    const boundTabId = bt.tabId;
+    const drawer = paneEl.querySelector("[data-wb-devtools-drawer]");
     if (!drawer) return;
 
     const bindToolbarEvents = () => {
@@ -6216,20 +7357,20 @@
         btn.addEventListener("click", () => {
           b.consoleFilter = btn.getAttribute("data-dt-con-filter") || "all";
           tb.querySelectorAll("[data-dt-con-filter]").forEach((x) => x.classList.toggle("active", x === btn));
-          updateDevtoolsInPlace(chat.id);
+          updateDevtoolsInPlace(chat.id, boundTabId);
         });
       });
       tb.querySelectorAll("[data-dt-net-filter]").forEach((btn) => {
         btn.addEventListener("click", () => {
           b.networkFilter = btn.getAttribute("data-dt-net-filter") || "all";
           tb.querySelectorAll("[data-dt-net-filter]").forEach((x) => x.classList.toggle("active", x === btn));
-          updateDevtoolsInPlace(chat.id);
+          updateDevtoolsInPlace(chat.id, boundTabId);
         });
       });
       tb.querySelector("[data-dt-search]")?.addEventListener("input", (ev) => {
         if (b.devtoolsTab === "network") b.networkSearch = ev.target.value;
         else b.consoleSearch = ev.target.value;
-        updateDevtoolsInPlace(chat.id);
+        updateDevtoolsInPlace(chat.id, boundTabId);
       });
       tb.querySelector("[data-dt-clear]")?.addEventListener("click", async (ev) => {
         const scope = ev.currentTarget.getAttribute("data-dt-clear") || "console";
@@ -6252,7 +7393,7 @@
           const head = `[${String(c.level || "log").toUpperCase()} ${B.fmtTime(c.ts)}] ${msg}`;
           return c.stack ? `${head}\n${redactSensitiveText(c.stack, 600)}` : head;
         });
-        const safePage = redactSensitiveText(b.url || "当前页面", 512);
+        const safePage = redactSensitiveText(getDisplayedBrowserUrl(b) || "当前页面", 512);
         const block = `浏览器控制台报错（${safePage}）：\n\`\`\`text\n${lines.join("\n\n")}\n\`\`\`\n`;
         B.insertTextIntoChatComposer(chat.id, block);
         B.showToast("已将控制台报错引用到对话框");
@@ -6279,14 +7420,14 @@
           tb.innerHTML = renderDevtoolsToolbarHtml(b);
           bindToolbarEvents();
         }
-        updateDevtoolsInPlace(chat.id);
+        updateDevtoolsInPlace(chat.id, boundTabId);
       });
     });
 
     drawer.querySelector("[data-dt-close]")?.addEventListener("click", () => {
       b.devtoolsOpen = false;
       drawer.classList.add("hidden");
-      bodyEl.querySelector("[data-wb-browser-devtools]")?.classList.remove("active");
+      paneEl.querySelector("[data-wb-browser-devtools]")?.classList.remove("active");
       scheduleNativeBrowserBoundsSync({ force: true, defer: true });
     });
 
@@ -6295,55 +7436,82 @@
     if (resizer && !resizer.dataset.bound) {
       resizer.dataset.bound = "1";
       resizer.addEventListener("mousedown", (ev) => {
+        if (typeof wb.dragCleanup === "function") {
+          wb.dragCleanup();
+        }
         ev.preventDefault();
-        const wrap = bodyEl.querySelector(".wb-browser-wrap");
+        const wrap = paneEl.querySelector(".wb-browser-wrap");
         const startY = ev.clientY;
         const startH = b.devtoolsHeight || 220;
         const maxH = Math.max(180, Math.floor((wrap?.clientHeight || window.innerHeight) * 0.55));
         resizer.classList.add("dragging");
         document.body.style.cursor = "row-resize";
         document.body.style.userSelect = "none";
-        const iframes = bodyEl.querySelectorAll("iframe");
+        wb.isDraggingLayout = true;
+        const iframes = paneEl.querySelectorAll("iframe");
         iframes.forEach((f) => (f.style.pointerEvents = "none"));
+        syncWebBgIframeBounds(chat.id);
+        postNative({ action: "setResizing", resizing: true }, chat.id);
 
+        let active = true;
         const onMove = (me) => {
+          if (!active) return;
           const delta = startY - me.clientY;
           b.devtoolsHeight = Math.max(130, Math.min(maxH, Math.round(startH + delta)));
           drawer.style.height = `${b.devtoolsHeight}px`;
           syncNativeBrowserBounds();
         };
-        const onUp = () => {
+        const finishDrag = () => {
+          if (!active) return;
+          active = false;
           resizer.classList.remove("dragging");
           document.body.style.cursor = "";
           document.body.style.userSelect = "";
+          wb.isDraggingLayout = false;
           iframes.forEach((f) => (f.style.pointerEvents = ""));
           saveLS(LS_DEVTOOLS_H, b.devtoolsHeight);
           window.removeEventListener("mousemove", onMove);
-          window.removeEventListener("mouseup", onUp);
+          window.removeEventListener("mouseup", finishDrag);
+          window.removeEventListener("blur", finishDrag);
+          if (wb.dragCleanup === finishDrag) {
+            wb.dragCleanup = null;
+          }
+          postNative({ action: "setResizing", resizing: false }, chat.id);
           syncNativeBrowserBounds({ force: true });
         };
+        wb.dragCleanup = finishDrag;
         window.addEventListener("mousemove", onMove);
-        window.addEventListener("mouseup", onUp);
+        window.addEventListener("mouseup", finishDrag);
+        window.addEventListener("blur", finishDrag);
       });
     }
 
     bindToolbarEvents();
-    updateDevtoolsInPlace(chat.id);
+    updateDevtoolsInPlace(chat.id, boundTabId);
   }
 
-  function updateBrowserToolbarInPlace(cs, chatId = "") {
+  function updateBrowserToolbarInPlace(cs, chatId = "", { syncBounds = true, tabId = "" } = {}) {
     if (!cs) return;
-    const b = cs.browser;
+    const tid = String(tabId || "").trim();
+    const targetTab = tid
+      ? cs.tabs.find((t) => t && t.id === tid && t.kind === "browser") || null
+      : getActiveBrowserTab(cs);
+    const bt = targetTab ? ensureBrowserTabState(cs, targetTab.id) : getActiveOrPendingBrowserTabState(cs);
+    if (!bt) return;
+    const b = bt.view;
+    const displayedUrl = getDisplayedBrowserUrl(b);
+    const displayedTitle = getDisplayedBrowserTitle(b);
+    const displayedError = getDisplayedBrowserError(b);
+    const native = isNativeBrowser();
 
-    // Keep browser tab model title fresh even when this chat is currently in the background
-    const browserTab = cs.tabs.find((t) => t.kind === "browser");
+    // Keep this specific browser tab's model title fresh even when it or its chat is in the background
     let updatedTabId = "";
     let updatedTabTitle = "";
-    if (browserTab && (b.title || b.url)) {
-      const nextTitle = (b.title || shortUrlTitle(b.url)).slice(0, 26);
-      if (browserTab.title !== nextTitle) {
-        browserTab.title = nextTitle;
-        updatedTabId = browserTab.id;
+    if (targetTab && (displayedTitle || displayedUrl)) {
+      const nextTitle = (displayedTitle || shortUrlTitle(displayedUrl)).slice(0, 26);
+      if (targetTab.title !== nextTitle) {
+        targetTab.title = nextTitle;
+        updatedTabId = targetTab.id;
         updatedTabTitle = nextTitle;
       }
     }
@@ -6359,24 +7527,60 @@
       if (tabTitleEl) tabTitleEl.textContent = updatedTabTitle;
     }
 
-    if (activeTab?.kind !== "browser") return;
+    const targetTid = targetTab?.id || tid;
+    const isTargetActive = Boolean(activeTab?.kind === "browser" && (!targetTid || activeTab.id === targetTid));
+    const paneEl = targetTid ? getBrowserTabPaneEl(cid, targetTid) : null;
+    if (!isTargetActive && !paneEl) return;
 
-    const urlInput = slotEl.querySelector("[data-wb-browser-url]");
+    const q = (sel) => (paneEl ? paneEl.querySelector(sel) : queryBrowserPane(cid, targetTid, sel));
+    const qAll = (sel) => (paneEl ? paneEl.querySelectorAll(sel) : queryBrowserPaneAll(cid, targetTid, sel));
+
+    const urlInput = q("[data-wb-browser-url]");
     if (urlInput && document.activeElement !== urlInput) {
-      urlInput.value = b.url || "";
+      urlInput.value = displayedUrl || "";
     }
-    const backBtn = slotEl.querySelector("[data-wb-nav='back']");
-    const fwdBtn = slotEl.querySelector("[data-wb-nav='forward']");
-    if (backBtn) backBtn.disabled = !b.canGoBack;
-    if (fwdBtn) fwdBtn.disabled = !b.canGoForward;
+    const backBtn = q("[data-wb-nav='back']");
+    const fwdBtn = q("[data-wb-nav='forward']");
+    if (backBtn) backBtn.disabled = native ? !getDisplayedBrowserCanGoBack(b) : !displayedUrl;
+    if (fwdBtn) fwdBtn.disabled = native ? !getDisplayedBrowserCanGoForward(b) : !displayedUrl;
 
-    const inspectBtn = slotEl.querySelector("[data-wb-browser-inspect]");
-    if (inspectBtn) inspectBtn.classList.toggle("active", Boolean(b.inspectMode));
+    const chat = getChatById(cid);
+    const canInspect = canInspectDisplayedBrowser(chat, cs, targetTid);
+    const inspectBtn = q("[data-wb-browser-inspect]");
+    if (inspectBtn) {
+      inspectBtn.classList.toggle("active", Boolean(b.inspectMode));
+      inspectBtn.disabled = !displayedUrl || !canInspect;
+      inspectBtn.title = canInspect
+        ? "选取元素：开启后在页面点击元素并备注，加入底部对话框"
+        : "Web 模式下仅同源本地预览服务支持选元素";
+    }
+    qAll("[data-wb-browser-snap]").forEach((btn) => {
+      btn.disabled = !displayedUrl;
+    });
+    qAll("[data-wb-browser-external]").forEach((btn) => {
+      btn.disabled = !displayedUrl;
+    });
 
-    const helperBar = slotEl.querySelector("[data-wb-browser-helper]");
+    const helperBar = q("[data-wb-browser-helper]");
     if (helperBar) {
+      const wasHidden = helperBar.classList.contains("hidden");
       const msgEl = helperBar.querySelector("[data-wb-helper-msg]");
-      const defaultMsg = helperBar.getAttribute("data-default-msg") || "";
+      let defaultMsg = helperBar.getAttribute("data-default-msg") || "";
+      if (displayedError) {
+        defaultMsg = `加载提示：${displayedError}`;
+      } else if (!native && displayedUrl) {
+        if (canInspect) {
+          const srv = matchPreviewServerForUrl(displayedUrl, getChatPreviewServers(chat, cs));
+          defaultMsg = srv?.domain
+            ? `已通过同源代理预览 ${srv.domain}${srv.port ? ` (→ 127.0.0.1:${srv.port})` : ""}，支持「选取元素」直接加入对话框`
+            : "已通过同源本地代理加载，支持「选取元素」直接加入对话框";
+        } else {
+          defaultMsg = "Web 降级视图：若外站禁止嵌入或需选元素，可使用原生客户端 / 系统浏览器 / Chrome 快照";
+        }
+      } else {
+        defaultMsg = "";
+      }
+      helperBar.setAttribute("data-default-msg", defaultMsg);
       if (b.inspectMode) {
         helperBar.classList.remove("hidden");
         helperBar.classList.add("is-inspect");
@@ -6392,12 +7596,15 @@
           helperBar.classList.add("hidden");
         }
       }
-      if (isNativeBrowser()) syncNativeBrowserBounds();
+      if (syncBounds && isTargetActive && !b.serversDrawerOpen && helperBar.classList.contains("hidden") !== wasHidden) {
+        syncNativeBrowserBounds();
+      }
     }
   }
 
-  function renderBrowserBody(chat, cs, tab, bodyEl) {
-    const b = cs.browser;
+  function renderBrowserBody(chat, cs, tab, bodyEl, paneEntry = null) {
+    const bt = ensureBrowserTabState(cs, tab.id);
+    const b = bt.view;
     const native = isNativeBrowser();
     const servers = getChatPreviewServers(chat, cs);
     const runningServers = servers.filter((s) => s.status === "running" || s.status === "starting");
@@ -6405,8 +7612,15 @@
 
     const boundDomain = getChatPreviewDomain(chat, cs);
     const boundUrl = getChatBoundPreviewUrl(chat, cs);
-    const iframeInfo = !native && b.url ? buildIframeSrcForUrl(b.url, servers) : { src: "", proxied: false, server: null };
-    const canInspect = native || iframeInfo.proxied;
+    const viewingBg = isViewingBackground(b);
+    const displayedUrl = getDisplayedBrowserUrl(b);
+    const displayedError = getDisplayedBrowserError(b);
+    const displayedCanGoBack = getDisplayedBrowserCanGoBack(b);
+    const displayedCanGoForward = getDisplayedBrowserCanGoForward(b);
+    const liveBgEntry = !native ? wb.bgIframes.get(chat.id) : null;
+    const hasLiveWebBgIframe = Boolean(!native && viewingBg && liveBgEntry?.src);
+    const iframeInfo = !native && displayedUrl ? buildIframeSrcForUrl(displayedUrl, servers) : { src: "", proxied: false, server: null };
+    const canInspect = canInspectDisplayedBrowser(chat, cs, tab.id);
 
     const seenDropUrls = new Set();
     const dropdownItems = [];
@@ -6420,8 +7634,16 @@
       pushDrop({
         title: b.bgTitle || shortUrlTitle(b.bgUrl) || "后台自动化页面",
         url: b.bgUrl,
-        badge: b.bgBusy ? "后台运行中" : "后台页面",
-        active: Boolean(b.bgBusy),
+        badge: b.bgBusy ? (bt.autoSyncBg ? "实时同步中" : "后台运行中") : viewingBg ? "实时同步" : "后台页面",
+        active: Boolean(b.bgBusy || viewingBg),
+      });
+    }
+    if (b.url && viewingBg) {
+      pushDrop({
+        title: b.title || shortUrlTitle(b.url) || "前景页面",
+        url: b.url,
+        badge: "前景页面",
+        active: false,
       });
     }
     if (boundUrl) {
@@ -6441,12 +7663,12 @@
     }
 
     let defaultHelperText = "";
-    if (b.error) {
-      defaultHelperText = `加载提示：${b.error}`;
-    } else if (!native && b.url && !iframeInfo.proxied) {
+    if (displayedError) {
+      defaultHelperText = `加载提示：${displayedError}`;
+    } else if (!native && displayedUrl && !canInspect) {
       defaultHelperText = "Web 降级视图：若外站禁止嵌入或需选元素，可使用原生客户端 / 系统浏览器 / Chrome 快照";
-    } else if (!native && iframeInfo.proxied) {
-      const srv = iframeInfo.server;
+    } else if (!native && displayedUrl && canInspect) {
+      const srv = iframeInfo.server || matchPreviewServerForUrl(displayedUrl, servers);
       defaultHelperText = srv?.domain
         ? `已通过同源代理预览 ${srv.domain}${srv.port ? ` (→ 127.0.0.1:${srv.port})` : ""}，支持「选取元素」直接加入对话框`
         : "已通过同源本地代理加载，支持「选取元素」直接加入对话框";
@@ -6455,12 +7677,13 @@
       ? "选取元素模式已开启：点击页面元素并输入备注，将作为元素引用芯片加入底部对话框"
       : defaultHelperText;
 
+    const viewportMode = b.serversDrawerOpen ? "servers" : displayedUrl ? "live" : "empty";
     let viewportInner = "";
     if (b.serversDrawerOpen) {
       viewportInner = `<div class="wb-scroll">${renderPreviewServersBoxHtml(chat, cs)}</div>`;
-    } else if (!b.url) {
+    } else if (!displayedUrl) {
       viewportInner = `
-        <div class="wb-scroll">
+        <div class="wb-scroll" data-wb-browser-empty="1">
           <div class="wb-native-stage-placeholder" style="padding:18px 12px 14px;">
             <span style="color:var(--text-secondary);">${WB_SVG.browser}</span>
             <strong style="color:var(--text);font-size:13px;">在上方输入网址，或一键启动本地预览服务</strong>
@@ -6471,24 +7694,34 @@
     } else if (native) {
       viewportInner = `
         <div class="wb-native-stage-placeholder">
-          <span class="shimmer-text">原生浏览器视口同步中 (${esc(b.url)})</span>
+          <span class="shimmer-text">原生浏览器视口同步中 (${esc(displayedUrl)})</span>
+        </div>`;
+    } else if (hasLiveWebBgIframe) {
+      viewportInner = `
+        <div class="wb-native-stage-placeholder" data-wb-bg-live-stage>
+          <span class="shimmer-text">后台页面实时同步中 (${esc(displayedUrl)})</span>
         </div>`;
     } else {
-      viewportInner = `<iframe class="wb-browser-iframe" data-wb-browser-iframe data-wb-chat-id="${esc(chat.id)}" src="${esc(iframeInfo.src)}" allow="clipboard-read; clipboard-write"></iframe>`;
+      viewportInner = `<iframe class="wb-browser-iframe" data-wb-browser-iframe data-wb-chat-id="${esc(chat.id)}" data-wb-tab-id="${esc(tab.id)}" src="${esc(iframeInfo.src)}" allow="clipboard-read; clipboard-write"></iframe>`;
     }
 
     const dtCounts = getDevtoolsCounts(b);
     const dtBadgeNum = dtCounts.problemCount > 0 ? dtCounts.problemCount : dtCounts.consoleTotal + dtCounts.networkTotal;
+    const bgPillPaused = isBgSyncPaused(b);
+    const bgPillVisible = Boolean(b.bgBusy || b.bgUrl || bgPillPaused);
+    const bgPillLive = b.autoSyncBg !== false && Boolean(b.bgBusy || viewingBg);
+    const bgPillBusy = b.autoSyncBg !== false && Boolean(b.bgBusy);
+    const bgPillLabel = formatBgPillLabel(b);
 
     bodyEl.innerHTML = `
-      <div class="wb-browser-wrap">
+      <div class="wb-browser-wrap" data-wb-browser-tab-id="${esc(tab.id)}">
         <div class="wb-browser-bar">
-          <button type="button" class="icon-btn" data-wb-nav="back" ${native && !b.canGoBack ? "disabled" : ""} title="后退" aria-label="后退">${WB_SVG.back}</button>
-          <button type="button" class="icon-btn" data-wb-nav="forward" ${native && !b.canGoForward ? "disabled" : ""} title="前进" aria-label="前进">${WB_SVG.forward}</button>
+          <button type="button" class="icon-btn" data-wb-nav="back" ${native ? (!displayedCanGoBack ? "disabled" : "") : !displayedUrl ? "disabled" : ""} title="后退" aria-label="后退">${WB_SVG.back}</button>
+          <button type="button" class="icon-btn" data-wb-nav="forward" ${native ? (!displayedCanGoForward ? "disabled" : "") : !displayedUrl ? "disabled" : ""} title="前进" aria-label="前进">${WB_SVG.forward}</button>
           <button type="button" class="icon-btn" data-wb-nav="reload" title="刷新" aria-label="刷新">${WB_SVG.reload}</button>
 
           <div class="wb-browser-url-wrap">
-            <input type="text" class="wb-browser-url" data-wb-browser-url value="${esc(b.url)}" placeholder="${esc(boundUrl ? `输入网址或打开 ${boundUrl}` : "输入网址或选择本地服务...")}" spellcheck="false" />
+            <input type="text" class="wb-browser-url" data-wb-browser-url value="${esc(displayedUrl)}" placeholder="${esc(boundUrl ? `输入网址或打开 ${boundUrl}` : "输入网址或选择本地服务...")}" spellcheck="false" />
             <button type="button" class="wb-browser-url-drop-btn" data-wb-url-drop-btn title="本对话域名、本地服务与会话链接">${WB_SVG.chevDown}</button>
             <div class="wb-browser-dropdown hidden" data-wb-url-dropdown>
               ${
@@ -6508,20 +7741,26 @@
                       .join("")
                   : '<div class="muted" style="padding:10px;font-size:11.5px;text-align:center;">暂无已记录的服务或链接</div>'
               }
+              <div class="wb-browser-dropdown-divider"></div>
+              <button type="button" class="wb-ov-menu-item wb-browser-new-tab-item" data-wb-dropdown-new-browser-tab>
+                <span class="wb-ov-item-icon">${WB_SVG.plus}</span>
+                <span>新建空白浏览器标签</span>
+              </button>
             </div>
           </div>
 
           <button
             type="button"
-            class="wb-btn wb-bg-pill ${b.bgBusy ? "is-busy" : ""} ${b.bgBusy || b.bgUrl ? "" : "hidden"}"
+            class="wb-btn wb-bg-pill ${bgPillBusy ? "is-busy" : ""} ${bgPillLive ? "is-live" : ""} ${bgPillPaused ? "is-paused" : ""} ${bgPillVisible ? "" : "hidden"}"
             data-wb-bg-pill
             data-wb-sync-bg
-            ${!b.bgUrl ? "disabled" : ""}
+            ${bgPillVisible ? "" : "disabled"}
             title="${esc(formatBgPillTitle(b))}"
-            aria-label="同步后台页面"
+            aria-label="${esc(bgPillLabel || "后台实时同步")}"
+            aria-pressed="${String(bgPillLive)}"
           >
-            <span class="wb-bg-dot ${b.bgBusy ? "is-active" : ""}" data-wb-bg-dot></span>
-            <span class="wb-bar-txt" data-wb-bg-pill-text>${esc(formatBgPillLabel(b))}</span>
+            <span class="wb-bg-dot ${bgPillLive ? "is-active" : ""}" data-wb-bg-dot></span>
+            <span class="wb-bar-txt" data-wb-bg-pill-text>${esc(bgPillLabel)}</span>
           </button>
           <span
             class="wb-agent-busy-pill ${b.agentBusy ? "" : "hidden"}"
@@ -6531,20 +7770,20 @@
             <span class="wb-bg-dot is-active" aria-hidden="true"></span>
             <span class="wb-bar-txt truncate shimmer-text" data-wb-agent-busy-text>${esc(b.agentActionLabel || "执行中...")}</span>
           </span>
-          <button type="button" class="wb-btn ${b.inspectMode ? "active" : ""}" data-wb-browser-inspect ${!b.url || !canInspect ? "disabled" : ""} title="${canInspect ? "选取元素：开启后在页面点击元素并备注，加入底部对话框" : "Web 模式下仅同源本地预览服务支持选元素"}" aria-label="选取元素">${WB_SVG.inspect}<span class="wb-bar-txt">选取元素</span></button>
+          <button type="button" class="wb-btn ${b.inspectMode ? "active" : ""}" data-wb-browser-inspect ${!displayedUrl || !canInspect ? "disabled" : ""} title="${canInspect ? "选取元素：开启后在页面点击元素并备注，加入底部对话框" : "Web 模式下仅同源本地预览服务支持选元素"}" aria-label="选取元素">${WB_SVG.inspect}<span class="wb-bar-txt">选取元素</span></button>
           <button type="button" class="wb-btn ${b.devtoolsOpen ? "active" : ""}" data-wb-browser-devtools title="展开 / 收起控制台与网络调试面板" aria-label="控制台与网络">
             ${WB_SVG.devtools}<span class="wb-bar-txt">控制台</span>
             <span class="wb-dt-badge ${dtCounts.problemCount > 0 ? "is-err" : ""} ${dtBadgeNum === 0 ? "hidden" : ""}" data-wb-devtools-badge>${dtBadgeNum > 99 ? "99+" : dtBadgeNum}</span>
           </button>
-          <button type="button" class="wb-btn" data-wb-browser-snap ${!b.url ? "disabled" : ""} title="截取当前页面并收录为本对话佐证" aria-label="页面截图">${WB_SVG.camera}</button>
+          <button type="button" class="wb-btn" data-wb-browser-snap ${!displayedUrl ? "disabled" : ""} title="截取当前页面并收录为本对话佐证" aria-label="页面截图">${WB_SVG.camera}</button>
           <button type="button" class="wb-btn ${b.serversDrawerOpen ? "active" : ""}" data-wb-browser-servers title="管理本对话隔离本地预览服务" aria-label="本地服务">${WB_SVG.server}${runningServers.length ? `<span>${runningServers.length}</span>` : ""}</button>
-          <button type="button" class="wb-btn" data-wb-browser-external ${!b.url ? "disabled" : ""} title="在系统浏览器打开" aria-label="外部打开">${WB_SVG.external}</button>
+          <button type="button" class="wb-btn" data-wb-browser-external ${!displayedUrl ? "disabled" : ""} title="在系统浏览器打开" aria-label="外部打开">${WB_SVG.external}</button>
         </div>
 
         <div class="wb-browser-helper-bar ${b.inspectMode ? "is-inspect" : ""} ${helperText ? "" : "hidden"}" data-wb-browser-helper data-default-msg="${esc(defaultHelperText)}">
           <span class="truncate" data-wb-helper-msg>${esc(helperText)}</span>
           ${
-            !native && b.url && !iframeInfo.proxied
+            !native && displayedUrl && !canInspect
               ? `<div style="display:flex;gap:5px;flex-shrink:0;">
                    <button type="button" class="wb-btn" style="height:21px;font-size:10.8px;" data-wb-browser-snap>Chrome 快照预览</button>
                    <button type="button" class="wb-btn" style="height:21px;font-size:10.8px;" data-wb-browser-external>在系统浏览器打开</button>
@@ -6553,7 +7792,7 @@
           }
         </div>
 
-        <div class="wb-browser-viewport" data-wb-browser-viewport>
+        <div class="wb-browser-viewport" data-wb-browser-viewport data-wb-viewport-mode="${viewportMode}">
           ${viewportInner}
         </div>
 
@@ -6576,7 +7815,7 @@
       </div>`;
 
     bindPreviewServersBox(chat, cs, bodyEl.querySelector("[data-wb-servers-box]"));
-    bindDevtoolsDrawer(chat, cs, bodyEl);
+    bindDevtoolsDrawer(chat, cs, bodyEl, tab.id);
 
     const urlInput = bodyEl.querySelector("[data-wb-browser-url]");
     const dropdown = bodyEl.querySelector("[data-wb-url-dropdown]");
@@ -6588,22 +7827,49 @@
         if (String(raw || "").trim()) B.showToast("仅支持有效的 http:// 或 https:// 网址", true);
         return;
       }
-      b.url = next;
-      b.error = "";
-      b.serversDrawerOpen = false;
-      b.navNonce++;
       dropdown?.classList.add("hidden");
+      const curBgUrl = normalizeNavUrl(b.bgUrl || "");
+      if (curBgUrl && next === curBgUrl) {
+        syncBackgroundToForeground(chat.id, tab.id);
+        return;
+      }
+      setBrowserViewingBackground(chat.id, false, tab.id);
+      if (b.bgBusy) {
+        if (bt.autoSyncBg) {
+          bt.autoSyncBg = false;
+          bt.bgManualPause = true;
+        }
+        bt.bgFollowDetached = false;
+      } else if (bt.autoSyncBg) {
+        bt.bgFollowDetached = true;
+      }
+      bt.url = next;
+      bt.error = "";
+      bt.serversDrawerOpen = false;
+      bt.navNonce++;
+      tab.url = next;
+      tab.title = normalizeStandardTabTitle("browser", shortUrlTitle(next));
       if (native) {
-        navigateNativeIfNeeded(chat.id, next, { force: true });
+        navigateNativeIfNeeded(chat.id, next, { force: true, tabId: tab.id });
       } else {
-        sendNavStateTelemetry(chat.id, { url: next, title: shortUrlTitle(next), loading: true }, { source: "foreground" });
+        syncWebBgIframeBounds(chat.id);
+        sendNavStateTelemetry(
+          chat.id,
+          { url: next, title: shortUrlTitle(next), loading: true },
+          { source: "foreground", tabId: tab.id },
+        );
       }
       renderWorkbenchShell({ forceBody: true });
     };
 
     bodyEl.querySelector("[data-wb-sync-bg]")?.addEventListener("click", () => {
       dropdown?.classList.add("hidden");
-      syncBackgroundToForeground(chat.id);
+      toggleBackgroundLiveSync(chat.id, tab.id);
+    });
+
+    bodyEl.querySelector("[data-wb-dropdown-new-browser-tab]")?.addEventListener("click", () => {
+      dropdown?.classList.add("hidden");
+      openWorkbenchTab(chat.id, { kind: "browser", title: "浏览器", newTab: true }, { replaceLauncher: false });
     });
 
     urlInput?.addEventListener("keydown", (ev) => {
@@ -6629,93 +7895,118 @@
       });
     });
 
+    const getActiveWebIframe = () =>
+      isViewingBackground(b) ? wb.bgIframes.get(chat.id)?.iframe || null : bodyEl.querySelector("[data-wb-browser-iframe]");
+
     bodyEl.querySelectorAll("[data-wb-nav]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const act = btn.getAttribute("data-wb-nav");
         if (native) {
-          postNative({ action: act }, chat.id);
-        } else if (iframe) {
-          try {
-            if (act === "back") iframe.contentWindow?.history?.back();
-            else if (act === "forward") iframe.contentWindow?.history?.forward();
-            else if (act === "reload") iframe.src = iframe.src;
-          } catch {
-            if (act === "reload") iframe.src = iframe.src;
+          postNative({ action: act, slot: getDisplayedBrowserSlot(b), tabId: tab.id }, chat.id);
+        } else {
+          const targetIframe = getActiveWebIframe();
+          if (targetIframe) {
+            try {
+              if (act === "back") targetIframe.contentWindow?.history?.back();
+              else if (act === "forward") targetIframe.contentWindow?.history?.forward();
+              else if (act === "reload") targetIframe.src = targetIframe.src;
+            } catch {
+              if (act === "reload") targetIframe.src = targetIframe.src;
+            }
           }
         }
       });
     });
 
-    const sendIframeInspect = (enabled) => {
-      if (!iframe?.contentWindow) return;
+    const sendIframeInspect = (enabled, targetIframe = null) => {
+      const f = targetIframe || getActiveWebIframe();
+      if (!f?.contentWindow) return;
       try {
-        iframe.contentWindow.postMessage({ type: "workbench-inspect-mode", enabled: Boolean(enabled) }, window.location.origin);
+        f.contentWindow.postMessage({ type: "workbench-inspect-mode", enabled: Boolean(enabled) }, window.location.origin);
       } catch {}
     };
 
     if (iframe) {
       iframe.addEventListener("load", () => {
-        const curSlot = getChatSlot(chat.id);
-        if (curSlot?.savedIframeScroll?.iframe === iframe) {
-          curSlot.savedIframeScroll = null;
+        if (wb.chatStates.get(chat.id) !== cs || !cs.browserTabs.has(tab.id)) return;
+        if (!iframe.parentNode || String(iframe.getAttribute?.("src") || iframe.src || "") === "about:blank") return;
+        if (paneEntry?.savedIframeScroll?.iframe === iframe) {
+          paneEntry.savedIframeScroll = null;
         }
-        let title = b.title || shortUrlTitle(b.url);
+        let title = bt.title || shortUrlTitle(bt.url);
         try {
           if (iframe.contentDocument?.title) title = iframe.contentDocument.title;
         } catch {}
-        b.title = title;
-        b.loading = false;
-        sendNavStateTelemetry(chat.id, { url: b.url, title, loading: false }, { source: "foreground" });
-        if (b.inspectMode) sendIframeInspect(true);
+        bt.title = title;
+        bt.loading = false;
+        updateBrowserToolbarInPlace(cs, chat.id, { tabId: tab.id, syncBounds: false });
+        sendNavStateTelemetry(
+          chat.id,
+          { url: bt.url, title, loading: false },
+          { source: "foreground", tabId: tab.id },
+        );
+        if (bt.inspectMode && !isViewingBackground(b) && cs.activeTabId === tab.id) {
+          sendIframeInspect(true, iframe);
+        }
       });
     }
 
     bodyEl.querySelector("[data-wb-browser-devtools]")?.addEventListener("click", () => {
-      b.devtoolsOpen = !b.devtoolsOpen;
+      bt.devtoolsOpen = !bt.devtoolsOpen;
       const drawer = bodyEl.querySelector("[data-wb-devtools-drawer]");
-      drawer?.classList.toggle("hidden", !b.devtoolsOpen);
-      bodyEl.querySelector("[data-wb-browser-devtools]")?.classList.toggle("active", b.devtoolsOpen);
-      if (b.devtoolsOpen) {
+      drawer?.classList.toggle("hidden", !bt.devtoolsOpen);
+      bodyEl.querySelector("[data-wb-browser-devtools]")?.classList.toggle("active", bt.devtoolsOpen);
+      if (bt.devtoolsOpen) {
         void hydrateTelemetryIfNeeded(chat.id);
-        updateDevtoolsInPlace(chat.id);
+        updateDevtoolsInPlace(chat.id, tab.id);
       }
       scheduleNativeBrowserBoundsSync({ force: true, defer: true });
     });
 
     bodyEl.querySelector("[data-wb-browser-inspect]")?.addEventListener("click", () => {
-      b.inspectMode = !b.inspectMode;
+      if (!canInspectDisplayedBrowser(chat, cs, tab.id)) return;
+      bt.inspectMode = !bt.inspectMode;
       if (native) {
-        postNative({ action: "setInspectMode", enabled: b.inspectMode }, chat.id);
+        postNative(
+          { action: "setInspectMode", enabled: bt.inspectMode, slot: getDisplayedBrowserSlot(b), tabId: tab.id },
+          chat.id,
+        );
       } else {
-        sendIframeInspect(b.inspectMode);
+        sendIframeInspect(bt.inspectMode);
       }
-      updateBrowserToolbarInPlace(cs, chat.id);
-      if (b.inspectMode) {
+      updateBrowserToolbarInPlace(cs, chat.id, { tabId: tab.id });
+      if (bt.inspectMode) {
         B.showToast("选取元素已开启：请在页面中点击元素并填写备注");
       }
     });
 
     bodyEl.querySelector("[data-wb-browser-servers]")?.addEventListener("click", () => {
-      b.serversDrawerOpen = !b.serversDrawerOpen;
-      if (b.serversDrawerOpen) hideNativeBrowserImmediately(chat.id);
+      bt.serversDrawerOpen = !bt.serversDrawerOpen;
+      if (bt.serversDrawerOpen) hideNativeBrowserImmediately(chat.id);
       renderWorkbenchShell({ forceBody: true });
     });
 
     bodyEl.querySelectorAll("[data-wb-browser-external]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        const safeUrl = normalizeNavUrl(b.url);
+        const safeUrl = normalizeNavUrl(getDisplayedBrowserUrl(b));
         if (!safeUrl) {
           B.showToast("仅支持在外部打开 http:// 或 https:// 网址", true);
           return;
         }
-        if (native) postNative({ action: "openExternal", url: safeUrl }, chat.id);
-        else window.open(safeUrl, "_blank", "noopener");
+        if (native) {
+          postNative({ action: "openExternal", url: safeUrl, slot: getDisplayedBrowserSlot(b), tabId: tab.id }, chat.id);
+        } else {
+          window.open(safeUrl, "_blank", "noopener");
+        }
       });
     });
 
     bodyEl.querySelectorAll("[data-wb-browser-snap]").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        if (!b.url) return;
+        const snapUrl = getDisplayedBrowserUrl(b);
+        const snapTitle = getDisplayedBrowserTitle(b);
+        const slotName = getDisplayedBrowserSlot(b);
+        if (!snapUrl) return;
         btn.disabled = true;
         try {
           if (native) {
@@ -6726,18 +8017,18 @@
                 reject(new Error("原生截图超时"));
               }, 10000);
               wb.pendingSnapshots.set(reqId, { resolve, reject, timer });
-              postNative({ action: "captureSnapshot", requestId: reqId }, chat.id);
+              postNative({ action: "captureSnapshot", requestId: reqId, slot: slotName, tabId: tab.id }, chat.id);
             });
             const saved = await B.api(`/api/chats/${encodeURIComponent(chat.id)}/resources`, {
               method: "POST",
               body: JSON.stringify({
                 kind: "evidence",
-                title: snapRes.title ? `截图 · ${snapRes.title}` : `页面截图 · ${shortUrlTitle(b.url)}`,
-                url: snapRes.url || b.url,
+                title: snapRes.title ? `截图 · ${snapRes.title}` : `页面截图 · ${shortUrlTitle(snapUrl)}`,
+                url: snapRes.url || snapUrl,
                 dataBase64: snapRes.dataBase64,
                 name: `snapshot-${Date.now()}.png`,
                 mimeType: "image/png",
-                summary: `页面快照: ${snapRes.url || b.url}`,
+                summary: `页面快照: ${snapRes.url || snapUrl}`,
               }),
             });
             if (Array.isArray(saved.resources)) cs.resourcesList = saved.resources;
@@ -6747,14 +8038,14 @@
             B.showToast("正在生成 Chrome 页面快照...");
             const vp = bodyEl.querySelector("[data-wb-browser-viewport]");
             const r = vp?.getBoundingClientRect();
-            const { fetchUrl } = resolveSnapshotTargetUrl(chat, cs, b.url);
+            const { fetchUrl } = resolveSnapshotTargetUrl(chat, cs, snapUrl);
             const res = await B.api(`/api/chats/${encodeURIComponent(chat.id)}/browser/snapshot`, {
               method: "POST",
               body: JSON.stringify({
-                url: fetchUrl || b.url,
+                url: fetchUrl || snapUrl,
                 width: Math.max(800, Math.round(r?.width || 1280)),
                 height: Math.max(600, Math.round(r?.height || 800)),
-                title: b.title || `页面快照 · ${shortUrlTitle(b.url)}`,
+                title: snapTitle || `页面快照 · ${shortUrlTitle(snapUrl)}`,
               }),
             });
             if (Array.isArray(res.resources)) cs.resourcesList = res.resources;
@@ -6770,25 +8061,40 @@
       });
     });
 
-    // Attach per-slot ResizeObserver to viewport for native WKWebView bounds tracking
+    // Attach per-pane ResizeObserver to viewport for native WKWebView and Web live bg iframe bounds tracking
     const viewport = bodyEl.querySelector("[data-wb-browser-viewport]");
     const slot = getChatSlot(chat.id);
-    if (native && viewport) {
-      disconnectBrowserResizeObserverForSlot(slot);
-      if (typeof ResizeObserver !== "undefined" && slot) {
-        slot.browserResizeObserver = new ResizeObserver(() => {
-          if (isVisibleWorkbenchForChat(chat.id)) {
+    if (paneEntry) {
+      paneEntry.viewportMode = viewportMode;
+    }
+    if (slot) {
+      slot.lastBrowserViewportMode = viewportMode;
+    }
+    if (viewport) {
+      if (paneEntry) disconnectBrowserResizeObserverForPane(paneEntry);
+      else disconnectBrowserResizeObserverForSlot(slot);
+      if (typeof ResizeObserver !== "undefined" && (paneEntry || slot)) {
+        const ro = new ResizeObserver(() => {
+          if (isVisibleWorkbenchForChat(chat.id) && cs.activeTabId === tab.id) {
             syncNativeBrowserBounds();
           }
         });
-        slot.browserResizeObserver.observe(viewport);
+        ro.observe(viewport);
+        if (paneEntry) paneEntry.resizeObserver = ro;
+        else slot.browserResizeObserver = ro;
       }
-      if (b.url && !b.serversDrawerOpen) {
-        navigateNativeIfNeeded(chat.id, b.url);
+    }
+    if (native) {
+      if (displayedUrl && !bt.serversDrawerOpen) {
+        if (getDisplayedBrowserSlot(b) === "foreground") {
+          navigateNativeIfNeeded(chat.id, displayedUrl, { tabId: tab.id });
+        }
         scheduleNativeBrowserBoundsSync({ force: true, defer: true });
       } else {
         hideNativeBrowserImmediately(chat.id);
       }
+    } else {
+      syncWebBgIframeBounds(chat.id);
     }
   }
 
@@ -6941,13 +8247,19 @@
       if (Array.isArray(chat.previewServers)) cs.previewServers = chat.previewServers;
       if (typeof chat.previewDomain === "string" && chat.previewDomain) cs.previewDomain = chat.previewDomain;
       const existingSlot = getChatSlot(chat.id);
+      const curActiveTab = cs.tabs.find((t) => t.id === cs.activeTabId);
+      const activeContainerEmpty =
+        curActiveTab?.kind === "browser"
+          ? !existingSlot?.browserPanes?.get(curActiveTab.id)?.paneEl?.firstElementChild &&
+            !existingSlot?.browserPanes?.get(curActiveTab.id)?.paneEl?.innerHTML
+          : !existingSlot?.nonBrowserStageEl?.firstElementChild && !existingSlot?.nonBrowserStageEl?.innerHTML;
       const needsRenderOrReveal =
         chatChanged ||
         wasPaneHidden ||
         wasSlotHidden ||
         !existingSlot ||
         !existingSlot.bodyRenderKey ||
-        !existingSlot.bodyEl?.firstElementChild;
+        activeContainerEmpty;
       if (needsRenderOrReveal) {
         const renderRes = renderWorkbenchShell({ forceBody: false });
         if (renderRes?.rendered) {
@@ -7120,17 +8432,31 @@
       if (!ev?.data || typeof ev.data !== "object") return;
       const msgOrigin = findIframeMessageOrigin(ev.source);
       if (ev.data.type === "workbench-element-picked" && ev.data.element) {
-        if (msgOrigin.source === "background" || msgOrigin.stale || !msgOrigin.chatId) return;
-        void handleElementPicked(msgOrigin.chatId, ev.data.element, ev.data.screenshotBase64 || "");
+        if (msgOrigin.stale || !msgOrigin.chatId) return;
+        const cs = wb.chatStates.get(msgOrigin.chatId);
+        if (!cs) return;
+        if (msgOrigin.source === "foreground" && msgOrigin.tabId && cs.activeTabId !== msgOrigin.tabId) return;
+        const bView = getBrowserTabView(cs, msgOrigin.tabId || "");
+        if (msgOrigin.source !== getDisplayedBrowserSlot(bView)) return;
+        if (msgOrigin.source === "background" && !isWebBgIframeEligibleForChat(msgOrigin.chatId)) return;
+        void handleElementPicked(msgOrigin.chatId, ev.data.element, ev.data.screenshotBase64 || "", msgOrigin.tabId || "");
         return;
       }
       if (ev.data.type === "workbench-inspect-mode-changed") {
-        if (msgOrigin.source === "background" || msgOrigin.stale || !msgOrigin.chatId) return;
+        if (msgOrigin.stale || !msgOrigin.chatId) return;
         const targetCid = msgOrigin.chatId;
         const cs = targetCid ? wb.chatStates.get(targetCid) : null;
         if (!cs) return;
-        cs.browser.inspectMode = Boolean(ev.data.enabled);
-        updateBrowserToolbarInPlace(cs, targetCid);
+        if (msgOrigin.source === "foreground" && msgOrigin.tabId && cs.activeTabId !== msgOrigin.tabId) return;
+        const bt =
+          msgOrigin.source === "foreground" && msgOrigin.tabId
+            ? cs.browserTabs?.get(msgOrigin.tabId) || null
+            : getActiveOrPendingBrowserTabState(cs);
+        if (!bt) return;
+        if (msgOrigin.source !== getDisplayedBrowserSlot(bt.view)) return;
+        if (msgOrigin.source === "background" && !isWebBgIframeEligibleForChat(targetCid)) return;
+        bt.inspectMode = Boolean(ev.data.enabled);
+        updateBrowserToolbarInPlace(cs, targetCid, { tabId: bt.tabId });
         return;
       }
       if (ev.data.type === "workbench-browser-telemetry") {
@@ -7194,7 +8520,7 @@
     // Scoped & rAF-throttled so streaming chat/sidebar/log mutations never trigger layout reflows.
     if (typeof MutationObserver !== "undefined" && !wb.mutationObserver) {
       wb.mutationObserver = new MutationObserver((records) => {
-        if (!isNativeBrowser() || !isWorkbenchVisibleForActiveView()) return;
+        if ((!isNativeBrowser() && wb.bgIframes.size === 0) || !isWorkbenchVisibleForActiveView()) return;
         let relevant = false;
         for (let i = 0; i < records.length; i++) {
           const t = records[i].target;
@@ -7276,7 +8602,7 @@
           }
           ls.logs = ls._lines.join("\n");
           const el = isVisibleWorkbenchForChat(payload.chatId)
-            ? queryChatSlot(payload.chatId, ".wb-server-logs")
+            ? queryActiveTabContainer(payload.chatId, ".wb-server-logs")
             : null;
           if (el) {
             if (trimmed || !el.textContent) {
@@ -7288,7 +8614,7 @@
               ls._scrollRaf = requestAnimationFrame(() => {
                 ls._scrollRaf = 0;
                 const curEl = isVisibleWorkbenchForChat(payload.chatId)
-                  ? queryChatSlot(payload.chatId, ".wb-server-logs")
+                  ? queryActiveTabContainer(payload.chatId, ".wb-server-logs")
                   : null;
                 if (curEl) curEl.scrollTop = curEl.scrollHeight;
               });
@@ -7302,14 +8628,16 @@
     }
     if (isVisibleWorkbenchForChat(payload.chatId)) {
       const activeTab = cs.tabs.find((t) => t.id === cs.activeTabId);
-      if (activeTab?.kind === "resources" || (activeTab?.kind === "browser" && (!cs.browser.url || cs.browser.serversDrawerOpen))) {
+      const activeBt = activeTab?.kind === "browser" ? ensureBrowserTabState(cs, activeTab.id) : null;
+      const activeBView = activeBt ? activeBt.view : cs.browser;
+      if (activeTab?.kind === "resources" || (activeTab?.kind === "browser" && (!getDisplayedBrowserUrl(activeBView) || activeBView.serversDrawerOpen))) {
         renderWorkbenchShell({ forceBody: true });
-      } else if (activeTab?.kind === "browser" && !isNativeBrowser() && cs.browser.url) {
-        const matched = matchPreviewServerForUrl(cs.browser.url, cs.previewServers);
-        const iframe = queryChatSlot(payload.chatId, "[data-wb-browser-iframe]");
+      } else if (activeTab?.kind === "browser" && !isNativeBrowser() && !isViewingBackground(activeBView) && activeBt?.url) {
+        const matched = matchPreviewServerForUrl(activeBt.url, cs.previewServers);
+        const iframe = queryBrowserPane(payload.chatId, activeTab.id, "[data-wb-browser-iframe]");
         const wantPrefix = matched ? `/api/preview-proxy/${encodeURIComponent(matched.id)}/` : "";
         if (wantPrefix && iframe && !String(iframe.getAttribute("src") || "").startsWith(wantPrefix)) {
-          cs.browser.navNonce++;
+          activeBt.navNonce++;
           renderWorkbenchShell({ forceBody: true });
         }
       }
@@ -7381,6 +8709,104 @@
 
   // ==================== Offscreen Background Automation Iframe Pool (Web Mode) ====================
 
+  function hideWebBgIframeOffscreen(entry) {
+    if (!entry?.iframe) return;
+    const iframe = entry.iframe;
+    iframe.style.position = "fixed";
+    iframe.style.left = "-10000px";
+    iframe.style.top = "-10000px";
+    iframe.style.width = "1280px";
+    iframe.style.height = "800px";
+    iframe.style.border = "none";
+    iframe.style.opacity = "0";
+    iframe.style.pointerEvents = "none";
+    iframe.style.zIndex = "-1";
+    iframe.style.background = "#ffffff";
+    iframe.setAttribute("aria-hidden", "true");
+    iframe.setAttribute("tabindex", "-1");
+    entry.mirrored = false;
+    entry.lastRectKey = "";
+  }
+
+  function getWebBgIframeOverlayZIndex() {
+    let z = 28;
+    try {
+      const pane = typeof document !== "undefined" ? document.getElementById("workbenchPane") : null;
+      if (pane && typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+        const parsed = Number.parseInt(window.getComputedStyle(pane).zIndex, 10);
+        if (Number.isFinite(parsed) && parsed > 0) {
+          z = Math.min(150, Math.max(28, parsed + 1));
+        }
+      }
+    } catch {}
+    return z;
+  }
+
+  function isWebBgIframeEligibleForChat(chatId) {
+    if (isNativeBrowser()) return false;
+    const cid = String(chatId || "").trim();
+    if (!cid || !isVisibleWorkbenchForChat(cid)) return false;
+    const cs = wb.chatStates.get(cid);
+    if (!cs) return false;
+    const activeTab = cs.tabs.find((t) => t.id === cs.activeTabId);
+    if (activeTab?.kind !== "browser") return false;
+    const b = getBrowserTabView(cs, activeTab.id);
+    if (!isViewingBackground(b) || b.serversDrawerOpen) return false;
+    if (hasBlockingOverlayOpen(cid)) return false;
+    return true;
+  }
+
+  function syncWebBgIframeBounds(targetChatId = "") {
+    if (isNativeBrowser()) return false;
+    if (wb.bgIframes.size === 0) return false;
+
+    const activeCid = isWorkbenchVisibleForActiveView() ? getCurrentActiveChatId() : "";
+    let anyVisible = false;
+
+    for (const [cid, entry] of wb.bgIframes.entries()) {
+      if (!entry?.iframe) continue;
+      const isCandidate = Boolean(activeCid && cid === activeCid && (!targetChatId || targetChatId === cid || activeCid === cid));
+      if (isCandidate && entry.src && isWebBgIframeEligibleForChat(cid)) {
+        const cs = wb.chatStates.get(cid);
+        const activeTabId = cs?.activeTabId || "";
+        const viewport = queryBrowserPane(cid, activeTabId, "[data-wb-browser-viewport]");
+        const r = viewport?.getBoundingClientRect?.();
+        if (r && r.width >= 20 && r.height >= 20) {
+          const left = Math.round(r.left);
+          const top = Math.round(r.top);
+          const width = Math.round(r.width);
+          const height = Math.round(r.height);
+          const zIndex = getWebBgIframeOverlayZIndex();
+          const pointerEvents = wb.isDraggingLayout ? "none" : "auto";
+          const iframe = entry.iframe;
+          iframe.style.position = "fixed";
+          iframe.style.left = `${left}px`;
+          iframe.style.top = `${top}px`;
+          iframe.style.width = `${width}px`;
+          iframe.style.height = `${height}px`;
+          iframe.style.border = "none";
+          iframe.style.background = "#ffffff";
+          iframe.style.opacity = "1";
+          iframe.style.pointerEvents = pointerEvents;
+          iframe.style.zIndex = String(zIndex);
+          iframe.removeAttribute("aria-hidden");
+          iframe.removeAttribute("tabindex");
+          entry.mirrored = true;
+          entry.lastRectKey = `${left}:${top}:${width}:${height}:${zIndex}:${pointerEvents}`;
+          anyVisible = true;
+          continue;
+        }
+      }
+      hideWebBgIframeOffscreen(entry);
+    }
+
+    if (wb.bgHostEl) {
+      if (anyVisible) wb.bgHostEl.removeAttribute("aria-hidden");
+      else wb.bgHostEl.setAttribute("aria-hidden", "true");
+    }
+    return anyVisible;
+  }
+
   function ensureBgAutomationHost() {
     if (typeof document === "undefined" || !document.body) return null;
     if (wb.bgHostEl && typeof document.body.contains === "function" && document.body.contains(wb.bgHostEl)) {
@@ -7392,8 +8818,9 @@
       host.id = "workbenchBgAutomationHost";
       host.setAttribute("aria-hidden", "true");
       host.setAttribute("data-workbench-bg-host", "1");
+      // Keep host non-stacking & transparent so child fixed iframes can mirror over viewport without reparenting
       host.style.cssText =
-        "position:fixed;left:-12000px;top:0;width:1280px;height:800px;opacity:0;pointer-events:none;overflow:hidden;z-index:-1;";
+        "position:fixed;left:0;top:0;width:0;height:0;overflow:visible;pointer-events:none;";
       document.body.appendChild(host);
     }
     wb.bgHostEl = host;
@@ -7416,11 +8843,8 @@
     const host = ensureBgAutomationHost();
     if (!host) throw new Error("后台自动化容器不可用");
     const iframe = document.createElement("iframe");
-    iframe.setAttribute("tabindex", "-1");
-    iframe.setAttribute("aria-hidden", "true");
     iframe.setAttribute("data-workbench-bg-iframe", cid);
     iframe.setAttribute("allow", "clipboard-read; clipboard-write");
-    iframe.style.cssText = "position:absolute;left:0;top:0;width:1280px;height:800px;border:none;pointer-events:none;";
 
     const entry = {
       chatId: cid,
@@ -7429,22 +8853,31 @@
       src: "",
       proxied: false,
       serverId: "",
+      mirrored: false,
+      lastRectKey: "",
     };
+    hideWebBgIframeOffscreen(entry);
 
     iframe.addEventListener("load", () => {
       if (!entry.url) return;
       const cs = wb.chatStates.get(cid);
       if (!cs) return;
-      const b = cs.browser;
-      let title = b.bgTitle || shortUrlTitle(entry.url);
+      const shared = cs.browserShared;
+      let title = shared.bgTitle || shortUrlTitle(entry.url);
       try {
         if (iframe.contentDocument?.title) title = iframe.contentDocument.title;
       } catch {}
-      b.bgTitle = title;
-      b.bgLoading = false;
-      b.bgUpdatedAt = Date.now();
-      sendNavStateTelemetry(cid, { url: b.bgUrl || entry.url, title, loading: false }, { source: "background" });
-      updateBackgroundStatusIndicatorInPlace(cid);
+      shared.bgTitle = title;
+      shared.bgLoading = false;
+      shared.bgUpdatedAt = Date.now();
+      sendNavStateTelemetry(cid, { url: shared.bgUrl || entry.url, title, loading: false }, { source: "background" });
+      applyBackgroundUpdateToBrowserTabs(cid, { activeCommand: false });
+      const activeBt = getActiveOrPendingBrowserTabState(cs);
+      if (activeBt?.inspectMode && isWebBgIframeEligibleForChat(cid)) {
+        try {
+          iframe.contentWindow?.postMessage({ type: "workbench-inspect-mode", enabled: true }, window.location.origin);
+        } catch {}
+      }
     });
 
     host.appendChild(iframe);
@@ -7461,12 +8894,24 @@
     try {
       entry.url = "";
       entry.src = "";
+      entry.mirrored = false;
+      entry.lastRectKey = "";
       if (entry.iframe) {
         try { entry.iframe.src = "about:blank"; } catch {}
         if (typeof entry.iframe.remove === "function") entry.iframe.remove();
         else if (entry.iframe.parentNode) entry.iframe.parentNode.removeChild(entry.iframe);
       }
     } catch {}
+    if (wb.bgHostEl) {
+      let anyVisible = false;
+      for (const e of wb.bgIframes.values()) {
+        if (e?.mirrored) {
+          anyVisible = true;
+          break;
+        }
+      }
+      if (!anyVisible) wb.bgHostEl.setAttribute("aria-hidden", "true");
+    }
   }
 
   function findIframeMessageOrigin(sourceWin) {
@@ -7485,11 +8930,22 @@
       const candidates = [];
       const seen = new Set();
       for (const [cid, slot] of wb.chatSlots.entries()) {
+        if (slot?.browserPanes) {
+          for (const [tid, paneEntry] of slot.browserPanes.entries()) {
+            const list = paneEntry?.paneEl?.querySelectorAll?.("[data-wb-browser-iframe]") || [];
+            for (const f of list) {
+              if (f && !seen.has(f)) {
+                seen.add(f);
+                candidates.push({ iframe: f, slotChatId: cid, slot, slotEl: slot.slotEl, paneTabId: tid, paneEntry });
+              }
+            }
+          }
+        }
         const list = slot?.slotEl?.querySelectorAll?.("[data-wb-browser-iframe]") || [];
         for (const f of list) {
           if (f && !seen.has(f)) {
             seen.add(f);
-            candidates.push({ iframe: f, slotChatId: cid, slotEl: slot.slotEl });
+            candidates.push({ iframe: f, slotChatId: cid, slot, slotEl: slot.slotEl, paneTabId: "", paneEntry: null });
           }
         }
       }
@@ -7497,28 +8953,47 @@
         for (const f of pane.querySelectorAll("[data-wb-browser-iframe]")) {
           if (f && !seen.has(f)) {
             seen.add(f);
-            candidates.push({ iframe: f, slotChatId: "", slotEl: null });
+            candidates.push({ iframe: f, slotChatId: "", slot: null, slotEl: null, paneTabId: "", paneEntry: null });
           }
         }
       }
 
-      for (const { iframe: fgIframe, slotChatId, slotEl } of candidates) {
+      for (const { iframe: fgIframe, slotChatId, slot, slotEl, paneTabId, paneEntry } of candidates) {
         if (fgIframe?.contentWindow && fgIframe.contentWindow === sourceWin) {
           const boundChatId =
             (typeof fgIframe.getAttribute === "function"
               ? String(fgIframe.getAttribute("data-wb-chat-id") || "").trim()
               : "") || slotChatId;
+          const boundTabId =
+            (typeof fgIframe.getAttribute === "function"
+              ? String(fgIframe.getAttribute("data-wb-tab-id") || "").trim()
+              : "") || paneTabId;
           const slotHidden = Boolean(slotEl?.classList?.contains?.("hidden"));
+          const hostHidden = Boolean(paneEntry && slot?.browserPanesHostEl?.classList?.contains?.("hidden"));
+          const tabPaneHidden = Boolean(paneEntry?.paneEl?.classList?.contains?.("hidden"));
+          const csForIframe = boundChatId ? wb.chatStates.get(boundChatId) : null;
+          const tabActive = !boundTabId || !csForIframe || csForIframe.activeTabId === boundTabId;
           if (boundChatId) {
-            const isActiveMatch = !paneHidden && !slotHidden && isVisibleWorkbenchForChat(boundChatId);
-            return isActiveMatch
-              ? { chatId: boundChatId, source: "foreground" }
-              : { chatId: boundChatId, source: "foreground", stale: true };
+            const isActiveMatch =
+              !paneHidden &&
+              !slotHidden &&
+              !hostHidden &&
+              !tabPaneHidden &&
+              tabActive &&
+              isVisibleWorkbenchForChat(boundChatId);
+            const base = boundTabId
+              ? { chatId: boundChatId, tabId: boundTabId, source: "foreground" }
+              : { chatId: boundChatId, source: "foreground" };
+            return isActiveMatch ? base : { ...base, stale: true };
           }
-          if (paneHidden || slotHidden || !isWorkbenchVisibleForActiveView()) {
-            return { chatId: "", source: "foreground", stale: true };
+          if (paneHidden || slotHidden || hostHidden || tabPaneHidden || !isWorkbenchVisibleForActiveView()) {
+            return boundTabId
+              ? { chatId: "", tabId: boundTabId, source: "foreground", stale: true }
+              : { chatId: "", source: "foreground", stale: true };
           }
-          return { chatId: wb.activeChatId, source: "foreground" };
+          return boundTabId
+            ? { chatId: wb.activeChatId, tabId: boundTabId, source: "foreground" }
+            : { chatId: wb.activeChatId, source: "foreground" };
         }
       }
       // Detached/unmounted or unrecognized iframe window: never attribute to the currently active chat
@@ -7550,22 +9025,36 @@
     }
 
     const cs = getOrCreateChatState(chatId);
-    const b = cs.browser;
+    const shared = cs.browserShared;
+    const explicitTabId = String(payload.tabId || params.tabId || "").trim();
+    const resolveFgTargetBt = () => {
+      if (explicitTabId && cs.browserTabs.has(explicitTabId)) {
+        return cs.browserTabs.get(explicitTabId);
+      }
+      return getActiveOrPendingBrowserTabState(cs);
+    };
+    let fgTargetBt = resolveFgTargetBt();
     const actionLabel = describeBrowserAction(action, params);
     if (isBackground) {
-      b.bgBusyCount = (b.bgBusyCount || 0) + 1;
-      b.bgBusy = true;
-      b.bgActionLabel = actionLabel;
-      b.bgUpdatedAt = Date.now();
+      shared.bgBusyCount = (shared.bgBusyCount || 0) + 1;
+      shared.bgBusy = true;
+      shared.bgActionLabel = actionLabel;
+      shared.bgUpdatedAt = Date.now();
     } else {
-      b.fgBusyCount = (b.fgBusyCount || 0) + 1;
-      b.agentBusy = true;
-      b.agentActionLabel = actionLabel;
+      shared.fgBusyCount = (shared.fgBusyCount || 0) + 1;
+      shared.agentBusy = true;
+      shared.agentActionLabel = actionLabel;
     }
 
     const isViewingChat =
       B.state.activeView?.kind === "chat" && B.state.activeView.id === chatId && !B.state.splitView;
     const native = isNativeBrowser();
+    const isChatAlive = () => wb.chatStates.get(chatId) === cs;
+    const isFgTabAlive = (tid) => {
+      if (!isChatAlive()) return false;
+      if (!tid) return true;
+      return Boolean(cs.browserTabs.has(tid) && cs.tabs.some((t) => t && t.id === tid && t.kind === "browser"));
+    };
 
     let ok = true;
     let result = null;
@@ -7573,20 +9062,57 @@
 
     try {
       if (isBackground) {
-        // Default background mode: NEVER open workbench, NEVER switch tabs, NEVER close servers drawer,
-        // NEVER force-rerender body, NEVER sync native bounds, NEVER overwrite foreground browser state!
-        updateBackgroundStatusIndicatorInPlace(chatId);
+        // Default background mode: NEVER open workbench, NEVER switch tabs, NEVER close servers drawer;
+        // auto-sync ONLY tabs with autoSyncBg === true, leaving independent tabs untouched.
+        applyBackgroundUpdateToBrowserTabs(chatId, { activeCommand: true });
       } else if (isViewingChat) {
-        // Explicit foreground mode only: bring Browser tab into view for interactive user takeover
+        // Explicit foreground mode only: switch away from background mirror and bring target Browser tab into view
+        const explicitTab =
+          (explicitTabId && cs.tabs.find((t) => t && t.id === explicitTabId && t.kind === "browser")) ||
+          getActiveBrowserTab(cs);
+        fgTargetBt = explicitTab ? ensureBrowserTabState(cs, explicitTab.id) : getActiveOrPendingBrowserTabState(cs);
+        const wasViewingBg = isViewingBackground(fgTargetBt.view);
+        setBrowserViewingBackground(chatId, false, fgTargetBt.tabId);
         const activeTab = cs.tabs.find((t) => t.id === cs.activeTabId);
-        const needOpen = !isChatWorkbenchOpen(chatId) || activeTab?.kind !== "browser" || b.serversDrawerOpen;
+        const needOpen =
+          !isChatWorkbenchOpen(chatId) ||
+          activeTab?.kind !== "browser" ||
+          (explicitTab && activeTab.id !== explicitTab.id) ||
+          fgTargetBt.serversDrawerOpen;
         if (needOpen) {
-          b.serversDrawerOpen = false;
-          openWorkbenchTab(chatId, { kind: "browser", title: b.title || (b.url ? shortUrlTitle(b.url) : "浏览器") });
+          fgTargetBt.serversDrawerOpen = false;
+          if (explicitTab) {
+            if (cs.activeTabId && cs.activeTabId !== explicitTab.id) {
+              onLeavingActiveTab(chatId, cs, cs.activeTabId, explicitTab.id);
+            }
+            cs.activeTabId = explicitTab.id;
+            cs.activeBrowserTabId = explicitTab.id;
+            openWorkbench(chatId);
+          } else {
+            openWorkbenchTab(chatId, {
+              kind: "browser",
+              title: fgTargetBt.title || (fgTargetBt.url ? shortUrlTitle(fgTargetBt.url) : "浏览器"),
+            });
+          }
+          fgTargetBt = resolveFgTargetBt();
           await sleepMs(110);
+          if (!isFgTabAlive(fgTargetBt?.tabId || "")) {
+            throw new Error("目标浏览器标签页已关闭");
+          }
           syncNativeBrowserBounds({ force: true });
+        } else if (wasViewingBg) {
+          updateBrowserToolbarInPlace(cs, chatId, { tabId: fgTargetBt.tabId, syncBounds: false });
+          updateBackgroundStatusIndicatorInPlace(chatId, fgTargetBt.tabId);
+          if (native) {
+            syncNativeBrowserBounds({ force: true });
+          } else {
+            syncWebBgIframeBounds(chatId);
+            if (!queryBrowserPane(chatId, fgTargetBt.tabId, "[data-wb-browser-iframe]")) {
+              renderWorkbenchShell({ forceBody: true });
+            }
+          }
         }
-        updateAgentBusyIndicatorInPlace(chatId);
+        updateAgentBusyIndicatorInPlace(chatId, fgTargetBt.tabId);
       }
 
       if (native) {
@@ -7600,7 +9126,8 @@
           if (!safeUrl) throw new Error(`无效或不支持的 URL: ${params.url || ""}`);
           execParams.url = safeUrl;
         }
-        const prevUrl = b.url;
+        const fgTabId = !isBackground ? fgTargetBt?.tabId || getActiveBrowserTab(cs)?.id || "" : "";
+        const prevUrl = fgTargetBt?.url || "";
         const timeoutMs = Math.max(8000, Number(params.timeoutMs || 18000) + 2500);
         result = await new Promise((resolve, reject) => {
           const timer = setTimeout(() => {
@@ -7609,66 +9136,97 @@
           }, timeoutMs);
           wb.pendingNativeCommands.set(cmdId, { resolve, reject, timer });
           const sent = postNative(
-            { action: "execCommand", cmdId, chatId, command: action, params: execParams, target },
+            {
+              action: "execCommand",
+              cmdId,
+              chatId,
+              command: action,
+              params: execParams,
+              target,
+              ...(fgTabId ? { tabId: fgTabId } : {}),
+            },
             chatId,
           );
           if (!sent) {
             clearTimeout(timer);
             wb.pendingNativeCommands.delete(cmdId);
             reject(new Error("原生浏览器桥接不可用"));
+            return;
+          }
+          if (isBackground && action === "navigate" && execParams.url) {
+            shared.bgUrl = execParams.url;
+            shared.bgLoading = true;
+            shared.bgError = "";
+            shared.bgUpdatedAt = Date.now();
+            applyBackgroundUpdateToBrowserTabs(chatId, { activeCommand: true });
           }
         });
 
         if (["navigate", "reload", "back", "forward"].includes(action)) {
           if (isBackground) {
-            const nextBgUrl = result?.url || execParams.url || b.bgUrl;
-            if (nextBgUrl) b.bgUrl = nextBgUrl;
-            if (typeof result?.title === "string") b.bgTitle = result.title;
-            b.bgLoading = false;
-            b.bgUpdatedAt = Date.now();
-            sendNavStateTelemetry(
-              chatId,
-              { url: b.bgUrl, title: b.bgTitle, loading: false },
-              { source: "background" },
-            );
-            updateBackgroundStatusIndicatorInPlace(chatId);
-          } else {
-            const nextUrl = result?.url || execParams.url || b.url;
-            if (nextUrl) {
-              b.url = nextUrl;
-              wb.nativeCurrentUrlByChat.set(chatId, nextUrl);
+            if (isChatAlive()) {
+              const nextBgUrl = result?.url || execParams.url || shared.bgUrl;
+              if (nextBgUrl) shared.bgUrl = nextBgUrl;
+              if (typeof result?.title === "string") shared.bgTitle = result.title;
+              if (result?.canGoBack !== undefined) shared.bgCanGoBack = Boolean(result.canGoBack);
+              if (result?.canGoForward !== undefined) shared.bgCanGoForward = Boolean(result.canGoForward);
+              shared.bgLoading = false;
+              shared.bgUpdatedAt = Date.now();
+              sendNavStateTelemetry(
+                chatId,
+                { url: shared.bgUrl, title: shared.bgTitle, loading: false },
+                { source: "background" },
+              );
+              applyBackgroundUpdateToBrowserTabs(chatId, { activeCommand: true });
             }
-            if (typeof result?.title === "string") b.title = result.title;
-            b.loading = false;
-            sendNavStateTelemetry(chatId, { url: b.url, title: b.title, loading: false }, { source: "foreground" });
-            const stillViewingChat = isVisibleWorkbenchForChat(chatId);
-            if (stillViewingChat) {
-              if (!prevUrl && b.url) {
-                b.navNonce++;
-                renderWorkbenchShell({ forceBody: true });
-              } else {
-                updateBrowserToolbarInPlace(cs, chatId);
+          } else if (isFgTabAlive(fgTabId)) {
+            const targetBt = fgTabId ? cs.browserTabs.get(fgTabId) : fgTargetBt || getActiveOrPendingBrowserTabState(cs);
+            if (targetBt) {
+              setBrowserViewingBackground(chatId, false, targetBt.tabId);
+              const nextUrl = result?.url || execParams.url || targetBt.url;
+              if (nextUrl) {
+                targetBt.url = nextUrl;
+                const targetTabObj = targetBt.tabId ? cs.tabs.find((t) => t.id === targetBt.tabId) : null;
+                if (targetTabObj) targetTabObj.url = nextUrl;
+                wb.nativeCurrentUrlByChat.set(nativeUrlKey(chatId, targetBt.tabId), nextUrl);
               }
-              scheduleNativeBrowserBoundsSync({ force: true, defer: true });
-            } else {
-              updateBrowserToolbarInPlace(cs, chatId);
+              if (typeof result?.title === "string") targetBt.title = result.title;
+              targetBt.loading = false;
+              sendNavStateTelemetry(
+                chatId,
+                { url: targetBt.url, title: targetBt.title, loading: false },
+                { source: "foreground", tabId: targetBt.tabId },
+              );
+              const stillViewingChat = isVisibleWorkbenchForChat(chatId);
+              const stillOnTab = !targetBt.tabId || cs.activeTabId === targetBt.tabId;
+              if (stillViewingChat && stillOnTab) {
+                if (!prevUrl && targetBt.url) {
+                  targetBt.navNonce++;
+                  renderWorkbenchShell({ forceBody: true });
+                } else {
+                  updateBrowserToolbarInPlace(cs, chatId, { tabId: targetBt.tabId });
+                }
+                scheduleNativeBrowserBoundsSync({ force: true, defer: true });
+              } else {
+                updateBrowserToolbarInPlace(cs, chatId, { tabId: targetBt.tabId, syncBounds: false });
+              }
             }
           }
-        } else if (isBackground && result && typeof result === "object" && typeof result.url === "string" && result.url) {
-          b.bgUrl = result.url;
-          if (typeof result.title === "string") b.bgTitle = result.title;
-          b.bgUpdatedAt = Date.now();
-          updateBackgroundStatusIndicatorInPlace(chatId);
+        } else if (isBackground && isChatAlive() && result && typeof result === "object" && typeof result.url === "string" && result.url) {
+          shared.bgUrl = result.url;
+          if (typeof result.title === "string") shared.bgTitle = result.title;
+          shared.bgUpdatedAt = Date.now();
+          applyBackgroundUpdateToBrowserTabs(chatId, { activeCommand: true });
         }
       } else {
         // Web non-native path
         if (action === "screenshot") {
-          const rawShotUrl = isBackground ? params.url || b.bgUrl || b.url : params.url || b.url || b.bgUrl;
+          const rawShotUrl = isBackground ? params.url || shared.bgUrl || fgTargetBt.url : params.url || fgTargetBt.url || shared.bgUrl;
           const { targetUrl, fetchUrl } = resolveSnapshotTargetUrl(getChatById(chatId), cs, rawShotUrl);
           if (!targetUrl) throw new Error("当前浏览器未打开页面，无法截图");
-          const vp = !isBackground ? queryChatSlot(chatId, "[data-wb-browser-viewport]") : null;
+          const vp = !isBackground ? queryBrowserPane(chatId, fgTargetBt.tabId, "[data-wb-browser-viewport]") : null;
           const r = vp?.getBoundingClientRect?.();
-          const fallbackTitle = isBackground ? b.bgTitle || b.title : b.title || b.bgTitle;
+          const fallbackTitle = isBackground ? shared.bgTitle || fgTargetBt.title : fgTargetBt.title || shared.bgTitle;
           const snapRes = await B.api(`/api/chats/${encodeURIComponent(chatId)}/browser/snapshot`, {
             method: "POST",
             body: JSON.stringify({
@@ -7679,8 +9237,10 @@
               linkedTestId: params.linkedTestId || "",
             }),
           });
-          if (Array.isArray(snapRes.resources)) cs.resourcesList = snapRes.resources;
-          if (!isBackground) refreshOverviewIfCurrent(chatId);
+          if (isChatAlive()) {
+            if (Array.isArray(snapRes.resources)) cs.resourcesList = snapRes.resources;
+            if (!isBackground) refreshOverviewIfCurrent(chatId);
+          }
           result = {
             path: snapRes.resource?.path || "",
             url: snapRes.resource?.url || "",
@@ -7689,54 +9249,63 @@
             pageTitle: fallbackTitle || shortUrlTitle(targetUrl),
           };
         } else if (isBackground) {
-          // Offscreen background iframe pool — works without viewing chat or touching visible workbench
+          // Offscreen background iframe pool — works without viewing chat or touching visible workbench;
+          // mirrors live over viewport with zero reload when user is viewing an autoSyncBg Browser tab.
           if (action === "navigate") {
             const safeUrl = normalizeNavUrl(params.url);
             if (!safeUrl) throw new Error(`无效或不支持的 URL: ${params.url || ""}`);
             if (!cs.resourcesLoaded && !getChatPreviewServers(getChatById(chatId), cs).length) {
               await loadResourcesAndServers(chatId, { silent: true });
             }
-            const servers = getChatPreviewServers(getChatById(chatId), cs);
-            const iframeInfo = buildIframeSrcForUrl(safeUrl, servers);
-            const entry = getOrCreateBgIframe(chatId);
-            const prevSrc = entry.src;
-
-            b.bgUrl = safeUrl;
-            b.bgLoading = true;
-            b.bgError = "";
-            b.bgUpdatedAt = Date.now();
-            entry.url = safeUrl;
-            entry.src = iframeInfo.src;
-            entry.proxied = Boolean(iframeInfo.proxied);
-            entry.serverId = iframeInfo.server?.id || "";
-
-            if (isHashOnlySrcChange(prevSrc, iframeInfo.src)) {
-              entry.iframe.src = iframeInfo.src;
-              await sleepMs(80);
+            if (!isChatAlive()) {
+              result = { url: safeUrl, title: "", loading: false };
             } else {
-              const loadP = waitForIframeLoad(entry.iframe, Number(params.timeoutMs || 10000));
-              if (prevSrc && prevSrc === iframeInfo.src && String(iframeInfo.src).includes("#")) {
-                try {
-                  entry.iframe.contentWindow?.location?.reload();
-                } catch {
+              const servers = getChatPreviewServers(getChatById(chatId), cs);
+              const iframeInfo = buildIframeSrcForUrl(safeUrl, servers);
+              const entry = getOrCreateBgIframe(chatId);
+              const prevSrc = entry.src;
+
+              shared.bgUrl = safeUrl;
+              shared.bgLoading = true;
+              shared.bgError = "";
+              shared.bgUpdatedAt = Date.now();
+              entry.url = safeUrl;
+              entry.src = iframeInfo.src;
+              entry.proxied = Boolean(iframeInfo.proxied);
+              entry.serverId = iframeInfo.server?.id || "";
+
+              applyBackgroundUpdateToBrowserTabs(chatId, { activeCommand: true });
+
+              if (isHashOnlySrcChange(prevSrc, iframeInfo.src)) {
+                entry.iframe.src = iframeInfo.src;
+                await sleepMs(80);
+              } else {
+                const loadP = waitForIframeLoad(entry.iframe, Number(params.timeoutMs || 10000));
+                if (prevSrc && prevSrc === iframeInfo.src && String(iframeInfo.src).includes("#")) {
+                  try {
+                    entry.iframe.contentWindow?.location?.reload();
+                  } catch {
+                    entry.iframe.src = iframeInfo.src;
+                  }
+                } else {
                   entry.iframe.src = iframeInfo.src;
                 }
-              } else {
-                entry.iframe.src = iframeInfo.src;
+                await loadP;
               }
-              await loadP;
+              if (params.waitMs > 0) await sleepMs(Math.min(5000, Number(params.waitMs)));
+              let title = shared.bgTitle || shortUrlTitle(safeUrl);
+              try {
+                if (entry.iframe.contentDocument?.title) title = entry.iframe.contentDocument.title;
+              } catch {}
+              if (isChatAlive()) {
+                shared.bgTitle = title;
+                shared.bgLoading = false;
+                shared.bgUpdatedAt = Date.now();
+                sendNavStateTelemetry(chatId, { url: safeUrl, title, loading: false }, { source: "background" });
+                applyBackgroundUpdateToBrowserTabs(chatId, { activeCommand: true });
+              }
+              result = { url: safeUrl, title, loading: false };
             }
-            if (params.waitMs > 0) await sleepMs(Math.min(5000, Number(params.waitMs)));
-            let title = b.bgTitle || shortUrlTitle(safeUrl);
-            try {
-              if (entry.iframe.contentDocument?.title) title = entry.iframe.contentDocument.title;
-            } catch {}
-            b.bgTitle = title;
-            b.bgLoading = false;
-            b.bgUpdatedAt = Date.now();
-            sendNavStateTelemetry(chatId, { url: safeUrl, title, loading: false }, { source: "background" });
-            updateBackgroundStatusIndicatorInPlace(chatId);
-            result = { url: safeUrl, title, loading: false };
           } else if (action === "reload" || action === "back" || action === "forward") {
             const entry = wb.bgIframes.get(chatId);
             const iframe = entry?.iframe;
@@ -7750,16 +9319,18 @@
               if (action === "reload") iframe.src = iframe.src;
             }
             await Promise.race([loadP, sleepMs(1500)]);
-            let title = b.bgTitle || shortUrlTitle(b.bgUrl);
+            let title = shared.bgTitle || shortUrlTitle(shared.bgUrl);
             try {
               if (iframe.contentDocument?.title) title = iframe.contentDocument.title;
             } catch {}
-            b.bgTitle = title;
-            b.bgLoading = false;
-            b.bgUpdatedAt = Date.now();
-            sendNavStateTelemetry(chatId, { url: b.bgUrl, title, loading: false }, { source: "background" });
-            updateBackgroundStatusIndicatorInPlace(chatId);
-            result = { url: b.bgUrl, title: b.bgTitle };
+            if (isChatAlive()) {
+              shared.bgTitle = title;
+              shared.bgLoading = false;
+              shared.bgUpdatedAt = Date.now();
+              sendNavStateTelemetry(chatId, { url: shared.bgUrl, title, loading: false }, { source: "background" });
+              applyBackgroundUpdateToBrowserTabs(chatId, { activeCommand: true });
+            }
+            result = { url: shared.bgUrl, title: shared.bgTitle };
           } else {
             const entry = wb.bgIframes.get(chatId);
             const iframe = entry?.iframe;
@@ -7785,11 +9356,11 @@
                 window.location.origin,
               );
             });
-            if (result && typeof result === "object" && typeof result.url === "string" && result.url) {
-              b.bgUrl = result.url;
-              if (typeof result.title === "string") b.bgTitle = result.title;
-              b.bgUpdatedAt = Date.now();
-              updateBackgroundStatusIndicatorInPlace(chatId);
+            if (isChatAlive() && result && typeof result === "object" && typeof result.url === "string" && result.url) {
+              shared.bgUrl = result.url;
+              if (typeof result.title === "string") shared.bgTitle = result.title;
+              shared.bgUpdatedAt = Date.now();
+              applyBackgroundUpdateToBrowserTabs(chatId, { activeCommand: true });
             }
           }
         } else {
@@ -7797,32 +9368,48 @@
           if (!isViewingChat) {
             throw new Error("Web 前景浏览器模式下请先切换到目标协作对话，或使用默认后台模式");
           }
+          const fgTabId = fgTargetBt?.tabId || getActiveBrowserTab(cs)?.id || "";
+          setBrowserViewingBackground(chatId, false, fgTabId);
           if (action === "navigate") {
             const safeUrl = normalizeNavUrl(params.url);
             if (!safeUrl) throw new Error(`无效或不支持的 URL: ${params.url || ""}`);
             if (!cs.resourcesLoaded && !getChatPreviewServers(getChatById(chatId), cs).length) {
               await loadResourcesAndServers(chatId);
             }
-            b.url = safeUrl;
-            b.error = "";
-            b.serversDrawerOpen = false;
-            b.navNonce++;
-            renderWorkbenchShell({ forceBody: true });
-            const iframe = queryChatSlot(chatId, "[data-wb-browser-iframe]");
-            if (iframe) {
-              await waitForIframeLoad(iframe, Number(params.timeoutMs || 10000));
+            if (!isFgTabAlive(fgTabId)) {
+              result = { url: safeUrl, title: "", loading: false };
+            } else {
+              const liveBt = fgTabId ? cs.browserTabs.get(fgTabId) : fgTargetBt;
+              liveBt.url = safeUrl;
+              liveBt.error = "";
+              liveBt.serversDrawerOpen = false;
+              liveBt.navNonce++;
+              const targetTabObj = fgTabId ? cs.tabs.find((t) => t.id === fgTabId) : null;
+              if (targetTabObj) targetTabObj.url = safeUrl;
+              syncWebBgIframeBounds(chatId);
+              renderWorkbenchShell({ forceBody: true });
+              const iframe = queryBrowserPane(chatId, fgTabId, "[data-wb-browser-iframe]");
+              if (iframe) {
+                await waitForIframeLoad(iframe, Number(params.timeoutMs || 10000));
+              }
+              if (params.waitMs > 0) await sleepMs(Math.min(5000, Number(params.waitMs)));
+              let title = liveBt.title || shortUrlTitle(safeUrl);
+              try {
+                if (iframe?.contentDocument?.title) title = iframe.contentDocument.title;
+              } catch {}
+              if (isFgTabAlive(fgTabId)) {
+                liveBt.title = title;
+                liveBt.loading = false;
+                sendNavStateTelemetry(
+                  chatId,
+                  { url: safeUrl, title, loading: false },
+                  { source: "foreground", tabId: fgTabId },
+                );
+              }
+              result = { url: safeUrl, title, loading: false };
             }
-            if (params.waitMs > 0) await sleepMs(Math.min(5000, Number(params.waitMs)));
-            let title = b.title || shortUrlTitle(safeUrl);
-            try {
-              if (iframe?.contentDocument?.title) title = iframe.contentDocument.title;
-            } catch {}
-            b.title = title;
-            b.loading = false;
-            sendNavStateTelemetry(chatId, { url: safeUrl, title, loading: false }, { source: "foreground" });
-            result = { url: safeUrl, title, loading: false };
           } else if (action === "reload" || action === "back" || action === "forward") {
-            const iframe = queryChatSlot(chatId, "[data-wb-browser-iframe]");
+            const iframe = queryBrowserPane(chatId, fgTabId, "[data-wb-browser-iframe]");
             if (!iframe) throw new Error("当前浏览器未打开任何页面");
             const loadP = waitForIframeLoad(iframe, 8000);
             try {
@@ -7833,9 +9420,10 @@
               if (action === "reload") iframe.src = iframe.src;
             }
             await Promise.race([loadP, sleepMs(1500)]);
-            result = { url: b.url, title: b.title };
+            const liveBt = isFgTabAlive(fgTabId) ? (fgTabId ? cs.browserTabs.get(fgTabId) : fgTargetBt) : null;
+            result = { url: liveBt?.url || fgTargetBt.url, title: liveBt?.title || fgTargetBt.title };
           } else {
-            const iframe = queryChatSlot(chatId, "[data-wb-browser-iframe]");
+            const iframe = queryBrowserPane(chatId, fgTabId, "[data-wb-browser-iframe]");
             if (!iframe?.contentWindow) throw new Error("当前浏览器未打开页面");
             const srcAttr = String(iframe.getAttribute("src") || "");
             if (!srcAttr.startsWith("/api/preview-proxy/")) {
@@ -7863,15 +9451,15 @@
       error = err?.message || String(err);
     } finally {
       if (isBackground) {
-        b.bgBusyCount = Math.max(0, (b.bgBusyCount || 1) - 1);
-        b.bgBusy = b.bgBusyCount > 0;
-        if (!b.bgBusy) b.bgActionLabel = "";
-        updateBackgroundStatusIndicatorInPlace(chatId);
+        shared.bgBusyCount = Math.max(0, (shared.bgBusyCount || 1) - 1);
+        shared.bgBusy = shared.bgBusyCount > 0;
+        if (!shared.bgBusy) shared.bgActionLabel = "";
+        if (isChatAlive()) updateBackgroundStatusIndicatorInPlace(chatId);
       } else {
-        b.fgBusyCount = Math.max(0, (b.fgBusyCount || 1) - 1);
-        b.agentBusy = b.fgBusyCount > 0;
-        if (!b.agentBusy) b.agentActionLabel = "";
-        updateAgentBusyIndicatorInPlace(chatId);
+        shared.fgBusyCount = Math.max(0, (shared.fgBusyCount || 1) - 1);
+        shared.agentBusy = shared.fgBusyCount > 0;
+        if (!shared.agentBusy) shared.agentActionLabel = "";
+        if (isChatAlive()) updateAgentBusyIndicatorInPlace(chatId);
       }
       try {
         await B.api(`/api/chats/${encodeURIComponent(chatId)}/browser/command-result`, {
@@ -7886,15 +9474,16 @@
     if (!payload || !payload.chatId) return;
     const cs = wb.chatStates.get(payload.chatId);
     if (!cs) return;
+    const shared = cs.browserShared;
     const clearedScope = String(payload.clearedScope || "").toLowerCase();
     if (clearedScope) {
       let cleared = false;
-      if ((clearedScope === "console" || clearedScope === "all") && cs.browser.consoleLogs.length > 0) {
-        cs.browser.consoleLogs = [];
+      if ((clearedScope === "console" || clearedScope === "all") && shared.consoleLogs.length > 0) {
+        shared.consoleLogs = [];
         cleared = true;
       }
-      if ((clearedScope === "network" || clearedScope === "all") && cs.browser.networkLogs.length > 0) {
-        cs.browser.networkLogs = [];
+      if ((clearedScope === "network" || clearedScope === "all") && shared.networkLogs.length > 0) {
+        shared.networkLogs = [];
         cleared = true;
       }
       if (cleared && isVisibleWorkbenchForChat(payload.chatId)) {
@@ -7903,14 +9492,22 @@
       }
     }
     const sum = payload.summary;
-    if (isVisibleWorkbenchForChat(payload.chatId)) {
-      const badgeEl = queryChatSlot(payload.chatId, "[data-wb-devtools-badge]");
-      if (badgeEl && sum && cs.browser.consoleLogs.length === 0 && cs.browser.networkLogs.length === 0) {
-        const problems = Number(sum.errorCount || 0) + Number(sum.failedNetworkCount || 0);
-        const total = problems > 0 ? problems : Number(sum.consoleTotal || 0) + Number(sum.networkTotal || 0);
+    if (isVisibleWorkbenchForChat(payload.chatId) && sum && shared.consoleLogs.length === 0 && shared.networkLogs.length === 0) {
+      const problems = Number(sum.errorCount || 0) + Number(sum.failedNetworkCount || 0);
+      const total = problems > 0 ? problems : Number(sum.consoleTotal || 0) + Number(sum.networkTotal || 0);
+      const applyBadge = (badgeEl) => {
+        if (!badgeEl) return;
         badgeEl.textContent = String(total > 99 ? "99+" : total);
         badgeEl.classList.toggle("is-err", problems > 0);
         badgeEl.classList.toggle("hidden", total === 0);
+      };
+      const slot = getChatSlot(payload.chatId);
+      if (slot?.browserPanes && slot.browserPanes.size > 0) {
+        for (const paneEntry of slot.browserPanes.values()) {
+          applyBadge(paneEntry.paneEl?.querySelector?.("[data-wb-devtools-badge]"));
+        }
+      } else {
+        applyBadge(queryBrowserPane(payload.chatId, "", "[data-wb-devtools-badge]"));
       }
     }
   }
@@ -7918,8 +9515,8 @@
   function onChatRemoved(chatId) {
     if (!chatId) return;
     const cs = wb.chatStates.get(chatId);
-    if (cs?.browser?.telemetryFlushTimer) {
-      clearTimeout(cs.browser.telemetryFlushTimer);
+    if (cs?.browserShared?.telemetryFlushTimer) {
+      clearTimeout(cs.browserShared.telemetryFlushTimer);
     }
     destroyBgIframe(chatId);
     destroyChatSlot(chatId);
@@ -7927,7 +9524,7 @@
       postNative({ action: "closeChat", chatId }, chatId);
     }
     wb.chatStates.delete(chatId);
-    wb.nativeCurrentUrlByChat.delete(chatId);
+    deleteNativeUrlsForChat(chatId);
     if (wb.activeChatId === chatId) {
       if (typeof wb.dragCleanup === "function") {
         wb.dragCleanup();
@@ -7986,6 +9583,18 @@
       getOrCreateChatState,
       getChatSlot: (chatId) => wb.chatSlots.get(chatId) || null,
       getChatSlotCount: () => wb.chatSlots.size,
+      getBrowserTabState: (chatId, tabId = "") => {
+        const cs = wb.chatStates.get(chatId);
+        if (!cs) return null;
+        return tabId ? getBrowserTabState(cs, tabId) : getActiveOrPendingBrowserTabState(cs);
+      },
+      getBrowserTabStates: (chatId) => {
+        const cs = wb.chatStates.get(chatId);
+        return cs?.browserTabs ? [...cs.browserTabs.values()] : [];
+      },
+      getBrowserTabPane: (chatId, tabId = "") => getBrowserTabPaneEntry(chatId, tabId),
+      getNativeCurrentUrl: (chatId, tabId = "") => wb.nativeCurrentUrlByChat.get(nativeUrlKey(chatId, tabId)) ?? null,
+      getNativeCurrentUrlKeys: () => [...wb.nativeCurrentUrlByChat.keys()],
       getBgIframeEntry: (chatId) => wb.bgIframes.get(chatId) || null,
       getBgIframeCount: () => wb.bgIframes.size,
       ensureBgAutomationHost,
@@ -7994,7 +9603,17 @@
       findIframeMessageOrigin,
       handleNativeBrowserEvent,
       handleBrowserCommand,
+      closeTab,
+      openWorkbenchTab,
       syncBackgroundToForeground,
+      toggleBackgroundLiveSync,
+      syncLiveBackgroundViewIfVisible,
+      syncWebBgIframeBounds,
+      scheduleNativeBrowserBoundsSync,
+      isViewingBackground,
+      getDisplayedBrowserSlot,
+      getDisplayedBrowserUrl,
+      getDisplayedBrowserTitle,
       formatBgPillLabel,
       formatBgPillTitle,
       buildIframeSrcForUrl,

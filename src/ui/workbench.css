@@ -1037,6 +1037,22 @@ html.dark .wb-tab.active {
   position: relative;
 }
 
+.wb-non-browser-stage,
+.wb-browser-panes-host,
+.wb-browser-tab-pane {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.wb-non-browser-stage.hidden,
+.wb-browser-panes-host.hidden,
+.wb-browser-tab-pane.hidden {
+  display: none !important;
+}
+
 /* ==================== New Tab / Omnibox Launcher ==================== */
 .wb-launcher {
   flex: 1;
@@ -2337,10 +2353,58 @@ html.dark .wb-inline-form-row .input:focus {
 }
 
 @container (max-width: 580px) {
+  .wb-browser-bar {
+    gap: 4px;
+    padding: 6px 8px 8px;
+  }
+  .wb-browser-url-wrap {
+    flex: 1 1 96px;
+    min-width: 92px;
+  }
   .wb-browser-bar .wb-bar-txt {
     display: none;
   }
+  .wb-browser-bar .wb-bg-pill .wb-bar-txt {
+    display: inline;
+  }
   .wb-browser-bar .wb-btn {
+    padding: 0 6px;
+  }
+  .wb-browser-bar .wb-bg-pill {
+    padding: 0 7px;
+  }
+}
+
+@container (max-width: 480px) {
+  .wb-browser-bar {
+    gap: 3px;
+    padding: 6px 6px 8px;
+  }
+  .wb-browser-bar .icon-btn {
+    width: 22px;
+  }
+  .wb-browser-url-wrap {
+    flex: 1 1 74px;
+    min-width: 70px;
+  }
+  .wb-browser-url {
+    padding: 0 24px 0 9px;
+  }
+  .wb-browser-bar .wb-btn {
+    padding: 0 5px;
+    gap: 3px;
+  }
+  .wb-browser-bar .wb-bg-pill {
+    padding: 0 6px;
+    gap: 4px;
+  }
+}
+
+@container (max-width: 380px) {
+  .wb-browser-bar .wb-bg-pill .wb-bar-txt {
+    display: none;
+  }
+  .wb-browser-bar .wb-bg-pill {
     padding: 0 6px;
   }
 }
@@ -2412,6 +2476,21 @@ html.dark .wb-browser-dropdown {
 .wb-browser-dropdown.hidden {
   display: none !important;
 }
+.wb-browser-dropdown-divider {
+  height: 1px;
+  margin: 4px 6px;
+  background: rgba(24, 24, 27, 0.08);
+}
+html.dark .wb-browser-dropdown-divider {
+  background: rgba(255, 255, 255, 0.08);
+}
+.wb-browser-new-tab-item {
+  color: var(--text-secondary);
+  font-size: 11.8px;
+}
+.wb-browser-new-tab-item:hover {
+  color: var(--text);
+}
 
 .wb-browser-helper-bar {
   display: flex;
@@ -2472,6 +2551,7 @@ html.dark .wb-browser-helper-bar.is-inspect {
 /* Non-intrusive Background Automation Pill & Inline Foreground Busy Pill (Zero Viewport Layout Shift) */
 .wb-browser-bar .wb-bg-pill {
   height: 26px;
+  border: none;
   border-radius: 999px;
   padding: 0 8px;
   gap: 5px;
@@ -2481,6 +2561,7 @@ html.dark .wb-browser-helper-bar.is-inspect {
   font-weight: 540;
   white-space: nowrap;
   flex-shrink: 0;
+  box-shadow: none;
   transition: background 0.14s ease, color 0.14s ease, opacity 0.14s ease;
 }
 .wb-bg-pill:hover:not(:disabled) {
@@ -2491,12 +2572,36 @@ html.dark .wb-bg-pill:hover:not(:disabled) {
   background: rgba(255, 255, 255, 0.12);
   color: var(--text);
 }
+.wb-bg-pill.is-live {
+  background: rgba(24, 24, 27, 0.065);
+  color: var(--text);
+}
+html.dark .wb-bg-pill.is-live {
+  background: rgba(255, 255, 255, 0.09);
+  color: var(--text);
+}
 .wb-bg-pill.is-busy {
-  background: rgba(24, 24, 27, 0.08);
+  background: rgba(24, 24, 27, 0.085);
   color: var(--text);
 }
 html.dark .wb-bg-pill.is-busy {
-  background: rgba(255, 255, 255, 0.11);
+  background: rgba(255, 255, 255, 0.12);
+  color: var(--text);
+}
+.wb-bg-pill.is-paused {
+  background: var(--surface-subtle);
+  color: var(--text-muted);
+}
+html.dark .wb-bg-pill.is-paused {
+  background: rgba(255, 255, 255, 0.045);
+  color: var(--text-muted);
+}
+.wb-bg-pill.is-paused:hover:not(:disabled) {
+  background: rgba(24, 24, 27, 0.08);
+  color: var(--text);
+}
+html.dark .wb-bg-pill.is-paused:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.1);
   color: var(--text);
 }
 .wb-bg-pill:disabled {
@@ -2515,6 +2620,7 @@ html.dark .wb-bg-pill.is-busy {
   opacity: 0.65;
   flex-shrink: 0;
   box-shadow: none;
+  animation: none;
 }
 .wb-bg-dot.is-active,
 .wb-bg-dot.pulse {
@@ -2522,6 +2628,9 @@ html.dark .wb-bg-pill.is-busy {
   background: var(--text-secondary);
   box-shadow: none;
   animation: none;
+}
+.wb-bg-pill.is-paused .wb-bg-dot {
+  opacity: 0.35;
 }
 
 .wb-agent-busy-pill {

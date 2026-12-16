@@ -178,7 +178,12 @@ function createMockElement(tagName, { getRect = null, rootBody = null, onBodyInn
       _innerHTML = String(v ?? "");
       if (el.hasAttribute("data-wb-tabs") && onTabsInnerHtml) {
         onTabsInnerHtml(el, _innerHTML);
-      } else if (el.hasAttribute("data-wb-body") && onBodyInnerHtml) {
+      } else if (
+        (el.hasAttribute("data-wb-body") ||
+          el.hasAttribute("data-wb-non-browser-stage") ||
+          el.hasAttribute("data-wb-browser-tab-pane")) &&
+        onBodyInnerHtml
+      ) {
         onBodyInnerHtml(el, _innerHTML);
       } else if (el.hasAttribute("data-wb-terminal-host") && onTerminalHostHtml) {
         onTerminalHostHtml(el, _innerHTML);
@@ -412,10 +417,12 @@ function createIsolationHarness({
         if (m) {
           const tag = m[0];
           const cidMatch = tag.match(/data-wb-chat-id="([^"]*)"/i);
+          const tidMatch = tag.match(/data-wb-tab-id="([^"]*)"/i);
           const srcMatch = tag.match(/src="([^"]*)"/i);
           const iframeNode = createMockElement("iframe", elementOpts);
           iframeNode.setAttribute("data-wb-browser-iframe", "");
           if (cidMatch) iframeNode.setAttribute("data-wb-chat-id", cidMatch[1]);
+          if (tidMatch) iframeNode.setAttribute("data-wb-tab-id", tidMatch[1]);
           iframeNode.src = srcMatch ? srcMatch[1] : "";
           const postedMessages = [];
           const scrollToCalls = [];
@@ -726,6 +733,17 @@ function createIsolationHarness({
   const getSlotEl = (cid) => workbenchPane.querySelector(`[data-wb-chat-slot="${cid}"]`);
   const getTabsEl = (cid) => getSlotEl(cid)?.querySelector("[data-wb-tabs]") || null;
   const getBodyEl = (cid) => getSlotEl(cid)?.querySelector("[data-wb-body]") || null;
+  const getActiveBodyHtml = (cid) => {
+    const slotEl = getSlotEl(cid);
+    if (!slotEl) return "";
+    const host = slotEl.querySelector("[data-wb-browser-panes-host]");
+    if (host && !host.classList.contains("hidden")) {
+      const visiblePane = host.querySelector("[data-wb-browser-tab-pane]:not(.hidden)");
+      return visiblePane?.innerHTML || "";
+    }
+    const stage = slotEl.querySelector("[data-wb-non-browser-stage]");
+    return stage?.innerHTML || getBodyEl(cid)?.innerHTML || "";
+  };
   const getHideBtn = (cid) => getSlotEl(cid)?.querySelector("[data-wb-hide-panel]") || null;
   const getUrlInput = (cid) => getSlotEl(cid)?.querySelector("[data-wb-browser-url]") || null;
   const getIframe = (cid) => getSlotEl(cid)?.querySelector("[data-wb-browser-iframe]") || null;
@@ -746,6 +764,7 @@ function createIsolationHarness({
     getSlotEl,
     getTabsEl,
     getBodyEl,
+    getActiveBodyHtml,
     getHideBtn,
     getUrlInput,
     getIframe,
@@ -1003,9 +1022,11 @@ test("Multi-chat persistent slots: switching to closed chat hides prior slot wit
   const iframeA = h.getIframe("chat_a");
   assert.ok(slotA && iframeA);
   assert.equal(iframeA.getAttribute("data-wb-chat-id"), "chat_a");
+  const tabAId = iframeA.getAttribute("data-wb-tab-id");
+  assert.ok(tabAId, "Foreground iframe must carry data-wb-tab-id");
   assert.deepEqual(
     { ...h.wb._automation.findIframeMessageOrigin(iframeA.contentWindow) },
-    { chatId: "chat_a", source: "foreground" },
+    { chatId: "chat_a", tabId: tabAId, source: "foreground" },
   );
 
   // 2. Switch to chat_b (closed workbench) -> chat_a slot stays alive in hidden state; chat_b sees nothing
@@ -1024,7 +1045,7 @@ test("Multi-chat persistent slots: switching to closed chat hides prior slot wit
   const csB = h.wb._automation.getOrCreateChatState("chat_b");
   assert.deepEqual(
     { ...h.wb._automation.findIframeMessageOrigin(iframeA.contentWindow) },
-    { chatId: "chat_a", source: "foreground", stale: true },
+    { chatId: "chat_a", tabId: tabAId, source: "foreground", stale: true },
   );
   h.dispatchWindowMessage({
     origin: h.win.location.origin,
@@ -1049,6 +1070,8 @@ test("Multi-chat persistent slots: switching to closed chat hides prior slot wit
   const slotB = h.getSlotEl("chat_b");
   const iframeB = h.getIframe("chat_b");
   assert.ok(slotB && iframeB);
+  const tabBId = iframeB.getAttribute("data-wb-tab-id");
+  assert.ok(tabBId);
   assert.notEqual(slotA, slotB);
   assert.notEqual(iframeA, iframeB);
   assert.equal(h.workbenchPane.querySelectorAll("[data-wb-resizer]").length, 1, "Only one shared resizer may exist");
@@ -1056,11 +1079,11 @@ test("Multi-chat persistent slots: switching to closed chat hides prior slot wit
   assert.equal(slotB.classList.contains("hidden"), false);
   assert.deepEqual(
     { ...h.wb._automation.findIframeMessageOrigin(iframeB.contentWindow) },
-    { chatId: "chat_b", source: "foreground" },
+    { chatId: "chat_b", tabId: tabBId, source: "foreground" },
   );
   assert.deepEqual(
     { ...h.wb._automation.findIframeMessageOrigin(iframeA.contentWindow) },
-    { chatId: "chat_a", source: "foreground", stale: true },
+    { chatId: "chat_a", tabId: tabAId, source: "foreground", stale: true },
   );
 
   // Telemetry from visible chat_b iframe goes ONLY to chat_b
@@ -1111,16 +1134,19 @@ test("Explicit destruction: closing individual browser tab tears down iframe, cl
   assert.ok(iframeA1);
 
   h.wb.openTab("chat_a", { kind: "files", title: "文件" });
-  // Switching to files tab tears down active browser iframe in chat_a
-  assert.equal(iframeA1.src, "about:blank");
+  // Switching to files tab hides the persistent browser panes host WITHOUT destroying the live iframe (zero-reload)
+  const slotA = h.getSlotEl("chat_a");
+  assert.equal(slotA.querySelector("[data-wb-browser-panes-host]").classList.contains("hidden"), true);
+  assert.equal(iframeA1.src, "https://destroy-a.example/", "Switching to files tab must preserve live browser iframe");
 
-  // Switch back to browser tab, then explicitly close ONLY the browser tab via tab × button
+  // Switch back to browser tab -> reuses exact same live iframeA1, then explicitly close ONLY the browser tab via tab × button
   const csA = h.wb._automation.getChatState("chat_a");
   const browserTab = csA.tabs.find((t) => t.kind === "browser");
   const browserTabEl = h.getTabsEl("chat_a").querySelector(`[data-wb-tab="${browserTab.id}"]`);
   browserTabEl.dispatchEvent({ type: "click", target: { closest: () => null } });
   const iframeA2 = h.getIframe("chat_a");
-  assert.ok(iframeA2 && iframeA2.src === "https://destroy-a.example/");
+  assert.equal(iframeA2, iframeA1, "Returning from files tab must reuse the exact same live iframe without reload");
+  assert.equal(iframeA2.src, "https://destroy-a.example/");
 
   const closeBrowserBtn = h.getTabsEl("chat_a").querySelector(`[data-wb-close-tab="${browserTab.id}"]`);
   closeBrowserBtn.dispatchEvent({ type: "click", stopPropagation() {} });
@@ -1279,7 +1305,7 @@ test("Regression: closing last tab in chat A then opening browser in chat B and 
   assert.equal(h.wb.isOpen("chat_b"), true);
   assert.equal(h.workbenchPane.classList.contains("hidden"), false);
   assert.match(h.getTabsEl("chat_b").innerHTML, /流程中心/);
-  assert.match(h.getBodyEl("chat_b").innerHTML, /https:\/\/bpm\.example\/apply\/123/);
+  assert.match(h.getActiveBodyHtml("chat_b"), /https:\/\/bpm\.example\/apply\/123/);
 
   const syncLenBeforeSwitchBack = h.nativeMessages.length;
 
@@ -1313,8 +1339,8 @@ test("Regression: closing last tab in chat A then opening browser in chat B and 
   assert.equal(csA.tabs.length, 1, "Empty tabs must be auto-normalized to a valid launcher tab");
   assert.match(h.getTabsEl("chat_a").innerHTML, /wb-tab active/, "Tab bar must never render blank when workbench is open");
   assert.match(h.getTabsEl("chat_a").innerHTML, /新标签页/);
-  assert.doesNotMatch(h.getBodyEl("chat_a").innerHTML, /bpm\.example\/apply\/123/, "Body must never retain previous chat's browser DOM");
-  assert.doesNotMatch(h.getBodyEl("chat_a").innerHTML, /原生浏览器视口同步中/, "Non-browser launcher body must never retain stale native placeholder");
+  assert.doesNotMatch(h.getActiveBodyHtml("chat_a"), /bpm\.example\/apply\/123/, "Body must never retain previous chat's browser DOM");
+  assert.doesNotMatch(h.getActiveBodyHtml("chat_a"), /原生浏览器视口同步中/, "Non-browser launcher body must never retain stale native placeholder");
 });
 
 test("Per-chat workbench isolation: open state, tabs, topbar active state, and suspend/restore across non-chat views", async () => {
@@ -1640,7 +1666,7 @@ test("Calling openWorkbench / openWorkbenchTab while viewing non-chat pages (inb
   assert.equal(slotA.classList.contains("hidden"), true);
   assert.equal(h.getSlotEl("chat_b").classList.contains("hidden"), false);
   assert.match(h.getTabsEl("chat_b").innerHTML, /From plugin/);
-  assert.match(h.getBodyEl("chat_b").innerHTML, /nonchat-plugin\.example/);
+  assert.match(h.getActiveBodyHtml("chat_b"), /nonchat-plugin\.example/);
 });
 
 test("Static contract: app.js drag regions support multi-slot, workbench.css defines .wb-chat-slot, workbench.js scopes queries per slot, and macos/main.swift guards z-order", () => {

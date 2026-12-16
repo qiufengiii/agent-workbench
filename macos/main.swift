@@ -43,19 +43,73 @@ private enum BrowserSlotSource: String {
 }
 
 private final class BackgroundAutomationWebView: WKWebView {
-    override var acceptsFirstResponder: Bool { false }
-    override var canBecomeKeyView: Bool { false }
+    var isInteractiveVisible: Bool = false
+    var passThroughMouseEvents: Bool = false
+
+    func canAcceptUserInitiatedFocus(in targetWindow: NSWindow? = nil) -> Bool {
+        guard isInteractiveVisible, !isHidden, !passThroughMouseEvents else {
+            return false
+        }
+        guard let win = targetWindow ?? self.window else {
+            return false
+        }
+        if let current = win.firstResponder as? NSView,
+           current === self || current.isDescendant(of: self) {
+            return true
+        }
+        if let unified = win as? UnifiedTitlebarWindow {
+            if isUserMouseDownEventInsideSelf(unified.activeMouseDownEvent, in: win) {
+                return true
+            }
+            if (NSEvent.pressedMouseButtons & 1) != 0,
+               isUserMouseDownEventInsideSelf(unified.lastLeftMouseDownEvent, in: win) {
+                return true
+            }
+        }
+        if let currentEvt = NSApp.currentEvent,
+           isUserMouseDownEventInsideSelf(currentEvt, in: win) {
+            let requiredMask: Int = currentEvt.type == .rightMouseDown ? 2 : 1
+            if (NSEvent.pressedMouseButtons & requiredMask) != 0 {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func isUserMouseDownEventInsideSelf(_ event: NSEvent?, in win: NSWindow) -> Bool {
+        guard let ev = event, ev.window === win else { return false }
+        guard ev.type == .leftMouseDown || ev.type == .rightMouseDown else { return false }
+        let localPoint = convert(ev.locationInWindow, from: nil)
+        return bounds.contains(localPoint)
+    }
+
+    override var acceptsFirstResponder: Bool {
+        canAcceptUserInitiatedFocus()
+    }
+
+    override var canBecomeKeyView: Bool {
+        false
+    }
 
     override func becomeFirstResponder() -> Bool {
-        false
+        guard canAcceptUserInitiatedFocus() else {
+            return false
+        }
+        return super.becomeFirstResponder()
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
-        false
+        guard isInteractiveVisible, !isHidden, !passThroughMouseEvents else {
+            return false
+        }
+        return true
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        nil
+        guard isInteractiveVisible, !isHidden, !passThroughMouseEvents else {
+            return nil
+        }
+        return super.hitTest(point)
     }
 }
 
@@ -72,6 +126,8 @@ private final class ForegroundBrowserWebView: WKWebView {
 
 private final class BrowserChatSlot {
     let chatId: String
+    let tabId: String
+    let slotKey: String
     let source: BrowserSlotSource
     let webView: WKWebView
     var kvoObservations: [NSKeyValueObservation] = []
@@ -83,8 +139,20 @@ private final class BrowserChatSlot {
 
     var isBackground: Bool { source == .background }
 
-    init(chatId: String, source: BrowserSlotSource = .foreground, webView: WKWebView) {
+    init(
+        chatId: String,
+        tabId: String = "",
+        slotKey: String? = nil,
+        source: BrowserSlotSource = .foreground,
+        webView: WKWebView
+    ) {
         self.chatId = chatId
+        self.tabId = tabId
+        if let slotKey = slotKey {
+            self.slotKey = slotKey
+        } else {
+            self.slotKey = (source == .foreground && !tabId.isEmpty) ? "\(chatId)::\(tabId)" : chatId
+        }
         self.source = source
         self.webView = webView
     }
@@ -93,6 +161,7 @@ private final class BrowserChatSlot {
 private final class UnifiedTitlebarWindow: NSWindow {
     var onLayoutTrafficLights: (() -> Void)?
     private(set) var lastLeftMouseDownEvent: NSEvent?
+    private(set) var activeMouseDownEvent: NSEvent?
 
     func clearLastLeftMouseDownEvent() {
         lastLeftMouseDownEvent = nil
@@ -103,8 +172,11 @@ private final class UnifiedTitlebarWindow: NSWindow {
         if let view = responder as? NSView {
             var cur: NSView? = view
             while let v = cur {
-                if v is BackgroundAutomationWebView {
-                    return false
+                if let bgWV = v as? BackgroundAutomationWebView {
+                    guard bgWV.canAcceptUserInitiatedFocus(in: self) else {
+                        return false
+                    }
+                    break
                 }
                 cur = v.superview
             }
@@ -113,6 +185,15 @@ private final class UnifiedTitlebarWindow: NSWindow {
     }
 
     override func sendEvent(_ event: NSEvent) {
+        let isMouseDown = (event.type == .leftMouseDown || event.type == .rightMouseDown)
+        if isMouseDown {
+            activeMouseDownEvent = event
+        }
+        defer {
+            if isMouseDown {
+                activeMouseDownEvent = nil
+            }
+        }
         switch event.type {
         case .leftMouseDown:
             lastLeftMouseDownEvent = event
@@ -1202,8 +1283,10 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     private var browserSlots: [String: BrowserChatSlot] = [:]
     private var automationSlots: [String: BrowserChatSlot] = [:]
     private var activeChatId: String = "default"
+    private var activeBrowserTabId: String = ""
     private var lastBrowserBoundsCSS: (x: Double, y: Double, width: Double, height: Double)?
     private var lastBrowserVisible = false
+    private var lastDisplayedSlotSource: BrowserSlotSource = .foreground
     private var isWorkbenchResizing = false
 
     private var isRunning = false
@@ -2202,6 +2285,21 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
 
     // MARK: - Native Embedded Browser (Per-Chat WKWebView Pool + Telemetry + Agent Automation + Element Picker)
 
+    private func normalizedChatId(_ chatId: String) -> String {
+        let trimmed = chatId.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "default" : trimmed
+    }
+
+    private func normalizedTabId(_ tabId: String) -> String {
+        tabId.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func foregroundSlotKey(chatId: String, tabId: String) -> String {
+        let normChat = normalizedChatId(chatId)
+        let normTab = normalizedTabId(tabId)
+        return normTab.isEmpty ? normChat : "\(normChat)::\(normTab)"
+    }
+
     private func resolvedChatId(from dict: [String: Any], fallbackToActive: Bool = true) -> String {
         if let raw = dict["chatId"] as? String {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2209,7 +2307,12 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 return trimmed
             }
         }
-        return fallbackToActive ? activeChatId : "default"
+        return fallbackToActive ? normalizedChatId(activeChatId) : "default"
+    }
+
+    private func resolvedTabId(from dict: [String: Any]) -> String {
+        guard let raw = dict["tabId"] as? String else { return "" }
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func slot(for webView: WKWebView) -> BrowserChatSlot? {
@@ -2228,6 +2331,44 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
 
     private func anySlot(for webView: WKWebView) -> BrowserChatSlot? {
         slot(for: webView) ?? automationSlot(for: webView)
+    }
+
+    private func resolvedSlotSource(
+        from dict: [String: Any],
+        key: String = "slot",
+        defaultSource: BrowserSlotSource = .foreground
+    ) -> BrowserSlotSource {
+        let raw = (dict[key] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+        if raw == BrowserSlotSource.background.rawValue {
+            return .background
+        }
+        if raw == BrowserSlotSource.foreground.rawValue {
+            return .foreground
+        }
+        return defaultSource
+    }
+
+    private func existingSlot(chatId: String, tabId: String = "", source: BrowserSlotSource) -> BrowserChatSlot? {
+        if source == .background {
+            let normChat = normalizedChatId(chatId)
+            return automationSlots[normChat]
+        }
+        let key = foregroundSlotKey(chatId: chatId, tabId: tabId)
+        return browserSlots[key]
+    }
+
+    @discardableResult
+    private func ensureSlot(chatId: String, tabId: String = "", source: BrowserSlotSource) -> BrowserChatSlot? {
+        source == .background
+            ? ensureAutomationSlot(chatId: chatId)
+            : ensureBrowserSlot(chatId: chatId, tabId: tabId)
+    }
+
+    private func hasRemainingBrowserSlots(forChatId chatId: String) -> Bool {
+        let normChat = normalizedChatId(chatId)
+        return browserSlots.values.contains { $0.chatId == normChat }
     }
 
     private func makeBrowserWebViewConfiguration(chatId: String, isBackground: Bool) -> WKWebViewConfiguration {
@@ -2277,14 +2418,16 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     @discardableResult
-    private func ensureBrowserSlot(chatId: String) -> BrowserChatSlot? {
-        let key = chatId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "default" : chatId
+    private func ensureBrowserSlot(chatId: String, tabId: String = "") -> BrowserChatSlot? {
+        let normChat = normalizedChatId(chatId)
+        let normTab = normalizedTabId(tabId)
+        let key = foregroundSlotKey(chatId: normChat, tabId: normTab)
         if let existing = browserSlots[key] {
             return existing
         }
         guard let container = containerView else { return nil }
 
-        let cfg = makeBrowserWebViewConfiguration(chatId: key, isBackground: false)
+        let cfg = makeBrowserWebViewConfiguration(chatId: normChat, isBackground: false)
         let bwv = ForegroundBrowserWebView(frame: NSRect(origin: .zero, size: hiddenBrowserMinSize), configuration: cfg)
         bwv.passThroughMouseEvents = isWorkbenchResizing
         bwv.wantsLayer = true
@@ -2300,7 +2443,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             container.addSubview(bwv)
         }
 
-        let slot = BrowserChatSlot(chatId: key, source: .foreground, webView: bwv)
+        let slot = BrowserChatSlot(chatId: normChat, tabId: normTab, slotKey: key, source: .foreground, webView: bwv)
         attachNavObservers(to: slot)
 
         browserSlots[key] = slot
@@ -2309,14 +2452,16 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
 
     @discardableResult
     private func ensureAutomationSlot(chatId: String) -> BrowserChatSlot? {
-        let key = chatId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "default" : chatId
-        if let existing = automationSlots[key] {
+        let normChat = normalizedChatId(chatId)
+        if let existing = automationSlots[normChat] {
             return existing
         }
         guard let container = containerView else { return nil }
 
-        let cfg = makeBrowserWebViewConfiguration(chatId: key, isBackground: true)
+        let cfg = makeBrowserWebViewConfiguration(chatId: normChat, isBackground: true)
         let bwv = BackgroundAutomationWebView(frame: NSRect(origin: .zero, size: hiddenBrowserMinSize), configuration: cfg)
+        bwv.isInteractiveVisible = false
+        bwv.passThroughMouseEvents = isWorkbenchResizing
         bwv.wantsLayer = true
         bwv.layer?.cornerRadius = 0
         bwv.layer?.masksToBounds = true
@@ -2330,15 +2475,33 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             container.addSubview(bwv, positioned: .below, relativeTo: nil)
         }
 
-        let slot = BrowserChatSlot(chatId: key, source: .background, webView: bwv)
+        let slot = BrowserChatSlot(chatId: normChat, tabId: "", slotKey: normChat, source: .background, webView: bwv)
         attachNavObservers(to: slot)
 
-        automationSlots[key] = slot
+        automationSlots[normChat] = slot
         return slot
     }
 
-    private func teardownBrowserSlot(chatId: String) {
-        let key = chatId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "default" : chatId
+    private func teardownBrowserSlot(chatId: String, tabId: String = "") {
+        let normChat = normalizedChatId(chatId)
+        let normTab = normalizedTabId(tabId)
+        let key = foregroundSlotKey(chatId: normChat, tabId: normTab)
+        let normActiveChat = normalizedChatId(activeChatId)
+        let activeFgKey = foregroundSlotKey(chatId: normActiveChat, tabId: activeBrowserTabId)
+        let wasActiveTab = (normChat == normActiveChat && key == activeFgKey)
+
+        teardownBrowserSlot(slotKey: key)
+
+        if wasActiveTab {
+            lastBrowserVisible = false
+            activeBrowserTabId = ""
+            if lastDisplayedSlotSource == .background, let bgSlot = automationSlots[normChat] {
+                hideSlotWebView(bgSlot, disableInspect: true)
+            }
+        }
+    }
+
+    private func teardownBrowserSlot(slotKey key: String) {
         guard let slot = browserSlots.removeValue(forKey: key) else { return }
         resolveNavWaiters(on: slot, ok: false, error: "浏览器会话已关闭")
         for obs in slot.kvoObservations {
@@ -2355,40 +2518,80 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         bwv.uiDelegate = nil
         restoreFocusToMainWebViewIfNeeded(from: bwv)
         bwv.removeFromSuperview()
-        if activeChatId == key {
-            lastBrowserVisible = false
-            activeChatId = "default"
+
+        let activeFgKey = foregroundSlotKey(chatId: activeChatId, tabId: activeBrowserTabId)
+        if key == activeFgKey {
+            if lastDisplayedSlotSource == .foreground {
+                lastBrowserVisible = false
+            }
+            activeBrowserTabId = ""
+        }
+    }
+
+    private func teardownAllBrowserSlots(forChatId chatId: String) {
+        let normChat = normalizedChatId(chatId)
+        let matchingKeys = browserSlots.compactMap { (key, slot) in
+            slot.chatId == normChat ? key : nil
+        }
+        for key in matchingKeys {
+            teardownBrowserSlot(slotKey: key)
+        }
+        if normalizedChatId(activeChatId) == normChat {
+            if lastDisplayedSlotSource == .foreground {
+                lastBrowserVisible = false
+            }
+            activeBrowserTabId = ""
+            if automationSlots[normChat] == nil {
+                activeChatId = "default"
+            }
         }
     }
 
     private func teardownAutomationSlot(chatId: String) {
-        let key = chatId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "default" : chatId
-        guard let slot = automationSlots.removeValue(forKey: key) else { return }
+        let normChat = normalizedChatId(chatId)
+        guard let slot = automationSlots.removeValue(forKey: normChat) else { return }
         resolveNavWaiters(on: slot, ok: false, error: "浏览器会话已关闭")
         for obs in slot.kvoObservations {
             obs.invalidate()
         }
         slot.kvoObservations.removeAll()
         let bwv = slot.webView
+        if let bg = bwv as? BackgroundAutomationWebView {
+            bg.isInteractiveVisible = false
+            bg.passThroughMouseEvents = false
+        }
         bwv.stopLoading()
         bwv.configuration.userContentController.removeScriptMessageHandler(forName: innerBrowserHandlerName)
         bwv.navigationDelegate = nil
         bwv.uiDelegate = nil
+        restoreFocusToMainWebViewIfNeeded(from: bwv)
         bwv.removeFromSuperview()
+        if normalizedChatId(activeChatId) == normChat {
+            if lastDisplayedSlotSource == .background {
+                lastBrowserVisible = false
+                lastDisplayedSlotSource = .foreground
+            }
+            if !hasRemainingBrowserSlots(forChatId: normChat) {
+                activeChatId = "default"
+                activeBrowserTabId = ""
+            }
+        }
     }
 
     private func teardownBrowserWebView() {
         setForegroundBrowsersPassThrough(false)
         let fgKeys = Array(browserSlots.keys)
         for key in fgKeys {
-            teardownBrowserSlot(chatId: key)
+            teardownBrowserSlot(slotKey: key)
         }
         let bgKeys = Array(automationSlots.keys)
         for key in bgKeys {
             teardownAutomationSlot(chatId: key)
         }
         activeChatId = "default"
+        activeBrowserTabId = ""
         lastBrowserVisible = false
+        lastDisplayedSlotSource = .foreground
         lastBrowserBoundsCSS = nil
     }
 
@@ -2398,9 +2601,22 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             applyInspectModeToBrowser(false, slot: slot)
         }
         let bwv = slot.webView
+        if let bg = bwv as? BackgroundAutomationWebView {
+            bg.isInteractiveVisible = false
+        }
         if !bwv.isHidden {
             bwv.isHidden = true
-            restoreFocusToMainWebViewIfNeeded(from: bwv)
+        }
+        restoreFocusToMainWebViewIfNeeded(from: bwv)
+        if slot.isBackground,
+           let container = containerView,
+           let mainWV = webView,
+           mainWV.superview === container,
+           bwv.superview === container,
+           let mainIdx = container.subviews.firstIndex(of: mainWV),
+           let bwvIdx = container.subviews.firstIndex(of: bwv),
+           bwvIdx > mainIdx {
+            container.addSubview(bwv, positioned: .below, relativeTo: mainWV)
         }
         let cur = bwv.frame
         if cur.width < hiddenBrowserMinSize.width || cur.height < hiddenBrowserMinSize.height {
@@ -2420,11 +2636,19 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 fg.passThroughMouseEvents = enabled
             }
         }
+        for slot in automationSlots.values {
+            if let bg = slot.webView as? BackgroundAutomationWebView {
+                bg.passThroughMouseEvents = enabled
+            }
+        }
     }
 
     private func hideBrowserWebView(disableInspect: Bool) {
         lastBrowserVisible = false
         for slot in browserSlots.values {
+            hideSlotWebView(slot, disableInspect: disableInspect)
+        }
+        for slot in automationSlots.values {
             hideSlotWebView(slot, disableInspect: disableInspect)
         }
     }
@@ -2439,14 +2663,34 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     private func applyBrowserBounds() {
         guard let container = containerView else { return }
 
-        // Always hide inactive chat slots while keeping their size >= 1280x800
-        for (id, slot) in browserSlots where id != activeChatId {
-            hideSlotWebView(slot, disableInspect: false)
+        let normActiveChat = normalizedChatId(activeChatId)
+        let activeFgKey = foregroundSlotKey(chatId: normActiveChat, tabId: activeBrowserTabId)
+        let showingBackground = (lastDisplayedSlotSource == .background)
+
+        // Always hide non-target slots while keeping their size >= 1280x800
+        if showingBackground {
+            for slot in browserSlots.values {
+                hideSlotWebView(slot, disableInspect: false)
+            }
+            for (id, slot) in automationSlots where id != normActiveChat {
+                hideSlotWebView(slot, disableInspect: false)
+            }
+        } else {
+            for (key, slot) in browserSlots where key != activeFgKey {
+                hideSlotWebView(slot, disableInspect: false)
+            }
+            for slot in automationSlots.values {
+                hideSlotWebView(slot, disableInspect: false)
+            }
         }
 
         guard lastBrowserVisible, let css = lastBrowserBoundsCSS else {
-            if let activeSlot = browserSlots[activeChatId] {
-                hideSlotWebView(activeSlot, disableInspect: false)
+            if showingBackground {
+                if let activeBg = automationSlots[normActiveChat] {
+                    hideSlotWebView(activeBg, disableInspect: false)
+                }
+            } else if let activeFg = browserSlots[activeFgKey] {
+                hideSlotWebView(activeFg, disableInspect: false)
             }
             return
         }
@@ -2460,13 +2704,20 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         guard css.x.isFinite, css.y.isFinite, css.width.isFinite, css.height.isFinite,
               css.width >= 10, css.height >= 10,
               refBounds.width >= 10, refBounds.height >= 10 else {
-            if let activeSlot = browserSlots[activeChatId] {
-                hideSlotWebView(activeSlot, disableInspect: false)
+            if showingBackground {
+                if let activeBg = automationSlots[normActiveChat] {
+                    hideSlotWebView(activeBg, disableInspect: false)
+                }
+            } else if let activeFg = browserSlots[activeFgKey] {
+                hideSlotWebView(activeFg, disableInspect: false)
             }
             return
         }
 
-        guard let slot = ensureBrowserSlot(chatId: activeChatId) else { return }
+        let targetSlotOpt = showingBackground
+            ? ensureAutomationSlot(chatId: normActiveChat)
+            : ensureBrowserSlot(chatId: normActiveChat, tabId: activeBrowserTabId)
+        guard let slot = targetSlotOpt else { return }
         let bwv = slot.webView
         // With .fullSizeContentView, main webView fills container.bounds (CSS y=0 aligns with refBounds.maxY)
         let flippedY = Double(refBounds.maxY) - css.y - css.height
@@ -2485,8 +2736,11 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         }
 
         let wasHidden = bwv.isHidden
-        if !isWorkbenchResizing, let fg = bwv as? ForegroundBrowserWebView, fg.passThroughMouseEvents {
-            fg.passThroughMouseEvents = false
+        if let bg = bwv as? BackgroundAutomationWebView {
+            bg.isInteractiveVisible = true
+            bg.passThroughMouseEvents = isWorkbenchResizing
+        } else if let fg = bwv as? ForegroundBrowserWebView {
+            fg.passThroughMouseEvents = isWorkbenchResizing
         }
         if let mainWV = webView,
            mainWV.superview === container,
@@ -2503,19 +2757,35 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     private func handleSyncBounds(_ dict: [String: Any]) {
+        let prevChatId = normalizedChatId(activeChatId)
         if let rawChatId = dict["chatId"] as? String {
             let trimmed = rawChatId.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
                 activeChatId = trimmed
             }
         }
+        let chatChanged = (normalizedChatId(activeChatId) != prevChatId)
+        let hasTabIdField = dict["tabId"] != nil
+        let tabId = resolvedTabId(from: dict)
+        let displaySlot = resolvedSlotSource(from: dict, key: "displaySlot", defaultSource: .foreground)
         let visible = boolValue(dict["visible"])
         lastBrowserVisible = visible
         if !visible {
+            if hasTabIdField {
+                activeBrowserTabId = tabId
+            } else if chatChanged {
+                activeBrowserTabId = ""
+            }
             hideBrowserWebView(disableInspect: false)
             return
         }
 
+        if displaySlot == .foreground || hasTabIdField {
+            activeBrowserTabId = tabId
+        } else if chatChanged {
+            activeBrowserTabId = ""
+        }
+        lastDisplayedSlotSource = displaySlot
         if let x = doubleValue(dict["x"]),
            let y = doubleValue(dict["y"]),
            let width = doubleValue(dict["width"]),
@@ -2526,7 +2796,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
 
         // Fallback load: if syncBounds reveals a freshly created/unloaded slot with a known target URL, load it immediately
         if let rawUrl = dict["url"] as? String,
-           let slot = browserSlots[activeChatId],
+           let slot = existingSlot(chatId: activeChatId, tabId: activeBrowserTabId, source: displaySlot),
            slot.webView.url == nil,
            !slot.webView.isLoading,
            let targetUrl = normalizeBrowserURL(rawUrl, allowAbout: true) {
@@ -2590,15 +2860,22 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         case "setResizing":
             setForegroundBrowsersPassThrough(boolValue(dict["resizing"]))
 
+        case "closeBrowserTab":
+            let chatId = resolvedChatId(from: dict, fallbackToActive: false)
+            let tabId = resolvedTabId(from: dict)
+            teardownBrowserSlot(chatId: chatId, tabId: tabId)
+
         case "closeChat":
             let chatId = resolvedChatId(from: dict, fallbackToActive: false)
-            teardownBrowserSlot(chatId: chatId)
+            teardownAllBrowserSlots(forChatId: chatId)
             teardownAutomationSlot(chatId: chatId)
 
         case "navigate":
             let chatId = resolvedChatId(from: dict)
+            let tabId = resolvedTabId(from: dict)
+            let slotSource = resolvedSlotSource(from: dict, key: "slot", defaultSource: .foreground)
             let rawUrl = (dict["url"] as? String) ?? ""
-            guard let slot = ensureBrowserSlot(chatId: chatId) else { return }
+            guard let slot = ensureSlot(chatId: chatId, tabId: tabId, source: slotSource) else { return }
             guard let url = normalizeBrowserURL(rawUrl, allowAbout: true) else {
                 slot.lastError = "无效的网址：\(rawUrl)"
                 emitBrowserNavState(for: slot, loadingOverride: false, force: true)
@@ -2609,54 +2886,109 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
 
         case "back":
             let chatId = resolvedChatId(from: dict)
-            if let slot = browserSlots[chatId], slot.webView.canGoBack {
+            let tabId = resolvedTabId(from: dict)
+            let slotSource = resolvedSlotSource(from: dict, key: "slot", defaultSource: .foreground)
+            if let slot = existingSlot(chatId: chatId, tabId: tabId, source: slotSource), slot.webView.canGoBack {
                 slot.lastError = ""
                 slot.webView.goBack()
             }
 
         case "forward":
             let chatId = resolvedChatId(from: dict)
-            if let slot = browserSlots[chatId], slot.webView.canGoForward {
+            let tabId = resolvedTabId(from: dict)
+            let slotSource = resolvedSlotSource(from: dict, key: "slot", defaultSource: .foreground)
+            if let slot = existingSlot(chatId: chatId, tabId: tabId, source: slotSource), slot.webView.canGoForward {
                 slot.lastError = ""
                 slot.webView.goForward()
             }
 
         case "reload":
             let chatId = resolvedChatId(from: dict)
-            if let slot = browserSlots[chatId] {
+            let tabId = resolvedTabId(from: dict)
+            let slotSource = resolvedSlotSource(from: dict, key: "slot", defaultSource: .foreground)
+            if let slot = existingSlot(chatId: chatId, tabId: tabId, source: slotSource) {
                 slot.lastError = ""
                 slot.webView.reload()
             }
 
         case "stop":
             let chatId = resolvedChatId(from: dict)
-            browserSlots[chatId]?.webView.stopLoading()
+            let tabId = resolvedTabId(from: dict)
+            let slotSource = resolvedSlotSource(from: dict, key: "slot", defaultSource: .foreground)
+            existingSlot(chatId: chatId, tabId: tabId, source: slotSource)?.webView.stopLoading()
 
         case "setInspectMode":
             let chatId = resolvedChatId(from: dict)
+            let normChat = normalizedChatId(chatId)
+            let tabId = resolvedTabId(from: dict)
             let enabled = boolValue(dict["enabled"])
-            let slot: BrowserChatSlot? = enabled ? ensureBrowserSlot(chatId: chatId) : browserSlots[chatId]
+            let hasExplicitSlot = (dict["slot"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .isEmpty == false
+            let slotSource = resolvedSlotSource(from: dict, key: "slot", defaultSource: .foreground)
+            let slot: BrowserChatSlot? = enabled
+                ? ensureSlot(chatId: normChat, tabId: tabId, source: slotSource)
+                : existingSlot(chatId: normChat, tabId: tabId, source: slotSource)
             slot?.inspectModeEnabled = enabled
             if let slot = slot {
                 applyInspectModeToBrowser(enabled, slot: slot)
             }
+            var disabledBackgroundSlot = false
+            if !enabled && !hasExplicitSlot {
+                if tabId.isEmpty {
+                    for fgSlot in browserSlots.values where fgSlot.chatId == normChat && fgSlot.inspectModeEnabled {
+                        fgSlot.inspectModeEnabled = false
+                        applyInspectModeToBrowser(false, slot: fgSlot)
+                    }
+                } else if let fgSlot = existingSlot(chatId: normChat, tabId: tabId, source: .foreground), fgSlot.inspectModeEnabled {
+                    fgSlot.inspectModeEnabled = false
+                    applyInspectModeToBrowser(false, slot: fgSlot)
+                }
+                let shouldDisableBgSlot = tabId.isEmpty
+                    || (normChat == normalizedChatId(activeChatId)
+                        && tabId == activeBrowserTabId
+                        && lastDisplayedSlotSource == .background)
+                if shouldDisableBgSlot,
+                   let bgSlot = existingSlot(chatId: normChat, source: .background),
+                   bgSlot.inspectModeEnabled {
+                    bgSlot.inspectModeEnabled = false
+                    applyInspectModeToBrowser(false, slot: bgSlot)
+                    disabledBackgroundSlot = true
+                }
+            }
+            let eventTabId = (slot?.tabId.isEmpty == false) ? slot!.tabId : tabId
             dispatchNativeBrowserEvent([
                 "type": "inspectModeChanged",
-                "chatId": chatId,
+                "chatId": normChat,
+                "tabId": eventTabId,
+                "source": slotSource.rawValue,
                 "enabled": enabled,
             ])
+            if disabledBackgroundSlot {
+                dispatchNativeBrowserEvent([
+                    "type": "inspectModeChanged",
+                    "chatId": normChat,
+                    "tabId": tabId,
+                    "source": BrowserSlotSource.background.rawValue,
+                    "enabled": false,
+                ])
+            }
 
         case "captureSnapshot":
             let chatId = resolvedChatId(from: dict)
+            let tabId = resolvedTabId(from: dict)
+            let slotSource = resolvedSlotSource(from: dict, key: "slot", defaultSource: .foreground)
             let requestId = (dict["requestId"] as? String) ?? ""
-            captureFullBrowserSnapshot(requestId: requestId, chatId: chatId)
+            captureFullBrowserSnapshot(requestId: requestId, chatId: chatId, tabId: tabId, source: slotSource)
 
         case "openExternal":
             let chatId = resolvedChatId(from: dict)
+            let tabId = resolvedTabId(from: dict)
+            let slotSource = resolvedSlotSource(from: dict, key: "slot", defaultSource: .foreground)
             let rawUrl = (dict["url"] as? String) ?? ""
             if let url = normalizeBrowserURL(rawUrl, allowAbout: false) {
                 NSWorkspace.shared.open(url)
-            } else if let current = browserSlots[chatId]?.webView.url,
+            } else if let current = existingSlot(chatId: chatId, tabId: tabId, source: slotSource)?.webView.url,
                       let scheme = current.scheme?.lowercased(),
                       scheme == "http" || scheme == "https" {
                 NSWorkspace.shared.open(current)
@@ -2679,7 +3011,8 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             let command = (dict["command"] as? String) ?? (dict["cmd"] as? String) ?? ""
             let params = (dict["params"] as? [String: Any]) ?? [:]
             let target = resolvedCommandTarget(from: dict, params: params)
-            executeAgentCommand(cmdId: cmdId, chatId: chatId, command: command, params: params, target: target)
+            let tabId = resolvedCommandTabId(from: dict, params: params, chatId: chatId, target: target)
+            executeAgentCommand(cmdId: cmdId, chatId: chatId, tabId: tabId, command: command, params: params, target: target)
 
         default:
             break
@@ -2697,6 +3030,30 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         return chosen == BrowserSlotSource.foreground.rawValue ? .foreground : .background
     }
 
+    private func resolvedCommandTabId(
+        from dict: [String: Any],
+        params: [String: Any],
+        chatId: String,
+        target: BrowserSlotSource
+    ) -> String {
+        guard target == .foreground else { return "" }
+        let topTab = resolvedTabId(from: dict)
+        if !topTab.isEmpty {
+            return topTab
+        }
+        let paramTab = resolvedTabId(from: params)
+        if !paramTab.isEmpty {
+            return paramTab
+        }
+        let normChat = normalizedChatId(chatId)
+        if normChat == normalizedChatId(activeChatId),
+           !activeBrowserTabId.isEmpty,
+           existingSlot(chatId: normChat, tabId: activeBrowserTabId, source: .foreground) != nil {
+            return activeBrowserTabId
+        }
+        return ""
+    }
+
     private func handleInnerBrowserMessage(_ dict: [String: Any], message: WKScriptMessage) {
         guard let type = dict["type"] as? String else { return }
         guard let sourceWebView = message.webView else { return }
@@ -2709,6 +3066,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             return
         }
         let chatId = matchedSlot.chatId
+        let tabId = matchedSlot.tabId
         let source = matchedSlot.source
 
         switch type {
@@ -2717,22 +3075,25 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             dispatchNativeBrowserEvent([
                 "type": "telemetry",
                 "chatId": chatId,
+                "tabId": tabId,
                 "source": source.rawValue,
                 "events": events,
             ])
 
         case "elementPicked":
-            guard !matchedSlot.isBackground else { return }
+            guard !matchedSlot.isBackground || matchedSlot.inspectModeEnabled else { return }
             let element = (dict["element"] as? [String: Any]) ?? [:]
             matchedSlot.inspectModeEnabled = false
             captureElementSnapshotAndDispatch(element: element, slot: matchedSlot, chatId: chatId)
 
         case "inspectCancelled":
-            guard !matchedSlot.isBackground else { return }
+            guard !matchedSlot.isBackground || matchedSlot.inspectModeEnabled else { return }
             matchedSlot.inspectModeEnabled = false
             dispatchNativeBrowserEvent([
                 "type": "inspectModeChanged",
                 "chatId": chatId,
+                "tabId": tabId,
+                "source": matchedSlot.source.rawValue,
                 "enabled": false,
             ])
 
@@ -2756,24 +3117,34 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
 
     private func captureElementSnapshotAndDispatch(element: [String: Any], slot: BrowserChatSlot?, chatId: String) {
         let sanitizedElement = (sanitizeForJSON(element) as? [String: Any]) ?? [:]
-        if let bwv = slot?.webView ?? self.browserSlots[chatId]?.webView {
+        let slotTabId = slot?.tabId ?? ""
+        let slotSourceRaw = (slot?.source ?? .foreground).rawValue
+        let targetWebView = slot?.webView
+            ?? self.existingSlot(chatId: chatId, tabId: self.activeBrowserTabId, source: .foreground)?.webView
+            ?? self.browserSlots[self.normalizedChatId(chatId)]?.webView
+        if let bwv = targetWebView {
             bwv.evaluateJavaScript("window.__workbenchAgentCursor && window.__workbenchAgentCursor.hideImmediate && window.__workbenchAgentCursor.hideImmediate();", completionHandler: nil)
         }
 
         // Wait briefly (~60ms) so the compositor flushes the hidden inspector/cursor overlays before snapshotting
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self, weak targetWebView] in
             guard let self = self else { return }
-            guard let bwv = slot?.webView ?? self.browserSlots[chatId]?.webView,
+            guard let bwv = targetWebView,
+                  bwv.superview != nil,
                   bwv.bounds.width >= 2,
                   bwv.bounds.height >= 2 else {
                 self.dispatchNativeBrowserEvent([
                     "type": "inspectModeChanged",
                     "chatId": chatId,
+                    "tabId": slotTabId,
+                    "source": slotSourceRaw,
                     "enabled": false,
                 ])
                 self.dispatchNativeBrowserEvent([
                     "type": "elementPicked",
                     "chatId": chatId,
+                    "tabId": slotTabId,
+                    "source": slotSourceRaw,
                     "element": sanitizedElement,
                     "screenshotBase64": "",
                 ])
@@ -2814,11 +3185,15 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 self.dispatchNativeBrowserEvent([
                     "type": "inspectModeChanged",
                     "chatId": chatId,
+                    "tabId": slotTabId,
+                    "source": slotSourceRaw,
                     "enabled": false,
                 ])
                 self.dispatchNativeBrowserEvent([
                     "type": "elementPicked",
                     "chatId": chatId,
+                    "tabId": slotTabId,
+                    "source": slotSourceRaw,
                     "element": sanitizedElement,
                     "screenshotBase64": base64,
                 ])
@@ -2829,11 +3204,19 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         }
     }
 
-    private func captureFullBrowserSnapshot(requestId: String, chatId: String) {
-        guard let slot = browserSlots[chatId] else {
+    private func captureFullBrowserSnapshot(
+        requestId: String,
+        chatId: String,
+        tabId: String = "",
+        source: BrowserSlotSource = .foreground
+    ) {
+        let normTab = source == .background ? "" : normalizedTabId(tabId)
+        guard let slot = existingSlot(chatId: chatId, tabId: tabId, source: source) else {
             dispatchNativeBrowserEvent([
                 "type": "snapshot",
                 "chatId": chatId,
+                "tabId": normTab,
+                "source": source.rawValue,
                 "requestId": requestId,
                 "url": "",
                 "title": "",
@@ -2843,6 +3226,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         }
 
         let bwv = slot.webView
+        let slotTabId = slot.tabId
         let currentUrl = bwv.url?.absoluteString ?? ""
         let currentTitle = bwv.title ?? ""
 
@@ -2854,6 +3238,8 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             dispatchNativeBrowserEvent([
                 "type": "snapshot",
                 "chatId": chatId,
+                "tabId": slotTabId,
+                "source": source.rawValue,
                 "requestId": requestId,
                 "url": currentUrl,
                 "title": currentTitle,
@@ -2872,6 +3258,8 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                     self.dispatchNativeBrowserEvent([
                         "type": "snapshot",
                         "chatId": chatId,
+                        "tabId": slotTabId,
+                        "source": source.rawValue,
                         "requestId": requestId,
                         "url": url,
                         "title": title,
@@ -2883,6 +3271,8 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                     self.dispatchNativeBrowserEvent([
                         "type": "snapshot",
                         "chatId": chatId,
+                        "tabId": slotTabId,
+                        "source": source.rawValue,
                         "requestId": requestId,
                         "url": url,
                         "title": title,
@@ -2893,6 +3283,8 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 self.dispatchNativeBrowserEvent([
                     "type": "snapshot",
                     "chatId": chatId,
+                    "tabId": slotTabId,
+                    "source": source.rawValue,
                     "requestId": requestId,
                     "url": url,
                     "title": title,
@@ -2907,6 +3299,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     private func dispatchCommandResult(
         cmdId: String,
         chatId: String,
+        tabId: String = "",
         target: BrowserSlotSource,
         ok: Bool,
         result: Any?,
@@ -2916,6 +3309,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             "type": "commandResult",
             "cmdId": cmdId,
             "chatId": chatId,
+            "tabId": tabId,
             "target": target.rawValue,
             "ok": ok,
             "error": error,
@@ -2992,26 +3386,29 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     private func executeAgentCommand(
         cmdId: String,
         chatId: String,
+        tabId: String = "",
         command: String,
         params: [String: Any],
         target: BrowserSlotSource = .background
     ) {
         guard !cmdId.isEmpty else { return }
         let cmd = command.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let fallbackTabId = target == .foreground ? normalizedTabId(tabId) : ""
         let slotOpt = target == .foreground
-            ? ensureBrowserSlot(chatId: chatId)
+            ? ensureBrowserSlot(chatId: chatId, tabId: fallbackTabId)
             : ensureAutomationSlot(chatId: chatId)
         guard let slot = slotOpt else {
-            dispatchCommandResult(cmdId: cmdId, chatId: chatId, target: target, ok: false, result: nil, error: "原生浏览器容器未就绪")
+            dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: fallbackTabId, target: target, ok: false, result: nil, error: "原生浏览器容器未就绪")
             return
         }
+        let slotTabId = slot.tabId
         let bwv = slot.webView
 
         switch cmd {
         case "navigate":
             let rawUrl = (params["url"] as? String) ?? ""
             guard let url = normalizeBrowserURL(rawUrl, allowAbout: true) else {
-                dispatchCommandResult(cmdId: cmdId, chatId: chatId, target: target, ok: false, result: nil, error: "无效的网址：\(rawUrl)")
+                dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: slotTabId, target: target, ok: false, result: nil, error: "无效的网址：\(rawUrl)")
                 return
             }
             let timeoutMs = max(1000.0, min(60000.0, doubleValue(params["timeoutMs"]) ?? 15000.0))
@@ -3028,6 +3425,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                         self.dispatchCommandResult(
                             cmdId: cmdId,
                             chatId: chatId,
+                            tabId: slotTabId,
                             target: target,
                             ok: true,
                             result: ["url": curUrl, "title": curTitle, "loading": false]
@@ -3036,6 +3434,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                         self.dispatchCommandResult(
                             cmdId: cmdId,
                             chatId: chatId,
+                            tabId: slotTabId,
                             target: target,
                             ok: false,
                             result: ["url": curUrl, "title": curTitle, "loading": false],
@@ -3056,6 +3455,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 dispatchCommandResult(
                     cmdId: cmdId,
                     chatId: chatId,
+                    tabId: slotTabId,
                     target: target,
                     ok: true,
                     result: ["url": bwv.url?.absoluteString ?? "", "title": bwv.title ?? "", "navigated": false]
@@ -3066,6 +3466,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 dispatchCommandResult(
                     cmdId: cmdId,
                     chatId: chatId,
+                    tabId: slotTabId,
                     target: target,
                     ok: true,
                     result: ["url": bwv.url?.absoluteString ?? "", "title": bwv.title ?? "", "navigated": false]
@@ -3079,9 +3480,9 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 let curUrl = slot?.webView.url?.absoluteString ?? ""
                 let curTitle = slot?.webView.title ?? ""
                 if ok {
-                    self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, target: target, ok: true, result: ["url": curUrl, "title": curTitle])
+                    self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: slotTabId, target: target, ok: true, result: ["url": curUrl, "title": curTitle])
                 } else {
-                    self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, target: target, ok: false, result: ["url": curUrl, "title": curTitle], error: errMsg ?? "导航失败")
+                    self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: slotTabId, target: target, ok: false, result: ["url": curUrl, "title": curTitle], error: errMsg ?? "导航失败")
                 }
             }
             if cmd == "reload" {
@@ -3094,7 +3495,12 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
 
         case "screenshot":
             var resized = false
-            if slot.isBackground {
+            let isHiddenBackgroundSlot: Bool = {
+                guard slot.isBackground else { return false }
+                guard let bgWV = bwv as? BackgroundAutomationWebView else { return true }
+                return bwv.isHidden || !bgWV.isInteractiveVisible
+            }()
+            if isHiddenBackgroundSlot {
                 if !bwv.isHidden {
                     bwv.isHidden = true
                 }
@@ -3121,16 +3527,17 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                     let url = targetWV.url?.absoluteString ?? ""
                     let title = targetWV.title ?? ""
                     if let error = error {
-                        self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, target: target, ok: false, result: nil, error: error.localizedDescription)
+                        self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: slotTabId, target: target, ok: false, result: nil, error: error.localizedDescription)
                         return
                     }
                     guard let image = image, let base64 = self.pngBase64(from: image) else {
-                        self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, target: target, ok: false, result: nil, error: "截图编码 PNG 失败")
+                        self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: slotTabId, target: target, ok: false, result: nil, error: "截图编码 PNG 失败")
                         return
                     }
                     self.dispatchCommandResult(
                         cmdId: cmdId,
                         chatId: chatId,
+                        tabId: slotTabId,
                         target: target,
                         ok: true,
                         result: ["dataBase64": base64, "url": url, "title": title]
@@ -3177,25 +3584,26 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                         let ok = self.boolValue(dict["ok"])
                         let errStr = (dict["error"] as? String) ?? ""
                         let resVal = dict["result"]
-                        self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, target: target, ok: ok, result: resVal, error: errStr)
+                        self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: slotTabId, target: target, ok: ok, result: resVal, error: errStr)
                     } else {
-                        self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, target: target, ok: true, result: value)
+                        self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: slotTabId, target: target, ok: true, result: value)
                     }
                 case .failure(let error):
-                    self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, target: target, ok: false, result: nil, error: error.localizedDescription)
+                    self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: slotTabId, target: target, ok: false, result: nil, error: error.localizedDescription)
                 }
             }
 
         default:
-            dispatchCommandResult(cmdId: cmdId, chatId: chatId, target: target, ok: false, result: nil, error: "不支持的浏览器指令：\(command)")
+            dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: slotTabId, target: target, ok: false, result: nil, error: "不支持的浏览器指令：\(command)")
         }
     }
 
     private func executeEvalCommand(cmdId: String, chatId: String, slot: BrowserChatSlot, expression: String) {
         let target = slot.source
+        let slotTabId = slot.tabId
         let trimmed = expression.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            dispatchCommandResult(cmdId: cmdId, chatId: chatId, target: target, ok: false, result: nil, error: "缺少 expression 参数")
+            dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: slotTabId, target: target, ok: false, result: nil, error: "缺少 expression 参数")
             return
         }
 
@@ -3237,9 +3645,9 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 if let dict = value as? [String: Any] {
                     let ok = self.boolValue(dict["ok"])
                     let errStr = (dict["error"] as? String) ?? ""
-                    self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, target: target, ok: ok, result: dict["result"], error: errStr)
+                    self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: slotTabId, target: target, ok: ok, result: dict["result"], error: errStr)
                 } else {
-                    self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, target: target, ok: true, result: ["value": value])
+                    self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: slotTabId, target: target, ok: true, result: ["value": value])
                 }
             case .failure(let error):
                 if canRetryAsStmt, let bwv = slot?.webView {
@@ -3250,20 +3658,20 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                             if let dict = value as? [String: Any] {
                                 let ok = self.boolValue(dict["ok"])
                                 let errStr = (dict["error"] as? String) ?? ""
-                                self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, target: target, ok: ok, result: dict["result"], error: errStr)
+                                self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: slotTabId, target: target, ok: ok, result: dict["result"], error: errStr)
                             } else {
-                                self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, target: target, ok: true, result: ["value": value])
+                                self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: slotTabId, target: target, ok: true, result: ["value": value])
                             }
                         case .failure(let retryErr):
                             let nsErr = retryErr as NSError
                             let detail = (nsErr.userInfo["WKJavaScriptExceptionMessage"] as? String) ?? retryErr.localizedDescription
-                            self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, target: target, ok: false, result: nil, error: detail)
+                            self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: slotTabId, target: target, ok: false, result: nil, error: detail)
                         }
                     }
                 } else {
                     let nsErr = error as NSError
                     let detail = (nsErr.userInfo["WKJavaScriptExceptionMessage"] as? String) ?? error.localizedDescription
-                    self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, target: target, ok: false, result: nil, error: detail)
+                    self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: slotTabId, target: target, ok: false, result: nil, error: detail)
                 }
             }
         }
@@ -3297,8 +3705,9 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         let canGoForward = bwv.canGoForward
         let error = slot.lastError
         let source = slot.source.rawValue
+        let tabId = slot.tabId
 
-        let signature = "\(source)|\(url)|\(title)|\(loading)|\(canGoBack)|\(canGoForward)|\(error)"
+        let signature = "\(source)|\(tabId)|\(url)|\(title)|\(loading)|\(canGoBack)|\(canGoForward)|\(error)"
         if !force && signature == slot.lastEmittedNavSignature {
             return
         }
@@ -3307,6 +3716,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         dispatchNativeBrowserEvent([
             "type": "navState",
             "chatId": slot.chatId,
+            "tabId": tabId,
             "source": source,
             "url": url,
             "title": title,
@@ -6715,8 +7125,14 @@ try {
         slot.lastError = ""
         emitBrowserNavState(for: slot, loadingOverride: false)
         resolveNavWaiters(on: slot, ok: true, error: nil)
-        if !slot.isBackground && slot.inspectModeEnabled {
-            applyInspectModeToBrowser(true, slot: slot)
+        if slot.inspectModeEnabled {
+            if !slot.isBackground {
+                applyInspectModeToBrowser(true, slot: slot)
+            } else if let bgWV = slot.webView as? BackgroundAutomationWebView,
+                      bgWV.isInteractiveVisible,
+                      !bgWV.isHidden {
+                applyInspectModeToBrowser(true, slot: slot)
+            }
         }
     }
 
@@ -6778,6 +7194,7 @@ try {
         dispatchNativeBrowserEvent([
             "type": "telemetry",
             "chatId": slot.chatId,
+            "tabId": slot.tabId,
             "source": BrowserSlotSource.background.rawValue,
             "events": [
                 [
