@@ -1674,17 +1674,109 @@ function normalizeToastMessage(msg) {
   return String(msg);
 }
 
-function showToast(msg, isError = false) {
+function showToast(msg, isError = false, opts = null) {
   if (authRedirecting) return;
   const text = normalizeToastMessage(msg).trim();
   if (!text) return;
   const el = document.getElementById("toast");
   if (!el) return;
-  el.textContent = text;
+
+  // Avoid being occluded by the native child WKWebView overlaid on the right workbench pane
+  let avoidRightPx = "";
+  let avoidMaxWidthPx = "";
+  try {
+    const nb = window.AgentWorkbench?.getNativeBrowserBounds?.();
+    const vw = Number(window.innerWidth || 0);
+    const vh = Number(window.innerHeight || 0);
+    if (nb && nb.width >= 20 && nb.height >= 20 && vw > 0 && vh > 0) {
+      const overlapsCorner = nb.right > vw - 360 && nb.bottom > vh - 120;
+      if (overlapsCorner && nb.left > 180) {
+        const shiftedRight = Math.max(22, Math.ceil(vw - nb.left) + 16);
+        const maxSafeRight = Math.max(22, vw - 260);
+        avoidRightPx = `${Math.min(shiftedRight, maxSafeRight)}px`;
+        const clampedMaxW = Math.min(460, Math.max(180, Math.floor(nb.left - 32)));
+        avoidMaxWidthPx = `${clampedMaxW}px`;
+      }
+    }
+  } catch {}
+  if (el.style) {
+    el.style.right = avoidRightPx;
+  }
+
+  const action = opts && typeof opts === "object" && opts.action && typeof opts.action.onClick === "function"
+    ? opts.action
+    : null;
+
+  if (action && typeof document.createElement === "function" && typeof el.appendChild === "function") {
+    el.textContent = "";
+    if (el.style) {
+      el.style.display = "inline-flex";
+      el.style.alignItems = "center";
+      el.style.gap = "10px";
+      el.style.maxWidth = avoidMaxWidthPx || "min(460px, calc(100vw - 44px))";
+      el.style.overflow = "";
+      el.style.textOverflow = "";
+      el.style.whiteSpace = "";
+    }
+
+    const textSpan = document.createElement("span");
+    textSpan.textContent = text;
+    if (textSpan.style) {
+      textSpan.style.overflow = "hidden";
+      textSpan.style.textOverflow = "ellipsis";
+      textSpan.style.whiteSpace = "nowrap";
+    }
+    el.appendChild(textSpan);
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = String(action.label || "查看").trim() || "查看";
+    if (btn.style) {
+      btn.style.background = "transparent";
+      btn.style.border = "none";
+      btn.style.padding = "0";
+      btn.style.margin = "0";
+      btn.style.color = "inherit";
+      btn.style.font = "inherit";
+      btn.style.fontWeight = "500";
+      btn.style.textDecoration = "underline";
+      btn.style.textUnderlineOffset = "2px";
+      btn.style.opacity = "0.86";
+      btn.style.cursor = "pointer";
+      btn.style.flexShrink = "0";
+    }
+    btn.addEventListener?.("mouseenter", () => { if (btn.style) btn.style.opacity = "1"; });
+    btn.addEventListener?.("mouseleave", () => { if (btn.style) btn.style.opacity = "0.86"; });
+    btn.addEventListener?.("click", (ev) => {
+      ev?.stopPropagation?.();
+      try {
+        action.onClick();
+      } catch {}
+      clearTimeout(toastTimer);
+      el.classList.add("hidden");
+    });
+    el.appendChild(btn);
+  } else {
+    if (el.style) {
+      el.style.display = "";
+      el.style.alignItems = "";
+      el.style.gap = "";
+      el.style.maxWidth = avoidMaxWidthPx;
+      el.style.overflow = avoidMaxWidthPx ? "hidden" : "";
+      el.style.textOverflow = avoidMaxWidthPx ? "ellipsis" : "";
+      el.style.whiteSpace = avoidMaxWidthPx ? "nowrap" : "";
+    }
+    el.textContent = text;
+  }
+
   el.classList.toggle("error", Boolean(isError));
   el.classList.remove("hidden");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.add("hidden"), isError ? 4200 : 2600);
+  const customDuration = opts && typeof opts === "object" && Number.isFinite(Number(opts.duration))
+    ? Math.max(1200, Math.min(12000, Number(opts.duration)))
+    : null;
+  const duration = customDuration ?? (isError ? 4200 : action ? 5000 : 2600);
+  toastTimer = setTimeout(() => el.classList.add("hidden"), duration);
 }
 
 async function api(url, opts = {}) {
@@ -13358,9 +13450,12 @@ function bindT3Composer(
 
     fileInput?.addEventListener("change", async () => {
       if (fileInput.files?.length) {
-        await handleFiles(fileInput.files);
-        fileInput.value = "";
-        input.focus();
+        try {
+          await handleFiles(fileInput.files);
+        } finally {
+          fileInput.value = "";
+          input.focus();
+        }
       }
     });
 
@@ -13514,7 +13609,10 @@ function bindT3Composer(
     t3Popover.querySelector("[data-pop-upload-file]")?.addEventListener("click", (ev) => {
       ev.stopPropagation();
       closeT3Popover();
-      fileInput?.click();
+      if (fileInput) {
+        fileInput.value = "";
+        fileInput.click();
+      }
     });
     t3Popover.querySelector("[data-pop-open-path]")?.addEventListener("click", (ev) => {
       ev.stopPropagation();
@@ -14736,8 +14834,14 @@ async function exportCollabChatReport(chatId, format = "md") {
     document.body.appendChild(a);
     a.click();
     a.remove();
-    setTimeout(() => URL.revokeObjectURL(objUrl), 2000);
-    showToast(`已导出 ${fmt.toUpperCase()} 复盘报告：${filename}`);
+    // Keep blob URL alive long enough for macOS WKDownload to read the payload without racing revokeObjectURL
+    setTimeout(() => URL.revokeObjectURL(objUrl), 60000);
+    const isNativeShell = Boolean(
+      window.__WORKBENCH_NATIVE_DESKTOP__ && window.webkit?.messageHandlers?.nativeDesktop,
+    );
+    if (!isNativeShell) {
+      showToast(`已导出 ${fmt.toUpperCase()} 复盘报告：${filename}`);
+    }
   } catch (err) {
     showToast(`导出复盘报告失败: ${err.message}`, true);
   }
@@ -21951,6 +22055,33 @@ window.__WORKBENCH_ON_NATIVE_DESKTOP_EVENT__ = function handleNativeDesktopEvent
       syncComposerSendStateForDraft(draftKey);
     }
     showToast(`已附加截屏：${att.name || "screenshot.png"}`);
+    return;
+  }
+
+  if (evType === "downloadFinished") {
+    const filename = String(ev.filename || "").trim() || "文件";
+    const filePath = String(ev.path || "").trim();
+    const dirLabel = String(ev.directory || "Downloads").trim() || "Downloads";
+    showToast(
+      `已下载到 ${dirLabel}：${filename}`,
+      false,
+      filePath
+        ? {
+            duration: 5000,
+            action: {
+              label: "在访达中显示",
+              onClick: () => postNativeDesktopMessage({ type: "revealInFinder", path: filePath }),
+            },
+          }
+        : undefined,
+    );
+    return;
+  }
+
+  if (evType === "downloadFailed") {
+    const filename = String(ev.filename || "").trim();
+    const errText = String(ev.error || "未知错误").trim();
+    showToast(filename ? `下载失败（${filename}）：${errText}` : `下载失败：${errText}`, true);
   }
 };
 

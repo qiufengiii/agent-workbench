@@ -63,6 +63,7 @@
     overviewSig: "",
     overviewMenuOpen: false,
     nativeLastBoundsKey: "",
+    nativeVisibleBounds: null,
     nativeCurrentUrlByChat: new Map(), // `${chatId}::${tabId}` (or chatId fallback) -> last navigated url
     pendingSnapshots: new Map(), // requestId -> { resolve, reject, timer }
     pendingNativeCommands: new Map(), // cmdId -> { resolve, reject, timer }
@@ -1315,6 +1316,7 @@
         _nativeBoundsRetryTimer = 0;
       }
       const key = `hidden:${cid}`;
+      wb.nativeVisibleBounds = null;
       if (force || wb.nativeLastBoundsKey !== key) {
         wb.nativeLastBoundsKey = key;
         const hideTabId = activeTabId || cs?.activeBrowserTabId || "";
@@ -1336,6 +1338,7 @@
         _nativeBoundsRetryTimer = 0;
       }
       const key = `hidden:${cid}`;
+      wb.nativeVisibleBounds = null;
       if (force || wb.nativeLastBoundsKey !== key) {
         wb.nativeLastBoundsKey = key;
         postNative(
@@ -1349,6 +1352,7 @@
     const r = viewport.getBoundingClientRect();
     if (r.width < 20 || r.height < 20) {
       const key = `hidden:${cid}`;
+      wb.nativeVisibleBounds = null;
       if (force || wb.nativeLastBoundsKey !== key) {
         wb.nativeLastBoundsKey = key;
         postNative(
@@ -1393,6 +1397,14 @@
       displaySlot,
     };
     const key = `${cid}:${activeTabId}:${displaySlot}:${payload.x}:${payload.y}:${payload.width}:${payload.height}:1`;
+    wb.nativeVisibleBounds = {
+      left: payload.x,
+      top: payload.y,
+      width: payload.width,
+      height: payload.height,
+      right: payload.x + payload.width,
+      bottom: payload.y + payload.height,
+    };
     if (force || wb.nativeLastBoundsKey !== key) {
       wb.nativeLastBoundsKey = key;
       postNative(payload, cid);
@@ -1401,6 +1413,7 @@
 
   function hideNativeBrowserImmediately(chatId = "", { force = false } = {}) {
     cancelPendingNativeBoundsSync();
+    wb.nativeVisibleBounds = null;
     if (!isNativeBrowser()) {
       for (const entry of wb.bgIframes.values()) {
         hideWebBgIframeOffscreen(entry);
@@ -9563,6 +9576,7 @@
     syncBackgroundToForeground,
     syncNativeBrowserBounds,
     hideNativeBrowserImmediately,
+    getNativeBrowserBounds: () => (wb.nativeVisibleBounds ? { ...wb.nativeVisibleBounds } : null),
     _review: {
       formatReviewCommentsForChat,
       formatPlanAnnotationsForChat,
