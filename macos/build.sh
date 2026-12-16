@@ -126,6 +126,12 @@ DEFAULT_CODESIGN_IDENTITY="AgentWorkbench Local CodeSign"
 CODESIGN_IDENTITY_ENV="${WORKBENCH_CODESIGN_IDENTITY:-}"
 CODESIGN_KEYCHAIN="${WORKBENCH_CODESIGN_KEYCHAIN:-}"
 
+# Auto-unlock dedicated local codesign keychain (if provisioned) so builds stay silent after macOS reboot
+DEDICATED_CODESIGN_KEYCHAIN="$HOME/Library/Keychains/agent-workbench-codesign.keychain-db"
+if [[ -z "$CODESIGN_KEYCHAIN" && "$CODESIGN_IDENTITY_ENV" != "-" && -f "$DEDICATED_CODESIGN_KEYCHAIN" ]]; then
+  security unlock-keychain -p "" "$DEDICATED_CODESIGN_KEYCHAIN" >/dev/null 2>&1 || true
+fi
+
 RESOLVED_SIGN_STATUS="missing"
 RESOLVED_SIGN_HASH=""
 RESOLVED_SIGN_CN=""
