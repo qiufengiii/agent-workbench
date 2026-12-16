@@ -989,6 +989,19 @@ html.dark .wb-tab.active {
   min-width: 0;
 }
 
+.wb-tab-bg-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  opacity: 0.72;
+  flex-shrink: 0;
+}
+html.dark .wb-tab-bg-dot {
+  background: rgba(255, 255, 255, 0.58);
+  opacity: 0.85;
+}
+
 .wb-tab-close {
   width: 16px;
   height: 16px;

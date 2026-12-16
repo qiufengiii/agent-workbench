@@ -5,29 +5,45 @@ import { fileURLToPath } from "node:url";
 
 const DEFAULT_BRIDGE_URL = "http://127.0.0.1:18765";
 
-const BOOLEAN_FLAGS = new Set(["live", "clear", "no-clear", "enter", "failed", "help", "h"]);
+const BOOLEAN_FLAGS = new Set([
+  "live",
+  "clear",
+  "no-clear",
+  "enter",
+  "failed",
+  "new-tab",
+  "same-tab",
+  "reuse-tab",
+  "help",
+  "h",
+]);
 
 const USAGE_TEXT = [
-  "Usage: node src/browser-ctl.mjs [--bridge <url>] [--chat <chatId>] [--target background|foreground] <command> [options]",
+  "Usage: node src/browser-ctl.mjs [--bridge <url>] [--chat <chatId>] [--target background|foreground] [--tab <tabId>] <command> [options]",
   "",
   "Global Options:",
   "  --target background|foreground  Execution slot (default: background; non-intrusive)",
+  "  --tab <tabId>                   Target specific tab (e.g. bg-1, bg-2; default: active tab)",
   "",
   "Commands:",
-  "  state [--live] [--target background|foreground]",
-  "  navigate <url> [--url <url>] [--wait <ms>] [--timeout <ms>] [--target background|foreground]",
-  "  reload | back | forward [--target background|foreground]",
+  "  tabs",
+  "  new-tab [url] [--url <url>] [--wait <ms>] [--timeout <ms>]",
+  "  switch-tab <tabId>",
+  "  close-tab [tabId]",
+  "  state [--live] [--target background|foreground] [--tab <tabId>]",
+  "  navigate <url> [--url <url>] [--new-tab|--same-tab] [--tab <tabId>] [--wait <ms>] [--timeout <ms>] [--target background|foreground]",
+  "  reload | back | forward [--target background|foreground] [--tab <tabId>]",
   "  console [--level all|error|warn|log|info|debug] [--source all|foreground|background] [--q <str>] [--limit <n>] [--since <ts>] [--clear]",
   "  network [--failed] [--kind all|fetch|xhr|resource|api] [--source all|foreground|background] [--filter <str>] [--status <code|4xx|5xx|err>] [--limit <n>] [--since <ts>] [--clear]",
-  "  click (--selector <css> | --text <str> | --x <n> --y <n>) [--target background|foreground]",
-  "  type|fill --selector <css> --text <str> [--clear|--no-clear] [--enter] [--target background|foreground]",
-  "  select --selector <css> --value <val> [--target background|foreground]",
-  "  scroll [--selector <css>] [--x <n>] [--y <n>] [--delta-y <n>] [--target background|foreground]",
-  "  press <key> [--selector <css>] [--target background|foreground]",
-  "  wait (--selector <css> | --text <str>) [--timeout <ms>] [--target background|foreground]",
-  "  dom [--selector <css>] [--mode interactive|text|html] [--max-chars <n>] [--target background|foreground]",
-  "  eval <jsExpression> [--target background|foreground]",
-  "  screenshot [--title <str>] [--linked-test <id>] [--target background|foreground]",
+  "  click (--selector <css> | --text <str> | --x <n> --y <n>) [--target background|foreground] [--tab <tabId>]",
+  "  type|fill --selector <css> --text <str> [--clear|--no-clear] [--enter] [--target background|foreground] [--tab <tabId>]",
+  "  select --selector <css> --value <val> [--target background|foreground] [--tab <tabId>]",
+  "  scroll [--selector <css>] [--x <n>] [--y <n>] [--delta-y <n>] [--target background|foreground] [--tab <tabId>]",
+  "  press <key> [--selector <css>] [--target background|foreground] [--tab <tabId>]",
+  "  wait (--selector <css> | --text <str>) [--timeout <ms>] [--target background|foreground] [--tab <tabId>]",
+  "  dom [--selector <css>] [--mode interactive|text|html] [--max-chars <n>] [--target background|foreground] [--tab <tabId>]",
+  "  eval <jsExpression> [--target background|foreground] [--tab <tabId>]",
+  "  screenshot [--title <str>] [--linked-test <id>] [--target background|foreground] [--tab <tabId>]",
 ].join("\n");
 
 function makeCliError(message, statusCode = 0) {
@@ -116,14 +132,94 @@ export function parseBrowserCtlArgs(argv = [], env = process.env) {
     }
     target = t;
   }
-  const withTarget = (body) => (target ? { ...body, target } : body);
+  const tabId = String(flags.tab || "").trim();
+  const withTarget = (body) => ({
+    ...body,
+    ...(target ? { target } : {}),
+    ...(tabId ? { tabId } : {}),
+  });
 
   const base = `${bridgeUrl}/api/chats/${encodeURIComponent(chatId)}/browser`;
+
+  if (command === "tabs") {
+    return {
+      command,
+      bridgeUrl,
+      chatId,
+      method: "GET",
+      url: `${base}/tabs`,
+      body: null,
+    };
+  }
+
+  if (command === "new-tab" || command === "new_tab") {
+    const targetUrl = String(flags.url || rest[0] || "").trim();
+    const params = {};
+    if (targetUrl) params.url = targetUrl;
+    let reqTimeoutMs;
+    if (flags.wait !== undefined && flags.wait !== "") {
+      params.waitMs = parseFiniteNumber(flags.wait, "wait");
+    }
+    if (flags.timeout !== undefined && flags.timeout !== "") {
+      params.timeoutMs = parseFiniteNumber(flags.timeout, "timeout");
+      reqTimeoutMs = params.timeoutMs + (params.waitMs || 0) + 5000;
+    }
+    return {
+      command: "new-tab",
+      bridgeUrl,
+      chatId,
+      method: "POST",
+      url: `${base}/command`,
+      body: withTarget({
+        action: "new_tab",
+        params,
+        ...(reqTimeoutMs ? { timeoutMs: reqTimeoutMs } : {}),
+      }),
+    };
+  }
+
+  if (command === "switch-tab" || command === "switch_tab") {
+    const switchId = String(flags.tab || rest[0] || "").trim();
+    if (!switchId) {
+      throw makeCliError("switch-tab requires a tabId: switch-tab <tabId>");
+    }
+    return {
+      command: "switch-tab",
+      bridgeUrl,
+      chatId,
+      method: "POST",
+      url: `${base}/command`,
+      body: {
+        action: "switch_tab",
+        params: { tabId: switchId },
+        tabId: switchId,
+        ...(target ? { target } : {}),
+      },
+    };
+  }
+
+  if (command === "close-tab" || command === "close_tab") {
+    const closeId = String(flags.tab || rest[0] || "").trim();
+    return {
+      command: "close-tab",
+      bridgeUrl,
+      chatId,
+      method: "POST",
+      url: `${base}/command`,
+      body: {
+        action: "close_tab",
+        params: closeId ? { tabId: closeId } : {},
+        ...(closeId ? { tabId: closeId } : {}),
+        ...(target ? { target } : {}),
+      },
+    };
+  }
 
   if (command === "state") {
     const qs = new URLSearchParams();
     if (flags.live) qs.set("live", "1");
     if (target) qs.set("target", target);
+    if (tabId) qs.set("tabId", tabId);
     const queryStr = qs.toString();
     return {
       command,
@@ -139,6 +235,11 @@ export function parseBrowserCtlArgs(argv = [], env = process.env) {
     const targetUrl = String(flags.url || rest[0] || "").trim();
     if (!targetUrl) {
       throw makeCliError("navigate requires a URL: navigate <url> or --url <url>");
+    }
+    const wantsNewTab = Boolean(flags["new-tab"]);
+    const wantsSameTab = Boolean(flags["same-tab"] || flags["reuse-tab"]);
+    if (wantsNewTab && wantsSameTab) {
+      throw makeCliError("navigate cannot combine --new-tab with --same-tab");
     }
     const params = { url: targetUrl };
     let reqTimeoutMs;
@@ -158,6 +259,8 @@ export function parseBrowserCtlArgs(argv = [], env = process.env) {
       body: withTarget({
         action: "navigate",
         params,
+        ...(wantsNewTab ? { newTab: true } : {}),
+        ...(wantsSameTab ? { sameTab: true } : {}),
         ...(reqTimeoutMs ? { timeoutMs: reqTimeoutMs } : {}),
       }),
     };

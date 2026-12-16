@@ -8,7 +8,7 @@ import vm from "node:vm";
 import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-import { BrowserBridge, isNetworkEntryFailed, redactSensitiveText } from "../src/browser-bridge.mjs";
+import { BrowserBridge, MAX_BACKGROUND_TABS, isNetworkEntryFailed, normalizeComparableUrl, redactSensitiveText } from "../src/browser-bridge.mjs";
 import { parseBrowserCtlArgs, runBrowserCtl } from "../src/browser-ctl.mjs";
 import { createAdminServer } from "../src/admin-server.mjs";
 
@@ -2917,7 +2917,7 @@ test("macos/main.swift background automation script, Swift focus/dialog/scheme/t
 
   assert.match(
     swiftSrc,
-    /private func ensureAutomationSlot\(chatId: String\)[\s\S]*?BackgroundAutomationWebView\([\s\S]*?bwv\.isInteractiveVisible = false[\s\S]*?bwv\.isHidden = true[\s\S]*?positioned:\s*\.below,\s*relativeTo:\s*mainWV/,
+    /private func ensureAutomationSlot\([\s\S]*?chatId: String[\s\S]*?BackgroundAutomationWebView\([\s\S]*?bwv\.isInteractiveVisible = false[\s\S]*?bwv\.isHidden = true[\s\S]*?positioned:\s*\.below,\s*relativeTo:\s*mainWV/,
   );
   assert.match(
     swiftSrc,
@@ -2942,14 +2942,18 @@ test("macos/main.swift background automation script, Swift focus/dialog/scheme/t
     /private func resolvedCommandTarget\([\s\S]*?return chosen == BrowserSlotSource\.foreground\.rawValue \? \.foreground : \.background/,
   );
 
-  // closeBrowserTab tears down a single foreground tab slot; closeChat tears down all foreground browser slots + automationSlot
+  // closeBrowserTab tears down a single foreground tab slot; closeBackgroundTab tears down a single bg tab; closeChat tears down all slots
   assert.match(
     swiftSrc,
     /case "closeBrowserTab":[\s\S]*?teardownBrowserSlot\(chatId: chatId,\s*tabId: tabId\)/,
   );
   assert.match(
     swiftSrc,
-    /case "closeChat":[\s\S]*?teardownAllBrowserSlots\(forChatId: chatId\)[\s\S]*?teardownAutomationSlot\(chatId: chatId\)/,
+    /case "closeBackgroundTab":[\s\S]*?teardownAutomationSlot\(chatId:[\s\S]*?tabId:/,
+  );
+  assert.match(
+    swiftSrc,
+    /case "closeChat":[\s\S]*?teardownAllBrowserSlots\(forChatId: chatId\)[\s\S]*?teardownAllAutomationSlots\(forChatId: chatId\)/,
   );
 
   // WKUIDelegate silent background alert / confirm / prompt BEFORE NSAlert.runModal(), emitting [background-dialog] telemetry
@@ -2970,7 +2974,7 @@ test("macos/main.swift background automation script, Swift focus/dialog/scheme/t
   // createWebViewWith & decidePolicyFor block background custom schemes without NSWorkspace.shared.open
   assert.match(
     swiftSrc,
-    /createWebViewWith[\s\S]*?else if isBackground\s*\{[\s\S]*?blocked background custom scheme in createWebViewWith[\s\S]*?\}\s*else\s*\{[\s\S]*?NSWorkspace\.shared\.open\(url\)/,
+    /createWebViewWith[\s\S]*?if isBackground\s*\{[\s\S]*?blocked background custom scheme in createWebViewWith[\s\S]*?return nil[\s\S]*?nextNativeBackgroundTabId\(prefix:\s*"bg-pop"[\s\S]*?NSWorkspace\.shared\.open\(url\)/,
   );
   assert.match(
     swiftSrc,
@@ -4600,4 +4604,1821 @@ test("QA P1 regressions: Web onBrowserPaneRevealed mounts missing foreground ifr
     .slice(webApiLenBeforeLoad)
     .filter((c) => c.url.endsWith("/browser/telemetry") && c.body?.navState?.url === "https://slow-doomed.example/");
   assert.equal(webGhostTel.length, 0, "Web closed tab late iframe load must NOT send dirty navState telemetry");
+});
+
+test("BrowserBridge native direct channel: prioritizes native SSE without double-dispatching to web SSE, works with 0 web clients, emits activity lifecycle, and falls back when offline", async () => {
+  let webClients = 2;
+  let nativeClients = 1;
+  const webEvents = [];
+  const nativeEvents = [];
+
+  const bridge = new BrowserBridge({
+    getClientCount: () => webClients,
+    broadcastSse: (event, payload) => webEvents.push({ event, payload }),
+    getNativeClientCount: () => nativeClients,
+    broadcastNativeSse: (event, payload) => nativeEvents.push({ event, payload }),
+    defaultTimeoutMs: 120,
+    logger: { log() {}, warn() {}, error() {} },
+  });
+
+  // 1. Native + Web both online -> dispatch ONLY to native SSE, emit browser_native_activity(start/end) to web SSE
+  const p1 = bridge.dispatchCommand("chat_nat", {
+    action: "navigate",
+    target: "background",
+    tabId: "tab_bg_1",
+    params: { url: "https://lockscreen.example/app" },
+  });
+  assert.equal(bridge.getPendingCommandCount(), 1);
+  assert.equal(nativeEvents.length, 1);
+  assert.equal(nativeEvents[0].event, "browser_cmd");
+  assert.equal(nativeEvents[0].payload.chatId, "chat_nat");
+  assert.equal(nativeEvents[0].payload.action, "navigate");
+  assert.equal(nativeEvents[0].payload.target, "background");
+  assert.equal(nativeEvents[0].payload.tabId, "tab_bg_1");
+  assert.deepEqual(nativeEvents[0].payload.params, { url: "https://lockscreen.example/app" });
+
+  assert.equal(
+    webEvents.filter((e) => e.event === "browser_cmd").length,
+    0,
+    "Must NEVER broadcast browser_cmd to web SSE when native direct channel is online",
+  );
+  assert.equal(webEvents.length, 1);
+  assert.equal(webEvents[0].event, "browser_native_activity");
+  assert.equal(webEvents[0].payload.phase, "start");
+  assert.equal(webEvents[0].payload.cmdId, nativeEvents[0].payload.cmdId);
+  assert.equal(webEvents[0].payload.chatId, "chat_nat");
+  assert.equal(webEvents[0].payload.action, "navigate");
+  assert.equal(webEvents[0].payload.target, "background");
+  assert.equal(webEvents[0].payload.tabId, "tab_bg_1");
+  assert.equal(webEvents[0].payload.url, "https://lockscreen.example/app");
+  assert.equal(webEvents[0].payload.activeBackgroundTabId, "tab_bg_1");
+  assert.equal(Array.isArray(webEvents[0].payload.backgroundTabs), true);
+  assert.equal(webEvents[0].payload.backgroundTabs[0].tabId, "tab_bg_1");
+
+  assert.equal(
+    bridge.resolveCommandResult(nativeEvents[0].payload.cmdId, {
+      ok: true,
+      target: "background",
+      tabId: "tab_bg_1",
+      result: { url: "https://lockscreen.example/app/home", title: "Lock Home", loading: false },
+    }),
+    true,
+  );
+  assert.deepEqual(await p1, { url: "https://lockscreen.example/app/home", title: "Lock Home", loading: false });
+  assert.equal(bridge.getPendingCommandCount(), 0);
+  assert.equal(webEvents.length, 2);
+  assert.equal(webEvents[1].event, "browser_native_activity");
+  assert.equal(webEvents[1].payload.phase, "end");
+  assert.equal(webEvents[1].payload.cmdId, nativeEvents[0].payload.cmdId);
+  assert.equal(webEvents[1].payload.chatId, "chat_nat");
+  assert.equal(webEvents[1].payload.action, "navigate");
+  assert.equal(webEvents[1].payload.target, "background");
+  assert.equal(webEvents[1].payload.tabId, "tab_bg_1");
+  assert.equal(webEvents[1].payload.ok, true);
+  assert.equal(webEvents[1].payload.error, "");
+  assert.equal(webEvents[1].payload.url, "https://lockscreen.example/app/home");
+  assert.equal(webEvents[1].payload.title, "Lock Home");
+  assert.equal(webEvents[1].payload.loading, false);
+  assert.equal(webEvents[1].payload.activeBackgroundTabId, "tab_bg_1");
+  assert.equal(webEvents[1].payload.backgroundTabs[0].title, "Lock Home");
+
+  // 2. Web SSE = 0 (main window closed / screen locked), Native SSE = 1 -> command still dispatches & resolves cleanly
+  webClients = 0;
+  nativeClients = 1;
+  const p2 = bridge.dispatchCommand("chat_nat", {
+    action: "click",
+    params: { selector: "#run" },
+  });
+  assert.equal(nativeEvents.length, 2);
+  const cmdId2 = nativeEvents[1].payload.cmdId;
+  assert.equal(bridge.resolveCommandResult(cmdId2, { ok: true, result: { clicked: true } }), true);
+  assert.deepEqual(await p2, { clicked: true });
+
+  // 2b. Native error & timeout both broadcast browser_native_activity(phase: "end", ok: false)
+  webClients = 1;
+  const webLenBeforeErr = webEvents.length;
+  const pErr = bridge.dispatchCommand("chat_nat", { action: "click", params: { selector: "#missing" } });
+  const cmdIdErr = nativeEvents[nativeEvents.length - 1].payload.cmdId;
+  bridge.resolveCommandResult(cmdIdErr, { ok: false, error: "Element missing" });
+  await assert.rejects(() => pErr, /Element missing/);
+  const errEnd = webEvents.slice(webLenBeforeErr).find((e) => e.event === "browser_native_activity" && e.payload.phase === "end");
+  assert.ok(errEnd);
+  assert.equal(errEnd.payload.ok, false);
+  assert.equal(errEnd.payload.error, "Element missing");
+  assert.equal(errEnd.payload.loading, false);
+
+  const webLenBeforeTo = webEvents.length;
+  const pTo = bridge.dispatchCommand("chat_nat", { action: "wait_for", params: { text: "never" }, timeoutMs: 100 });
+  await assert.rejects(() => pTo, (err) => err.statusCode === 504);
+  const toEnd = webEvents.slice(webLenBeforeTo).find((e) => e.event === "browser_native_activity" && e.payload.phase === "end");
+  assert.ok(toEnd);
+  assert.equal(toEnd.payload.ok, false);
+  assert.match(toEnd.payload.error, /timed out/i);
+  assert.equal(bridge.getPendingCommandCount(), 0);
+
+  // 3. Native SSE = 0, Web SSE = 1 -> automatic fallback to ordinary web SSE browser_cmd
+  nativeClients = 0;
+  webClients = 1;
+  const nativeLenBeforeFallback = nativeEvents.length;
+  const webLenBeforeFallback = webEvents.length;
+  const pFallback = bridge.dispatchCommand("chat_nat", { action: "dom", params: { mode: "interactive" } });
+  assert.equal(nativeEvents.length, nativeLenBeforeFallback, "Offline native channel must receive no commands");
+  const webSlice = webEvents.slice(webLenBeforeFallback);
+  assert.equal(webSlice.length, 1);
+  assert.equal(webSlice[0].event, "browser_cmd");
+  assert.equal(webSlice[0].payload.action, "dom");
+  bridge.resolveCommandResult(webSlice[0].payload.cmdId, { ok: true, result: { count: 4 } });
+  assert.deepEqual(await pFallback, { count: 4 });
+  assert.equal(
+    webEvents.slice(webLenBeforeFallback).filter((e) => e.event === "browser_native_activity").length,
+    0,
+    "Fallback web path must not emit browser_native_activity",
+  );
+
+  // 4. Both offline -> 503
+  webClients = 0;
+  nativeClients = 0;
+  await assert.rejects(
+    () => bridge.dispatchCommand("chat_nat", { action: "state" }),
+    (err) => err.statusCode === 503,
+  );
+});
+
+test("Admin Server E2E: /api/native-browser/events auth & routing, screenshot resource persistence, telemetry & /api/status workbenchActivity", async () => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-native-sse-e2e-"));
+  const appDir = path.join(rootDir, "app");
+  fs.mkdirSync(appDir, { recursive: true });
+
+  const admin = createAdminServer({
+    rootDir,
+    configPath: path.join(rootDir, "config.json"),
+    port: 0,
+    autoStartBridge: false,
+    takeOverStandalone: false,
+    portlessEnabled: false,
+    initialConfig: { allowAllSessions: true, agent: { cwd: appDir } },
+  });
+
+  const { host, port } = await admin.start();
+  const base = `http://${host}:${port}`;
+
+  const openSseStream = (pathname, headers = {}) =>
+    new Promise((resolve, reject) => {
+      const events = [];
+      const req = http.get(`${base}${pathname}`, { headers }, (res) => {
+        if (res.statusCode !== 200) {
+          let raw = "";
+          res.on("data", (c) => {
+            raw += c.toString("utf8");
+          });
+          res.on("end", () => resolve({ statusCode: res.statusCode, headers: res.headers, body: raw, req, res, events }));
+          return;
+        }
+        let buf = "";
+        res.on("data", (chunk) => {
+          buf += chunk.toString("utf8");
+          let sep;
+          while ((sep = buf.indexOf("\n\n")) !== -1) {
+            const rawBlock = buf.slice(0, sep);
+            buf = buf.slice(sep + 2);
+            let eventName = "message";
+            const dataLines = [];
+            for (const line of rawBlock.split("\n")) {
+              if (line.startsWith("event:")) eventName = line.slice(6).trim();
+              else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+            }
+            if (dataLines.length) {
+              try {
+                events.push({ event: eventName, data: JSON.parse(dataLines.join("\n")) });
+              } catch {}
+            }
+          }
+        });
+        resolve({ statusCode: res.statusCode, headers: res.headers, req, res, events });
+      });
+      req.on("error", reject);
+    });
+
+  let nativeStream = null;
+  let webStream = null;
+  try {
+    // 1. Spoofed non-loopback proxy header without auth must be rejected with 403
+    const rejected = await openSseStream("/api/native-browser/events", { "x-forwarded-for": "203.0.113.10" });
+    assert.equal(rejected.statusCode, 403);
+
+    // 2. Create chat for command/telemetry E2E
+    const createRes = await (
+      await fetch(`${base}/api/chats`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: "Native SSE Lockscreen E2E", defaultCwd: appDir }),
+      })
+    ).json();
+    assert.equal(createRes.ok, true);
+    const chatId = createRes.chat.id;
+
+    // 3. Connect ONLY native SSE (0 web SSE clients) -> receives ready event + standard SSE headers
+    nativeStream = await openSseStream("/api/native-browser/events");
+    assert.equal(nativeStream.statusCode, 200);
+    assert.match(String(nativeStream.headers["content-type"] || ""), /text\/event-stream/i);
+    assert.match(String(nativeStream.headers["cache-control"] || ""), /no-cache/i);
+    await waitForCondition(() => nativeStream.events.some((e) => e.event === "ready" && e.data?.ok === true));
+
+    // 4. Dispatch navigate with 0 web clients -> works over native SSE, and /api/status exposes workbenchActivity
+    const navCmdP = fetch(`${base}/api/chats/${chatId}/browser/command`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        action: "navigate",
+        target: "background",
+        tabId: "tab_lock_1",
+        params: { url: "https://locked.example/dashboard" },
+      }),
+    }).then((r) => r.json());
+
+    await waitForCondition(() => nativeStream.events.some((e) => e.event === "browser_cmd" && e.data?.action === "navigate"));
+    const navCmdEvt = nativeStream.events.find((e) => e.event === "browser_cmd" && e.data?.action === "navigate");
+    assert.equal(navCmdEvt.data.tabId, "tab_lock_1");
+
+    const statusWhilePending = await (await fetch(`${base}/api/status`)).json();
+    assert.equal(statusWhilePending.ok, true);
+    assert.equal(typeof statusWhilePending.status.workbenchActivity.activeAgentRuns, "number");
+    assert.equal(statusWhilePending.status.workbenchActivity.pendingBrowserCommands, 1);
+    assert.equal(statusWhilePending.status.workbenchActivity.nativeBrowserClients, 1);
+
+    const ackRes = await (
+      await fetch(`${base}/api/chats/${chatId}/browser/command-result`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          cmdId: navCmdEvt.data.cmdId,
+          ok: true,
+          target: "background",
+          tabId: "tab_lock_1",
+          result: { url: "https://locked.example/dashboard", title: "Dashboard", loading: false },
+        }),
+      })
+    ).json();
+    assert.equal(ackRes.ok, true);
+    assert.equal(ackRes.matched, true);
+    const navRes = await navCmdP;
+    assert.equal(navRes.ok, true);
+    assert.equal(navRes.result.title, "Dashboard");
+
+    const statusAfterResolve = await (await fetch(`${base}/api/status`)).json();
+    assert.equal(statusAfterResolve.status.workbenchActivity.pendingBrowserCommands, 0);
+
+    // 5. Screenshot via native direct channel still persists dataBase64 as PNG resource
+    const tinyPngBase64 =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+    const shotP = fetch(`${base}/api/chats/${chatId}/browser/command`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        action: "screenshot",
+        params: { title: "Locked Screen Shot" },
+      }),
+    }).then((r) => r.json());
+    await waitForCondition(() => nativeStream.events.some((e) => e.event === "browser_cmd" && e.data?.action === "screenshot"));
+    const shotEvt = nativeStream.events.find((e) => e.event === "browser_cmd" && e.data?.action === "screenshot");
+    await fetch(`${base}/api/chats/${chatId}/browser/command-result`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        cmdId: shotEvt.data.cmdId,
+        ok: true,
+        target: "background",
+        result: { dataBase64: tinyPngBase64, url: "https://locked.example/dashboard", title: "Dashboard" },
+      }),
+    });
+    const shotRes = await shotP;
+    assert.equal(shotRes.ok, true);
+    assert.ok(shotRes.result.resourceId);
+    assert.ok(shotRes.result.path && fs.existsSync(shotRes.result.path));
+    assert.equal(shotRes.result.pageUrl, "https://locked.example/dashboard");
+
+    // 6. Direct Swift telemetry POST with { source, tabId, events, navState } ingests cleanly
+    const telRes = await (
+      await fetch(`${base}/api/chats/${chatId}/browser/telemetry`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          source: "background",
+          tabId: "tab_lock_1",
+          navState: { url: "https://locked.example/dashboard", title: "Dashboard", loading: false },
+          events: [{ category: "console", level: "error", text: "Direct native console error", ts: Date.now() }],
+        }),
+      })
+    ).json();
+    assert.equal(telRes.ok, true);
+    assert.equal(telRes.summary.errorCount, 1);
+
+    // 7. Connect ordinary web /api/events alongside native SSE:
+    //    command goes ONLY to native SSE, web SSE gets browser_native_activity(start & end) and ZERO browser_cmd
+    webStream = await openSseStream("/api/events");
+    assert.equal(webStream.statusCode, 200);
+    await waitForCondition(() => webStream.events.some((e) => e.event === "status"));
+
+    const clickP = fetch(`${base}/api/chats/${chatId}/browser/command`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "click", target: "background", params: { selector: "#save" } }),
+    }).then((r) => r.json());
+    await waitForCondition(() => nativeStream.events.some((e) => e.event === "browser_cmd" && e.data?.action === "click"));
+    const clickEvt = nativeStream.events.find((e) => e.event === "browser_cmd" && e.data?.action === "click");
+    await waitForCondition(() =>
+      webStream.events.some((e) => e.event === "browser_native_activity" && e.data?.cmdId === clickEvt.data.cmdId && e.data?.phase === "start"),
+    );
+    assert.equal(
+      webStream.events.filter((e) => e.event === "browser_cmd").length,
+      0,
+      "Ordinary web SSE must NOT receive browser_cmd while native SSE is connected",
+    );
+
+    await fetch(`${base}/api/chats/${chatId}/browser/command-result`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        cmdId: clickEvt.data.cmdId,
+        ok: true,
+        target: "background",
+        result: { clicked: true, url: "https://locked.example/saved", title: "Saved" },
+      }),
+    });
+    assert.equal((await clickP).ok, true);
+    await waitForCondition(() =>
+      webStream.events.some((e) => e.event === "browser_native_activity" && e.data?.cmdId === clickEvt.data.cmdId && e.data?.phase === "end"),
+    );
+
+    // 8. Disconnect native SSE -> server cleans up nativeBrowserClients and automatically falls back to web SSE
+    nativeStream.req.destroy();
+    nativeStream = null;
+    await waitForCondition(async () => {
+      const s = await (await fetch(`${base}/api/status`)).json();
+      return s.status.workbenchActivity.nativeBrowserClients === 0;
+    });
+
+    const fallbackP = fetch(`${base}/api/chats/${chatId}/browser/command`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "state" }),
+    }).then((r) => r.json());
+    await waitForCondition(() => webStream.events.some((e) => e.event === "browser_cmd" && e.data?.action === "state"));
+    const fbEvt = webStream.events.find((e) => e.event === "browser_cmd" && e.data?.action === "state");
+    await fetch(`${base}/api/chats/${chatId}/browser/command-result`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cmdId: fbEvt.data.cmdId, ok: true, result: { fallback: true } }),
+    });
+    assert.deepEqual((await fallbackP).result, { fallback: true });
+  } finally {
+    nativeStream?.req?.destroy?.();
+    webStream?.req?.destroy?.();
+    await admin.stop();
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test("Frontend app.js & workbench.js: browser_native_activity zero-intrusion UI sync and deliveredToServer telemetry/navState dedup", async () => {
+  // 1. Verify src/ui/app.js wires browser_native_activity SSE listener to AgentWorkbench.onNativeBrowserActivityEvent
+  const appJsSrc = fs.readFileSync(path.resolve(__dirname, "..", "src", "ui", "app.js"), "utf8");
+  assert.match(
+    appJsSrc,
+    /addEventListener\(\s*["']browser_native_activity["'][\s\S]*?onNativeBrowserActivityEvent/,
+    "src/ui/app.js must forward browser_native_activity SSE events to AgentWorkbench.onNativeBrowserActivityEvent",
+  );
+
+  const h = createMultiTabWorkbenchHarness({
+    native: true,
+    activeChatId: "chat_nat_ui",
+    chats: [
+      {
+        id: "chat_nat_ui",
+        title: "Native Activity UI Chat",
+        resources: [],
+        previewServers: [],
+        members: [],
+      },
+    ],
+  });
+
+  const cs = h.wb._automation.getOrCreateChatState("chat_nat_ui");
+  const shared = cs.browserShared;
+
+  // 2. Workbench collapsed: background browser_native_activity updates shared state WITHOUT expanding workbench
+  assert.equal(h.wb.isOpen("chat_nat_ui"), false);
+  h.wb.onNativeBrowserActivityEvent({
+    phase: "start",
+    cmdId: "nat_bg_1",
+    chatId: "chat_nat_ui",
+    action: "navigate",
+    target: "background",
+    tabId: "",
+    url: "https://nat-sync.example/step1",
+  });
+  assert.equal(h.wb.isOpen("chat_nat_ui"), false, "Background native activity must NEVER open collapsed workbench");
+  assert.equal(shared.bgBusy, true);
+  assert.equal(shared.bgBusyCount, 1);
+  assert.match(shared.bgActionLabel, /nat-sync\.example\/step1/);
+  assert.equal(shared.bgUrl, "https://nat-sync.example/step1");
+  assert.equal(shared.bgLoading, true);
+
+  // Duplicate start with same cmdId must NOT double-increment bgBusyCount
+  h.wb.onNativeBrowserActivityEvent({
+    phase: "start",
+    cmdId: "nat_bg_1",
+    chatId: "chat_nat_ui",
+    action: "navigate",
+    target: "background",
+    tabId: "",
+    url: "https://nat-sync.example/step1",
+  });
+  assert.equal(shared.bgBusyCount, 1);
+
+  h.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "nat_bg_1",
+    chatId: "chat_nat_ui",
+    action: "navigate",
+    target: "background",
+    tabId: "",
+    ok: true,
+    error: "",
+    url: "https://nat-sync.example/step1-done",
+    title: "Step 1 Done",
+    loading: false,
+  });
+  assert.equal(h.wb.isOpen("chat_nat_ui"), false);
+  assert.equal(shared.bgBusy, false);
+  assert.equal(shared.bgBusyCount, 0);
+  assert.equal(shared.bgActionLabel, "");
+  assert.equal(shared.bgUrl, "https://nat-sync.example/step1-done");
+  assert.equal(shared.bgTitle, "Step 1 Done");
+  assert.equal(shared.bgLoading, false);
+
+  // 3. Open autoSyncBg Browser Tab 1, independent Browser Tab 2, and Files tab -> verify zero-intrusion sync
+  h.wb.openTab("chat_nat_ui", { kind: "browser", url: "https://tab1.example/", title: "Tab 1" });
+  const tab1 = cs.tabs.find((t) => t.kind === "browser");
+  const bt1 = h.wb._automation.getBrowserTabState("chat_nat_ui", tab1.id);
+  assert.equal(bt1.autoSyncBg, true);
+
+  h.wb.openTab("chat_nat_ui", { kind: "browser", url: "https://tab2.example/", title: "Tab 2" });
+  const tab2 = cs.tabs.filter((t) => t.kind === "browser")[1];
+  const bt2 = h.wb._automation.getBrowserTabState("chat_nat_ui", tab2.id);
+  assert.equal(bt2.autoSyncBg, false);
+
+  h.wb.openTab("chat_nat_ui", { kind: "files", title: "文件" });
+  const filesTab = cs.tabs.find((t) => t.kind === "files");
+  assert.equal(cs.activeTabId, filesTab.id);
+
+  // While user is on Files tab, background native activity must NOT switch active tab away from Files
+  h.wb.onNativeBrowserActivityEvent({
+    phase: "start",
+    cmdId: "nat_bg_2",
+    chatId: "chat_nat_ui",
+    action: "navigate",
+    target: "background",
+    url: "https://nat-sync.example/step2",
+  });
+  assert.equal(cs.activeTabId, filesTab.id, "Background native activity must NEVER switch user's active tab");
+  assert.equal(bt1.viewingBackground, true, "autoSyncBg Tab 1 should arm viewingBackground=true");
+  assert.equal(bt2.viewingBackground, false, "Independent Tab 2 must remain untouched");
+
+  h.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "nat_bg_2",
+    chatId: "chat_nat_ui",
+    action: "navigate",
+    target: "background",
+    ok: true,
+    url: "https://nat-sync.example/step2",
+    title: "Step 2",
+    loading: false,
+  });
+  assert.equal(cs.activeTabId, filesTab.id);
+
+  // Switch to Tab 1 and focus its URL input -> background native activity must NOT overwrite focused input
+  const slot = h.wb._automation.getChatSlot("chat_nat_ui");
+  slot.tabsEl.querySelector(`[data-wb-tab="${tab1.id}"]`).dispatchEvent({ type: "click", target: { closest: () => null } });
+  const pane1 = h.wb._automation.getBrowserTabPane("chat_nat_ui", tab1.id);
+  const urlInput1 = pane1.paneEl.querySelector("[data-wb-browser-url]");
+  assert.ok(urlInput1);
+  urlInput1.value = "https://user-typing.example/";
+  h.doc.activeElement = urlInput1;
+
+  h.wb.onNativeBrowserActivityEvent({
+    phase: "start",
+    cmdId: "nat_bg_3",
+    chatId: "chat_nat_ui",
+    action: "navigate",
+    target: "background",
+    url: "https://nat-sync.example/step3",
+  });
+  assert.equal(h.doc.activeElement, urlInput1, "Must NEVER steal focus from active input");
+  assert.equal(urlInput1.value, "https://user-typing.example/", "Must NOT overwrite user-focused URL input");
+
+  // Unfocus URL input -> end event syncs URL input to latest background URL
+  h.doc.activeElement = null;
+  h.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "nat_bg_3",
+    chatId: "chat_nat_ui",
+    action: "navigate",
+    target: "background",
+    ok: true,
+    url: "https://nat-sync.example/step3",
+    title: "Step 3",
+    loading: false,
+  });
+  assert.equal(urlInput1.value, "https://nat-sync.example/step3");
+
+  // 4. Foreground native activity updates toolbar & agentBusy cleanly (and late/untracked end won't corrupt counters)
+  h.wb.onNativeBrowserActivityEvent({
+    phase: "start",
+    cmdId: "nat_fg_1",
+    chatId: "chat_nat_ui",
+    action: "navigate",
+    target: "foreground",
+    tabId: tab2.id,
+    url: "https://fg-nat.example/login",
+  });
+  assert.equal(shared.agentBusy, true);
+  assert.equal(shared.fgBusyCount, 1);
+  assert.equal(bt2.url, "https://fg-nat.example/login");
+  assert.equal(bt2.loading, true);
+
+  // Untracked end for an unknown cmdId must NOT decrement active fgBusyCount
+  h.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "nat_fg_unknown",
+    chatId: "chat_nat_ui",
+    action: "click",
+    target: "foreground",
+    tabId: tab2.id,
+    ok: true,
+  });
+  assert.equal(shared.fgBusyCount, 1);
+  assert.equal(shared.agentBusy, true);
+
+  h.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "nat_fg_1",
+    chatId: "chat_nat_ui",
+    action: "navigate",
+    target: "foreground",
+    tabId: tab2.id,
+    ok: true,
+    url: "https://fg-nat.example/login-ok",
+    title: "Login OK",
+    loading: false,
+  });
+  assert.equal(shared.fgBusyCount, 0);
+  assert.equal(shared.agentBusy, false);
+  assert.equal(shared.agentActionLabel, "");
+  assert.equal(bt2.url, "https://fg-nat.example/login-ok");
+  assert.equal(bt2.title, "Login OK");
+  assert.equal(bt2.loading, false);
+
+  // 5. handleNativeBrowserEvent telemetry & navState with deliveredToServer: true -> updates local UI/memory, skips server POST
+  const countTelemetryPosts = () => h.apiCalls.filter((c) => c.url.endsWith("/browser/telemetry")).length;
+  const postsBefore = countTelemetryPosts();
+
+  h.win.__workbenchNativeBrowserEvent({
+    type: "telemetry",
+    chatId: "chat_nat_ui",
+    source: "background",
+    deliveredToServer: true,
+    events: [
+      { category: "console", level: "error", text: "Deduped native console error", ts: Date.now() },
+      { category: "network", kind: "fetch", method: "GET", url: "https://nat-sync.example/api/err", status: 500, failed: true, ts: Date.now() },
+    ],
+  });
+  assert.equal(shared.consoleLogs.some((e) => e.text === "Deduped native console error"), true, "Local consoleLogs must still update");
+  assert.equal(shared.networkLogs.some((e) => e.url === "https://nat-sync.example/api/err"), true, "Local networkLogs must still update");
+  assert.equal(shared.telemetryOutbox.length, 0, "deliveredToServer=true must NOT enqueue telemetryOutbox");
+  assert.equal(countTelemetryPosts(), postsBefore, "deliveredToServer=true telemetry must NOT POST to server");
+
+  h.win.__workbenchNativeBrowserEvent({
+    type: "navState",
+    chatId: "chat_nat_ui",
+    source: "background",
+    deliveredToServer: true,
+    url: "https://nat-sync.example/direct-nav",
+    title: "Direct Nav",
+    loading: false,
+  });
+  assert.equal(shared.bgUrl, "https://nat-sync.example/direct-nav");
+  assert.equal(shared.bgTitle, "Direct Nav");
+  assert.equal(countTelemetryPosts(), postsBefore, "deliveredToServer=true bg navState must NOT POST to server");
+
+  h.win.__workbenchNativeBrowserEvent({
+    type: "navState",
+    chatId: "chat_nat_ui",
+    source: "foreground",
+    tabId: tab2.id,
+    deliveredToServer: true,
+    url: "https://fg-nat.example/direct-fg",
+    title: "Direct FG",
+    loading: false,
+  });
+  assert.equal(bt2.url, "https://fg-nat.example/direct-fg");
+  assert.equal(bt2.title, "Direct FG");
+  assert.equal(countTelemetryPosts(), postsBefore, "deliveredToServer=true fg navState must NOT POST to server");
+
+  // 6. Without deliveredToServer flag ->照常 POST to /api/chats/:chatId/browser/telemetry (backward compatibility)
+  h.win.__workbenchNativeBrowserEvent({
+    type: "telemetry",
+    chatId: "chat_nat_ui",
+    source: "background",
+    events: [{ category: "console", level: "error", text: "Legacy native console error", ts: Date.now() }],
+  });
+  assert.equal(countTelemetryPosts(), postsBefore + 1, "Legacy telemetry without deliveredToServer must POST to server");
+
+  h.win.__workbenchNativeBrowserEvent({
+    type: "navState",
+    chatId: "chat_nat_ui",
+    source: "background",
+    url: "https://nat-sync.example/direct-nav",
+    title: "Direct Nav",
+    loading: false,
+  });
+  assert.equal(countTelemetryPosts(), postsBefore + 2, "Legacy bg navState without deliveredToServer must POST to server");
+
+  h.win.__workbenchNativeBrowserEvent({
+    type: "navState",
+    chatId: "chat_nat_ui",
+    source: "foreground",
+    tabId: tab2.id,
+    url: "https://fg-nat.example/direct-fg",
+    title: "Direct FG",
+    loading: false,
+  });
+  assert.equal(countTelemetryPosts(), postsBefore + 3, "Legacy fg navState without deliveredToServer must POST to server");
+});
+
+test("QA P1 regressions (Scheme A): SSE reconnect/status activity reconciliation & stale timer, blank foreground tab empty-stage exit, and multi-tab omitted tabId isolation/rollback", async () => {
+  // ---- P1-1a: Verify src/ui/app.js wires reconcileNativeBrowserActivity on SSE reconnect, reconnect status refresh, and status SSE events ----
+  const appJsSrc = fs.readFileSync(path.resolve(__dirname, "..", "src", "ui", "app.js"), "utf8");
+  assert.match(
+    appJsSrc,
+    /if\s*\(\s*recovered\s*\)\s*\{[\s\S]*?reconcileNativeBrowserActivity\?\.\(\{\s*reason:\s*["']sse_reconnect["']\s*\}\)/,
+    "es.onopen recovery must reconcile leaked native browser activity",
+  );
+  assert.match(
+    appJsSrc,
+    /es\.addEventListener\(\s*["']status["'][\s\S]*?reconcileNativeBrowserActivity\?\.\(/,
+    "status SSE handler must reconcile native browser activity when pendingBrowserCommands === 0",
+  );
+  assert.match(
+    appJsSrc,
+    /refreshStateAfterReconnect[\s\S]*?reconcileNativeBrowserActivity\?\.\([\s\S]*?reconnect_status/,
+    "refreshStateAfterReconnect must reconcile native browser activity with /api/status snapshot",
+  );
+
+  // ---- P1-1b: Reconcile leaked bg/fg activeNativeCmds on pendingBrowserCommands===0, SSE reconnect, and per-command stale timeout ----
+  const h1 = createMultiTabWorkbenchHarness({
+    native: true,
+    activeChatId: "chat_p1_reconcile",
+    chats: [
+      { id: "chat_p1_reconcile", title: "P1 Reconcile Chat", resources: [], previewServers: [], members: [] },
+    ],
+  });
+  const cs1 = h1.wb._automation.getOrCreateChatState("chat_p1_reconcile");
+  const sh1 = cs1.browserShared;
+  h1.wb.openTab("chat_p1_reconcile", { kind: "browser", url: "https://orig.example/", title: "Orig" });
+  const rTab1 = cs1.tabs.find((t) => t.kind === "browser");
+  const rBt1 = h1.wb._automation.getBrowserTabState("chat_p1_reconcile", rTab1.id);
+
+  // Leak 1 bg cmd + 1 fg cmd (missing phase: "end" due to lock-screen SSE drop)
+  h1.wb.onNativeBrowserActivityEvent({
+    phase: "start",
+    cmdId: "leak_bg_1",
+    chatId: "chat_p1_reconcile",
+    action: "navigate",
+    target: "background",
+    url: "https://bg-leaked.example/",
+  });
+  h1.wb.onNativeBrowserActivityEvent({
+    phase: "start",
+    cmdId: "leak_fg_1",
+    chatId: "chat_p1_reconcile",
+    action: "navigate",
+    target: "foreground",
+    tabId: rTab1.id,
+    url: "https://fg-leaked.example/",
+  });
+  assert.equal(h1.wb._automation.getActiveNativeCmdCount(), 2);
+  assert.equal(sh1.bgBusyCount, 1);
+  assert.equal(sh1.fgBusyCount, 1);
+  assert.equal(sh1.bgBusy, true);
+  assert.equal(sh1.agentBusy, true);
+  assert.equal(rBt1.loading, true);
+
+  // status with pendingBrowserCommands > 0 MUST NOT prematurely clear active commands
+  assert.equal(
+    h1.wb.reconcileNativeBrowserActivity({
+      status: { workbenchActivity: { activeAgentRuns: 1, pendingBrowserCommands: 2 } },
+      reason: "status_event",
+    }),
+    0,
+  );
+  assert.equal(h1.wb._automation.getActiveNativeCmdCount(), 2);
+  assert.equal(sh1.bgBusyCount, 1);
+  assert.equal(sh1.fgBusyCount, 1);
+
+  // status with pendingBrowserCommands === 0 clears all leaked commands, decrements counts, and rolls back stuck loading/optimistic URL
+  assert.equal(
+    h1.wb.reconcileNativeBrowserActivity({
+      status: { workbenchActivity: { activeAgentRuns: 0, pendingBrowserCommands: 0 } },
+      reason: "status_event",
+    }),
+    2,
+  );
+  assert.equal(h1.wb._automation.getActiveNativeCmdCount(), 0);
+  assert.equal(sh1.bgBusyCount, 0);
+  assert.equal(sh1.bgBusy, false);
+  assert.equal(sh1.bgActionLabel, "");
+  assert.equal(sh1.bgLoading, false);
+  assert.equal(sh1.fgBusyCount, 0);
+  assert.equal(sh1.agentBusy, false);
+  assert.equal(sh1.agentActionLabel, "");
+  assert.equal(rBt1.loading, false);
+  assert.equal(rBt1.url, "https://orig.example/", "Reconciled leaked fg navigate should restore pre-start URL");
+
+  // SSE reconnect recovery clears leaked commands even without explicit status payload
+  h1.wb.onNativeBrowserActivityEvent({
+    phase: "start",
+    cmdId: "leak_reconnect_1",
+    chatId: "chat_p1_reconcile",
+    action: "click",
+    target: "background",
+  });
+  assert.equal(h1.wb._automation.getActiveNativeCmdCount(), 1);
+  assert.equal(sh1.bgBusyCount, 1);
+  assert.equal(h1.wb.reconcileNativeBrowserActivity({ reason: "sse_reconnect" }), 1);
+  assert.equal(h1.wb._automation.getActiveNativeCmdCount(), 0);
+  assert.equal(sh1.bgBusyCount, 0);
+  assert.equal(sh1.bgBusy, false);
+
+  // Late end arriving after reconcile must NOT drive busy counts negative
+  h1.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "leak_reconnect_1",
+    chatId: "chat_p1_reconcile",
+    action: "click",
+    target: "background",
+    ok: true,
+  });
+  assert.equal(sh1.bgBusyCount, 0);
+
+  // Per-command stale timeout timer automatically reclaims leaked command when no end & no status arrives
+  h1.wb._automation.setNativeActivityTimeoutMs(60);
+  h1.wb.onNativeBrowserActivityEvent({
+    phase: "start",
+    cmdId: "leak_timer_1",
+    chatId: "chat_p1_reconcile",
+    action: "navigate",
+    target: "background",
+    url: "https://timeout-reclaim.example/",
+  });
+  assert.equal(h1.wb._automation.getActiveNativeCmdCount(), 1);
+  assert.equal(sh1.bgBusyCount, 1);
+  await waitForCondition(() => h1.wb._automation.getActiveNativeCmdCount() === 0, 1000);
+  assert.equal(sh1.bgBusyCount, 0);
+  assert.equal(sh1.bgBusy, false);
+  assert.equal(sh1.bgLoading, false);
+
+  // ---- P1-2: Blank foreground browser tab exits empty stage and triggers scheduleNativeBrowserBoundsSync on end ----
+  const h2 = createMultiTabWorkbenchHarness({
+    native: true,
+    activeChatId: "chat_p1_empty",
+    chats: [
+      { id: "chat_p1_empty", title: "P1 Empty Tab Chat", resources: [], previewServers: [], members: [] },
+    ],
+  });
+  const cs2 = h2.wb._automation.getOrCreateChatState("chat_p1_empty");
+  h2.wb.openTab("chat_p1_empty", { kind: "browser", title: "空白浏览器" });
+  const emptyTab = cs2.tabs.find((t) => t.kind === "browser");
+  const emptyBt = h2.wb._automation.getBrowserTabState("chat_p1_empty", emptyTab.id);
+  const emptyPane = h2.wb._automation.getBrowserTabPane("chat_p1_empty", emptyTab.id);
+  assert.equal(emptyBt.url, "");
+  assert.equal(emptyPane.viewportMode, "empty");
+  assert.equal(
+    emptyPane.paneEl.querySelector("[data-wb-browser-viewport]").getAttribute("data-wb-viewport-mode"),
+    "empty",
+  );
+
+  // Focus external composer element -> exiting empty stage must NOT steal external focus
+  const externalComposer = { id: "externalChatComposer" };
+  h2.doc.activeElement = externalComposer;
+  const nativeMsgCountBefore = h2.nativeMessages.length;
+
+  h2.wb.onNativeBrowserActivityEvent({
+    phase: "start",
+    cmdId: "fg_empty_nav",
+    chatId: "chat_p1_empty",
+    action: "navigate",
+    target: "foreground",
+    tabId: emptyTab.id,
+    url: "https://blank-to-live.example/",
+  });
+  // start updated fgBt.url optimistically, yet viewport is still empty before end
+  assert.equal(emptyBt.url, "https://blank-to-live.example/");
+  assert.equal(emptyPane.viewportMode, "empty");
+
+  h2.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "fg_empty_nav",
+    chatId: "chat_p1_empty",
+    action: "navigate",
+    target: "foreground",
+    tabId: emptyTab.id,
+    ok: true,
+    url: "https://blank-to-live.example/ready",
+    title: "Live Page",
+    loading: false,
+  });
+  assert.equal(emptyBt.url, "https://blank-to-live.example/ready");
+  assert.equal(emptyBt.title, "Live Page");
+  assert.equal(emptyPane.viewportMode, "live", "Blank foreground tab must exit empty stage to live on end");
+  assert.equal(
+    emptyPane.paneEl.querySelector("[data-wb-browser-viewport]").getAttribute("data-wb-viewport-mode"),
+    "live",
+  );
+  assert.equal(h2.doc.activeElement, externalComposer, "Exiting empty stage must NOT steal external input focus");
+  await waitForCondition(() =>
+    h2.nativeMessages
+      .slice(nativeMsgCountBefore)
+      .some((m) => m.action === "syncBounds" && m.visible === true && m.tabId === emptyTab.id),
+  );
+
+  // Collapsed workbench with blank tab must NEVER auto-expand workbench on foreground end
+  h2.wb.hide("chat_p1_empty");
+  assert.equal(h2.wb.isOpen("chat_p1_empty"), false);
+  emptyBt.url = "";
+  emptyPane.viewportMode = "empty";
+  h2.wb.onNativeBrowserActivityEvent({
+    phase: "start",
+    cmdId: "fg_empty_collapsed",
+    chatId: "chat_p1_empty",
+    action: "navigate",
+    target: "foreground",
+    tabId: emptyTab.id,
+    url: "https://still-collapsed.example/",
+  });
+  h2.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "fg_empty_collapsed",
+    chatId: "chat_p1_empty",
+    action: "navigate",
+    target: "foreground",
+    tabId: emptyTab.id,
+    ok: true,
+    url: "https://still-collapsed.example/",
+    title: "Collapsed",
+    loading: false,
+  });
+  assert.equal(h2.wb.isOpen("chat_p1_empty"), false, "Foreground native activity must NEVER expand collapsed workbench");
+
+  // ---- P1-3: Multi-tab foreground command omitting tabId on start must NOT corrupt guessed tab_1 when end targets tab_2 ----
+  const h3 = createMultiTabWorkbenchHarness({
+    native: true,
+    activeChatId: "chat_p1_multitab",
+    chats: [
+      { id: "chat_p1_multitab", title: "P1 Multi-Tab Chat", resources: [], previewServers: [], members: [] },
+    ],
+  });
+  const cs3 = h3.wb._automation.getOrCreateChatState("chat_p1_multitab");
+  h3.wb.openTab("chat_p1_multitab", { kind: "browser", url: "https://tab1-keep.example/", title: "Tab 1 Keep" });
+  const mTab1 = cs3.tabs.find((t) => t.kind === "browser");
+  const mBt1 = h3.wb._automation.getBrowserTabState("chat_p1_multitab", mTab1.id);
+
+  h3.wb.openTab("chat_p1_multitab", { kind: "browser", url: "https://tab2-old.example/", title: "Tab 2 Old" });
+  const mTab2 = cs3.tabs.filter((t) => t.kind === "browser")[1];
+  const mBt2 = h3.wb._automation.getBrowserTabState("chat_p1_multitab", mTab2.id);
+
+  // Switch active tab back to mTab1 so mTab1 is the active/guessed tab
+  const slot3 = h3.wb._automation.getChatSlot("chat_p1_multitab");
+  slot3.tabsEl.querySelector(`[data-wb-tab="${mTab1.id}"]`).dispatchEvent({ type: "click", target: { closest: () => null } });
+  assert.equal(cs3.activeTabId, mTab1.id);
+
+  // Case A: start omits tabId while 2 browser tabs exist -> mTab1 must NOT be clobbered with wrong URL or loading=true
+  h3.wb.onNativeBrowserActivityEvent({
+    phase: "start",
+    cmdId: "fg_omit_tabid",
+    chatId: "chat_p1_multitab",
+    action: "navigate",
+    target: "foreground",
+    tabId: "",
+    url: "https://tab2-new.example/",
+  });
+  assert.equal(cs3.browserShared.agentBusy, true);
+  assert.equal(mBt1.url, "https://tab1-keep.example/", "Omitted tabId on multi-tab start must NOT overwrite tab_1 URL");
+  assert.equal(mBt1.loading, false, "Omitted tabId on multi-tab start must NOT set tab_1 loading=true");
+
+  // end reports authoritative tab_2 -> mTab2 updates cleanly, mTab1 remains untouched, active tab does NOT switch
+  h3.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "fg_omit_tabid",
+    chatId: "chat_p1_multitab",
+    action: "navigate",
+    target: "foreground",
+    tabId: mTab2.id,
+    ok: true,
+    url: "https://tab2-new.example/",
+    title: "Tab 2 New",
+    loading: false,
+  });
+  assert.equal(cs3.browserShared.agentBusy, false);
+  assert.equal(cs3.activeTabId, mTab1.id, "Foreground end for background tab_2 must NOT switch user away from tab_1");
+  assert.equal(mBt1.url, "https://tab1-keep.example/");
+  assert.equal(mBt1.loading, false);
+  assert.equal(mBt2.url, "https://tab2-new.example/");
+  assert.equal(mBt2.title, "Tab 2 New");
+  assert.equal(mBt2.loading, false);
+
+  // Case B: Even if start targeted tab_1 explicitly and end actually resolved on tab_2, rollback cleans tab_1 completely
+  h3.wb.onNativeBrowserActivityEvent({
+    phase: "start",
+    cmdId: "fg_mismatch_tabid",
+    chatId: "chat_p1_multitab",
+    action: "navigate",
+    target: "foreground",
+    tabId: mTab1.id,
+    url: "https://tab2-redirected.example/",
+  });
+  assert.equal(mBt1.url, "https://tab2-redirected.example/");
+  assert.equal(mBt1.loading, true);
+
+  h3.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "fg_mismatch_tabid",
+    chatId: "chat_p1_multitab",
+    action: "navigate",
+    target: "foreground",
+    tabId: mTab2.id,
+    ok: true,
+    url: "https://tab2-redirected.example/",
+    title: "Tab 2 Redirected",
+    loading: false,
+  });
+  assert.equal(mBt1.url, "https://tab1-keep.example/", "Mismatched startTabId must roll back tab_1 URL cleanly");
+  assert.equal(mBt1.loading, false, "Mismatched startTabId must clear tab_1 loading cleanly");
+  assert.equal(mBt2.url, "https://tab2-redirected.example/");
+  assert.equal(mBt2.title, "Tab 2 Redirected");
+  assert.equal(mBt2.loading, false);
+});
+
+test("Background multi-tab BrowserBridge: smart navigate routing, MAX_BACKGROUND_TABS=8 LRU eviction, new_tab/switch_tab/close_tab, and popup telemetry upsert", async () => {
+  assert.equal(MAX_BACKGROUND_TABS, 8);
+  assert.equal(normalizeComparableUrl("https://Demo.Test/app/#sec"), "https://demo.test/app");
+  assert.equal(normalizeComparableUrl("https://demo.test/app/"), "https://demo.test/app");
+  assert.notEqual(normalizeComparableUrl("https://demo.test/app?p=1"), normalizeComparableUrl("https://demo.test/app?p=2"));
+
+  const nativeCmds = [];
+  const webEvents = [];
+  const bridgeEvents = [];
+  const bridge = new BrowserBridge({
+    getClientCount: () => 1,
+    broadcastSse: (event, payload) => webEvents.push({ event, payload }),
+    getNativeClientCount: () => 1,
+    broadcastNativeSse: (event, payload) => nativeCmds.push({ event, payload }),
+    onEvent: (type, payload) => bridgeEvents.push({ type, payload }),
+    logger: { log() {}, warn() {}, error() {} },
+  });
+
+  const runCmd = async (opts, replyResult = {}) => {
+    const beforeLen = nativeCmds.length;
+    const p = bridge.dispatchCommand("chat_mbg", opts);
+    const sent = nativeCmds[beforeLen];
+    assert.ok(sent, "command should be dispatched");
+    const cmdPayload = sent.payload;
+    bridge.resolveCommandResult(cmdPayload.cmdId, {
+      ok: true,
+      target: cmdPayload.target,
+      tabId: cmdPayload.tabId,
+      result: { url: cmdPayload.params?.url || "", title: `Title:${cmdPayload.tabId}`, loading: false, ...replyResult },
+    });
+    const res = await p;
+    return { cmd: cmdPayload, res };
+  };
+
+  // 1. First navigate allocates bg-1
+  const r1 = await runCmd({ action: "navigate", params: { url: "https://site.test/page-a/" } });
+  assert.equal(r1.cmd.tabId, "bg-1");
+  assert.equal(bridge.getSummary("chat_mbg").activeBackgroundTabId, "bg-1");
+  assert.equal(bridge.getSummary("chat_mbg").backgroundTabs.length, 1);
+
+  // 2. Navigating to different URL auto-allocates bg-2 (preserving bg-1!)
+  const r2 = await runCmd({ action: "navigate", params: { url: "https://site.test/page-b" } });
+  assert.equal(r2.cmd.tabId, "bg-2");
+  assert.equal(bridge.getBackgroundTabs("chat_mbg").activeBackgroundTabId, "bg-2");
+  assert.equal(bridge.getBackgroundTabs("chat_mbg").tabs.length, 2);
+
+  // 3. Navigating to same normalized URL (ignoring trailing slash & #hash) reuses bg-1 & switches active
+  const r1Reuse = await runCmd({ action: "navigate", params: { url: "https://SITE.TEST/page-a#top" } });
+  assert.equal(r1Reuse.cmd.tabId, "bg-1", "Normalized equivalent URL must switch to and reuse existing tab bg-1");
+  assert.equal(bridge.getBackgroundTabs("chat_mbg").activeBackgroundTabId, "bg-1");
+  assert.equal(bridge.getBackgroundTabs("chat_mbg").tabs.length, 2);
+
+  // 4. Explicit newTab: true forces a brand new tab bg-3 even for same URL
+  const r3 = await runCmd({ action: "navigate", newTab: true, params: { url: "https://site.test/page-a" } });
+  assert.equal(r3.cmd.tabId, "bg-3");
+  assert.equal(bridge.getBackgroundTabs("chat_mbg").tabs.length, 3);
+
+  // 5. Explicit sameTab: true reuses current active tab bg-3 even for a brand new URL
+  const r3Same = await runCmd({ action: "navigate", sameTab: true, params: { url: "https://site.test/page-c" } });
+  assert.equal(r3Same.cmd.tabId, "bg-3");
+  assert.equal(bridge.getBackgroundTabs("chat_mbg").tabs.length, 3);
+  assert.equal(bridge.getSummary("chat_mbg").backgroundNavState.url, "https://site.test/page-c");
+
+  // 6. Blank new_tab allocates bg-4 (empty url), then default navigate reuses that blank active tab bg-4
+  const rBlank = await runCmd({ action: "new_tab", params: {} }, { url: "", title: "" });
+  assert.equal(rBlank.cmd.tabId, "bg-4");
+  assert.equal(bridge.getBackgroundTabs("chat_mbg").activeBackgroundTabId, "bg-4");
+  const r4Fill = await runCmd({ action: "navigate", params: { url: "https://site.test/page-d" } });
+  assert.equal(r4Fill.cmd.tabId, "bg-4", "Default navigate should reuse blank active background tab");
+
+  // 7. Non-navigate command without tabId binds active (bg-4); explicit tabId targets bg-2
+  const rClickActive = await runCmd({ action: "click", params: { selector: "#ok" } }, { clicked: true });
+  assert.equal(rClickActive.cmd.tabId, "bg-4");
+  const rClickBg2 = await runCmd({ action: "click", tabId: "bg-2", params: { selector: "#btn2" } }, { clicked: true });
+  assert.equal(rClickBg2.cmd.tabId, "bg-2");
+
+  // 8. switch_tab switches active to bg-1; nonexistent tab throws 404
+  const rSwitch = await runCmd({ action: "switch_tab", tabId: "bg-1", params: { tabId: "bg-1" } });
+  assert.equal(rSwitch.cmd.tabId, "bg-1");
+  assert.equal(bridge.getBackgroundTabs("chat_mbg").activeBackgroundTabId, "bg-1");
+  await assert.rejects(
+    () => bridge.dispatchCommand("chat_mbg", { action: "switch_tab", tabId: "bg-missing" }),
+    (err) => err.statusCode === 404,
+  );
+
+  // 9. close_tab removes bg-3 and emits closedTabId in browser_native_activity(end)
+  const webLenBeforeClose = webEvents.length;
+  const rClose = await runCmd({ action: "close_tab", tabId: "bg-3", params: { tabId: "bg-3" } });
+  assert.equal(rClose.res.closed, true);
+  assert.equal(rClose.res.closedTabId, "bg-3");
+  assert.equal(bridge.getBackgroundTabs("chat_mbg").tabs.some((t) => t.tabId === "bg-3"), false);
+  const closeEndEvt = webEvents
+    .slice(webLenBeforeClose)
+    .find((e) => e.event === "browser_native_activity" && e.payload.phase === "end");
+  assert.equal(closeEndEvt?.payload?.closedTabId, "bg-3");
+
+  // 10. Popup telemetry (target=_blank -> bg-pop-1) upserts into backgroundTabs & switches active when makeActive=true
+  const telSummary = bridge.ingestTelemetry("chat_mbg", {
+    source: "background",
+    tabId: "bg-pop-1",
+    navState: { url: "https://popup.test/auth", title: "Popup Auth", loading: false, makeActive: true },
+  });
+  assert.equal(telSummary.activeBackgroundTabId, "bg-pop-1");
+  assert.equal(telSummary.backgroundNavState.url, "https://popup.test/auth");
+  const popTelemetryEvt = bridgeEvents[bridgeEvents.length - 1];
+  assert.equal(popTelemetryEvt.type, "browser_telemetry");
+  assert.equal(popTelemetryEvt.payload.tabId, "bg-pop-1");
+  assert.equal(popTelemetryEvt.payload.activeBackgroundTabId, "bg-pop-1");
+  assert.equal(popTelemetryEvt.payload.backgroundTabs.some((t) => t.tabId === "bg-pop-1"), true);
+
+  // 11. LRU eviction at MAX_BACKGROUND_TABS = 8
+  // Create a fresh chat to verify exact LRU ordering deterministically
+  const lruChat = "chat_lru_8";
+  const runLru = async (opts) => {
+    const before = nativeCmds.length;
+    const p = bridge.dispatchCommand(lruChat, opts);
+    const sent = nativeCmds[before];
+    bridge.resolveCommandResult(sent.payload.cmdId, {
+      ok: true,
+      target: "background",
+      tabId: sent.payload.tabId,
+      result: { url: sent.payload.params?.url || "", title: sent.payload.tabId, loading: false },
+    });
+    await p;
+    return sent.payload;
+  };
+  for (let i = 1; i <= 8; i++) {
+    await new Promise((r) => setTimeout(r, 2));
+    const cmd = await runLru({ action: "navigate", params: { url: `https://lru.test/p${i}` } });
+    assert.equal(cmd.tabId, `bg-${i}`);
+  }
+  assert.equal(bridge.getBackgroundTabs(lruChat).tabs.length, 8);
+  // Touch bg-1 so bg-2 becomes the least recently used non-active tab
+  await new Promise((r) => setTimeout(r, 4));
+  await runLru({ action: "click", tabId: "bg-1", params: { selector: "#touch" } });
+  await new Promise((r) => setTimeout(r, 4));
+
+  const webLenBeforeEvict = webEvents.length;
+  const cmd9 = await runLru({ action: "navigate", params: { url: "https://lru.test/p9" } });
+  assert.equal(cmd9.tabId, "bg-9");
+  assert.deepEqual(cmd9.evictedTabIds, ["bg-2"], "9th tab must LRU-evict untouched bg-2 instead of recently touched bg-1");
+  const tabsAfterEvict = bridge.getBackgroundTabs(lruChat).tabs;
+  assert.equal(tabsAfterEvict.length, 8);
+  assert.equal(tabsAfterEvict.some((t) => t.tabId === "bg-2"), false);
+  assert.equal(tabsAfterEvict.some((t) => t.tabId === "bg-1"), true);
+  assert.equal(tabsAfterEvict.some((t) => t.tabId === "bg-9"), true);
+  const evictStartEvt = webEvents
+    .slice(webLenBeforeEvict)
+    .find((e) => e.event === "browser_native_activity" && e.payload.phase === "start");
+  assert.deepEqual(evictStartEvt?.payload?.evictedTabIds, ["bg-2"]);
+});
+
+test("browser-ctl CLI multi-tab args & Admin Server /browser/tabs REST + action routes", async () => {
+  const env = { WORKBENCH_BRIDGE_URL: "http://127.0.0.1:19999", WORKBENCH_CHAT_ID: "chat_cli_mt" };
+
+  // 1. CLI argument parsing for multi-tab commands & flags
+  const helpRes = parseBrowserCtlArgs(["--help"], env);
+  assert.match(helpRes.usage, /\btabs\b/);
+  assert.match(helpRes.usage, /--tab <tabId>/);
+  assert.match(helpRes.usage, /--new-tab/);
+  assert.match(helpRes.usage, /--same-tab/);
+
+  const tabsReq = parseBrowserCtlArgs(["tabs"], env);
+  assert.equal(tabsReq.method, "GET");
+  assert.equal(tabsReq.url, "http://127.0.0.1:19999/api/chats/chat_cli_mt/browser/tabs");
+
+  const newTabReq = parseBrowserCtlArgs(["new-tab", "https://cli.test/new"], env);
+  assert.equal(newTabReq.method, "POST");
+  assert.deepEqual(newTabReq.body, { action: "new_tab", params: { url: "https://cli.test/new" } });
+
+  const switchReq = parseBrowserCtlArgs(["switch-tab", "bg-2"], env);
+  assert.deepEqual(switchReq.body, { action: "switch_tab", params: { tabId: "bg-2" }, tabId: "bg-2" });
+
+  const closeReq = parseBrowserCtlArgs(["close-tab", "bg-2"], env);
+  assert.deepEqual(closeReq.body, { action: "close_tab", params: { tabId: "bg-2" }, tabId: "bg-2" });
+
+  const closeActiveReq = parseBrowserCtlArgs(["close-tab"], env);
+  assert.deepEqual(closeActiveReq.body, { action: "close_tab", params: {} });
+
+  const navNewReq = parseBrowserCtlArgs(["navigate", "https://cli.test/a", "--new-tab"], env);
+  assert.deepEqual(navNewReq.body, { action: "navigate", params: { url: "https://cli.test/a" }, newTab: true });
+
+  const navSameReq = parseBrowserCtlArgs(["navigate", "https://cli.test/b", "--same-tab"], env);
+  assert.deepEqual(navSameReq.body, { action: "navigate", params: { url: "https://cli.test/b" }, sameTab: true });
+
+  assert.throws(
+    () => parseBrowserCtlArgs(["navigate", "https://cli.test/c", "--new-tab", "--same-tab"], env),
+    /cannot combine --new-tab with --same-tab/,
+  );
+
+  const clickTabReq = parseBrowserCtlArgs(["--tab", "bg-2", "click", "--selector", "#go"], env);
+  assert.deepEqual(clickTabReq.body, { action: "click", params: { selector: "#go" }, tabId: "bg-2" });
+
+  const stateTabReq = parseBrowserCtlArgs(["state", "--live", "--tab", "bg-2"], env);
+  assert.equal(stateTabReq.url, "http://127.0.0.1:19999/api/chats/chat_cli_mt/browser/state?live=1&tabId=bg-2");
+
+  // 2. Admin Server HTTP E2E for /browser/tabs, DELETE /browser/tabs/:tabId, and command actions
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-bg-tabs-api-"));
+  const appDir = path.join(rootDir, "app");
+  fs.mkdirSync(appDir, { recursive: true });
+  const admin = createAdminServer({
+    rootDir,
+    configPath: path.join(rootDir, "config.json"),
+    port: 0,
+    autoStartBridge: false,
+    takeOverStandalone: false,
+    portlessEnabled: false,
+    initialConfig: { allowAllSessions: true, agent: { cwd: appDir } },
+  });
+  const { host, port } = await admin.start();
+  const base = `http://${host}:${port}`;
+  let nativeReq = null;
+  const nativeEvts = [];
+
+  try {
+    const createRes = await (
+      await fetch(`${base}/api/chats`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: "BG Tabs REST E2E", defaultCwd: appDir }),
+      })
+    ).json();
+    const chatId = createRes.chat.id;
+
+    await new Promise((resolve, reject) => {
+      nativeReq = http.get(`${base}/api/native-browser/events`, (res) => {
+        let buf = "";
+        res.on("data", (chunk) => {
+          buf += chunk.toString("utf8");
+          let sep;
+          while ((sep = buf.indexOf("\n\n")) !== -1) {
+            const block = buf.slice(0, sep);
+            buf = buf.slice(sep + 2);
+            let eventName = "message";
+            const dataLines = [];
+            for (const line of block.split("\n")) {
+              if (line.startsWith("event:")) eventName = line.slice(6).trim();
+              else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+            }
+            if (dataLines.length) {
+              try {
+                const parsed = JSON.parse(dataLines.join("\n"));
+                nativeEvts.push({ event: eventName, data: parsed });
+                if (eventName === "browser_cmd") {
+                  void fetch(`${base}/api/chats/${chatId}/browser/command-result`, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                      cmdId: parsed.cmdId,
+                      ok: true,
+                      target: parsed.target,
+                      tabId: parsed.tabId,
+                      result: {
+                        url: parsed.params?.url || "",
+                        title: `Page ${parsed.tabId}`,
+                        loading: false,
+                      },
+                    }),
+                  });
+                }
+              } catch {}
+            }
+          }
+        });
+        resolve();
+      });
+      nativeReq.on("error", reject);
+    });
+    await waitForCondition(() => nativeEvts.some((e) => e.event === "ready"));
+
+    const cliEnv = { WORKBENCH_BRIDGE_URL: base, WORKBENCH_CHAT_ID: chatId };
+    await runBrowserCtl(["navigate", "https://api-tabs.test/one"], { env: cliEnv });
+    await runBrowserCtl(["navigate", "https://api-tabs.test/two"], { env: cliEnv });
+
+    const listViaGet = await runBrowserCtl(["tabs"], { env: cliEnv });
+    assert.equal(listViaGet.ok, true);
+    assert.equal(listViaGet.activeBackgroundTabId, "bg-2");
+    assert.equal(listViaGet.tabs.length, 2);
+
+    const listViaAction = await (
+      await fetch(`${base}/api/chats/${chatId}/browser/command`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "tabs" }),
+      })
+    ).json();
+    assert.equal(listViaAction.ok, true);
+    assert.equal(listViaAction.result.tabs.length, 2);
+    assert.equal(listViaAction.result.activeBackgroundTabId, "bg-2");
+
+    await runBrowserCtl(["switch-tab", "bg-1"], { env: cliEnv });
+    assert.equal((await runBrowserCtl(["tabs"], { env: cliEnv })).activeBackgroundTabId, "bg-1");
+
+    const delRes = await (
+      await fetch(`${base}/api/chats/${chatId}/browser/tabs/bg-2`, { method: "DELETE" })
+    ).json();
+    assert.equal(delRes.ok, true);
+    assert.equal(delRes.closedTabId, "bg-2");
+    assert.equal(delRes.tabs.length, 1);
+    assert.equal(delRes.tabs[0].tabId, "bg-1");
+  } finally {
+    nativeReq?.destroy?.();
+    await admin.stop();
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test("Workbench UI multi-background tabs (Native & Web fallback): independent mapped tabs, non-intrusive follow, per-tab native controls, manual close & Web bgIframe pool", async () => {
+  // ---- Part 1: Native mode multi-background tab mapping & zero-intrusion ----
+  const h = createMultiTabWorkbenchHarness({
+    native: true,
+    activeChatId: "chat_ui_mbg",
+    chats: [
+      { id: "chat_ui_mbg", title: "UI Multi-BG Chat", resources: [], previewServers: [], members: [] },
+    ],
+  });
+  const cs = h.wb._automation.getOrCreateChatState("chat_ui_mbg");
+
+  // 1a. Collapsed workbench: bg-1 and bg-2 arrive -> create 2 mapped browser tabs WITHOUT expanding workbench
+  assert.equal(h.wb.isOpen("chat_ui_mbg"), false);
+  h.wb.onNativeBrowserActivityEvent({
+    phase: "start",
+    cmdId: "uibg_1",
+    chatId: "chat_ui_mbg",
+    action: "navigate",
+    target: "background",
+    tabId: "bg-1",
+    url: "https://mbg.test/one",
+    activeBackgroundTabId: "bg-1",
+    backgroundTabs: [{ tabId: "bg-1", url: "https://mbg.test/one", title: "", loading: true, active: true, updatedAt: 100 }],
+  });
+  h.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "uibg_1",
+    chatId: "chat_ui_mbg",
+    action: "navigate",
+    target: "background",
+    tabId: "bg-1",
+    ok: true,
+    url: "https://mbg.test/one",
+    title: "Page One",
+    loading: false,
+    activeBackgroundTabId: "bg-1",
+    backgroundTabs: [{ tabId: "bg-1", url: "https://mbg.test/one", title: "Page One", loading: false, active: true, updatedAt: 101 }],
+  });
+  h.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "uibg_2",
+    chatId: "chat_ui_mbg",
+    action: "navigate",
+    target: "background",
+    tabId: "bg-2",
+    ok: true,
+    url: "https://mbg.test/two",
+    title: "Page Two",
+    loading: false,
+    activeBackgroundTabId: "bg-2",
+    backgroundTabs: [
+      { tabId: "bg-1", url: "https://mbg.test/one", title: "Page One", loading: false, active: false, updatedAt: 101 },
+      { tabId: "bg-2", url: "https://mbg.test/two", title: "Page Two", loading: false, active: true, updatedAt: 102 },
+    ],
+  });
+  assert.equal(h.wb.isOpen("chat_ui_mbg"), false, "Multi-bg mapping must NEVER expand collapsed workbench");
+  const mappedBrowsers = cs.tabs.filter((t) => t.kind === "browser");
+  assert.equal(mappedBrowsers.length, 2, "Two distinct bg tabs must map to 2 separate workbench browser tabs");
+  const uiTab1 = mappedBrowsers.find((t) => h.wb._automation.getBrowserTabState("chat_ui_mbg", t.id)?.boundBgTabId === "bg-1");
+  const uiTab2 = mappedBrowsers.find((t) => h.wb._automation.getBrowserTabState("chat_ui_mbg", t.id)?.boundBgTabId === "bg-2");
+  assert.ok(uiTab1 && uiTab2);
+  assert.equal(h.wb._automation.getDisplayedBrowserUrl(h.wb._automation.getBrowserTabState("chat_ui_mbg", uiTab1.id).view), "https://mbg.test/one");
+  assert.equal(h.wb._automation.getDisplayedBrowserUrl(h.wb._automation.getBrowserTabState("chat_ui_mbg", uiTab2.id).view), "https://mbg.test/two");
+
+  // 1b. Open workbench on Files tab -> background bg-3 arrives via telemetry (e.g. target=_blank popup) -> NEVER switches away from Files!
+  h.wb.openTab("chat_ui_mbg", { kind: "files", title: "文件" });
+  const filesTab = cs.tabs.find((t) => t.kind === "files");
+  assert.equal(cs.activeTabId, filesTab.id);
+
+  h.wb.onBrowserTelemetryEvent({
+    chatId: "chat_ui_mbg",
+    source: "background",
+    tabId: "bg-pop-1",
+    activeBackgroundTabId: "bg-pop-1",
+    backgroundTabs: [
+      { tabId: "bg-1", url: "https://mbg.test/one", title: "Page One", loading: false, active: false, updatedAt: 101 },
+      { tabId: "bg-2", url: "https://mbg.test/two", title: "Page Two", loading: false, active: false, updatedAt: 102 },
+      { tabId: "bg-pop-1", url: "https://mbg.test/popup", title: "Popup", loading: false, active: true, updatedAt: 103 },
+    ],
+  });
+  assert.equal(cs.activeTabId, filesTab.id, "New background popup tab must NEVER switch user away from Files tab");
+  assert.equal(cs.tabs.filter((t) => t.kind === "browser").length, 3);
+  const uiTabPop = cs.tabs.find((t) => t.kind === "browser" && h.wb._automation.getBrowserTabState("chat_ui_mbg", t.id)?.boundBgTabId === "bg-pop-1");
+  assert.ok(uiTabPop);
+
+  // 1c. User clicks uiTab1 -> syncBounds & toolbar actions preserve frontend tabId and carry explicit bgTabId:"bg-1"
+  const slot = h.wb._automation.getChatSlot("chat_ui_mbg");
+  const msgStart1 = h.nativeMessages.length;
+  slot.tabsEl.querySelector(`[data-wb-tab="${uiTab1.id}"]`).dispatchEvent({ type: "click", target: { closest: () => null } });
+  await new Promise((r) => setTimeout(r, 20));
+  const syncBg1 = h.nativeMessages.slice(msgStart1).find((m) => m.action === "syncBounds" && m.visible === true);
+  assert.equal(syncBg1?.slot, "background");
+  assert.equal(syncBg1?.displaySlot, "background");
+  assert.equal(syncBg1?.tabId, uiTab1.id, "syncBounds must keep frontend tabId to avoid polluting Swift foreground activeBrowserTabId");
+  assert.equal(syncBg1?.bgTabId, "bg-1", "syncBounds must explicitly pass bgTabId for bound background tab");
+  assert.equal(syncBg1?.url, "https://mbg.test/one");
+
+  const pane1 = h.wb._automation.getBrowserTabPane("chat_ui_mbg", uiTab1.id).paneEl;
+  const reloadStart = h.nativeMessages.length;
+  pane1.querySelector("[data-wb-nav='reload']").dispatchEvent({ type: "click" });
+  pane1.querySelector("[data-wb-browser-inspect]").dispatchEvent({ type: "click" });
+  pane1.querySelector("[data-wb-browser-external]").dispatchEvent({ type: "click" });
+  const navMsgs = h.nativeMessages.slice(reloadStart);
+  assert.equal(navMsgs.some((m) => m.action === "reload" && m.slot === "background" && m.tabId === uiTab1.id && m.bgTabId === "bg-1"), true);
+  assert.equal(navMsgs.some((m) => m.action === "setInspectMode" && m.slot === "background" && m.tabId === uiTab1.id && m.bgTabId === "bg-1"), true);
+  assert.equal(navMsgs.some((m) => m.action === "openExternal" && m.slot === "background" && m.tabId === uiTab1.id && m.bgTabId === "bg-1"), true);
+
+  // 1d. While user is parked on auto-following uiTab1, backend opens bg-4 -> smoothly follows to uiTab4 without stealing external focus
+  const externalInput = { id: "chatComposer" };
+  h.doc.activeElement = externalInput;
+  h.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "uibg_4",
+    chatId: "chat_ui_mbg",
+    action: "navigate",
+    target: "background",
+    tabId: "bg-4",
+    ok: true,
+    url: "https://mbg.test/four",
+    title: "Page Four",
+    loading: false,
+    activeBackgroundTabId: "bg-4",
+    evictedTabIds: ["bg-pop-1"],
+    backgroundTabs: [
+      { tabId: "bg-1", url: "https://mbg.test/one", title: "Page One", loading: false, active: false, updatedAt: 101 },
+      { tabId: "bg-2", url: "https://mbg.test/two", title: "Page Two", loading: false, active: false, updatedAt: 102 },
+      { tabId: "bg-4", url: "https://mbg.test/four", title: "Page Four", loading: false, active: true, updatedAt: 104 },
+    ],
+  });
+  const uiTab4 = cs.tabs.find((t) => t.kind === "browser" && h.wb._automation.getBrowserTabState("chat_ui_mbg", t.id)?.boundBgTabId === "bg-4");
+  assert.ok(uiTab4);
+  assert.equal(cs.activeTabId, uiTab4.id, "Active auto-following bg tab should smoothly follow latest active bg-4");
+  assert.equal(h.doc.activeElement, externalInput, "Smooth bg tab follow must NEVER steal external composer focus");
+  assert.equal(
+    cs.tabs.some((t) => t.id === uiTabPop.id),
+    false,
+    "Evicted bg-pop-1 mapped workbench tab should be automatically removed",
+  );
+  assert.equal(
+    h.apiCalls.some((c) => c.method === "DELETE" && c.url.includes("bg-pop-1")),
+    false,
+    "Server-initiated eviction must NOT loop back DELETE request",
+  );
+
+  // 1e. User manually closes uiTab2 -> sends closeBackgroundTab(tabId=uiTab2.id, bgTabId="bg-2") & DELETE .../bg-2?skipDispatch=1
+  const closeMsgStart = h.nativeMessages.length;
+  const closeApiStart = h.apiCalls.length;
+  h.wb._automation.closeTab("chat_ui_mbg", uiTab2.id);
+  assert.equal(
+    h.nativeMessages
+      .slice(closeMsgStart)
+      .some((m) => m.action === "closeBackgroundTab" && m.chatId === "chat_ui_mbg" && m.tabId === uiTab2.id && m.bgTabId === "bg-2"),
+    true,
+    "Manual close of mapped bg tab must notify native closeBackgroundTab with frontend tabId & explicit bgTabId",
+  );
+  assert.equal(
+    h.apiCalls.slice(closeApiStart).some((c) => c.method === "DELETE" && c.url.endsWith("/browser/tabs/bg-2?skipDispatch=1")),
+    true,
+    "Manual close of mapped bg tab must call DELETE /browser/tabs/bg-2?skipDispatch=1",
+  );
+
+  // ---- Part 2: Web fallback multi-bgIframe pool keyed by chatId::bgTabId ----
+  const hw = createMultiTabWorkbenchHarness({
+    native: false,
+    activeChatId: "chat_web_mbg",
+    chats: [
+      {
+        id: "chat_web_mbg",
+        title: "Web Multi-BG Chat",
+        resources: [],
+        previewDomain: "web-mbg.dev.example.test",
+        previewServers: [
+          {
+            id: "srv_web_mbg",
+            status: "running",
+            domain: "web-mbg.dev.example.test",
+            url: "https://web-mbg.dev.example.test",
+            localUrl: "http://127.0.0.1:45777",
+            port: 45777,
+          },
+        ],
+        members: [],
+      },
+    ],
+    onIframeSrcSet(iframe, src) {
+      if (src && src !== "about:blank") {
+        iframe.contentDocument.title = `Web:${src}`;
+        setTimeout(() => iframe.dispatchEvent({ type: "load" }), 5);
+      }
+    },
+  });
+
+  await hw.wb.handleBrowserCommand({
+    cmdId: "web_mbg_1",
+    chatId: "chat_web_mbg",
+    action: "navigate",
+    tabId: "bg-1",
+    params: { url: "https://web-mbg.dev.example.test/page-1" },
+  });
+  await hw.wb.handleBrowserCommand({
+    cmdId: "web_mbg_2",
+    chatId: "chat_web_mbg",
+    action: "navigate",
+    tabId: "bg-2",
+    params: { url: "https://web-mbg.dev.example.test/page-2" },
+  });
+  assert.equal(hw.wb._automation.getBgIframeCount(), 2, "Web fallback should keep 2 separate bgIframes keyed by chatId::bgTabId");
+  const wEntry1 = hw.wb._automation.getBgIframeEntry("chat_web_mbg", "bg-1");
+  const wEntry2 = hw.wb._automation.getBgIframeEntry("chat_web_mbg", "bg-2");
+  assert.ok(wEntry1 && wEntry2 && wEntry1.iframe !== wEntry2.iframe);
+  assert.equal(wEntry1.iframe.getAttribute("data-workbench-bg-tab"), "bg-1");
+  assert.equal(wEntry2.iframe.getAttribute("data-workbench-bg-tab"), "bg-2");
+
+  // Close bg-2 via close_tab -> destroys bg-2 iframe while preserving bg-1 iframe!
+  await hw.wb.handleBrowserCommand({
+    cmdId: "web_mbg_close2",
+    chatId: "chat_web_mbg",
+    action: "close_tab",
+    tabId: "bg-2",
+    params: { tabId: "bg-2" },
+  });
+  assert.equal(hw.wb._automation.getBgIframeCount(), 1);
+  assert.equal(hw.wb._automation.getBgIframeEntry("chat_web_mbg", "bg-2"), null);
+  assert.ok(hw.wb._automation.getBgIframeEntry("chat_web_mbg", "bg-1"));
+});
+
+test("QA P0/P1/P2 regressions (Background Multi-Tab): Swift close_tab nextActive payload, DELETE ?skipDispatch=1, backgroundTabClosed event, explicit bgTabId separation, and opener LRU protection", async () => {
+  // ---- P0-1: Swift close_tab returns top-level tabId=nextActive ("bg-1") & result.closedTabId="bg-2" -> MUST close bg-2, keep bg-1 ----
+  const nativeCmds = [];
+  const webEvents = [];
+  const bridge = new BrowserBridge({
+    getClientCount: () => 1,
+    broadcastSse: (event, payload) => webEvents.push({ event, payload }),
+    getNativeClientCount: () => 1,
+    broadcastNativeSse: (event, payload) => nativeCmds.push({ event, payload }),
+    logger: { log() {}, warn() {}, error() {} },
+  });
+
+  const nav1P = bridge.dispatchCommand("chat_p0_close", { action: "navigate", params: { url: "https://p0.test/one" } });
+  const nav1Cmd = nativeCmds[nativeCmds.length - 1].payload;
+  bridge.resolveCommandResult(nav1Cmd.cmdId, {
+    ok: true,
+    target: "background",
+    tabId: "bg-1",
+    result: { url: "https://p0.test/one", title: "One", loading: false },
+  });
+  await nav1P;
+
+  const nav2P = bridge.dispatchCommand("chat_p0_close", { action: "navigate", params: { url: "https://p0.test/two" } });
+  const nav2Cmd = nativeCmds[nativeCmds.length - 1].payload;
+  bridge.resolveCommandResult(nav2Cmd.cmdId, {
+    ok: true,
+    target: "background",
+    tabId: "bg-2",
+    result: { url: "https://p0.test/two", title: "Two", loading: false },
+  });
+  await nav2P;
+
+  const webLenBeforeClose = webEvents.length;
+  const close2P = bridge.dispatchCommand("chat_p0_close", {
+    action: "close_tab",
+    tabId: "bg-2",
+    params: { tabId: "bg-2" },
+  });
+  const close2Cmd = nativeCmds[nativeCmds.length - 1].payload;
+  assert.equal(close2Cmd.tabId, "bg-2");
+  // Simulate exact macOS Swift dispatchCommandResult payload for close_tab:
+  // top-level tabId is nextActive ("bg-1"), while result.closedTabId is the closed tab ("bg-2")
+  bridge.resolveCommandResult(close2Cmd.cmdId, {
+    ok: true,
+    target: "background",
+    tabId: "bg-1",
+    result: {
+      closedTabId: "bg-2",
+      activeTabId: "bg-1",
+      tabId: "bg-1",
+      target: "background",
+    },
+  });
+  const close2Res = await close2P;
+  assert.equal(close2Res.closed, true);
+  assert.equal(close2Res.closedTabId, "bg-2", "Must close target bg-2 instead of nextActive bg-1");
+  assert.equal(close2Res.activeBackgroundTabId, "bg-1");
+  assert.deepEqual(
+    bridge.getBackgroundTabs("chat_p0_close").tabs.map((t) => t.tabId),
+    ["bg-1"],
+    "Only bg-1 must survive after closing bg-2",
+  );
+  const close2End = webEvents
+    .slice(webLenBeforeClose)
+    .find((e) => e.event === "browser_native_activity" && e.payload.phase === "end");
+  assert.equal(close2End?.payload?.closedTabId, "bg-2");
+  assert.equal(close2End?.payload?.tabId, "bg-2");
+  assert.equal(close2End?.payload?.activeBackgroundTabId, "bg-1");
+  assert.deepEqual(
+    close2End?.payload?.backgroundTabs.map((t) => t.tabId),
+    ["bg-1"],
+  );
+
+  // ---- P2: ingestTelemetry background popup protects openedFromTabId (opener) during MAX_BACKGROUND_TABS=8 LRU eviction ----
+  const popChat = "chat_p2_opener";
+  for (let i = 1; i <= MAX_BACKGROUND_TABS; i++) {
+    await new Promise((r) => setTimeout(r, 2));
+    bridge.ingestTelemetry(popChat, {
+      source: "background",
+      tabId: `bg-${i}`,
+      navState: { url: `https://opener.test/p${i}`, title: `P${i}`, loading: false, makeActive: true },
+    });
+  }
+  assert.equal(bridge.getBackgroundTabs(popChat).tabs.length, 8);
+  // bg-1 is the oldest (lowest lastAccessedAt), yet it opens bg-pop-1 with openedFromTabId: "bg-1" -> bg-1 MUST be protected, evicting bg-2!
+  const popSummary = bridge.ingestTelemetry(popChat, {
+    source: "background",
+    tabId: "bg-pop-1",
+    navState: {
+      url: "https://opener.test/popup",
+      title: "Popup",
+      loading: false,
+      makeActive: true,
+      openedFromTabId: "bg-1",
+    },
+  });
+  assert.equal(popSummary.activeBackgroundTabId, "bg-pop-1");
+  const popTabIds = popSummary.backgroundTabs.map((t) => t.tabId);
+  assert.equal(popTabIds.length, 8);
+  assert.equal(popTabIds.includes("bg-1"), true, "Opener tab bg-1 must be protected from LRU eviction");
+  assert.equal(popTabIds.includes("bg-pop-1"), true);
+  assert.equal(popTabIds.includes("bg-2"), false, "Oldest unprotected tab bg-2 should be evicted instead");
+
+  // ---- P1-2a: Admin Server DELETE /api/chats/:chatId/browser/tabs/:tabId?skipDispatch=1 skips native close_tab and broadcasts activity ----
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-skip-dispatch-"));
+  const appDir = path.join(rootDir, "app");
+  fs.mkdirSync(appDir, { recursive: true });
+  const admin = createAdminServer({
+    rootDir,
+    configPath: path.join(rootDir, "config.json"),
+    port: 0,
+    autoStartBridge: false,
+    takeOverStandalone: false,
+    portlessEnabled: false,
+    initialConfig: { allowAllSessions: true, agent: { cwd: appDir } },
+  });
+  const { host, port } = await admin.start();
+  const base = `http://${host}:${port}`;
+  let nativeReq = null;
+  let webReq = null;
+  const nativeEvts = [];
+  const webSseEvts = [];
+  const openStream = (pathname, arr) =>
+    new Promise((resolve, reject) => {
+      const req = http.get(`${base}${pathname}`, (res) => {
+        let buf = "";
+        res.on("data", (chunk) => {
+          buf += chunk.toString("utf8");
+          let sep;
+          while ((sep = buf.indexOf("\n\n")) !== -1) {
+            const block = buf.slice(0, sep);
+            buf = buf.slice(sep + 2);
+            let eventName = "message";
+            const dataLines = [];
+            for (const line of block.split("\n")) {
+              if (line.startsWith("event:")) eventName = line.slice(6).trim();
+              else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+            }
+            if (dataLines.length) {
+              try {
+                arr.push({ event: eventName, data: JSON.parse(dataLines.join("\n")) });
+              } catch {}
+            }
+          }
+        });
+        resolve(req);
+      });
+      req.on("error", reject);
+    });
+
+  try {
+    const createRes = await (
+      await fetch(`${base}/api/chats`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: "SkipDispatch E2E", defaultCwd: appDir }),
+      })
+    ).json();
+    const chatId = createRes.chat.id;
+
+    nativeReq = await openStream("/api/native-browser/events", nativeEvts);
+    webReq = await openStream("/api/events", webSseEvts);
+    await waitForCondition(() => nativeEvts.some((e) => e.event === "ready"));
+    await waitForCondition(() => webSseEvts.some((e) => e.event === "status"));
+
+    // Seed bg-1 & bg-2 via direct telemetry
+    await fetch(`${base}/api/chats/${chatId}/browser/telemetry`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        source: "background",
+        tabId: "bg-1",
+        navState: { url: "https://sd.test/1", title: "SD 1", loading: false, makeActive: true },
+      }),
+    });
+    await fetch(`${base}/api/chats/${chatId}/browser/telemetry`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        source: "background",
+        tabId: "bg-2",
+        navState: { url: "https://sd.test/2", title: "SD 2", loading: false, makeActive: true },
+      }),
+    });
+
+    const nativeCmdCountBefore = nativeEvts.filter((e) => e.event === "browser_cmd").length;
+    const delRes = await (
+      await fetch(`${base}/api/chats/${chatId}/browser/tabs/bg-2?skipDispatch=1`, { method: "DELETE" })
+    ).json();
+    assert.equal(delRes.ok, true);
+    assert.equal(delRes.closed, true);
+    assert.equal(delRes.closedTabId, "bg-2");
+    assert.equal(delRes.activeBackgroundTabId, "bg-1");
+    assert.deepEqual(
+      delRes.tabs.map((t) => t.tabId),
+      ["bg-1"],
+    );
+    assert.equal(
+      nativeEvts.filter((e) => e.event === "browser_cmd").length,
+      nativeCmdCountBefore,
+      "DELETE ?skipDispatch=1 must NOT dispatch close_tab back to native SSE",
+    );
+    await waitForCondition(() =>
+      webSseEvts.some(
+        (e) =>
+          e.event === "browser_native_activity" &&
+          e.data?.phase === "end" &&
+          e.data?.closedTabId === "bg-2" &&
+          e.data?.activeBackgroundTabId === "bg-1",
+      ),
+    );
+  } finally {
+    nativeReq?.destroy?.();
+    webReq?.destroy?.();
+    await admin.stop();
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  }
+
+  // ---- P1-2b & P1-3: workbench.js backgroundTabClosed handling & explicit bgTabId (bound & unbound) without clobbering tabId ----
+  const h = createMultiTabWorkbenchHarness({
+    native: true,
+    activeChatId: "chat_p1_bg_proto",
+    chats: [
+      { id: "chat_p1_bg_proto", title: "BG Protocol Chat", resources: [], previewServers: [], members: [] },
+    ],
+  });
+  const cs = h.wb._automation.getOrCreateChatState("chat_p1_bg_proto");
+
+  // 1. Unbound legacy background tab (boundBgTabId === ""): syncBounds & toolbar actions keep frontend tabId & pass explicit bgTabId:""
+  h.wb.openTab("chat_p1_bg_proto", { kind: "browser", title: "浏览器" });
+  const legacyUiTab = cs.tabs.find((t) => t.kind === "browser");
+  const legacyBt = h.wb._automation.getBrowserTabState("chat_p1_bg_proto", legacyUiTab.id);
+  cs.browserShared.bgUrl = "https://legacy-bg.test/";
+  cs.browserShared.bgTitle = "Legacy BG";
+  legacyBt.viewingBackground = true;
+  assert.equal(legacyBt.boundBgTabId, "");
+
+  const unboundMsgStart = h.nativeMessages.length;
+  h.wb.syncNativeBrowserBounds({ force: true });
+  const unboundSync = h.nativeMessages.slice(unboundMsgStart).find((m) => m.action === "syncBounds" && m.visible === true);
+  assert.equal(unboundSync?.displaySlot, "background");
+  assert.equal(unboundSync?.tabId, legacyUiTab.id, "Unbound bg syncBounds must preserve frontend tabId");
+  assert.equal(unboundSync?.bgTabId, "", "Unbound bg syncBounds must explicitly pass empty bgTabId");
+
+  const unboundPane = h.wb._automation.getBrowserTabPane("chat_p1_bg_proto", legacyUiTab.id).paneEl;
+  const unboundToolStart = h.nativeMessages.length;
+  unboundPane.querySelector("[data-wb-nav='reload']").dispatchEvent({ type: "click" });
+  const unboundReload = h.nativeMessages.slice(unboundToolStart).find((m) => m.action === "reload");
+  assert.equal(unboundReload?.slot, "background");
+  assert.equal(unboundReload?.tabId, legacyUiTab.id);
+  assert.equal(unboundReload?.bgTabId, "");
+
+  // 2. Bound multi-bg tabs bg-1 & bg-2 -> address bar navigate & captureSnapshot keep frontend tabId and pass explicit bgTabId
+  h.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "p1_bind_1",
+    chatId: "chat_p1_bg_proto",
+    action: "navigate",
+    target: "background",
+    tabId: "bg-1",
+    ok: true,
+    url: "https://proto.test/1",
+    title: "Proto 1",
+    loading: false,
+    activeBackgroundTabId: "bg-1",
+    backgroundTabs: [{ tabId: "bg-1", url: "https://proto.test/1", title: "Proto 1", loading: false, active: true, updatedAt: 201 }],
+  });
+  h.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "p1_bind_2",
+    chatId: "chat_p1_bg_proto",
+    action: "navigate",
+    target: "background",
+    tabId: "bg-2",
+    ok: true,
+    url: "https://proto.test/2",
+    title: "Proto 2",
+    loading: false,
+    activeBackgroundTabId: "bg-2",
+    backgroundTabs: [
+      { tabId: "bg-1", url: "https://proto.test/1", title: "Proto 1", loading: false, active: false, updatedAt: 201 },
+      { tabId: "bg-2", url: "https://proto.test/2", title: "Proto 2", loading: false, active: true, updatedAt: 202 },
+    ],
+  });
+  const bgUiTab2 = cs.tabs.find(
+    (t) => t.kind === "browser" && h.wb._automation.getBrowserTabState("chat_p1_bg_proto", t.id)?.boundBgTabId === "bg-2",
+  );
+  assert.ok(bgUiTab2);
+  const bgPane2 = h.wb._automation.getBrowserTabPane("chat_p1_bg_proto", bgUiTab2.id).paneEl;
+  const urlInput2 = bgPane2.querySelector("[data-wb-browser-url]");
+  const navStart = h.nativeMessages.length;
+  urlInput2.value = "https://proto.test/2-edited";
+  urlInput2.dispatchEvent({ type: "keydown", key: "Enter", preventDefault() {} });
+  const navMsg2 = h.nativeMessages.slice(navStart).find((m) => m.action === "navigate");
+  assert.equal(navMsg2?.slot, "background");
+  assert.equal(navMsg2?.tabId, bgUiTab2.id, "Bound bg address-bar navigate must preserve frontend tabId");
+  assert.equal(navMsg2?.bgTabId, "bg-2", "Bound bg address-bar navigate must pass explicit bgTabId");
+
+  // 3. handleNativeBrowserEvent(type: "backgroundTabClosed") removes bg-2 mapped tab & syncs activeBgTabId="bg-1" without looping DELETE
+  const apiLenBeforeBgClosed = h.apiCalls.length;
+  h.win.__workbenchNativeBrowserEvent({
+    type: "backgroundTabClosed",
+    chatId: "chat_p1_bg_proto",
+    tabId: "bg-2",
+    activeTabId: "bg-1",
+    source: "background",
+  });
+  assert.equal(
+    cs.tabs.some((t) => t.id === bgUiTab2.id),
+    false,
+    "backgroundTabClosed must remove mapped workbench tab for bg-2",
+  );
+  assert.equal(cs.browserShared.activeBgTabId, "bg-1");
+  assert.equal(cs.browserShared.bgUrl, "https://proto.test/1");
+  assert.equal(
+    h.apiCalls.slice(apiLenBeforeBgClosed).some((c) => c.method === "DELETE"),
+    false,
+    "backgroundTabClosed from native must NOT fire redundant DELETE request",
+  );
 });

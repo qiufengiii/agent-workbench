@@ -1699,7 +1699,7 @@ export function buildRoleSystemPrompt(
     "- 绑定已监听本地端口到本对话专属预览域名：{\"type\":\"bind_preview_port\",\"port\":4321,\"label\":\"服务名称\"}",
     "- 启动/绑定隔离本地预览服务（支持 command/static/bind-port，严禁默认 pnpm run dev）：{\"type\":\"start_preview_server\",\"cwd\":\"可选工作目录\",\"command\":\"隔离启动命令（可用 {{domain}}/{{port}}）\",\"mode\":\"command|static|bind-port\",\"port\":4321,\"domain\":\"可选，默认本对话域名\",\"label\":\"服务名称\"}",
     "- 准备/刷新他人 PR/MR 对应分支隔离 Worktree（强制隔离不改主工作区，自动预装离线依赖）：{\"type\":\"prepare_mr_worktree\",\"mrUrl\":\"可选\",\"repoName\":\"可选\",\"sourceBranch\":\"可选\",\"waitForDeps\":true}",
-    "- 通知右侧浏览器打开页面（默认后台预热不抢占人工当前页面；仅需人工接管/登录时显式传 foreground:true）：{\"type\":\"browser_open\",\"url\":\"https://...\",\"title\":\"可选标题\",\"foreground\":false}",
+    "- 通知右侧浏览器打开页面（默认后台预热与智能多标签不抢占人工当前页面；新 URL 自动开新标签，可用 newTab/tabId/reuseTab 控制标签，仅需人工接管/登录时显式传 foreground:true）：{\"type\":\"browser_open\",\"url\":\"https://...\",\"title\":\"可选标题\",\"foreground\":false,\"newTab\":false,\"tabId\":\"可选\",\"reuseTab\":false}",
     "- 跨对话查阅历史（支持活跃与已归档协作对话）：{\"type\":\"lookup_chat\",\"query\":\"关键词\",\"includeArchived\":true}（全文检索其他对话）或 {\"type\":\"lookup_chat\",\"chatId\":\"<目标chatId>\",\"query\":\"可选聚焦关键词\"}（读取指定对话摘要、资源与关键消息并自动回喂给你继续回答）",
     "- 检索/读取长期经验记忆：{\"type\":\"search_memory\",\"query\":\"关键词\",\"kind\":\"可选 workflow|pitfall|preference|repo_knowledge\",\"scope\":\"可选 global|repo\"} 或 {\"type\":\"read_memory\",\"memoryId\":\"<mem_xxx>\"}（展开目录中某条工作流或经验的完整步骤并自动回喂）",
     "- 保存高价值可复用长期经验（当主人要求记住某流程/规范，或总结出稳定 SOP/避坑教训时）：{\"type\":\"save_memory\",\"kind\":\"workflow|pitfall|preference|repo_knowledge\",\"scope\":\"global|repo\",\"repoKey\":\"可选仓库名\",\"roles\":[\"all\"],\"title\":\"标题\",\"summary\":\"一句话摘要\",\"trigger\":\"适用场景\",\"content\":\"详细步骤或要点\",\"antiPatterns\":[\"可选避坑禁区\"],\"tags\":[\"标签\"]}",
@@ -1712,7 +1712,8 @@ export function buildRoleSystemPrompt(
   const browserBlock = [
     "【操作右侧浏览器与排查 Console / Network 能力】",
     "你可以通过 `run_command` 直接调用 `$WORKBENCH_BROWSER_CTL`（已自动注入 `WORKBENCH_BRIDGE_URL`、`WORKBENCH_CHAT_ID`、`WORKBENCH_PREVIEW_DOMAIN`、`WORKBENCH_BROWSER_CTL`）操控本对话右侧内置浏览器并读取实时控制台与网络日志：",
-    `- 导航与页面状态：\`node "$WORKBENCH_BROWSER_CTL" navigate "${previewUrl || "https://<本对话域名>"}"\`、\`state --live\`、\`dom --mode interactive\``,
+    `- 导航与页面状态：\`node "$WORKBENCH_BROWSER_CTL" navigate "${previewUrl || "https://<本对话域名>"}"\`（默认不同 URL 自动开新后台标签，可加 \`--new-tab\` / \`--same-tab\` / \`--tab <tabId>\`）、\`state --live\`、\`dom --mode interactive\``,
+    '- 多标签管理：`node "$WORKBENCH_BROWSER_CTL" tabs`（查看后台标签列表）、`new-tab [url]`、`switch-tab <tabId>`、`close-tab [tabId]`（其他交互命令均可加 `--tab <tabId>` 指定标签）',
     '- 页面交互：\`node "$WORKBENCH_BROWSER_CTL" click --selector "..."\`、\`type --selector "..." --text "..."\`、\`select --selector "..." --value "..."\`、\`scroll --delta-y 400\`、\`press Enter\`、\`wait --selector "..."\`、\`eval "..."\`',
     '- 查看控制台报错与日志：\`node "$WORKBENCH_BROWSER_CTL" console --level error\`（查看页面 Console 报错与日志，支持 `--level all|error|warn|log|info|debug`）',
     '- 查看网络异常请求：\`node "$WORKBENCH_BROWSER_CTL" network --failed\`（查看 4xx/5xx 响应体与资源加载失败，支持 `--status 5xx`、`--filter <关键词>`）',
@@ -9690,6 +9691,9 @@ export class CollabChatManager {
           const wantsForeground =
             action.foreground === true || String(action.target || "").trim().toLowerCase() === "foreground";
           const target = wantsForeground ? "foreground" : "background";
+          const tabId = String(action.tabId || "").trim();
+          const newTab = action.newTab === true;
+          const reuseTab = action.reuseTab === true || action.sameTab === true;
           if (this.deps.resourceManager?.registerExplicitResource) {
             try {
               this.deps.resourceManager.registerExplicitResource(
@@ -9719,6 +9723,9 @@ export class CollabChatManager {
                 action: "navigate",
                 params: { url: targetUrl },
                 target,
+                ...(tabId ? { tabId } : {}),
+                ...(newTab ? { newTab: true } : {}),
+                ...(reuseTab ? { reuseTab: true } : {}),
                 timeoutMs: Number(action.timeoutMs || 15000),
               });
               navigated = true;

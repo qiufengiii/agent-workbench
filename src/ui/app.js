@@ -19800,6 +19800,7 @@ async function refreshStateAfterReconnect({ force = false } = {}) {
       state.splitView && state.secondaryView?.kind === "chat" && state.secondaryView.id !== activeChatId
         ? state.secondaryView.id
         : "";
+    const statusReqStartedAt = Date.now();
     const reqs = [
       api("/api/status"),
       api("/api/chats?summary=1"),
@@ -19814,6 +19815,11 @@ async function refreshStateAfterReconnect({ force = false } = {}) {
     const [st, ch, ar, activeChatRes, secChatRes] = await Promise.all(reqs);
     if (st?.status) {
       state.status = st.status;
+      window.AgentWorkbench?.reconcileNativeBrowserActivity?.({
+        status: st.status,
+        reason: "reconnect_status",
+        beforeTs: statusReqStartedAt,
+      });
     }
     if (Array.isArray(st?.workspaces)) {
       state.workspaces = st.workspaces;
@@ -19930,6 +19936,7 @@ function connectSse() {
     sseReconnectAttempt = 0;
     setSseReconnectBanner(false);
     if (recovered) {
+      window.AgentWorkbench?.reconcileNativeBrowserActivity?.({ reason: "sse_reconnect" });
       void refreshStateAfterReconnect({ force: true });
     }
   };
@@ -19953,6 +19960,10 @@ function connectSse() {
     try {
       state.status = JSON.parse(ev.data);
       if (state.status?.collab) state.collabSummary = state.status.collab;
+      window.AgentWorkbench?.reconcileNativeBrowserActivity?.({
+        status: state.status,
+        reason: "status_event",
+      });
       scheduleUiFlush({ status: true });
     } catch {}
   });
@@ -20093,6 +20104,12 @@ function connectSse() {
   es.addEventListener("browser_telemetry", (ev) => {
     try {
       window.AgentWorkbench?.onBrowserTelemetryEvent?.(JSON.parse(ev.data));
+    } catch {}
+  });
+
+  es.addEventListener("browser_native_activity", (ev) => {
+    try {
+      window.AgentWorkbench?.onNativeBrowserActivityEvent?.(JSON.parse(ev.data));
     } catch {}
   });
 

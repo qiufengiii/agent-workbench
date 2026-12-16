@@ -2133,16 +2133,17 @@ export function createAdminServer(options = {}) {
 
   const recentLogs = [];
   const sseClients = new Set();
+  const nativeBrowserClients = new Set();
   const sessionTitleMap = new Map();
   let chatsRev = 0;
   let workspacesRev = 0;
   let auditRev = 0;
 
-  const broadcastSseRaw = (payload) => {
-    if (sseClients.size === 0) return;
-    for (const res of sseClients) {
+  const writeToSseClients = (clients, payload) => {
+    if (clients.size === 0) return;
+    for (const res of clients) {
       if (res.destroyed || res.writableEnded || res.writableLength > SSE_MAX_BACKPRESSURE_BYTES) {
-        sseClients.delete(res);
+        clients.delete(res);
         try {
           res.destroy();
         } catch {}
@@ -2151,15 +2152,24 @@ export function createAdminServer(options = {}) {
       try {
         res.write(payload);
       } catch {
-        sseClients.delete(res);
+        clients.delete(res);
       }
     }
   };
+
+  const broadcastSseRaw = (payload) => writeToSseClients(sseClients, payload);
+  const broadcastNativeSseRaw = (payload) => writeToSseClients(nativeBrowserClients, payload);
 
   const broadcastSse = (eventName, data) => {
     if (sseClients.size === 0) return;
     const payload = `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
     broadcastSseRaw(payload);
+  };
+
+  const broadcastNativeSse = (eventName, data) => {
+    if (nativeBrowserClients.size === 0) return;
+    const payload = `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
+    broadcastNativeSseRaw(payload);
   };
 
   // Async buffered log writer to avoid sync mkdirSync + appendFileSync on every log line
@@ -2338,15 +2348,17 @@ export function createAdminServer(options = {}) {
   };
 
   const closeRevokedSseClients = (revokedSessionId = null) => {
-    for (const clientRes of [...sseClients]) {
-      const sid = clientRes._remoteSessionId;
-      if (!sid) continue;
-      if (revokedSessionId === null || sid === revokedSessionId) {
-        sseClients.delete(clientRes);
-        try {
-          clientRes.end();
-        } catch {
-          // Ignore close errors
+    for (const clientSet of [sseClients, nativeBrowserClients]) {
+      for (const clientRes of [...clientSet]) {
+        const sid = clientRes._remoteSessionId;
+        if (!sid) continue;
+        if (revokedSessionId === null || sid === revokedSessionId) {
+          clientSet.delete(clientRes);
+          try {
+            clientRes.end();
+          } catch {
+            // Ignore close errors
+          }
         }
       }
     }
@@ -2661,6 +2673,8 @@ export function createAdminServer(options = {}) {
     new BrowserBridge({
       broadcastSse,
       getClientCount: () => sseClients.size,
+      broadcastNativeSse,
+      getNativeClientCount: () => nativeBrowserClients.size,
       logger,
       onEvent: (type, payload = {}) => {
         if (type === "browser_telemetry") {
@@ -3145,18 +3159,34 @@ export function createAdminServer(options = {}) {
     }
     const bridgeStatus = customBridgeStatus || bridge.getStatus();
     const { channelCapabilities, channelEndpoints } = buildPluginChannelMetadata(rawConfig);
+    const collabSummary = collabChats.getSummary();
+    const automationRunningCount =
+      typeof automationRunner.getRunningTaskIds === "function" ? automationRunner.getRunningTaskIds().length : 0;
+    const activeAgentRuns =
+      Number(bridgeStatus?.agent?.activeTurns || 0) +
+      Number(collabSummary?.busyMembers || 0) +
+      automationRunningCount;
+    const pendingBrowserCommands =
+      typeof browserBridge.getPendingCommandCount === "function"
+        ? Number(browserBridge.getPendingCommandCount() || 0)
+        : Number(browserBridge._pending?.size || 0);
     return {
       ...bridgeStatus,
       ...buildPluginChannelStatusAliases(bridgeStatus),
       channelCapabilities,
       channelEndpoints,
       plugins: pluginHost.getPluginList?.() || [],
-      collab: collabChats.getSummary(),
+      collab: collabSummary,
       workspaceCount: workspaceStore.count(),
       inbox: inboxSummary,
       automations: {
         activeCount: typeof automationStore.getActiveCount === "function" ? automationStore.getActiveCount() : 0,
-        runningCount: typeof automationRunner.getRunningTaskIds === "function" ? automationRunner.getRunningTaskIds().length : 0,
+        runningCount: automationRunningCount,
+      },
+      workbenchActivity: {
+        activeAgentRuns,
+        pendingBrowserCommands,
+        nativeBrowserClients: nativeBrowserClients.size,
       },
       memory: {
         enabled: normalizeMemoryConfig(rawConfig.memory || {}).enabled,
@@ -3705,8 +3735,12 @@ export function createAdminServer(options = {}) {
 
   // Single shared heartbeat timer for all SSE clients (replaces N per-client intervals)
   const ssePingTimer = setInterval(() => {
-    if (sseClients.size === 0) return;
-    broadcastSseRaw(": ping\n\n");
+    if (sseClients.size > 0) {
+      broadcastSseRaw(": ping\n\n");
+    }
+    if (nativeBrowserClients.size > 0) {
+      broadcastNativeSseRaw(": ping\n\n");
+    }
   }, 15000);
   ssePingTimer.unref?.();
 
@@ -3937,6 +3971,50 @@ export function createAdminServer(options = {}) {
         sseClients.delete(res);
       };
       req.on("close", cleanup);
+      res.on("error", cleanup);
+      return;
+    }
+
+    if (method === "GET" && pathname === "/api/native-browser/events") {
+      const forceAuth = Boolean(req._remoteReqOpts?.forceAuth);
+      const auth = req._remoteAuth || remoteAuth.authenticateRequest(req, { forceAuth });
+      const isLocalClient =
+        Boolean(auth?.isLoopback) ||
+        isTrustedLocalRequest(req, {
+          allowLoopbackBypass: true,
+          forceAuth,
+        });
+      const isAuthedRemote = Boolean(
+        auth?.authenticated && (auth.method === "bearer" || auth.method === "cookie"),
+      );
+      if (!isLocalClient && !isAuthedRemote) {
+        return sendJson(res, 403, {
+          ok: false,
+          error: "Forbidden: native browser event stream requires loopback or authenticated access",
+          code: "NATIVE_BROWSER_FORBIDDEN",
+        });
+      }
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        Connection: "keep-alive",
+        "X-Accel-Buffering": "no",
+      });
+      res._remoteSessionId = auth?.session?.id || null;
+      try {
+        res.write(`event: ready\ndata: ${JSON.stringify({ ok: true })}\n\n`);
+      } catch {
+        try {
+          res.destroy();
+        } catch {}
+        return;
+      }
+      nativeBrowserClients.add(res);
+      const cleanup = () => {
+        nativeBrowserClients.delete(res);
+      };
+      req.on("close", cleanup);
+      res.on("close", cleanup);
       res.on("error", cleanup);
       return;
     }
@@ -6310,10 +6388,12 @@ export function createAdminServer(options = {}) {
       requireChat(chatId);
       const body = await readJsonBody(req, 8 * 1024 * 1024);
       const source = typeof body.source === "string" ? body.source.trim().toLowerCase() : "";
+      const tabId = typeof body.tabId === "string" ? body.tabId.trim() : "";
       const summary = browserBridge.ingestTelemetry(chatId, {
         events: Array.isArray(body.events) ? body.events : [],
         navState: body.navState && typeof body.navState === "object" ? body.navState : null,
         source,
+        tabId,
       });
       return sendJson(res, 200, { ok: true, summary });
     }
@@ -6359,6 +6439,82 @@ export function createAdminServer(options = {}) {
       }
     }
 
+    const chatBrowserTabsMatch = pathname.match(/^\/api\/chats\/([^/]+)\/browser\/tabs$/);
+    if (method === "GET" && chatBrowserTabsMatch) {
+      const chatId = decodeURIComponent(chatBrowserTabsMatch[1]);
+      requireChat(chatId);
+      const bg = browserBridge.getBackgroundTabs(chatId);
+      const summary = browserBridge.getSummary(chatId);
+      return sendJson(res, 200, {
+        ok: true,
+        activeBackgroundTabId: bg.activeBackgroundTabId,
+        tabs: bg.tabs,
+        foregroundNavState: summary.foregroundNavState,
+        backgroundNavState: summary.backgroundNavState,
+        summary,
+      });
+    }
+
+    const chatBrowserTabItemMatch = pathname.match(/^\/api\/chats\/([^/]+)\/browser\/tabs\/([^/]+)$/);
+    if (method === "DELETE" && chatBrowserTabItemMatch) {
+      const chatId = decodeURIComponent(chatBrowserTabItemMatch[1]);
+      const tabId = decodeURIComponent(chatBrowserTabItemMatch[2]).trim();
+      requireChat(chatId);
+      if (!tabId) return sendJson(res, 400, { ok: false, error: "缺少 tabId 参数" });
+      const skipDispatchParam = String(urlObj.searchParams.get("skipDispatch") || "").trim().toLowerCase();
+      const skipDispatch = skipDispatchParam === "1" || skipDispatchParam === "true";
+      let dispatched = false;
+      if (!skipDispatch && nativeBrowserClients.size > 0) {
+        try {
+          await browserBridge.dispatchCommand(chatId, {
+            action: "close_tab",
+            target: "background",
+            tabId,
+            params: { tabId },
+            timeoutMs: 5000,
+          });
+          dispatched = true;
+        } catch {
+          // Fall through to local record cleanup below
+        }
+      }
+      const closedInfo = browserBridge.closeBackgroundTabRecord(chatId, tabId);
+      if (!dispatched && (closedInfo.closed || skipDispatch)) {
+        broadcastSse("browser_native_activity", {
+          phase: "end",
+          cmdId: "",
+          chatId,
+          action: "close_tab",
+          target: "background",
+          tabId,
+          closedTabId: tabId,
+          ok: true,
+          error: "",
+          url: closedInfo.summary.backgroundNavState?.url || "",
+          title: closedInfo.summary.backgroundNavState?.title || "",
+          loading: false,
+          activeBackgroundTabId: closedInfo.activeBackgroundTabId,
+          backgroundTabs: closedInfo.tabs.map((t) => ({
+            tabId: t.tabId,
+            url: t.url,
+            title: t.title,
+            loading: t.loading,
+            active: t.active,
+            updatedAt: t.updatedAt,
+          })),
+        });
+      }
+      chatsRev++;
+      return sendJson(res, 200, {
+        ok: true,
+        closed: dispatched || closedInfo.closed,
+        closedTabId: tabId,
+        activeBackgroundTabId: closedInfo.activeBackgroundTabId,
+        tabs: closedInfo.tabs,
+        summary: closedInfo.summary,
+      });
+    }
+
     const chatBrowserStateMatch = pathname.match(/^\/api\/chats\/([^/]+)\/browser\/state$/);
     if (method === "GET" && chatBrowserStateMatch) {
       const chatId = decodeURIComponent(chatBrowserStateMatch[1]);
@@ -6367,11 +6523,13 @@ export function createAdminServer(options = {}) {
         urlObj.searchParams.get("live") === "1" || urlObj.searchParams.get("live") === "true";
       const rawTarget = String(urlObj.searchParams.get("target") || "").trim().toLowerCase();
       const target = rawTarget === "foreground" ? "foreground" : "background";
+      const tabId = String(urlObj.searchParams.get("tabId") || "").trim();
       if (isLive) {
         const live = await browserBridge.dispatchCommand(chatId, {
           action: "state",
           params: {},
           target,
+          tabId,
           timeoutMs: Number(urlObj.searchParams.get("timeoutMs") || 15000),
         });
         const summary = browserBridge.getSummary(chatId);
@@ -6395,7 +6553,26 @@ export function createAdminServer(options = {}) {
       const timeoutMs = body.timeoutMs ? Number(body.timeoutMs) : undefined;
       const rawTarget = (String(body.target || "").trim() || String(params.target || "").trim()).toLowerCase();
       const target = rawTarget === "foreground" ? "foreground" : "background";
+      const tabId = String(body.tabId || params.tabId || "").trim();
+      const newTab = Boolean(body.newTab ?? params.newTab);
+      const reuseTab = Boolean(body.reuseTab ?? params.reuseTab);
+      const sameTab = Boolean(body.sameTab ?? params.sameTab);
       if (!action) return sendJson(res, 400, { ok: false, error: "缺少 action 参数" });
+
+      if (action === "tabs") {
+        const bg = browserBridge.getBackgroundTabs(chatId);
+        const summary = browserBridge.getSummary(chatId);
+        return sendJson(res, 200, {
+          ok: true,
+          result: {
+            activeBackgroundTabId: bg.activeBackgroundTabId,
+            tabs: bg.tabs,
+            foregroundNavState: summary.foregroundNavState,
+            backgroundNavState: summary.backgroundNavState,
+          },
+          summary,
+        });
+      }
 
       if (action === "console") {
         const logs = browserBridge.getConsoleLogs(chatId, {
@@ -6430,6 +6607,9 @@ export function createAdminServer(options = {}) {
 
       const ALLOWED_INTERACTIVE_ACTIONS = new Set([
         "navigate",
+        "new_tab",
+        "switch_tab",
+        "close_tab",
         "reload",
         "back",
         "forward",
@@ -6449,7 +6629,16 @@ export function createAdminServer(options = {}) {
         return sendJson(res, 400, { ok: false, error: `不支持的浏览器操作: ${action}` });
       }
 
-      const result = await browserBridge.dispatchCommand(chatId, { action, params, target, timeoutMs });
+      const result = await browserBridge.dispatchCommand(chatId, {
+        action,
+        params,
+        target,
+        tabId,
+        newTab,
+        reuseTab,
+        sameTab,
+        timeoutMs,
+      });
       if (action === "screenshot" && result?.dataBase64) {
         const saved = collabChats.addResource(chatId, {
           kind: "evidence",
@@ -6484,11 +6673,13 @@ export function createAdminServer(options = {}) {
       const cmdId = String(body.cmdId || "").trim();
       if (!cmdId) return sendJson(res, 400, { ok: false, error: "缺少 cmdId 参数" });
       const target = typeof body.target === "string" ? body.target.trim().toLowerCase() : "";
+      const tabId = typeof body.tabId === "string" ? body.tabId.trim() : "";
       const matched = browserBridge.resolveCommandResult(cmdId, {
         ok: body.ok !== false,
         result: body.result ?? null,
         error: String(body.error || ""),
         target,
+        tabId,
       });
       if (matched) chatsRev++;
       return sendJson(res, 200, { ok: true, matched });
@@ -7660,6 +7851,10 @@ export function createAdminServer(options = {}) {
       try { res.end(); } catch {}
     }
     sseClients.clear();
+    for (const res of nativeBrowserClients) {
+      try { res.end(); } catch {}
+    }
+    nativeBrowserClients.clear();
     await bridge.stop({ stopAllChannels: true });
     await pluginHost.unloadAll?.();
     remoteAuth.flush();
