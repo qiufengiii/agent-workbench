@@ -1,6 +1,6 @@
 /* ==========================================================================
-   Agent Workbench — Built-in PTY Terminal Tab Styles
-   Borderless calm monochrome integration with Workbench (Light & Dark)
+   Agent Workbench — Native-Grade Built-in Terminal (xterm.js + WS PTY)
+   Calm Monochrome · Edge-to-Edge · Light (#fafafa) & Dark (#0d0d10)
    ========================================================================== */
 
 .kt-root {
@@ -10,30 +10,51 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  background: transparent;
+  background: #fafafa;
 }
+
+html.dark .kt-root {
+  background: #0d0d10;
+}
+
+/* ==================== Minimal ~32px Topbar ==================== */
 
 .kt-topbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 6px 10px 8px;
-  border-bottom: none;
-  background: transparent;
+  gap: 6px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 8px;
+  background: var(--canvas, #ffffff);
+  border-bottom: 1px solid var(--border, rgba(24, 24, 27, 0.065));
   flex-shrink: 0;
-  flex-wrap: wrap;
+}
+
+html.dark .kt-topbar {
+  background: #0d0d10;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.kt-topbar-left {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
 }
 
 .kt-sessions-bar {
   display: flex;
   align-items: center;
-  gap: 3px;
+  gap: 2px;
   min-width: 0;
-  flex: 1;
   overflow-x: auto;
   scrollbar-width: none;
 }
+
 .kt-sessions-bar::-webkit-scrollbar {
   display: none;
 }
@@ -41,192 +62,312 @@
 .kt-session-tab {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  height: 26px;
-  padding: 0 7px 0 9px;
+  gap: 5px;
+  height: 24px;
+  padding: 0 6px 0 8px;
   border: none;
-  border-radius: 7px;
+  border-radius: 6px;
   background: transparent;
-  color: var(--text-muted);
+  color: var(--text-muted, #676771);
   font-size: 11.5px;
+  line-height: 1;
   cursor: pointer;
   white-space: nowrap;
   flex-shrink: 0;
   transition: background 0.12s ease, color 0.12s ease;
 }
+
 .kt-session-tab:hover {
-  background: var(--topbar-hover);
-  color: var(--text);
+  background: var(--topbar-hover, rgba(24, 24, 27, 0.055));
+  color: var(--text, #18181b);
 }
+
 .kt-session-tab.active {
-  background: var(--topbar-active);
-  color: var(--text);
-  font-weight: 560;
-  box-shadow: none;
+  background: var(--topbar-active, rgba(24, 24, 27, 0.085));
+  color: var(--text, #18181b);
+  font-weight: 540;
 }
+
 html.dark .kt-session-tab.active {
-  background: rgba(255, 255, 255, 0.1);
-  box-shadow: none;
+  background: rgba(255, 255, 255, 0.09);
+  color: var(--text, #f5f5f5);
 }
+
 .kt-session-tab.is-exited .kt-session-title {
-  opacity: 0.68;
+  opacity: 0.62;
+}
+
+.kt-session-title {
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .kt-dot {
-  width: 6px;
-  height: 6px;
+  width: 5px;
+  height: 5px;
   border-radius: 50%;
   flex-shrink: 0;
 }
+
 .kt-dot.is-running {
-  background: var(--green);
-}
-.kt-dot.is-exited {
-  background: var(--text-muted);
-  opacity: 0.5;
+  background: var(--green, #16a34a);
+  opacity: 0.85;
 }
 
+.kt-dot.is-exited {
+  background: var(--text-muted, #676771);
+  opacity: 0.42;
+}
+
+/* Close button hidden on inactive tabs by default; revealed on hover */
 .kt-session-close {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 16px;
-  height: 16px;
+  width: 15px;
+  height: 15px;
   padding: 0;
   border: none;
   border-radius: 4px;
   background: transparent;
-  color: var(--text-muted);
-  opacity: 0.65;
+  color: var(--text-muted, #676771);
+  opacity: 0;
+  pointer-events: none;
   cursor: pointer;
   transition: background 0.12s ease, color 0.12s ease, opacity 0.12s ease;
 }
+
+.kt-session-tab:hover .kt-session-close,
+.kt-session-tab:focus-within .kt-session-close {
+  opacity: 0.72;
+  pointer-events: auto;
+}
+
+.kt-session-tab.active .kt-session-close {
+  opacity: 0.52;
+  pointer-events: auto;
+}
+
+.kt-session-tab.active:hover .kt-session-close,
 .kt-session-close:hover {
-  opacity: 1;
-  background: var(--topbar-hover);
-  color: var(--text);
+  opacity: 1 !important;
+  background: var(--topbar-hover, rgba(24, 24, 27, 0.08));
+  color: var(--text, #18181b);
+}
+
+html.dark .kt-session-close:hover {
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--text, #f5f5f5);
+}
+
+/* Icon-only topbar controls */
+.kt-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--icon-muted, #6e6e78);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.12s ease, color 0.12s ease, opacity 0.12s ease;
+}
+
+.kt-icon-btn:hover:not(:disabled) {
+  background: var(--topbar-hover, rgba(24, 24, 27, 0.06));
+  color: var(--text, #18181b);
+}
+
+html.dark .kt-icon-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text, #f5f5f5);
+}
+
+.kt-icon-btn:disabled {
+  opacity: 0.34;
+  cursor: not-allowed;
 }
 
 .kt-actions {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 2px;
   flex-shrink: 0;
 }
 
-.kt-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 25px;
-  padding: 0 8px;
-  border: none;
-  border-radius: 7px;
-  background: transparent;
-  color: var(--text-muted);
-  font: inherit;
-  font-size: 11.3px;
-  font-weight: 500;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background 0.12s ease, color 0.12s ease, opacity 0.12s ease;
-}
-.kt-btn:hover:not(:disabled) {
-  background: var(--topbar-hover);
-  color: var(--text);
-}
-.kt-btn:disabled {
-  opacity: 0.4;
-  cursor: not-allowed;
-}
-
-/* Preserved Wave 4 high-contrast monochrome primary action (Light & Dark) */
-.kt-btn.primary {
-  background: var(--ink);
-  border-color: var(--ink);
-  color: var(--ink-inverse);
-}
-.kt-btn.primary:hover:not(:disabled) {
-  background: var(--ink);
-  border-color: var(--ink);
-  color: var(--ink-inverse);
-  opacity: 0.88;
-}
-html.dark .kt-btn.primary {
-  background: var(--ink);
-  border-color: var(--ink);
-  color: var(--ink-inverse);
-}
-html.dark .kt-btn.primary:hover:not(:disabled) {
-  background: var(--ink);
-  border-color: var(--ink);
-  color: var(--ink-inverse);
-  opacity: 0.88;
-}
-
-.kt-btn.danger:hover:not(:disabled) {
-  background: var(--red-soft);
-  color: var(--red-fg);
-}
+/* ==================== Inline State Banner (Error / Empty) ==================== */
 
 .kt-banner {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  margin: 0 10px 8px;
-  padding: 9px 12px;
+  padding: 8px 12px;
   border: none;
-  border-radius: 9px;
-  font-size: 11.6px;
-  background: var(--surface-subtle);
-  color: var(--text-secondary);
+  font-size: 12px;
+  background: var(--surface-subtle, #f2f3f5);
+  color: var(--text-secondary, #4a4a54);
   flex-shrink: 0;
 }
-.kt-banner .kt-btn:not(.primary) {
-  background: var(--surface);
-  color: var(--text-secondary);
+
+html.dark .kt-banner {
+  background: var(--surface-subtle, #16161a);
+  color: var(--text-secondary, #c0c0c7);
 }
-html.dark .kt-banner .kt-btn:not(.primary) {
-  background: rgba(255, 255, 255, 0.08);
-  color: var(--text-secondary);
-}
-.kt-banner .kt-btn:not(.primary):hover:not(:disabled) {
-  background: var(--topbar-active);
-  color: var(--text);
-}
+
 .kt-banner.is-error {
-  background: var(--red-soft);
-  color: var(--red-fg);
+  background: var(--red-soft, #fcebec);
+  color: var(--red-fg, #c10007);
 }
+
+html.dark .kt-banner.is-error {
+  background: var(--red-soft, rgba(220, 38, 38, 0.14));
+  color: var(--red-fg, #fca5a5);
+}
+
 .kt-banner.hidden {
   display: none !important;
 }
 
+.kt-banner-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 9px;
+  border: none;
+  border-radius: 6px;
+  background: var(--topbar-active, rgba(24, 24, 27, 0.08));
+  color: var(--text, #18181b);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease, opacity 0.12s ease;
+}
+
+html.dark .kt-banner-btn {
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--text, #f5f5f5);
+}
+
+.kt-banner-btn:hover {
+  opacity: 0.85;
+}
+
+/* ==================== Edge-to-Edge Terminal Viewport ==================== */
+
 .kt-viewport {
   flex: 1;
   min-height: 0;
-  overflow: auto;
-  margin: 0 10px;
-  padding: 11px 13px;
-  border: none;
-  border-radius: 10px;
-  background: #101116;
-  color: #e4e4e7;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  line-height: 1.48;
-  cursor: text;
+  width: 100%;
+  position: relative;
+  overflow: hidden;
+  padding: 6px 6px 6px 10px;
+  box-sizing: border-box;
+  background: #fafafa;
+  color: #18181b;
   outline: none;
+}
+
+html.dark .kt-viewport {
+  background: #0d0d10;
+  color: #e4e4e7;
+}
+
+.kt-term-pane {
+  display: none;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  position: relative;
+  overflow: hidden;
+}
+
+.kt-term-pane.is-active {
+  display: block;
+}
+
+/* xterm.js seamless canvas & IME integration */
+.kt-viewport .xterm {
+  width: 100%;
+  height: 100%;
+  padding: 0;
+}
+
+.kt-viewport .xterm .xterm-viewport {
+  background-color: transparent !important;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(24, 24, 27, 0.18) transparent;
+}
+
+html.dark .kt-viewport .xterm .xterm-viewport {
+  scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
+}
+
+.kt-viewport .xterm .xterm-viewport::-webkit-scrollbar {
+  width: 6px;
+}
+
+.kt-viewport .xterm .xterm-viewport::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.kt-viewport .xterm .xterm-viewport::-webkit-scrollbar-thumb {
+  background: rgba(24, 24, 27, 0.18);
+  border-radius: 999px;
+}
+
+.kt-viewport .xterm .xterm-viewport::-webkit-scrollbar-thumb:hover {
+  background: rgba(24, 24, 27, 0.32);
+}
+
+html.dark .kt-viewport .xterm .xterm-viewport::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.15);
+}
+
+html.dark .kt-viewport .xterm .xterm-viewport::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.28);
+}
+
+/* Chinese/CJK IME composition overlay synced to light/dark theme */
+.kt-viewport .xterm .composition-view {
+  background: #ffffff;
+  color: #18181b;
+  border-radius: 3px;
+  padding: 0 2px;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.14);
+}
+
+html.dark .kt-viewport .xterm .composition-view {
+  background: #1c1c22;
+  color: #f5f5f5;
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.45);
+}
+
+/* ==================== Lightweight Fallback Pre Renderer ==================== */
+
+.kt-viewport.is-fallback {
+  overflow: auto;
+  font-family: "SF Mono", Menlo, Monaco, "JetBrains Mono", ui-monospace, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.42;
+  cursor: text;
   user-select: text;
   -webkit-user-select: text;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(24, 24, 27, 0.18) transparent;
 }
-html.dark .kt-viewport {
-  background: #0a0a0d;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
-}
-.kt-viewport:focus {
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.1);
+
+html.dark .kt-viewport.is-fallback {
+  scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
 }
 
 .kt-output {
@@ -240,88 +381,6 @@ html.dark .kt-viewport {
 }
 
 .kt-placeholder {
-  color: #71717a;
-}
-
-.kt-input-bar {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 8px 10px 4px;
-  border-top: none;
-  background: transparent;
-  flex-shrink: 0;
-}
-
-.kt-prompt-sig {
-  font-family: var(--font-mono);
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text-muted);
+  color: var(--text-muted, #71717a);
   opacity: 0.7;
-  user-select: none;
-  padding-left: 2px;
-}
-
-.kt-cmd-input {
-  flex: 1;
-  min-width: 0;
-  height: 28px;
-  padding: 0 9px;
-  border: none;
-  border-radius: 7px;
-  background: rgba(24, 24, 27, 0.045);
-  color: var(--text);
-  font-family: var(--font-mono);
-  font-size: 11.6px;
-  transition: background 0.12s ease;
-}
-.kt-cmd-input:hover:not(:focus) {
-  background: rgba(24, 24, 27, 0.07);
-}
-.kt-cmd-input:focus {
-  outline: none;
-  background: var(--surface-subtle);
-}
-html.dark .kt-cmd-input {
-  background: rgba(255, 255, 255, 0.055);
-}
-html.dark .kt-cmd-input:hover:not(:focus) {
-  background: rgba(255, 255, 255, 0.08);
-}
-html.dark .kt-cmd-input:focus {
-  background: rgba(255, 255, 255, 0.095);
-}
-
-.kt-input-bar .kt-btn {
-  height: 28px;
-  background: rgba(24, 24, 27, 0.045);
-  color: var(--text-secondary);
-}
-html.dark .kt-input-bar .kt-btn {
-  background: rgba(255, 255, 255, 0.06);
-  color: var(--text-secondary);
-}
-.kt-input-bar .kt-btn:hover:not(:disabled) {
-  background: var(--topbar-hover);
-  color: var(--text);
-}
-
-.kt-statusbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 2px 12px 7px;
-  border-top: none;
-  background: transparent;
-  color: var(--text-muted);
-  opacity: 0.78;
-  font-size: 10.6px;
-  flex-shrink: 0;
-}
-.kt-status-text {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }

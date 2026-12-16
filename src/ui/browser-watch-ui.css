@@ -20,7 +20,6 @@
   min-height: 32px;
   padding: 5px 10px;
   background: var(--surface-subtle);
-  border-top: 1px solid var(--border);
   border-bottom: 1px solid var(--border);
   color: var(--text);
   font-family: var(--font-sans);
@@ -31,7 +30,6 @@
 
 html.dark .wb-watch-banner {
   background: var(--surface-subtle);
-  border-top-color: var(--border);
   border-bottom-color: var(--border);
   color: var(--text);
 }
@@ -148,7 +146,7 @@ html.dark .wb-watch-tab {
 
 .wb-watch-btn-resume {
   background: var(--surface);
-  border-color: var(--border-strong);
+  border-color: var(--border);
   color: var(--text);
 }
 
@@ -160,7 +158,7 @@ html.dark .wb-watch-tab {
 
 html.dark .wb-watch-btn-resume {
   background: var(--surface-raised);
-  border-color: var(--border-strong);
+  border-color: var(--border);
   color: var(--text);
 }
 

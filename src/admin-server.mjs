@@ -29,6 +29,7 @@ import {
 } from "./memory-hygiene.mjs";
 import { WorkspaceStore, normalizeWorkspaceFolders } from "./workspace-store.mjs";
 import { TerminalManager } from "./terminal-manager.mjs";
+import { createTerminalWsServer } from "./terminal-ws.mjs";
 import {
   stageFile as gitStageFile,
   unstageFile as gitUnstageFile,
@@ -7436,6 +7437,10 @@ export function createAdminServer(options = {}) {
     { name: "extensions-panel.js", attr: "src", re: /src="\/extensions-panel\.js(?:\?[^"]*)?"/ },
     { name: "inbox-panel.css", attr: "href", re: /href="\/inbox-panel\.css(?:\?[^"]*)?"/ },
     { name: "inbox-panel.js", attr: "src", re: /src="\/inbox-panel\.js(?:\?[^"]*)?"/ },
+    { name: "vendor/xterm/xterm.css", attr: "href", re: /href="\/vendor\/xterm\/xterm\.css(?:\?[^"]*)?"/ },
+    { name: "vendor/xterm/xterm.js", attr: "src", re: /src="\/vendor\/xterm\/xterm\.js(?:\?[^"]*)?"/ },
+    { name: "vendor/xterm/addon-fit.js", attr: "src", re: /src="\/vendor\/xterm\/addon-fit\.js(?:\?[^"]*)?"/ },
+    { name: "vendor/xterm/addon-web-links.js", attr: "src", re: /src="\/vendor\/xterm\/addon-web-links\.js(?:\?[^"]*)?"/ },
     { name: "terminal-tab.css", attr: "href", re: /href="\/terminal-tab\.css(?:\?[^"]*)?"/ },
     { name: "terminal-tab.js", attr: "src", re: /src="\/terminal-tab\.js(?:\?[^"]*)?"/ },
     { name: "permission-dock.css", attr: "href", re: /href="\/permission-dock\.css(?:\?[^"]*)?"/ },
@@ -7821,7 +7826,42 @@ export function createAdminServer(options = {}) {
     }
   };
 
+  const terminalWsServer = createTerminalWsServer({
+    terminalManager,
+    logger,
+    authenticateUpgrade: (req, _urlObj, reqOpts = {}) => {
+      const forceAuth = Boolean(reqOpts.forceAuth);
+      const trustProxyClientIp = Boolean(reqOpts.trustProxyClientIp);
+      const auth = remoteAuth.authenticateRequest(req, { forceAuth });
+      if (remoteAuth.isAuthRequired({ forceAuth })) {
+        if (!auth.authenticated) {
+          return { ok: false, statusCode: 401, error: "Unauthorized" };
+        }
+        if (auth.method === "cookie" && !auth.isLoopback) {
+          const csrf = validateCsrf(
+            { method: "POST", headers: req.headers, socket: req.socket },
+            { trustProxyClientIp },
+          );
+          if (!csrf.ok) {
+            return { ok: false, statusCode: 403, error: "CSRF validation failed" };
+          }
+        }
+      }
+      return { ok: true, auth };
+    },
+    validateChat: (chatId) => {
+      const chat = collabChats.getRawChat(chatId);
+      if (!chat) {
+        const err = new Error(`Chat not found: ${chatId}`);
+        err.statusCode = 404;
+        throw err;
+      }
+      return chat;
+    },
+  });
+
   const server = http.createServer((req, res) => handleHttpRequest(req, res));
+  terminalWsServer.attachServer(server);
 
   // Periodically push fresh pool/status snapshot (e.g. standby readiness) to connected UIs only when changed
   const statusHeartbeat = setInterval(() => {
@@ -7901,6 +7941,7 @@ export function createAdminServer(options = {}) {
         const candidateTunnel = http.createServer((req, res) =>
           handleHttpRequest(req, res, { forceAuth: true, trustProxyClientIp: true }),
         );
+        terminalWsServer.attachServer(candidateTunnel, { forceAuth: true, trustProxyClientIp: true });
         await new Promise((resolve, reject) => {
           candidateTunnel.once("error", reject);
           candidateTunnel.listen(bindPort, "127.0.0.1", () => {
@@ -7937,6 +7978,7 @@ export function createAdminServer(options = {}) {
           const cert = fs.readFileSync(resolvedCert);
           const key = fs.readFileSync(resolvedKey);
           const candidateTls = https.createServer({ cert, key }, (req, res) => handleHttpRequest(req, res));
+          terminalWsServer.attachServer(candidateTls);
           await new Promise((resolve, reject) => {
             candidateTls.once("error", reject);
             candidateTls.listen(tlsCfg.port, host, () => {
@@ -8010,6 +8052,7 @@ export function createAdminServer(options = {}) {
     } else {
       automationRunner.stop?.();
     }
+    terminalWsServer.closeAll?.();
     unsubTerminalEvents?.();
     terminalManager.closeAll?.();
     permissionGuard.dispose?.();
@@ -8070,6 +8113,7 @@ export function createAdminServer(options = {}) {
     permissionGuard,
     checkpointManager,
     terminalManager,
+    terminalWsServer,
     automationStore,
     automationRunner,
     extensionsManager,
