@@ -15,6 +15,12 @@ import { CollabChatManager, ROLE_TEMPLATES, normalizeCollabRecoveryConfig } from
 import { DEFAULT_PREVIEW_DOMAIN_SUFFIX, ResourceManager } from "./resource-manager.mjs";
 import { BrowserBridge } from "./browser-bridge.mjs";
 import { BrowserWatcherManager } from "./browser-watcher.mjs";
+import {
+  BROWSER_PROXY_PREFIX,
+  BROWSER_PROXY_ROOT,
+  createBrowserProxyHandler,
+  resolveBrowserProxyLogicalUrl,
+} from "./browser-proxy.mjs";
 import { readConversationTranscriptWorkLog } from "./agy-pool.mjs";
 import { searchConversations } from "./conversation-search.mjs";
 import { MemoryStore, normalizeMemoryConfig } from "./memory-store.mjs";
@@ -2745,6 +2751,8 @@ export function createAdminServer(options = {}) {
   const resolveLogicalPreviewUrl = (rawUrl, chatId = "") => {
     const clean = String(rawUrl || "").trim();
     if (!clean) return "";
+    const browserProxyLogical = resolveBrowserProxyLogicalUrl(clean);
+    if (browserProxyLogical) return browserProxyLogical;
     let parsed;
     try {
       parsed = clean.startsWith("/") ? new URL(clean, "http://127.0.0.1") : new URL(clean);
@@ -3975,6 +3983,18 @@ export function createAdminServer(options = {}) {
     proxyScriptCache.set(key, hit);
     return hit;
   };
+
+  const handleBrowserProxy = createBrowserProxyHandler({
+    resourceManager,
+    getCachedProxyScripts,
+    getSelfPorts: () =>
+      [actualListeningPort, actualTunnelPort, actualTlsPort].filter(
+        (p) => Number.isInteger(p) && p > 0,
+      ),
+    timeoutMs: options.browserProxyTimeoutMs,
+    env: options.browserProxyEnv || process.env,
+    logger,
+  });
 
   const handleApi = async (req, res, urlObj) => {
     const pathname = urlObj.pathname;
@@ -5982,6 +6002,12 @@ export function createAdminServer(options = {}) {
         mimeType: resolved.mimeType || guessMimeFromExt(resolved.filePath),
         cacheControl: "public, max-age=86400",
       });
+      return;
+    }
+
+    // Generic same-origin built-in browser reverse proxy (external sites, arbitrary local ports & *.localhost)
+    if (pathname === BROWSER_PROXY_ROOT || pathname.startsWith(BROWSER_PROXY_PREFIX)) {
+      await handleBrowserProxy(req, res, urlObj);
       return;
     }
 

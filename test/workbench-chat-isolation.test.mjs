@@ -335,6 +335,7 @@ function createIsolationHarness({
   const windowListeners = new Map();
   const docListeners = new Map();
   const createdForegroundIframes = [];
+  const windowOpenCalls = [];
   let closeSplitViewCalls = 0;
 
   const body = createMockElement("body");
@@ -370,6 +371,15 @@ function createIsolationHarness({
 
       // Browser view elements
       if (s.includes("data-wb-browser-viewport")) {
+        for (const navAct of ["back", "forward", "reload"]) {
+          const navBtn = createMockElement("button", elementOpts);
+          navBtn.classList.add("icon-btn");
+          navBtn.setAttribute("data-wb-nav", navAct);
+          const navTag = s.match(new RegExp(`<button[^>]*data-wb-nav="${navAct}"[^>]*>`, "i"))?.[0] || "";
+          navBtn.disabled = /\bdisabled\b/.test(navTag);
+          bodyEl.appendChild(navBtn);
+        }
+
         const urlMatch = s.match(/data-wb-browser-url[^>]*value="([^"]*)"/i);
         const urlInput = createMockElement("input", elementOpts);
         urlInput.classList.add("wb-browser-url");
@@ -404,7 +414,11 @@ function createIsolationHarness({
 
         const inspectBtn = createMockElement("button", elementOpts);
         inspectBtn.classList.add("wb-btn");
-        if (s.includes('class="wb-btn active" data-wb-browser-inspect')) inspectBtn.classList.add("active");
+        const inspectTag = s.match(/<button[^>]*data-wb-browser-inspect[^>]*>/i)?.[0] || "";
+        if (/\bactive\b/.test(inspectTag)) inspectBtn.classList.add("active");
+        inspectBtn.disabled = /\bdisabled\b/.test(inspectTag);
+        const inspectTitleMatch = inspectTag.match(/\btitle="([^"]*)"/i);
+        if (inspectTitleMatch) inspectBtn.title = inspectTitleMatch[1];
         inspectBtn.setAttribute("data-wb-browser-inspect", "");
         bodyEl.appendChild(inspectBtn);
 
@@ -733,7 +747,9 @@ function createIsolationHarness({
       const idx = arr.indexOf(fn);
       if (idx >= 0) arr.splice(idx, 1);
     },
-    open() {},
+    open(...args) {
+      windowOpenCalls.push(args);
+    },
   };
   win.window = win;
 
@@ -858,6 +874,7 @@ function createIsolationHarness({
     nativeMessages,
     apiCalls,
     createdForegroundIframes,
+    windowOpenCalls,
     getSlotEl,
     getTabsEl,
     getBodyEl,
@@ -1140,7 +1157,7 @@ test("Multi-chat persistent slots: switching to closed chat hides prior slot wit
   assert.equal(slotA.classList.contains("hidden"), true, "chat_a slot must be hidden when viewing closed chat_b");
   assert.equal(h.getSlotEl("chat_b"), null, "Closed chat_b should not instantiate any slot DOM");
   assert.equal(h.getIframe("chat_a"), iframeA, "chat_a iframe stays alive while hidden");
-  assert.equal(iframeA.src, "https://web-a.example/app");
+  assert.equal(iframeA.src, "/api/browser-proxy/https/web-a.example/app");
 
   // Telemetry from hidden chat_a iframe attributes strictly to chat_a (never chat_b), and inspectMode/elementPicked are blocked
   const csA = h.wb._automation.getChatState("chat_a");
@@ -1214,8 +1231,8 @@ test("Multi-chat persistent slots: switching to closed chat hides prior slot wit
   assert.equal(h.workbenchPane.classList.contains("hidden"), true);
   assert.equal(slotA.classList.contains("hidden"), true);
   assert.equal(slotB.classList.contains("hidden"), true);
-  assert.equal(iframeA.src, "https://web-a.example/app");
-  assert.equal(iframeB.src, "https://web-b.example/panel");
+  assert.equal(iframeA.src, "/api/browser-proxy/https/web-a.example/app");
+  assert.equal(iframeB.src, "/api/browser-proxy/https/web-b.example/panel");
 
   h.wb.onWorkspaceRendered();
   assert.equal(slotA.classList.contains("hidden"), false);
@@ -1224,7 +1241,7 @@ test("Multi-chat persistent slots: switching to closed chat hides prior slot wit
   h.wb.hide("chat_a");
   assert.equal(h.workbenchPane.classList.contains("hidden"), true);
   assert.equal(slotA.classList.contains("hidden"), true);
-  assert.equal(iframeA.src, "https://web-a.example/app");
+  assert.equal(iframeA.src, "/api/browser-proxy/https/web-a.example/app");
 });
 
 test("Explicit destruction: closing individual browser tab tears down iframe, closing last tab destroys slot, and onChatRemoved destroys both active and hidden slots cleanly", async () => {
@@ -1239,7 +1256,7 @@ test("Explicit destruction: closing individual browser tab tears down iframe, cl
   // Switching to files tab hides the persistent browser panes host WITHOUT destroying the live iframe (zero-reload)
   const slotA = h.getSlotEl("chat_a");
   assert.equal(slotA.querySelector("[data-wb-browser-panes-host]").classList.contains("hidden"), true);
-  assert.equal(iframeA1.src, "https://destroy-a.example/", "Switching to files tab must preserve live browser iframe");
+  assert.equal(iframeA1.src, "/api/browser-proxy/https/destroy-a.example/", "Switching to files tab must preserve live browser iframe");
 
   // Switch back to browser tab -> reuses exact same live iframeA1, then explicitly close ONLY the browser tab via tab × button
   const csA = h.wb._automation.getChatState("chat_a");
@@ -1248,7 +1265,7 @@ test("Explicit destruction: closing individual browser tab tears down iframe, cl
   browserTabEl.dispatchEvent({ type: "click", target: { closest: () => null } });
   const iframeA2 = h.getIframe("chat_a");
   assert.equal(iframeA2, iframeA1, "Returning from files tab must reuse the exact same live iframe without reload");
-  assert.equal(iframeA2.src, "https://destroy-a.example/");
+  assert.equal(iframeA2.src, "/api/browser-proxy/https/destroy-a.example/");
 
   const closeBrowserBtn = h.getTabsEl("chat_a").querySelector(`[data-wb-close-tab="${browserTab.id}"]`);
   closeBrowserBtn.dispatchEvent({ type: "click", stopPropagation() {} });
@@ -1285,7 +1302,7 @@ test("Explicit destruction: closing individual browser tab tears down iframe, cl
   assert.equal(h.wb._automation.getChatSlot("chat_a"), null);
   assert.equal(h.getSlotEl("chat_b").classList.contains("hidden"), false, "Removing chat_a must NOT disrupt active chat_b");
   assert.equal(h.getIframe("chat_b"), iframeStayB);
-  assert.equal(iframeStayB.src, "https://stay-b.example/");
+  assert.equal(iframeStayB.src, "/api/browser-proxy/https/stay-b.example/");
 
   // Removing currently active chat_b destroys chat_b slot & hides pane
   h.wb.onChatRemoved("chat_b");
@@ -1671,7 +1688,7 @@ test("SplitView suspends and restores per-chat workbench slot without destroying
   assert.equal(h.workbenchPane.classList.contains("hidden"), true);
   assert.equal(slotA.classList.contains("hidden"), true, "splitView must hide slotA via .hidden");
   assert.equal(h.getIframe("chat_a"), iframeA, "splitView must keep slotA live iframe intact");
-  assert.equal(iframeA.src, "https://split-a.example/");
+  assert.equal(iframeA.src, "/api/browser-proxy/https/split-a.example/");
 
   // 3. Background SSE / chat / liveTick / native events during splitView must NEVER mutate hidden slot DOM or reveal pane
   const chatA = h.bridge.state.chats.find((c) => c.id === "chat_a");
@@ -2041,4 +2058,339 @@ test("Calm Monochrome CSS contract: flat 7px tabs, overflow:visible tabbar, 6px 
     /\.wb-browser-dropdown\.wb-browser-more-menu\s*\{[^}]*left:\s*auto;[^}]*right:\s*0;[^}]*z-index:\s*60;/s,
     "Browser '···' menu must enforce left:auto, right:0, z-index:60",
   );
+});
+
+test("Web fallback generic browser proxy routing: previewServer priority, external/local/localhost/IPv6 encoding, round-trip decode & anti-double-wrap", () => {
+  const h = createIsolationHarness({ native: false, activeChatId: "chat_a" });
+  const { buildBrowserProxyUrl, decodeBrowserProxyUrl, isProxiedBrowserSrc, buildIframeSrcForUrl, normalizeNavUrl } = h.wb._test;
+
+  assert.equal(typeof buildBrowserProxyUrl, "function");
+  assert.equal(typeof decodeBrowserProxyUrl, "function");
+  assert.equal(typeof isProxiedBrowserSrc, "function");
+
+  const servers = [
+    { id: "srv_ui", status: "running", domain: "ui.localhost", url: "https://ui.localhost", localUrl: "http://127.0.0.1:4321", port: 4321 },
+  ];
+
+  // 1. Running previewServer still takes priority via /api/preview-proxy/
+  const previewRes = buildIframeSrcForUrl("https://ui.localhost/dashboard?tab=1#top", servers);
+  assert.equal(previewRes.src, "/api/preview-proxy/srv_ui/dashboard?tab=1#top");
+  assert.equal(previewRes.proxied, true);
+  assert.equal(previewRes.proxyKind, "preview-proxy");
+  assert.equal(previewRes.server?.id, "srv_ui");
+
+  // 2. External HTTPS URL routes via /api/browser-proxy/
+  const extUrl = "https://github.com/openai/codex?a=1#h";
+  const extRes = buildIframeSrcForUrl(extUrl, servers);
+  assert.equal(extRes.src, "/api/browser-proxy/https/github.com/openai/codex?a=1#h");
+  assert.equal(extRes.proxied, true);
+  assert.equal(extRes.proxyKind, "browser-proxy");
+  assert.equal(extRes.server, null);
+  assert.equal(decodeBrowserProxyUrl(extRes.src), extUrl);
+
+  // 3. Unregistered local port & *.localhost route via /api/browser-proxy/
+  const localUrl = "http://127.0.0.1:3000/app";
+  const localRes = buildIframeSrcForUrl(localUrl, servers);
+  assert.equal(localRes.src, "/api/browser-proxy/http/127.0.0.1:3000/app");
+  assert.equal(localRes.proxied, true);
+  assert.equal(localRes.proxyKind, "browser-proxy");
+  assert.equal(decodeBrowserProxyUrl(localRes.src), localUrl);
+
+  const subLocalhostUrl = normalizeNavUrl("other.localhost:5173/docs");
+  assert.equal(subLocalhostUrl, "http://other.localhost:5173/docs");
+  const subLocalhostRes = buildIframeSrcForUrl(subLocalhostUrl, servers);
+  assert.equal(subLocalhostRes.src, "/api/browser-proxy/http/other.localhost:5173/docs");
+  assert.equal(decodeBrowserProxyUrl(subLocalhostRes.src), subLocalhostUrl);
+
+  // 4. IPv6 URL encodes [ and ] as %5B / %5D and round-trips cleanly
+  const ipv6Url = "http://[::1]:3000/app?x=1#frag";
+  const ipv6Encoded = buildBrowserProxyUrl(ipv6Url);
+  assert.equal(ipv6Encoded, "/api/browser-proxy/http/%5B::1%5D:3000/app?x=1#frag");
+  assert.equal(decodeBrowserProxyUrl(ipv6Encoded), ipv6Url);
+  const ipv6Iframe = buildIframeSrcForUrl(ipv6Url, servers);
+  assert.equal(ipv6Iframe.src, ipv6Encoded);
+  assert.equal(ipv6Iframe.proxied, true);
+  assert.equal(ipv6Iframe.proxyKind, "browser-proxy");
+
+  // Full same-origin href & backend encodeURIComponent IPv6 segment also decode accurately; foreign origin or invalid scheme is rejected
+  assert.equal(decodeBrowserProxyUrl(`${h.win.location.origin}${ipv6Encoded}`), ipv6Url);
+  assert.equal(decodeBrowserProxyUrl("/api/browser-proxy/http/%5B%3A%3A1%5D%3A3000/app?x=1#frag"), ipv6Url);
+  assert.equal(decodeBrowserProxyUrl("https://evil.example/api/browser-proxy/https/github.com/"), "");
+  assert.equal(decodeBrowserProxyUrl("/api/browser-proxy/javascript/alert(1)/"), "");
+  assert.equal(decodeBrowserProxyUrl("/api/preview-proxy/srv_ui/dashboard"), "");
+
+  // 5. Self-pointing protection: never double-wrap workbench's own proxy paths
+  const selfBrowserProxyFull = `${h.win.location.origin}/api/browser-proxy/https/github.com/openai/codex?a=1#h`;
+  assert.equal(buildBrowserProxyUrl(selfBrowserProxyFull), "/api/browser-proxy/https/github.com/openai/codex?a=1#h");
+  const noWrapBrowser = buildIframeSrcForUrl(selfBrowserProxyFull, servers);
+  assert.equal(noWrapBrowser.src, "/api/browser-proxy/https/github.com/openai/codex?a=1#h");
+  assert.equal(noWrapBrowser.proxied, true);
+  assert.equal(noWrapBrowser.proxyKind, "browser-proxy");
+
+  const selfPreviewProxyFull = `${h.win.location.origin}/api/preview-proxy/srv_ui/demo?x=1`;
+  assert.equal(buildBrowserProxyUrl(selfPreviewProxyFull), "/api/preview-proxy/srv_ui/demo?x=1");
+  const noWrapPreview = buildIframeSrcForUrl(selfPreviewProxyFull, servers);
+  assert.equal(noWrapPreview.src, "/api/preview-proxy/srv_ui/demo?x=1");
+  assert.equal(noWrapPreview.proxied, true);
+  assert.equal(noWrapPreview.proxyKind, "preview-proxy");
+  assert.equal(noWrapPreview.server?.id, "srv_ui");
+
+  // Relative proxy paths also avoid double wrapping
+  assert.equal(buildBrowserProxyUrl("/api/browser-proxy/https/example.com/"), "/api/browser-proxy/https/example.com/");
+  assert.equal(isProxiedBrowserSrc("/api/preview-proxy/srv_ui/"), true);
+  assert.equal(isProxiedBrowserSrc("/api/browser-proxy/https/github.com/"), true);
+  assert.equal(isProxiedBrowserSrc(`${h.win.location.origin}/api/browser-proxy/https/github.com/`), true);
+  assert.equal(isProxiedBrowserSrc("https://github.com/"), false);
+  assert.equal(isProxiedBrowserSrc("about:blank"), false);
+});
+
+test("Web fallback proxy runtime sync: workbench-proxy-nav updates toolbar in place without iframe reload, workbench-proxy-open respects newTab, and onload decodes redirects", async () => {
+  const h = createIsolationHarness({ native: false, activeChatId: "chat_a" });
+
+  // Open an external URL in Web fallback mode
+  h.wb.openTab("chat_a", { kind: "browser", url: "https://github.com/openai", title: "OpenAI" });
+  const slotA = h.getSlotEl("chat_a");
+  const iframeA = h.getIframe("chat_a");
+  const urlInputA = h.getUrlInput("chat_a");
+  const csA = h.wb._automation.getChatState("chat_a");
+  const tabA = csA.tabs.find((t) => t.kind === "browser");
+  const btA = csA.browserTabs.get(tabA.id);
+
+  assert.equal(iframeA.src, "/api/browser-proxy/https/github.com/openai");
+  const iframeCountBefore = h.createdForegroundIframes.length;
+  const srcBeforeNav = iframeA.src;
+
+  // 1. workbench-proxy-nav updates bt.url / tab.url / bt.title / tab.title / urlInput and reports telemetry WITHOUT reloading iframe
+  const apiCountBefore = h.apiCalls.length;
+  h.dispatchWindowMessage({
+    origin: h.win.location.origin,
+    source: iframeA.contentWindow,
+    data: {
+      type: "workbench-proxy-nav",
+      url: "https://github.com/openai/codex?tab=readme#top",
+      title: "openai/codex",
+    },
+  });
+
+  assert.equal(h.getIframe("chat_a"), iframeA, "workbench-proxy-nav must reuse exact same iframe instance");
+  assert.equal(h.createdForegroundIframes.length, iframeCountBefore, "workbench-proxy-nav must NEVER recreate iframe");
+  assert.equal(iframeA.src, srcBeforeNav, "workbench-proxy-nav must NEVER mutate iframe.src or reload frame");
+  assert.equal(btA.url, "https://github.com/openai/codex?tab=readme#top");
+  assert.equal(tabA.url, "https://github.com/openai/codex?tab=readme#top");
+  assert.equal(btA.title, "openai/codex");
+  assert.equal(tabA.title, "openai/codex");
+  assert.equal(urlInputA.value, "https://github.com/openai/codex?tab=readme#top");
+  const tabTitleEl = h.getTabsEl("chat_a").querySelector(`[data-wb-tab="${tabA.id}"] .wb-tab-title`);
+  assert.equal(tabTitleEl?.textContent, "openai/codex");
+
+  const navTelemetry = h.apiCalls.slice(apiCountBefore).find((c) => c.url.endsWith("/browser/telemetry") && c.body?.navState?.url === "https://github.com/openai/codex?tab=readme#top");
+  assert.ok(navTelemetry, "workbench-proxy-nav must report navState telemetry");
+  assert.equal(navTelemetry.body.navState.title, "openai/codex");
+
+  // 2. When urlInput is focused, workbench-proxy-nav must NOT overwrite what the user is typing
+  h.doc.activeElement = urlInputA;
+  urlInputA.value = "https://user-typing.example";
+  h.dispatchWindowMessage({
+    origin: h.win.location.origin,
+    source: iframeA.contentWindow,
+    data: {
+      type: "workbench-proxy-nav",
+      url: "https://github.com/openai/codex/issues",
+      title: "Issues · codex",
+    },
+  });
+  assert.equal(btA.url, "https://github.com/openai/codex/issues");
+  assert.equal(urlInputA.value, "https://user-typing.example", "Focused urlInput must not be overwritten by proxy-nav");
+  h.doc.activeElement = null;
+
+  // 3. iframe onload with /api/browser-proxy/... location automatically decodes redirected/clicked real URL & title
+  iframeA.contentWindow.location = {
+    pathname: "/api/browser-proxy/https/github.com/openai/codex/pulls",
+    search: "?q=is%3Aopen",
+    hash: "#list",
+    href: `${h.win.location.origin}/api/browser-proxy/https/github.com/openai/codex/pulls?q=is%3Aopen#list`,
+    reload() {},
+  };
+  iframeA.contentDocument.title = "Pull Requests · codex";
+  iframeA.dispatchEvent({ type: "load" });
+  assert.equal(btA.url, "https://github.com/openai/codex/pulls?q=is%3Aopen#list");
+  assert.equal(tabA.url, "https://github.com/openai/codex/pulls?q=is%3Aopen#list");
+  assert.equal(urlInputA.value, "https://github.com/openai/codex/pulls?q=is%3Aopen#list");
+  assert.equal(btA.title, "Pull Requests · codex");
+  assert.equal(tabA.title, "Pull Requests · codex");
+
+  // 4. workbench-proxy-open respects newTab=false (same tab), newTab=true (new tab), rejects invalid scheme, never calls window.open
+  h.dispatchWindowMessage({
+    origin: h.win.location.origin,
+    source: iframeA.contentWindow,
+    data: { type: "workbench-proxy-open", url: "javascript:alert(1)", newTab: true },
+  });
+  assert.equal(csA.tabs.length, 1, "Invalid scheme in workbench-proxy-open must be ignored");
+
+  h.dispatchWindowMessage({
+    origin: h.win.location.origin,
+    source: iframeA.contentWindow,
+    data: { type: "workbench-proxy-open", url: "http://127.0.0.1:3000/dashboard", newTab: false },
+  });
+  assert.equal(csA.tabs.length, 1, "workbench-proxy-open with newTab:false must stay in current tab");
+  assert.equal(btA.url, "http://127.0.0.1:3000/dashboard");
+  assert.equal(iframeA.src, "/api/browser-proxy/http/127.0.0.1:3000/dashboard");
+  assert.equal(urlInputA.value, "http://127.0.0.1:3000/dashboard");
+
+  h.dispatchWindowMessage({
+    origin: h.win.location.origin,
+    source: iframeA.contentWindow,
+    data: { type: "workbench-proxy-open", url: "https://docs.example.com/guide", newTab: true },
+  });
+  assert.equal(csA.tabs.length, 2, "workbench-proxy-open with newTab:true must open a new browser tab");
+  const tab2 = csA.tabs.find((t) => t.id === csA.activeTabId);
+  assert.notEqual(tab2.id, tabA.id);
+  const panes = slotA.querySelectorAll("[data-wb-browser-tab-pane]");
+  const iframe2 = panes[panes.length - 1].querySelector("[data-wb-browser-iframe]");
+  assert.equal(iframe2.src, "/api/browser-proxy/https/docs.example.com/guide");
+  assert.equal(h.windowOpenCalls.length, 0, "workbench-proxy-open must NEVER break out via window.open");
+});
+
+test("Web fallback UX & capabilities: IME Enter guard, back/forward/reload sync, inspect & bg/fg browser commands on generic /api/browser-proxy/ pages, and updated Web copy", async () => {
+  const h = createIsolationHarness({ native: false, activeChatId: "chat_a" });
+
+  // 1. Blank browser tab in Web mode shows updated same-origin proxy hint & inspect tooltip
+  h.wb.openTab("chat_a", { kind: "browser", title: "浏览器" });
+  const emptyHtml = h.getActiveBodyHtml("chat_a");
+  assert.match(emptyHtml, /已通过同源代理支持浏览网页/);
+  const blankInspectBtn = h.getSlotEl("chat_a").querySelector("[data-wb-browser-inspect]");
+  assert.equal(blankInspectBtn.disabled, true);
+  assert.match(blankInspectBtn.title, /同源代理/);
+
+  // 2. urlInput Enter during IME composition (isComposing: true) must NOT navigate
+  const blankUrlInput = h.getUrlInput("chat_a");
+  blankUrlInput.value = "https://github.com/openai/codex";
+  let prevented = false;
+  blankUrlInput.dispatchEvent({ type: "keydown", key: "Enter", isComposing: true, preventDefault() { prevented = true; } });
+  assert.equal(prevented, false, "IME composing Enter must not call preventDefault or trigger navigation");
+  assert.equal(h.getIframe("chat_a"), null, "IME composing Enter must not navigate");
+
+  // Normal Enter navigates via /api/browser-proxy/
+  blankUrlInput.dispatchEvent({ type: "keydown", key: "Enter", isComposing: false, preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  const iframeA = h.getIframe("chat_a");
+  assert.ok(iframeA);
+  assert.equal(iframeA.src, "/api/browser-proxy/https/github.com/openai/codex");
+
+  // 3. Inspect button is enabled on generic /api/browser-proxy/ page and posts inspect mode to iframe
+  const slotA = h.getSlotEl("chat_a");
+  const inspectBtn = slotA.querySelector("[data-wb-browser-inspect]");
+  assert.equal(inspectBtn.disabled, false, "Inspect button must be enabled for generic /api/browser-proxy/ pages");
+  inspectBtn.dispatchEvent({ type: "click" });
+  assert.equal(h.wb._automation.getChatState("chat_a").browser.inspectMode, true);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(iframeA.contentWindow.postedMessages.at(-1))),
+    { data: { type: "workbench-inspect-mode", enabled: true }, origin: h.win.location.origin },
+  );
+
+  // 4. Back / Forward / Reload buttons work on proxied iframe and sync address bar
+  let backCalls = 0;
+  let fwdCalls = 0;
+  let reloadCalls = 0;
+  iframeA.contentWindow.location = {
+    pathname: "/api/browser-proxy/https/github.com/openai/codex",
+    search: "",
+    hash: "",
+    reload() {
+      reloadCalls++;
+    },
+  };
+  iframeA.contentWindow.history = {
+    back() {
+      backCalls++;
+      iframeA.contentWindow.location.pathname = "/api/browser-proxy/https/github.com/openai";
+      iframeA.contentDocument.title = "OpenAI";
+    },
+    forward() {
+      fwdCalls++;
+      iframeA.contentWindow.location.pathname = "/api/browser-proxy/https/github.com/openai/codex";
+      iframeA.contentDocument.title = "Codex";
+    },
+  };
+
+  slotA.querySelector('[data-wb-nav="back"]').dispatchEvent({ type: "click" });
+  assert.equal(backCalls, 1);
+  assert.equal(h.getUrlInput("chat_a").value, "https://github.com/openai");
+
+  slotA.querySelector('[data-wb-nav="forward"]').dispatchEvent({ type: "click" });
+  assert.equal(fwdCalls, 1);
+  assert.equal(h.getUrlInput("chat_a").value, "https://github.com/openai/codex");
+
+  slotA.querySelector('[data-wb-nav="reload"]').dispatchEvent({ type: "click" });
+  assert.equal(reloadCalls, 1, "Reload on same-origin proxied iframe should invoke contentWindow.location.reload()");
+
+  // 5. Foreground browser automation command succeeds on /api/browser-proxy/ iframe
+  const origPost = iframeA.contentWindow.postMessage;
+  iframeA.contentWindow.postMessage = (data, origin) => {
+    origPost(data, origin);
+    if (data?.type === "workbench-browser-cmd") {
+      setTimeout(() => {
+        h.dispatchWindowMessage({
+          origin: h.win.location.origin,
+          source: iframeA.contentWindow,
+          data: {
+            type: "workbench-browser-cmd-result",
+            cmdId: data.cmdId,
+            ok: true,
+            result: { clicked: true, url: "/api/browser-proxy/https/github.com/openai/codex/releases", title: "Releases" },
+          },
+        });
+      }, 5);
+    }
+  };
+  await h.wb.handleBrowserCommand({
+    cmdId: "cmd_proxy_fg_click",
+    chatId: "chat_a",
+    action: "click",
+    target: "foreground",
+    params: { selector: "a.releases" },
+  });
+  const fgAck = h.apiCalls.find((c) => c.url.endsWith("/browser/command-result") && c.body?.cmdId === "cmd_proxy_fg_click");
+  assert.equal(fgAck?.body?.ok, true, "Foreground browser command must succeed on /api/browser-proxy/ page");
+  assert.equal(h.getUrlInput("chat_a").value, "https://github.com/openai/codex/releases");
+
+  // 6. Background browser automation navigate + dom command succeeds on generic /api/browser-proxy/ external URL
+  const bgNavP = h.wb.handleBrowserCommand({
+    cmdId: "cmd_proxy_bg_nav",
+    chatId: "chat_b",
+    action: "navigate",
+    target: "background",
+    params: { url: "https://example.org/docs" },
+  });
+  await waitMs(10);
+  const bgEntry = h.wb._automation.getBgIframeEntry("chat_b");
+  assert.ok(bgEntry?.iframe);
+  assert.equal(bgEntry.src, "/api/browser-proxy/https/example.org/docs");
+  bgEntry.iframe.contentDocument = { title: "Example Docs" };
+  bgEntry.iframe.contentWindow = {
+    postMessage(data, origin) {
+      if (data?.type === "workbench-browser-cmd") {
+        setTimeout(() => {
+          h.dispatchWindowMessage({
+            origin: h.win.location.origin,
+            source: bgEntry.iframe.contentWindow,
+            data: { type: "workbench-browser-cmd-result", cmdId: data.cmdId, ok: true, result: { nodes: 12 } },
+          });
+        }, 5);
+      }
+    },
+  };
+  bgEntry.iframe.dispatchEvent({ type: "load" });
+  await bgNavP;
+
+  await h.wb.handleBrowserCommand({
+    cmdId: "cmd_proxy_bg_dom",
+    chatId: "chat_b",
+    action: "dom",
+    target: "background",
+    params: { mode: "interactive" },
+  });
+  const bgDomAck = h.apiCalls.find((c) => c.url.endsWith("/browser/command-result") && c.body?.cmdId === "cmd_proxy_bg_dom");
+  assert.equal(bgDomAck?.body?.ok, true, "Background browser command must succeed on /api/browser-proxy/ page");
+  assert.equal(bgDomAck?.body?.result?.nodes, 12);
 });
