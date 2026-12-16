@@ -3127,6 +3127,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             ? explicitCommandTabId(from: dict, params: params)
             : resolvedCommandTabId(from: dict, params: params, chatId: chatId, target: target)
         let evictedTabIds = extractEvictedTabIds(from: dict, params: params)
+        let silent = boolValue(dict["silent"]) || boolValue(params["silent"])
 
         executeAgentCommand(
             cmdId: cmdId,
@@ -3136,7 +3137,8 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             params: params,
             target: target,
             directHttp: true,
-            evictedTabIds: evictedTabIds
+            evictedTabIds: evictedTabIds,
+            silent: silent
         )
     }
 
@@ -4831,6 +4833,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 ? explicitCommandTabId(from: dict, params: params)
                 : resolvedCommandTabId(from: dict, params: params, chatId: chatId, target: target)
             let evictedTabIds = extractEvictedTabIds(from: dict, params: params)
+            let silent = boolValue(dict["silent"]) || boolValue(params["silent"])
             executeAgentCommand(
                 cmdId: cmdId,
                 chatId: chatId,
@@ -4838,7 +4841,8 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 command: command,
                 params: params,
                 target: target,
-                evictedTabIds: evictedTabIds
+                evictedTabIds: evictedTabIds,
+                silent: silent
             )
 
         default:
@@ -5538,16 +5542,19 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         params: [String: Any],
         target: BrowserSlotSource = .background,
         directHttp: Bool = false,
-        evictedTabIds: [String] = []
+        evictedTabIds: [String] = [],
+        silent: Bool = false
     ) {
         guard !cmdId.isEmpty else { return }
-        beginActiveNativeBrowserCommand(cmdId: cmdId)
+        if !silent {
+            beginActiveNativeBrowserCommand(cmdId: cmdId)
+        }
 
         let normChat = normalizedChatId(chatId)
         let cmd = command.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
         // Evict any stale background slots requested by server/caller
-        if !evictedTabIds.isEmpty {
+        if !silent && !evictedTabIds.isEmpty {
             let requestedTab = normalizedTabId(tabId)
             for evTid in evictedTabIds where !evTid.isEmpty && evTid != requestedTab {
                 teardownAutomationSlot(chatId: normChat, tabId: evTid)
@@ -5773,9 +5780,14 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         let resolvedTargetTabId = target == .foreground
             ? normalizedTabId(tabId)
             : normalizedBackgroundTabId(tabId, chatId: normChat)
-        let slotOpt = target == .foreground
-            ? ensureBrowserSlot(chatId: normChat, tabId: resolvedTargetTabId)
-            : ensureAutomationSlot(chatId: normChat, tabId: resolvedTargetTabId, makeActive: false)
+        let slotOpt: BrowserChatSlot?
+        if silent {
+            slotOpt = existingSlot(chatId: normChat, tabId: resolvedTargetTabId, source: target)
+        } else {
+            slotOpt = target == .foreground
+                ? ensureBrowserSlot(chatId: normChat, tabId: resolvedTargetTabId)
+                : ensureAutomationSlot(chatId: normChat, tabId: resolvedTargetTabId, makeActive: false)
+        }
         guard let slot = slotOpt else {
             dispatchCommandResult(
                 cmdId: cmdId,
@@ -5784,18 +5796,33 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 target: target,
                 ok: false,
                 result: nil,
-                error: "原生浏览器容器未就绪",
+                error: silent ? "目标浏览器标签页未打开" : "原生浏览器容器未就绪",
                 directHttp: directHttp
             )
             return
         }
-        ensureSlotMountedWithNonZeroFrame(slot)
+        if !silent {
+            ensureSlotMountedWithNonZeroFrame(slot)
+        }
         let slotTabId = slot.tabId
 
         let pageDependentCommands: Set<String> = [
             "screenshot", "eval", "state", "dom", "click", "type", "fill", "select", "scroll", "press_key", "wait_for",
         ]
         if pageDependentCommands.contains(cmd) {
+            if silent && (slot.isRecoveringAfterTermination || slot.needsReloadAfterTermination) {
+                dispatchCommandResult(
+                    cmdId: cmdId,
+                    chatId: chatId,
+                    tabId: slotTabId,
+                    target: target,
+                    ok: false,
+                    result: nil,
+                    error: "网页渲染进程正在恢复，跳过静默探测",
+                    directHttp: directHttp
+                )
+                return
+            }
             if slot.isRecoveringAfterTermination {
                 let recoverDisplayUrl = slot.lastLoadedURL.isEmpty ? "当前页面" : slot.lastLoadedURL
                 logNativeBrowser("joining in-flight WebContent recovery before cmd=\(cmd) chatId=\(chatId) url=\(recoverDisplayUrl)")
@@ -5822,7 +5849,8 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                         rawCommand: command,
                         params: params,
                         target: target,
-                        directHttp: directHttp
+                        directHttp: directHttp,
+                        silent: silent
                     )
                 }
                 return
@@ -5866,7 +5894,8 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                         rawCommand: command,
                         params: params,
                         target: target,
-                        directHttp: directHttp
+                        directHttp: directHttp,
+                        silent: silent
                     )
                 }
                 slot.webView.load(URLRequest(url: recoverUrl))
@@ -5882,7 +5911,8 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             rawCommand: command,
             params: params,
             target: target,
-            directHttp: directHttp
+            directHttp: directHttp,
+            silent: silent
         )
     }
 
@@ -5894,11 +5924,12 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         rawCommand: String,
         params: [String: Any],
         target: BrowserSlotSource,
-        directHttp: Bool
+        directHttp: Bool,
+        silent: Bool = false
     ) {
         let slotTabId = slot.tabId
         let bwv = slot.webView
-        if slot.isBackground {
+        if slot.isBackground && !silent {
             slot.activeAutomationCommandIds.insert(cmdId)
             (bwv as? BackgroundAutomationWebView)?.clearUserInteraction()
         }
@@ -6114,7 +6145,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                     safeParams["noCursor"] = true
                 }
             }
-            let cursorEligible = cmd != "state" && cmd != "dom" && cmd != "wait_for"
+            let cursorEligible = !silent && cmd != "state" && cmd != "dom" && cmd != "wait_for"
             if cursorEligible && !boolValue(safeParams["noCursor"]) {
                 slot.hasAgentCursorOverlay = true
             }

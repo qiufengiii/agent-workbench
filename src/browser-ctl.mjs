@@ -14,6 +14,10 @@ const BOOLEAN_FLAGS = new Set([
   "new-tab",
   "same-tab",
   "reuse-tab",
+  "url-changed",
+  "title-changed",
+  "no-bring-to-front",
+  "all",
   "help",
   "h",
 ]);
@@ -44,6 +48,9 @@ const USAGE_TEXT = [
   "  dom [--selector <css>] [--mode interactive|text|html] [--max-chars <n>] [--target background|foreground] [--tab <tabId>]",
   "  eval <jsExpression> [--target background|foreground] [--tab <tabId>]",
   "  screenshot [--title <str>] [--linked-test <id>] [--target background|foreground] [--tab <tabId>]",
+  "  watches",
+  "  watch [--reason <str>] [--resume <str>] [--member <memberId>|--member-id <memberId>] [--selector <css>] [--selector-gone <css>] [--text <str>] [--text-gone <str>] [--url-changed] [--url-contains <str>] [--url-not-contains <str>] [--url-matches <regex>] [--title-changed] [--title-contains <str>] [--js <expr>] [--match-mode any|all] [--poll <ms>] [--timeout <ms>] [--no-bring-to-front] [--target background|foreground] [--tab <tabId>]",
+  "  unwatch [watchId] [--member-id <memberId>|--member <memberId>] [--all]",
 ].join("\n");
 
 function makeCliError(message, statusCode = 0) {
@@ -69,10 +76,141 @@ function resolveEnvValue(env, primaryKey, suffixRe) {
   return "";
 }
 
+function splitCommaValues(raw, { preserveBrackets = false } = {}) {
+  const text = String(raw ?? "");
+  if (!text.trim()) return [];
+  const out = [];
+  let cur = "";
+  let quote = "";
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "\\" && i + 1 < text.length) {
+      const next = text[i + 1];
+      if (next === "," && !quote && paren === 0 && bracket === 0 && brace === 0) {
+        cur += ",";
+        i++;
+        continue;
+      }
+      cur += ch + next;
+      i++;
+      continue;
+    }
+    if (preserveBrackets) {
+      if (quote) {
+        cur += ch;
+        if (ch === quote) quote = "";
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        quote = ch;
+        cur += ch;
+        continue;
+      }
+      if (ch === "(") {
+        paren++;
+        cur += ch;
+        continue;
+      }
+      if (ch === ")" && paren > 0) {
+        paren--;
+        cur += ch;
+        continue;
+      }
+      if (ch === "[") {
+        bracket++;
+        cur += ch;
+        continue;
+      }
+      if (ch === "]" && bracket > 0) {
+        bracket--;
+        cur += ch;
+        continue;
+      }
+      if (ch === "{") {
+        brace++;
+        cur += ch;
+        continue;
+      }
+      if (ch === "}" && brace > 0) {
+        brace--;
+        cur += ch;
+        continue;
+      }
+    }
+    if (ch === "," && !quote && paren === 0 && bracket === 0 && brace === 0) {
+      const trimmed = cur.trim();
+      if (trimmed) out.push(trimmed);
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+
+  const tail = cur.trim();
+  if (tail) out.push(tail);
+  return out;
+}
+
+function collectConditionValues(flagValues, keys, { splitCommas = true, preserveBrackets = false } = {}) {
+  const primaryFlag = keys[0];
+  const out = [];
+  const seen = new Set();
+  let hadFlag = false;
+
+  for (const key of keys) {
+    const rawList = flagValues[key];
+    if (!Array.isArray(rawList) || rawList.length === 0) continue;
+    hadFlag = true;
+    for (const raw of rawList) {
+      const parts = splitCommas
+        ? splitCommaValues(raw, { preserveBrackets })
+        : [String(raw ?? "").trim()].filter(Boolean);
+      for (const item of parts) {
+        if (!seen.has(item)) {
+          seen.add(item);
+          out.push(item);
+        }
+      }
+    }
+  }
+
+  if (hadFlag && out.length === 0) {
+    throw makeCliError(`Missing value for --${primaryFlag}`);
+  }
+  return out;
+}
+
+function combineJsExpressions(list, matchMode = "any") {
+  if (list.length === 0) return "";
+  if (list.length === 1) return list[0];
+  const joiner = matchMode === "all" ? " && " : " || ";
+  return list
+    .map((code) => {
+      try {
+        new Function(`return (\n${code}\n);`);
+        return `Boolean((${code}))`;
+      } catch {
+        return `Boolean((function(){\n${code}\n})())`;
+      }
+    })
+    .join(joiner);
+}
+
 export function parseBrowserCtlArgs(argv = [], env = process.env) {
   const tokens = Array.isArray(argv) ? argv.map((a) => String(a)) : [];
   const flags = {};
+  const flagValues = {};
   const positional = [];
+
+  const setFlag = (key, val) => {
+    flags[key] = val;
+    if (!flagValues[key]) flagValues[key] = [];
+    flagValues[key].push(val);
+  };
 
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
@@ -81,23 +219,28 @@ export function parseBrowserCtlArgs(argv = [], env = process.env) {
       break;
     }
     if (tok === "-h" || tok === "--help") {
-      flags.help = true;
+      setFlag("help", true);
       continue;
     }
     if (tok.startsWith("--") && tok.length > 2) {
       const eqIdx = tok.indexOf("=");
       if (eqIdx > 2) {
         const key = tok.slice(2, eqIdx).trim();
-        const val = tok.slice(eqIdx + 1);
-        flags[key] = val;
+        const rawVal = tok.slice(eqIdx + 1);
+        if (BOOLEAN_FLAGS.has(key)) {
+          const low = rawVal.trim().toLowerCase();
+          setFlag(key, !(low === "false" || low === "0" || low === "no" || low === "off"));
+        } else {
+          setFlag(key, rawVal);
+        }
       } else {
         const key = tok.slice(2).trim();
         if (BOOLEAN_FLAGS.has(key)) {
-          flags[key] = true;
+          setFlag(key, true);
         } else if (i + 1 < tokens.length) {
-          flags[key] = tokens[++i];
+          setFlag(key, tokens[++i]);
         } else {
-          flags[key] = "";
+          setFlag(key, "");
         }
       }
       continue;
@@ -114,6 +257,13 @@ export function parseBrowserCtlArgs(argv = [], env = process.env) {
     .replace(/\/+$/, "");
   const chatId = String(
     flags.chat || resolveEnvValue(env, "WORKBENCH_CHAT_ID", /^[A-Z0-9]+_CHAT_ID$/) || "",
+  ).trim();
+  const memberId = String(
+    flags["member-id"] ||
+      flags.memberId ||
+      flags.member ||
+      resolveEnvValue(env, "WORKBENCH_MEMBER_ID", /^[A-Z0-9]+(?:_[A-Z0-9]+)*_MEMBER_ID$/) ||
+      "",
   ).trim();
 
   if (flags.help || !command || command === "help") {
@@ -508,6 +658,166 @@ export function parseBrowserCtlArgs(argv = [], env = process.env) {
       method: "POST",
       url: `${base}/command`,
       body: withTarget({ action: "screenshot", params }),
+    };
+  }
+
+  if (command === "watches") {
+    return {
+      command: "watches",
+      bridgeUrl,
+      chatId,
+      method: "GET",
+      url: `${base}/watches`,
+      body: null,
+    };
+  }
+
+  if (command === "watch") {
+    const reason = String(flags.reason || "").trim();
+    const resumePrompt = String(flags.resume || flags["resume-prompt"] || flags.resumePrompt || "").trim();
+
+    let matchMode = "";
+    if ("match-mode" in flags || "matchMode" in flags) {
+      const rawMode = String(flags["match-mode"] ?? flags.matchMode ?? "").trim().toLowerCase();
+      if (rawMode !== "any" && rawMode !== "all") {
+        throw makeCliError(`Invalid --match-mode "${flags["match-mode"] ?? flags.matchMode}": expected any or all`);
+      }
+      matchMode = rawMode;
+    }
+
+    let pollIntervalMs;
+    const rawPoll = flags.poll !== undefined ? flags.poll : flags.pollIntervalMs;
+    if (rawPoll !== undefined) {
+      if (rawPoll === "") {
+        throw makeCliError('Invalid numeric value for --poll: ""');
+      }
+      pollIntervalMs = parseFiniteNumber(rawPoll, "poll");
+      if (pollIntervalMs <= 0) {
+        throw makeCliError(`Invalid --poll "${rawPoll}": expected a positive number`);
+      }
+    }
+
+    let timeoutMs;
+    const rawTimeout = flags.timeout !== undefined ? flags.timeout : flags.timeoutMs;
+    if (rawTimeout !== undefined) {
+      if (rawTimeout === "") {
+        throw makeCliError('Invalid numeric value for --timeout: ""');
+      }
+      timeoutMs = parseFiniteNumber(rawTimeout, "timeout");
+      if (timeoutMs <= 0) {
+        throw makeCliError(`Invalid --timeout "${rawTimeout}": expected a positive number`);
+      }
+    }
+
+    const selector = collectConditionValues(flagValues, ["selector"], { splitCommas: true, preserveBrackets: true });
+    const selectorGone = collectConditionValues(flagValues, ["selector-gone", "selectorGone"], {
+      splitCommas: true,
+      preserveBrackets: true,
+    });
+    const text = collectConditionValues(flagValues, ["text"], { splitCommas: true, preserveBrackets: false });
+    const textGone = collectConditionValues(flagValues, ["text-gone", "textGone"], {
+      splitCommas: true,
+      preserveBrackets: false,
+    });
+    const urlContains = collectConditionValues(flagValues, ["url-contains", "urlContains"], {
+      splitCommas: true,
+      preserveBrackets: false,
+    });
+    const urlNotContains = collectConditionValues(flagValues, ["url-not-contains", "urlNotContains"], {
+      splitCommas: true,
+      preserveBrackets: false,
+    });
+    const urlMatchesList = collectConditionValues(flagValues, ["url-matches", "urlMatches"], {
+      splitCommas: true,
+      preserveBrackets: true,
+    });
+    const titleContains = collectConditionValues(flagValues, ["title-contains", "titleContains"], {
+      splitCommas: true,
+      preserveBrackets: false,
+    });
+    const jsList = collectConditionValues(flagValues, ["js"], { splitCommas: false });
+
+    for (const pattern of urlMatchesList) {
+      try {
+        new RegExp(pattern);
+      } catch (err) {
+        throw makeCliError(`Invalid regex for --url-matches "${pattern}": ${err.message}`);
+      }
+    }
+
+    const until = {};
+    if (selector.length) until.selector = selector;
+    if (selectorGone.length) until.selectorGone = selectorGone;
+    if (text.length) until.text = text;
+    if (textGone.length) until.textGone = textGone;
+    if (flags["url-changed"] === true) until.urlChanged = true;
+    if (urlContains.length) until.urlContains = urlContains;
+    if (urlNotContains.length) until.urlNotContains = urlNotContains;
+    if (urlMatchesList.length === 1) {
+      until.urlMatches = urlMatchesList[0];
+    } else if (urlMatchesList.length > 1) {
+      until.urlMatches = urlMatchesList.map((p) => `(?:${p})`).join("|");
+    }
+    if (flags["title-changed"] === true) until.titleChanged = true;
+    if (titleContains.length) until.titleContains = titleContains;
+    if (jsList.length === 1) {
+      until.js = jsList[0];
+    } else if (jsList.length > 1) {
+      until.js = combineJsExpressions(jsList, matchMode || "any");
+    }
+
+    if (Object.keys(until).length === 0) {
+      until.urlChanged = true;
+    }
+
+    const bringToFront = flags["no-bring-to-front"] ? false : true;
+
+    return {
+      command: "watch",
+      bridgeUrl,
+      chatId,
+      method: "POST",
+      url: `${base}/watches`,
+      body: withTarget({
+        ...(memberId ? { memberId } : {}),
+        ...(reason ? { reason } : {}),
+        ...(resumePrompt ? { resumePrompt } : {}),
+        until,
+        ...(matchMode ? { matchMode } : {}),
+        ...(pollIntervalMs !== undefined ? { pollIntervalMs } : {}),
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        bringToFront,
+      }),
+    };
+  }
+
+  if (command === "unwatch") {
+    const watchId = String(flags.id || flags["watch-id"] || rest[0] || "").trim();
+    const wantsAll = Boolean(flags.all);
+    const hasExplicitMember = Boolean(flags["member-id"] || flags.memberId || flags.member);
+    if (wantsAll && watchId) {
+      throw makeCliError("unwatch cannot combine watchId with --all");
+    }
+    if (wantsAll && hasExplicitMember) {
+      throw makeCliError("unwatch cannot combine --member/--member-id with --all");
+    }
+    let targetUrl;
+    if (watchId) {
+      targetUrl = `${base}/watches/${encodeURIComponent(watchId)}`;
+    } else if (wantsAll) {
+      targetUrl = `${base}/watches`;
+    } else if (memberId) {
+      targetUrl = `${base}/watches?memberId=${encodeURIComponent(memberId)}`;
+    } else {
+      targetUrl = `${base}/watches`;
+    }
+    return {
+      command: "unwatch",
+      bridgeUrl,
+      chatId,
+      method: "DELETE",
+      url: targetUrl,
+      body: null,
     };
   }
 
