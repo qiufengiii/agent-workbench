@@ -45,6 +45,18 @@ private enum BrowserSlotSource: String {
 private final class BackgroundAutomationWebView: WKWebView {
     var isInteractiveVisible: Bool = false
     var passThroughMouseEvents: Bool = false
+    private(set) var lastUserInteractionUptime: TimeInterval = 0
+
+    func recordUserInteraction(at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        guard isInteractiveVisible, !isHidden, !passThroughMouseEvents else {
+            return
+        }
+        lastUserInteractionUptime = uptime
+    }
+
+    func clearUserInteraction() {
+        lastUserInteractionUptime = 0
+    }
 
     func canAcceptUserInitiatedFocus(in targetWindow: NSWindow? = nil) -> Bool {
         guard isInteractiveVisible, !isHidden, !passThroughMouseEvents else {
@@ -148,6 +160,7 @@ private final class BrowserChatSlot {
     var needsReloadAfterTermination: Bool = false
     var isRecoveringAfterTermination: Bool = false
     var pendingNavWaiters: [PendingNavWaiter] = []
+    var activeAutomationCommandIds: Set<String> = []
 
     var isBackground: Bool { source == .background }
 
@@ -516,6 +529,295 @@ private final class NativeBrowserSSEClient: NSObject, URLSessionDataDelegate {
     }
 }
 
+private final class BrowserPopupEntry {
+    let id = UUID()
+    let window: NSWindow
+    let webView: WKWebView
+    weak var openerWebView: WKWebView?
+    let parentChatId: String
+    let isMainAppOpener: Bool
+    var titleObservation: NSKeyValueObservation?
+    var urlObservation: NSKeyValueObservation?
+    var hasCommittedNavigation: Bool = false
+    var didTriggerDownload: Bool = false
+    var isHiddenDownloadPopup: Bool = false
+    var cleanupWorkItem: DispatchWorkItem?
+    var isClosing: Bool = false
+
+    init(
+        window: NSWindow,
+        webView: WKWebView,
+        openerWebView: WKWebView?,
+        parentChatId: String,
+        isMainAppOpener: Bool = false,
+        isHiddenDownloadPopup: Bool = false
+    ) {
+        self.window = window
+        self.webView = webView
+        self.openerWebView = openerWebView
+        self.parentChatId = parentChatId
+        self.isMainAppOpener = isMainAppOpener
+        self.isHiddenDownloadPopup = isHiddenDownloadPopup
+    }
+}
+
+internal enum NativeBackgroundSilencePolicy {
+    static let defaultUserGestureWindowSeconds: TimeInterval = 3.0
+
+    static func shouldStaySilent(
+        isInteractiveVisible: Bool,
+        isHidden: Bool,
+        passThroughMouseEvents: Bool,
+        hasInFlightAutomationCommand: Bool,
+        lastUserInteractionUptime: TimeInterval,
+        nowUptime: TimeInterval,
+        gestureWindowSeconds: TimeInterval = defaultUserGestureWindowSeconds
+    ) -> Bool {
+        if hasInFlightAutomationCommand {
+            return true
+        }
+        guard isInteractiveVisible, !isHidden, !passThroughMouseEvents else {
+            return true
+        }
+        guard lastUserInteractionUptime > 0 else {
+            return true
+        }
+        let elapsed = nowUptime - lastUserInteractionUptime
+        return !(elapsed >= 0 && elapsed <= gestureWindowSeconds)
+    }
+}
+
+internal enum NativeRevealPathPolicy {
+    enum Action: Equatable {
+        case activateSelecting(URL)
+        case selectRootedDirectory(URL)
+        case reject
+    }
+
+    static func resolveAction(
+        rawPath: String,
+        allowedRootDirectory: URL,
+        fileExists: (String) -> (exists: Bool, isDirectory: Bool) = { path in
+            var isDir: ObjCBool = false
+            let ok = FileManager.default.fileExists(atPath: path, isDirectory: &isDir)
+            return (ok, isDir.boolValue)
+        },
+        isFilePackage: (String) -> Bool = { NSWorkspace.shared.isFilePackage(atPath: $0) }
+    ) -> Action {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .reject }
+
+        let rootURL = allowedRootDirectory.standardizedFileURL.resolvingSymlinksInPath()
+        let rootPath = rootURL.path
+        let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+
+        func isWithinAllowedRoot(_ candidate: URL) -> Bool {
+            let resolved = candidate.standardizedFileURL.resolvingSymlinksInPath().path
+            return resolved == rootPath || resolved.hasPrefix(rootPrefix)
+        }
+
+        let expanded = (trimmed as NSString).expandingTildeInPath
+        let targetURL = URL(fileURLWithPath: expanded).standardizedFileURL
+        guard isWithinAllowedRoot(targetURL) else { return .reject }
+
+        let targetState = fileExists(targetURL.path)
+        if targetState.exists {
+            return .activateSelecting(targetURL)
+        }
+
+        let parentURL = targetURL.deletingLastPathComponent().standardizedFileURL
+        guard isWithinAllowedRoot(parentURL) else { return .reject }
+        let parentState = fileExists(parentURL.path)
+        guard parentState.exists, parentState.isDirectory, !isFilePackage(parentURL.path) else {
+            return .reject
+        }
+        return .selectRootedDirectory(parentURL)
+    }
+}
+
+private struct ActiveDownloadRecord {
+    let downloadObject: AnyObject
+    weak var sourceWebView: WKWebView?
+    let sourceKind: String
+    let initialURL: URL?
+    var destinationURL: URL?
+    var suggestedFilename: String
+    var popupId: UUID?
+}
+
+internal enum NativeDownloadFilenamePolicy {
+    static let maxFilenameUTF8Bytes = 210
+    private static let compoundExtensions: [String] = [
+        ".tar.gz",
+        ".tar.bz2",
+        ".tar.xz",
+        ".tar.zst",
+    ]
+
+    private static func isDisallowedScalar(_ scalar: UnicodeScalar) -> Bool {
+        let v = scalar.value
+        if v < 0x20 || v == 0x7F {
+            return true
+        }
+        if scalar.properties.generalCategory == .control {
+            return true
+        }
+        // Strip Unicode Bidi override / isolate / directional marks and BOM to prevent extension spoofing (e.g. RLO U+202E)
+        if v == 0x061C || v == 0x200E || v == 0x200F || v == 0xFEFF
+            || (v >= 0x202A && v <= 0x202E)
+            || (v >= 0x2066 && v <= 0x2069) {
+            return true
+        }
+        return false
+    }
+
+    private static func truncateUTF8PreservingCharacters(_ text: String, maxBytes: Int) -> String {
+        guard maxBytes > 0 else { return "" }
+        if text.utf8.count <= maxBytes {
+            return text
+        }
+        var out = ""
+        var usedBytes = 0
+        for ch in text {
+            let chBytes = ch.utf8.count
+            if usedBytes + chBytes > maxBytes {
+                break
+            }
+            out.append(ch)
+            usedBytes += chBytes
+        }
+        return out
+    }
+
+    static func sanitizeFilename(_ raw: String?) -> String {
+        guard var value = raw, !value.isEmpty else { return "" }
+
+        // Strip ASCII/Unicode control characters (including NUL, CR, LF, TAB) and Unicode Bidi controls
+        value = String(value.unicodeScalars.filter { !isDisallowedScalar($0) })
+        value = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return "" }
+
+        // Strip leading path traversal segments like ../, ./, ..\, .\
+        var normalized = value.replacingOccurrences(of: "\\", with: "/")
+        while true {
+            let trimmed = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("../") {
+                normalized = String(trimmed.dropFirst(3))
+            } else if trimmed.hasPrefix("./") {
+                normalized = String(trimmed.dropFirst(2))
+            } else if trimmed.hasPrefix("/") {
+                normalized = String(trimmed.dropFirst(1))
+            } else {
+                normalized = trimmed
+                break
+            }
+        }
+
+        // Disallow path separators and HFS colon separator
+        normalized = normalized
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "\\", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+
+        // Eliminate any ".." sequence (path traversal token)
+        while normalized.contains("..") {
+            normalized = normalized.replacingOccurrences(of: "..", with: "_")
+        }
+
+        // Avoid leading/trailing dots or whitespace (prevents hidden dotfiles or empty "." names)
+        normalized = normalized.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
+        guard !normalized.isEmpty else { return "" }
+
+        // Reject names made solely of traversal/separator/dot tokens
+        if value.allSatisfy({ $0 == "." || $0 == "/" || $0 == "\\" || $0 == " " || $0 == ":" })
+            || normalized.allSatisfy({ $0 == "_" || $0 == "." }) {
+            return ""
+        }
+
+        if normalized.utf8.count > maxFilenameUTF8Bytes {
+            let parts = splitStemAndExtension(normalized)
+            let extBytes = parts.ext.utf8.count
+            let ext = extBytes < maxFilenameUTF8Bytes - 1 ? parts.ext : ""
+            let maxStemBytes = max(1, maxFilenameUTF8Bytes - ext.utf8.count)
+            let clippedStem = truncateUTF8PreservingCharacters(parts.stem, maxBytes: maxStemBytes)
+                .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
+            let finalStem = clippedStem.isEmpty ? "download" : clippedStem
+            normalized = finalStem + ext
+        }
+
+        return normalized
+    }
+
+    static func resolveFilename(suggestedFilename: String?, responseFilename: String?) -> String {
+        let primary = sanitizeFilename(suggestedFilename)
+        if !primary.isEmpty {
+            return primary
+        }
+        let fallback = sanitizeFilename(responseFilename)
+        if !fallback.isEmpty {
+            return fallback
+        }
+        return "download"
+    }
+
+    static func splitStemAndExtension(_ filename: String) -> (stem: String, ext: String) {
+        let lower = filename.lowercased()
+        for compound in compoundExtensions {
+            if lower.hasSuffix(compound) && filename.count > compound.count {
+                let splitIdx = filename.index(filename.endIndex, offsetBy: -compound.count)
+                let stem = String(filename[..<splitIdx])
+                let ext = String(filename[splitIdx...])
+                if !stem.isEmpty {
+                    return (stem, ext)
+                }
+            }
+        }
+        if let dotIdx = filename.lastIndex(of: "."), dotIdx > filename.startIndex {
+            let ext = String(filename[dotIdx...])
+            let stem = String(filename[..<dotIdx])
+            if !stem.isEmpty && ext.count > 1 && ext.count <= 16 {
+                return (stem, ext)
+            }
+        }
+        return (filename, "")
+    }
+
+    static func uniqueDestination(
+        in directory: URL,
+        filename: String,
+        reservedPaths: Set<String> = [],
+        fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
+    ) -> URL {
+        let baseDir = directory.standardizedFileURL
+        let basePrefix = baseDir.path.hasSuffix("/") ? baseDir.path : baseDir.path + "/"
+        let cleanName = resolveFilename(suggestedFilename: filename, responseFilename: nil)
+        let (stem, ext) = splitStemAndExtension(cleanName)
+
+        func makeCandidate(_ name: String) -> URL {
+            let candidate = baseDir.appendingPathComponent(name, isDirectory: false).standardizedFileURL
+            if candidate.path.hasPrefix(basePrefix) {
+                return candidate
+            }
+            return baseDir.appendingPathComponent("download", isDirectory: false).standardizedFileURL
+        }
+
+        let first = makeCandidate(cleanName)
+        if !fileExists(first.path) && !reservedPaths.contains(first.path) {
+            return first
+        }
+
+        for index in 1...10_000 {
+            let candidate = makeCandidate("\(stem) (\(index))\(ext)")
+            if !fileExists(candidate.path) && !reservedPaths.contains(candidate.path) {
+                return candidate
+            }
+        }
+
+        let stamp = Int(Date().timeIntervalSince1970 * 1000)
+        return makeCandidate("\(stem) (\(stamp)-\(UUID().uuidString.prefix(6)))\(ext)")
+    }
+}
+
 private final class UnifiedTitlebarWindow: NSWindow {
     var onLayoutTrafficLights: (() -> Void)?
     private(set) var lastLeftMouseDownEvent: NSEvent?
@@ -552,6 +854,7 @@ private final class UnifiedTitlebarWindow: NSWindow {
                 activeMouseDownEvent = nil
             }
         }
+        recordBackgroundWebViewUserInteractionIfNeeded(for: event)
         switch event.type {
         case .leftMouseDown:
             lastLeftMouseDownEvent = event
@@ -561,6 +864,38 @@ private final class UnifiedTitlebarWindow: NSWindow {
             break
         }
         super.sendEvent(event)
+    }
+
+    private func recordBackgroundWebViewUserInteractionIfNeeded(for event: NSEvent) {
+        switch event.type {
+        case .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp:
+            guard let root = contentView else { return }
+            for subview in root.subviews {
+                guard let bgWV = subview as? BackgroundAutomationWebView,
+                      bgWV.isInteractiveVisible,
+                      !bgWV.isHidden,
+                      !bgWV.passThroughMouseEvents else {
+                    continue
+                }
+                let localPoint = bgWV.convert(event.locationInWindow, from: nil)
+                if bgWV.bounds.contains(localPoint) {
+                    bgWV.recordUserInteraction()
+                    break
+                }
+            }
+        case .keyDown:
+            guard let responder = firstResponder as? NSView else { return }
+            var cur: NSView? = responder
+            while let v = cur {
+                if let bgWV = v as? BackgroundAutomationWebView {
+                    bgWV.recordUserInteraction()
+                    break
+                }
+                cur = v.superview
+            }
+        default:
+            break
+        }
     }
 
     override func layoutIfNeeded() {
@@ -1647,6 +1982,9 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     private var displayedBackgroundTabId: String = ""
     private var nativeBgTabSeq: Int = 0
     private var nativeBgPopupSeq: Int = 0
+    private var popupWindows: [UUID: BrowserPopupEntry] = [:]
+    private var activeDownloads: [ObjectIdentifier: ActiveDownloadRecord] = [:]
+    private var reservedDownloadPaths: Set<String> = []
     private var activeChatId: String = "default"
     private var activeBrowserTabId: String = ""
     private var lastBrowserBoundsCSS: (x: Double, y: Double, width: Double, height: Double)?
@@ -1805,6 +2143,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             titlebarFrameObserver = nil
         }
         observedTitlebarView = nil
+        cancelAllActiveDownloads()
         teardownBrowserWebView()
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: mainBrowserHandlerName)
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: nativeDesktopHandlerName)
@@ -1814,14 +2153,29 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        // Hide to menu bar instead of quitting so auto-reply keeps running
+        if sender !== self.window { return handleNonMainWindowShouldClose(sender) }
         voiceDictationController?.stop(sessionId: nil, emitEnd: true)
         setForegroundBrowsersPassThrough(false)
         sender.orderOut(nil)
         return false
     }
 
+    private func handleNonMainWindowShouldClose(_ sender: NSWindow) -> Bool {
+        if let popup = popupEntry(for: sender) {
+            closePopupEntry(popup, closeWindow: false)
+        }
+        return true
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        if let win = notification.object as? NSWindow,
+           let popup = popupEntry(for: win) {
+            closePopupEntry(popup, closeWindow: false)
+        }
+    }
+
     func windowDidResize(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === self.window else { return }
         repositionTrafficLights()
         if lastBrowserVisible {
             applyBrowserBounds()
@@ -1829,6 +2183,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     func windowDidEndLiveResize(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === self.window else { return }
         repositionTrafficLights()
         scheduleTrafficLightsReposition()
         if lastBrowserVisible {
@@ -1837,18 +2192,21 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === self.window else { return }
         repositionTrafficLights()
         scheduleTrafficLightsReposition()
         reloadMainWebViewIfNeeded(reason: "window-became-key")
     }
 
     func windowDidResignKey(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === self.window else { return }
         setForegroundBrowsersPassThrough(false)
         repositionTrafficLights()
         scheduleTrafficLightsReposition()
     }
 
     func windowDidDeminiaturize(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === self.window else { return }
         repositionTrafficLights()
         scheduleTrafficLightsReposition()
         if lastBrowserVisible {
@@ -1857,6 +2215,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     func windowDidChangeBackingProperties(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === self.window else { return }
         repositionTrafficLights()
         scheduleTrafficLightsReposition()
         if lastBrowserVisible {
@@ -1865,6 +2224,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     func windowDidChangeScreen(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === self.window else { return }
         repositionTrafficLights()
         scheduleTrafficLightsReposition()
         if lastBrowserVisible {
@@ -1873,11 +2233,13 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     func windowWillEnterFullScreen(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === self.window else { return }
         isFullScreen = true
         notifyFullScreenChange(true)
     }
 
     func windowDidEnterFullScreen(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === self.window else { return }
         isFullScreen = true
         notifyFullScreenChange(true)
         if lastBrowserVisible {
@@ -1886,6 +2248,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     func windowDidFailToEnterFullScreen(_ window: NSWindow) {
+        guard window === self.window else { return }
         isFullScreen = false
         notifyFullScreenChange(false)
         repositionTrafficLights()
@@ -1893,11 +2256,13 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     func windowWillExitFullScreen(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === self.window else { return }
         isFullScreen = false
         notifyFullScreenChange(false)
     }
 
     func windowDidExitFullScreen(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === self.window else { return }
         isFullScreen = false
         notifyFullScreenChange(false)
         repositionTrafficLights()
@@ -1908,6 +2273,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     func windowDidFailToExitFullScreen(_ window: NSWindow) {
+        guard window === self.window else { return }
         isFullScreen = true
         notifyFullScreenChange(true)
     }
@@ -1936,6 +2302,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         let appMenu = NSMenu(title: appDisplayName)
         appMenu.addItem(withTitle: isDevMode ? "打开开发控制台" : "打开管理控制台", action: #selector(showMainWindow), keyEquivalent: "o")
         appMenu.addItem(withTitle: "打开全局快发窗", action: #selector(openQuickEntryFromMenu), keyEquivalent: "n")
+        appMenu.addItem(withTitle: "打印...", action: #selector(printCurrentWebViewFromMenu), keyEquivalent: "p")
         appMenu.addItem(withTitle: "刷新界面", action: #selector(reloadWebView), keyEquivalent: "r")
         let restartServerItem = appMenu.addItem(
             withTitle: isDevMode ? "重启 Dev 后端服务（加载最新源码）" : "重启后台管理服务",
@@ -2186,6 +2553,9 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             forMainFrameOnly: true
         )
         cfg.userContentController.addUserScript(nativeFlagScript)
+        cfg.userContentController.addUserScript(
+            buildPrintBridgeUserScript(handlerName: nativeDesktopHandlerName, forMainFrameOnly: true)
+        )
         cfg.userContentController.add(WeakScriptMessageHandler(self), name: mainBrowserHandlerName)
         cfg.userContentController.add(WeakScriptMessageHandler(self), name: nativeDesktopHandlerName)
 
@@ -2363,6 +2733,9 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         containerView?.layer?.backgroundColor = bgColor.cgColor
         webView?.underPageBackgroundColor = bgColor
         quickEntryController?.applyTheme(normalized)
+        for popup in popupWindows.values {
+            popup.window.appearance = appearance
+        }
     }
 
     @objc private func showMainWindow() {
@@ -2375,6 +2748,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     @objc private func hideMainWindow() {
+        if let keyWin = NSApp.keyWindow, popupEntry(for: keyWin) != nil { keyWin.performClose(nil); return }
         voiceDictationController?.stop(sessionId: nil, emitEnd: true)
         window?.orderOut(nil)
     }
@@ -2384,16 +2758,54 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         guard !isScreenLocked && !isDisplayAsleep else { return }
         mainWebViewNeedsReload = false
         logNativeBrowser("auto-reloading main dashboard WKWebView (\(reason))")
-        reloadWebView()
+        reloadMainDashboardWebView()
     }
 
-    @objc private func reloadWebView() {
+    private func reloadMainDashboardWebView() {
         mainWebViewNeedsReload = false
         voiceDictationController?.stopAll()
         hideBrowserWebView(disableInspect: true)
         if let url = URL(string: adminBaseURL) {
             webView?.load(URLRequest(url: url))
         }
+    }
+
+    @objc private func reloadWebView() {
+        if let keyWin = NSApp.keyWindow, let popup = popupEntry(for: keyWin) {
+            popup.webView.reload()
+            return
+        }
+        reloadMainDashboardWebView()
+    }
+
+    @objc private func printCurrentWebViewFromMenu() {
+        if let keyWin = NSApp.keyWindow, let popup = popupEntry(for: keyWin) {
+            printWebView(popup.webView)
+            return
+        }
+        if let win = window,
+           let responderView = win.firstResponder as? NSView {
+            var cur: NSView? = responderView
+            while let v = cur {
+                if let candidate = v as? WKWebView {
+                    if let bgWV = candidate as? BackgroundAutomationWebView,
+                       let bgSlot = automationSlot(for: candidate),
+                       bgSlot.activeAutomationCommandIds.isEmpty,
+                       bgWV.isInteractiveVisible,
+                       !bgWV.isHidden,
+                       !bgWV.passThroughMouseEvents {
+                        bgWV.recordUserInteraction()
+                    }
+                    if !isSilentBackgroundWebView(candidate) {
+                        printWebView(candidate)
+                        return
+                    }
+                    break
+                }
+                cur = v.superview
+            }
+        }
+        printWebView(webView)
     }
 
     // MARK: - Power Management (App Nap Suppression & Task-Scoped Sleep Prevention) + Screen Lock Observers
@@ -3476,8 +3888,32 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             forMainFrameOnly: true
         )
         cfg.userContentController.addUserScript(telemetryScript)
+        cfg.userContentController.addUserScript(
+            buildPrintBridgeUserScript(handlerName: innerBrowserHandlerName, forMainFrameOnly: false)
+        )
         cfg.userContentController.add(WeakScriptMessageHandler(self), name: innerBrowserHandlerName)
         return cfg
+    }
+
+    private func buildPrintBridgeUserScript(handlerName: String, forMainFrameOnly: Bool) -> WKUserScript {
+        let handlerLiteral = jsonStringLiteral(handlerName)
+        let source = """
+        (function() {
+          try {
+            if (window.__WORKBENCH_PRINT_BRIDGED__) return;
+            window.__WORKBENCH_PRINT_BRIDGED__ = true;
+            var handlerName = \(handlerLiteral);
+            window.print = function() {
+              try {
+                if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers[handlerName]) {
+                  window.webkit.messageHandlers[handlerName].postMessage({ type: 'printPage' });
+                }
+              } catch (_) {}
+            };
+          } catch (_) {}
+        })();
+        """
+        return WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: forMainFrameOnly)
     }
 
     private func attachNavObservers(to slot: BrowserChatSlot) {
@@ -3626,6 +4062,9 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 forMainFrameOnly: true
             )
             freshUCC.addUserScript(telemetryScript)
+            freshUCC.addUserScript(
+                buildPrintBridgeUserScript(handlerName: innerBrowserHandlerName, forMainFrameOnly: false)
+            )
             freshUCC.add(WeakScriptMessageHandler(self), name: innerBrowserHandlerName)
             custom.userContentController = freshUCC
             custom.preferences.setValue(true, forKey: "developerExtrasEnabled")
@@ -3770,9 +4209,11 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         }
         slot.kvoObservations.removeAll()
         let bwv = slot.webView
+        slot.activeAutomationCommandIds.removeAll()
         if let bg = bwv as? BackgroundAutomationWebView {
             bg.isInteractiveVisible = false
             bg.passThroughMouseEvents = false
+            bg.clearUserInteraction()
         }
         bwv.stopLoading()
         bwv.configuration.userContentController.removeScriptMessageHandler(forName: innerBrowserHandlerName)
@@ -3851,6 +4292,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
 
     private func teardownBrowserWebView() {
         setForegroundBrowsersPassThrough(false)
+        closeAllPopupWindows()
         let fgKeys = Array(browserSlots.keys)
         for key in fgKeys {
             teardownBrowserSlot(slotKey: key)
@@ -3878,6 +4320,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         let bwv = slot.webView
         if let bg = bwv as? BackgroundAutomationWebView {
             bg.isInteractiveVisible = false
+            bg.clearUserInteraction()
         }
         if !bwv.isHidden {
             bwv.isHidden = true
@@ -4505,6 +4948,25 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     private func handleInnerBrowserMessage(_ dict: [String: Any], message: WKScriptMessage) {
         guard let type = dict["type"] as? String else { return }
         guard let sourceWebView = message.webView else { return }
+        if type == "printPage" {
+            if isSilentBackgroundWebView(sourceWebView) {
+                if let bgSlot = automationSlot(for: sourceWebView) {
+                    emitBackgroundDialogTelemetry(
+                        slot: bgSlot,
+                        kind: "print",
+                        message: "window.print() requested",
+                        autoResponse: "ignored"
+                    )
+                } else {
+                    logNativeBrowser("ignored background window.print()")
+                }
+                return
+            }
+            if anySlot(for: sourceWebView) != nil || popupEntry(for: sourceWebView) != nil {
+                printWebView(sourceWebView)
+            }
+            return
+        }
         let matchedSlot: BrowserChatSlot
         if let fgSlot = slot(for: sourceWebView) {
             matchedSlot = fgSlot
@@ -4925,6 +5387,11 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         injectResultTabId: Bool = true
     ) {
         finishActiveNativeBrowserCommand(cmdId: cmdId)
+        if target == .background {
+            for slot in automationSlots.values {
+                slot.activeAutomationCommandIds.remove(cmdId)
+            }
+        }
 
         var enrichedResult = result
         if injectResultTabId, target == .background, !tabId.isEmpty, var dictRes = result as? [String: Any] {
@@ -4982,7 +5449,6 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             ])
             return
         }
-
         var payload: [String: Any] = [
             "type": "commandResult",
             "cmdId": cmdId,
@@ -5152,6 +5618,8 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 slot.lastLoadedURL = url.absoluteString
                 slot.needsReloadAfterTermination = false
                 slot.isRecoveringAfterTermination = false
+                slot.activeAutomationCommandIds.insert(cmdId)
+                (slot.webView as? BackgroundAutomationWebView)?.clearUserInteraction()
                 emitBrowserNavState(for: slot, urlOverride: url.absoluteString, loadingOverride: true, force: true, makeActive: true)
                 let createdTabId = slot.tabId
                 registerNavWaiter(on: slot, timeoutMs: timeoutMs, settleIfIdleMs: settleMs) { [weak self, weak slot] ok, errMsg in
@@ -5430,6 +5898,10 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     ) {
         let slotTabId = slot.tabId
         let bwv = slot.webView
+        if slot.isBackground {
+            slot.activeAutomationCommandIds.insert(cmdId)
+            (bwv as? BackgroundAutomationWebView)?.clearUserInteraction()
+        }
 
         switch cmd {
         case "navigate":
@@ -8282,10 +8754,18 @@ try {
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard let dict = message.body as? [String: Any] else { return }
         if message.name == mainBrowserHandlerName {
+            guard message.webView === self.webView else {
+                logNativeBrowser("blocked privileged \(mainBrowserHandlerName) message from non-main webView")
+                return
+            }
             handleNativeBrowserMessage(dict)
         } else if message.name == innerBrowserHandlerName {
             handleInnerBrowserMessage(dict, message: message)
         } else if message.name == nativeDesktopHandlerName {
+            guard message.webView === self.webView else {
+                logNativeBrowser("blocked privileged \(nativeDesktopHandlerName) message from non-main webView")
+                return
+            }
             handleNativeDesktopMessage(dict)
         }
     }
@@ -8814,6 +9294,24 @@ try {
             let sessionId = ((dict["sessionId"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             voiceDictationController?.stop(sessionId: sessionId.isEmpty ? nil : sessionId, emitEnd: true)
 
+        case "revealInFinder":
+            let rawPath = (dict["path"] as? String) ?? ""
+            let action = NativeRevealPathPolicy.resolveAction(
+                rawPath: rawPath,
+                allowedRootDirectory: downloadsDirectoryURL()
+            )
+            switch action {
+            case .activateSelecting(let targetURL):
+                NSWorkspace.shared.activateFileViewerSelecting([targetURL])
+            case .selectRootedDirectory(let parentURL):
+                NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: parentURL.path)
+            case .reject:
+                logNativeBrowser("blocked revealInFinder outside Downloads or invalid package target")
+            }
+
+        case "printPage":
+            printWebView(webView)
+
         case "getDesktopState":
             dispatchNativeDesktopEvent([
                 "type": "desktopState",
@@ -9116,54 +9614,389 @@ try {
         return (best, [])
     }
 
-    // MARK: - WKNavigationDelegate
+    // MARK: - WebView Visibility, Popup Windows, Downloads & Printing Helpers
 
-    func webView(
-        _ webView: WKWebView,
-        decidePolicyFor navigationAction: WKNavigationAction,
-        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
-    ) {
-        let matchedSlot = anySlot(for: webView)
-        let isBackground = matchedSlot?.isBackground ?? (webView is BackgroundAutomationWebView)
-        guard matchedSlot != nil || isBackground else {
-            decisionHandler(.allow)
-            return
+    private func isSilentBackgroundWebView(_ webView: WKWebView) -> Bool {
+        if let slot = automationSlot(for: webView) {
+            guard let bgWV = slot.webView as? BackgroundAutomationWebView else {
+                return true
+            }
+            return NativeBackgroundSilencePolicy.shouldStaySilent(
+                isInteractiveVisible: bgWV.isInteractiveVisible,
+                isHidden: bgWV.isHidden,
+                passThroughMouseEvents: bgWV.passThroughMouseEvents,
+                hasInFlightAutomationCommand: !slot.activeAutomationCommandIds.isEmpty,
+                lastUserInteractionUptime: bgWV.lastUserInteractionUptime,
+                nowUptime: ProcessInfo.processInfo.systemUptime
+            )
         }
-        guard let url = navigationAction.request.url,
-              let scheme = url.scheme?.lowercased(),
-              !scheme.isEmpty else {
-            decisionHandler(.allow)
-            return
+        if webView is BackgroundAutomationWebView {
+            return true
         }
-        if isAllowedInWebViewScheme(scheme) {
-            decisionHandler(.allow)
-            return
-        }
-        if isBlockedDangerousScheme(scheme) {
-            logNativeBrowser("blocked dangerous scheme navigation (\(isBackground ? "background" : "foreground")): \(scheme):")
-            decisionHandler(.cancel)
-            return
-        }
-        if isBackground {
-            logNativeBrowser("blocked background custom scheme via decidePolicyFor: \(safeLogTarget(for: url))")
-            decisionHandler(.cancel)
-            return
-        }
-        logNativeBrowser("handoff custom scheme via decidePolicyFor: \(safeLogTarget(for: url))")
-        NSWorkspace.shared.open(url)
-        decisionHandler(.cancel)
+        return false
     }
 
-    func webView(
-        _ webView: WKWebView,
-        didReceive challenge: URLAuthenticationChallenge,
-        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    private func popupEntry(for webView: WKWebView) -> BrowserPopupEntry? {
+        for entry in popupWindows.values where entry.webView === webView {
+            return entry
+        }
+        return nil
+    }
+
+    private func popupEntry(for window: NSWindow) -> BrowserPopupEntry? {
+        for entry in popupWindows.values where entry.window === window {
+            return entry
+        }
+        return nil
+    }
+
+    private func hostWindow(for webView: WKWebView) -> NSWindow? {
+        if let win = webView.window {
+            return win
+        }
+        if let popup = popupEntry(for: webView) {
+            return popup.window
+        }
+        if webView === self.webView || anySlot(for: webView) != nil {
+            return self.window
+        }
+        return nil
+    }
+
+    private func webViewSourceKind(_ webView: WKWebView) -> String {
+        if webView === self.webView {
+            return "main"
+        }
+        if popupEntry(for: webView) != nil {
+            return "popup"
+        }
+        if anySlot(for: webView) != nil {
+            return "browser"
+        }
+        return "other"
+    }
+
+    private func dialogTitle(for webView: WKWebView, frame: WKFrameInfo, fallback: String) -> String {
+        if webView === self.webView {
+            return fallback
+        }
+        let host = frame.securityOrigin.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !host.isEmpty {
+            return host
+        }
+        if let urlHost = webView.url?.host, !urlHost.isEmpty {
+            return urlHost
+        }
+        return fallback
+    }
+
+    private func presentAlert(
+        _ alert: NSAlert,
+        for webView: WKWebView,
+        initialFocusView: NSView? = nil,
+        completion: @escaping (NSApplication.ModalResponse) -> Void
     ) {
-        guard anySlot(for: webView) != nil else {
-            completionHandler(.performDefaultHandling, nil)
+        var didComplete = false
+        let finish: (NSApplication.ModalResponse) -> Void = { response in
+            guard !didComplete else { return }
+            didComplete = true
+            completion(response)
+        }
+
+        NSApp.activate(ignoringOtherApps: true)
+        if let focusView = initialFocusView {
+            alert.layout()
+            alert.window.initialFirstResponder = focusView
+        }
+
+        if let hostWin = hostWindow(for: webView),
+           hostWin.isVisible,
+           !hostWin.isMiniaturized {
+            hostWin.makeKeyAndOrderFront(nil)
+            alert.beginSheetModal(for: hostWin) { response in
+                finish(response)
+            }
+            if let focusView = initialFocusView {
+                DispatchQueue.main.async {
+                    alert.window.makeFirstResponder(focusView)
+                    if let field = focusView as? NSTextField {
+                        field.selectText(nil)
+                    }
+                }
+            }
             return
         }
 
+        if let focusView = initialFocusView {
+            DispatchQueue.main.async {
+                alert.window.makeFirstResponder(focusView)
+                if let field = focusView as? NSTextField {
+                    field.selectText(nil)
+                }
+            }
+        }
+        let response = alert.runModal()
+        finish(response)
+    }
+
+    private func openBrowserPopupWindow(
+        configuration: WKWebViewConfiguration,
+        openerWebView: WKWebView,
+        navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures,
+        hiddenForDownload: Bool = false
+    ) -> WKWebView {
+        let parentWin = hostWindow(for: openerWebView) ?? self.window
+        let targetScreen = parentWin?.screen ?? NSScreen.main ?? NSScreen.screens.first
+        let visibleFrame = targetScreen?.visibleFrame ?? NSRect(x: 80, y: 80, width: 1280, height: 800)
+
+        let defaultW: CGFloat = 960
+        let defaultH: CGFloat = 720
+        let requestedW = windowFeatures.width.map { CGFloat($0.doubleValue) } ?? defaultW
+        let requestedH = windowFeatures.height.map { CGFloat($0.doubleValue) } ?? defaultH
+        let maxW = max(480, floor(visibleFrame.width * 0.92))
+        let maxH = max(360, floor(visibleFrame.height * 0.92))
+        let width = min(max(requestedW.isFinite && requestedW > 0 ? requestedW : defaultW, 360), maxW)
+        let height = min(max(requestedH.isFinite && requestedH > 0 ? requestedH : defaultH, 280), maxH)
+
+        var originX: CGFloat
+        var originY: CGFloat
+        if let featX = windowFeatures.x, let featY = windowFeatures.y,
+           featX.doubleValue.isFinite, featY.doubleValue.isFinite {
+            let webX = CGFloat(featX.doubleValue)
+            let webY = CGFloat(featY.doubleValue)
+            originX = visibleFrame.minX + webX
+            originY = visibleFrame.maxY - webY - height
+        } else {
+            let anchorFrame = parentWin?.frame ?? visibleFrame
+            let cascadeOffset = CGFloat((popupWindows.count % 6) * 26)
+            originX = anchorFrame.midX - (width / 2.0) + cascadeOffset
+            originY = anchorFrame.midY - (height / 2.0) - cascadeOffset
+        }
+        originX = min(max(originX, visibleFrame.minX), max(visibleFrame.minX, visibleFrame.maxX - width))
+        originY = min(max(originY, visibleFrame.minY), max(visibleFrame.minY, visibleFrame.maxY - height))
+
+        let contentRect = NSRect(x: originX, y: originY, width: width, height: height)
+        let popupWin = NSWindow(
+            contentRect: contentRect,
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        popupWin.minSize = NSSize(width: 360, height: 280)
+        popupWin.isReleasedWhenClosed = false
+        popupWin.delegate = self
+        popupWin.appearance = NSAppearance(named: currentWindowTheme == "light" ? .aqua : .darkAqua)
+        if let initialHost = navigationAction.request.url?.host, !initialHost.isEmpty {
+            popupWin.title = initialHost
+        } else {
+            popupWin.title = "\(appDisplayName) — 弹出窗口"
+        }
+
+        // Must initialize popup WKWebView with WebKit's provided configuration to preserve window.opener and session state.
+        // Do NOT re-register script message handlers on configuration.userContentController (it is inherited from the opener).
+        let popupWV = WKWebView(frame: NSRect(origin: .zero, size: contentRect.size), configuration: configuration)
+        popupWV.autoresizingMask = [.width, .height]
+        popupWV.uiDelegate = self
+        popupWV.navigationDelegate = self
+        popupWin.contentView = popupWV
+
+        let parentChatId: String
+        if let slot = anySlot(for: openerWebView) {
+            parentChatId = slot.chatId
+        } else if let parentPopup = popupEntry(for: openerWebView) {
+            parentChatId = parentPopup.parentChatId
+        } else {
+            parentChatId = activeChatId
+        }
+
+        let entry = BrowserPopupEntry(
+            window: popupWin,
+            webView: popupWV,
+            openerWebView: openerWebView,
+            parentChatId: parentChatId,
+            isMainAppOpener: openerWebView === self.webView,
+            isHiddenDownloadPopup: hiddenForDownload
+        )
+
+        let updatePopupTitle: () -> Void = { [weak entry] in
+            guard let entry = entry, !entry.isClosing else { return }
+            let rawTitle = (entry.webView.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !rawTitle.isEmpty {
+                entry.window.title = rawTitle
+            } else if let host = entry.webView.url?.host, !host.isEmpty {
+                entry.window.title = host
+            } else if let urlStr = entry.webView.url?.absoluteString, !urlStr.isEmpty, urlStr != "about:blank" {
+                entry.window.title = urlStr
+            }
+        }
+        entry.titleObservation = popupWV.observe(\.title, options: [.new]) { _, _ in
+            DispatchQueue.main.async { updatePopupTitle() }
+        }
+        entry.urlObservation = popupWV.observe(\.url, options: [.new]) { _, _ in
+            DispatchQueue.main.async { updatePopupTitle() }
+        }
+
+        popupWindows[entry.id] = entry
+
+        if hiddenForDownload {
+            // Keep popup hidden while waiting for navigationAction -> WKDownload handoff; clean up if no download starts.
+            let cleanup = DispatchWorkItem { [weak self, weak entry] in
+                guard let self = self, let entry = entry, !entry.isClosing else { return }
+                if !entry.hasCommittedNavigation && !entry.didTriggerDownload {
+                    self.closePopupEntry(entry, closeWindow: true)
+                }
+            }
+            entry.cleanupWorkItem = cleanup
+            DispatchQueue.main.asyncAfter(deadline: .now() + 8.0, execute: cleanup)
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+            popupWin.makeKeyAndOrderFront(nil)
+        }
+
+        logNativeBrowser("opened browser popup window id=\(entry.id.uuidString) hiddenForDownload=\(hiddenForDownload) url=\(navigationAction.request.url?.absoluteString ?? "about:blank")")
+        return popupWV
+    }
+
+    private func closePopupEntry(_ entry: BrowserPopupEntry, closeWindow: Bool) {
+        guard !entry.isClosing else { return }
+        entry.isClosing = true
+        entry.cleanupWorkItem?.cancel()
+        entry.cleanupWorkItem = nil
+        popupWindows.removeValue(forKey: entry.id)
+
+        entry.titleObservation?.invalidate()
+        entry.titleObservation = nil
+        entry.urlObservation?.invalidate()
+        entry.urlObservation = nil
+
+        entry.webView.stopLoading()
+        entry.webView.navigationDelegate = nil
+        entry.webView.uiDelegate = nil
+        entry.window.delegate = nil
+
+        for sheet in entry.window.sheets.reversed() {
+            entry.window.endSheet(sheet, returnCode: .abort)
+        }
+        if let attachedSheet = entry.window.attachedSheet {
+            entry.window.endSheet(attachedSheet, returnCode: .abort)
+        }
+
+        if closeWindow {
+            entry.window.close()
+        }
+        logNativeBrowser("closed browser popup window id=\(entry.id.uuidString)")
+    }
+
+    private func closeAllPopupWindows() {
+        let entries = Array(popupWindows.values)
+        for entry in entries {
+            closePopupEntry(entry, closeWindow: true)
+        }
+    }
+
+    private func printWebView(_ targetWebView: WKWebView?) {
+        guard let wv = targetWebView else { return }
+        guard !isSilentBackgroundWebView(wv) else { return }
+        if #available(macOS 11.0, *) {
+            NSApp.activate(ignoringOtherApps: true)
+            let printInfo = (NSPrintInfo.shared.copy() as? NSPrintInfo) ?? NSPrintInfo.shared
+            printInfo.isHorizontallyCentered = true
+            printInfo.horizontalPagination = .fit
+            let op = wv.printOperation(with: printInfo)
+            op.showsPrintPanel = true
+            op.showsProgressPanel = true
+            if let hostWin = hostWindow(for: wv),
+               hostWin.isVisible,
+               !hostWin.isMiniaturized {
+                hostWin.makeKeyAndOrderFront(nil)
+                op.runModal(for: hostWin, delegate: nil, didRun: nil, contextInfo: nil)
+            } else {
+                op.run()
+            }
+            logNativeBrowser("presented print dialog for \(webViewSourceKind(wv)) webView")
+        }
+    }
+
+    private func hasAttachmentContentDisposition(_ response: URLResponse) -> Bool {
+        guard let httpResp = response as? HTTPURLResponse else { return false }
+        for (rawKey, rawValue) in httpResp.allHeaderFields {
+            guard let key = rawKey as? String,
+                  key.caseInsensitiveCompare("Content-Disposition") == .orderedSame else {
+                continue
+            }
+            let rawStr = String(describing: rawValue)
+            let firstToken = rawStr
+                .split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false)
+                .first
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() } ?? ""
+            if firstToken == "attachment" {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func isDownloadableResponseStatus(_ response: URLResponse) -> Bool {
+        guard let httpResp = response as? HTTPURLResponse else {
+            return true
+        }
+        let code = httpResp.statusCode
+        return code >= 200 && code < 300 && code != 204
+    }
+
+    private func downloadsDirectoryURL() -> URL {
+        let dir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: (NSHomeDirectory() as NSString).appendingPathComponent("Downloads"), isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    @available(macOS 11.3, *)
+    private func registerActiveDownload(_ download: WKDownload, sourceWebView: WKWebView, initialURL: URL?) {
+        let key = ObjectIdentifier(download)
+        let popup = popupEntry(for: sourceWebView)
+        var popupId: UUID? = nil
+        if let popup = popup {
+            popup.didTriggerDownload = true
+            popup.cleanupWorkItem?.cancel()
+            popup.cleanupWorkItem = nil
+            if !popup.hasCommittedNavigation {
+                popupId = popup.id
+                popup.window.orderOut(nil)
+            }
+        }
+        let record = ActiveDownloadRecord(
+            downloadObject: download,
+            sourceWebView: sourceWebView,
+            sourceKind: webViewSourceKind(sourceWebView),
+            initialURL: initialURL,
+            destinationURL: nil,
+            suggestedFilename: "",
+            popupId: popupId
+        )
+        activeDownloads[key] = record
+        download.delegate = self
+        logNativeBrowser("started download (\(record.sourceKind)): url=\(initialURL?.absoluteString ?? "unknown")")
+    }
+
+    private func cancelAllActiveDownloads() {
+        let records = Array(activeDownloads.values)
+        activeDownloads.removeAll()
+        reservedDownloadPaths.removeAll()
+        if #available(macOS 11.3, *) {
+            for record in records {
+                if let dl = record.downloadObject as? WKDownload {
+                    dl.cancel { _ in }
+                }
+            }
+        }
+    }
+
+    private func handleAuthenticationChallenge(
+        _ challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
         let space = challenge.protectionSpace
         let method = space.authenticationMethod
         let host = space.host
@@ -9228,6 +10061,127 @@ try {
         completionHandler(.performDefaultHandling, nil)
     }
 
+    // MARK: - WKNavigationDelegate
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        let matchedSlot = anySlot(for: webView)
+        let isPopup = (popupEntry(for: webView) != nil)
+        let isBackground = isSilentBackgroundWebView(webView)
+        let url = navigationAction.request.url
+        let scheme = url?.scheme?.lowercased() ?? ""
+
+        // Block dangerous schemes across all WebViews (main app, embedded browser, popups, downloads)
+        if !scheme.isEmpty && isBlockedDangerousScheme(scheme) {
+            logNativeBrowser("blocked dangerous scheme navigation (\(isBackground ? "background" : "foreground")): \(scheme):")
+            decisionHandler(.cancel)
+            return
+        }
+
+        // Check download intent BEFORE main app early allow branch so main app, embedded browser, and popups all support downloads
+        if #available(macOS 11.3, *), navigationAction.shouldPerformDownload {
+            if isBackground {
+                if let bgSlot = automationSlot(for: webView) {
+                    emitBackgroundDialogTelemetry(
+                        slot: bgSlot,
+                        kind: "download",
+                        message: "navigation download requested: \(url?.absoluteString ?? "")",
+                        autoResponse: "cancelled"
+                    )
+                } else {
+                    logNativeBrowser("blocked background download via decidePolicyFor navigationAction")
+                }
+                decisionHandler(.cancel)
+                return
+            }
+            decisionHandler(.download)
+            return
+        }
+
+        guard matchedSlot != nil || isPopup || isBackground else {
+            decisionHandler(.allow)
+            return
+        }
+        guard let url = url, !scheme.isEmpty else {
+            decisionHandler(.allow)
+            return
+        }
+        if isAllowedInWebViewScheme(scheme) {
+            decisionHandler(.allow)
+            return
+        }
+        if isBackground {
+            logNativeBrowser("blocked background custom scheme via decidePolicyFor: \(safeLogTarget(for: url))")
+            decisionHandler(.cancel)
+            return
+        }
+        logNativeBrowser("handoff custom scheme via decidePolicyFor: \(safeLogTarget(for: url))")
+        NSWorkspace.shared.open(url)
+        decisionHandler(.cancel)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationResponse: WKNavigationResponse,
+        decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
+    ) {
+        let response = navigationResponse.response
+        if let scheme = response.url?.scheme?.lowercased(), !scheme.isEmpty, isBlockedDangerousScheme(scheme) {
+            logNativeBrowser("blocked dangerous scheme response: \(scheme):")
+            decisionHandler(.cancel)
+            return
+        }
+
+        let isAttachment = hasAttachmentContentDisposition(response)
+        let cannotShow = !navigationResponse.canShowMIMEType && isDownloadableResponseStatus(response)
+        if isAttachment || cannotShow {
+            if isSilentBackgroundWebView(webView) {
+                if let bgSlot = automationSlot(for: webView) {
+                    emitBackgroundDialogTelemetry(
+                        slot: bgSlot,
+                        kind: "download",
+                        message: "response download requested: \(response.url?.absoluteString ?? "")",
+                        autoResponse: "cancelled"
+                    )
+                } else {
+                    logNativeBrowser("blocked background download via decidePolicyFor navigationResponse")
+                }
+                decisionHandler(.cancel)
+                return
+            }
+            if #available(macOS 11.3, *) {
+                decisionHandler(.download)
+                return
+            }
+        }
+        decisionHandler(.allow)
+    }
+
+    @available(macOS 11.3, *)
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        registerActiveDownload(download, sourceWebView: webView, initialURL: navigationAction.request.url)
+    }
+
+    @available(macOS 11.3, *)
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        registerActiveDownload(download, sourceWebView: webView, initialURL: navigationResponse.response.url)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        guard anySlot(for: webView) != nil || popupEntry(for: webView) != nil else {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+        handleAuthenticationChallenge(challenge, completionHandler: completionHandler)
+    }
+
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         if webView === self.webView {
             voiceDictationController?.stopAll()
@@ -9244,6 +10198,28 @@ try {
         if webView === self.webView {
             if isFullScreen {
                 notifyFullScreenChange(true, forceDispatch: true)
+            }
+            return
+        }
+        if let popup = popupEntry(for: webView) {
+            popup.hasCommittedNavigation = true
+            popup.cleanupWorkItem?.cancel()
+            popup.cleanupWorkItem = nil
+            if popup.isHiddenDownloadPopup && !popup.didTriggerDownload {
+                if popup.isMainAppOpener {
+                    let committedUrl = webView.url
+                    logNativeBrowser("closing main-app hidden download popup on unexpected navigation commit: \(committedUrl?.absoluteString ?? "about:blank")")
+                    closePopupEntry(popup, closeWindow: true)
+                    if let externalUrl = committedUrl,
+                       let scheme = externalUrl.scheme?.lowercased(),
+                       scheme == "http" || scheme == "https" {
+                        NSWorkspace.shared.open(externalUrl)
+                    }
+                    return
+                }
+                popup.isHiddenDownloadPopup = false
+                NSApp.activate(ignoringOtherApps: true)
+                popup.window.makeKeyAndOrderFront(nil)
             }
             return
         }
@@ -9329,6 +10305,10 @@ try {
             }
             return
         }
+        if let popup = popupEntry(for: webView) {
+            logNativeBrowser("popup webView content process terminated id=\(popup.id.uuidString)")
+            return
+        }
         guard let slot = anySlot(for: webView) else { return }
         if let curUrl = webView.url?.absoluteString, !curUrl.isEmpty, curUrl != "about:blank" {
             slot.lastLoadedURL = curUrl
@@ -9343,7 +10323,7 @@ try {
         resolveNavWaiters(on: slot, ok: false, error: slot.lastError)
     }
 
-    // MARK: - WKUIDelegate (Popups + Native NSAlert for foreground, Silent Auto-Handling for background)
+    // MARK: - WKUIDelegate (OpenPanel, Popups, Native NSAlert for foreground, Silent Auto-Handling for background)
 
     private func emitBackgroundDialogTelemetry(
         slot: BrowserChatSlot,
@@ -9383,12 +10363,70 @@ try {
 
     func webView(
         _ webView: WKWebView,
+        runOpenPanelWith parameters: WKOpenPanelParameters,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping ([URL]?) -> Void
+    ) {
+        var didComplete = false
+        let finish: ([URL]?) -> Void = { urls in
+            guard !didComplete else { return }
+            didComplete = true
+            completionHandler(urls)
+        }
+
+        if isSilentBackgroundWebView(webView) {
+            if let bgSlot = automationSlot(for: webView) {
+                emitBackgroundDialogTelemetry(
+                    slot: bgSlot,
+                    kind: "openPanel",
+                    message: "file open panel requested",
+                    autoResponse: "cancelled"
+                )
+            } else {
+                logNativeBrowser("silenced orphaned background openPanel")
+            }
+            finish(nil)
+            return
+        }
+
+        NSApp.activate(ignoringOtherApps: true)
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = parameters.allowsDirectories
+        panel.allowsMultipleSelection = parameters.allowsMultipleSelection
+        panel.resolvesAliases = true
+        panel.canCreateDirectories = false
+
+        if let hostWin = hostWindow(for: webView),
+           hostWin.isVisible,
+           !hostWin.isMiniaturized {
+            hostWin.makeKeyAndOrderFront(nil)
+            panel.beginSheetModal(for: hostWin) { response in
+                finish(response == .OK ? panel.urls : nil)
+            }
+        } else {
+            panel.begin { response in
+                finish(response == .OK ? panel.urls : nil)
+            }
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
         createWebViewWith configuration: WKWebViewConfiguration,
         for navigationAction: WKNavigationAction,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
         let matchedSlot = anySlot(for: webView)
-        let isBackground = matchedSlot?.isBackground ?? (webView is BackgroundAutomationWebView)
+        let isPopup = (popupEntry(for: webView) != nil)
+        let isBackground = isSilentBackgroundWebView(webView)
+        let wantsDownload: Bool = {
+            if #available(macOS 11.3, *) {
+                return navigationAction.shouldPerformDownload
+            }
+            return false
+        }()
+
         if isBackground {
             let url = navigationAction.request.url
             let scheme = url?.scheme?.lowercased() ?? ""
@@ -9399,6 +10437,19 @@ try {
             if !scheme.isEmpty && !isAllowedInWebViewScheme(scheme) {
                 if let url = url {
                     logNativeBrowser("blocked background custom scheme in createWebViewWith: \(safeLogTarget(for: url))")
+                }
+                return nil
+            }
+            if wantsDownload {
+                if let bgSlot = automationSlot(for: webView) {
+                    emitBackgroundDialogTelemetry(
+                        slot: bgSlot,
+                        kind: "download",
+                        message: "popup download requested: \(url?.absoluteString ?? "")",
+                        autoResponse: "cancelled"
+                    )
+                } else {
+                    logNativeBrowser("blocked background popup download in createWebViewWith")
                 }
                 return nil
             }
@@ -9432,30 +10483,67 @@ try {
             // while preserving window.opener, cookies, and POST bodies without overwriting the opener tab.
             return newSlot.webView
         }
-        if matchedSlot != nil {
+
+        if matchedSlot != nil || isPopup {
             if let url = navigationAction.request.url {
                 let scheme = url.scheme?.lowercased() ?? ""
                 if isAllowedInWebViewScheme(scheme) || scheme.isEmpty {
-                    webView.load(navigationAction.request)
+                    return openBrowserPopupWindow(
+                        configuration: configuration,
+                        openerWebView: webView,
+                        navigationAction: navigationAction,
+                        windowFeatures: windowFeatures,
+                        hiddenForDownload: wantsDownload
+                    )
                 } else if isBlockedDangerousScheme(scheme) {
                     logNativeBrowser("blocked dangerous scheme in createWebViewWith (foreground): \(scheme):")
+                    return nil
                 } else {
                     logNativeBrowser("handoff custom scheme via createWebViewWith: \(safeLogTarget(for: url))")
                     NSWorkspace.shared.open(url)
+                    return nil
                 }
             }
-            return nil
+            return openBrowserPopupWindow(
+                configuration: configuration,
+                openerWebView: webView,
+                navigationAction: navigationAction,
+                windowFeatures: windowFeatures,
+                hiddenForDownload: wantsDownload
+            )
         }
-        if webView === self.webView,
-           let url = navigationAction.request.url,
-           let scheme = url.scheme?.lowercased(),
-           scheme == "http" || scheme == "https" {
-            NSWorkspace.shared.open(url)
+
+        if webView === self.webView {
+            if wantsDownload {
+                if let url = navigationAction.request.url,
+                   let scheme = url.scheme?.lowercased(),
+                   !scheme.isEmpty,
+                   !isAllowedInWebViewScheme(scheme) {
+                    logNativeBrowser("blocked disallowed scheme download in createWebViewWith (main): \(scheme):")
+                    return nil
+                }
+                return openBrowserPopupWindow(
+                    configuration: configuration,
+                    openerWebView: webView,
+                    navigationAction: navigationAction,
+                    windowFeatures: windowFeatures,
+                    hiddenForDownload: true
+                )
+            }
+            if let url = navigationAction.request.url,
+               let scheme = url.scheme?.lowercased(),
+               scheme == "http" || scheme == "https" {
+                NSWorkspace.shared.open(url)
+            }
         }
         return nil
     }
 
     func webViewDidClose(_ webView: WKWebView) {
+        if let popup = popupEntry(for: webView) {
+            closePopupEntry(popup, closeWindow: true)
+            return
+        }
         guard let bgSlot = automationSlot(for: webView) else { return }
         let chatId = bgSlot.chatId
         let closedTabId = bgSlot.tabId
@@ -9496,7 +10584,7 @@ try {
         type: WKMediaCaptureType,
         decisionHandler: @escaping (WKPermissionDecision) -> Void
     ) {
-        if automationSlot(for: webView) != nil || webView is BackgroundAutomationWebView {
+        if isSilentBackgroundWebView(webView) {
             decisionHandler(.deny)
             return
         }
@@ -9516,22 +10604,29 @@ try {
         initiatedByFrame frame: WKFrameInfo,
         completionHandler: @escaping () -> Void
     ) {
-        if let bgSlot = automationSlot(for: webView) {
-            emitBackgroundDialogTelemetry(slot: bgSlot, kind: "alert", message: message, autoResponse: "dismissed")
-            completionHandler()
-            return
-        }
-        if webView is BackgroundAutomationWebView {
+        if isSilentBackgroundWebView(webView) {
+            if let bgSlot = automationSlot(for: webView) {
+                emitBackgroundDialogTelemetry(slot: bgSlot, kind: "alert", message: message, autoResponse: "dismissed")
+                completionHandler()
+                return
+            }
             logNativeBrowser("silenced orphaned background alert dialog: \(message)")
             completionHandler()
             return
         }
+        var didComplete = false
+        let finish: () -> Void = {
+            guard !didComplete else { return }
+            didComplete = true
+            completionHandler()
+        }
         let alert = NSAlert()
-        alert.messageText = appDisplayName
+        alert.messageText = dialogTitle(for: webView, frame: frame, fallback: appDisplayName)
         alert.informativeText = message
         alert.addButton(withTitle: "好")
-        alert.runModal()
-        completionHandler()
+        presentAlert(alert, for: webView) { _ in
+            finish()
+        }
     }
 
     func webView(
@@ -9540,23 +10635,30 @@ try {
         initiatedByFrame frame: WKFrameInfo,
         completionHandler: @escaping (Bool) -> Void
     ) {
-        if let bgSlot = automationSlot(for: webView) {
-            emitBackgroundDialogTelemetry(slot: bgSlot, kind: "confirm", message: message, autoResponse: "true")
-            completionHandler(true)
-            return
-        }
-        if webView is BackgroundAutomationWebView {
+        if isSilentBackgroundWebView(webView) {
+            if let bgSlot = automationSlot(for: webView) {
+                emitBackgroundDialogTelemetry(slot: bgSlot, kind: "confirm", message: message, autoResponse: "true")
+                completionHandler(true)
+                return
+            }
             logNativeBrowser("silenced orphaned background confirm dialog: \(message)")
             completionHandler(true)
             return
         }
+        var didComplete = false
+        let finish: (Bool) -> Void = { accepted in
+            guard !didComplete else { return }
+            didComplete = true
+            completionHandler(accepted)
+        }
         let alert = NSAlert()
-        alert.messageText = "请确认"
+        alert.messageText = dialogTitle(for: webView, frame: frame, fallback: "请确认")
         alert.informativeText = message
         alert.addButton(withTitle: "确认")
         alert.addButton(withTitle: "取消")
-        let response = alert.runModal()
-        completionHandler(response == .alertFirstButtonReturn)
+        presentAlert(alert, for: webView) { response in
+            finish(response == .alertFirstButtonReturn)
+        }
     }
 
     func webView(
@@ -9566,33 +10668,176 @@ try {
         initiatedByFrame frame: WKFrameInfo,
         completionHandler: @escaping (String?) -> Void
     ) {
-        if let bgSlot = automationSlot(for: webView) {
-            let reply = defaultText ?? ""
-            emitBackgroundDialogTelemetry(
-                slot: bgSlot,
-                kind: "prompt",
-                message: prompt,
-                defaultText: defaultText,
-                autoResponse: reply.isEmpty ? "\"\"" : reply
-            )
-            completionHandler(reply)
-            return
-        }
-        if webView is BackgroundAutomationWebView {
+        if isSilentBackgroundWebView(webView) {
+            if let bgSlot = automationSlot(for: webView) {
+                let reply = defaultText ?? ""
+                emitBackgroundDialogTelemetry(
+                    slot: bgSlot,
+                    kind: "prompt",
+                    message: prompt,
+                    defaultText: defaultText,
+                    autoResponse: reply.isEmpty ? "\"\"" : reply
+                )
+                completionHandler(reply)
+                return
+            }
             logNativeBrowser("silenced orphaned background prompt dialog: \(prompt)")
             completionHandler(defaultText ?? "")
             return
         }
+        var didComplete = false
+        let finish: (String?) -> Void = { value in
+            guard !didComplete else { return }
+            didComplete = true
+            completionHandler(value)
+        }
         let alert = NSAlert()
-        alert.messageText = appDisplayName
+        alert.messageText = dialogTitle(for: webView, frame: frame, fallback: appDisplayName)
         alert.informativeText = prompt
         alert.addButton(withTitle: "确认")
         alert.addButton(withTitle: "取消")
         let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
         input.stringValue = defaultText ?? ""
         alert.accessoryView = input
-        let response = alert.runModal()
-        completionHandler(response == .alertFirstButtonReturn ? input.stringValue : nil)
+        presentAlert(alert, for: webView, initialFocusView: input) { response in
+            finish(response == .alertFirstButtonReturn ? input.stringValue : nil)
+        }
+    }
+}
+
+// MARK: - WKDownloadDelegate (Direct save into ~/Downloads with safe deduplication)
+
+@available(macOS 11.3, *)
+extension BridgeAdminAppDelegate: WKDownloadDelegate {
+    func download(
+        _ download: WKDownload,
+        decideDestinationUsing response: URLResponse,
+        suggestedFilename: String,
+        completionHandler: @escaping (URL?) -> Void
+    ) {
+        var didComplete = false
+        let finish: (URL?) -> Void = { url in
+            guard !didComplete else { return }
+            didComplete = true
+            completionHandler(url)
+        }
+
+        let work: () -> Void = { [weak self] in
+            guard let self = self else {
+                finish(nil)
+                return
+            }
+            let downloadsDir = self.downloadsDirectoryURL()
+            let cleanName = NativeDownloadFilenamePolicy.resolveFilename(
+                suggestedFilename: suggestedFilename,
+                responseFilename: response.suggestedFilename
+            )
+            let destURL = NativeDownloadFilenamePolicy.uniqueDestination(
+                in: downloadsDir,
+                filename: cleanName,
+                reservedPaths: self.reservedDownloadPaths
+            )
+            self.reservedDownloadPaths.insert(destURL.path)
+
+            let key = ObjectIdentifier(download)
+            if var record = self.activeDownloads[key] {
+                record.destinationURL = destURL
+                record.suggestedFilename = destURL.lastPathComponent
+                self.activeDownloads[key] = record
+            } else {
+                self.activeDownloads[key] = ActiveDownloadRecord(
+                    downloadObject: download,
+                    sourceWebView: nil,
+                    sourceKind: "unknown",
+                    initialURL: response.url,
+                    destinationURL: destURL,
+                    suggestedFilename: destURL.lastPathComponent,
+                    popupId: nil
+                )
+            }
+            self.logNativeBrowser("download destination decided: \(destURL.lastPathComponent) -> \(destURL.path)")
+            finish(destURL)
+        }
+
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async(execute: work)
+        }
+    }
+
+    func download(
+        _ download: WKDownload,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        handleAuthenticationChallenge(challenge, completionHandler: completionHandler)
+    }
+
+    func downloadDidFinish(_ download: WKDownload) {
+        let work: () -> Void = { [weak self] in
+            guard let self = self else { return }
+            let key = ObjectIdentifier(download)
+            let record = self.activeDownloads.removeValue(forKey: key)
+            if let destPath = record?.destinationURL?.path {
+                self.reservedDownloadPaths.remove(destPath)
+            }
+            if let popupId = record?.popupId, let popup = self.popupWindows[popupId], !popup.hasCommittedNavigation {
+                self.closePopupEntry(popup, closeWindow: true)
+            }
+            let destPath = record?.destinationURL?.path ?? ""
+            let filename = record?.destinationURL?.lastPathComponent
+                ?? (record?.suggestedFilename.isEmpty == false ? record!.suggestedFilename : "download")
+            let sourceKind = record?.sourceKind ?? "browser"
+            self.logNativeBrowser("download finished (\(sourceKind)): \(filename) -> \(destPath)")
+            self.dispatchNativeDesktopEvent([
+                "type": "downloadFinished",
+                "filename": filename,
+                "path": destPath,
+                "directory": "Downloads",
+                "source": sourceKind,
+            ])
+        }
+
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async(execute: work)
+        }
+    }
+
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        let work: () -> Void = { [weak self] in
+            guard let self = self else { return }
+            let key = ObjectIdentifier(download)
+            let record = self.activeDownloads.removeValue(forKey: key)
+            if let destPath = record?.destinationURL?.path {
+                self.reservedDownloadPaths.remove(destPath)
+            }
+            if let popupId = record?.popupId, let popup = self.popupWindows[popupId], !popup.hasCommittedNavigation {
+                self.closePopupEntry(popup, closeWindow: true)
+            }
+            let filename = record?.destinationURL?.lastPathComponent
+                ?? (record?.suggestedFilename.isEmpty == false ? record!.suggestedFilename : "")
+            let sourceKind = record?.sourceKind ?? "browser"
+            let nsErr = error as NSError
+            self.logNativeBrowser("download failed (\(sourceKind)): \(filename.isEmpty ? "unknown" : filename) code=\(nsErr.code) error=\(error.localizedDescription)")
+            if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+                return
+            }
+            self.dispatchNativeDesktopEvent([
+                "type": "downloadFailed",
+                "filename": filename,
+                "error": error.localizedDescription,
+                "source": sourceKind,
+            ])
+        }
+
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async(execute: work)
+        }
     }
 }
 
