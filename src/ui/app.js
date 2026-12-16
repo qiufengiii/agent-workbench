@@ -4209,6 +4209,7 @@ async function navigateToSearchMatch({ kind, id, messageId = "", entryId = "", r
           if (navSeq !== searchNavSeq) return;
           if (Array.isArray(listRes?.chats)) {
             state.chats = listRes.chats;
+            syncBrowserWatchesFromChatList(state.chats);
             chat = state.chats.find((c) => c.id === targetId);
           }
         } catch {}
@@ -18616,10 +18617,49 @@ function cleanupRemovedChatState(chatId) {
     window.WorkbenchSidebarContextMenu?.close?.({ restoreFocus: false });
   }
   window.WorkbenchAskUserQuestion?.clearChatDrafts?.(chatId);
+  window.WorkbenchBrowserWatchUI?.clearChat?.(chatId);
+}
+
+function syncLocalChatCachedWatches(chatId, watches) {
+  const cid = String(chatId || "").trim();
+  if (!cid || !Array.isArray(watches)) return;
+  const cloneWatches = () => watches.map((w) => (w && typeof w === "object" ? { ...w } : w));
+  if (Array.isArray(state.chats)) {
+    for (const item of state.chats) {
+      if (item && item.id === cid) {
+        item.activeBrowserWatches = cloneWatches();
+      }
+    }
+  }
+  if (typeof _uiFlushState !== "undefined" && _uiFlushState?.workbenchChats?.has?.(cid)) {
+    const pendingChat = _uiFlushState.workbenchChats.get(cid);
+    if (pendingChat && pendingChat.id === cid) {
+      pendingChat.activeBrowserWatches = cloneWatches();
+    }
+  }
+}
+
+function syncBrowserWatchesFromChat(chat, { refreshUi = true } = {}) {
+  if (!chat || !chat.id || !Array.isArray(chat.activeBrowserWatches)) return;
+  window.WorkbenchBrowserWatchUI?.setWatches?.(chat.id, chat.activeBrowserWatches);
+  if (refreshUi && state.activeView?.kind === "chat" && state.activeView.id === chat.id && !state.splitView) {
+    window.AgentWorkbench?.refreshBrowserWatchUi?.(chat.id);
+  }
+}
+
+function syncBrowserWatchesFromChatList(chats) {
+  if (!Array.isArray(chats) || !chats.length) return;
+  for (const c of chats) {
+    syncBrowserWatchesFromChat(c, { refreshUi: false });
+  }
+  if (state.activeView?.kind === "chat" && !state.splitView) {
+    window.AgentWorkbench?.refreshBrowserWatchUi?.(state.activeView.id);
+  }
 }
 
 function upsertChatInState(chat, { defer = false } = {}) {
   if (!chat || !chat.id) return;
+  syncBrowserWatchesFromChat(chat, { refreshUi: true });
   if (!chat._summary && typeof _chatHydrateErrors !== "undefined") {
     _chatHydrateErrors.delete(chat.id);
   }
@@ -19838,6 +19878,7 @@ async function loadInitialData() {
       state.workspaces = Array.isArray(wsRes?.workspaces) ? wsRes.workspaces : [];
     }
     state.chats = (ch.chats || []).slice().sort(compareCollabChatsDesc);
+    syncBrowserWatchesFromChatList(state.chats);
     state.collabSummary = ch.summary || null;
     state.roleTemplates = ch.roleTemplates || [];
     state.autoReplyChats = ar.chats || [];
@@ -19956,6 +19997,7 @@ async function refreshStateAfterReconnect({ force = false } = {}) {
         else state.chats.unshift(hydratedRes.chat);
       }
     }
+    syncBrowserWatchesFromChatList(state.chats);
     if (Array.isArray(ar?.chats)) {
       state.autoReplyChats = ar.chats;
     }
@@ -20214,6 +20256,29 @@ function connectSse() {
   es.addEventListener("browser_native_activity", (ev) => {
     try {
       window.AgentWorkbench?.onNativeBrowserActivityEvent?.(JSON.parse(ev.data));
+    } catch {}
+  });
+
+  es.addEventListener("browser_watch_updated", (ev) => {
+    try {
+      const payload = JSON.parse(ev.data);
+      if (typeof window.AgentWorkbench?.onBrowserWatchUpdatedEvent === "function") {
+        window.AgentWorkbench.onBrowserWatchUpdatedEvent(payload);
+      } else {
+        window.WorkbenchBrowserWatchUI?.applyEvent?.(payload);
+      }
+      const cid = String(payload?.chatId || payload?.watch?.chatId || "").trim();
+      if (cid) {
+        const latest =
+          typeof window.WorkbenchBrowserWatchUI?.getActiveWatches === "function"
+            ? window.WorkbenchBrowserWatchUI.getActiveWatches(cid)
+            : Array.isArray(payload?.activeWatches)
+              ? payload.activeWatches
+              : null;
+        if (Array.isArray(latest)) {
+          syncLocalChatCachedWatches(cid, latest);
+        }
+      }
     } catch {}
   });
 

@@ -163,7 +163,7 @@ function loadSwiftTelemetryHarness() {
 
 function runCliSubprocess(args, env = {}) {
   const baseEnv = Object.fromEntries(
-    Object.entries(process.env).filter(([k]) => !/_(BRIDGE_URL|CHAT_ID|PREVIEW_DOMAIN|BROWSER_CTL)$/i.test(k)),
+    Object.entries(process.env).filter(([k]) => !/_(BRIDGE_URL|CHAT_ID|MEMBER_ID|PREVIEW_DOMAIN|BROWSER_CTL)$/i.test(k)),
   );
   return new Promise((resolve) => {
     execFile(
@@ -6420,5 +6420,611 @@ test("QA P0/P1/P2 regressions (Background Multi-Tab): Swift close_tab nextActive
     h.apiCalls.slice(apiLenBeforeBgClosed).some((c) => c.method === "DELETE"),
     false,
     "backgroundTabClosed from native must NOT fire redundant DELETE request",
+  );
+});
+
+test("BrowserBridge silent: true emits zero browser_native_activity across all lifecycles, propagates silent to Web channel, and preserves lastAccessedAt / updatedAt / LRU", async () => {
+  const nativeCmds = [];
+  const webEvents = [];
+  const bridgeEvents = [];
+  let nativeClients = 1;
+  const bridge = new BrowserBridge({
+    getClientCount: () => 1,
+    broadcastSse: (event, payload) => webEvents.push({ event, payload }),
+    getNativeClientCount: () => nativeClients,
+    broadcastNativeSse: (event, payload) => nativeCmds.push({ event, payload }),
+    onEvent: (type, payload) => bridgeEvents.push({ type, payload }),
+    defaultTimeoutMs: 120,
+    logger: { log() {}, warn() {}, error() {} },
+  });
+
+  const cid = "chat_silent_probe";
+  // Seed MAX_BACKGROUND_TABS tabs (bg-1 oldest ... bg-8 newest) to also verify LRU non-interference
+  for (let i = 1; i <= MAX_BACKGROUND_TABS; i++) {
+    await new Promise((r) => setTimeout(r, 3));
+    bridge.ingestTelemetry(cid, {
+      source: "background",
+      tabId: `bg-${i}`,
+      navState: { url: `https://silent.test/p${i}`, title: `Page ${i}`, loading: false, makeActive: true },
+    });
+  }
+
+  const beforeTabs = bridge.getBackgroundTabs(cid).tabs;
+  const beforeBg1 = beforeTabs.find((t) => t.tabId === "bg-1");
+  const beforeUpdatedAt = bridge.getSummary(cid).updatedAt;
+  assert.ok(beforeBg1 && beforeBg1.lastAccessedAt > 0);
+  assert.ok(beforeUpdatedAt > 0);
+
+  await new Promise((r) => setTimeout(r, 15));
+  const activityCountBefore = () => webEvents.filter((e) => e.event === "browser_native_activity").length;
+  const startActivityCount = activityCountBefore();
+
+  // 1. Silent probe via top-level silent: true (ok path with nav-like fields returned)
+  const pOk = bridge.dispatchCommand(cid, {
+    action: "eval",
+    params: { expression: "({ url: location.href, title: document.title })" },
+    target: "background",
+    tabId: "bg-1",
+    silent: true,
+  });
+  const cmdOk = nativeCmds[nativeCmds.length - 1].payload;
+  assert.equal(cmdOk.silent, true);
+  assert.equal(activityCountBefore(), startActivityCount, "silent start must NOT emit browser_native_activity");
+  bridge.resolveCommandResult(cmdOk.cmdId, {
+    ok: true,
+    target: "background",
+    tabId: "bg-1",
+    result: { url: "https://silent.test/p1", title: "Page 1", readyState: "complete" },
+  });
+  const resOk = await pOk;
+  assert.equal(resOk.readyState, "complete");
+  assert.equal(activityCountBefore(), startActivityCount, "silent resolve(ok) must NOT emit browser_native_activity");
+
+  // 2. Silent probe via params.silent: true compatibility (primitive result path)
+  const pParamSilent = bridge.dispatchCommand(cid, {
+    action: "eval",
+    params: { expression: "1 + 1", silent: true },
+    target: "background",
+    tabId: "bg-1",
+  });
+  const cmdParamSilent = nativeCmds[nativeCmds.length - 1].payload;
+  assert.equal(cmdParamSilent.silent, true);
+  bridge.resolveCommandResult(cmdParamSilent.cmdId, { ok: true, result: 2 });
+  assert.equal(await pParamSilent, 2);
+  assert.equal(activityCountBefore(), startActivityCount, "params.silent: true must NOT emit browser_native_activity");
+
+  // Verify bg-1 lastAccessedAt and bucket.updatedAt were NOT refreshed by silent probes
+  const afterSilentBg1 = bridge.getBackgroundTabs(cid).tabs.find((t) => t.tabId === "bg-1");
+  assert.equal(afterSilentBg1.lastAccessedAt, beforeBg1.lastAccessedAt, "silent probe must NOT refresh tab lastAccessedAt");
+  assert.equal(bridge.getSummary(cid).updatedAt, beforeUpdatedAt, "silent probe must NOT refresh bucket.updatedAt");
+
+  // 3. Verify LRU eviction still evicts bg-1 (oldest), proving silent probes didn't perturb LRU order
+  const pNewNav = bridge.dispatchCommand(cid, {
+    action: "navigate",
+    params: { url: "https://silent.test/p9" },
+    target: "background",
+  });
+  const cmdNav = nativeCmds[nativeCmds.length - 1].payload;
+  assert.deepEqual(cmdNav.evictedTabIds, ["bg-1"], "bg-1 must still be evicted as LRU oldest after silent probes");
+  bridge.resolveCommandResult(cmdNav.cmdId, { ok: true, result: { url: "https://silent.test/p9", title: "Page 9" } });
+  await pNewNav;
+
+  const activityAfterNonSilent = activityCountBefore();
+  assert.ok(activityAfterNonSilent > startActivityCount, "non-silent navigate should still emit native activity");
+
+  // 4. Silent error path: zero native activity & no tab.error pollution
+  const pErr = bridge.dispatchCommand(cid, {
+    action: "eval",
+    params: { expression: "boom()" },
+    target: "background",
+    tabId: "bg-2",
+    silent: true,
+  });
+  const cmdErr = nativeCmds[nativeCmds.length - 1].payload;
+  bridge.resolveCommandResult(cmdErr.cmdId, { ok: false, error: "transient navigation error" });
+  await assert.rejects(() => pErr, /transient navigation error/);
+  assert.equal(activityCountBefore(), activityAfterNonSilent, "silent error must NOT emit browser_native_activity");
+  assert.equal(bridge.getBackgroundTabs(cid).tabs.find((t) => t.tabId === "bg-2")?.error, "");
+
+  // 5. Silent timeout path: zero native activity & no tab.error pollution
+  const pTimeout = bridge.dispatchCommand(cid, {
+    action: "eval",
+    params: { expression: "slow()" },
+    target: "background",
+    tabId: "bg-2",
+    timeoutMs: 100,
+    silent: true,
+  });
+  await assert.rejects(() => pTimeout, (err) => err.statusCode === 504);
+  assert.equal(activityCountBefore(), activityAfterNonSilent, "silent timeout must NOT emit browser_native_activity");
+  assert.equal(bridge.getBackgroundTabs(cid).tabs.find((t) => t.tabId === "bg-2")?.error, "");
+
+  // 6. Silent clearChat path: zero native activity
+  const pClear = bridge.dispatchCommand("chat_silent_clear", {
+    action: "eval",
+    params: { expression: "1" },
+    timeoutMs: 5000,
+    silent: true,
+  });
+  bridge.clearChat("chat_silent_clear");
+  await assert.rejects(() => pClear, (err) => err.statusCode === 410);
+  assert.equal(activityCountBefore(), activityAfterNonSilent, "silent clearChat must NOT emit browser_native_activity");
+
+  // 7. Web channel propagates silent: true on cmdPayload, omits silent on normal commands
+  nativeClients = 0;
+  const webCmdStart = webEvents.length;
+  const pWebSilent = bridge.dispatchCommand("chat_web_silent", {
+    action: "eval",
+    params: { expression: "document.title" },
+    silent: true,
+  });
+  const webSilentEv = webEvents.slice(webCmdStart).find((e) => e.event === "browser_cmd");
+  assert.equal(webSilentEv?.payload?.silent, true, "Web channel cmdPayload must carry silent: true");
+  bridge.resolveCommandResult(webSilentEv.payload.cmdId, { ok: true, result: "Title" });
+  assert.equal(await pWebSilent, "Title");
+
+  const webNormalStart = webEvents.length;
+  const pWebNormal = bridge.dispatchCommand("chat_web_silent", {
+    action: "state",
+  });
+  const webNormalEv = webEvents.slice(webNormalStart).find((e) => e.event === "browser_cmd");
+  assert.equal("silent" in (webNormalEv?.payload || {}), false, "Non-silent Web cmdPayload should not carry silent flag");
+  bridge.resolveCommandResult(webNormalEv.payload.cmdId, { ok: true, result: { url: "https://web.test" } });
+  await pWebNormal;
+
+  // 8. Silent close() path on native channel: zero native activity
+  nativeClients = 1;
+  const pClose = bridge.dispatchCommand("chat_silent_close", {
+    action: "eval",
+    params: { expression: "1" },
+    timeoutMs: 5000,
+    silent: true,
+  });
+  bridge.close();
+  await assert.rejects(() => pClose, (err) => err.statusCode === 503);
+  assert.equal(activityCountBefore(), activityAfterNonSilent, "silent close() must NOT emit browser_native_activity");
+});
+
+test("BrowserBridge emits browser_command on dispatch and browser_tab_closed only when tab is actually closed", async () => {
+  const nativeCmds = [];
+  const emitted = [];
+  let nativeClients = 1;
+  let webClients = 1;
+  const bridge = new BrowserBridge({
+    getClientCount: () => webClients,
+    broadcastSse: () => {},
+    getNativeClientCount: () => nativeClients,
+    broadcastNativeSse: (event, payload) => nativeCmds.push({ event, payload }),
+    onEvent: (type, payload) => emitted.push({ type, payload }),
+    logger: { log() {}, warn() {}, error() {} },
+  });
+
+  bridge.ingestTelemetry("chat_ev", {
+    source: "background",
+    tabId: "bg-1",
+    navState: { url: "https://ev.test/1", title: "Ev 1", loading: false, makeActive: true },
+  });
+  bridge.ingestTelemetry("chat_ev", {
+    source: "background",
+    tabId: "bg-2",
+    navState: { url: "https://ev.test/2", title: "Ev 2", loading: false, makeActive: true },
+  });
+
+  // 1. Non-silent background command emits browser_command with silent: false
+  const pClick = bridge.dispatchCommand("chat_ev", {
+    action: "click",
+    params: { selector: "#go" },
+    target: "background",
+    tabId: "bg-2",
+  });
+  const cmdEvents1 = emitted.filter((e) => e.type === "browser_command");
+  assert.equal(cmdEvents1.length, 1);
+  assert.deepEqual(cmdEvents1[0].payload, {
+    chatId: "chat_ev",
+    action: "click",
+    target: "background",
+    tabId: "bg-2",
+    silent: false,
+  });
+  bridge.resolveCommandResult(nativeCmds[nativeCmds.length - 1].payload.cmdId, { ok: true, result: { clicked: true } });
+  await pClick;
+
+  // 2. Silent foreground probe emits browser_command with silent: true
+  const pProbe = bridge.dispatchCommand("chat_ev", {
+    action: "eval",
+    params: { expression: "location.href", silent: true },
+    target: "foreground",
+  });
+  const cmdEvents2 = emitted.filter((e) => e.type === "browser_command");
+  assert.equal(cmdEvents2.length, 2);
+  assert.deepEqual(cmdEvents2[1].payload, {
+    chatId: "chat_ev",
+    action: "eval",
+    target: "foreground",
+    tabId: "",
+    silent: true,
+  });
+  bridge.resolveCommandResult(nativeCmds[nativeCmds.length - 1].payload.cmdId, { ok: true, result: "https://fg.test" });
+  await pProbe;
+
+  // 3. No connected client (503) must NOT emit browser_command
+  nativeClients = 0;
+  webClients = 0;
+  await assert.rejects(
+    () => bridge.dispatchCommand("chat_ev", { action: "state" }),
+    (err) => err.statusCode === 503,
+  );
+  assert.equal(emitted.filter((e) => e.type === "browser_command").length, 2);
+
+  // 4. closeBackgroundTabRecord emits browser_tab_closed only when closed: true
+  const missClose = bridge.closeBackgroundTabRecord("chat_ev", "bg-missing");
+  assert.equal(missClose.closed, false);
+  assert.equal(emitted.filter((e) => e.type === "browser_tab_closed").length, 0);
+
+  const hitClose = bridge.closeBackgroundTabRecord("chat_ev", "bg-2");
+  assert.equal(hitClose.closed, true);
+  const closedEvents1 = emitted.filter((e) => e.type === "browser_tab_closed");
+  assert.equal(closedEvents1.length, 1);
+  assert.deepEqual(closedEvents1[0].payload, { chatId: "chat_ev", tabId: "bg-2" });
+
+  // Closing the same tab again is a no-op and emits nothing
+  const dupClose = bridge.closeBackgroundTabRecord("chat_ev", "bg-2");
+  assert.equal(dupClose.closed, false);
+  assert.equal(emitted.filter((e) => e.type === "browser_tab_closed").length, 1);
+
+  // 5. close_tab command emits browser_command on dispatch and browser_tab_closed on resolve
+  nativeClients = 1;
+  const pCloseTab = bridge.dispatchCommand("chat_ev", { action: "close_tab", tabId: "bg-1" });
+  const closeCmdEv = emitted.filter((e) => e.type === "browser_command").at(-1);
+  assert.deepEqual(closeCmdEv.payload, {
+    chatId: "chat_ev",
+    action: "close_tab",
+    target: "background",
+    tabId: "bg-1",
+    silent: false,
+  });
+  bridge.resolveCommandResult(nativeCmds[nativeCmds.length - 1].payload.cmdId, {
+    ok: true,
+    result: { closedTabId: "bg-1" },
+  });
+  await pCloseTab;
+  const closedEvents2 = emitted.filter((e) => e.type === "browser_tab_closed");
+  assert.equal(closedEvents2.length, 2);
+  assert.deepEqual(closedEvents2[1].payload, { chatId: "chat_ev", tabId: "bg-1" });
+
+  bridge.close();
+});
+
+test("parseBrowserCtlArgs & runBrowserCtl support watch / watches / unwatch, MEMBER_ID env fallback, repeated/comma conditions, and validation", async () => {
+  const env = {
+    WORKBENCH_BRIDGE_URL: "http://127.0.0.1:19999/",
+    WORKBENCH_CHAT_ID: "chat_watch_1",
+    WORKBENCH_MEMBER_ID: "mem_env_1",
+  };
+
+  // Help text documents watch / watches / unwatch
+  const helpRes = parseBrowserCtlArgs(["--help"], env);
+  assert.equal(helpRes.help, true);
+  assert.match(helpRes.usage, /\bwatches\b/);
+  assert.match(helpRes.usage, /\bwatch\b/);
+  assert.match(helpRes.usage, /\bunwatch\b/);
+
+  // 1. watches -> GET /api/chats/:chatId/browser/watches
+  const listReq = parseBrowserCtlArgs(["watches"], env);
+  assert.equal(listReq.command, "watches");
+  assert.equal(listReq.method, "GET");
+  assert.equal(listReq.url, "http://127.0.0.1:19999/api/chats/chat_watch_1/browser/watches");
+  assert.equal(listReq.body, null);
+
+  // 2. watch full feature set: repeated & comma conditions, regex braces, CSS :is(), JS commas, boolean flags, target/tab
+  const fullWatch = parseBrowserCtlArgs(
+    [
+      "--target",
+      "background",
+      "--tab",
+      "bg-2",
+      "watch",
+      "--reason",
+      "需要扫码登录",
+      "--resume",
+      "登录成功后继续验证首页",
+      "--selector",
+      "button:is(.ok, .save)",
+      "--selector",
+      ".user-avatar, .nav-profile",
+      "--selector-gone",
+      ".qr-modal, .login-box",
+      "--text",
+      "已登录",
+      "--text",
+      "欢迎回来,工作台",
+      "--text-gone",
+      "请扫码,登录超时",
+      "--url-changed",
+      "--url-contains",
+      "/dashboard,/home",
+      "--url-not-contains",
+      "/login,/sso",
+      "--url-matches",
+      "^https://app\\.test/orders/[0-9]{1,4}$",
+      "--title-changed",
+      "--title-contains",
+      "控制台,首页",
+      "--js",
+      "document.querySelectorAll('.a, .b').length > 0",
+      "--match-mode",
+      "all",
+      "--poll",
+      "1500",
+      "--timeout",
+      "120000",
+      "--no-bring-to-front",
+    ],
+    env,
+  );
+  assert.equal(fullWatch.command, "watch");
+  assert.equal(fullWatch.method, "POST");
+  assert.equal(fullWatch.url, "http://127.0.0.1:19999/api/chats/chat_watch_1/browser/watches");
+  assert.deepEqual(fullWatch.body, {
+    memberId: "mem_env_1",
+    reason: "需要扫码登录",
+    resumePrompt: "登录成功后继续验证首页",
+    until: {
+      selector: ["button:is(.ok, .save)", ".user-avatar", ".nav-profile"],
+      selectorGone: [".qr-modal", ".login-box"],
+      text: ["已登录", "欢迎回来", "工作台"],
+      textGone: ["请扫码", "登录超时"],
+      urlChanged: true,
+      urlContains: ["/dashboard", "/home"],
+      urlNotContains: ["/login", "/sso"],
+      urlMatches: "^https://app\\.test/orders/[0-9]{1,4}$",
+      titleChanged: true,
+      titleContains: ["控制台", "首页"],
+      js: "document.querySelectorAll('.a, .b').length > 0",
+    },
+    matchMode: "all",
+    pollIntervalMs: 1500,
+    timeoutMs: 120000,
+    bringToFront: false,
+    target: "background",
+    tabId: "bg-2",
+  });
+
+  // 3. Default bringToFront: true, default urlChanged when no explicit condition flag, --member override, and generic *_MEMBER_ID fallback
+  const defaultWatch = parseBrowserCtlArgs(["watch", "--reason", "请完成认证"], {
+    CUSTOM_BRIDGE_URL: "http://127.0.0.1:18888",
+    CUSTOM_CHAT_ID: "chat_custom",
+    CUSTOM_APP_MEMBER_ID: "mem_generic_2",
+  });
+  assert.equal(defaultWatch.url, "http://127.0.0.1:18888/api/chats/chat_custom/browser/watches");
+  assert.deepEqual(defaultWatch.body, {
+    memberId: "mem_generic_2",
+    reason: "请完成认证",
+    until: { urlChanged: true },
+    bringToFront: true,
+  });
+
+  const overrideMemberWatch = parseBrowserCtlArgs(
+    ["watch", "--member", "mem_explicit", "--url-matches", "^/home", "--url-matches", "^/dash", "--js", "window.a", "--js", "window.b", "--match-mode", "all"],
+    env,
+  );
+  assert.equal(overrideMemberWatch.body.memberId, "mem_explicit");
+  assert.equal(overrideMemberWatch.body.until.urlMatches, "(?:^/home)|(?:^/dash)");
+  assert.equal(overrideMemberWatch.body.until.js, "Boolean((window.a)) && Boolean((window.b))");
+
+  // 4. Existing single-value flags stay 100% backwards-compatible (last value wins, scalar string)
+  const clickCompat = parseBrowserCtlArgs(["click", "--selector", "#first", "--selector", "#second"], env);
+  assert.deepEqual(clickCompat.body, { action: "click", params: { selector: "#second" } });
+  const typeCompat = parseBrowserCtlArgs(["type", "--selector", "#in", "--text", "hello, world"], env);
+  assert.deepEqual(typeCompat.body, {
+    action: "type",
+    params: { selector: "#in", text: "hello, world", clear: false, pressEnter: false },
+  });
+
+  // 5. unwatch variants (P2-1: default scoped to WORKBENCH_MEMBER_ID / --member-id; --all clears whole chat)
+  const unwatchOne = parseBrowserCtlArgs(["unwatch", "bwatch_123"], env);
+  assert.equal(unwatchOne.command, "unwatch");
+  assert.equal(unwatchOne.method, "DELETE");
+  assert.equal(unwatchOne.url, "http://127.0.0.1:19999/api/chats/chat_watch_1/browser/watches/bwatch_123");
+  assert.equal(unwatchOne.body, null);
+
+  const unwatchEncoded = parseBrowserCtlArgs(["unwatch", "w/1 2"], env);
+  assert.equal(unwatchEncoded.url, "http://127.0.0.1:19999/api/chats/chat_watch_1/browser/watches/w%2F1%202");
+
+  const unwatchAllFlag = parseBrowserCtlArgs(["unwatch", "--all"], env);
+  assert.equal(unwatchAllFlag.method, "DELETE");
+  assert.equal(
+    unwatchAllFlag.url,
+    "http://127.0.0.1:19999/api/chats/chat_watch_1/browser/watches",
+    "unwatch --all must clear whole chat even when WORKBENCH_MEMBER_ID is set",
+  );
+
+  const unwatchDefaultMember = parseBrowserCtlArgs(["unwatch"], env);
+  assert.equal(unwatchDefaultMember.method, "DELETE");
+  assert.equal(
+    unwatchDefaultMember.url,
+    "http://127.0.0.1:19999/api/chats/chat_watch_1/browser/watches?memberId=mem_env_1",
+    "unwatch without watchId or --all must scope to WORKBENCH_MEMBER_ID",
+  );
+
+  const unwatchExplicitMemberId = parseBrowserCtlArgs(["unwatch", "--member-id", "mem/other 2"], env);
+  assert.equal(
+    unwatchExplicitMemberId.url,
+    "http://127.0.0.1:19999/api/chats/chat_watch_1/browser/watches?memberId=mem%2Fother%202",
+  );
+
+  const unwatchExplicitMember = parseBrowserCtlArgs(["unwatch", "--member", "mem_short"], env);
+  assert.equal(
+    unwatchExplicitMember.url,
+    "http://127.0.0.1:19999/api/chats/chat_watch_1/browser/watches?memberId=mem_short",
+  );
+
+  const unwatchNoMemberEnv = parseBrowserCtlArgs(["unwatch"], {
+    WORKBENCH_BRIDGE_URL: "http://127.0.0.1:19999/",
+    WORKBENCH_CHAT_ID: "chat_watch_1",
+  });
+  assert.equal(
+    unwatchNoMemberEnv.url,
+    "http://127.0.0.1:19999/api/chats/chat_watch_1/browser/watches",
+    "unwatch without watchId and without memberId falls back to chat-level DELETE",
+  );
+
+  // 6. Boundary validation errors
+  assert.throws(() => parseBrowserCtlArgs(["watch", "--url-changed", "--match-mode", "xor"], env), /Invalid --match-mode/);
+  assert.throws(() => parseBrowserCtlArgs(["watch", "--url-changed", "--match-mode"], env), /Invalid --match-mode/);
+  assert.throws(() => parseBrowserCtlArgs(["watch", "--url-changed", "--poll", "abc"], env), /Invalid numeric value for --poll/);
+  assert.throws(() => parseBrowserCtlArgs(["watch", "--url-changed", "--poll", "0"], env), /Invalid --poll/);
+  assert.throws(() => parseBrowserCtlArgs(["watch", "--url-changed", "--poll", "-50"], env), /Invalid --poll/);
+  assert.throws(() => parseBrowserCtlArgs(["watch", "--url-changed", "--timeout", "nan"], env), /Invalid numeric value for --timeout/);
+  assert.throws(() => parseBrowserCtlArgs(["watch", "--url-changed", "--timeout", "0"], env), /Invalid --timeout/);
+  assert.throws(() => parseBrowserCtlArgs(["watch", "--url-matches", "[unclosed"], env), /Invalid regex for --url-matches/);
+  assert.throws(() => parseBrowserCtlArgs(["watch", "--selector"], env), /Missing value for --selector/);
+  assert.throws(() => parseBrowserCtlArgs(["watch", "--text", ""], env), /Missing value for --text/);
+  assert.throws(() => parseBrowserCtlArgs(["watch", "--target", "side", "--url-changed"], env), /Invalid --target/);
+  assert.throws(() => parseBrowserCtlArgs(["unwatch", "bwatch_1", "--all"], env), /cannot combine watchId with --all/);
+  assert.throws(() => parseBrowserCtlArgs(["unwatch", "--member-id", "mem_1", "--all"], env), /cannot combine --member\/--member-id with --all/);
+
+  // 7. End-to-end HTTP roundtrip via runBrowserCtl & CLI subprocess
+  const received = [];
+  const server = http.createServer(async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk.toString("utf8");
+    const body = raw ? JSON.parse(raw) : null;
+    received.push({ method: req.method, url: req.url, body });
+    res.writeHead(200, { "Content-Type": "application/json" });
+    if (req.method === "POST") {
+      res.end(JSON.stringify({ ok: true, watch: { id: "bwatch_e2e_1", ...body } }));
+      return;
+    }
+    if (req.method === "GET") {
+      res.end(JSON.stringify({ ok: true, watches: [{ id: "bwatch_e2e_1" }] }));
+      return;
+    }
+    res.end(JSON.stringify({ ok: true, cancelled: true }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const cliEnv = {
+    WORKBENCH_BRIDGE_URL: baseUrl,
+    WORKBENCH_CHAT_ID: "chat_watch_e2e",
+    WORKBENCH_MEMBER_ID: "mem_e2e_1",
+  };
+  try {
+    const createRes = await runBrowserCtl(
+      ["watch", "--reason", "登录", "--text", "已登录", "--text", "欢迎", "--no-bring-to-front"],
+      { env: cliEnv },
+    );
+    assert.equal(createRes.ok, true);
+    assert.equal(createRes.watch.memberId, "mem_e2e_1");
+    assert.deepEqual(createRes.watch.until.text, ["已登录", "欢迎"]);
+    assert.equal(createRes.watch.bringToFront, false);
+
+    const listJson = await runBrowserCtl(["watches"], { env: cliEnv });
+    assert.equal(listJson.ok, true);
+    assert.equal(listJson.watches.length, 1);
+
+    const subDelOne = await runCliSubprocess(["unwatch", "bwatch_e2e_1"], cliEnv);
+    assert.equal(subDelOne.code, 0);
+    assert.equal(JSON.parse(subDelOne.stdout).ok, true);
+
+    const subDelMember = await runCliSubprocess(["unwatch"], cliEnv);
+    assert.equal(subDelMember.code, 0);
+    assert.equal(JSON.parse(subDelMember.stdout).ok, true);
+
+    const subDelAll = await runCliSubprocess(["unwatch", "--all"], cliEnv);
+    assert.equal(subDelAll.code, 0);
+    assert.equal(JSON.parse(subDelAll.stdout).ok, true);
+
+    assert.deepEqual(
+      received.map((r) => `${r.method} ${r.url}`),
+      [
+        "POST /api/chats/chat_watch_e2e/browser/watches",
+        "GET /api/chats/chat_watch_e2e/browser/watches",
+        "DELETE /api/chats/chat_watch_e2e/browser/watches/bwatch_e2e_1",
+        "DELETE /api/chats/chat_watch_e2e/browser/watches?memberId=mem_e2e_1",
+        "DELETE /api/chats/chat_watch_e2e/browser/watches",
+      ],
+    );
+  } finally {
+    await new Promise((resolve) => {
+      server.close(resolve);
+      server.closeAllConnections?.();
+    });
+  }
+});
+
+test("macos/main.swift silent probe contract: parses & forwards silent, skips power assertion/slot creation/reload/clearUserInteraction", () => {
+  const swiftSrc = fs.readFileSync(MAIN_SWIFT_PATH, "utf8");
+
+  const extractBlock = (startMarker, endMarker) => {
+    const s = swiftSrc.indexOf(startMarker);
+    assert.ok(s >= 0, `Marker not found in macos/main.swift: ${startMarker}`);
+    const e = swiftSrc.indexOf(endMarker, s + startMarker.length);
+    assert.ok(e > s, `End marker not found after ${startMarker}: ${endMarker}`);
+    return swiftSrc.slice(s, e);
+  };
+
+  // 1. handleNativeSSEEvent parses silent from dict/params and passes silent: silent to executeAgentCommand
+  const sseBlock = extractBlock("private func handleNativeSSEEvent(", "private func postDirectJSON(");
+  assert.match(
+    sseBlock,
+    /let\s+silent\s*=\s*boolValue\(dict\["silent"\]\)\s*\|\|\s*boolValue\(params\["silent"\]\)/,
+    "handleNativeSSEEvent must parse silent from dict or params",
+  );
+  assert.match(sseBlock, /executeAgentCommand\([\s\S]*?silent:\s*silent/, "handleNativeSSEEvent must forward silent to executeAgentCommand");
+
+  // 2. execCommand bridge path parses silent from dict/params and passes silent: silent to executeAgentCommand
+  const execCmdBlock = extractBlock('case "execCommand":', "default:");
+  assert.match(
+    execCmdBlock,
+    /let\s+silent\s*=\s*boolValue\(dict\["silent"\]\)\s*\|\|\s*boolValue\(params\["silent"\]\)/,
+    "execCommand must parse silent from dict or params",
+  );
+  assert.match(execCmdBlock, /executeAgentCommand\([\s\S]*?silent:\s*silent/, "execCommand must forward silent to executeAgentCommand");
+
+  // 3. executeAgentCommand guards power assertion, ghost slot creation, and termination reload when silent == true
+  const execAgentBlock = extractBlock("private func executeAgentCommand(", "private func performAgentCommand(");
+  assert.match(execAgentBlock, /silent:\s*Bool\s*=\s*false/, "executeAgentCommand must accept silent: Bool = false");
+  assert.match(
+    execAgentBlock,
+    /if\s+!silent\s*\{\s*beginActiveNativeBrowserCommand\(cmdId:\s*cmdId\)\s*\}/,
+    "executeAgentCommand must skip beginActiveNativeBrowserCommand when silent == true",
+  );
+  assert.match(
+    execAgentBlock,
+    /if\s+silent\s*\{\s*slotOpt\s*=\s*existingSlot\(chatId:\s*normChat,\s*tabId:\s*resolvedTargetTabId,\s*source:\s*target\)\s*\}/,
+    "executeAgentCommand must use existingSlot without creating ghost WKWebView when silent == true",
+  );
+  assert.match(
+    execAgentBlock,
+    /error:\s*silent\s*\?\s*"目标浏览器标签页未打开"/,
+    "executeAgentCommand must return clear error when silent target slot is not open",
+  );
+  assert.match(
+    execAgentBlock,
+    /if\s+silent\s*&&\s*\(slot\.isRecoveringAfterTermination\s*\|\|\s*slot\.needsReloadAfterTermination\)/,
+    "executeAgentCommand must NOT trigger termination auto-reload when silent == true",
+  );
+  const performCalls = execAgentBlock.match(/performAgentCommand\([\s\S]*?\)/g) || [];
+  assert.ok(performCalls.length >= 3, "executeAgentCommand should forward silent on all performAgentCommand call sites");
+  for (const call of performCalls) {
+    assert.match(call, /silent:\s*silent/, `performAgentCommand call must forward silent: ${call}`);
+  }
+
+  // 4. performAgentCommand skips activeAutomationCommandIds insertion and clearUserInteraction when silent == true
+  const performBlock = extractBlock("private func performAgentCommand(", "private func executeEvalCommand(");
+  assert.match(performBlock, /silent:\s*Bool\s*=\s*false/, "performAgentCommand must accept silent: Bool = false");
+  assert.match(
+    performBlock,
+    /if\s+slot\.isBackground\s*&&\s*!silent\s*\{\s*slot\.activeAutomationCommandIds\.insert\(cmdId\)\s*\(bwv as\? BackgroundAutomationWebView\)\?\.clearUserInteraction\(\)\s*\}/,
+    "performAgentCommand must NOT insert cmdId or clearUserInteraction on silent probes",
+  );
+
+  // 5. finishActiveNativeBrowserCommand is idempotent when beginActiveNativeBrowserCommand was skipped
+  const finishBlock = extractBlock("private func finishActiveNativeBrowserCommand(", "private func updateDynamicSleepAssertion(");
+  assert.match(
+    finishBlock,
+    /if\s+activeNativeBrowserCommandIds\.remove\(cmdId\)\s*!=\s*nil\s*\{\s*updateDynamicSleepAssertion\(\)\s*\}/,
+    "finishActiveNativeBrowserCommand must only call updateDynamicSleepAssertion when cmdId was tracked",
   );
 });

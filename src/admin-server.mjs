@@ -14,6 +14,7 @@ import { WorktreeManager } from "./worktree-manager.mjs";
 import { CollabChatManager, ROLE_TEMPLATES, normalizeCollabRecoveryConfig } from "./collab-chat-manager.mjs";
 import { DEFAULT_PREVIEW_DOMAIN_SUFFIX, ResourceManager } from "./resource-manager.mjs";
 import { BrowserBridge } from "./browser-bridge.mjs";
+import { BrowserWatcherManager } from "./browser-watcher.mjs";
 import { readConversationTranscriptWorkLog } from "./agy-pool.mjs";
 import { searchConversations } from "./conversation-search.mjs";
 import { MemoryStore, normalizeMemoryConfig } from "./memory-store.mjs";
@@ -2668,6 +2669,7 @@ export function createAdminServer(options = {}) {
   };
   emitInboxNowRef = emitInboxNow;
 
+  let browserWatcher = null;
   const browserBridge =
     options.browserBridge ||
     new BrowserBridge({
@@ -2680,6 +2682,11 @@ export function createAdminServer(options = {}) {
         if (type === "browser_telemetry") {
           chatsRev++;
           broadcastSse("browser_telemetry", payload);
+          browserWatcher?.handleTelemetryEvent?.(payload);
+        } else if (type === "browser_command") {
+          browserWatcher?.notifyAgentBrowserMutation?.(payload.chatId, payload);
+        } else if (type === "browser_tab_closed") {
+          browserWatcher?.handleTabClosed?.(payload.chatId, payload.tabId);
         }
       },
     });
@@ -2732,6 +2739,75 @@ export function createAdminServer(options = {}) {
           }
         }
       },
+    });
+
+  const resolveLogicalPreviewUrl = (rawUrl, chatId = "") => {
+    const clean = String(rawUrl || "").trim();
+    if (!clean) return "";
+    let parsed;
+    try {
+      parsed = clean.startsWith("/") ? new URL(clean, "http://127.0.0.1") : new URL(clean);
+    } catch {
+      return clean;
+    }
+    const match = parsed.pathname.match(/^\/api\/preview-proxy\/([^/]+)(\/.*)?$/);
+    if (!match) return clean;
+    let serverId = "";
+    try {
+      serverId = decodeURIComponent(match[1]);
+    } catch {
+      serverId = match[1];
+    }
+    if (!serverId) return clean;
+
+    let srv = resourceManager?.getPreviewServer?.(serverId) || null;
+    if (!srv && chatId && typeof resourceManager?.listPreviewServers === "function") {
+      srv = resourceManager.listPreviewServers(chatId).find((s) => s && s.id === serverId) || null;
+    }
+    if (!srv) return clean;
+
+    const domainStr = String(srv.domain || "").trim();
+    const domainUrl = domainStr
+      ? /^https?:\/\//i.test(domainStr)
+        ? domainStr
+        : `https://${domainStr}`
+      : "";
+    const baseCandidate =
+      String(srv.previewUrl || "").trim() ||
+      domainUrl ||
+      String(srv.url || "").trim() ||
+      String(srv.localUrl || "").trim() ||
+      (srv.port ? `http://127.0.0.1:${srv.port}` : "");
+    if (!baseCandidate) return clean;
+
+    try {
+      const baseUrl = new URL(baseCandidate);
+      const suffixPath = match[2] || "/";
+      return `${baseUrl.origin}${suffixPath}${parsed.search || ""}${parsed.hash || ""}`;
+    } catch {
+      return clean;
+    }
+  };
+
+  browserWatcher =
+    options.browserWatcher ||
+    new BrowserWatcherManager({
+      browserBridge,
+      resolveLogicalUrl: resolveLogicalPreviewUrl,
+      isMemberBusy: (chatId, memberId) => Boolean(collabChats?.isMemberBusy?.(chatId, memberId)),
+      onEvent: (type, payload = {}) => {
+        if (type === "browser_watch_updated") {
+          chatsRev++;
+          broadcastSse("browser_watch_updated", payload);
+        }
+      },
+      onTrigger: async (watch, matchInfo) => {
+        await collabChats?.handleBrowserWatchTriggered?.(watch, matchInfo);
+      },
+      onTimeout: (watch) => {
+        collabChats?.handleBrowserWatchTimeout?.(watch);
+      },
+      logger,
     });
 
   const syncSessionTitlesFromBindings = (bindings = []) => {
@@ -3353,6 +3429,7 @@ export function createAdminServer(options = {}) {
     worktreeManager,
     resourceManager,
     browserBridge,
+    browserWatcher,
     memoryStore,
     memoryDistiller,
     workspaceStore,
@@ -6557,6 +6634,7 @@ export function createAdminServer(options = {}) {
       const newTab = Boolean(body.newTab ?? params.newTab);
       const reuseTab = Boolean(body.reuseTab ?? params.reuseTab);
       const sameTab = Boolean(body.sameTab ?? params.sameTab);
+      const silent = Boolean(body.silent || params.silent);
       if (!action) return sendJson(res, 400, { ok: false, error: "缺少 action 参数" });
 
       if (action === "tabs") {
@@ -6638,6 +6716,7 @@ export function createAdminServer(options = {}) {
         reuseTab,
         sameTab,
         timeoutMs,
+        silent,
       });
       if (action === "screenshot" && result?.dataBase64) {
         const saved = collabChats.addResource(chatId, {
@@ -6683,6 +6762,98 @@ export function createAdminServer(options = {}) {
       });
       if (matched) chatsRev++;
       return sendJson(res, 200, { ok: true, matched });
+    }
+
+    const chatBrowserWatchResumeMatch = pathname.match(/^\/api\/chats\/([^/]+)\/browser\/watches\/([^/]+)\/resume$/);
+    if (method === "POST" && chatBrowserWatchResumeMatch) {
+      const chatId = decodeURIComponent(chatBrowserWatchResumeMatch[1]);
+      const watchId = decodeURIComponent(chatBrowserWatchResumeMatch[2]).trim();
+      requireChat(chatId);
+      const existing = browserWatcher.getWatch(watchId);
+      if (!existing || existing.chatId !== chatId) {
+        return sendJson(res, 404, { ok: false, error: "浏览器监测任务不存在" });
+      }
+      const resumed = await browserWatcher.manualResumeWatch(watchId);
+      if (!resumed) {
+        return sendJson(res, 404, { ok: false, error: "浏览器监测任务不存在或已结束" });
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        resumed: true,
+        watch: resumed.watch,
+        matchInfo: resumed.matchInfo,
+        watches: browserWatcher.listWatches(chatId),
+      });
+    }
+
+    const chatBrowserWatchItemMatch = pathname.match(/^\/api\/chats\/([^/]+)\/browser\/watches\/([^/]+)$/);
+    if (method === "DELETE" && chatBrowserWatchItemMatch) {
+      const chatId = decodeURIComponent(chatBrowserWatchItemMatch[1]);
+      const watchId = decodeURIComponent(chatBrowserWatchItemMatch[2]).trim();
+      requireChat(chatId);
+      const existing = browserWatcher.getWatch(watchId);
+      if (existing && existing.chatId !== chatId) {
+        return sendJson(res, 404, { ok: false, error: "浏览器监测任务不存在" });
+      }
+      const cancelledWatch = existing ? browserWatcher.cancelWatch(watchId, { reason: "manual_cancel" }) : null;
+      return sendJson(res, 200, {
+        ok: true,
+        cancelled: Boolean(cancelledWatch),
+        watchId,
+        watches: browserWatcher.listWatches(chatId),
+      });
+    }
+
+    const chatBrowserWatchesMatch = pathname.match(/^\/api\/chats\/([^/]+)\/browser\/watches$/);
+    if (chatBrowserWatchesMatch) {
+      const chatId = decodeURIComponent(chatBrowserWatchesMatch[1]);
+      const chat = requireChat(chatId);
+      if (method === "GET") {
+        return sendJson(res, 200, { ok: true, watches: browserWatcher.listWatches(chatId) });
+      }
+      if (method === "POST") {
+        const body = await readJsonBody(req);
+        let memberId = String(body.memberId || "").trim();
+        let memberLabel = String(body.memberLabel || "").trim();
+        if (!memberId) {
+          const mod = (chat.members || []).find((m) => m.role === "moderator") || (chat.members || [])[0] || null;
+          if (mod) {
+            memberId = mod.id || "";
+            if (!memberLabel) memberLabel = mod.label || "";
+          }
+        } else if (!memberLabel) {
+          const hit = (chat.members || []).find((m) => m.id === memberId) || null;
+          if (hit) memberLabel = hit.label || "";
+        }
+        try {
+          const { watch, replacedWatchId } = browserWatcher.createWatch({
+            ...body,
+            chatId,
+            memberId,
+            memberLabel,
+          });
+          return sendJson(res, 200, {
+            ok: true,
+            watch,
+            replacedWatchId,
+            watches: browserWatcher.listWatches(chatId),
+          });
+        } catch (err) {
+          return sendJson(res, err.statusCode || 400, { ok: false, error: err.message });
+        }
+      }
+      if (method === "DELETE") {
+        const memberId = String(urlObj.searchParams.get("memberId") || "").trim();
+        const cancelledList = browserWatcher.cancelWatchesForChat(chatId, {
+          memberId,
+          reason: "manual_cancel",
+        });
+        return sendJson(res, 200, {
+          ok: true,
+          cancelledCount: cancelledList.length,
+          watches: browserWatcher.listWatches(chatId),
+        });
+      }
     }
 
     const chatRefContextMatch = pathname.match(/^\/api\/chats\/([^/]+)\/reference-context$/);
@@ -7246,6 +7417,8 @@ export function createAdminServer(options = {}) {
     { name: "app.js", attr: "src", re: /src="\/app\.js(?:\?[^"]*)?"/ },
     { name: "workbench.css", attr: "href", re: /href="\/workbench\.css(?:\?[^"]*)?"/ },
     { name: "workbench.js", attr: "src", re: /src="\/workbench\.js(?:\?[^"]*)?"/ },
+    { name: "browser-watch-ui.css", attr: "href", re: /href="\/browser-watch-ui\.css(?:\?[^"]*)?"/ },
+    { name: "browser-watch-ui.js", attr: "src", re: /src="\/browser-watch-ui\.js(?:\?[^"]*)?"/ },
     { name: "global-search.css", attr: "href", re: /href="\/global-search\.css(?:\?[^"]*)?"/ },
     { name: "global-search.js", attr: "src", re: /src="\/global-search\.js(?:\?[^"]*)?"/ },
     { name: "chat-ref-picker.css", attr: "href", re: /href="\/chat-ref-picker\.css(?:\?[^"]*)?"/ },
@@ -7842,6 +8015,7 @@ export function createAdminServer(options = {}) {
     permissionGuard.dispose?.();
     memoryDistiller.stop();
     codeReviewGateway?.stop?.();
+    browserWatcher?.close?.();
     browserBridge.close();
     await collabChats.stop();
     collabChats?.chatStore?.flushSync?.();
@@ -7888,6 +8062,7 @@ export function createAdminServer(options = {}) {
     worktreeManager,
     resourceManager,
     browserBridge,
+    browserWatcher,
     collabChats,
     memoryStore,
     memoryDistiller,

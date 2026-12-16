@@ -72,6 +72,7 @@
     bgIframes: new Map(), // `${chatId}::${bgTabId}` -> { key, chatId, bgTabId, iframe, url, src, proxied, serverId, mirrored, lastRectKey }
     bgHostEl: null,
     handledCmdIds: new Set(),
+    liveWatchTouchedChats: new Set(),
     activeNativeCmds: new Map(), // cmdId -> { chatId, target, tabId, startTabId, action, startedAt, timer, ... }
     nativeActivityTimeoutMs: NATIVE_ACTIVITY_STALE_TIMEOUT_MS,
     logSeq: 1,
@@ -3042,7 +3043,7 @@
         triggerTabDataLoad(cid, cs.tabs.find((t) => t.id === cs.activeTabId));
       } else {
         const chat = getChatById(cid);
-        if (chat) onChatUpdated(chat);
+        if (chat) onChatUpdated(chat, { syncWatches: false });
       }
     } else {
       openWorkbenchTab(cid, { kind: "launcher", title: "新标签页" });
@@ -7745,6 +7746,7 @@
         }
       }
     }
+    refreshBrowserWatchUi(cid, bt.tabId);
     return true;
   }
 
@@ -7782,6 +7784,7 @@
     setBrowserViewingBackground(cid, false, bt.tabId);
     updateBackgroundStatusIndicatorInPlace(cid, bt.tabId);
     updateBrowserToolbarInPlace(cs, cid, { tabId: bt.tabId, syncBounds: false });
+    refreshBrowserWatchUi(cid, bt.tabId);
 
     if (!isNativeBrowser()) {
       syncWebBgIframeBounds(cid);
@@ -8273,6 +8276,8 @@
           <button type="button" class="wb-btn" data-wb-browser-external ${!displayedUrl ? "disabled" : ""} title="在系统浏览器打开" aria-label="外部打开">${WB_SVG.external}</button>
         </div>
 
+        <div class="wb-watch-slot hidden" data-wb-browser-watch-slot></div>
+
         <div class="wb-browser-helper-bar ${b.inspectMode ? "is-inspect" : ""} ${helperText ? "" : "hidden"}" data-wb-browser-helper data-default-msg="${esc(defaultHelperText)}">
           <span class="truncate" data-wb-helper-msg>${esc(helperText)}</span>
           ${
@@ -8619,6 +8624,19 @@
       });
     });
 
+    // Hydrate active browser watches on initial pane render and mount the calm monochrome watch bar
+    const watchUi = typeof window !== "undefined" ? window.WorkbenchBrowserWatchUI : null;
+    if (
+      watchUi &&
+      Array.isArray(chat?.activeBrowserWatches) &&
+      chat.activeBrowserWatches.length > 0 &&
+      !(watchUi.getActiveWatches?.(chat.id)?.length > 0) &&
+      !wb.liveWatchTouchedChats.has(chat.id)
+    ) {
+      watchUi.setWatches?.(chat.id, chat.activeBrowserWatches);
+    }
+    refreshBrowserWatchUi(chat.id, tab.id);
+
     // Attach per-pane ResizeObserver to viewport for native WKWebView and Web live bg iframe bounds tracking
     const viewport = bodyEl.querySelector("[data-wb-browser-viewport]");
     const slot = getChatSlot(chat.id);
@@ -8823,18 +8841,18 @@
         if (renderRes?.rendered) {
           triggerTabDataLoad(chat.id, cs.tabs.find((t) => t.id === cs.activeTabId));
         } else {
-          onChatUpdated(chat);
+          onChatUpdated(chat, { syncWatches: false });
         }
       } else {
-        onChatUpdated(chat);
+        onChatUpdated(chat, { syncWatches: false });
       }
     } else {
-      onChatUpdated(chat, { forceOverview: chatChanged });
+      onChatUpdated(chat, { forceOverview: chatChanged, syncWatches: false });
     }
     updateTopbarWorkbenchButton();
   }
 
-  function onChatUpdated(chat, { forceOverview = false } = {}) {
+  function onChatUpdated(chat, { forceOverview = false, syncWatches = true } = {}) {
     if (!B || !chat) return;
     const cs = wb.chatStates.get(chat.id);
     if (cs) {
@@ -8843,6 +8861,22 @@
       if (Array.isArray(chat.resources)) cs.resourcesList = chat.resources;
       if (Array.isArray(chat.previewServers)) cs.previewServers = chat.previewServers;
       if (typeof chat.previewDomain === "string" && chat.previewDomain) cs.previewDomain = chat.previewDomain;
+    }
+    if (syncWatches && Array.isArray(chat.activeBrowserWatches)) {
+      window.WorkbenchBrowserWatchUI?.setWatches?.(chat.id, chat.activeBrowserWatches);
+      refreshBrowserWatchUi(chat.id);
+    } else if (!syncWatches) {
+      const watchUi = typeof window !== "undefined" ? window.WorkbenchBrowserWatchUI : null;
+      if (
+        watchUi &&
+        Array.isArray(chat.activeBrowserWatches) &&
+        chat.activeBrowserWatches.length > 0 &&
+        !(watchUi.getActiveWatches?.(chat.id)?.length > 0) &&
+        !wb.liveWatchTouchedChats.has(chat.id)
+      ) {
+        watchUi.setWatches?.(chat.id, chat.activeBrowserWatches);
+      }
+      refreshBrowserWatchUi(chat.id);
     }
 
     const isCurrent = B.state.activeView?.kind === "chat" && B.state.activeView.id === chat.id;
@@ -9650,6 +9684,7 @@
     if (!B || !payload || !payload.cmdId || !payload.chatId || !payload.action) return;
     const { cmdId, chatId, action } = payload;
     const params = payload.params && typeof payload.params === "object" ? payload.params : {};
+    const isSilent = Boolean(payload.silent || params.silent);
     const rawTarget = (String(payload.target || "").trim() || String(params.target || "").trim()).toLowerCase();
     const target = rawTarget === "foreground" ? "foreground" : "background";
     const isBackground = target !== "foreground";
@@ -9672,15 +9707,17 @@
     };
     let fgTargetBt = resolveFgTargetBt();
     const actionLabel = describeBrowserAction(action, params);
-    if (isBackground) {
-      shared.bgBusyCount = (shared.bgBusyCount || 0) + 1;
-      shared.bgBusy = true;
-      shared.bgActionLabel = actionLabel;
-      shared.bgUpdatedAt = Date.now();
-    } else {
-      shared.fgBusyCount = (shared.fgBusyCount || 0) + 1;
-      shared.agentBusy = true;
-      shared.agentActionLabel = actionLabel;
+    if (!isSilent) {
+      if (isBackground) {
+        shared.bgBusyCount = (shared.bgBusyCount || 0) + 1;
+        shared.bgBusy = true;
+        shared.bgActionLabel = actionLabel;
+        shared.bgUpdatedAt = Date.now();
+      } else {
+        shared.fgBusyCount = (shared.fgBusyCount || 0) + 1;
+        shared.agentBusy = true;
+        shared.agentActionLabel = actionLabel;
+      }
     }
 
     const isViewingChat =
@@ -9698,13 +9735,13 @@
     let error = "";
 
     try {
-      if (isBackground && Array.isArray(payload.evictedTabIds) && payload.evictedTabIds.length > 0) {
+      if (!isSilent && isBackground && Array.isArray(payload.evictedTabIds) && payload.evictedTabIds.length > 0) {
         for (const eid of payload.evictedTabIds) {
           removeBackgroundTabMapping(chatId, eid, { fromServer: true });
         }
       }
 
-      if (isBackground) {
+      if (!isSilent && isBackground) {
         // Default background mode: NEVER open workbench, NEVER switch tabs, NEVER close servers drawer;
         // auto-sync ONLY tabs with autoSyncBg === true, leaving independent tabs untouched.
         if (explicitTabId && action !== "close_tab") {
@@ -9722,7 +9759,7 @@
         } else {
           applyBackgroundUpdateToBrowserTabs(chatId, { activeCommand: true });
         }
-      } else if (isViewingChat) {
+      } else if (!isSilent && !isBackground && isViewingChat) {
         // Explicit foreground mode only: switch away from background mirror and bring target Browser tab into view
         const explicitTab =
           (explicitTabId && cs.tabs.find((t) => t && t.id === explicitTabId && t.kind === "browser")) ||
@@ -9778,6 +9815,10 @@
           execParams.background = true;
           execParams.noCursor = true;
         }
+        if (isSilent) {
+          execParams.silent = true;
+          execParams.noCursor = true;
+        }
         if (action === "navigate") {
           const safeUrl = normalizeNavUrl(params.url);
           if (!safeUrl) throw new Error(`无效或不支持的 URL: ${params.url || ""}`);
@@ -9801,6 +9842,7 @@
               command: action,
               params: execParams,
               target,
+              ...(isSilent ? { silent: true } : {}),
               ...(execTabId ? { tabId: execTabId } : {}),
               ...(Array.isArray(payload.evictedTabIds) && payload.evictedTabIds.length
                 ? { evictedTabIds: payload.evictedTabIds }
@@ -9814,7 +9856,7 @@
             reject(new Error("原生浏览器桥接不可用"));
             return;
           }
-          if (isBackground && (action === "navigate" || action === "new_tab") && execParams.url) {
+          if (!isSilent && isBackground && (action === "navigate" || action === "new_tab") && execParams.url) {
             if (explicitTabId) {
               upsertLocalBgTab(
                 cs,
@@ -9833,93 +9875,95 @@
           }
         });
 
-        if (isBackground && action === "close_tab") {
-          const closedId = explicitTabId || shared.activeBgTabId || "";
-          if (closedId && isChatAlive()) {
-            removeBackgroundTabMapping(chatId, closedId, { fromServer: true });
-          }
-        } else if (isBackground && action === "switch_tab") {
-          if (explicitTabId && isChatAlive()) {
-            upsertLocalBgTab(cs, explicitTabId, result && typeof result === "object" ? result : {}, { makeActive: true });
-            reconcileBackgroundWorkbenchTabs(chatId, { activeCommand: true });
-          }
-        } else if (["navigate", "new_tab", "reload", "back", "forward"].includes(action)) {
-          if (isBackground) {
-            if (isChatAlive()) {
-              const nextBgUrl = result?.url || execParams.url || (explicitTabId ? shared.bgTabs.get(explicitTabId)?.url : shared.bgUrl) || "";
-              if (explicitTabId) {
-                const rec = upsertLocalBgTab(
-                  cs,
-                  explicitTabId,
-                  {
-                    ...(nextBgUrl ? { url: nextBgUrl } : {}),
-                    ...(typeof result?.title === "string" ? { title: result.title, allowEmptyTitle: true } : {}),
-                    ...(result?.canGoBack !== undefined ? { canGoBack: Boolean(result.canGoBack) } : {}),
-                    ...(result?.canGoForward !== undefined ? { canGoForward: Boolean(result.canGoForward) } : {}),
-                    loading: false,
-                    error: "",
-                  },
-                  { makeActive: true },
-                );
-                sendNavStateTelemetry(
-                  chatId,
-                  { url: rec?.url || nextBgUrl, title: rec?.title || "", loading: false },
-                  { source: "background", tabId: explicitTabId },
-                );
-                reconcileBackgroundWorkbenchTabs(chatId, { activeCommand: true });
-              } else {
-                if (nextBgUrl) shared.bgUrl = nextBgUrl;
-                if (typeof result?.title === "string") shared.bgTitle = result.title;
-                if (result?.canGoBack !== undefined) shared.bgCanGoBack = Boolean(result.canGoBack);
-                if (result?.canGoForward !== undefined) shared.bgCanGoForward = Boolean(result.canGoForward);
-                shared.bgLoading = false;
-                shared.bgUpdatedAt = Date.now();
-                sendNavStateTelemetry(
-                  chatId,
-                  { url: shared.bgUrl, title: shared.bgTitle, loading: false },
-                  { source: "background" },
-                );
-                applyBackgroundUpdateToBrowserTabs(chatId, { activeCommand: true });
-              }
+        if (!isSilent) {
+          if (isBackground && action === "close_tab") {
+            const closedId = explicitTabId || shared.activeBgTabId || "";
+            if (closedId && isChatAlive()) {
+              removeBackgroundTabMapping(chatId, closedId, { fromServer: true });
             }
-          } else if (isFgTabAlive(fgTabId)) {
-            const targetBt = fgTabId ? cs.browserTabs.get(fgTabId) : fgTargetBt || getActiveOrPendingBrowserTabState(cs);
-            if (targetBt) {
-              setBrowserViewingBackground(chatId, false, targetBt.tabId);
-              const nextUrl = result?.url || execParams.url || targetBt.url;
-              if (nextUrl) {
-                targetBt.url = nextUrl;
-                const targetTabObj = targetBt.tabId ? cs.tabs.find((t) => t.id === targetBt.tabId) : null;
-                if (targetTabObj) targetTabObj.url = nextUrl;
-                wb.nativeCurrentUrlByChat.set(nativeUrlKey(chatId, targetBt.tabId), nextUrl);
-              }
-              if (typeof result?.title === "string") targetBt.title = result.title;
-              targetBt.loading = false;
-              sendNavStateTelemetry(
-                chatId,
-                { url: targetBt.url, title: targetBt.title, loading: false },
-                { source: "foreground", tabId: targetBt.tabId },
-              );
-              const stillViewingChat = isVisibleWorkbenchForChat(chatId);
-              const stillOnTab = !targetBt.tabId || cs.activeTabId === targetBt.tabId;
-              if (stillViewingChat && stillOnTab) {
-                if (!prevUrl && targetBt.url) {
-                  targetBt.navNonce++;
-                  renderWorkbenchShell({ forceBody: true });
+          } else if (isBackground && action === "switch_tab") {
+            if (explicitTabId && isChatAlive()) {
+              upsertLocalBgTab(cs, explicitTabId, result && typeof result === "object" ? result : {}, { makeActive: true });
+              reconcileBackgroundWorkbenchTabs(chatId, { activeCommand: true });
+            }
+          } else if (["navigate", "new_tab", "reload", "back", "forward"].includes(action)) {
+            if (isBackground) {
+              if (isChatAlive()) {
+                const nextBgUrl = result?.url || execParams.url || (explicitTabId ? shared.bgTabs.get(explicitTabId)?.url : shared.bgUrl) || "";
+                if (explicitTabId) {
+                  const rec = upsertLocalBgTab(
+                    cs,
+                    explicitTabId,
+                    {
+                      ...(nextBgUrl ? { url: nextBgUrl } : {}),
+                      ...(typeof result?.title === "string" ? { title: result.title, allowEmptyTitle: true } : {}),
+                      ...(result?.canGoBack !== undefined ? { canGoBack: Boolean(result.canGoBack) } : {}),
+                      ...(result?.canGoForward !== undefined ? { canGoForward: Boolean(result.canGoForward) } : {}),
+                      loading: false,
+                      error: "",
+                    },
+                    { makeActive: true },
+                  );
+                  sendNavStateTelemetry(
+                    chatId,
+                    { url: rec?.url || nextBgUrl, title: rec?.title || "", loading: false },
+                    { source: "background", tabId: explicitTabId },
+                  );
+                  reconcileBackgroundWorkbenchTabs(chatId, { activeCommand: true });
                 } else {
-                  updateBrowserToolbarInPlace(cs, chatId, { tabId: targetBt.tabId });
+                  if (nextBgUrl) shared.bgUrl = nextBgUrl;
+                  if (typeof result?.title === "string") shared.bgTitle = result.title;
+                  if (result?.canGoBack !== undefined) shared.bgCanGoBack = Boolean(result.canGoBack);
+                  if (result?.canGoForward !== undefined) shared.bgCanGoForward = Boolean(result.canGoForward);
+                  shared.bgLoading = false;
+                  shared.bgUpdatedAt = Date.now();
+                  sendNavStateTelemetry(
+                    chatId,
+                    { url: shared.bgUrl, title: shared.bgTitle, loading: false },
+                    { source: "background" },
+                  );
+                  applyBackgroundUpdateToBrowserTabs(chatId, { activeCommand: true });
                 }
-                scheduleNativeBrowserBoundsSync({ force: true, defer: true });
-              } else {
-                updateBrowserToolbarInPlace(cs, chatId, { tabId: targetBt.tabId, syncBounds: false });
+              }
+            } else if (isFgTabAlive(fgTabId)) {
+              const targetBt = fgTabId ? cs.browserTabs.get(fgTabId) : fgTargetBt || getActiveOrPendingBrowserTabState(cs);
+              if (targetBt) {
+                setBrowserViewingBackground(chatId, false, targetBt.tabId);
+                const nextUrl = result?.url || execParams.url || targetBt.url;
+                if (nextUrl) {
+                  targetBt.url = nextUrl;
+                  const targetTabObj = targetBt.tabId ? cs.tabs.find((t) => t.id === targetBt.tabId) : null;
+                  if (targetTabObj) targetTabObj.url = nextUrl;
+                  wb.nativeCurrentUrlByChat.set(nativeUrlKey(chatId, targetBt.tabId), nextUrl);
+                }
+                if (typeof result?.title === "string") targetBt.title = result.title;
+                targetBt.loading = false;
+                sendNavStateTelemetry(
+                  chatId,
+                  { url: targetBt.url, title: targetBt.title, loading: false },
+                  { source: "foreground", tabId: targetBt.tabId },
+                );
+                const stillViewingChat = isVisibleWorkbenchForChat(chatId);
+                const stillOnTab = !targetBt.tabId || cs.activeTabId === targetBt.tabId;
+                if (stillViewingChat && stillOnTab) {
+                  if (!prevUrl && targetBt.url) {
+                    targetBt.navNonce++;
+                    renderWorkbenchShell({ forceBody: true });
+                  } else {
+                    updateBrowserToolbarInPlace(cs, chatId, { tabId: targetBt.tabId });
+                  }
+                  scheduleNativeBrowserBoundsSync({ force: true, defer: true });
+                } else {
+                  updateBrowserToolbarInPlace(cs, chatId, { tabId: targetBt.tabId, syncBounds: false });
+                }
               }
             }
+          } else if (isBackground && isChatAlive() && result && typeof result === "object" && typeof result.url === "string" && result.url) {
+            shared.bgUrl = result.url;
+            if (typeof result.title === "string") shared.bgTitle = result.title;
+            shared.bgUpdatedAt = Date.now();
+            applyBackgroundUpdateToBrowserTabs(chatId, { activeCommand: true });
           }
-        } else if (isBackground && isChatAlive() && result && typeof result === "object" && typeof result.url === "string" && result.url) {
-          shared.bgUrl = result.url;
-          if (typeof result.title === "string") shared.bgTitle = result.title;
-          shared.bgUpdatedAt = Date.now();
-          applyBackgroundUpdateToBrowserTabs(chatId, { activeCommand: true });
         }
       } else {
         // Web non-native path
@@ -9957,6 +10001,7 @@
           const bgTabKey = explicitTabId || shared.activeBgTabId || "bg-1";
           const hasExplicitMultiBg = Boolean(explicitTabId || shared.bgTabs.size > 0);
           const syncWebBgState = (patch, { makeActive = false, activeCommand = true } = {}) => {
+            if (isSilent) return;
             if (hasExplicitMultiBg) {
               upsertLocalBgTab(cs, bgTabKey, patch, { makeActive });
               reconcileBackgroundWorkbenchTabs(chatId, { activeCommand });
@@ -10076,7 +10121,7 @@
                 "当前后台页面未通过同源本地代理加载，Web 模式下无法跨源操作 DOM（请在 macOS 原生客户端 AgentWorkbench.app 中操作，或预览本对话的隔离本地服务）",
               );
             }
-            const cmdParams = { ...params, background: true, noCursor: true };
+            const cmdParams = { ...params, background: true, noCursor: true, ...(isSilent ? { silent: true } : {}) };
             const timeoutMs = Math.max(5000, Number(params.timeoutMs || 15000));
             result = await new Promise((resolve, reject) => {
               const timer = setTimeout(() => {
@@ -10089,7 +10134,7 @@
                 window.location.origin,
               );
             });
-            if (isChatAlive() && result && typeof result === "object" && typeof result.url === "string" && result.url) {
+            if (!isSilent && isChatAlive() && result && typeof result === "object" && typeof result.url === "string" && result.url) {
               syncWebBgState(
                 {
                   url: result.url,
@@ -10101,11 +10146,13 @@
           }
         } else {
           // Explicit foreground Web iframe path
-          if (!isViewingChat) {
+          if (!isSilent && !isViewingChat) {
             throw new Error("Web 前景浏览器模式下请先切换到目标协作对话，或使用默认后台模式");
           }
           const fgTabId = fgTargetBt?.tabId || getActiveBrowserTab(cs)?.id || "";
-          setBrowserViewingBackground(chatId, false, fgTabId);
+          if (!isSilent) {
+            setBrowserViewingBackground(chatId, false, fgTabId);
+          }
           if (action === "navigate") {
             const safeUrl = normalizeNavUrl(params.url);
             if (!safeUrl) throw new Error(`无效或不支持的 URL: ${params.url || ""}`);
@@ -10168,6 +10215,7 @@
               );
             }
             const timeoutMs = Math.max(5000, Number(params.timeoutMs || 15000));
+            const fgCmdParams = isSilent ? { ...params, silent: true, noCursor: true } : params;
             result = await new Promise((resolve, reject) => {
               const timer = setTimeout(() => {
                 wb.pendingIframeCommands.delete(cmdId);
@@ -10175,7 +10223,7 @@
               }, timeoutMs);
               wb.pendingIframeCommands.set(cmdId, { resolve, reject, timer });
               iframe.contentWindow.postMessage(
-                { type: "workbench-browser-cmd", cmdId, action, params },
+                { type: "workbench-browser-cmd", cmdId, action, params: fgCmdParams },
                 window.location.origin,
               );
             });
@@ -10186,23 +10234,25 @@
       ok = false;
       error = err?.message || String(err);
     } finally {
-      if (isBackground) {
-        shared.bgBusyCount = Math.max(0, (shared.bgBusyCount || 1) - 1);
-        shared.bgBusy = shared.bgBusyCount > 0;
-        if (!shared.bgBusy) shared.bgActionLabel = "";
-        if (explicitTabId && shared.bgTabs?.has(explicitTabId)) {
-          const rec = shared.bgTabs.get(explicitTabId);
-          rec.busyCount = Math.max(0, (rec.busyCount || 1) - 1);
-          rec.busy = rec.busyCount > 0;
-          if (!rec.busy) rec.actionLabel = "";
-          if (isChatAlive() && getChatSlot(chatId)) renderTabBar(chatId);
+      if (!isSilent) {
+        if (isBackground) {
+          shared.bgBusyCount = Math.max(0, (shared.bgBusyCount || 1) - 1);
+          shared.bgBusy = shared.bgBusyCount > 0;
+          if (!shared.bgBusy) shared.bgActionLabel = "";
+          if (explicitTabId && shared.bgTabs?.has(explicitTabId)) {
+            const rec = shared.bgTabs.get(explicitTabId);
+            rec.busyCount = Math.max(0, (rec.busyCount || 1) - 1);
+            rec.busy = rec.busyCount > 0;
+            if (!rec.busy) rec.actionLabel = "";
+            if (isChatAlive() && getChatSlot(chatId)) renderTabBar(chatId);
+          }
+          if (isChatAlive()) updateBackgroundStatusIndicatorInPlace(chatId);
+        } else {
+          shared.fgBusyCount = Math.max(0, (shared.fgBusyCount || 1) - 1);
+          shared.agentBusy = shared.fgBusyCount > 0;
+          if (!shared.agentBusy) shared.agentActionLabel = "";
+          if (isChatAlive()) updateAgentBusyIndicatorInPlace(chatId);
         }
-        if (isChatAlive()) updateBackgroundStatusIndicatorInPlace(chatId);
-      } else {
-        shared.fgBusyCount = Math.max(0, (shared.fgBusyCount || 1) - 1);
-        shared.agentBusy = shared.fgBusyCount > 0;
-        if (!shared.agentBusy) shared.agentActionLabel = "";
-        if (isChatAlive()) updateAgentBusyIndicatorInPlace(chatId);
       }
       try {
         await B.api(`/api/chats/${encodeURIComponent(chatId)}/browser/command-result`, {
@@ -10382,6 +10432,7 @@
 
   function onNativeBrowserActivityEvent(payload) {
     if (!payload || typeof payload !== "object") return;
+    if (payload.silent) return;
     const chatId = String(payload.chatId || "").trim();
     const phase = String(payload.phase || "").trim().toLowerCase();
     if (!chatId || (phase !== "start" && phase !== "end")) return;
@@ -10730,8 +10781,333 @@
     }
   }
 
+  function syncChatCachedActiveWatches(chatId, watches) {
+    const cid = String(chatId || "").trim();
+    if (!cid || !Array.isArray(watches)) return false;
+    const cloneWatches = () => watches.map((w) => (w && typeof w === "object" ? { ...w } : w));
+    let updated = false;
+    const chat = getChatById(cid);
+    if (chat) {
+      chat.activeBrowserWatches = cloneWatches();
+      updated = true;
+    }
+    if (Array.isArray(B?.state?.chats)) {
+      for (const item of B.state.chats) {
+        if (item && item.id === cid && item !== chat) {
+          item.activeBrowserWatches = cloneWatches();
+          updated = true;
+        }
+      }
+    }
+    return updated;
+  }
+
+  function refreshBrowserWatchUi(chatId, tabId = "") {
+    const cid = String(chatId || "").trim();
+    if (!cid) return false;
+    const watchUi = typeof window !== "undefined" ? window.WorkbenchBrowserWatchUI : null;
+    if (!watchUi || typeof watchUi.renderInto !== "function") return false;
+
+    const cs = wb.chatStates.get(cid);
+    const slot = getChatSlot(cid);
+    if (!cs || !slot) return false;
+
+    const filterTabId = String(tabId || "").trim();
+    const targets = [];
+    if (slot.browserPanes && slot.browserPanes.size > 0) {
+      for (const [paneTabId, paneEntry] of slot.browserPanes.entries()) {
+        if (filterTabId && paneTabId !== filterTabId) continue;
+        const slotEl = paneEntry?.paneEl?.querySelector?.("[data-wb-browser-watch-slot]");
+        if (!slotEl) continue;
+        const bt = cs.browserTabs?.get(paneTabId) || getActiveOrPendingBrowserTabState(cs);
+        targets.push({ tabId: paneTabId, slotEl, bt });
+      }
+    } else {
+      const slotEl = queryBrowserPane(cid, filterTabId, "[data-wb-browser-watch-slot]");
+      if (slotEl) {
+        const bt =
+          (filterTabId && cs.browserTabs?.get(filterTabId)) ||
+          getActiveOrPendingBrowserTabState(cs);
+        targets.push({ tabId: bt?.tabId || filterTabId, slotEl, bt });
+      }
+    }
+
+    if (!targets.length) return false;
+
+    const applyWatchActionResponse = (res) => {
+      const nextWatches = Array.isArray(res?.watches)
+        ? res.watches
+        : Array.isArray(res?.activeWatches)
+          ? res.activeWatches
+          : null;
+      if (!Array.isArray(nextWatches)) return;
+      wb.liveWatchTouchedChats.add(cid);
+      const synced = watchUi.setWatches?.(cid, nextWatches) || [];
+      syncChatCachedActiveWatches(cid, synced);
+      const changed = refreshBrowserWatchUi(cid);
+      if (!changed && isVisibleWorkbenchForChat(cid) && isNativeBrowser()) {
+        const syncAfterAction = () => {
+          if (isVisibleWorkbenchForChat(cid)) {
+            syncNativeBrowserBounds({ force: true });
+          }
+        };
+        if (typeof requestAnimationFrame === "function") {
+          requestAnimationFrame(syncAfterAction);
+        } else {
+          syncAfterAction();
+        }
+      }
+    };
+
+    const onManualResume = async (watch) => {
+      const wid = String(watch?.id || "").trim();
+      if (!wid || !B?.api) return;
+      try {
+        const res = await B.api(
+          `/api/chats/${encodeURIComponent(cid)}/browser/watches/${encodeURIComponent(wid)}/resume`,
+          { method: "POST" },
+        );
+        applyWatchActionResponse(res);
+      } catch (err) {
+        B?.showToast?.(`触发继续失败: ${err?.message || err}`, true);
+      }
+    };
+
+    const onCancel = async (watch) => {
+      const wid = String(watch?.id || "").trim();
+      if (!wid || !B?.api) return;
+      try {
+        const res = await B.api(
+          `/api/chats/${encodeURIComponent(cid)}/browser/watches/${encodeURIComponent(wid)}`,
+          { method: "DELETE" },
+        );
+        applyWatchActionResponse(res);
+      } catch (err) {
+        B?.showToast?.(`取消监测失败: ${err?.message || err}`, true);
+      }
+    };
+
+    let visibilityChanged = false;
+    for (const item of targets) {
+      const { slotEl, bt } = item;
+      const wasHidden = Boolean(slotEl.classList?.contains("hidden"));
+      const bView = bt?.view || cs.browser;
+      watchUi.renderInto(slotEl, cid, {
+        viewingBackground: isViewingBackground(bView),
+        boundBgTabId: bt?.boundBgTabId || "",
+        foregroundTabId: bt?.tabId || item.tabId || "",
+        onManualResume,
+        onCancel,
+      });
+      const isNowHidden = Boolean(slotEl.classList?.contains("hidden"));
+      if (wasHidden !== isNowHidden) {
+        visibilityChanged = true;
+      }
+    }
+
+    if (visibilityChanged && isVisibleWorkbenchForChat(cid)) {
+      if (isNativeBrowser()) {
+        const syncAfterLayout = () => {
+          if (isVisibleWorkbenchForChat(cid)) {
+            syncNativeBrowserBounds({ force: true });
+          }
+        };
+        if (typeof requestAnimationFrame === "function") {
+          requestAnimationFrame(syncAfterLayout);
+        } else {
+          syncAfterLayout();
+        }
+      } else {
+        syncWebBgIframeBounds(cid);
+      }
+    }
+
+    return visibilityChanged;
+  }
+
+  function onBrowserWatchUpdatedEvent(payload) {
+    if (!payload || typeof payload !== "object") return;
+    const watchUi = typeof window !== "undefined" ? window.WorkbenchBrowserWatchUI : null;
+    const res = watchUi?.applyEvent?.(payload);
+    const chatId = String(res?.chatId || payload.chatId || payload.watch?.chatId || "").trim();
+    if (!chatId) return;
+
+    wb.liveWatchTouchedChats.add(chatId);
+    const latestWatches = Array.isArray(res?.activeWatches)
+      ? res.activeWatches
+      : typeof watchUi?.getActiveWatches === "function"
+        ? watchUi.getActiveWatches(chatId)
+        : Array.isArray(payload.activeWatches)
+          ? payload.activeWatches
+          : null;
+    if (Array.isArray(latestWatches)) {
+      syncChatCachedActiveWatches(chatId, latestWatches);
+    }
+
+    let didBringToFront = false;
+    const isCurrentMainChat = Boolean(
+      B?.state?.activeView?.kind === "chat" && B.state.activeView.id === chatId,
+    );
+    const hasChatState = wb.chatStates.has(chatId);
+
+    if (res?.shouldBringToFront && res.targetWatch && (isCurrentMainChat || hasChatState)) {
+      const watch = res.targetWatch;
+      const cs = getOrCreateChatState(chatId);
+      const shared = cs.browserShared;
+      const watchTarget =
+        String(watch.target || "").trim().toLowerCase() === "foreground" ? "foreground" : "background";
+      const watchTabId = String(watch.tabId || "").trim();
+      const watchUrl = normalizeNavUrl(watch.lastUrl || watch.baselineUrl || "");
+
+      if (watchTarget === "background") {
+        const bgTid = watchTabId || shared.activeBgTabId || "bg-1";
+        const existingBg = shared.bgTabs instanceof Map ? shared.bgTabs.get(bgTid) : null;
+        const resolvedUrl = watchUrl || existingBg?.url || shared.bgUrl || "";
+        const resolvedTitle = String(watch.lastTitle || watch.baselineTitle || existingBg?.title || "").trim();
+        upsertLocalBgTab(
+          cs,
+          bgTid,
+          {
+            ...(resolvedUrl ? { url: resolvedUrl } : {}),
+            ...(resolvedTitle ? { title: resolvedTitle } : {}),
+          },
+          { makeActive: true, touch: true },
+        );
+        reconcileBackgroundWorkbenchTabs(chatId, { activeCommand: false });
+
+        let mapped = findMappedWorkbenchTabForBgTab(cs, bgTid);
+        if (!mapped) {
+          const reusable = cs.tabs.find((t) => {
+            if (!t || t.kind !== "browser") return false;
+            const bt = cs.browserTabs.get(t.id);
+            if (bt?.boundBgTabId) return false;
+            if (t.autoSyncBg === false || bt?.autoSyncBg === false) return false;
+            return isBlankBrowserTab(cs, t);
+          });
+          if (reusable) {
+            const rBt = ensureBrowserTabState(cs, reusable.id);
+            rBt.boundBgTabId = bgTid;
+            if (resolvedUrl && !reusable.url) reusable.url = resolvedUrl;
+            mapped = { tab: reusable, bt: rBt };
+          } else {
+            const newTab = {
+              id: `tab-${wb.tabSeq++}`,
+              kind: "browser",
+              title: normalizeStandardTabTitle(
+                "browser",
+                resolvedTitle || (resolvedUrl ? shortUrlTitle(resolvedUrl) : "浏览器"),
+              ),
+              path: "",
+              resourceId: "",
+              url: resolvedUrl || "",
+            };
+            const newBt = ensureBrowserTabState(cs, newTab.id, {
+              boundBgTabId: bgTid,
+              autoSyncBg: true,
+              viewingBackground: true,
+              bgFollowDetached: false,
+              bgManualPause: false,
+            });
+            cs.tabs.push(newTab);
+            mapped = { tab: newTab, bt: newBt };
+          }
+        }
+
+        if (mapped) {
+          mapped.bt.autoSyncBg = true;
+          mapped.bt.bgManualPause = false;
+          mapped.bt.bgFollowDetached = false;
+          mapped.bt.serversDrawerOpen = false;
+          setBrowserViewingBackground(chatId, true, mapped.tab.id);
+          if (cs.activeTabId && cs.activeTabId !== mapped.tab.id) {
+            onLeavingActiveTab(chatId, cs, cs.activeTabId, mapped.tab.id);
+          }
+          cs.activeTabId = mapped.tab.id;
+          cs.activeBrowserTabId = mapped.tab.id;
+          openWorkbench(chatId);
+          if (getChatSlot(chatId)) {
+            renderTabBar(chatId);
+          }
+          syncLiveBackgroundViewIfVisible(chatId, mapped.tab.id);
+          didBringToFront = true;
+        }
+      } else {
+        let targetTab =
+          (watchTabId && cs.tabs.find((t) => t && t.id === watchTabId && t.kind === "browser")) ||
+          getActiveBrowserTab(cs) ||
+          cs.tabs.find((t) => t && t.kind === "browser") ||
+          null;
+        if (!targetTab) {
+          const newTab = {
+            id: `tab-${wb.tabSeq++}`,
+            kind: "browser",
+            title: normalizeStandardTabTitle("browser", watchUrl ? shortUrlTitle(watchUrl) : "浏览器"),
+            path: "",
+            resourceId: "",
+            url: watchUrl || "",
+          };
+          ensureBrowserTabState(cs, newTab.id, {
+            url: watchUrl || "",
+            viewingBackground: false,
+          });
+          cs.tabs.push(newTab);
+          targetTab = newTab;
+        }
+        const targetBt = ensureBrowserTabState(cs, targetTab.id);
+        const wasServersDrawerOpen = Boolean(targetBt.serversDrawerOpen);
+        if (watchUrl && !targetBt.url) {
+          targetBt.url = watchUrl;
+          targetTab.url = watchUrl;
+        }
+        targetBt.serversDrawerOpen = false;
+        setBrowserViewingBackground(chatId, false, targetTab.id);
+        if (cs.activeTabId && cs.activeTabId !== targetTab.id) {
+          onLeavingActiveTab(chatId, cs, cs.activeTabId, targetTab.id);
+        }
+        cs.activeTabId = targetTab.id;
+        cs.activeBrowserTabId = targetTab.id;
+        openWorkbench(chatId);
+        if (getChatSlot(chatId)) {
+          renderTabBar(chatId);
+        }
+        if (isVisibleWorkbenchForChat(chatId)) {
+          updateBrowserToolbarInPlace(cs, chatId, { tabId: targetTab.id, syncBounds: false });
+          updateBackgroundStatusIndicatorInPlace(chatId, targetTab.id);
+          const needForceBody =
+            wasServersDrawerOpen ||
+            (Boolean(targetBt.url) && isBrowserTabPaneEmptyStage(chatId, targetTab.id)) ||
+            (!isNativeBrowser() &&
+              Boolean(targetBt.url) &&
+              !queryBrowserPane(chatId, targetTab.id, "[data-wb-browser-iframe]"));
+          if (needForceBody) {
+            renderWorkbenchShell({ forceBody: true });
+          } else if (!isNativeBrowser()) {
+            syncWebBgIframeBounds(chatId);
+          }
+        }
+        didBringToFront = true;
+      }
+    }
+
+    const visibilityChanged = refreshBrowserWatchUi(chatId);
+    if (didBringToFront && !visibilityChanged && isVisibleWorkbenchForChat(chatId) && isNativeBrowser()) {
+      const syncAfterFocus = () => {
+        if (isVisibleWorkbenchForChat(chatId)) {
+          syncNativeBrowserBounds({ force: true });
+        }
+      };
+      if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(syncAfterFocus);
+      } else {
+        syncAfterFocus();
+      }
+    }
+  }
+
   function onChatRemoved(chatId) {
     if (!chatId) return;
+    wb.liveWatchTouchedChats.delete(chatId);
+    window.WorkbenchBrowserWatchUI?.clearChat?.(chatId);
     const cs = wb.chatStates.get(chatId);
     if (cs?.browserShared?.telemetryFlushTimer) {
       clearTimeout(cs.browserShared.telemetryFlushTimer);
@@ -10783,6 +11159,8 @@
     onResourceUpdatedEvent,
     onBrowserTelemetryEvent,
     onNativeBrowserActivityEvent,
+    onBrowserWatchUpdatedEvent,
+    refreshBrowserWatchUi,
     reconcileNativeBrowserActivity,
     onTerminalEvent,
     handleBrowserCommand,
@@ -10831,6 +11209,9 @@
       handleNativeBrowserEvent,
       handleBrowserCommand,
       onNativeBrowserActivityEvent,
+      onBrowserWatchUpdatedEvent,
+      refreshBrowserWatchUi,
+      syncChatCachedActiveWatches,
       reconcileNativeBrowserActivity,
       getActiveNativeCmdCount: () => wb.activeNativeCmds.size,
       setNativeActivityTimeoutMs: (ms) => {

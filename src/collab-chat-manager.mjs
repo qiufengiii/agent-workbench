@@ -58,6 +58,7 @@ import {
   summarizeAskUserQuestion,
 } from "./ask-user-question.mjs";
 import { resolveRepoRoleRules } from "./repo-role-rules.mjs";
+import { formatActiveWatchesPromptBlock, formatWatchTriggerPrompt } from "./browser-watcher.mjs";
 
 export const ACTIVE_MR_STATUSES = new Set(["queued", "preparing", "reviewing", "fixing", "merging"]);
 
@@ -1700,6 +1701,8 @@ export function buildRoleSystemPrompt(
     "- 启动/绑定隔离本地预览服务（支持 command/static/bind-port，严禁默认 pnpm run dev）：{\"type\":\"start_preview_server\",\"cwd\":\"可选工作目录\",\"command\":\"隔离启动命令（可用 {{domain}}/{{port}}）\",\"mode\":\"command|static|bind-port\",\"port\":4321,\"domain\":\"可选，默认本对话域名\",\"label\":\"服务名称\"}",
     "- 准备/刷新他人 PR/MR 对应分支隔离 Worktree（强制隔离不改主工作区，自动预装离线依赖）：{\"type\":\"prepare_mr_worktree\",\"mrUrl\":\"可选\",\"repoName\":\"可选\",\"sourceBranch\":\"可选\",\"waitForDeps\":true}",
     "- 通知右侧浏览器打开页面（默认后台预热与智能多标签不抢占人工当前页面；新 URL 自动开新标签，可用 newTab/tabId/reuseTab 控制标签，仅需人工接管/登录时显式传 foreground:true）：{\"type\":\"browser_open\",\"url\":\"https://...\",\"title\":\"可选标题\",\"foreground\":false,\"newTab\":false,\"tabId\":\"可选\",\"reuseTab\":false}",
+    "- 开启右侧浏览器人工卡点实时监测（遇到登录/扫码/验证码/上传文件/人脸核身/人工确认等卡点时必须使用；默认 bringToFront:true 自动切到前台让用户操作，条件达成后系统自动唤醒你继续执行）：{\"type\":\"browser_watch\",\"target\":\"background|foreground（默认background）\",\"tabId\":\"可选后台标签ID\",\"bringToFront\":true,\"reason\":\"等待人工完成的操作说明\",\"until\":{\"urlChanged\":true,\"urlContains\":[\"可选URL关键字\"],\"urlNotContains\":[\"/login\"],\"urlMatches\":\"可选正则\",\"titleChanged\":false,\"titleContains\":[\"可选标题关键字\"],\"selector\":[\"可选出现的选择器\"],\"selectorGone\":[\"可选消失的选择器\"],\"text\":[\"可选出现的文本\"],\"textGone\":[\"可选消失的文本\"],\"js\":\"可选只读JS真值表达式\"},\"matchMode\":\"any|all（默认any）\",\"resumePrompt\":\"条件达成后给自己的续做指令\",\"pollIntervalMs\":1200,\"timeoutMs\":600000}",
+    "- 取消浏览器实时监测（不传 watchId 则取消当前角色在本对话的全部监测）：{\"type\":\"browser_watch_cancel\",\"watchId\":\"可选监测ID\",\"reason\":\"可选取消原因\"}",
     "- 跨对话查阅历史（支持活跃与已归档协作对话）：{\"type\":\"lookup_chat\",\"query\":\"关键词\",\"includeArchived\":true}（全文检索其他对话）或 {\"type\":\"lookup_chat\",\"chatId\":\"<目标chatId>\",\"query\":\"可选聚焦关键词\"}（读取指定对话摘要、资源与关键消息并自动回喂给你继续回答）",
     "- 检索/读取长期经验记忆：{\"type\":\"search_memory\",\"query\":\"关键词\",\"kind\":\"可选 workflow|pitfall|preference|repo_knowledge\",\"scope\":\"可选 global|repo\"} 或 {\"type\":\"read_memory\",\"memoryId\":\"<mem_xxx>\"}（展开目录中某条工作流或经验的完整步骤并自动回喂）",
     "- 保存高价值可复用长期经验（当主人要求记住某流程/规范，或总结出稳定 SOP/避坑教训时）：{\"type\":\"save_memory\",\"kind\":\"workflow|pitfall|preference|repo_knowledge\",\"scope\":\"global|repo\",\"repoKey\":\"可选仓库名\",\"roles\":[\"all\"],\"title\":\"标题\",\"summary\":\"一句话摘要\",\"trigger\":\"适用场景\",\"content\":\"详细步骤或要点\",\"antiPatterns\":[\"可选避坑禁区\"],\"tags\":[\"标签\"]}",
@@ -1711,13 +1714,19 @@ export function buildRoleSystemPrompt(
 
   const browserBlock = [
     "【操作右侧浏览器与排查 Console / Network 能力】",
-    "你可以通过 `run_command` 直接调用 `$WORKBENCH_BROWSER_CTL`（已自动注入 `WORKBENCH_BRIDGE_URL`、`WORKBENCH_CHAT_ID`、`WORKBENCH_PREVIEW_DOMAIN`、`WORKBENCH_BROWSER_CTL`）操控本对话右侧内置浏览器并读取实时控制台与网络日志：",
+    "你可以通过 `run_command` 直接调用 `$WORKBENCH_BROWSER_CTL`（已自动注入 `WORKBENCH_BRIDGE_URL`、`WORKBENCH_CHAT_ID`、`WORKBENCH_MEMBER_ID`、`WORKBENCH_PREVIEW_DOMAIN`、`WORKBENCH_BROWSER_CTL`）操控本对话右侧内置浏览器并读取实时控制台与网络日志：",
     `- 导航与页面状态：\`node "$WORKBENCH_BROWSER_CTL" navigate "${previewUrl || "https://<本对话域名>"}"\`（默认不同 URL 自动开新后台标签，可加 \`--new-tab\` / \`--same-tab\` / \`--tab <tabId>\`）、\`state --live\`、\`dom --mode interactive\``,
     '- 多标签管理：`node "$WORKBENCH_BROWSER_CTL" tabs`（查看后台标签列表）、`new-tab [url]`、`switch-tab <tabId>`、`close-tab [tabId]`（其他交互命令均可加 `--tab <tabId>` 指定标签）',
     '- 页面交互：\`node "$WORKBENCH_BROWSER_CTL" click --selector "..."\`、\`type --selector "..." --text "..."\`、\`select --selector "..." --value "..."\`、\`scroll --delta-y 400\`、\`press Enter\`、\`wait --selector "..."\`、\`eval "..."\`',
     '- 查看控制台报错与日志：\`node "$WORKBENCH_BROWSER_CTL" console --level error\`（查看页面 Console 报错与日志，支持 `--level all|error|warn|log|info|debug`）',
     '- 查看网络异常请求：\`node "$WORKBENCH_BROWSER_CTL" network --failed\`（查看 4xx/5xx 响应体与资源加载失败，支持 `--status 5xx`、`--filter <关键词>`）',
     '- 截屏佐证：\`node "$WORKBENCH_BROWSER_CTL" screenshot --title "说明"\`（自动保存 PNG 到本地、登记为本对话视觉佐证并在 JSON 中返回本地 `path`，可直接用 `read_file` 查看画面）',
+    '- 人工卡点实时监测 CLI：`node "$WORKBENCH_BROWSER_CTL" watch --reason "等待扫码登录" --url-not-contains "/login" --selector ".dashboard" --resume "登录完成后继续执行..."`（支持 `--url-changed` / `--url-contains` / `--url-not-contains` / `--url-matches` / `--title-changed` / `--title-contains` / `--selector` / `--selector-gone` / `--text` / `--text-gone` / `--js` / `--match-mode any|all` / `--no-bring-to-front`）、`watches`（查看当前监测）、`unwatch [watchId] [--all]`（取消监测）',
+    "【人工操作卡点实时监测纪律（严禁让用户“好了告诉我”）】",
+    "- 凡操作浏览器遇到需要人工介入的卡点（扫码登录/验证、短信验证码、图形验证码、上传证件/文件、填写个人资料、人脸核身、人工确认提交等）：",
+    "  1. **严禁**停下来让用户「扫完/填完告诉我一声」或干等用户手动回复；",
+    "  2. **严禁**用 `schedule` 会话计时器或 `sleep` 反复轮询浪费模型轮次；",
+    "  3. **必须**立即结束本轮并简明告知用户操作要点（明确提示「无需回复，我已在后台实时监测，你完成后会自动继续」），同时在回复末尾的 ```group-actions 中提交 `browser_watch`（默认 `bringToFront:true` 自动把目标标签推到右侧前台给用户看，并配置具体的 `until` 完成条件如 `urlChanged`、`urlNotContains`、`selector`、`selectorGone`、`text`、`textGone`、`js` 及 `resumePrompt`）。",
   ];
 
   const memberScopeBlock = (() => {
@@ -2039,6 +2048,7 @@ export class CollabChatManager {
       worktreeManager: options.worktreeManager || null,
       resourceManager: options.resourceManager || null,
       browserBridge: options.browserBridge || null,
+      browserWatcher: options.browserWatcher || null,
       memoryStore: options.memoryStore || null,
       memoryDistiller: options.memoryDistiller || null,
       workspaceStore: options.workspaceStore || null,
@@ -3746,6 +3756,9 @@ export class CollabChatManager {
       });
     const previewUrl = previewDomain ? `https://${previewDomain}` : "";
     const browserSummary = this.deps.browserBridge ? this.deps.browserBridge.getSummary(chat.id) : null;
+    const activeBrowserWatches = this.deps.browserWatcher
+      ? this.deps.browserWatcher.listWatches(chat.id)
+      : [];
     const workspaceId = String(chat.workspaceId || "").trim();
     const workspace = this._resolveChatWorkspace(chat);
     const workspaceFolders = Array.isArray(workspace?.folders) ? [...workspace.folders] : [];
@@ -3843,6 +3856,7 @@ export class CollabChatManager {
         previewDomain,
         previewUrl,
         browserSummary,
+        activeBrowserWatches,
         members,
         injectedMemories: Array.isArray(chat.injectedMemories) ? chat.injectedMemories : [],
         previewServers,
@@ -3877,6 +3891,7 @@ export class CollabChatManager {
       previewDomain,
       previewUrl,
       browserSummary,
+      activeBrowserWatches,
       members,
       resources,
       injectedMemories: Array.isArray(chat.injectedMemories) ? chat.injectedMemories : [],
@@ -4371,6 +4386,7 @@ export class CollabChatManager {
         for (const m of chat.members || []) {
           if (m.engine === "agy" && m.status === "interrupted") m.status = "idle";
         }
+        this.deps.browserWatcher?.cancelWatchesForChat?.(chat.id, { reason: "chat_archived" });
         void this._releaseChatResources(chat, { cleanupWorktree: true });
         if (prevStatus !== "archived") {
           this._scheduleMemoryDistill(chat, "archive", { delayMs: 500 });
@@ -4476,6 +4492,7 @@ export class CollabChatManager {
     const [chat] = this.state.chats.splice(idx, 1);
     this._chatById.delete(chatId);
     this._dirtyChatIds.delete(chatId);
+    this.deps.browserWatcher?.cancelWatchesForChat?.(chatId, { reason: "chat_deleted" });
     this.deps.browserBridge?.clearChat?.(chatId);
     try {
       this.permissionGuard?.cancelChatApprovals?.(chatId, "协作对话已删除");
@@ -5538,6 +5555,7 @@ export class CollabChatManager {
     }
     this._queues.delete(key);
     this._syncCheckpointQueues(chat, memberId);
+    this.deps.browserWatcher?.cancelWatchesForChat?.(chatId, { memberId, reason: "member_dismissed" });
 
     const s = this._sessions.get(key);
     if (s) {
@@ -5695,6 +5713,7 @@ export class CollabChatManager {
     }
 
     const prevRt = this._runtimes.get(key);
+    this.deps.browserWatcher?.cancelWatchesForChat?.(chatId, { memberId, reason: "member_aborted" });
     const prevTurnSeq = prevRt?.turnSeq || 0;
     const prevActiveBatchId = prevRt?.activeBatchId || null;
     const prevActiveTaskId = prevRt?.activeTaskId || "";
@@ -6931,6 +6950,14 @@ export class CollabChatManager {
         const specStr = t.specialty ? ` (${t.specialty})` : "";
         lines.push(`  - @${t.memberLabel}${specStr} [${t.status}]${scopeStr}${t.taskSummary ? ` | 任务=${t.taskSummary.slice(0, 80)}` : ""}`);
       }
+    }
+
+    const activeBrowserWatches = this.deps.browserWatcher
+      ? this.deps.browserWatcher.listWatches(chat.id)
+      : [];
+    const activeWatchesBlock = formatActiveWatchesPromptBlock(activeBrowserWatches);
+    if (activeWatchesBlock) {
+      lines.push(`\n${activeWatchesBlock}`);
     }
 
     lines.push(`\n[当前群成员 (${chat.members.length})]`);
@@ -8652,7 +8679,98 @@ export class CollabChatManager {
       }
     } finally {
       this._draining.delete(key);
+      if (!this._stopping && !this._stopped && !this.isMemberBusy(chatId, memberId)) {
+        this.deps.browserWatcher?.notifyMemberTurnFinished?.(chatId, memberId);
+      }
     }
+  }
+
+  // MARK: - Browser Watch Integration
+
+  isMemberBusy(chatId, memberId) {
+    const cid = String(chatId || "").trim();
+    const mid = String(memberId || "").trim();
+    if (!cid || !mid) return false;
+    const rt = this._runtimes.get(this._runtimeKey(cid, mid));
+    return Boolean(rt?.busy || rt?.inTurn);
+  }
+
+  async handleBrowserWatchTriggered(watch, matchInfo = {}) {
+    if (this._stopping || this._stopped) return false;
+    const chatId = String(watch?.chatId || "").trim();
+    if (!chatId) return false;
+    const chat = this._getRawChat(chatId);
+    if (!chat || !this._isChatLive(chat) || chat.status === "archived") return false;
+
+    const targetMemberId = String(watch?.memberId || "").trim();
+    const member = targetMemberId
+      ? (chat.members || []).find((m) => m.id === targetMemberId)
+      : (chat.members || []).find((m) => m.role === "moderator") || (chat.members || [])[0] || null;
+    if (!member) return false;
+
+    const isManual = Boolean(matchInfo?.manual);
+    const reasonDetail = String(watch?.reason || matchInfo?.summary || "").trim();
+    const reasonSuffix = reasonDetail ? `（${reasonDetail}）` : "";
+    const sysText = isManual
+      ? `用户已确认浏览器人工操作完成${reasonSuffix}，已自动唤醒 @${member.label} 继续处理`
+      : `浏览器实时监测检测到操作完成${reasonSuffix}，已自动唤醒 @${member.label} 继续处理`;
+
+    this._appendTimeline(
+      chat,
+      {
+        kind: "system",
+        sender: { memberId: "system", role: "system", label: "浏览器监测", roleTag: "" },
+        text: sysText,
+        meta: {
+          eventType: "browser_watch_triggered",
+          watchId: String(watch?.id || ""),
+          memberId: member.id,
+          memberLabel: member.label,
+          manual: isManual,
+          url: String(matchInfo?.url || watch?.lastUrl || ""),
+        },
+      },
+      { incrementUnread: false },
+    );
+
+    const triggerPrompt = formatWatchTriggerPrompt(watch, matchInfo);
+    void this._enqueueMemberTurn(chat.id, member.id, {
+      triggerPrompt,
+      fromLabel: isManual ? "我（浏览器完成确认）" : "浏览器实时监测",
+      isAutoHandoff: true,
+      interrupt: false,
+    }).catch((err) => {
+      this.logger.warn?.(`[collab] handleBrowserWatchTriggered enqueue failed (${chat.id}/${member.label}): ${err.message}`);
+    });
+
+    return true;
+  }
+
+  handleBrowserWatchTimeout(watch) {
+    if (this._stopping || this._stopped) return false;
+    const chatId = String(watch?.chatId || "").trim();
+    if (!chatId) return false;
+    const chat = this._getRawChat(chatId);
+    if (!chat || !this._isChatLive(chat) || chat.status === "archived") return false;
+
+    const reasonText = String(watch?.reason || "").trim();
+    const reasonSuffix = reasonText ? `（${reasonText}）` : "";
+    this._appendTimeline(
+      chat,
+      {
+        kind: "system",
+        sender: { memberId: "system", role: "system", label: "浏览器监测", roleTag: "" },
+        text: `浏览器实时监测已超时自动停止${reasonSuffix}，你完成页面操作后直接发消息回复即可继续处理。`,
+        meta: {
+          eventType: "browser_watch_timeout",
+          watchId: String(watch?.id || ""),
+          memberId: String(watch?.memberId || ""),
+          memberLabel: String(watch?.memberLabel || ""),
+        },
+      },
+      { incrementUnread: false },
+    );
+    return true;
   }
 
   // MARK: - Parallel Dispatch Batch & Fan-In Barrier
@@ -9738,6 +9856,64 @@ export class CollabChatManager {
             ok: true,
             label: navigated ? (wantsForeground ? "已在右侧浏览器打开" : "已在后台预热页面") : "已登记打开链接",
             summary: targetUrl.slice(0, 120),
+          };
+        }
+
+        case "browser_watch": {
+          if (!this.deps.browserWatcher?.createWatch) {
+            throw new Error("浏览器实时监测引擎未就绪");
+          }
+          const { watch, replacedWatchId } = this.deps.browserWatcher.createWatch({
+            ...action,
+            chatId: chat.id,
+            memberId: actor.id,
+            memberLabel: actor.label,
+          });
+          const targetDesc =
+            watch.target === "background" && watch.tabId ? `${watch.target}/${watch.tabId}` : watch.target;
+          return {
+            ...base,
+            ok: true,
+            label: "已开启浏览器实时监测",
+            summary: (watch.reason ? `${watch.reason}（${targetDesc}）` : `正在监测 ${targetDesc}，完成后自动继续`).slice(0, 160),
+            watchId: watch.id,
+            target: watch.target,
+            tabId: watch.tabId,
+            ...(replacedWatchId ? { replacedWatchId } : {}),
+          };
+        }
+
+        case "browser_watch_cancel": {
+          if (!this.deps.browserWatcher) {
+            throw new Error("浏览器实时监测引擎未就绪");
+          }
+          const watchId = String(action.watchId || action.id || "").trim();
+          const cancelReason = String(action.reason || "agent_cancel").trim() || "agent_cancel";
+          if (watchId) {
+            const existing = this.deps.browserWatcher.getWatch(watchId);
+            if (existing && existing.chatId !== chat.id) {
+              throw new Error("无权取消其他对话的浏览器监测任务");
+            }
+            const cancelled = existing ? this.deps.browserWatcher.cancelWatch(watchId, { reason: cancelReason }) : null;
+            return {
+              ...base,
+              ok: true,
+              label: cancelled ? "已取消浏览器实时监测" : "浏览器监测已不存在",
+              summary: watchId,
+              watchId,
+              cancelled: Boolean(cancelled),
+            };
+          }
+          const cancelledList = this.deps.browserWatcher.cancelWatchesForChat(chat.id, {
+            memberId: actor.id,
+            reason: cancelReason,
+          });
+          return {
+            ...base,
+            ok: true,
+            label: cancelledList.length > 0 ? `已取消 ${cancelledList.length} 项浏览器实时监测` : "当前无活跃浏览器监测",
+            summary: cancelledList.map((w) => w.id).join(", ").slice(0, 160),
+            cancelledCount: cancelledList.length,
           };
         }
 
