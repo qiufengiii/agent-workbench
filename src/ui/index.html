@@ -103,7 +103,7 @@
           <span class="sidebar-new-chat-label">新建对话</span>
           <kbd class="sidebar-shortcut-kbd">⌘N</kbd>
         </button>
-        <button type="button" class="sidebar-new-chat-btn sidebar-inbox-btn" id="btnOpenInboxView" title="待我处理中心 · 汇总待回答、待审批、MR 关注与异常提醒">
+        <button type="button" class="sidebar-new-chat-btn sidebar-inbox-btn" id="btnOpenInboxView" title="待我处理 · 仅汇总需你决策的强动作事项（待回答、待审批、待处理的 MR 与异常阻塞）">
           <span class="sidebar-new-chat-icon" aria-hidden="true">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>
           </span>
@@ -675,10 +675,10 @@
                     </div>
                   </label>
                   <label class="toggle-row">
-                    <input type="checkbox" id="cfgMemoryAutoBatchDone" checked />
+                    <input type="checkbox" id="cfgMemoryAutoBatchDone" />
                     <div>
                       <div class="toggle-title">并行批次完成或回发通道收口后自动提炼</div>
-                      <div class="toggle-desc">新增有效消息达到阈值时在后台防抖执行增量经验总结</div>
+                      <div class="toggle-desc">默认关闭以防中间态碎片噪音；开启后在新增有效消息达阈值时后台防抖提炼</div>
                     </div>
                   </label>
                   <label class="toggle-row">
@@ -710,15 +710,27 @@
                 <div class="form-row-3" style="margin-top: 12px;">
                   <div class="field-group">
                     <label class="field-label">单次最多注入条数（1–15）</label>
-                    <input type="number" id="cfgMemoryMaxInjected" class="input" min="1" max="15" placeholder="5" />
+                    <input type="number" id="cfgMemoryMaxInjected" class="input" min="1" max="15" placeholder="4" />
                   </div>
                   <div class="field-group">
                     <label class="field-label">注入字符预算上限</label>
-                    <input type="number" id="cfgMemoryMaxChars" class="input" min="400" max="12000" placeholder="2400" />
+                    <input type="number" id="cfgMemoryMaxChars" class="input" min="400" max="12000" placeholder="1800" />
                   </div>
                   <div class="field-group">
                     <label class="field-label">最小新增有效消息阈值</label>
-                    <input type="number" id="cfgMemoryMinDelta" class="input" min="2" max="50" placeholder="6" />
+                    <input type="number" id="cfgMemoryMinDelta" class="input" min="2" max="50" placeholder="8" />
+                  </div>
+                </div>
+                <div class="form-row-2" style="margin-top: 12px;">
+                  <div class="field-group">
+                    <label class="field-label">最低相关性门槛（0–3）</label>
+                    <input type="number" id="cfgMemoryMinRelevanceScore" class="input" min="0" max="3" step="0.05" placeholder="0.55" />
+                    <div class="muted" style="margin-top: 4px; font-size: 11.5px;">普通记忆词法相关度低于此值时不注入，防无关记忆噪音</div>
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label">工作流目录索引上限（0–20）</label>
+                    <input type="number" id="cfgMemoryMaxWorkflowIndex" class="input" min="0" max="20" placeholder="3" />
+                    <div class="muted" style="margin-top: 4px; font-size: 11.5px;">附带展示的未直接命中工作流索引条数上限，默认 3</div>
                   </div>
                 </div>
               </div>

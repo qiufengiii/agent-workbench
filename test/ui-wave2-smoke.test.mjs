@@ -423,6 +423,175 @@ test("index.html omits hardcoded bots-page and company panels and wires dynamic 
   }
 });
 
+test("Wave 2 inbox badgeCount priority, silent /api/inbox/seen auto-decay, desktop notification filter, and memory threshold controls", async () => {
+  const html = readUi("index.html");
+  const appJs = readUi("app.js");
+
+  // 1. index.html: strong-action inbox title & updated memory threshold controls
+  assert.match(html, /id="btnOpenInboxView"[^>]*title="[^"]*强动作/);
+  assert.match(html, /<input type="checkbox" id="cfgMemoryAutoBatchDone"\s*\/>/);
+  assert.ok(html.includes("默认关闭以防中间态碎片噪音"), "index.html should explain cfgMemoryAutoBatchDone default off");
+  assert.match(html, /id="cfgMemoryMaxInjected"[^>]*placeholder="4"/);
+  assert.match(html, /id="cfgMemoryMaxChars"[^>]*placeholder="1800"/);
+  assert.match(html, /id="cfgMemoryMinDelta"[^>]*placeholder="8"/);
+  assert.match(
+    html,
+    /id="cfgMemoryMinRelevanceScore"[^>]*min="0"[^>]*max="3"[^>]*step="0\.05"[^>]*placeholder="0\.55"/,
+  );
+  assert.ok(
+    html.includes("普通记忆词法相关度低于此值时不注入，防无关记忆噪音"),
+    "index.html should render relevance threshold hint",
+  );
+  assert.match(html, /id="cfgMemoryMaxWorkflowIndex"[^>]*placeholder="3"/);
+
+  // 2. app.js: memory config fill & save defaults + minRelevanceScore & maxInjectedWorkflowIndex
+  for (const token of [
+    'setChecked("cfgMemoryAutoBatchDone", mem.autoDistillOnBatchDone ?? false)',
+    'setVal("cfgMemoryMaxInjected", mem.maxInjectedMemories ?? 4)',
+    'setVal("cfgMemoryMaxWorkflowIndex", mem.maxInjectedWorkflowIndex ?? 3)',
+    'setVal("cfgMemoryMaxChars", mem.maxInjectedChars ?? 1800)',
+    'setVal("cfgMemoryMinDelta", mem.minDeltaMessages ?? 8)',
+    'setVal("cfgMemoryMinRelevanceScore", mem.minRelevanceScore ?? 0.55)',
+    'autoDistillOnBatchDone: document.getElementById("cfgMemoryAutoBatchDone")?.checked ?? false',
+    'maxInjectedMemories: clampInt(document.getElementById("cfgMemoryMaxInjected")?.value, 4, 1, 15)',
+    'maxInjectedWorkflowIndex: clampInt(document.getElementById("cfgMemoryMaxWorkflowIndex")?.value, 3, 0, 20)',
+    'maxInjectedChars: clampInt(document.getElementById("cfgMemoryMaxChars")?.value, 1800, 400, 12000)',
+    'minDeltaMessages: clampInt(document.getElementById("cfgMemoryMinDelta")?.value, 8, 2, 50)',
+    'minRelevanceScore: clampFloat(document.getElementById("cfgMemoryMinRelevanceScore")?.value, 0.55, 0, 3)',
+    "if (s.inbox && typeof s.inbox === \"object\")",
+    'api("/api/inbox/seen"',
+    "scheduleInboxChatSeen(view.id)",
+  ]) {
+    assert.ok(appJs.includes(token), `app.js missing Wave 2 wiring token: ${token}`);
+  }
+
+  // 3. Behavioral verification of resolveInboxBadgeCount, scheduleInboxChatSeen & notifyNativeDesktopForInboxItems
+  const fnStart = appJs.indexOf("function resolveInboxBadgeCount(");
+  const fnEnd = appJs.indexOf("function openNewChatHome(", fnStart);
+  assert.ok(fnStart >= 0 && fnEnd > fnStart, "inbox badge/seen/notify helpers must exist in app.js");
+
+  const apiCalls = [];
+  const nativeMsgs = [];
+  const handledEvents = [];
+  let pendingTimers = [];
+  let timerIdSeq = 1;
+  let nowMs = 1_700_000_000_000;
+  let mockInboxSnap = { items: [] };
+  let mockBadgeCount = 1;
+  let mockTotalCount = 5;
+
+  const badgeEl = {
+    textContent: "0",
+    _hidden: true,
+    classList: {
+      toggle(cls, force) {
+        if (cls === "hidden") badgeEl._hidden = Boolean(force);
+      },
+    },
+  };
+
+  const state = {
+    inboxCount: 0,
+    automationsActiveCount: 0,
+    notifiedInboxIds: new Set(),
+    activeView: { kind: "chat", id: "chat_a" },
+    splitView: false,
+    secondaryView: null,
+  };
+
+  const sandbox = {
+    state,
+    window: {
+      WorkbenchInboxPanel: {
+        getBadgeCount: () => mockBadgeCount,
+        getTotalCount: () => mockTotalCount,
+        getSnapshot: () => mockInboxSnap,
+        handleEvent: (ev) => handledEvents.push(ev),
+      },
+    },
+    document: {
+      getElementById: (id) => (id === "sidebarInboxBadge" ? badgeEl : null),
+    },
+    postNativeDesktopMessage: (msg) => nativeMsgs.push(msg),
+    api: async (url, init) => {
+      apiCalls.push({ url, method: init?.method, body: init?.body ? JSON.parse(init.body) : null });
+      return { ok: true, badgeCount: 0, total: 0, items: [] };
+    },
+    Date: { now: () => nowMs },
+    setTimeout: (fn, ms) => {
+      const id = timerIdSeq++;
+      pendingTimers.push({ id, fn, ms, cleared: false });
+      return id;
+    },
+    clearTimeout: (id) => {
+      const t = pendingTimers.find((x) => x.id === id);
+      if (t) t.cleared = true;
+    },
+    Map,
+    Set,
+    Array,
+    Number,
+    Math,
+    String,
+    Boolean,
+    JSON,
+  };
+
+  vm.runInNewContext(
+    `${appJs.slice(fnStart, fnEnd)}\nthis.resolveInboxBadgeCount = resolveInboxBadgeCount;\nthis.syncSidebarInboxBadge = syncSidebarInboxBadge;\nthis.scheduleInboxChatSeen = scheduleInboxChatSeen;\nthis.notifyNativeDesktopForInboxItems = notifyNativeDesktopForInboxItems;`,
+    sandbox,
+  );
+
+  // Badge count prefers badgeCount (even when 0 and total > 0), falls back to total, then panel getBadgeCount
+  assert.equal(sandbox.resolveInboxBadgeCount({ badgeCount: 0, total: 7, items: [{}, {}] }), 0);
+  assert.equal(sandbox.resolveInboxBadgeCount({ badgeCount: 2, total: 7 }), 2);
+  assert.equal(sandbox.resolveInboxBadgeCount({ total: 4 }), 4);
+  assert.equal(sandbox.resolveInboxBadgeCount(null), 1);
+
+  // Desktop notifications only fire for pending_question / pending_approval / critical / automation_failed
+  sandbox.notifyNativeDesktopForInboxItems([
+    { id: "n1", type: "member_error", priority: "normal", title: "普通异常" },
+    { id: "n2", type: "batch_done", priority: "high", title: "批次汇总" },
+    { id: "n3", type: "mr_attention", priority: "high", title: "普通 MR 关注" },
+    { id: "n4", type: "pending_question", priority: "high", title: "待回答问题", chatId: "chat_a" },
+    { id: "n5", type: "pending_approval", priority: "critical", title: "高危待审批", chatId: "chat_a" },
+    { id: "n6", type: "automation_failed", priority: "high", title: "定时任务失败" },
+    { id: "n7", type: "mr_attention", priority: "critical", title: "阻塞 MR" },
+    { id: "n8", type: "pending_question", priority: "critical", dismissed: true, title: "已忽略项" },
+  ]);
+  const notifiedIds = nativeMsgs.filter((m) => m.type === "notify").map((m) => m.itemId);
+  assert.deepEqual(notifiedIds, ["n4", "n5", "n6", "n7"]);
+
+  // scheduleInboxChatSeen skips when inboxCount === 0 and no auto-decay item for chat
+  sandbox.scheduleInboxChatSeen("chat_a");
+  assert.equal(pendingTimers.length, 0, "must not call /api/inbox/seen when nothing pending for chat");
+
+  // Fires once (debounced + deduped) when snapshot has member_error / batch_done for that chat
+  mockInboxSnap = { items: [{ id: "err_1", type: "member_error", chatId: "chat_a", priority: "normal" }] };
+  sandbox.scheduleInboxChatSeen("chat_a");
+  sandbox.scheduleInboxChatSeen("chat_a");
+  const activeTimers = pendingTimers.filter((t) => !t.cleared);
+  assert.equal(activeTimers.length, 1, "rapid duplicate navigations should coalesce into a single debounced timer");
+  activeTimers[0].fn();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(apiCalls.length, 1);
+  assert.equal(apiCalls[0].url, "/api/inbox/seen");
+  assert.deepEqual(apiCalls[0].body, { chatId: "chat_a" });
+  assert.equal(handledEvents.some((e) => e.type === "inbox_snapshot"), true);
+
+  // Within dedupe window, re-entering same chat does not re-fire
+  pendingTimers = [];
+  nowMs += 500;
+  state.inboxCount = 2;
+  sandbox.scheduleInboxChatSeen("chat_a");
+  assert.equal(pendingTimers.length, 0, "dedupe window should suppress repeat /api/inbox/seen for same chat");
+
+  // After dedupe window passes, fires again when state.inboxCount > 0
+  nowMs += 2000;
+  sandbox.scheduleInboxChatSeen("chat_a");
+  assert.equal(pendingTimers.length, 1);
+});
+
 test("all frontend JavaScript files in src/ui pass node --check with zero syntax errors", () => {
   const jsFiles = fs
     .readdirSync(UI_DIR)

@@ -10,6 +10,7 @@ import { WorktreeManager } from "../src/worktree-manager.mjs";
 import { createAdminServer } from "../src/admin-server.mjs";
 import { AgentBridge } from "../src/bridge.mjs";
 import { AgentRunner, extractAutoReplyEscalation } from "../src/agent-runner.mjs";
+import { MemoryStore } from "../src/memory-store.mjs";
 
 function makeTempDir(prefix = "wb-collab-test-") {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -4651,4 +4652,146 @@ test("createAdminServer wires automationStore to CollabChatManager and enforces 
   });
   assert.equal(updated.status, 200);
   assert.equal(updated.json.task.intervalMinutes, 20);
+});
+
+test("CollabChatManager exposes lastOwnerMessageAt in summary/full API, enforces minRelevanceScore on auto-inject vs search_memory, and gates batch_done distill by default", async (t) => {
+  const dir = makeTempDir("wb-collab-inbox-mem-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const memoryStore = new MemoryStore({
+    rootDir: dir,
+    storageDir: path.join(dir, "memories"),
+    logger: { log() {}, warn() {}, error() {} },
+  });
+
+  // 1. Relevant pitfall matching chat topic ("websocket reconnect")
+  memoryStore.createMemory({
+    id: "mem_ws_relevant",
+    kind: "pitfall",
+    scope: "global",
+    roles: ["all"],
+    status: "active",
+    confidence: 0.9,
+    title: "WebSocket 心跳断连重连退避规范",
+    summary: "WebSocket 断连后必须指数退避重连，防止风暴",
+    trigger: "排查 WebSocket 断连或重连风暴时",
+    content: "WebSocket 重连必须使用指数退避并清理旧定时器。",
+    tags: ["websocket", "reconnect"],
+  });
+
+  // 2. Completely unrelated pitfall (should be filtered out by minRelevanceScore on auto-inject,
+  //    yet discoverable via explicit search_memory)
+  memoryStore.createMemory({
+    id: "mem_unrelated_k8s",
+    kind: "pitfall",
+    scope: "global",
+    roles: ["all"],
+    status: "active",
+    confidence: 0.85,
+    title: "PostgreSQL 分区表真空清理参数调优",
+    summary: "调整 autovacuum_naptime 与分区归档窗口",
+    trigger: "数据库冷数据归档与 VACUUM 调优时",
+    content: "针对历史账单分区设置独立 autovacuum 阈值。",
+    tags: ["postgres", "vacuum"],
+  });
+
+  const distillCalls = [];
+  const fakeDistiller = {
+    scheduleDistill(chat, opts = {}) {
+      distillCalls.push({ chatId: chat.id, ...opts });
+      return true;
+    },
+  };
+
+  const promptsSeen = [];
+  let turnNum = 0;
+  const sessionFactory = createFakeSessionFactory(async ({ prompt }) => {
+    promptsSeen.push(prompt);
+    turnNum += 1;
+    if (turnNum === 1) {
+      // Trigger explicit search_memory with a partial/low-overlap query that would miss strict 0.55 gate
+      return '正在检索历史数据库记忆。\n```group-actions\n[{"type":"search_memory","query":"分区"}]\n```';
+    }
+    return "已完成检索并确认结论。";
+  });
+
+  const mgr = new CollabChatManager({
+    statePath: path.join(dir, "state", "chats.json"),
+    sessionFactory,
+    memoryStore,
+    memoryDistiller: fakeDistiller,
+    zombieSweepIntervalMs: 0,
+    logger: { log() {}, warn() {}, error() {} },
+  });
+  t.after(() => mgr.stop());
+
+  // Verify lastOwnerMessageAt starts at 0 before any owner message
+  const created = mgr.createChat({ title: "WebSocket 重连排查", defaultCwd: dir });
+  const rawChat = mgr.getRawChat(created.id);
+  assert.equal(mgr._formatChatForApi(rawChat, { includeTimeline: false }).lastOwnerMessageAt, 0);
+  assert.equal(mgr._formatChatForApi(rawChat, { includeTimeline: true }).lastOwnerMessageAt, 0);
+
+  // Send owner message -> triggers initial primed auto-injection + search_memory follow-up
+  await mgr.sendOwnerMessage(created.id, "帮我排查 websocket reconnect 断连风暴问题");
+  await waitFor(() => promptsSeen.length >= 2);
+
+  // 1) Verify lastOwnerMessageAt exposed in both summary (includeTimeline: false) and full views
+  const ownerEntry = rawChat.timeline.filter((e) => e.kind === "owner" || e.sender?.role === "owner").at(-1);
+  assert.ok(ownerEntry && ownerEntry.ts > 0);
+  // Append a later system message to ensure lastOwnerMessageAt tracks the owner entry, not the latest timeline entry
+  const laterSystemTs = ownerEntry.ts + 5000;
+  rawChat.timeline.push({
+    id: "sys_after_owner",
+    ts: laterSystemTs,
+    kind: "system",
+    sender: { memberId: "system", role: "system", label: "系统", roleTag: "" },
+    text: "系统补充日志",
+  });
+  const summaryView = mgr._formatChatForApi(rawChat, { includeTimeline: false });
+  const fullView = mgr._formatChatForApi(rawChat, { includeTimeline: true });
+  const listedSummary = mgr.listChats({ includeArchived: false, includeTimeline: false }).find((c) => c.id === created.id);
+  assert.equal(summaryView.lastOwnerMessageAt, ownerEntry.ts);
+  assert.equal(fullView.lastOwnerMessageAt, ownerEntry.ts);
+  assert.equal(listedSummary.lastOwnerMessageAt, ownerEntry.ts);
+  assert.notEqual(summaryView.lastOwnerMessageAt, laterSystemTs);
+
+  // Also verify sender.role === "owner" with non-'owner' kind is recognized
+  const roleOwnerTs = laterSystemTs + 1000;
+  rawChat.timeline.push({
+    id: "msg_role_owner",
+    ts: roleOwnerTs,
+    kind: "message",
+    sender: { memberId: "owner", role: "owner", label: "我", roleTag: "" },
+    text: "补充确认",
+  });
+  assert.equal(mgr._formatChatForApi(rawChat, { includeTimeline: false }).lastOwnerMessageAt, roleOwnerTs);
+
+  // 2) Verify auto-injection respected minRelevanceScore (included websocket pitfall, excluded unrelated postgres pitfall)
+  assert.match(promptsSeen[0], /mem_ws_relevant/);
+  assert.doesNotMatch(promptsSeen[0], /mem_unrelated_k8s/);
+  assert.deepEqual(
+    (rawChat.injectedMemories || []).map((m) => m.id),
+    ["mem_ws_relevant"],
+  );
+
+  // 3) Verify explicit search_memory bypassed strict minRelevanceScore (minRelevanceScore: 0) and returned postgres pitfall
+  assert.match(promptsSeen[1], /mem_unrelated_k8s/);
+
+  // 4) Verify _scheduleMemoryDistill under default config blocks batch_done & external_reply, allows archive & mr_merged
+  assert.equal(mgr._memoryConfig.autoDistillOnBatchDone, false);
+  assert.equal(mgr._scheduleMemoryDistill(rawChat, "batch_done"), false);
+  assert.equal(mgr._scheduleMemoryDistill(rawChat, "external_reply"), false);
+  assert.equal(distillCalls.length, 0);
+
+  assert.equal(mgr._scheduleMemoryDistill(rawChat, "archive", { delayMs: 500 }), true);
+  assert.equal(mgr._scheduleMemoryDistill(rawChat, "mr_merged", { delayMs: 8000 }), true);
+  assert.deepEqual(
+    distillCalls.map((c) => c.reason),
+    ["archive", "mr_merged"],
+  );
+
+  // Enabling autoDistillOnBatchDone explicitly restores batch_done scheduling
+  mgr.applyConfig({}, {}, {}, null, { autoDistillOnBatchDone: true });
+  assert.equal(mgr._scheduleMemoryDistill(rawChat, "batch_done", { delayMs: 1000 }), true);
+  assert.equal(distillCalls.at(-1).reason, "batch_done");
 });

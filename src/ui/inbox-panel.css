@@ -111,9 +111,11 @@
 .inbox-header-right {
   display: inline-flex;
   align-items: center;
+  gap: 4px;
   flex-shrink: 0;
 }
 
+.inbox-header-action,
 .inbox-refresh-btn {
   appearance: none;
   border: none;
@@ -133,11 +135,13 @@
   transition: background 0.12s ease, color 0.12s ease, opacity 0.12s ease;
 }
 
+.inbox-header-action:hover:not(:disabled),
 .inbox-refresh-btn:hover:not(:disabled) {
   background: var(--topbar-hover);
   color: var(--text);
 }
 
+.inbox-header-action:disabled,
 .inbox-refresh-btn:disabled,
 .inbox-refresh-btn.is-loading {
   opacity: 0.5;
@@ -148,6 +152,80 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
+}
+
+/* ==================== Subtle Inline Undo Bar ==================== */
+
+.inbox-undo-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 12px;
+  margin-bottom: 6px;
+  border-radius: 8px;
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.inbox-undo-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.inbox-undo-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.inbox-undo-btn,
+.inbox-undo-close {
+  appearance: none;
+  border: none;
+  background: transparent;
+  font: inherit;
+  cursor: pointer;
+  border-radius: 5px;
+  transition: background 0.12s ease, color 0.12s ease, opacity 0.12s ease;
+}
+
+.inbox-undo-btn {
+  padding: 2px 8px;
+  font-size: 12px;
+  font-weight: 540;
+  color: var(--text);
+}
+
+.inbox-undo-btn:hover:not(:disabled) {
+  background: var(--topbar-hover);
+}
+
+.inbox-undo-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.inbox-undo-close {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  line-height: 1;
+  color: var(--text-muted);
+}
+
+.inbox-undo-close:hover {
+  background: var(--topbar-hover);
+  color: var(--text);
 }
 
 /* ==================== Flat Borderless List ==================== */
@@ -271,7 +349,24 @@ html.dark .inbox-row-dot.is-type-pending_question {
   opacity: 0.55;
 }
 
-/* Right Time + Hover-Revealed Subtle Action */
+.inbox-row-preview {
+  font-size: 11.8px;
+  line-height: 1.42;
+  color: var(--text-muted);
+  opacity: 0.86;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.inbox-row-preview.is-code {
+  font-family: var(--font-mono);
+  font-size: 11.4px;
+  color: var(--text-secondary);
+  opacity: 0.88;
+}
+
+/* Right Time + Restrained Inline Actions */
 
 .inbox-row-aside {
   display: inline-flex;
@@ -282,12 +377,90 @@ html.dark .inbox-row-dot.is-type-pending_question {
   padding-top: 1px;
 }
 
+.inbox-row-aside.is-approval {
+  gap: 10px;
+}
+
 .inbox-row-time {
   font-size: 11.5px;
   font-variant-numeric: tabular-nums;
   color: var(--text-muted);
   white-space: nowrap;
   line-height: 1.4;
+}
+
+.inbox-inline-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.inbox-action-btn {
+  appearance: none;
+  border: none;
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 11.8px;
+  font-weight: 500;
+  line-height: 1;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.12s ease, color 0.12s ease, opacity 0.12s ease;
+}
+
+html.dark .inbox-action-btn {
+  background: var(--surface-raised);
+  color: var(--text-secondary);
+}
+
+.inbox-action-btn:hover:not(:disabled) {
+  background: var(--topbar-active);
+  color: var(--text);
+}
+
+.inbox-action-btn.is-primary {
+  background: var(--ink);
+  color: var(--ink-inverse);
+  font-weight: 540;
+}
+
+html.dark .inbox-action-btn.is-primary {
+  background: var(--ink);
+  color: var(--ink-inverse);
+}
+
+.inbox-action-btn.is-primary:hover:not(:disabled) {
+  background: var(--ink);
+  color: var(--ink-inverse);
+  opacity: 0.86;
+}
+
+.inbox-action-btn.is-danger {
+  background: transparent;
+  color: var(--text-muted);
+}
+
+html.dark .inbox-action-btn.is-danger {
+  background: transparent;
+  color: var(--text-muted);
+}
+
+.inbox-action-btn.is-danger:hover:not(:disabled) {
+  background: var(--red-soft);
+  color: var(--red-fg);
+}
+
+.inbox-action-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
 .inbox-dismiss-btn {
@@ -390,5 +563,14 @@ html.dark .inbox-row-dot.is-type-pending_question {
   }
   .inbox-header-left {
     gap: 10px;
+  }
+  .inbox-row.is-type-pending_approval {
+    flex-wrap: wrap;
+  }
+  .inbox-row-aside.is-approval {
+    width: 100%;
+    margin-left: 17px;
+    padding-top: 6px;
+    justify-content: space-between;
   }
 }

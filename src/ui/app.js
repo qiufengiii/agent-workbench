@@ -3811,8 +3811,30 @@ function postNativeDesktopMessage(payload) {
   return false;
 }
 
+function resolveInboxBadgeCount(source) {
+  if (source && typeof source === "object") {
+    const rawBadge = source.badgeCount;
+    if (rawBadge !== undefined && rawBadge !== null && rawBadge !== "" && Number.isFinite(Number(rawBadge))) {
+      return Math.max(0, Math.floor(Number(rawBadge)));
+    }
+    const rawTotal = source.total;
+    if (rawTotal !== undefined && rawTotal !== null && rawTotal !== "" && Number.isFinite(Number(rawTotal))) {
+      return Math.max(0, Math.floor(Number(rawTotal)));
+    }
+    if (Array.isArray(source.items)) {
+      return source.items.length;
+    }
+  }
+  const panelCount =
+    window.WorkbenchInboxPanel?.getBadgeCount?.() ?? window.WorkbenchInboxPanel?.getTotalCount?.();
+  if (panelCount !== undefined && panelCount !== null && panelCount !== "" && Number.isFinite(Number(panelCount))) {
+    return Math.max(0, Math.floor(Number(panelCount)));
+  }
+  return null;
+}
+
 function syncSidebarInboxBadge(count) {
-  const n = Math.max(0, Number(count) || 0);
+  const n = Math.max(0, Math.floor(Number(count) || 0));
   state.inboxCount = n;
   const badge = document.getElementById("sidebarInboxBadge");
   if (badge) {
@@ -3820,6 +3842,70 @@ function syncSidebarInboxBadge(count) {
     badge.classList.toggle("hidden", n <= 0);
   }
   postNativeDesktopMessage({ type: "setBadgeCount", count: n });
+}
+
+const INBOX_AUTO_DECAY_TYPES = new Set(["member_error", "batch_done"]);
+const INBOX_SEEN_DEBOUNCE_MS = 180;
+const INBOX_SEEN_DEDUPE_MS = 1500;
+const _inboxSeenLastSentAt = new Map();
+let _inboxSeenTimer = null;
+let _inboxSeenPendingChatId = "";
+
+function hasInboxAutoDecayItemForChat(chatId) {
+  const cid = String(chatId || "").trim();
+  if (!cid) return false;
+  const snap = window.WorkbenchInboxPanel?.getSnapshot?.();
+  const items = Array.isArray(snap?.items) ? snap.items : [];
+  return items.some(
+    (item) => item && String(item.chatId || "") === cid && INBOX_AUTO_DECAY_TYPES.has(String(item.type || "")),
+  );
+}
+
+function scheduleInboxChatSeen(chatId) {
+  const cid = String(chatId || "").trim();
+  if (!cid) return;
+  const shouldNotify = Number(state.inboxCount || 0) > 0 || hasInboxAutoDecayItemForChat(cid);
+  if (!shouldNotify) return;
+
+  const now = Date.now();
+  if (now - (_inboxSeenLastSentAt.get(cid) || 0) < INBOX_SEEN_DEDUPE_MS) return;
+
+  _inboxSeenPendingChatId = cid;
+  if (_inboxSeenTimer) {
+    clearTimeout(_inboxSeenTimer);
+  }
+  _inboxSeenTimer = setTimeout(() => {
+    _inboxSeenTimer = null;
+    const targetId = _inboxSeenPendingChatId;
+    _inboxSeenPendingChatId = "";
+    if (!targetId) return;
+    const isViewing =
+      (state.activeView?.kind === "chat" && state.activeView.id === targetId) ||
+      (state.splitView && state.secondaryView?.kind === "chat" && state.secondaryView.id === targetId);
+    if (!isViewing) return;
+    const ts = Date.now();
+    if (ts - (_inboxSeenLastSentAt.get(targetId) || 0) < INBOX_SEEN_DEDUPE_MS) return;
+    _inboxSeenLastSentAt.set(targetId, ts);
+    if (_inboxSeenLastSentAt.size > 100) {
+      const oldest = _inboxSeenLastSentAt.keys().next().value;
+      if (oldest) _inboxSeenLastSentAt.delete(oldest);
+    }
+    api("/api/inbox/seen", {
+      method: "POST",
+      body: JSON.stringify({ chatId: targetId }),
+    })
+      .then((res) => {
+        const snap = res?.snapshot || res;
+        if (snap && (Array.isArray(snap.items) || snap.badgeCount !== undefined)) {
+          if (Array.isArray(snap.items)) {
+            window.WorkbenchInboxPanel?.handleEvent?.({ type: "inbox_snapshot", snapshot: snap });
+          }
+          const nextBadge = resolveInboxBadgeCount(snap);
+          if (nextBadge !== null) syncSidebarInboxBadge(nextBadge);
+        }
+      })
+      .catch(() => {});
+  }, INBOX_SEEN_DEBOUNCE_MS);
 }
 
 function syncSidebarAutomationsPill(activeCount) {
@@ -3836,7 +3922,7 @@ function syncSidebarAutomationsPill(activeCount) {
 function notifyNativeDesktopForInboxItems(items = []) {
   if (!Array.isArray(items) || !items.length) return;
   for (const item of items) {
-    if (!item?.id) continue;
+    if (!item?.id || item.dismissed) continue;
     const isCritical =
       item.priority === "critical" ||
       item.type === "pending_approval" ||
@@ -4158,6 +4244,7 @@ function navigateTo(view, { force = false } = {}) {
     if (c?._summary && typeof ensureChatHydrated === "function") {
       void ensureChatHydrated(c.id);
     }
+    scheduleInboxChatSeen(view.id);
   }
   renderSidebar();
   renderWorkspace({ force });
@@ -4216,6 +4303,7 @@ function openInSplitView(view) {
     if (c?._summary && typeof ensureChatHydrated === "function") {
       void ensureChatHydrated(c.id);
     }
+    scheduleInboxChatSeen(view.id);
   }
   renderSidebar();
   renderWorkspace({ force: true });
@@ -4227,6 +4315,10 @@ function renderStatus() {
   const s = state.status;
   if (!s) return;
   window.WorkbenchMemoryPanel?.onStatusUpdate?.(s);
+  if (s.inbox && typeof s.inbox === "object") {
+    const inboxBadge = resolveInboxBadgeCount(s.inbox);
+    if (inboxBadge !== null) syncSidebarInboxBadge(inboxBadge);
+  }
   syncPluginUiStatus(s);
 
   const dot = document.getElementById("globalStatusDot");
@@ -18182,14 +18274,16 @@ function fillConfigForm(cfg) {
   setChecked("cfgMemoryEnabled", mem.enabled ?? true);
   setChecked("cfgMemoryAutoArchive", mem.autoDistillOnArchive ?? true);
   setChecked("cfgMemoryAutoMrMerged", mem.autoDistillOnMrMerged ?? true);
-  setChecked("cfgMemoryAutoBatchDone", mem.autoDistillOnBatchDone ?? true);
+  setChecked("cfgMemoryAutoBatchDone", mem.autoDistillOnBatchDone ?? false);
   setChecked("cfgMemoryInjectAutoReply", mem.injectIntoAutoReply ?? false);
   setVal("cfgMemoryActivationMode", mem.activationMode || "auto_high_confidence");
   setVal("cfgMemoryDistillModel", mem.distillModel ?? "gemini-2.5-flash");
   setVal("cfgMemoryIdleMinutes", mem.autoDistillOnIdleMinutes ?? 0);
-  setVal("cfgMemoryMaxInjected", mem.maxInjectedMemories ?? 5);
-  setVal("cfgMemoryMaxChars", mem.maxInjectedChars ?? 2400);
-  setVal("cfgMemoryMinDelta", mem.minDeltaMessages ?? 6);
+  setVal("cfgMemoryMaxInjected", mem.maxInjectedMemories ?? 4);
+  setVal("cfgMemoryMaxWorkflowIndex", mem.maxInjectedWorkflowIndex ?? 3);
+  setVal("cfgMemoryMaxChars", mem.maxInjectedChars ?? 1800);
+  setVal("cfgMemoryMinDelta", mem.minDeltaMessages ?? 8);
+  setVal("cfgMemoryMinRelevanceScore", mem.minRelevanceScore ?? 0.55);
 
   syncPluginUiConfig(cfg);
   document.getElementById("cfgRawJson").value = JSON.stringify(cfg, null, 2);
@@ -18300,6 +18394,11 @@ function readConfigFromForm() {
     const n = Number(raw);
     return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.round(n))) : fallback;
   };
+  const clampFloat = (raw, fallback, min, max) => {
+    if (raw === "" || raw === null || raw === undefined || String(raw).trim() === "") return fallback;
+    const n = Number(raw);
+    return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.round(n * 100) / 100)) : fallback;
+  };
   base.collab = {
     ...(base.collab || {}),
     moderatorModel: document.getElementById("cfgMasterModel").value.trim(),
@@ -18319,14 +18418,16 @@ function readConfigFromForm() {
     enabled: document.getElementById("cfgMemoryEnabled")?.checked ?? true,
     autoDistillOnArchive: document.getElementById("cfgMemoryAutoArchive")?.checked ?? true,
     autoDistillOnMrMerged: document.getElementById("cfgMemoryAutoMrMerged")?.checked ?? true,
-    autoDistillOnBatchDone: document.getElementById("cfgMemoryAutoBatchDone")?.checked ?? true,
+    autoDistillOnBatchDone: document.getElementById("cfgMemoryAutoBatchDone")?.checked ?? false,
     injectIntoAutoReply: document.getElementById("cfgMemoryInjectAutoReply")?.checked ?? false,
     activationMode: document.getElementById("cfgMemoryActivationMode")?.value || "auto_high_confidence",
     distillModel: document.getElementById("cfgMemoryDistillModel")?.value?.trim() || "gemini-2.5-flash",
     autoDistillOnIdleMinutes: clampInt(document.getElementById("cfgMemoryIdleMinutes")?.value, 0, 0, 1440),
-    maxInjectedMemories: clampInt(document.getElementById("cfgMemoryMaxInjected")?.value, 5, 1, 15),
-    maxInjectedChars: clampInt(document.getElementById("cfgMemoryMaxChars")?.value, 2400, 400, 12000),
-    minDeltaMessages: clampInt(document.getElementById("cfgMemoryMinDelta")?.value, 6, 2, 50),
+    maxInjectedMemories: clampInt(document.getElementById("cfgMemoryMaxInjected")?.value, 4, 1, 15),
+    maxInjectedWorkflowIndex: clampInt(document.getElementById("cfgMemoryMaxWorkflowIndex")?.value, 3, 0, 20),
+    maxInjectedChars: clampInt(document.getElementById("cfgMemoryMaxChars")?.value, 1800, 400, 12000),
+    minDeltaMessages: clampInt(document.getElementById("cfgMemoryMinDelta")?.value, 8, 2, 50),
+    minRelevanceScore: clampFloat(document.getElementById("cfgMemoryMinRelevanceScore")?.value, 0.55, 0, 3),
   };
 
   // Preserve local CLI providers config slice verbatim (managed via /api/providers/* actions)
@@ -20080,18 +20181,22 @@ function connectSse() {
       const data = JSON.parse(ev.data);
       window.WorkbenchInboxPanel?.handleEvent?.({ type, ...data });
       const snap = data?.snapshot || data?.payload || data;
-      if (snap && Array.isArray(snap.items)) {
-        const total = Number.isFinite(Number(snap.total)) ? Number(snap.total) : snap.items.length;
-        syncSidebarInboxBadge(total);
-        notifyNativeDesktopForInboxItems(snap.items);
-      } else if (typeof window.WorkbenchInboxPanel?.getTotalCount === "function") {
-        syncSidebarInboxBadge(window.WorkbenchInboxPanel.getTotalCount());
+      if (snap && (Array.isArray(snap.items) || snap.badgeCount !== undefined || snap.total !== undefined)) {
+        const badgeCount = resolveInboxBadgeCount(snap);
+        if (badgeCount !== null) syncSidebarInboxBadge(badgeCount);
+        if (Array.isArray(snap.items)) notifyNativeDesktopForInboxItems(snap.items);
+      } else {
+        const panelBadge = resolveInboxBadgeCount(null);
+        if (panelBadge !== null) syncSidebarInboxBadge(panelBadge);
       }
     } catch {}
   };
   es.addEventListener("inbox_updated", forwardInboxEvent("inbox_updated"));
   es.addEventListener("inbox_snapshot", forwardInboxEvent("inbox_snapshot"));
   es.addEventListener("inbox_item_dismissed", forwardInboxEvent("inbox_item_dismissed"));
+  es.addEventListener("inbox_item_undismissed", forwardInboxEvent("inbox_item_undismissed"));
+  es.addEventListener("inbox_batch_dismissed", forwardInboxEvent("inbox_batch_dismissed"));
+  es.addEventListener("inbox_chat_seen", forwardInboxEvent("inbox_chat_seen"));
 
   // Permission approval gateway events
   const handlePermissionSse = (type) => (ev) => {
@@ -21718,8 +21823,9 @@ if (window.WorkbenchInboxPanel) {
     onOpenChat: (chatId) => {
       void navigateToReferencedChat(chatId);
     },
-    onCountChange: (total, snap) => {
-      syncSidebarInboxBadge(total);
+    onCountChange: (count, snap) => {
+      const badgeCount = resolveInboxBadgeCount(snap) ?? count;
+      syncSidebarInboxBadge(badgeCount);
       if (snap?.items) notifyNativeDesktopForInboxItems(snap.items);
     },
   });

@@ -5,7 +5,12 @@ import os from "node:os";
 import path from "node:path";
 
 import { MemoryStore } from "../src/memory-store.mjs";
-import { MemoryDistiller, extractChatDeltaForDistill } from "../src/memory-distiller.mjs";
+import {
+  MEMORY_DISTILL_JSON_SCHEMA,
+  MemoryDistiller,
+  buildDistillPrompt,
+  extractChatDeltaForDistill,
+} from "../src/memory-distiller.mjs";
 import { CollabChatManager } from "../src/collab-chat-manager.mjs";
 import { createAdminServer } from "../src/admin-server.mjs";
 
@@ -70,13 +75,16 @@ test("MemoryDistiller applies create/update/supersede operations, respects confi
     },
     runDistillLlm: async (prompt) => {
       llmCalls++;
-      assert.ok(prompt.includes(existing.id));
+      // Prompt lists full compact catalog using short #N references instead of raw long IDs
+      assert.ok(prompt.includes("#1"));
+      assert.ok(prompt.includes(existing.title));
       return {
         summaryNote: "提炼了 1 条高置信更新、1 条中置信候选、1 条低置信忽略",
         operations: [
           {
             action: "update",
-            targetId: existing.id,
+            targetRef: "#1",
+            reusabilityCheck: "后续任何在 example-server worktree 跑单测的对话都会遇到预装时序问题",
             kind: "pitfall",
             scope: "repo",
             repoKey: "example-server",
@@ -91,6 +99,7 @@ test("MemoryDistiller applies create/update/supersede operations, respects confi
           },
           {
             action: "create",
+            reusabilityCheck: "任意 detached worktree 推送远端分支都需使用 HEAD:<sourceBranch>",
             kind: "workflow",
             scope: "global",
             roles: ["dev"],
@@ -372,6 +381,255 @@ test("AdminServer exposes full /api/memories CRUD, manual chat distillation, and
     assert.equal(delRes.ok, true);
   } finally {
     await admin.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("extractChatDeltaForDistill does not let resources bypass minDeltaMessages and filters low-info short replies", async () => {
+  const dir = makeTempDir();
+  try {
+    const store = new MemoryStore({ rootDir: dir, storageDir: "state/memories" });
+    let llmCalls = 0;
+    const distiller = new MemoryDistiller({
+      memoryStore: store,
+      config: { enabled: true, minDeltaMessages: 8 },
+      runDistillLlm: async () => {
+        llmCalls++;
+        return { summaryNote: "", operations: [] };
+      },
+    });
+
+    const now = Date.now();
+    const chatWithResourcesAndFiller = {
+      id: "chat_res_leak",
+      title: "排查小改动",
+      timeline: [
+        { id: "m1", ts: now - 8000, kind: "owner", sender: { role: "owner", label: "我" }, text: "帮我看一下接口超时原因" },
+        { id: "m2", ts: now - 7000, kind: "member", sender: { role: "dev", label: "研发" }, text: "查到了，是上游网关默认 5s 超时" },
+        { id: "m3", ts: now - 6000, kind: "owner", sender: { role: "owner", label: "我" }, text: "收到" },
+        { id: "m4", ts: now - 5000, kind: "owner", sender: { role: "owner", label: "我" }, text: "好的" },
+        { id: "m5", ts: now - 4000, kind: "owner", sender: { role: "owner", label: "我" }, text: "OK" },
+        { id: "m6", ts: now - 3000, kind: "owner", sender: { role: "owner", label: "我" }, text: "继续" },
+        { id: "m7", ts: now - 2000, kind: "owner", sender: { role: "owner", label: "我" }, text: "谢谢！" },
+        { id: "m8", ts: now - 1000, kind: "owner", sender: { role: "owner", label: "我" }, text: "确认" },
+      ],
+      resources: [
+        { id: "r1", kind: "doc", title: "分析报告", summary: "超时分析", status: "info" },
+        { id: "r2", kind: "test", title: "回归测试", summary: "通过", status: "passed" },
+      ],
+    };
+
+    const delta = extractChatDeltaForDistill(chatWithResourcesAndFiller);
+    // resources.length > 0 must NOT set hasMilestoneSignal = true
+    assert.equal(delta.hasMilestoneSignal, false);
+    // 6 low-info acks filtered out -> only 2 substantive messages counted
+    assert.equal(delta.meaningfulCount, 2);
+
+    const out = await distiller.distillChat(chatWithResourcesAndFiller, { reason: "idle_sweep" });
+    assert.equal(out.skipped, true);
+    assert.ok(out.reason.startsWith("below_min_delta"));
+    assert.equal(llmCalls, 0);
+
+    // Very short 2-message explicit preference chat still retains count=2 for manual distill
+    const shortChat = {
+      id: "chat_short_manual",
+      title: "偏好交代",
+      timeline: [
+        { id: "s1", ts: now - 2000, kind: "owner", sender: { role: "owner", label: "我" }, text: "以后所有列表一律采用极简单色桌面风" },
+        { id: "s2", ts: now - 1000, kind: "member", sender: { role: "dev", label: "研发" }, text: "好的" },
+      ],
+      resources: [],
+    };
+    const shortDelta = extractChatDeltaForDistill(shortChat);
+    assert.equal(shortDelta.meaningfulCount, 2);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("MemoryDistiller skips [定时任务] chats without owner messages and advances watermark", async () => {
+  const dir = makeTempDir();
+  try {
+    const store = new MemoryStore({ rootDir: dir, storageDir: "state/memories" });
+    let llmCalls = 0;
+    const distiller = new MemoryDistiller({
+      memoryStore: store,
+      config: { enabled: true, minDeltaMessages: 4 },
+      runDistillLlm: async () => {
+        llmCalls++;
+        return { summaryNote: "manual ok", operations: [] };
+      },
+    });
+
+    const now = Date.now();
+    const autoChat = {
+      id: "chat_cron_1",
+      title: "[定时任务] 每日依赖安全巡检",
+      timeline: Array.from({ length: 10 }, (_, idx) => ({
+        id: `c_${idx + 1}`,
+        ts: now - (10 - idx) * 1000,
+        kind: "member",
+        sender: { role: "dev", label: "巡检员" },
+        text: `第 ${idx + 1} 步：扫描依赖树并输出巡检摘要，未发现高危漏洞`,
+      })),
+      resources: [],
+    };
+
+    const autoOut = await distiller.distillChat(autoChat, { reason: "archive" });
+    assert.equal(autoOut.ok, true);
+    assert.equal(autoOut.skipped, true);
+    assert.equal(autoOut.reason, "automated_task_without_owner");
+    assert.equal(llmCalls, 0);
+    // Watermark advanced to tail message
+    assert.equal(store.getWatermark(autoChat.id)?.lastDistilledMsgId, "c_10");
+
+    // Manual trigger still allowed with force: true
+    const manualOut = await distiller.distillChat(autoChat, { reason: "manual", force: true });
+    assert.equal(manualOut.ok, true);
+    assert.equal(manualOut.skipped, false);
+    assert.equal(llmCalls, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("MemoryDistiller enforces MAX_OPERATIONS_PER_PASS=2, update patch safety, tag preservation, and create lexical dedupe", async () => {
+  const dir = makeTempDir();
+  try {
+    const store = new MemoryStore({ rootDir: dir, storageDir: "state/memories" });
+
+    // Seed 12 memories (mix of active/pending, global/repo) so full catalog (>8!) is verified
+    const { memory: existing } = store.createMemory({
+      kind: "preference",
+      scope: "global",
+      title: "UI 严禁 AI 模板风，须极简克制单色桌面风",
+      summary: "禁止彩色粗竖条、厚边框大卡片与花哨药丸徽章",
+      trigger: "新增或重构任意 UI 面板、列表、卡片时",
+      content:
+        "1. 严禁左侧彩色粗竖条与彩色外框\n2. 严禁厚边框大卡片和刺眼纯白大按钮\n3. 采用无边框表面色阶与紧凑 Flat List，浅深双主题实屏核对",
+      tags: ["ui", "monochrome", "design"],
+      pinned: true,
+      confidence: 0.96,
+    });
+    for (let i = 0; i < 10; i++) {
+      store.createMemory({
+        kind: "pitfall",
+        scope: "repo",
+        repoKey: "example-server",
+        title: `仓库常规避坑条目 ${i + 1}`,
+        summary: `说明第 ${i + 1} 个完全不同的模块边界与启动顺序`,
+        content: `独立正文内容编号 ${i + 1}，覆盖具体服务模块 ${i + 1}`,
+        status: i % 2 === 0 ? "active" : "pending",
+        confidence: 0.85,
+      });
+    }
+
+    let capturedPrompt = "";
+    const distiller = new MemoryDistiller({
+      memoryStore: store,
+      config: { enabled: true, minDeltaMessages: 4, autoApproveConfidence: 0.85 },
+      runDistillLlm: async (prompt) => {
+        capturedPrompt = prompt;
+        return {
+          summaryNote: "测试双保险与去重",
+          operations: [
+            // 1. Destructive incremental patch + empty tags -> must merge safely & preserve tags!
+            {
+              action: "update",
+              targetRef: "#1",
+              kind: "preference",
+              scope: "global",
+              title: "补充：深色模式语义色",
+              summary: "补充：深色模式错误态保留红底",
+              content: "补充：深色模式中性灰规则不得覆盖错误态红底",
+              tags: [],
+              confidence: 0.94,
+              reason: "增量补充测试",
+            },
+            // 2. Duplicate create (near-identical to existing #1) -> must be blocked by lexical dedupe!
+            {
+              action: "create",
+              kind: "preference",
+              scope: "global",
+              title: "UI 严禁 AI 模板风，坚持极简克制单色桌面风",
+              summary: "禁止彩色粗竖条、厚边框大卡片与花哨药丸徽章",
+              content: "不要使用左侧彩色竖条和厚边框卡片",
+              tags: ["ui"],
+              confidence: 0.95,
+              reason: "重复条目应被代码层拦截",
+            },
+            // 3. Valid distinct create (2nd applied op -> hits MAX_OPERATIONS_PER_PASS=2)
+            {
+              action: "create",
+              kind: "workflow",
+              scope: "repo",
+              repoKey: "example-server",
+              title: "PostgreSQL 连接池泄漏定位与压测复现流程",
+              summary: "开启慢查询与 pg_stat_activity 采样定位未释放事务",
+              trigger: "服务出现数据库连接耗尽告警时",
+              content: "1. 查询 pg_stat_activity 找 idle in transaction\n2. 核对连接归还路径与超时配置",
+              tags: ["postgres", "pool"],
+              confidence: 0.92,
+              reason: "高价值可复用排障流程",
+            },
+            // 4. 3rd valid op -> must be skipped by MAX_OPERATIONS_PER_PASS=2 cap!
+            {
+              action: "create",
+              kind: "pitfall",
+              scope: "global",
+              title: "Redis 集群热点 Key 击穿与本地缓存防雪崩约定",
+              summary: "为热点配置增加随机抖动 TTL 与单飞回源锁",
+              trigger: "配置高并发热点缓存时",
+              content: "统一使用 singleflight 合并回源并在 TTL 上叠加 10%~20% 随机抖动",
+              tags: ["redis", "cache"],
+              confidence: 0.93,
+              reason: "超出单轮上限 2 条应被截断",
+            },
+          ],
+        };
+      },
+    });
+
+    const chat = {
+      id: "chat_guards",
+      title: "UI 规范与数据库排查",
+      defaultCwd: "/workspace/example-server",
+      timeline: makeSampleTimeline(),
+      members: [{ id: "m_dev", role: "dev", label: "研发" }],
+      resources: [],
+    };
+
+    const out = await distiller.distillChat(chat, { reason: "manual" });
+    assert.equal(out.ok, true);
+    // Full catalog exposed > 8 items (#1 through #11)
+    assert.ok(capturedPrompt.includes("#11"));
+    assert.ok(capturedPrompt.includes("reusabilityCheck"));
+    assert.ok(capturedPrompt.includes("严禁输出「补充："));
+
+    // Only 2 operations applied total (1 update + 1 distinct create); duplicate create & 3rd op skipped
+    assert.equal(out.updated.length, 1);
+    assert.equal(out.created.length, 1);
+    assert.equal(out.skippedOps, 2);
+    assert.equal(out.created[0].title, "PostgreSQL 连接池泄漏定位与压测复现流程");
+
+    // Verify update guard preserved existing content, title, and tags while appending supplement
+    const afterExisting = store.getMemory(existing.id);
+    assert.equal(afterExisting.title, "UI 严禁 AI 模板风，须极简克制单色桌面风");
+    assert.ok(afterExisting.content.includes("严禁左侧彩色粗竖条"));
+    assert.ok(afterExisting.content.includes("深色模式中性灰规则不得覆盖错误态红底"));
+    assert.deepEqual(afterExisting.tags, ["ui", "monochrome", "design"]);
+
+    // Verify JSON schema reflects maxItems=2, targetRef, and reusabilityCheck
+    const schemaObj = JSON.parse(MEMORY_DISTILL_JSON_SCHEMA);
+    assert.equal(schemaObj.properties.operations.maxItems, 2);
+    assert.ok(schemaObj.properties.operations.items.properties.targetRef);
+    assert.ok(schemaObj.properties.operations.items.properties.reusabilityCheck);
+
+    // Verify buildDistillPrompt includes anti-noise rules & scope accuracy rule
+    const promptPreview = buildDistillPrompt({ chat, repoKey: "example-server", deltaText: "测试正文", existingMemories: [] });
+    assert.ok(promptPreview.includes("4 条硬拒绝红线"));
+    assert.ok(promptPreview.includes("勿盲从对话创建目录"));
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

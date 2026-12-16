@@ -19,6 +19,13 @@ import { searchConversations } from "./conversation-search.mjs";
 import { MemoryStore, normalizeMemoryConfig } from "./memory-store.mjs";
 import { MemoryDistiller } from "./memory-distiller.mjs";
 import { exportMemoryToAntigravity } from "./memory-exporter.mjs";
+import {
+  analyzeMemoryHygiene,
+  applyMemoryHygieneProposals,
+  getLatestActiveBackup,
+  listMemoryBackups,
+  rollbackMemoryBackup,
+} from "./memory-hygiene.mjs";
 import { WorkspaceStore, normalizeWorkspaceFolders } from "./workspace-store.mjs";
 import { TerminalManager } from "./terminal-manager.mjs";
 import {
@@ -2627,9 +2634,11 @@ export function createAdminServer(options = {}) {
   const inboxAggregator =
     options.inboxAggregator ||
     new InboxAggregator({
+      storagePath: path.join(stateDirPath, "inbox-state.json"),
       getChats: () => collabChats.listChats({ includeArchived: false, includeTimeline: false }),
       getPendingApprovals: () => (typeof permissionGuard.listAllPending === "function" ? permissionGuard.listAllPending() : []),
       getRecentAutomationRuns: () => (typeof automationStore.listRuns === "function" ? automationStore.listRuns("", { limit: 50 }) : []),
+      logger,
     });
 
   const emitInboxNow = () => {
@@ -3127,10 +3136,10 @@ export function createAdminServer(options = {}) {
   };
 
   const getCombinedStatus = (customBridgeStatus = null) => {
-    let inboxSummary = { total: 0 };
+    let inboxSummary = { total: 0, badgeCount: 0, counts: {} };
     try {
       const snap = inboxAggregator.buildSnapshot();
-      inboxSummary = { total: snap.total, counts: snap.counts };
+      inboxSummary = { total: snap.total, badgeCount: snap.badgeCount, counts: snap.counts };
     } catch {
       // Non-fatal
     }
@@ -3153,6 +3162,7 @@ export function createAdminServer(options = {}) {
         enabled: normalizeMemoryConfig(rawConfig.memory || {}).enabled,
         stats: memoryStore.getStats(),
         distiller: memoryDistiller.getStatus(),
+        latestBackup: getLatestActiveBackup(memoryStore),
       },
       runtime: getRuntimeInfo(),
     };
@@ -3737,11 +3747,16 @@ export function createAdminServer(options = {}) {
     scheduleStatusBroadcast();
   });
 
+  let memoryEventSeq = 0;
   memoryStore.onEvent((ev) => {
+    memoryEventSeq++;
     broadcastSse("memory_updated", {
       action: ev.action,
       memory: ev.memory || null,
       memoryId: ev.memoryId || ev.memory?.id || "",
+      ...(Array.isArray(ev.updatedIds) ? { updatedIds: ev.updatedIds } : {}),
+      ...(Array.isArray(ev.deletedIds) ? { deletedIds: ev.deletedIds } : {}),
+      ...(ev.restoredCount !== undefined ? { restoredCount: ev.restoredCount } : {}),
       stats: memoryStore.getStats(),
     });
     scheduleStatusBroadcast();
@@ -4408,6 +4423,34 @@ export function createAdminServer(options = {}) {
       return sendJson(res, 200, { ok: true, clearedCount, ...snapshot });
     }
 
+    if (method === "POST" && pathname === "/api/inbox/dismiss-batch") {
+      const body = await readJsonBody(req);
+      if (!Array.isArray(body?.itemIds)) {
+        return sendJson(res, 400, { ok: false, error: "itemIds 必须为数组" });
+      }
+      const rawSnooze = body?.snoozeMs !== undefined ? Number(body.snoozeMs) : 0;
+      const snoozeMs = Number.isFinite(rawSnooze) && rawSnooze > 0 ? rawSnooze : 0;
+      const { dismissedIds, dismissedCount } = inboxAggregator.dismissMany(body.itemIds, { snoozeMs });
+      const snapshot = inboxAggregator.buildSnapshot();
+      emitInboxNow();
+      scheduleStatusBroadcast();
+      return sendJson(res, 200, { ok: true, dismissedIds, dismissedCount, ...snapshot });
+    }
+
+    if (method === "POST" && pathname === "/api/inbox/seen") {
+      const body = await readJsonBody(req);
+      const chatId = String(body?.chatId || "").trim();
+      if (!chatId) {
+        return sendJson(res, 400, { ok: false, error: "chatId 不能为空" });
+      }
+      const ts = body?.ts !== undefined && body?.ts !== null ? body.ts : undefined;
+      const seenAt = inboxAggregator.markChatSeen(chatId, ts);
+      const snapshot = inboxAggregator.buildSnapshot();
+      emitInboxNow();
+      scheduleStatusBroadcast();
+      return sendJson(res, 200, { ok: true, chatId, seenAt, ...snapshot });
+    }
+
     const inboxDismissMatch = pathname.match(/^\/api\/inbox\/([^/]+)\/dismiss$/);
     if (method === "POST" && inboxDismissMatch) {
       let itemId = "";
@@ -4419,11 +4462,32 @@ export function createAdminServer(options = {}) {
       if (!itemId) {
         return sendJson(res, 400, { ok: false, error: "itemId 不能为空" });
       }
-      const dismissed = inboxAggregator.dismiss(itemId);
+      const body = await readJsonBody(req);
+      const rawSnooze = body?.snoozeMs !== undefined ? Number(body.snoozeMs) : 0;
+      const snoozeMs = Number.isFinite(rawSnooze) && rawSnooze > 0 ? rawSnooze : 0;
+      const dismissed = inboxAggregator.dismiss(itemId, { snoozeMs });
       const snapshot = inboxAggregator.buildSnapshot();
       emitInboxNow();
       scheduleStatusBroadcast();
       return sendJson(res, 200, { ok: true, itemId, dismissed, ...snapshot });
+    }
+
+    const inboxUndismissMatch = pathname.match(/^\/api\/inbox\/([^/]+)\/undismiss$/);
+    if (method === "POST" && inboxUndismissMatch) {
+      let itemId = "";
+      try {
+        itemId = decodeURIComponent(inboxUndismissMatch[1]).trim();
+      } catch {
+        return sendJson(res, 400, { ok: false, error: "Invalid inbox itemId encoding" });
+      }
+      if (!itemId) {
+        return sendJson(res, 400, { ok: false, error: "itemId 不能为空" });
+      }
+      const undismissed = inboxAggregator.undismiss(itemId);
+      const snapshot = inboxAggregator.buildSnapshot();
+      emitInboxNow();
+      scheduleStatusBroadcast();
+      return sendJson(res, 200, { ok: true, itemId, undismissed, ...snapshot });
     }
 
     // Generic Scheduled Tasks & Automation Engine endpoints
@@ -5430,6 +5494,8 @@ export function createAdminServer(options = {}) {
         rememberRule: body?.rememberRule ?? null,
         decidedBy: String(body?.decidedBy || "user"),
       });
+      emitInboxNow();
+      scheduleStatusBroadcast();
       return sendJson(res, 200, {
         ok: true,
         result,
@@ -6665,6 +6731,7 @@ export function createAdminServer(options = {}) {
         stats: memoryStore.getStats(),
         distiller: memoryDistiller.getStatus(),
         config: normalizeMemoryConfig(rawConfig.memory || {}),
+        latestBackup: getLatestActiveBackup(memoryStore),
       });
     }
 
@@ -6679,6 +6746,119 @@ export function createAdminServer(options = {}) {
         memory: created.memory,
         redactedCount: created.redactedCount,
         stats: memoryStore.getStats(),
+      });
+    }
+
+    if (method === "POST" && pathname === "/api/memories/batch") {
+      const body = await readJsonBody(req);
+      const ids = body?.ids;
+      const action = String(body?.action || "").trim().toLowerCase();
+      if (!Array.isArray(ids)) {
+        return sendJson(res, 400, { ok: false, error: "ids 必须为数组" });
+      }
+      if (!["approve", "archive", "delete"].includes(action)) {
+        return sendJson(res, 400, { ok: false, error: "action 必须为 approve | archive | delete" });
+      }
+      const seqBefore = memoryEventSeq;
+      const result = memoryStore.batchUpdateMemories({ ids, action });
+      const stats = memoryStore.getStats();
+      const count = (result.updatedIds?.length || 0) + (result.deletedIds?.length || 0);
+      if (memoryEventSeq === seqBefore) {
+        broadcastSse("memory_updated", {
+          action: `batch_${action}`,
+          updatedIds: result.updatedIds || [],
+          deletedIds: result.deletedIds || [],
+          stats,
+        });
+        scheduleStatusBroadcast();
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        ...result,
+        count,
+        stats,
+      });
+    }
+
+    if (method === "POST" && pathname === "/api/memories/hygiene/analyze") {
+      const body = await readJsonBody(req);
+      const memCfg = normalizeMemoryConfig(rawConfig.memory || {});
+      const report = await analyzeMemoryHygiene(memoryStore, {
+        useLlm: Boolean(body?.useLlm),
+        runLlm: options.runHygieneLlm || null,
+        agyBin: rawConfig.agent?.agyBin || "agy",
+        distillModel: memCfg.distillModel,
+        repoMap: rawConfig.mrReview?.repoMap || {},
+      });
+      return sendJson(res, 200, {
+        ...report,
+        ok: true,
+        latestBackup: report.latestBackup ?? getLatestActiveBackup(memoryStore),
+        stats: memoryStore.getStats(),
+      });
+    }
+
+    if (method === "POST" && pathname === "/api/memories/hygiene/apply") {
+      const body = await readJsonBody(req);
+      const proposals = body?.proposals;
+      if (!Array.isArray(proposals) || proposals.length === 0) {
+        return sendJson(res, 400, { ok: false, error: "proposals 必须为非空数组" });
+      }
+      const applied = applyMemoryHygieneProposals(memoryStore, proposals);
+      const stats = memoryStore.getStats();
+      const latestBackup = getLatestActiveBackup(memoryStore);
+      broadcastSse("memory_updated", {
+        action: "hygiene_applied",
+        appliedCount: applied.appliedCount,
+        backupId: applied.backupId,
+        latestBackup,
+        stats,
+      });
+      scheduleStatusBroadcast();
+      return sendJson(res, 200, {
+        ok: true,
+        ...applied,
+        latestBackup,
+        stats,
+      });
+    }
+
+    if (method === "GET" && pathname === "/api/memories/hygiene/backups") {
+      return sendJson(res, 200, {
+        ok: true,
+        backups: listMemoryBackups(memoryStore),
+      });
+    }
+
+    if (method === "POST" && pathname === "/api/memories/hygiene/rollback") {
+      const body = await readJsonBody(req);
+      const backupId = String(body?.backupId || "").trim();
+      if (!backupId) {
+        return sendJson(res, 400, { ok: false, error: "backupId 不能为空" });
+      }
+      let restored;
+      try {
+        restored = rollbackMemoryBackup(memoryStore, backupId);
+      } catch (err) {
+        const msg = String(err?.message || "回滚失败");
+        const statusCode = /not found/i.test(msg) ? 404 : 400;
+        return sendJson(res, statusCode, { ok: false, error: msg });
+      }
+      const stats = memoryStore.getStats();
+      const nextLatestBackup = restored.latestBackup ?? getLatestActiveBackup(memoryStore);
+      broadcastSse("memory_updated", {
+        action: "hygiene_rollback",
+        rolledBackBackupId: backupId,
+        latestBackup: nextLatestBackup,
+        restoredCount: restored.restoredCount,
+        stats,
+      });
+      scheduleStatusBroadcast();
+      return sendJson(res, 200, {
+        ok: true,
+        ...restored,
+        latestBackup: nextLatestBackup,
+        stats,
       });
     }
 

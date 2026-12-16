@@ -5,7 +5,13 @@ import os from "node:os";
 import path from "node:path";
 
 import { MemoryStore } from "../src/memory-store.mjs";
-import { extractHybridTokens, resolveChatRepoKey, retrieveMemories, scoreMemoryEntry } from "../src/memory-retriever.mjs";
+import {
+  computeLexicalRelevance,
+  extractHybridTokens,
+  resolveChatRepoKey,
+  retrieveMemories,
+  scoreMemoryEntry,
+} from "../src/memory-retriever.mjs";
 
 function makeTempDir(prefix = "workbench-memory-retriever-test-") {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -65,8 +71,19 @@ test("retrieveMemories isolates repo scopes, filters by role, respects pinned gu
     confidence: 0.95,
   });
 
-  // Extra global workflows (to test progressive disclosure workflowIndex when maxItems=2)
-  const { memory: extraWf } = store.createMemory({
+  // Extra relevant workflow (should appear in progressive disclosure workflowIndex when maxItems=2)
+  const { memory: relevantWf } = store.createMemory({
+    kind: "workflow",
+    scope: "global",
+    roles: ["all"],
+    title: "鉴权 token 并发刷新故障演练流程",
+    trigger: "排查鉴权 token 死锁与刷新超时时",
+    content: "1. 抓取鉴权锁耗时\n2. 回放并发刷新请求",
+    confidence: 0.85,
+  });
+
+  // Unrelated global workflow (MUST be filtered out of workflowIndex by relevance gate!)
+  const { memory: unrelatedWf } = store.createMemory({
     kind: "workflow",
     scope: "global",
     roles: ["all"],
@@ -104,11 +121,12 @@ test("retrieveMemories isolates repo scopes, filters by role, respects pinned gu
   assert.ok(!res.promptText.includes("QA 专属冒烟回归清单"));
   assert.ok(!res.promptText.includes("待审核的候选记忆"));
 
-  // Progressive disclosure puts extra workflow in workflowIndex
+  // Progressive disclosure includes relevant workflow and excludes unrelated global workflow
   assert.equal(res.workflowIndex.length, 1);
-  assert.equal(res.workflowIndex[0].id, extraWf.id);
+  assert.equal(res.workflowIndex[0].id, relevantWf.id);
   assert.ok(res.promptText.includes("更多可用工作流目录"));
-  assert.ok(res.promptText.includes(extraWf.id));
+  assert.ok(res.promptText.includes(relevantWf.id));
+  assert.ok(!res.promptText.includes(unrelatedWf.id));
 
   fs.rmSync(dir, { recursive: true, force: true });
 });
@@ -180,4 +198,156 @@ test("scoreMemoryEntry avoids cross-store same-length token cache collisions and
   const afterAlpha = scoreMemoryEntry(entryC, { queryTokens: qAlpha, role: "dev" });
   const afterOmega = scoreMemoryEntry(entryC, { queryTokens: qOmega, role: "dev" });
   assert.ok(afterOmega > afterAlpha + 1.0, `in-place tags[0] edit must invalidate cached tag tokens (${afterOmega} vs ${afterAlpha})`);
+});
+
+test("retrieveMemories enforces hard minRelevanceScore gate, stopword filtering, and pinned/high-conf preference guarantees", () => {
+  const dir = makeTempDir();
+  try {
+    const store = new MemoryStore({ rootDir: dir, storageDir: "state/memories" });
+
+    // Unrelated repo pitfalls that share only generic Chinese stopwords ("如何/优化/修改/代码/文件/测试")
+    const { memory: unrelated1 } = store.createMemory({
+      kind: "pitfall",
+      scope: "repo",
+      repoKey: "example-server",
+      title: "Kafka 消费者组重平衡超时排查",
+      summary: "如何优化和修改消费者心跳代码与配置文件测试",
+      trigger: "处理 Kafka 分区消费延迟问题时",
+      content: "调大 max.poll.interval.ms",
+      confidence: 0.95,
+    });
+    const { memory: unrelated2 } = store.createMemory({
+      kind: "repo_knowledge",
+      scope: "repo",
+      repoKey: "example-server",
+      title: "GraphQL Schema 自动生成命令",
+      summary: "修改当前代码文件后进行功能测试查看",
+      content: "执行 yarn codegen",
+      confidence: 0.92,
+    });
+
+    // Global high-confidence preference (>= 0.9) -> allowed to pass even with low lexical overlap
+    const { memory: globalPrefHigh } = store.createMemory({
+      kind: "preference",
+      scope: "global",
+      title: "汇报结论先行不写冗余废话",
+      summary: "保持回复简洁直接",
+      content: "所有交付报告先给结论和改动清单",
+      confidence: 0.92,
+    });
+
+    // Global low-confidence preference (< 0.9) -> subject to lexical gate
+    const { memory: globalPrefLow } = store.createMemory({
+      kind: "preference",
+      scope: "global",
+      title: "草稿阶段的图标风格设想",
+      summary: "待验证的图标方案",
+      content: "使用线性图标",
+      confidence: 0.82,
+    });
+
+    // 3 pinned items -> only top 2 guaranteed when unrelated
+    const { memory: pin1 } = store.createMemory({
+      kind: "pitfall",
+      scope: "global",
+      title: "置顶底线规则一：严禁硬编码密钥",
+      summary: "所有凭证通过环境变量读取",
+      content: "禁止明文写入仓库",
+      pinned: true,
+      confidence: 0.98,
+    });
+    const { memory: pin2 } = store.createMemory({
+      kind: "pitfall",
+      scope: "global",
+      title: "置顶底线规则二：开发调试隔离端口",
+      summary: "开发期禁止抢占正式服务端口",
+      content: "使用独立端口和临时数据目录",
+      pinned: true,
+      confidence: 0.97,
+    });
+    const { memory: pin3 } = store.createMemory({
+      kind: "pitfall",
+      scope: "global",
+      title: "置顶规则三：冷门低优先级打印格式",
+      summary: "低优先级置顶项",
+      content: "打印时间戳使用 ISO8601",
+      pinned: true,
+      confidence: 0.65,
+    });
+
+    // Query about a completely different topic + heavy Chinese stopwords
+    const query = "如何优化和修改当前代码文件进行测试查看 WebSocket 心跳断连重连问题";
+    const toks = extractHybridTokens(query);
+    assert.ok(!toks.words.has("如何") && !toks.bigrams.has("如何"));
+    assert.ok(!toks.words.has("优化") && !toks.bigrams.has("优化"));
+    assert.ok(!toks.words.has("代码") && !toks.bigrams.has("代码"));
+    assert.ok(!toks.words.has("测试") && !toks.bigrams.has("测试"));
+    assert.ok(toks.words.has("websocket"));
+
+    // unrelated1 shares only a weak summary coincidence ("心跳") -> lexicalScore < 0.55;
+    // unrelated2 shares only stopwords ("修改/当前/代码/文件/进行/测试/查看") -> lexicalScore === 0.
+    const lex1 = computeLexicalRelevance(unrelated1, query);
+    assert.ok(lex1 < 0.55, `weak single-term summary coincidence must stay below 0.55 (got ${lex1})`);
+    assert.equal(computeLexicalRelevance(unrelated2, query), 0);
+
+    const res = retrieveMemories(store, {
+      query,
+      repoKey: "example-server",
+      role: "dev",
+      maxItems: 4,
+      minRelevanceScore: 0.55,
+    });
+
+    // Only pin1, pin2, and globalPrefHigh enter; unrelated1, unrelated2, globalPrefLow, pin3 are eliminated
+    // Notice we do NOT pad to maxItems=4!
+    assert.equal(res.selected.length, 3);
+    assert.deepEqual(res.injectedIds.sort(), [pin1.id, pin2.id, globalPrefHigh.id].sort());
+    assert.ok(!res.injectedIds.includes(unrelated1.id));
+    assert.ok(!res.injectedIds.includes(unrelated2.id));
+    assert.ok(!res.injectedIds.includes(globalPrefLow.id));
+    assert.ok(!res.injectedIds.includes(pin3.id));
+
+    // Empty query bypasses lexical gate and returns top-K up to maxItems
+    const browseRes = retrieveMemories(store, {
+      query: "",
+      repoKey: "example-server",
+      role: "dev",
+      maxItems: 4,
+    });
+    assert.equal(browseRes.selected.length, 4);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("scoreMemoryEntry eliminates hitCount Matthew-effect boost and penalizes flagCount > 0 by 0.4x", () => {
+  const nowMs = Date.now();
+  const base = {
+    id: "m_score_base",
+    kind: "pitfall",
+    scope: "repo",
+    repoKey: "example-server",
+    roles: ["dev"],
+    title: "Redis 单飞锁防止缓存雪崩",
+    trigger: "处理高并发热点缓存击穿时",
+    summary: "使用 singleflight 合并并发回源",
+    tags: ["redis", "singleflight"],
+    confidence: 0.9,
+    updatedAt: nowMs,
+    hitCount: 0,
+    flagCount: 0,
+  };
+  const highHits = { ...base, id: "m_score_hits", hitCount: 999 };
+  const flagged = { ...base, id: "m_score_flagged", flagCount: 1 };
+
+  const q = extractHybridTokens("redis singleflight 缓存击穿");
+  const baseScore = scoreMemoryEntry(base, { queryTokens: q, repoKey: "example-server", role: "dev", nowMs });
+  const highHitsScore = scoreMemoryEntry(highHits, { queryTokens: q, repoKey: "example-server", role: "dev", nowMs });
+  const flaggedScore = scoreMemoryEntry(flagged, { queryTokens: q, repoKey: "example-server", role: "dev", nowMs });
+
+  assert.equal(highHitsScore, baseScore, "hitCount must not inflate retrieval score");
+  assert.ok(
+    Math.abs(flaggedScore - baseScore * 0.4) < 0.001,
+    `flagged entry must be penalized by 0.4x (got ${flaggedScore} vs expected ${baseScore * 0.4})`,
+  );
 });

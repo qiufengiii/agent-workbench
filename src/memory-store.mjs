@@ -25,12 +25,13 @@ export const DEFAULT_MEMORY_CONFIG = Object.freeze({
   distillProcessTimeoutMs: 75000,
   autoDistillOnArchive: true,
   autoDistillOnMrMerged: true,
-  autoDistillOnBatchDone: true,
+  autoDistillOnBatchDone: false,
   autoDistillOnIdleMinutes: 0,
-  minDeltaMessages: 6,
-  maxInjectedMemories: 5,
-  maxInjectedWorkflowIndex: 6,
-  maxInjectedChars: 2400,
+  minDeltaMessages: 8,
+  maxInjectedMemories: 4,
+  maxInjectedWorkflowIndex: 3,
+  maxInjectedChars: 1800,
+  minRelevanceScore: 0.55,
   injectIntoAutoReply: false,
   autoReplyMaxChars: 1000,
 });
@@ -120,6 +121,7 @@ export function normalizeMemoryConfig(raw = {}) {
       20,
     ),
     maxInjectedChars: clampInt(src.maxInjectedChars, DEFAULT_MEMORY_CONFIG.maxInjectedChars, 400, 12000),
+    minRelevanceScore: clampNumber(src.minRelevanceScore, DEFAULT_MEMORY_CONFIG.minRelevanceScore, 0, 3.0),
     injectIntoAutoReply:
       src.injectIntoAutoReply !== undefined
         ? Boolean(src.injectIntoAutoReply)
@@ -614,7 +616,10 @@ export class MemoryStore {
     this._dirtyHitIds.delete(item.id);
   }
 
-  _normalizeAndSanitizeInput(input = {}, { existing = null, skipSecretCheck = false } = {}) {
+  _normalizeAndSanitizeInput(
+    input = {},
+    { existing = null, skipSecretCheck = false, preserveTagsIfEmpty = false } = {},
+  ) {
     const kindRaw = String(input.kind ?? existing?.kind ?? "pitfall").trim().toLowerCase();
     const kind = MEMORY_KINDS.includes(kindRaw) ? kindRaw : "pitfall";
 
@@ -663,7 +668,16 @@ export class MemoryStore {
       normalizeSingleLine(content.split("\n")[0] || title, 280);
     const trigger = normalizeSingleLine(sTrigger.text, 240);
     const antiPatterns = normalizeAntiPatterns(sanitizedAnti);
-    const tags = input.tags !== undefined ? normalizeTags(input.tags) : existing?.tags || [];
+    const normalizedInputTags = input.tags !== undefined ? normalizeTags(input.tags) : null;
+    const tags =
+      normalizedInputTags !== null
+        ? preserveTagsIfEmpty &&
+          normalizedInputTags.length === 0 &&
+          Array.isArray(existing?.tags) &&
+          existing.tags.length > 0
+          ? [...existing.tags]
+          : normalizedInputTags
+        : existing?.tags || [];
 
     if (!title) {
       throw new Error("Memory title is required");
@@ -824,7 +838,11 @@ export class MemoryStore {
     return { items, total, offset: normOffset, limit: normLimit };
   }
 
-  updateMemory(memoryId, patch = {}, { appendEvidence = null, bumpVersion = true, skipSecretCheck = false } = {}) {
+  updateMemory(
+    memoryId,
+    patch = {},
+    { appendEvidence = null, bumpVersion = true, skipSecretCheck = false, preserveTagsIfEmpty = false } = {},
+  ) {
     this._ensureLoaded();
     const existing = this.getMemory(memoryId);
     if (!existing) return null;
@@ -832,6 +850,7 @@ export class MemoryStore {
     const { fields, redactedCount } = this._normalizeAndSanitizeInput(patch, {
       existing,
       skipSecretCheck,
+      preserveTagsIfEmpty,
     });
 
     const nextEvidence = Array.isArray(existing.evidence) ? [...existing.evidence] : [];
@@ -840,19 +859,15 @@ export class MemoryStore {
       if (norm) nextEvidence.push(norm);
     }
 
+    const shouldResetFlags =
+      patch.status === "active" && (existing.status === "pending" || Number(existing.flagCount || 0) > 0);
     const updated = {
       ...existing,
       ...fields,
       supersededBy:
         patch.supersededBy !== undefined ? String(patch.supersededBy || "").trim() : existing.supersededBy || "",
-      flagCount:
-        patch.status === "active" && existing.status === "pending"
-          ? 0
-          : Number(existing.flagCount || 0),
-      lastFlagReason:
-        patch.status === "active" && existing.status === "pending"
-          ? ""
-          : String(existing.lastFlagReason || ""),
+      flagCount: shouldResetFlags ? 0 : Number(existing.flagCount || 0),
+      lastFlagReason: shouldResetFlags ? "" : String(existing.lastFlagReason || ""),
       version: bumpVersion ? Number(existing.version || 1) + 1 : Number(existing.version || 1),
       updatedAt: Date.now(),
       evidence: nextEvidence.slice(-20),
@@ -864,6 +879,248 @@ export class MemoryStore {
     this._persistIndex();
     this._emit("memory_updated", { action: "updated", memory: updated, redactedCount });
     return { memory: updated, redactedCount };
+  }
+
+  batchUpdateMemories({ ids = [], action = "" } = {}) {
+    this._ensureLoaded();
+    const cleanAction = String(action || "").trim().toLowerCase();
+    if (!["approve", "archive", "delete"].includes(cleanAction)) {
+      throw new Error(`Unsupported batch memory action: ${action}`);
+    }
+
+    const rawList = Array.isArray(ids) ? ids : [];
+    const uniqueRawIds = [];
+    const seen = new Set();
+    for (const rawId of rawList) {
+      const s = String(rawId || "").trim();
+      if (!s || seen.has(s)) continue;
+      seen.add(s);
+      uniqueRawIds.push(s);
+    }
+
+    const updatedIds = [];
+    const deletedIds = [];
+    const failed = [];
+    const now = Date.now();
+    let mutated = false;
+
+    for (const rawId of uniqueRawIds) {
+      let safeId;
+      try {
+        safeId = sanitizeMemoryId(rawId);
+      } catch (err) {
+        failed.push({ id: rawId, error: err.message });
+        continue;
+      }
+
+      if (cleanAction === "delete") {
+        if (!this._indexMap.has(safeId)) {
+          failed.push({ id: safeId, error: "not_found" });
+          continue;
+        }
+        this._bumpItemWriteSeq(safeId);
+        this._indexMap.delete(safeId);
+        this._itemCache.delete(safeId);
+        this._dirtyHitIds.delete(safeId);
+        this._inFlightHitIds.delete(safeId);
+        try {
+          const p = this._getItemPath(safeId);
+          if (fs.existsSync(p)) fs.unlinkSync(p);
+        } catch {
+          // Ignore unlink error
+        }
+        deletedIds.push(safeId);
+        mutated = true;
+        continue;
+      }
+
+      const existing = this.getMemory(safeId);
+      if (!existing) {
+        failed.push({ id: safeId, error: "not_found" });
+        continue;
+      }
+
+      const updated =
+        cleanAction === "approve"
+          ? {
+              ...existing,
+              status: "active",
+              flagCount: 0,
+              lastFlagReason: "",
+              updatedAt: now,
+            }
+          : {
+              ...existing,
+              status: "archived",
+              pinned: false,
+              updatedAt: now,
+            };
+
+      this._writeItemFile(updated);
+      this._indexMap.set(updated.id, buildMemoryIndexEntry(updated));
+      updatedIds.push(updated.id);
+      mutated = true;
+    }
+
+    if (mutated) {
+      this._bumpRevision();
+      this._persistIndex();
+      this._emit("memory_updated", {
+        action: `batch_${cleanAction}`,
+        updatedIds,
+        deletedIds,
+      });
+    }
+
+    return {
+      ok: true,
+      updatedIds,
+      deletedIds,
+      failed,
+      stats: this.getStats(),
+    };
+  }
+
+  getAllMemories() {
+    this._ensureLoaded();
+    const list = [];
+    for (const entry of this._indexMap.values()) {
+      const full = this.getMemory(entry.id);
+      if (full) list.push(full);
+    }
+    return list;
+  }
+
+  replaceAllMemories(items = [], { preserveWatermarks = true, watermarks = null } = {}) {
+    this._ensureLoaded();
+    if (!Array.isArray(items)) {
+      throw new Error("replaceAllMemories requires an items array");
+    }
+
+    const prepared = [];
+    const seenIds = new Set();
+    const now = Date.now();
+    for (const raw of items) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        throw new Error("Invalid memory item in snapshot: expected object");
+      }
+      const id = sanitizeMemoryId(raw.id);
+      if (seenIds.has(id)) continue;
+      seenIds.add(id);
+
+      // Lossless structural clone: preserve original content, summary, whitespace, and untruncated evidence
+      const cloned = structuredClone(raw);
+      const kindRaw = String(cloned.kind ?? "pitfall").trim().toLowerCase();
+      const kind = MEMORY_KINDS.includes(kindRaw) ? kindRaw : "pitfall";
+      const scopeRaw = String(cloned.scope ?? "").trim().toLowerCase();
+      const repoKey = typeof cloned.repoKey === "string" ? cloned.repoKey : "";
+      const scope = MEMORY_SCOPES.includes(scopeRaw) ? scopeRaw : repoKey ? "repo" : "global";
+      const statusRaw = String(cloned.status ?? "active").trim().toLowerCase();
+      const status = MEMORY_STATUSES.includes(statusRaw) ? statusRaw : "active";
+      const title = typeof cloned.title === "string" ? cloned.title : String(cloned.title ?? "");
+      if (!title.trim()) {
+        throw new Error(`Invalid memory item in snapshot (${id}): title is required`);
+      }
+      const content = typeof cloned.content === "string" ? cloned.content : String(cloned.content ?? "");
+      const summary = typeof cloned.summary === "string" ? cloned.summary : String(cloned.summary ?? "");
+      const trigger = typeof cloned.trigger === "string" ? cloned.trigger : String(cloned.trigger ?? "");
+      const roles = Array.isArray(cloned.roles) && cloned.roles.length > 0 ? cloned.roles.map(String) : ["all"];
+      const tags = Array.isArray(cloned.tags) ? cloned.tags.map(String) : [];
+      const antiPatterns = Array.isArray(cloned.antiPatterns) ? cloned.antiPatterns.map(String) : [];
+      const evidenceList = Array.isArray(cloned.evidence)
+        ? cloned.evidence.filter((e) => e && typeof e === "object" && !Array.isArray(e))
+        : [];
+      const createdAt = Number.isFinite(Number(cloned.createdAt)) && Number(cloned.createdAt) > 0 ? Number(cloned.createdAt) : now;
+      const updatedAt = Number.isFinite(Number(cloned.updatedAt)) && Number(cloned.updatedAt) > 0 ? Number(cloned.updatedAt) : createdAt;
+
+      prepared.push({
+        ...cloned,
+        id,
+        kind,
+        scope,
+        repoKey: scope === "global" ? "" : repoKey,
+        roles,
+        title,
+        summary,
+        trigger,
+        content,
+        antiPatterns,
+        tags,
+        status,
+        pinned: Boolean(cloned.pinned),
+        confidence: clampNumber(cloned.confidence, 0.85, 0, 1),
+        sourceType: typeof cloned.sourceType === "string" && cloned.sourceType.trim() ? cloned.sourceType : "manual",
+        version: Math.max(1, Math.floor(Number(cloned.version) || 1)),
+        supersededBy: typeof cloned.supersededBy === "string" ? cloned.supersededBy : "",
+        hitCount: Math.max(0, Math.floor(Number(cloned.hitCount) || 0)),
+        lastHitAt: Math.max(0, Number(cloned.lastHitAt) || 0),
+        flagCount: Math.max(0, Math.floor(Number(cloned.flagCount) || 0)),
+        lastFlagReason: typeof cloned.lastFlagReason === "string" ? cloned.lastFlagReason : "",
+        createdAt,
+        updatedAt,
+        evidence: evidenceList,
+      });
+    }
+
+    if (this._hitFlushTimer) {
+      clearTimeout(this._hitFlushTimer);
+      this._hitFlushTimer = null;
+    }
+    this._dirtyHitIds.clear();
+    this._inFlightHitIds.clear();
+
+    const existingIds = new Set(this._indexMap.keys());
+    if (fs.existsSync(this.itemsDir)) {
+      try {
+        for (const ent of fs.readdirSync(this.itemsDir, { withFileTypes: true })) {
+          if (ent.isFile() && ent.name.endsWith(".json") && !ent.name.includes(".tmp")) {
+            existingIds.add(ent.name.slice(0, -5));
+          }
+        }
+      } catch {
+        // Ignore directory listing error
+      }
+    }
+
+    if (!this._itemsDirEnsured) {
+      fs.mkdirSync(this.itemsDir, { recursive: true });
+      this._itemsDirEnsured = true;
+    }
+
+    this._indexMap.clear();
+    this._itemCache.clear();
+
+    for (const item of prepared) {
+      this._writeItemFile(item);
+      this._indexMap.set(item.id, buildMemoryIndexEntry(item));
+    }
+
+    for (const oldId of existingIds) {
+      if (seenIds.has(oldId)) continue;
+      this._bumpItemWriteSeq(oldId);
+      try {
+        const p = this._getItemPath(oldId);
+        if (fs.existsSync(p)) fs.unlinkSync(p);
+      } catch {
+        // Ignore unlink errors
+      }
+    }
+
+    if (!preserveWatermarks) {
+      this._watermarks =
+        watermarks && typeof watermarks === "object" && !Array.isArray(watermarks)
+          ? { ...watermarks }
+          : {};
+    }
+
+    this._bumpRevision();
+    this._persistIndex();
+    this._emit("memory_updated", { action: "replaced_all", restoredCount: prepared.length });
+    return {
+      ok: true,
+      restoredCount: prepared.length,
+      stats: this.getStats(),
+    };
   }
 
   supersedeMemory(targetId, replacementInput = {}, { sourceType = "auto_distill", evidence = null } = {}) {

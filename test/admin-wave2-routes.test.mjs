@@ -672,6 +672,14 @@ test("All new Wave 2 /api/* routes are protected by remoteAuth when authenticati
   const protectedPaths = [
     ["GET", "/api/inbox"],
     ["POST", "/api/inbox/clear-dismissed"],
+    ["POST", "/api/inbox/dismiss-batch"],
+    ["POST", "/api/inbox/seen"],
+    ["POST", "/api/inbox/item_1/undismiss"],
+    ["POST", "/api/memories/batch"],
+    ["POST", "/api/memories/hygiene/analyze"],
+    ["POST", "/api/memories/hygiene/apply"],
+    ["GET", "/api/memories/hygiene/backups"],
+    ["POST", "/api/memories/hygiene/rollback"],
     ["GET", "/api/automations"],
     ["POST", "/api/automations"],
     ["GET", "/api/extensions"],
@@ -1161,4 +1169,576 @@ test("Wave 4 P1-1 regression: SSE broadcasts permission_timeout once and trigger
   const permsRes = await reqJson(base, `/api/chats/${encodeURIComponent(chatId)}/permissions`);
   assert.equal(permsRes.status, 200);
   assert.ok(permsRes.json.auditLog.some((e) => e.command?.includes("timeout-test")));
+});
+
+test("Wave 2 Inbox persistence, dismiss-batch, seen, snooze/undismiss, status badgeCount, and permission decide sync", async (t) => {
+  const tmpDir = makeTempDir("wb-admin-wave2-inbox-persist-");
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const dataDir = path.join(tmpDir, "data");
+  const repoDir = path.join(tmpDir, "repo");
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(repoDir, { recursive: true });
+
+  const makeAdmin = () =>
+    createAdminServer({
+      rootDir: dataDir,
+      port: 0,
+      autoStartBridge: false,
+      autoStartMrPolling: false,
+      takeOverStandalone: false,
+      notifyMacOs: false,
+      disableAutomationAutoStart: true,
+      extensionsHomeDir: path.join(tmpDir, "home"),
+      executeAutomationTask: async (task) => {
+        throw new Error(`执行失败: ${task.name}`);
+      },
+    });
+
+  const admin1 = makeAdmin();
+  const info1 = await admin1.start();
+  let admin1Stopped = false;
+  t.after(async () => {
+    if (!admin1Stopped) await admin1.stop();
+  });
+  const base1 = `http://${info1.host}:${info1.port}`;
+
+  // 1. Seed 2 failed automation runs, 1 chat with member_error, and 1 pending permission approval
+  const auto1 = await reqJson(base1, "/api/automations", {
+    method: "POST",
+    body: { name: "巡检任务A", scheduleType: "interval", intervalMinutes: 30, prompt: "fail A" },
+  });
+  const auto2 = await reqJson(base1, "/api/automations", {
+    method: "POST",
+    body: { name: "巡检任务B", scheduleType: "interval", intervalMinutes: 30, prompt: "fail B" },
+  });
+  await reqJson(base1, `/api/automations/${encodeURIComponent(auto1.json.task.id)}/run`, { method: "POST", body: {} });
+  await reqJson(base1, `/api/automations/${encodeURIComponent(auto2.json.task.id)}/run`, { method: "POST", body: {} });
+
+  const chatCreate = await reqJson(base1, "/api/chats", {
+    method: "POST",
+    body: { title: "成员报错与审批测试", defaultCwd: repoDir },
+  });
+  const chatId = chatCreate.json.chat.id;
+  const rawChat = admin1.collabChats.getRawChat(chatId);
+  rawChat.members[0].status = "error";
+  rawChat.members[0].lastError = "单测执行异常";
+  rawChat.members[0].lastErrorAt = Date.now() - 1000;
+  admin1.collabChats._saveState?.();
+
+  const approvalPromise = admin1.permissionGuard.requestApproval({
+    chatId,
+    memberId: rawChat.members[0].id,
+    memberLabel: rawChat.members[0].label,
+    mode: "safe_auto",
+    riskLevel: "high",
+    category: "git_force_push",
+    toolName: "run_command",
+    command: "git push --force",
+    reason: "高危操作审批",
+  });
+
+  // 2. Verify /api/inbox and /api/status carry total, badgeCount, and counts
+  const inbox1 = await reqJson(base1, "/api/inbox");
+  assert.equal(inbox1.status, 200);
+  assert.equal(inbox1.json.ok, true);
+  assert.equal(inbox1.json.total, 4);
+  assert.equal(inbox1.json.badgeCount, 4);
+
+  const status1 = await reqJson(base1, "/api/status");
+  assert.equal(status1.status, 200);
+  assert.equal(status1.json.status.inbox.total, inbox1.json.total);
+  assert.equal(status1.json.status.inbox.badgeCount, inbox1.json.badgeCount);
+  assert.deepEqual(status1.json.status.inbox.counts, inbox1.json.counts);
+
+  const autoItems = inbox1.json.items.filter((it) => it.type === "automation_failed");
+  assert.equal(autoItems.length, 2);
+  const memberErrItem = inbox1.json.items.find((it) => it.type === "member_error");
+  assert.ok(memberErrItem);
+
+  // 3. Single dismiss with snoozeMs + undismiss
+  const dismissSnooze = await reqJson(base1, `/api/inbox/${encodeURIComponent(autoItems[0].id)}/dismiss`, {
+    method: "POST",
+    body: { snoozeMs: 600_000 },
+  });
+  assert.equal(dismissSnooze.status, 200);
+  assert.equal(dismissSnooze.json.dismissed, true);
+  assert.equal(dismissSnooze.json.items.some((it) => it.id === autoItems[0].id), false);
+
+  const undismissRes = await reqJson(base1, `/api/inbox/${encodeURIComponent(autoItems[0].id)}/undismiss`, {
+    method: "POST",
+    body: {},
+  });
+  assert.equal(undismissRes.status, 200);
+  assert.equal(undismissRes.json.undismissed, true);
+  assert.equal(undismissRes.json.items.some((it) => it.id === autoItems[0].id), true);
+
+  // 4. Batch dismiss validation & execution
+  const batchBad = await reqJson(base1, "/api/inbox/dismiss-batch", {
+    method: "POST",
+    body: { itemIds: "not-an-array" },
+  });
+  assert.equal(batchBad.status, 400);
+
+  const batchOk = await reqJson(base1, "/api/inbox/dismiss-batch", {
+    method: "POST",
+    body: { itemIds: autoItems.map((it) => it.id) },
+  });
+  assert.equal(batchOk.status, 200);
+  assert.equal(batchOk.json.ok, true);
+  assert.equal(batchOk.json.dismissedCount, 2);
+  assert.deepEqual(batchOk.json.dismissedIds.sort(), autoItems.map((it) => it.id).sort());
+  assert.equal(batchOk.json.items.filter((it) => it.type === "automation_failed").length, 0);
+
+  // 5. Mark chat seen validation & clears member_error
+  const seenBad = await reqJson(base1, "/api/inbox/seen", { method: "POST", body: {} });
+  assert.equal(seenBad.status, 400);
+
+  const seenOk = await reqJson(base1, "/api/inbox/seen", {
+    method: "POST",
+    body: { chatId, ts: Date.now() + 5000 },
+  });
+  assert.equal(seenOk.status, 200);
+  assert.equal(seenOk.json.ok, true);
+  assert.equal(seenOk.json.chatId, chatId);
+  assert.equal(seenOk.json.items.some((it) => it.type === "member_error"), false);
+
+  // 6. Decide permission triggers immediate inbox_updated SSE and clears approval item
+  const sseCtrl = new AbortController();
+  t.after(() => sseCtrl.abort());
+  const sseResp = await fetch(`${base1}/api/events`, { signal: sseCtrl.signal });
+  const inboxEvents = [];
+  const reader = sseResp.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+  const pump = (async () => {
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const blocks = buf.split("\n\n");
+        buf = blocks.pop() || "";
+        for (const block of blocks) {
+          const evMatch = block.match(/^event:\s*(\S+)/m);
+          const dataMatch = block.match(/^data:\s*(.+)$/m);
+          if (evMatch?.[1] === "inbox_updated" && dataMatch?.[1]) {
+            try {
+              inboxEvents.push(JSON.parse(dataMatch[1]));
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+    } catch {
+      // aborted
+    }
+  })();
+
+  const decideRes = await reqJson(
+    base1,
+    `/api/chats/${encodeURIComponent(chatId)}/permissions/${encodeURIComponent(approvalPromise.reqId)}/decide`,
+    { method: "POST", body: { decision: "deny" } },
+  );
+  assert.equal(decideRes.status, 200);
+  const settled = await approvalPromise;
+  assert.equal(settled.allowed, false);
+
+  const deadline = Date.now() + 1500;
+  while (Date.now() < deadline && !inboxEvents.some((ev) => ev.total === 0)) {
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  sseCtrl.abort();
+  await pump;
+  assert.ok(inboxEvents.some((ev) => ev.total === 0), "Expected immediate inbox_updated SSE with total=0 after permission decide");
+
+  // Confirm inbox-state.json persisted inside isolated dataDir/state
+  const inboxStatePath = path.join(dataDir, "state", "inbox-state.json");
+  assert.equal(fs.existsSync(inboxStatePath), true);
+
+  // 7. Restart admin server on same dataDir -> dismissed & chatSeenAt state MUST persist!
+  await admin1.stop();
+  admin1Stopped = true;
+
+  const admin2 = makeAdmin();
+  const info2 = await admin2.start();
+  t.after(async () => {
+    await admin2.stop();
+  });
+  const base2 = `http://${info2.host}:${info2.port}`;
+
+  const inboxAfterRestart = await reqJson(base2, "/api/inbox");
+  assert.equal(inboxAfterRestart.status, 200);
+  assert.equal(inboxAfterRestart.json.total, 0);
+  assert.equal(inboxAfterRestart.json.badgeCount, 0);
+  assert.equal(inboxAfterRestart.json.dismissedCount, 2);
+
+  // Undismissing one item after restart brings it back
+  const restoreOne = await reqJson(base2, `/api/inbox/${encodeURIComponent(autoItems[0].id)}/undismiss`, {
+    method: "POST",
+    body: {},
+  });
+  assert.equal(restoreOne.status, 200);
+  assert.equal(restoreOne.json.undismissed, true);
+  assert.equal(restoreOne.json.total, 1);
+  assert.equal(restoreOne.json.items[0].id, autoItems[0].id);
+});
+
+test("Wave 2 Memory batch operations and hygiene analyze -> apply -> backups -> rollback full closed loop", async (t) => {
+  const tmpDir = makeTempDir("wb-admin-wave2-memory-hygiene-");
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const dataDir = path.join(tmpDir, "data");
+  fs.mkdirSync(dataDir, { recursive: true });
+  const configPath = path.join(dataDir, "config.json");
+  fs.writeFileSync(
+    configPath,
+    JSON.stringify(
+      {
+        allowAllSessions: false,
+        dryRun: true,
+        stateFile: "state/sessions.json",
+        auditLogPath: "state/audit.jsonl",
+        mrReview: {
+          repoMap: {
+            "example-server": path.join(tmpDir, "example-server"),
+            "example-hub": path.join(tmpDir, "example-hub"),
+          },
+        },
+        memory: {
+          enabled: true,
+          storageDir: "state/memories",
+        },
+      },
+      null,
+      2,
+    ),
+    "utf8",
+  );
+
+  const admin = createAdminServer({
+    rootDir: dataDir,
+    configPath,
+    port: 0,
+    autoStartBridge: false,
+    autoStartMrPolling: false,
+    takeOverStandalone: false,
+    notifyMacOs: false,
+    disableAutomationAutoStart: true,
+    extensionsHomeDir: path.join(tmpDir, "home"),
+  });
+  const { host, port } = await admin.start();
+  t.after(async () => {
+    await admin.stop();
+  });
+  const base = `http://${host}:${port}`;
+
+  // Attach SSE stream to capture memory_updated events
+  const sseCtrl = new AbortController();
+  t.after(() => sseCtrl.abort());
+  const sseResp = await fetch(`${base}/api/events`, { signal: sseCtrl.signal });
+  const memEvents = [];
+  const reader = sseResp.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+  const pump = (async () => {
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const blocks = buf.split("\n\n");
+        buf = blocks.pop() || "";
+        for (const block of blocks) {
+          const evMatch = block.match(/^event:\s*(\S+)/m);
+          const dataMatch = block.match(/^data:\s*(.+)$/m);
+          if (evMatch?.[1] === "memory_updated" && dataMatch?.[1]) {
+            try {
+              memEvents.push(JSON.parse(dataMatch[1]));
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+    } catch {
+      // aborted
+    }
+  })();
+
+  // 1. Test POST /api/memories/batch validation & approve / archive / delete
+  const batchBadIds = await reqJson(base, "/api/memories/batch", {
+    method: "POST",
+    body: { ids: "bad", action: "approve" },
+  });
+  assert.equal(batchBadIds.status, 400);
+
+  const batchBadAction = await reqJson(base, "/api/memories/batch", {
+    method: "POST",
+    body: { ids: ["mem_1"], action: "purge" },
+  });
+  assert.equal(batchBadAction.status, 400);
+
+  const p1 = (
+    await reqJson(base, "/api/memories", {
+      method: "POST",
+      body: { kind: "pitfall", scope: "global", title: "批量测试待审1", content: "测试批量采纳与归档", status: "pending" },
+    })
+  ).json.memory;
+  const p2 = (
+    await reqJson(base, "/api/memories", {
+      method: "POST",
+      body: { kind: "pitfall", scope: "global", title: "批量测试待审2", content: "测试批量删除功能", status: "pending" },
+    })
+  ).json.memory;
+
+  const batchApprove = await reqJson(base, "/api/memories/batch", {
+    method: "POST",
+    body: { ids: [p1.id, p2.id], action: "approve" },
+  });
+  assert.equal(batchApprove.status, 200);
+  assert.equal(batchApprove.json.ok, true);
+  assert.equal(batchApprove.json.count, 2);
+  assert.equal(batchApprove.json.stats.active, 2);
+
+  const batchArchive = await reqJson(base, "/api/memories/batch", {
+    method: "POST",
+    body: { ids: [p1.id], action: "archive" },
+  });
+  assert.equal(batchArchive.status, 200);
+  assert.equal(batchArchive.json.count, 1);
+  assert.equal(batchArchive.json.stats.archived, 1);
+
+  const batchDelete = await reqJson(base, "/api/memories/batch", {
+    method: "POST",
+    body: { ids: [p1.id, p2.id], action: "delete" },
+  });
+  assert.equal(batchDelete.status, 200);
+  assert.equal(batchDelete.json.count, 2);
+  assert.equal(batchDelete.json.stats.total, 0);
+
+  // 2. Seed memories for hygiene analyze -> apply -> backups -> rollback closed loop
+  const dupA = (
+    await reqJson(base, "/api/memories", {
+      method: "POST",
+      body: {
+        kind: "preference",
+        scope: "global",
+        title: "UI 严禁 AI 模板风，须极简克制单色桌面风",
+        summary: "禁止左侧彩色粗竖条、厚边框大卡片与花哨彩色药丸，采用极简单色桌面风",
+        content: "1. 严禁左侧彩色粗竖条和厚边框大卡片\n2. 优先用表面色阶与紧凑列表",
+        tags: ["ui", "monochrome"],
+        pinned: true,
+        confidence: 0.95,
+      },
+    })
+  ).json.memory;
+
+  const dupB = (
+    await reqJson(base, "/api/memories", {
+      method: "POST",
+      body: {
+        kind: "preference",
+        scope: "global",
+        title: "UI 严禁 AI 模板风：坚持极简克制单色桌面质感",
+        summary: "禁止彩色粗竖条、厚边框大卡片与花哨彩色药丸，保持极简单色桌面风",
+        content: "1. 严禁左侧彩色粗竖条和厚边框大卡片\n2. 浅色深色双主题都要核对语义色",
+        tags: ["ui", "dark-mode"],
+        pinned: false,
+        confidence: 0.88,
+      },
+    })
+  ).json.memory;
+
+  const wrongScope = (
+    await reqJson(base, "/api/memories", {
+      method: "POST",
+      body: {
+        kind: "repo_knowledge",
+        scope: "repo",
+        repoKey: "example-hub",
+        title: "example-server 本地调试端口隔离规范",
+        summary: "在 example-server 运行服务时必须使用独立随机端口",
+        content: "启动 example-server 本地调试时传入独立端口避免与默认实例冲突。",
+        tags: ["example-server", "port"],
+        confidence: 0.9,
+      },
+    })
+  ).json.memory;
+
+  const noisyAuto = (
+    await reqJson(base, "/api/memories", {
+      method: "POST",
+      body: {
+        kind: "repo_knowledge",
+        scope: "repo",
+        repoKey: "example-server",
+        sourceType: "auto_distill",
+        title: "MR !612 HeaderCard 组件 props 边界与样式调整",
+        summary: "本次需求新增字段 unreadCount，padding: 12px，border-radius: 6px",
+        content: "本轮修复 MR !612 评审 checklist：HeaderCard 新增字段 unreadCount，padding: 12px，font-size: 13px，单测 15 个通过",
+        tags: ["css"],
+        confidence: 0.8,
+      },
+    })
+  ).json.memory;
+
+  const goodPending = (
+    await reqJson(base, "/api/memories", {
+      method: "POST",
+      body: {
+        kind: "workflow",
+        scope: "global",
+        sourceType: "auto_distill",
+        status: "pending",
+        title: "Detached Worktree 安全推送远端分支标准流程",
+        summary: "统一使用 HEAD:<sourceBranch> 推送避免覆盖他人提交",
+        trigger: "在 detached worktree 推送代码前",
+        content: "1. 核对 git status 范围\n2. 使用 git push origin HEAD:<sourceBranch> 推送\n3. 严禁 force push",
+        tags: ["git", "worktree"],
+        confidence: 0.92,
+      },
+    })
+  ).json.memory;
+
+  // 3. POST /api/memories/hygiene/analyze
+  const memListBefore = await reqJson(base, "/api/memories");
+  assert.equal(memListBefore.status, 200);
+  assert.equal(memListBefore.json.latestBackup, null);
+  const statusBefore = await reqJson(base, "/api/status");
+  assert.equal(statusBefore.json.status.memory.latestBackup, null);
+
+  const analyzeRes = await reqJson(base, "/api/memories/hygiene/analyze", {
+    method: "POST",
+    body: { useLlm: false },
+  });
+  assert.equal(analyzeRes.status, 200);
+  assert.equal(analyzeRes.json.ok, true);
+  assert.equal(analyzeRes.json.mode, "heuristic");
+  assert.equal(analyzeRes.json.totalScanned, 5);
+  assert.equal(analyzeRes.json.latestBackup, null);
+  assert.ok(analyzeRes.json.stats);
+  assert.equal(analyzeRes.json.summary.merge, 1);
+  assert.equal(analyzeRes.json.summary.fix_scope, 1);
+  assert.equal(analyzeRes.json.summary.archive, 1);
+  assert.equal(analyzeRes.json.summary.approve, 1);
+  const approveProposal = analyzeRes.json.proposals.find((p) => p.type === "approve");
+  assert.ok(approveProposal);
+  assert.equal(approveProposal.defaultSelected, false);
+  for (const p of analyzeRes.json.proposals) {
+    assert.equal(typeof p.defaultSelected, "boolean");
+    assert.ok(["high", "medium", "low"].includes(p.severity));
+    assert.ok(Array.isArray(p.targetTitles) && p.targetTitles.length === p.targetIds.length);
+  }
+
+  // 4. POST /api/memories/hygiene/apply validation & execution
+  const applyBad = await reqJson(base, "/api/memories/hygiene/apply", {
+    method: "POST",
+    body: { proposals: [] },
+  });
+  assert.equal(applyBad.status, 400);
+
+  const applyRes = await reqJson(base, "/api/memories/hygiene/apply", {
+    method: "POST",
+    body: { proposals: analyzeRes.json.proposals },
+  });
+  assert.equal(applyRes.status, 200);
+  assert.equal(applyRes.json.ok, true);
+  assert.equal(applyRes.json.appliedCount, 4);
+  assert.ok(applyRes.json.backupId.startsWith("hygiene_"));
+  assert.equal(applyRes.json.latestBackup?.backupId, applyRes.json.backupId);
+  assert.equal(applyRes.json.stats.active, 3);
+  assert.equal(applyRes.json.stats.superseded, 1);
+  assert.equal(applyRes.json.stats.archived, 1);
+  assert.equal(applyRes.json.stats.pending, 0);
+
+  // Verify specific mutations via GET /api/memories/:id
+  const afterDupB = (await reqJson(base, `/api/memories/${encodeURIComponent(dupB.id)}`)).json.memory;
+  assert.equal(afterDupB.status, "superseded");
+  assert.equal(afterDupB.supersededBy, dupA.id);
+  const afterScope = (await reqJson(base, `/api/memories/${encodeURIComponent(wrongScope.id)}`)).json.memory;
+  assert.equal(afterScope.repoKey, "example-server");
+  const afterNoisy = (await reqJson(base, `/api/memories/${encodeURIComponent(noisyAuto.id)}`)).json.memory;
+  assert.equal(afterNoisy.status, "archived");
+  const afterPending = (await reqJson(base, `/api/memories/${encodeURIComponent(goodPending.id)}`)).json.memory;
+  assert.equal(afterPending.status, "active");
+
+  // 5. GET /api/memories/hygiene/backups + GET /api/memories & /api/status expose latestBackup
+  const backupsRes = await reqJson(base, "/api/memories/hygiene/backups");
+  assert.equal(backupsRes.status, 200);
+  assert.equal(backupsRes.json.ok, true);
+  assert.equal(backupsRes.json.backups.length, 1);
+  assert.equal(backupsRes.json.backups[0].backupId, applyRes.json.backupId);
+
+  const memListAfterApply = await reqJson(base, "/api/memories");
+  assert.equal(memListAfterApply.status, 200);
+  assert.equal(memListAfterApply.json.latestBackup?.backupId, applyRes.json.backupId);
+
+  const statusAfterApply = await reqJson(base, "/api/status");
+  assert.equal(statusAfterApply.status, 200);
+  assert.equal(statusAfterApply.json.status.memory.latestBackup?.backupId, applyRes.json.backupId);
+
+  // 6. POST /api/memories/hygiene/rollback validation (400 / 404) & full restoration
+  const rbEmpty = await reqJson(base, "/api/memories/hygiene/rollback", { method: "POST", body: {} });
+  assert.equal(rbEmpty.status, 400);
+
+  const rbTraversal = await reqJson(base, "/api/memories/hygiene/rollback", {
+    method: "POST",
+    body: { backupId: "../index" },
+  });
+  assert.equal(rbTraversal.status, 400);
+
+  const rbMissing = await reqJson(base, "/api/memories/hygiene/rollback", {
+    method: "POST",
+    body: { backupId: "hygiene_9999999999999_ffffff" },
+  });
+  assert.equal(rbMissing.status, 404);
+
+  const rbOk = await reqJson(base, "/api/memories/hygiene/rollback", {
+    method: "POST",
+    body: { backupId: applyRes.json.backupId },
+  });
+  assert.equal(rbOk.status, 200);
+  assert.equal(rbOk.json.ok, true);
+  assert.equal(rbOk.json.restoredCount, 5);
+  assert.equal(rbOk.json.latestBackup, null);
+  assert.equal(rbOk.json.stats.active, 4);
+  assert.equal(rbOk.json.stats.pending, 1);
+  assert.equal(rbOk.json.stats.archived, 0);
+  assert.equal(rbOk.json.stats.superseded, 0);
+
+  // GET /api/memories and /api/status clear latestBackup after rollback
+  const memListAfterRb = await reqJson(base, "/api/memories");
+  assert.equal(memListAfterRb.json.latestBackup, null);
+  const statusAfterRb = await reqJson(base, "/api/status");
+  assert.equal(statusAfterRb.json.status.memory.latestBackup, null);
+
+  const restoredScope = (await reqJson(base, `/api/memories/${encodeURIComponent(wrongScope.id)}`)).json.memory;
+  assert.equal(restoredScope.repoKey, "example-hub");
+  const restoredPending = (await reqJson(base, `/api/memories/${encodeURIComponent(goodPending.id)}`)).json.memory;
+  assert.equal(restoredPending.status, "pending");
+
+  // Confirm SSE memory_updated broadcasted for batch, hygiene_applied, and hygiene_rollback (with latestBackup: null)
+  const deadline = Date.now() + 1500;
+  while (
+    Date.now() < deadline &&
+    !(
+      memEvents.some((e) => e.action === "batch_approve") &&
+      memEvents.some((e) => e.action === "hygiene_applied") &&
+      memEvents.some((e) => e.action === "hygiene_rollback")
+    )
+  ) {
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  sseCtrl.abort();
+  await pump;
+  assert.ok(memEvents.some((e) => e.action === "batch_approve"), "Expected memory_updated SSE for batch_approve");
+  const applyEv = memEvents.find((e) => e.action === "hygiene_applied");
+  assert.ok(applyEv, "Expected memory_updated SSE for hygiene_applied");
+  assert.equal(applyEv.latestBackup?.backupId, applyRes.json.backupId);
+  const rbEv = memEvents.find((e) => e.action === "hygiene_rollback");
+  assert.ok(rbEv, "Expected memory_updated SSE for hygiene_rollback");
+  assert.equal(rbEv.latestBackup, null);
+  assert.equal(rbEv.backupId, undefined);
 });

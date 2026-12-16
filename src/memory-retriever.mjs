@@ -13,10 +13,136 @@ const RECENCY_GRACE_DAYS = 60;
 const RECENCY_HALF_LIFE_DAYS = 90;
 const MIN_DECAY_FACTOR = 0.55;
 const MAX_PINNED_GUARANTEE = 2;
+const DEFAULT_MIN_RELEVANCE_SCORE = 0.55;
+const FLAG_PENALTY_FACTOR = 0.4;
+
+const CJK_STOPWORD_LIST = Object.freeze([
+  "为什么",
+  "如何",
+  "优化",
+  "修改",
+  "一下",
+  "问题",
+  "处理",
+  "进行",
+  "当前",
+  "现在",
+  "可以",
+  "需要",
+  "功能",
+  "实现",
+  "支持",
+  "代码",
+  "文件",
+  "检查",
+  "测试",
+  "查看",
+  "使用",
+  "帮我",
+  "帮忙",
+  "请问",
+  "一个",
+  "这个",
+  "那个",
+  "这些",
+  "那些",
+  "什么",
+  "怎么",
+  "已经",
+  "没有",
+  "不是",
+  "或者",
+  "以及",
+  "如果",
+  "时候",
+  "相关",
+  "部分",
+  "内容",
+  "我们",
+  "你们",
+  "他们",
+  "就是",
+  "但是",
+  "因为",
+  "所以",
+  "然后",
+  "还是",
+  "应该",
+  "可能",
+  "方式",
+  "方法",
+  "情况",
+  "结果",
+  "目前",
+  "是否",
+  "关于",
+  "对于",
+  "通过",
+  "所有",
+  "全部",
+]);
+
+const ENGLISH_STOPWORD_LIST = Object.freeze([
+  "the",
+  "and",
+  "for",
+  "with",
+  "from",
+  "that",
+  "this",
+  "into",
+  "onto",
+  "about",
+  "when",
+  "what",
+  "where",
+  "which",
+  "then",
+  "than",
+  "your",
+  "have",
+  "has",
+  "had",
+  "been",
+  "will",
+  "would",
+  "could",
+  "should",
+  "just",
+  "only",
+  "also",
+  "more",
+  "some",
+  "such",
+  "are",
+  "was",
+  "were",
+  "not",
+  "but",
+  "can",
+  "all",
+  "any",
+  "how",
+  "why",
+  "who",
+  "its",
+  "our",
+  "out",
+  "use",
+  "using",
+  "used",
+]);
+
+export const MEMORY_STOPWORDS = new Set([...CJK_STOPWORD_LIST, ...ENGLISH_STOPWORD_LIST]);
+const CJK_STOPWORD_SPLIT_RE = new RegExp(
+  [...CJK_STOPWORD_LIST].sort((a, b) => b.length - a.length).join("|"),
+  "g",
+);
 
 /**
  * Extract ASCII words (len >= 2) and CJK character bigrams so zero-dep local matching
  * handles both Chinese sentences without spaces and technical identifiers gracefully.
+ * High-frequency non-discriminative Chinese & English stopwords are filtered out.
  */
 export function extractHybridTokens(text) {
   const lower = String(text || "").toLowerCase();
@@ -25,27 +151,55 @@ export function extractHybridTokens(text) {
 
   // Standard whitespace terms & technical tokens
   for (const t of parseSearchTerms(lower)) {
-    if (t.length >= 2) words.add(t);
+    if (t.length >= 2 && !MEMORY_STOPWORDS.has(t)) words.add(t);
   }
   const asciiMatches = lower.match(/[a-z0-9][a-z0-9._/-]{1,40}/g) || [];
   for (const token of asciiMatches) {
-    words.add(token);
+    if (!MEMORY_STOPWORDS.has(token)) words.add(token);
     // Split slash/dash/dot sub-tokens too (e.g. example-server -> example, server)
     for (const sub of token.split(/[._/-]+/)) {
-      if (sub.length >= 2) words.add(sub);
+      if (sub.length >= 2 && !MEMORY_STOPWORDS.has(sub)) words.add(sub);
     }
   }
 
-  // CJK contiguous runs -> bigrams
-  const cjkRuns = lower.match(/[\u4e00-\u9fff]{2,}/g) || [];
+  // Segment CJK runs on high-frequency Chinese stopwords to prevent noisy cross-boundary bigrams
+  const cjkCleaned = lower.replace(CJK_STOPWORD_SPLIT_RE, " ");
+  const cjkRuns = cjkCleaned.match(/[\u4e00-\u9fff]{2,}/g) || [];
   for (const run of cjkRuns) {
-    if (run.length <= 6) words.add(run);
+    if (run.length <= 6 && !MEMORY_STOPWORDS.has(run)) words.add(run);
     for (let i = 0; i < run.length - 1; i++) {
-      bigrams.add(run.slice(i, i + 2));
+      const bg = run.slice(i, i + 2);
+      if (!MEMORY_STOPWORDS.has(bg)) bigrams.add(bg);
     }
   }
 
   return { words, bigrams };
+}
+
+export function extractFilteredTokenSet(text) {
+  const { words, bigrams } = extractHybridTokens(text);
+  const out = new Set();
+  for (const w of words) out.add(w);
+  for (const bg of bigrams) out.add(bg);
+  return out;
+}
+
+export function computeTokenSetMetrics(setA, setB) {
+  if (!setA || !setB || setA.size === 0 || setB.size === 0) {
+    return { intersection: 0, union: 0, jaccard: 0, overlap: 0 };
+  }
+  const [small, large] = setA.size <= setB.size ? [setA, setB] : [setB, setA];
+  let intersection = 0;
+  for (const tok of small) {
+    if (large.has(tok)) intersection++;
+  }
+  const union = setA.size + setB.size - intersection;
+  return {
+    intersection,
+    union,
+    jaccard: union > 0 ? intersection / union : 0,
+    overlap: small.size > 0 ? intersection / small.size : 0,
+  };
 }
 
 const _entryTokensWeak = new WeakMap();
@@ -322,9 +476,26 @@ function computeRecencyMultiplier(entry, nowMs) {
   return Math.max(MIN_DECAY_FACTOR, decayed);
 }
 
+export function computeLexicalRelevance(entry, queryTokens) {
+  if (!entry) return 0;
+  const resolved =
+    typeof queryTokens === "string"
+      ? packHybridTokens(extractHybridTokens(queryTokens))
+      : queryTokens;
+  if (!resolved || (resolved.words.size === 0 && resolved.bigrams.size === 0)) {
+    return 0;
+  }
+  const cachedTokens = getCachedEntryTokens(entry);
+  const triggerScore = computeOverlapScoreFromTokens(resolved, cachedTokens.trigger) * 2.5;
+  const tagScore = computeOverlapScoreFromTokens(resolved, cachedTokens.tags) * 2.2;
+  const titleScore = computeOverlapScoreFromTokens(resolved, cachedTokens.title) * 2.0;
+  const summaryScore = computeOverlapScoreFromTokens(resolved, cachedTokens.summary) * 1.3;
+  return Math.round((triggerScore + tagScore + titleScore + summaryScore) * 10000) / 10000;
+}
+
 export function scoreMemoryEntry(
   entry,
-  { queryTokens, repoKey = "", role = "", nowMs = Date.now(), skipLexical = false } = {},
+  { queryTokens, repoKey = "", role = "", nowMs = Date.now(), skipLexical = false, lexicalScore = null } = {},
 ) {
   let score = 0;
 
@@ -346,23 +517,24 @@ export function scoreMemoryEntry(
   }
 
   // 3. Lexical + CJK bigram relevance across key fields (uses cached pre-tokenized sets)
-  if (!skipLexical && queryTokens && (queryTokens.words.size > 0 || queryTokens.bigrams.size > 0)) {
-    const cachedTokens = getCachedEntryTokens(entry);
-    const triggerScore = computeOverlapScoreFromTokens(queryTokens, cachedTokens.trigger) * 2.5;
-    const tagScore = computeOverlapScoreFromTokens(queryTokens, cachedTokens.tags) * 2.2;
-    const titleScore = computeOverlapScoreFromTokens(queryTokens, cachedTokens.title) * 2.0;
-    const summaryScore = computeOverlapScoreFromTokens(queryTokens, cachedTokens.summary) * 1.3;
-    score += triggerScore + tagScore + titleScore + summaryScore;
+  if (!skipLexical) {
+    const lex =
+      typeof lexicalScore === "number" && Number.isFinite(lexicalScore)
+        ? lexicalScore
+        : computeLexicalRelevance(entry, queryTokens);
+    score += lex;
   }
 
-  // 4. Confidence & reinforcement
+  // 4. Confidence weighting (hitCount Matthew-effect boost intentionally removed)
   const confidence = Math.max(0, Math.min(1, Number(entry.confidence ?? 0.8)));
   score *= 0.6 + 0.4 * confidence;
-  score += Math.min(1.5, 0.35 * Math.log1p(Math.max(0, Number(entry.hitCount || 0))));
 
-  // 5. Pinned boost & freshness decay
+  // 5. Pinned boost, flag penalty & freshness decay
   if (entry.pinned) {
     score += 1.8;
+  }
+  if (Number(entry.flagCount || 0) > 0) {
+    score *= FLAG_PENALTY_FACTOR;
   }
   score *= computeRecencyMultiplier(entry, nowMs);
 
@@ -402,7 +574,7 @@ function formatSingleMemoryCard(memory, maxCardChars = 520) {
 export function formatMemoriesForPrompt({
   selected = [],
   workflowIndex = [],
-  maxChars = 2400,
+  maxChars = 1800,
   mode = "collab",
 } = {}) {
   if ((!selected || selected.length === 0) && (!workflowIndex || workflowIndex.length === 0)) {
@@ -468,9 +640,10 @@ export function retrieveMemories(
     role = "",
     kinds = null,
     scopeFilter = "",
-    maxItems = 5,
-    maxWorkflowIndex = 6,
-    maxChars = 2400,
+    maxItems = 4,
+    maxWorkflowIndex = 3,
+    maxChars = 1800,
+    minRelevanceScore = DEFAULT_MIN_RELEVANCE_SCORE,
     includePending = false,
     mode = "collab",
     nowMs = Date.now(),
@@ -485,6 +658,10 @@ export function retrieveMemories(
   const roleLower = String(role || "").trim().toLowerCase();
   const allowedKinds = Array.isArray(kinds) && kinds.length > 0 ? new Set(kinds.map((k) => String(k).toLowerCase())) : null;
   const scopeOnly = String(scopeFilter || "").trim().toLowerCase();
+  const hasRawQuery = String(query || "").trim().length > 0;
+  const effectiveMinRelevance = Number.isFinite(Number(minRelevanceScore))
+    ? Math.max(0, Number(minRelevanceScore))
+    : DEFAULT_MIN_RELEVANCE_SCORE;
 
   const allEntries = memoryStore.getIndexEntries();
 
@@ -549,17 +726,22 @@ export function retrieveMemories(
     }
   }
 
-  // 2. Score all candidates
-  const scored = candidates.map((entry) => ({
-    entry,
-    score: scoreMemoryEntry(entry, {
+  // 2. Score all candidates (preserving pure lexicalScore for relevance gating)
+  const scored = candidates.map((entry) => {
+    const skipLexical = !hasQueryTokens || (lexicalHitIds !== null && !lexicalHitIds.has(entry.id));
+    const lexicalScore = skipLexical ? 0 : computeLexicalRelevance(entry, queryTokens);
+    const score = scoreMemoryEntry(entry, {
       queryTokens,
       repoKey: normalizedRepo,
       role: roleLower,
       nowMs,
-      skipLexical: lexicalHitIds !== null && !lexicalHitIds.has(entry.id),
-    }),
-  }));
+      skipLexical,
+      lexicalScore,
+    });
+    const isSameRepo =
+      entry.scope === "repo" && Boolean(repoLower) && String(entry.repoKey || "").toLowerCase() === repoLower;
+    return { entry, score, lexicalScore, isSameRepo };
+  });
 
   scored.sort(
     (a, b) =>
@@ -568,7 +750,14 @@ export function retrieveMemories(
       (Number(b.entry.updatedAt) || 0) - (Number(a.entry.updatedAt) || 0),
   );
 
-  // 3. Pinned guarantee (up to MAX_PINNED_GUARANTEE) + Top-K fill
+  const applyLexicalGate = hasRawQuery && effectiveMinRelevance > 0;
+  const isGuaranteedGlobalPreference = (entry) =>
+    entry.scope === "global" &&
+    entry.kind === "preference" &&
+    Number(entry.confidence ?? 0) >= 0.9 &&
+    !(Number(entry.flagCount || 0) > 0);
+
+  // 3. Pinned guarantee (up to MAX_PINNED_GUARANTEE) + relevance-gated Top-K fill
   const selectedIds = new Set();
   const orderedSelectedEntries = [];
 
@@ -581,6 +770,9 @@ export function retrieveMemories(
   for (const s of scored) {
     if (orderedSelectedEntries.length >= maxItems) break;
     if (selectedIds.has(s.entry.id)) continue;
+    if (applyLexicalGate && s.lexicalScore < effectiveMinRelevance && !isGuaranteedGlobalPreference(s.entry)) {
+      continue;
+    }
     selectedIds.add(s.entry.id);
     orderedSelectedEntries.push(s);
   }
@@ -589,20 +781,28 @@ export function retrieveMemories(
   orderedSelectedEntries.sort((a, b) => b.score - a.score);
 
   const selected = orderedSelectedEntries
-    .map(({ entry, score }) => {
+    .map(({ entry, score, lexicalScore }) => {
       const full = memoryStore.getMemory(entry.id) || entry;
-      return { ...full, _score: score };
+      return { ...full, _score: score, _lexicalScore: lexicalScore };
     })
     .filter(Boolean);
 
-  // 4. Progressive disclosure: remaining workflow entries as lightweight index
+  // 4. Progressive disclosure: remaining relevant workflow entries as lightweight index
   const workflowIndex = [];
   if (maxWorkflowIndex > 0) {
+    const wfMinLexical = effectiveMinRelevance * 0.6;
+    const sameRepoMinLexical = effectiveMinRelevance * 0.3;
     for (const s of scored) {
       if (workflowIndex.length >= maxWorkflowIndex) break;
       if (selectedIds.has(s.entry.id)) continue;
       if (s.entry.kind !== "workflow") continue;
-      workflowIndex.push({ ...s.entry, _score: s.score });
+      if (applyLexicalGate) {
+        const passWfGate =
+          s.lexicalScore >= wfMinLexical ||
+          (s.isSameRepo && (s.lexicalScore >= sameRepoMinLexical || Boolean(s.entry.pinned)));
+        if (!passWfGate) continue;
+      }
+      workflowIndex.push({ ...s.entry, _score: s.score, _lexicalScore: s.lexicalScore });
     }
   }
 
@@ -613,13 +813,19 @@ export function retrieveMemories(
     mode,
   });
 
+  const totalMatched = applyLexicalGate
+    ? scored.filter(
+        (s) => s.entry.pinned || isGuaranteedGlobalPreference(s.entry) || s.lexicalScore >= effectiveMinRelevance,
+      ).length
+    : candidates.length;
+
   const injectedIds = selected.map((m) => m.id);
   return {
     selected,
     workflowIndex,
     promptText,
     injectedIds,
-    totalMatched: candidates.length,
+    totalMatched,
   };
 }
 

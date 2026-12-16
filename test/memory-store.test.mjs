@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 
 import {
+  DEFAULT_MEMORY_CONFIG,
   MemoryStore,
   normalizeMemoryConfig,
   normalizeRepoKey,
@@ -335,6 +336,183 @@ test("MemoryStore flush() and setWatermark() stay durable and uncorrupted during
   } finally {
     clearInterval(keepAlive);
     fs.promises.writeFile = origWriteFile;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("DEFAULT_MEMORY_CONFIG and normalizeMemoryConfig enforce stricter defaults and minRelevanceScore bounds", () => {
+  assert.equal(DEFAULT_MEMORY_CONFIG.autoDistillOnBatchDone, false);
+  assert.equal(DEFAULT_MEMORY_CONFIG.minDeltaMessages, 8);
+  assert.equal(DEFAULT_MEMORY_CONFIG.maxInjectedMemories, 4);
+  assert.equal(DEFAULT_MEMORY_CONFIG.maxInjectedWorkflowIndex, 3);
+  assert.equal(DEFAULT_MEMORY_CONFIG.maxInjectedChars, 1800);
+  assert.equal(DEFAULT_MEMORY_CONFIG.minRelevanceScore, 0.55);
+
+  const defaults = normalizeMemoryConfig({});
+  assert.equal(defaults.autoDistillOnBatchDone, false);
+  assert.equal(defaults.minDeltaMessages, 8);
+  assert.equal(defaults.maxInjectedMemories, 4);
+  assert.equal(defaults.maxInjectedWorkflowIndex, 3);
+  assert.equal(defaults.maxInjectedChars, 1800);
+  assert.equal(defaults.minRelevanceScore, 0.55);
+
+  assert.equal(normalizeMemoryConfig({ minRelevanceScore: -1 }).minRelevanceScore, 0);
+  assert.equal(normalizeMemoryConfig({ minRelevanceScore: 9.9 }).minRelevanceScore, 3.0);
+  assert.equal(normalizeMemoryConfig({ minRelevanceScore: 1.25 }).minRelevanceScore, 1.25);
+  assert.equal(normalizeMemoryConfig({ minRelevanceScore: "not-a-num" }).minRelevanceScore, 0.55);
+});
+
+test("MemoryStore.batchUpdateMemories supports approve, archive, delete with single index persist", () => {
+  const dir = makeTempDir();
+  try {
+    const store = new MemoryStore({ rootDir: dir, storageDir: "state/memories" });
+    const { memory: m1 } = store.createMemory({
+      kind: "pitfall",
+      scope: "global",
+      title: "待审记忆 A",
+      content: "内容 A",
+      status: "pending",
+      pinned: true,
+    });
+    const { memory: m2 } = store.createMemory({
+      kind: "workflow",
+      scope: "global",
+      title: "待审记忆 B",
+      content: "内容 B",
+      status: "active",
+      pinned: true,
+    });
+    store.flagMemory(m2.id, { reason: "疑似过期" });
+    assert.equal(store.getMemory(m2.id).status, "pending");
+    assert.equal(store.getMemory(m2.id).flagCount, 1);
+
+    const { memory: m3 } = store.createMemory({
+      kind: "preference",
+      scope: "global",
+      title: "将归档并删除记忆 C",
+      content: "内容 C",
+      pinned: true,
+    });
+
+    // Spy on _persistIndex to ensure batchUpdateMemories persists index at most once
+    let persistCalls = 0;
+    const origPersist = store._persistIndex.bind(store);
+    store._persistIndex = () => {
+      persistCalls++;
+      return origPersist();
+    };
+
+    const approveRes = store.batchUpdateMemories({
+      ids: [m1.id, m2.id, m1.id, "mem_nonexistent"],
+      action: "approve",
+    });
+    assert.equal(approveRes.ok, true);
+    assert.deepEqual(approveRes.updatedIds, [m1.id, m2.id]);
+    assert.deepEqual(approveRes.deletedIds, []);
+    assert.equal(approveRes.failed.length, 1);
+    assert.equal(approveRes.failed[0].id, "mem_nonexistent");
+    assert.equal(persistCalls, 1);
+    assert.equal(store.getMemory(m1.id).status, "active");
+    assert.equal(store.getMemory(m2.id).status, "active");
+    assert.equal(store.getMemory(m2.id).flagCount, 0);
+    assert.equal(store.getMemory(m2.id).lastFlagReason, "");
+
+    persistCalls = 0;
+    const archiveRes = store.batchUpdateMemories({ ids: [m2.id, m3.id], action: "archive" });
+    assert.equal(archiveRes.ok, true);
+    assert.deepEqual(archiveRes.updatedIds, [m2.id, m3.id]);
+    assert.equal(persistCalls, 1);
+    assert.equal(store.getMemory(m2.id).status, "archived");
+    assert.equal(store.getMemory(m2.id).pinned, false);
+    assert.equal(store.getMemory(m3.id).status, "archived");
+    assert.equal(store.getMemory(m3.id).pinned, false);
+
+    persistCalls = 0;
+    const delRes = store.batchUpdateMemories({ ids: [m3.id, "mem_missing"], action: "delete" });
+    assert.equal(delRes.ok, true);
+    assert.deepEqual(delRes.deletedIds, [m3.id]);
+    assert.equal(delRes.failed.length, 1);
+    assert.equal(persistCalls, 1);
+    assert.equal(store.getMemory(m3.id), null);
+    assert.equal(delRes.stats.total, 2);
+
+    assert.throws(() => store.batchUpdateMemories({ ids: [m1.id], action: "unknown" }), /Unsupported batch memory action/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("MemoryStore.updateMemory preserveTagsIfEmpty protects tags and replaceAllMemories restores atomically", () => {
+  const dir = makeTempDir();
+  try {
+    const store = new MemoryStore({ rootDir: dir, storageDir: "state/memories" });
+    const { memory: m1 } = store.createMemory({
+      kind: "workflow",
+      scope: "repo",
+      repoKey: "example-server",
+      title: "初始工作流",
+      content: "步骤 1\n步骤 2",
+      tags: ["deploy", "safe"],
+      pinned: true,
+    });
+    const { memory: m2 } = store.createMemory({
+      kind: "pitfall",
+      scope: "global",
+      title: "初始避坑",
+      content: "详细根因与规避",
+      tags: ["git"],
+    });
+    store.setWatermark("chat_keep", { lastDistilledMsgId: "msg_10", lastMeaningfulCount: 8 });
+
+    // preserveTagsIfEmpty: true keeps existing tags when patch passes []
+    const preserved = store.updateMemory(
+      m1.id,
+      { content: "步骤 1\n步骤 2\n步骤 3", tags: [] },
+      { preserveTagsIfEmpty: true },
+    );
+    assert.deepEqual(preserved.memory.tags, ["deploy", "safe"]);
+
+    // Default (preserveTagsIfEmpty: false) allows explicitly clearing tags
+    const cleared = store.updateMemory(m1.id, { tags: [] });
+    assert.deepEqual(cleared.memory.tags, []);
+
+    // Restore tags and take snapshot before destructive edits
+    store.updateMemory(m1.id, { tags: ["deploy", "safe"] });
+    const snapshot = store.getAllMemories();
+    assert.equal(snapshot.length, 2);
+
+    // Mutate heavily: add m3, archive m1, delete m2
+    const { memory: m3 } = store.createMemory({
+      kind: "preference",
+      scope: "global",
+      title: "新增临时记忆",
+      content: "回滚后应被彻底删除",
+    });
+    store.updateMemory(m1.id, { status: "archived", pinned: false, title: "已被改坏" });
+    store.deleteMemory(m2.id);
+    assert.equal(store.getStats().total, 2);
+    assert.equal(store.getMemory(m2.id), null);
+
+    // Roll back via replaceAllMemories keeping watermarks
+    const revBefore = store._revision;
+    const restored = store.replaceAllMemories(snapshot, { preserveWatermarks: true });
+    assert.equal(restored.ok, true);
+    assert.equal(restored.restoredCount, 2);
+    assert.ok(store._revision > revBefore);
+
+    // Verify both in-memory and cold reload from disk
+    const reloaded = new MemoryStore({ rootDir: dir, storageDir: "state/memories" });
+    reloaded.load();
+    assert.equal(reloaded.getStats().total, 2);
+    assert.equal(reloaded.getMemory(m1.id)?.status, "active");
+    assert.equal(reloaded.getMemory(m1.id)?.pinned, true);
+    assert.equal(reloaded.getMemory(m1.id)?.title, "初始工作流");
+    assert.deepEqual(reloaded.getMemory(m1.id)?.tags, ["deploy", "safe"]);
+    assert.equal(reloaded.getMemory(m2.id)?.title, "初始避坑");
+    assert.equal(reloaded.getMemory(m3.id), null);
+    assert.equal(fs.existsSync(path.join(store.itemsDir, `${m3.id}.json`)), false);
+    assert.equal(reloaded.getWatermark("chat_keep")?.lastDistilledMsgId, "msg_10");
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

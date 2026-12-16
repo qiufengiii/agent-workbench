@@ -43,7 +43,7 @@ import {
   normalizeChatRefAttachment,
   searchReferenceableChats,
 } from "./chat-reference.mjs";
-import { normalizeMemoryConfig } from "./memory-store.mjs";
+import { DEFAULT_MEMORY_CONFIG, normalizeMemoryConfig } from "./memory-store.mjs";
 import {
   buildRetrievalQueryFromChat,
   formatMemoryLookupResultForPrompt,
@@ -3792,6 +3792,18 @@ export class CollabChatManager {
         }
       : null;
 
+    let lastOwnerMessageAt = 0;
+    for (let i = rawTimeline.length - 1; i >= 0; i--) {
+      const m = rawTimeline[i];
+      if (m && (m.kind === "owner" || m.sender?.role === "owner")) {
+        const ts = Number(m.ts || 0);
+        if (Number.isFinite(ts) && ts > 0) {
+          lastOwnerMessageAt = ts;
+          break;
+        }
+      }
+    }
+
     const pinned = Boolean(chat.pinned);
     const rawPinnedAt = Number(chat.pinnedAt || 0);
     const pinnedAt = pinned && Number.isFinite(rawPinnedAt) && rawPinnedAt > 0 ? rawPinnedAt : 0;
@@ -3837,6 +3849,7 @@ export class CollabChatManager {
         busyCount,
         busy: busyCount > 0,
         lastMessagePreview,
+        lastOwnerMessageAt,
       };
     }
 
@@ -3871,6 +3884,7 @@ export class CollabChatManager {
       busyCount,
       busy: busyCount > 0,
       lastMessagePreview,
+      lastOwnerMessageAt,
     };
   }
 
@@ -7705,9 +7719,15 @@ export class CollabChatManager {
                     query: retrievalQuery,
                     repoKey,
                     role: member.role,
-                    maxItems: this._memoryConfig.maxInjectedMemories || 5,
-                    maxWorkflowIndex: this._memoryConfig.maxInjectedWorkflowIndex ?? 6,
-                    maxChars: this._memoryConfig.maxInjectedChars || 2400,
+                    maxItems:
+                      this._memoryConfig?.maxInjectedMemories ?? DEFAULT_MEMORY_CONFIG.maxInjectedMemories,
+                    maxWorkflowIndex:
+                      this._memoryConfig?.maxInjectedWorkflowIndex ??
+                      DEFAULT_MEMORY_CONFIG.maxInjectedWorkflowIndex,
+                    maxChars:
+                      this._memoryConfig?.maxInjectedChars ?? DEFAULT_MEMORY_CONFIG.maxInjectedChars,
+                    minRelevanceScore:
+                      this._memoryConfig?.minRelevanceScore ?? DEFAULT_MEMORY_CONFIG.minRelevanceScore,
                     mode: "collab",
                   });
                   if (retrieved.promptText) {
@@ -9829,6 +9849,7 @@ export class CollabChatManager {
             scopeFilter: action.scope || "",
             maxItems: Math.min(10, Math.max(1, Number(action.limit) || 6)),
             maxWorkflowIndex: 0,
+            minRelevanceScore: 0,
             includePending: Boolean(action.includePending),
           });
           if (retrieved.injectedIds.length > 0) {
