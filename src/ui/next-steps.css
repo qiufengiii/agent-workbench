@@ -1,0 +1,284 @@
+/* ==========================================================================
+   Agent Workbench — Message Next-Steps Suggestions Styles
+   Calm Monochrome desktop aesthetic · Light & Dark (html.dark) themes.
+   Reuses design tokens from src/ui/styles.css. Zero spinners / pulse / color bars.
+   ========================================================================== */
+
+.gc-next-steps {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  margin-top: 6px;
+  box-sizing: border-box;
+}
+
+.gc-next-steps.is-compact {
+  margin-top: 4px;
+  gap: 5px;
+}
+
+/* History (non-latest) messages keep subtle visual weight until hovered/focused */
+.gc-next-steps.is-history {
+  opacity: 0.74;
+  transition: opacity 0.14s ease;
+}
+
+.gc-next-steps.is-history:hover,
+.gc-next-steps.is-history:focus-within,
+.gc-row:hover .gc-next-steps.is-history {
+  opacity: 1;
+}
+
+/* ==================== Individual Suggestion Action Chip ==================== */
+
+.gc-next-step-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 27px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 4px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(24, 24, 27, 0.095);
+  background: var(--surface);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 12.2px;
+  font-weight: 460;
+  line-height: 1.38;
+  text-align: left;
+  cursor: pointer;
+  user-select: none;
+  box-sizing: border-box;
+  box-shadow: none;
+  transition:
+    background 0.12s ease,
+    border-color 0.12s ease,
+    color 0.12s ease,
+    opacity 0.12s ease;
+}
+
+.gc-next-steps.is-compact .gc-next-step-btn {
+  min-height: 24px;
+  padding: 3px 8px;
+  border-radius: 7px;
+  font-size: 11.6px;
+}
+
+/* Latest message: crisp, immediately actionable monochrome surface */
+.gc-next-steps.is-latest .gc-next-step-btn {
+  background: var(--surface);
+  border-color: rgba(24, 24, 27, 0.105);
+  color: var(--text);
+}
+
+.gc-next-steps.is-latest .gc-next-step-btn:hover:not(:disabled) {
+  background: var(--surface-subtle);
+  border-color: rgba(24, 24, 27, 0.17);
+  color: var(--text);
+}
+
+.gc-next-steps.is-latest .gc-next-step-btn:active:not(:disabled) {
+  background: var(--topbar-active);
+  border-color: rgba(24, 24, 27, 0.2);
+}
+
+/* History message: quiet hairline chip that clarifies cleanly on interaction */
+.gc-next-steps.is-history .gc-next-step-btn {
+  background: transparent;
+  border-color: rgba(24, 24, 27, 0.075);
+  color: var(--text-muted);
+}
+
+.gc-next-steps.is-history .gc-next-step-btn:hover:not(:disabled) {
+  background: var(--surface-subtle);
+  border-color: rgba(24, 24, 27, 0.15);
+  color: var(--text);
+}
+
+.gc-next-steps.is-history .gc-next-step-btn:active:not(:disabled) {
+  background: var(--topbar-active);
+  border-color: rgba(24, 24, 27, 0.18);
+}
+
+/* Keyboard focus ring — restrained neutral outline */
+.gc-next-step-btn:focus-visible {
+  outline: 1.5px solid var(--border-strong);
+  outline-offset: 1px;
+}
+
+/* Executed state: clickable, never disabled, zero checkmark symbols */
+.gc-next-steps .gc-next-step-btn.is-executed {
+  background: transparent;
+  border-color: rgba(24, 24, 27, 0.065);
+  color: var(--text-muted);
+}
+
+.gc-next-steps .gc-next-step-btn.is-executed:hover:not(:disabled) {
+  background: var(--surface-subtle);
+  border-color: rgba(24, 24, 27, 0.15);
+  color: var(--text);
+}
+
+.gc-next-steps .gc-next-step-btn.is-executed:active:not(:disabled) {
+  background: var(--topbar-active);
+  border-color: rgba(24, 24, 27, 0.18);
+}
+
+/* Running state: calm recessed surface, text status only (no spinner/pulse) */
+.gc-next-steps .gc-next-step-btn.is-running,
+.gc-next-steps .gc-next-step-btn:disabled {
+  background: var(--surface-subtle);
+  border-color: rgba(24, 24, 27, 0.075);
+  color: var(--text-muted);
+  opacity: 0.78;
+  cursor: not-allowed;
+}
+
+/* Inner typography: muted @target prefix, wrapping label, calm running hint */
+.gc-next-step-target {
+  color: var(--text-muted);
+  font-size: 11.4px;
+  font-weight: 500;
+  line-height: 1.3;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: color 0.12s ease;
+}
+
+.gc-next-step-btn:hover:not(:disabled) .gc-next-step-target {
+  color: var(--text-secondary);
+}
+
+.gc-next-step-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.gc-next-step-status {
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 450;
+  line-height: 1.25;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* ==================== Dark Theme (html.dark) ==================== */
+
+html.dark .gc-next-step-btn {
+  background: rgba(255, 255, 255, 0.036);
+  border-color: rgba(255, 255, 255, 0.095);
+  color: var(--text-secondary);
+}
+
+html.dark .gc-next-steps.is-latest .gc-next-step-btn {
+  background: rgba(255, 255, 255, 0.042);
+  border-color: rgba(255, 255, 255, 0.105);
+  color: #e4e4e7;
+}
+
+html.dark .gc-next-steps.is-latest .gc-next-step-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.082);
+  border-color: rgba(255, 255, 255, 0.175);
+  color: var(--text);
+}
+
+html.dark .gc-next-steps.is-latest .gc-next-step-btn:active:not(:disabled) {
+  background: rgba(255, 255, 255, 0.12);
+  border-color: rgba(255, 255, 255, 0.22);
+}
+
+html.dark .gc-next-steps.is-history .gc-next-step-btn {
+  background: transparent;
+  border-color: rgba(255, 255, 255, 0.072);
+  color: var(--text-muted);
+}
+
+html.dark .gc-next-steps.is-history .gc-next-step-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.068);
+  border-color: rgba(255, 255, 255, 0.155);
+  color: var(--text);
+}
+
+html.dark .gc-next-steps.is-history .gc-next-step-btn:active:not(:disabled) {
+  background: rgba(255, 255, 255, 0.105);
+  border-color: rgba(255, 255, 255, 0.2);
+}
+
+html.dark .gc-next-steps .gc-next-step-btn.is-executed {
+  background: transparent;
+  border-color: rgba(255, 255, 255, 0.06);
+  color: var(--text-muted);
+}
+
+html.dark .gc-next-steps .gc-next-step-btn.is-executed:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.068);
+  border-color: rgba(255, 255, 255, 0.15);
+  color: var(--text);
+}
+
+html.dark .gc-next-steps .gc-next-step-btn.is-executed:active:not(:disabled) {
+  background: rgba(255, 255, 255, 0.105);
+  border-color: rgba(255, 255, 255, 0.2);
+}
+
+html.dark .gc-next-steps .gc-next-step-btn.is-running,
+html.dark .gc-next-steps .gc-next-step-btn:disabled {
+  background: rgba(255, 255, 255, 0.03);
+  border-color: rgba(255, 255, 255, 0.075);
+  color: var(--text-muted);
+  opacity: 0.78;
+}
+
+html.dark .gc-next-step-target {
+  color: var(--text-muted);
+}
+
+html.dark .gc-next-step-btn:hover:not(:disabled) .gc-next-step-target {
+  color: var(--text-secondary);
+}
+
+/* ==================== Narrow / Split / Mobile Adaptation ==================== */
+
+.workspace-main.split-active .gc-next-steps,
+.workspace-main.workbench-active .gc-next-steps {
+  gap: 5px;
+}
+
+@media (max-width: 768px) {
+  .gc-next-steps {
+    gap: 6px;
+    margin-top: 6px;
+  }
+
+  .gc-next-step-btn {
+    min-height: 30px;
+    padding: 5px 10px;
+    font-size: 12.4px;
+  }
+
+  .gc-next-steps.is-history {
+    opacity: 0.86;
+  }
+}
+
+@media (hover: none), (pointer: coarse) {
+  .gc-next-steps.is-history {
+    opacity: 0.88;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .gc-next-steps.is-history,
+  .gc-next-step-btn,
+  .gc-next-step-target {
+    transition: none;
+  }
+}
