@@ -1,3 +1,5 @@
+import { NEXT_STEPS_ACTION_TYPES } from "./next-steps.mjs";
+
 export const DEFAULT_VERIFY_MAX_ATTEMPTS = 2;
 
 const VALID_VERIFICATION_STATUSES = new Set(["idle", "checking", "passed", "retrying", "failed"]);
@@ -437,7 +439,13 @@ export function inspectTurnCompletion({
   const failedActions = [];
 
   const safeActions = Array.isArray(parsedActions) ? parsedActions : [];
+  const executableActions = safeActions.filter(
+    (a) => !NEXT_STEPS_ACTION_TYPES.has(String(a?.type || "").trim().toLowerCase()),
+  );
   const safeResults = Array.isArray(actionResults) ? actionResults : [];
+  const effectiveResults = safeResults.filter(
+    (r) => r && !NEXT_STEPS_ACTION_TYPES.has(String(r.type || "").trim().toLowerCase()),
+  );
   const safeParseErrors = Array.isArray(parseErrors) ? parseErrors.filter(Boolean) : [];
   const hasCallerCleanText = typeof cleanText === "string" && (cleanText.length > 0 || Boolean(rawResponse));
   const effectiveClean = hasCallerCleanText
@@ -475,7 +483,7 @@ export function inspectTurnCompletion({
       }
     }
 
-    if (!effectiveClean && safeActions.length === 0 && safeParseErrors.length === 0) {
+    if (!effectiveClean && executableActions.length === 0 && safeParseErrors.length === 0) {
       issues.push("回复正文为空且未产出任何有效协作动作");
       retryable = true;
     }
@@ -586,9 +594,9 @@ export function inspectTurnCompletion({
       } else {
         summary = `已完成阶段汇报（等待外部确认，${doneCnt}/${progress.totalSteps} 步）`;
       }
-    } else if (safeResults.length > 0) {
-      const okCnt = safeResults.filter((r) => r.ok).length;
-      summary = `结果符合预期（${okCnt}/${safeResults.length} 项协作动作已生效）`;
+    } else if (effectiveResults.length > 0) {
+      const okCnt = effectiveResults.filter((r) => r.ok).length;
+      summary = `结果符合预期（${okCnt}/${effectiveResults.length} 项协作动作已生效）`;
     }
     return {
       ok: true,

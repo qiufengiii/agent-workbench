@@ -59,6 +59,13 @@ import {
 } from "./ask-user-question.mjs";
 import { resolveRepoRoleRules } from "./repo-role-rules.mjs";
 import { formatActiveWatchesPromptBlock, formatWatchTriggerPrompt } from "./browser-watcher.mjs";
+import {
+  NEXT_STEPS_ACTION_PROMPT,
+  NEXT_STEPS_ACTION_TYPES,
+  NEXT_STEPS_GUIDANCE_PROMPT,
+  extractNextStepsFromActions,
+  resolveMessageNextSteps,
+} from "./next-steps.mjs";
 
 export const ACTIVE_MR_STATUSES = new Set(["queued", "preparing", "reviewing", "fixing", "merging"]);
 
@@ -1794,6 +1801,7 @@ export function buildRoleSystemPrompt(
     "- 保存高价值可复用长期经验（当主人要求记住某流程/规范，或总结出稳定 SOP/避坑教训时）：{\"type\":\"save_memory\",\"kind\":\"workflow|pitfall|preference|repo_knowledge\",\"scope\":\"global|repo\",\"repoKey\":\"可选仓库名\",\"roles\":[\"all\"],\"title\":\"标题\",\"summary\":\"一句话摘要\",\"trigger\":\"适用场景\",\"content\":\"详细步骤或要点\",\"antiPatterns\":[\"可选避坑禁区\"],\"tags\":[\"标签\"]}",
     "- 纠偏过时记忆（执行中发现已注入的某条记忆过时或与最新代码冲突时）：{\"type\":\"flag_memory\",\"memoryId\":\"<mem_xxx>\",\"reason\":\"说明为何过时及新事实\"}",
     "- 向用户发起结构化询问（仅在真正需要用户做方案决策、偏好确认或补充关键外部信息时克制使用，可自行判断的常规工程细节严禁频繁弹窗打扰；优先使用本协议而非原生 ask_question）：{\"type\":\"ask_user_question\",\"title\":\"可选标题\",\"context\":\"可选简短上下文\",\"questions\":[{\"header\":\"短标签\",\"question\":\"问题正文\",\"multiSelect\":false,\"allowOther\":true,\"options\":[{\"label\":\"(Recommended) 推荐方案\",\"description\":\"简短说明\",\"recommended\":true},{\"label\":\"备选方案\"}]}]}",
+    NEXT_STEPS_ACTION_PROMPT,
     AUTOMATION_ACTION_PROMPT,
     ...pluginHints,
   ];
@@ -1849,6 +1857,8 @@ export function buildRoleSystemPrompt(
       "",
       ...browserBlock,
       "",
+      NEXT_STEPS_GUIDANCE_PROMPT,
+      "",
       ...protocolBlock,
       "- 回发结果到外部会话（主管理或他人 PR/MR 评审员可用）：{\"type\":\"send_external_reply\",\"text\":\"回复正文\",\"sessionId\":\"可选，默认回发本群关联外部会话\",\"refMsgId\":\"可选，传auto自动引用最近触发消息\",\"mentionSender\":true,\"mentions\":[{\"uid\":\"可选目标uid\",\"name\":\"目标名称\"}]}",
       "- 更新本群信息：{\"type\":\"update_chat\",\"title\":\"新标题\",\"defaultCwd\":\"可选目录\",\"autoReplyOnComplete\":false}",
@@ -1884,6 +1894,8 @@ export function buildRoleSystemPrompt(
       "",
       ...browserBlock,
       "",
+      NEXT_STEPS_GUIDANCE_PROMPT,
+      "",
       ...protocolBlock,
     ]
       .filter(Boolean)
@@ -1909,6 +1921,8 @@ export function buildRoleSystemPrompt(
       member.systemPrompt ? `\n【补充角色设定】\n${member.systemPrompt}` : "",
       "",
       ...browserBlock,
+      "",
+      NEXT_STEPS_GUIDANCE_PROMPT,
       "",
       ...protocolBlock,
     ]
@@ -1994,6 +2008,8 @@ export function buildRoleSystemPrompt(
       "",
       ...browserBlock,
       "",
+      NEXT_STEPS_GUIDANCE_PROMPT,
+      "",
       ...protocolBlock,
       "- 回发评审结果到外部会话（支持精准 @ 发起人并引用原消息）：{\"type\":\"send_external_reply\",\"text\":\"评审结论正文\",\"sessionId\":\"可选，默认本群关联外部会话\",\"refMsgId\":\"auto或原消息ID\",\"mentionSender\":true,\"mentions\":[{\"uid\":\"目标uid\",\"name\":\"目标名称\"}]}",
     ]
@@ -2039,6 +2055,8 @@ export function buildRoleSystemPrompt(
       pluginRoleRulesBlock,
       member.systemPrompt ? `\n【专属角色设定】\n${member.systemPrompt}` : "",
       "",
+      NEXT_STEPS_GUIDANCE_PROMPT,
+      "",
       ...protocolBlock,
     ]
       .filter(Boolean)
@@ -2054,6 +2072,8 @@ export function buildRoleSystemPrompt(
     externalRoleRulesBlock,
     pluginRoleRulesBlock,
     member.systemPrompt ? `\n【专属角色设定】\n${member.systemPrompt}` : "",
+    "",
+    NEXT_STEPS_GUIDANCE_PROMPT,
     "",
     ...protocolBlock,
   ]
@@ -8248,7 +8268,12 @@ export class CollabChatManager {
               throw emptyErr;
             }
 
-            const { cleanText, actions, parseErrors } = extractGroupActionsFromText(rawResponse);
+            const { cleanText, actions: rawActions, parseErrors } = extractGroupActionsFromText(rawResponse);
+            const {
+              nextSteps: actionNextSteps,
+              remainingActions: actions,
+              hasSuggestionAction,
+            } = extractNextStepsFromActions(rawActions);
             const hasAskUserQuestionInTurn =
               actions.some((a) => ASK_USER_QUESTION_ACTION_TYPES.has(String(a?.type || "").trim())) ||
               nativePendingQuestions.length > 0;
@@ -8339,15 +8364,26 @@ export class CollabChatManager {
             member.status = preCheck.ok ? "idle" : "error";
 
             const hasAutomation = actions.some((a) => String(a?.type || "").trim() === "create_automation");
+            const isFailurePlaceholder = Boolean(preCheck.missedAutomation || !preCheck.ok);
             let replyText = preCheck.missedAutomation
               ? "定时任务未保存到 App。本轮回复缺少 create_automation 动作。"
-              : cleanText || (actions.length > 0 ? `已执行 ${actions.length} 项协作动作。` : rawResponse);
+              : cleanText ||
+                (actions.length > 0
+                  ? `已执行 ${actions.length} 项协作动作。`
+                  : hasSuggestionAction
+                    ? "已生成下一步建议。"
+                    : rawResponse);
             if (
               !hasAutomation &&
               turnWorkLog.some((w) => w.kind === "tool" && w.toolName === "schedule" && w.state === "done")
             ) {
               replyText += "\n\n本轮调用的会话计时器不会保存到 App 的「定时任务」。";
             }
+
+            const resolvedNextSteps = resolveMessageNextSteps({
+              explicitNextSteps: actionNextSteps,
+              text: isFailurePlaceholder ? "" : cleanText || replyText,
+            });
 
             // Record message BEFORE executing handoffs so target roles see this message in their delta.
             // Defer disk write until turn completion settles actions + checkpoint + resource sync (collapses 5-7 writes into 1).
@@ -8364,6 +8400,7 @@ export class CollabChatManager {
                 },
                 text: hasAutomation ? "正在向 App 提交定时任务。" : replyText,
                 actions: [],
+                ...(resolvedNextSteps.length > 0 ? { nextSteps: resolvedNextSteps } : {}),
                 workLog: turnWorkLog,
                 ...(turnUsage ? { usage: turnUsage } : {}),
                 ...(turnCheckpointId ? { checkpointId: turnCheckpointId } : {}),
@@ -8399,8 +8436,12 @@ export class CollabChatManager {
                 const tasks = actionResults.filter((r) => r.type === "create_automation");
                 const receipts = tasks.map((task) => `${task.label}：${task.summary}`);
                 // Model prose precedes the write and may claim success even for a failed task.
-                if (cleanText && tasks.every((task) => task.ok)) receipts.unshift(cleanText);
+                const allOk = tasks.every((task) => task.ok);
+                if (cleanText && allOk) receipts.unshift(cleanText);
                 msgEntry.text = receipts.join("\n\n");
+                if (!allOk && actionNextSteps.length === 0) {
+                  delete msgEntry.nextSteps;
+                }
               }
               this._emitChatUpdated(chat, { persist: false });
             }
@@ -9493,6 +9534,17 @@ export class CollabChatManager {
   async _executeGroupAction(chat, actor, action, sourceEntry, turnCtx = null) {
     const type = String(action?.type || "").trim();
     const base = { type, ok: false, label: type, summary: "" };
+
+    if (NEXT_STEPS_ACTION_TYPES.has(type.toLowerCase())) {
+      return {
+        ...base,
+        type: type.toLowerCase(),
+        ok: true,
+        ignored: true,
+        label: "下一步建议已挂载",
+        summary: "由消息下方建议按钮展示",
+      };
+    }
 
     try {
       switch (type) {

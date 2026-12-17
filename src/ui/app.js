@@ -121,6 +121,8 @@ const state = {
   chatLongMsgExpandState: new Map(), // chatId -> Map(msgId -> boolean)
   chatSystemGroupExpandState: new Map(), // chatId -> Map(groupKey -> boolean)
   chatSystemPillExpandState: new Map(), // chatId -> Map(msgId -> boolean)
+  chatNextStepRunning: new Map(), // chatId -> stepKey
+  chatNextStepExecuted: new Map(), // chatId -> Set<stepKey>
   liveBarExpanded: new Set(), // chatId set when >3 parallel workers attached bar is expanded
   openQueuePopover: null, // { chatId, memberId } | null
   liveStepsCollapsed: new Set(), // "${chatId}:${memberId}" live bubble mini steps manually collapsed state (default expanded)
@@ -9727,6 +9729,53 @@ function hydrateWorkerCardBody(cardEl, chatId) {
   }
 }
 
+function syncNextStepButtonsInContainer(root, chatId) {
+  if (!root || !chatId) return;
+  const runningKey = state.chatNextStepRunning.get(chatId) || "";
+  const executedSet = state.chatNextStepExecuted.get(chatId) || null;
+  const makeKey = window.WorkbenchNextSteps?.makeStepKey;
+  root.querySelectorAll(".gc-next-step-btn[data-next-step-exec]").forEach((btn) => {
+    const msgId = String(btn.getAttribute("data-msg-id") || "").trim();
+    const stepId = String(btn.getAttribute("data-step-id") || "").trim();
+    const key = typeof makeKey === "function" ? makeKey(msgId, stepId) : `${msgId}:${stepId}`;
+    const isRunning = Boolean(runningKey && runningKey === key);
+    const isExecuted = Boolean(executedSet && executedSet.has(key));
+    btn.classList.toggle("is-running", isRunning);
+    btn.classList.toggle("is-executed", isExecuted);
+    btn.disabled = isRunning;
+    if (isRunning) {
+      btn.setAttribute("aria-busy", "true");
+    } else {
+      btn.removeAttribute("aria-busy");
+    }
+    let statusEl = btn.querySelector(".gc-next-step-status");
+    if (isRunning) {
+      if (!statusEl) {
+        statusEl = document.createElement("span");
+        statusEl.className = "gc-next-step-status";
+        statusEl.setAttribute("aria-live", "polite");
+        statusEl.textContent = "执行中…";
+        btn.appendChild(statusEl);
+      }
+    } else if (statusEl) {
+      statusEl.remove();
+    }
+  });
+}
+
+function syncNextStepButtonsForChat(chatId, extraRoot = null) {
+  if (!chatId) return;
+  const roots = new Set();
+  if (extraRoot) roots.add(extraRoot);
+  const primary = document.getElementById("primaryPane");
+  const secondary = document.getElementById("secondaryPane");
+  if (primary && primary._gcRenderMeta?.chatId === chatId) roots.add(primary);
+  if (secondary && secondary._gcRenderMeta?.chatId === chatId) roots.add(secondary);
+  for (const root of roots) {
+    syncNextStepButtonsInContainer(root, chatId);
+  }
+}
+
 function renderWorkerSummaryCardHtml(
   chat,
   item,
@@ -9747,6 +9796,7 @@ function renderWorkerSummaryCardHtml(
     snippet,
     wlMeta,
     expanded = false,
+    nextStepsHtml = "",
   },
 ) {
   const role = sender.role || "custom";
@@ -9807,40 +9857,43 @@ function renderWorkerSummaryCardHtml(
 
   return `
     <article class="gc-row gc-row-worker-card ${item.level === "error" ? "gc-level-error" : ""}" id="gc-msg-${esc(item.id)}" data-msg-id="${esc(item.id)}" data-sender-member-id="${esc(sender.memberId || "")}" data-role="${esc(role)}">
-      <div class="gc-worker-card ${expanded ? "is-expanded" : ""} ${item.level === "error" ? "is-error" : ""} ${item.level === "warn" ? "is-warn" : ""}" data-worker-card="${esc(item.id)}" data-role="${esc(role)}">
-        <div class="gc-worker-card-head" data-worker-card-trigger="${esc(item.id)}">
-          ${renderRoleAvatar(role, {
-            size: "sm",
-            label: sender.label,
-            busy: isBusy,
-            clickable: isOnline,
-            memberId: sender.memberId,
-            instanceBadge: senderInstIdx,
-            title: senderTip,
-          })}
-          <div class="gc-worker-head-main">
-            <div class="gc-worker-head-top">
-              ${
-                isOnline
-                  ? `<button type="button" class="gc-sender-name clickable" data-mention-id="${esc(sender.memberId)}" data-mention-label="${esc(sender.label)}" title="${esc(senderTip || `点击 @${sender.label}`)}">${esc(sender.label)}</button>`
-                  : `<span class="gc-sender-name" title="${esc(senderTip)}">${esc(sender.label)}</span>`
-              }
-              ${showBadge ? `<span class="gc-role-badge gc-role-${esc(role)}">${esc(sender.roleTag)}</span>` : ""}
-              ${subtitleHtml}
-              ${retryBtnHtml}
-              ${stepPillHtml}
-              ${elapsedPillHtml}
-              ${diffHtml}
-              <span class="gc-msg-time" title="${esc(fmtTime(item.ts))}">${fmtTimeShort(item.ts)}</span>
+      <div class="gc-msg-col">
+        <div class="gc-worker-card ${expanded ? "is-expanded" : ""} ${item.level === "error" ? "is-error" : ""} ${item.level === "warn" ? "is-warn" : ""}" data-worker-card="${esc(item.id)}" data-role="${esc(role)}">
+          <div class="gc-worker-card-head" data-worker-card-trigger="${esc(item.id)}">
+            ${renderRoleAvatar(role, {
+              size: "sm",
+              label: sender.label,
+              busy: isBusy,
+              clickable: isOnline,
+              memberId: sender.memberId,
+              instanceBadge: senderInstIdx,
+              title: senderTip,
+            })}
+            <div class="gc-worker-head-main">
+              <div class="gc-worker-head-top">
+                ${
+                  isOnline
+                    ? `<button type="button" class="gc-sender-name clickable" data-mention-id="${esc(sender.memberId)}" data-mention-label="${esc(sender.label)}" title="${esc(senderTip || `点击 @${sender.label}`)}">${esc(sender.label)}</button>`
+                    : `<span class="gc-sender-name" title="${esc(senderTip)}">${esc(sender.label)}</span>`
+                }
+                ${showBadge ? `<span class="gc-role-badge gc-role-${esc(role)}">${esc(sender.roleTag)}</span>` : ""}
+                ${subtitleHtml}
+                ${retryBtnHtml}
+                ${stepPillHtml}
+                ${elapsedPillHtml}
+                ${diffHtml}
+                <span class="gc-msg-time" title="${esc(fmtTime(item.ts))}">${fmtTimeShort(item.ts)}</span>
+              </div>
             </div>
+            <button type="button" class="gc-worker-toggle-btn" data-worker-toggle-btn aria-expanded="${expanded ? "true" : "false"}">
+              <span data-worker-toggle-label>${expanded ? "收起全文" : "展开全文"}</span>
+              ${SVG.chevronDown}
+            </button>
           </div>
-          <button type="button" class="gc-worker-toggle-btn" data-worker-toggle-btn aria-expanded="${expanded ? "true" : "false"}">
-            <span data-worker-toggle-label>${expanded ? "收起全文" : "展开全文"}</span>
-            ${SVG.chevronDown}
-          </button>
+          <div class="gc-worker-card-preview" data-worker-card-trigger="${esc(item.id)}">${esc(summaryText)}</div>
+          ${bodySlotHtml}
         </div>
-        <div class="gc-worker-card-preview" data-worker-card-trigger="${esc(item.id)}">${esc(summaryText)}</div>
-        ${bodySlotHtml}
+        ${nextStepsHtml}
       </div>
     </article>`;
 }
@@ -15084,6 +15137,7 @@ function renderCollabTimelineItemsHtml({
   streamMode = "focus",
   activeFilter = "",
   lastOwnerMsgId = "",
+  lastMemberMsgId = "",
   lastModeratorMsgId = "",
   initPrevTs = 0,
   initPrevSenderId = "",
@@ -15095,6 +15149,9 @@ function renderCollabTimelineItemsHtml({
   let prevKind = initPrevKind;
   let busyIdx = 0;
   let pendingSysRun = [];
+  const nextStepsApi = window.WorkbenchNextSteps;
+  const nextStepRunningKey = state.chatNextStepRunning.get(chat.id) || "";
+  const nextStepExecutedKeys = state.chatNextStepExecuted.get(chat.id) || null;
 
   const flushSystemRun = () => {
     if (!pendingSysRun.length) return;
@@ -15230,7 +15287,21 @@ function renderCollabTimelineItemsHtml({
       : "";
 
     // In Focus Mainline mode (without specific member filter), collapse non-moderator roles into structured summary cards
+    const isLatestMessage = Boolean(lastMemberMsgId && item.id === lastMemberMsgId);
     const useWorkerSummaryCard = !isModerator && streamMode === "focus" && !activeFilter;
+    const nextStepsHtml =
+      nextStepsApi && typeof nextStepsApi.renderNextStepsHtml === "function"
+        ? nextStepsApi.renderNextStepsHtml({
+            chat,
+            item,
+            isLatestMessage,
+            members,
+            esc,
+            runningKey: nextStepRunningKey,
+            executedKeys: nextStepExecutedKeys,
+            compact: useWorkerSummaryCard,
+          })
+        : "";
     if (useWorkerSummaryCard) {
       const expanded = Boolean(state.chatWorkerExpandState.get(chat.id)?.get(item.id));
       parts.push(
@@ -15251,6 +15322,7 @@ function renderCollabTimelineItemsHtml({
           snippet,
           wlMeta,
           expanded,
+          nextStepsHtml,
         }),
       );
       prevTs = item.ts || prevTs;
@@ -15352,6 +15424,7 @@ function renderCollabTimelineItemsHtml({
             ${proseHtml}
             ${actionsHtml}
           </div>
+          ${nextStepsHtml}
         </div>
       </article>`);
 
@@ -15409,14 +15482,16 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
     : fullTimeline;
 
   let lastModeratorMsgId = "";
+  let lastMemberMsgId = "";
   let lastOwnerMsgId = "";
   for (let idx = timeline.length - 1; idx >= 0; idx--) {
     const ev = timeline[idx];
     if (!lastOwnerMsgId && ev.kind === "owner") lastOwnerMsgId = ev.id;
+    if (!lastMemberMsgId && ev.kind === "member") lastMemberMsgId = ev.id;
     if (!lastModeratorMsgId && ev.kind === "member" && (!ev.sender?.role || ev.sender.role === "moderator")) {
       lastModeratorMsgId = ev.id;
     }
-    if (lastOwnerMsgId && lastModeratorMsgId) break;
+    if (lastOwnerMsgId && lastMemberMsgId && lastModeratorMsgId) break;
   }
 
   const activeBusyMembers = getSortedBusyMembers(chat, { activeFilter, onlyActiveBubble: true });
@@ -15473,7 +15548,7 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
 
   const computeTimelineItemMutSig = (item) =>
     item
-      ? `${item.actions?.length || 0}:${String(item.text || "").length}:${Array.isArray(item.workLog) ? item.workLog.length : 0}:${item.level || ""}:${item.subtitle || ""}:${item.meta?.askUserQuestionResponse?.questionPromptId || ""}`
+      ? `${item.actions?.length || 0}:${Array.isArray(item.nextSteps) ? item.nextSteps.length : 0}:${String(item.text || "").length}:${Array.isArray(item.workLog) ? item.workLog.length : 0}:${item.level || ""}:${item.subtitle || ""}:${item.meta?.askUserQuestionResponse?.questionPromptId || ""}`
       : "";
 
   // Incremental tail-append fast path: avoid tearing down DOM / composer / IME when only new messages or busy flags changed
@@ -15528,6 +15603,7 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
           streamMode,
           activeFilter,
           lastOwnerMsgId,
+          lastMemberMsgId,
           lastModeratorMsgId,
           initPrevTs: prevMeta.lastTs,
           initPrevSenderId: prevMeta.lastSenderId,
@@ -15557,7 +15633,14 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
         prevMeta.lastSenderId = sliceRes.lastSenderId;
         prevMeta.lastKind = sliceRes.lastKind;
         prevMeta.lastItemSig = computeTimelineItemMutSig(timeline[timeline.length - 1]);
+
+        existingCol.querySelectorAll(".gc-next-steps[data-next-steps-msg]").forEach((groupEl) => {
+          const isLatest = Boolean(lastMemberMsgId && groupEl.getAttribute("data-next-steps-msg") === lastMemberMsgId);
+          groupEl.classList.toggle("is-latest", isLatest);
+          groupEl.classList.toggle("is-history", !isLatest);
+        });
       }
+      syncNextStepButtonsInContainer(existingCol, chat.id);
 
       // Sync live slots for any newly started or stopped busy members
       const existingSlotIds = new Set();
@@ -15702,6 +15785,7 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
       streamMode,
       activeFilter,
       lastOwnerMsgId,
+      lastMemberMsgId,
       lastModeratorMsgId,
     });
     streamHtml = rendered.html;
@@ -15986,6 +16070,7 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
     </div>`;
 
   container._gcRenderMeta = {
+    chatId: chat.id,
     chromeSig,
     timelineIds: timeline.map((ev) => ev.id),
     lastTs: streamTailMeta.lastTs,
@@ -16100,6 +16185,14 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
   timelineScroller?.addEventListener("click", (ev) => {
     const target = ev.target instanceof Element ? ev.target : null;
     if (!target) return;
+
+    const nextStepBtn = target.closest("[data-next-step-exec]");
+    if (nextStepBtn) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      void handleNextStepClick(nextStepBtn, ev);
+      return;
+    }
 
     const msgMoreBtn = target.closest("[data-toggle-msg-actions]");
     if (msgMoreBtn) {
@@ -16517,13 +16610,25 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
     }
   };
 
-  const sendMessage = async (overrideText = "") => {
+  const sendMessage = async (
+    overrideText = "",
+    {
+      overrideMentions = null,
+      scrollToBottomOnSend = false,
+      onSuccess = null,
+      onError = null,
+      onCancel = null,
+    } = {},
+  ) => {
     const latestChat = state.chats.find((c) => c.id === chat.id) || chat;
     const rawText = (overrideText || input?.value || "").trim();
     const attachmentsToSend = overrideText ? [] : [...getDraftAttachments(draftKey)];
     const scApi = window.WorkbenchSelectionComment;
     const hasComments = !overrideText && Boolean(scApi?.hasDraftComments?.(draftKey));
-    if (!rawText && attachmentsToSend.length === 0 && !hasComments) return;
+    if (!rawText && attachmentsToSend.length === 0 && !hasComments) {
+      onCancel?.();
+      return;
+    }
 
     const previewComments =
       hasComments && typeof scApi?.getDraftComments === "function" ? scApi.getDraftComments(draftKey) : [];
@@ -16532,7 +16637,11 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
         ? scApi.formatCommentsForMessage(previewComments, rawText)
         : rawText;
 
-    const mentionsToSend = overrideText ? [] : collectChatMentionsFromInput(latestChat, rawText);
+    const mentionsToSend = Array.isArray(overrideMentions)
+      ? overrideMentions
+      : overrideText
+        ? []
+        : collectChatMentionsFromInput(latestChat, rawText);
     const replyToToSend = overrideText ? null : state.chatReplyTo.get(chat.id) || null;
 
     const dispatchNow = async ({ interrupt = false, clearQueue = false } = {}) => {
@@ -16554,6 +16663,7 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
         }
         t3Ctrl?.syncSendState?.();
         syncComposerSendStateForDraft(draftKey);
+        onCancel?.();
         return;
       }
       try {
@@ -16569,7 +16679,11 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
           t3Ctrl?.refreshAttachments();
           t3Ctrl?.syncExpandBtnVisibility?.();
         }
-        const activeSendTarget = resolveTargetComposerMember(latestChat, finalText);
+        const activeSendTarget =
+          mentionsToSend.length > 0
+            ? (latestChat.members || []).find((m) => m.id === mentionsToSend[0].memberId) ||
+              resolveTargetComposerMember(latestChat, finalText)
+            : resolveTargetComposerMember(latestChat, finalText);
         const res = await api(`/api/chats/${encodeURIComponent(chat.id)}/messages`, {
           method: "POST",
           body: JSON.stringify({
@@ -16583,7 +16697,18 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
             async: true,
           }),
         });
+        onSuccess?.(res);
         if (res.chat) upsertChatInState(res.chat);
+        if (scrollToBottomOnSend) {
+          const activeScroller = container.querySelector("[data-timeline-scroll]");
+          if (activeScroller) {
+            if (typeof setTimelineScrollTopProgrammatic === "function") {
+              setTimelineScrollTopProgrammatic(activeScroller, activeScroller.scrollHeight, { toBottom: true });
+            } else {
+              activeScroller.scrollTop = activeScroller.scrollHeight;
+            }
+          }
+        }
       } catch (err) {
         if (!overrideText) {
           if (input) input.value = rawText;
@@ -16601,6 +16726,7 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
             t3Ctrl?.syncExpandBtnVisibility?.();
           }
         }
+        onError?.(err);
         showToast(`发送失败: ${err.message}`, true);
       } finally {
         if (btn?.dataset) delete btn.dataset.sending;
@@ -16611,7 +16737,12 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
 
     // Never silently default to queuing when a target AI member is currently running:
     // require explicit sender confirmation (direct interrupt vs queue)
-    const targetMembers = resolveOwnerTargetMembers(latestChat, rawText, replyToToSend);
+    const targetMembers =
+      Array.isArray(overrideMentions) && overrideMentions.length > 0
+        ? overrideMentions
+            .map((ref) => (latestChat.members || []).find((m) => m.id === ref.memberId))
+            .filter(Boolean)
+        : resolveOwnerTargetMembers(latestChat, rawText, replyToToSend);
     const busyTargets = targetMembers.filter(
       (m) => m.engine !== "mr_gateway" && (m.runtime?.busy || m.runtime?.inTurn),
     );
@@ -16630,11 +16761,83 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
         busyTargets,
         text: previewText || attSummary,
         onChoose: dispatchNow,
+        onCancel,
       });
       return;
     }
 
     await dispatchNow({ interrupt: false, clearQueue: false });
+  };
+
+  const handleNextStepClick = async (btn, ev) => {
+    const nsApi = window.WorkbenchNextSteps;
+    if (!nsApi || typeof nsApi.readStepFromElement !== "function" || typeof nsApi.buildExecutionPayload !== "function") {
+      return;
+    }
+    const step = nsApi.readStepFromElement(btn);
+    if (!step) return;
+
+    const latestChat = state.chats.find((c) => c.id === chat.id) || chat;
+    const payload = nsApi.buildExecutionPayload(step, { members: latestChat.members || [] });
+    if (!payload?.text) return;
+
+    if (ev?.shiftKey || ev?.altKey) {
+      if (input) {
+        input.value = payload.text;
+        state.drafts.set(draftKey, payload.text);
+        if (Array.isArray(payload.mentions) && payload.mentions.length > 0) {
+          if (!state.chatSelectedMentions.has(chat.id)) {
+            state.chatSelectedMentions.set(chat.id, new Map());
+          }
+          const mentionMap = state.chatSelectedMentions.get(chat.id);
+          for (const m of payload.mentions) {
+            if (m?.label && m?.memberId) {
+              mentionMap.set(m.label, { memberId: m.memberId, role: m.role || "", label: m.label });
+            }
+          }
+        }
+        autoResizeTextarea(input);
+        refreshRoutePreview();
+        t3Ctrl?.syncExpandBtnVisibility?.();
+        t3Ctrl?.syncSendState?.();
+        input.focus();
+        try {
+          input.setSelectionRange(input.value.length, input.value.length);
+        } catch {}
+      }
+      return;
+    }
+
+    const stepKey = step.stepKey || nsApi.makeStepKey(step.msgId, step.id);
+    if (btn.disabled || state.chatNextStepRunning.get(chat.id) === stepKey) return;
+
+    const clearRunning = () => {
+      if (state.chatNextStepRunning.get(chat.id) === stepKey) {
+        state.chatNextStepRunning.delete(chat.id);
+      }
+      syncNextStepButtonsForChat(chat.id, container);
+    };
+
+    state.chatNextStepRunning.set(chat.id, stepKey);
+    syncNextStepButtonsForChat(chat.id, container);
+
+    await sendMessage(payload.text, {
+      overrideMentions: payload.mentions,
+      scrollToBottomOnSend: true,
+      onSuccess: () => {
+        if (!state.chatNextStepExecuted.has(chat.id)) {
+          state.chatNextStepExecuted.set(chat.id, new Set());
+        }
+        state.chatNextStepExecuted.get(chat.id).add(stepKey);
+        clearRunning();
+      },
+      onError: () => {
+        clearRunning();
+      },
+      onCancel: () => {
+        clearRunning();
+      },
+    });
   };
 
   t3Ctrl = bindT3Composer(container, {
@@ -19028,8 +19231,12 @@ function openSendChannelModal(chatId, prefillText = "") {
   setTimeout(() => (sidEl?.value ? textEl?.focus() : sidEl?.focus()), 40);
 }
 
-function openSendDeliveryModal({ chat, busyTargets, text, onChoose }) {
-  state.pendingSendDelivery = { chatId: chat.id, onChoose };
+function openSendDeliveryModal({ chat, busyTargets, text, onChoose, onCancel = null }) {
+  state.pendingSendDelivery = {
+    chatId: chat.id,
+    onChoose,
+    onCancel: typeof onCancel === "function" ? onCancel : null,
+  };
   const listEl = document.getElementById("sendDeliveryTargets");
   const previewEl = document.getElementById("sendDeliveryPreview");
   const clearWrap = document.getElementById("sendDeliveryClearQueueWrap");
@@ -19186,7 +19393,15 @@ function closeModal(modalId) {
     clearRemotePairCountdown();
     if (wasExtTab) void loadExtensionTemplates();
   }
-  if (modalId === "sendDeliveryModal") state.pendingSendDelivery = null;
+  if (modalId === "sendDeliveryModal") {
+    const cancelled = state.pendingSendDelivery;
+    state.pendingSendDelivery = null;
+    if (typeof cancelled?.onCancel === "function") {
+      try {
+        cancelled.onCancel();
+      } catch {}
+    }
+  }
   if (modalId === "manualInterruptModal") state.manualInterruptModalChatId = "";
   if (modalId === "workspaceModal") state.workspaceModal.onCreated = null;
   if (modalId === "moveChatWorkspaceModal") state.moveChatWsModalChatId = "";
@@ -21182,6 +21397,7 @@ function bindEvents() {
     const pending = state.pendingSendDelivery;
     if (!pending) return;
     const clearQueue = interrupt ? Boolean(document.getElementById("sendDeliveryClearQueue")?.checked) : false;
+    state.pendingSendDelivery = null;
     closeModal("sendDeliveryModal");
     await pending.onChoose({ interrupt, clearQueue });
   };
