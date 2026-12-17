@@ -598,6 +598,221 @@ test("Wave 2 inbox badgeCount priority, silent /api/inbox/seen auto-decay, deskt
   assert.equal(pendingTimers.length, 1);
 });
 
+test("context-meter & app.js sync auto/manual compacting state, 0% compacting visibility, post-compact 0% reset, and monochrome CSS rules", () => {
+  const meterJs = readUi("context-meter.js");
+  const meterCss = readUi("context-meter.css");
+  const appJs = readUi("app.js");
+
+  // 1. Calm Monochrome guardrails on context-meter.css (no spinner/pulse/glow/heavy colored borders)
+  assert.equal(/animation\s*:|@keyframes|pulse|glow|spin/i.test(meterCss), false, "context-meter.css must not use spinner/pulse/glow animations");
+  assert.ok(meterCss.includes(".ctx-compact-btn.is-compacting"), "context-meter.css must style compacting state");
+  assert.ok(meterCss.includes("html.dark .ctx-compact-btn.is-compacting"), "context-meter.css must support dark theme compacting state");
+
+  // 2. Load WorkbenchContextMeter in VM and verify rendering across auto/manual/0%/reset states
+  const meterSandbox = { window: {} };
+  vm.runInNewContext(meterJs, meterSandbox);
+  const meter = meterSandbox.window.WorkbenchContextMeter;
+  assert.ok(meter && typeof meter.renderHtml === "function");
+
+  // Auto-compacting at high usage renders disabled "自动压缩中…"
+  const autoHtml = meter.renderHtml(
+    { inputTokens: 880_000, outputTokens: 5_000, contextTokens: 880_000, contextWindowMax: 1_000_000, contextUsagePct: 88 },
+    { chatId: "chat_1", compactLoading: true, compactMode: "auto", showCompactButton: "auto" },
+  );
+  assert.ok(autoHtml.includes("自动压缩中…"));
+  assert.ok(autoHtml.includes('data-ctx-compacting="auto"'));
+  assert.ok(autoHtml.includes("disabled"));
+
+  // Compacting at 0% usage MUST still show compacting indicator button
+  const zeroAutoHtml = meter.renderHtml(
+    { inputTokens: 0, outputTokens: 0, contextTokens: 0, contextWindowMax: 1_000_000, contextUsagePct: 0, compacting: true, compactingMode: "auto" },
+    { chatId: "chat_1", showCompactButton: "auto" },
+  );
+  assert.ok(zeroAutoHtml.includes("自动压缩中…"), "0% usage while auto-compacting must still render compacting button");
+  assert.ok(zeroAutoHtml.includes("is-compacting"));
+  assert.ok(zeroAutoHtml.includes("disabled"));
+
+  const zeroManualHtml = meter.renderHtml(
+    { inputTokens: 0, outputTokens: 0, contextTokens: 0, contextWindowMax: 1_000_000, contextUsagePct: 0 },
+    { chatId: "chat_1", compactLoading: true, compactMode: "manual", showCompactButton: "auto" },
+  );
+  assert.ok(zeroManualHtml.includes("压缩中…"), "0% usage while manual compacting must still render compacting button");
+  assert.ok(!zeroManualHtml.includes("自动压缩中…"));
+
+  // 3. Extract resolveChatCompactingState, extractChatUsageSnapshot, syncContextMeterForContainer from app.js
+  const fnStart = appJs.indexOf("function resolveChatCompactingState(");
+  const fnEnd = appJs.indexOf("async function setChatPermissionMode(", fnStart);
+  assert.ok(fnStart >= 0 && fnEnd > fnStart, "context meter helpers must exist in app.js");
+
+  const host = {
+    innerHTML: "",
+    dataset: {},
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    contains: () => false,
+  };
+  const container = {
+    querySelector: (sel) => (sel === "[data-context-meter-host]" ? host : null),
+  };
+  const appSandbox = {
+    state: {
+      compactingChats: new Set(),
+      config: { agent: { model: "gemini-2.5-pro" } },
+    },
+    window: {
+      WorkbenchContextMeter: meter,
+      WorkbenchPermissionDock: null,
+    },
+    describeActiveModel: () => ({ contextWindowMax: 1_000_000 }),
+    triggerChatCompact: () => {},
+    api: async () => ({}),
+    showToast: () => {},
+    ensureChatHydrated: async () => {},
+  };
+  vm.runInNewContext(
+    `${appJs.slice(fnStart, fnEnd)}\nthis.resolveChatCompactingState = resolveChatCompactingState;\nthis.extractChatUsageSnapshot = extractChatUsageSnapshot;\nthis.syncContextMeterForContainer = syncContextMeterForContainer;`,
+    appSandbox,
+  );
+
+  // Backend auto-compacting chat -> shows "自动压缩中…" even when state.compactingChats does NOT contain chat.id
+  const chatAutoCompacting = {
+    id: "chat_ac",
+    compacting: true,
+    compactingMode: "auto",
+    usage: {
+      inputTokens: 900_000,
+      outputTokens: 5_000,
+      totalTokens: 905_000,
+      contextTokens: 900_000,
+      contextWindowMax: 1_000_000,
+      contextUsagePct: 90,
+      compacting: true,
+      compactingMode: "auto",
+    },
+    members: [
+      { id: "m1", role: "moderator", label: "主管理", runtime: { compacting: true, compactingMode: "auto" } },
+    ],
+    timeline: [
+      { kind: "member", usage: { inputTokens: 900_000, totalTokens: 905_000, contextTokens: 900_000, contextWindowMax: 1_000_000, contextUsagePct: 90 } },
+    ],
+  };
+  appSandbox.syncContextMeterForContainer(container, chatAutoCompacting);
+  assert.ok(host.innerHTML.includes("自动压缩中…"));
+  assert.ok(host.innerHTML.includes("90%"));
+
+  // After compact completes (usage reset to null, compacting=false, context_compacted appended after old 90% message):
+  // meter MUST refresh immediately back to 0% and MUST NOT fall back to pre-compact timeline message usage!
+  const chatPostCompact = {
+    id: "chat_ac",
+    compacting: false,
+    compactingMode: "",
+    usage: null,
+    members: [
+      { id: "m1", role: "moderator", label: "主管理", lastUsage: null, runtime: { compacting: false, compactingMode: "", usage: null } },
+    ],
+    timeline: [
+      { kind: "member", usage: { inputTokens: 900_000, totalTokens: 905_000, contextTokens: 900_000, contextWindowMax: 1_000_000, contextUsagePct: 90 } },
+      { kind: "system", text: "已执行自动上下文压缩", meta: { eventType: "context_compacted", mode: "auto" } },
+    ],
+  };
+  const postUsage = appSandbox.extractChatUsageSnapshot(chatPostCompact);
+  assert.equal(postUsage.contextUsagePct, 0, "post-compact usage must reset to 0% rather than leaking pre-compact timeline usage");
+  assert.equal(postUsage.contextTokens, 0);
+
+  appSandbox.syncContextMeterForContainer(container, chatPostCompact);
+  assert.ok(host.innerHTML.includes('data-ctx-pct="0"'), "DOM must immediately refresh to 0%");
+  assert.ok(!host.innerHTML.includes("自动压缩中…"), "compacting state must clear after compact finishes");
+  assert.ok(!host.innerHTML.includes("90%"), "pre-compact percentage must not linger");
+
+  // 4. Verify SSE wiring for context_compacting and context_compacted in app.js
+  assert.ok(appJs.includes('es.addEventListener("context_compacting"'));
+  assert.ok(appJs.includes('es.addEventListener("context_compacted"'));
+
+  // 5. P0-1 & P2 UI regressions: unreliable cumulative usage rendering & ctxMeterSig change detection
+  const unreliableHtml = meter.renderHtml(
+    {
+      inputTokens: 4_760_000,
+      outputTokens: 80_000,
+      cachedTokens: 3_000_000,
+      totalTokens: 4_840_000,
+      contextTokens: 0,
+      contextWindowMax: 1_000_000,
+      contextUsagePct: 0,
+      contextUsageReliable: false,
+    },
+    { chatId: "chat_unrel", showCompactButton: "auto" },
+  );
+  assert.ok(unreliableHtml.includes('data-ctx-level="normal"'));
+  assert.ok(unreliableHtml.includes('data-ctx-reliable="0"'));
+  assert.ok(unreliableHtml.includes("width: 0%"));
+  assert.ok(unreliableHtml.includes('<span class="ctx-meter-pct">--</span>'));
+  assert.ok(unreliableHtml.includes("累计 4.84M"));
+  assert.ok(unreliableHtml.includes("仅累计统计，无单步上下文水位"));
+  assert.ok(!unreliableHtml.includes("4.84M/1M"));
+  assert.ok(!unreliableHtml.includes('data-ctx-action="compact"'), "unreliable state must not auto-show compact button");
+
+  // Explicit showCompactButton: true or compactLoading: true still shows button when unreliable
+  const unreliableExplicitBtn = meter.renderHtml(
+    { inputTokens: 4_760_000, totalTokens: 4_760_000, contextTokens: 0, contextWindowMax: 1_000_000, contextUsageReliable: false },
+    { chatId: "chat_unrel", showCompactButton: true },
+  );
+  assert.ok(unreliableExplicitBtn.includes('data-ctx-action="compact"'));
+
+  const unreliableCompactingBtn = meter.renderHtml(
+    { inputTokens: 4_760_000, totalTokens: 4_760_000, contextTokens: 0, contextWindowMax: 1_000_000, contextUsageReliable: false },
+    { chatId: "chat_unrel", compactLoading: true, compactMode: "manual", showCompactButton: "auto" },
+  );
+  assert.ok(unreliableCompactingBtn.includes("压缩中…"));
+
+  // ctxMeterSig must re-render when contextUsagePct stays 0 but contextUsageReliable flips (true -> false)
+  const chatReliableZero = {
+    id: "chat_sig_flip",
+    compacting: false,
+    usage: {
+      inputTokens: 1000,
+      outputTokens: 0,
+      totalTokens: 1000,
+      contextTokens: 0,
+      contextWindowMax: 1_000_000,
+      contextUsagePct: 0,
+      contextUsageReliable: true,
+    },
+    members: [],
+    timeline: [],
+  };
+  appSandbox.syncContextMeterForContainer(container, chatReliableZero);
+  assert.ok(host.innerHTML.includes('data-ctx-reliable="1"'));
+  const chatUnreliableZero = {
+    ...chatReliableZero,
+    usage: { ...chatReliableZero.usage, contextUsageReliable: false },
+  };
+  appSandbox.syncContextMeterForContainer(container, chatUnreliableZero);
+  assert.ok(host.innerHTML.includes('data-ctx-reliable="0"'), "sig must include contextUsageReliable and force re-render");
+  assert.ok(host.innerHTML.includes('<span class="ctx-meter-pct">--</span>'));
+
+  // extractChatUsageSnapshot prefers reliable member over historical dirty member (>1.5x window)
+  const multiMemberChat = {
+    id: "chat_multi_p2",
+    usage: null,
+    members: [
+      {
+        id: "m_dirty",
+        role: "moderator",
+        lastUsage: { inputTokens: 4_760_000, totalTokens: 4_760_000, contextTokens: 4_760_000, contextWindowMax: 1_000_000, contextUsagePct: 100 },
+      },
+      {
+        id: "m_clean",
+        role: "dev",
+        lastUsage: { inputTokens: 250_000, totalTokens: 255_000, contextTokens: 250_000, contextWindowMax: 1_000_000, contextUsagePct: 25, contextUsageReliable: true },
+      },
+    ],
+    timeline: [],
+  };
+  const picked = appSandbox.extractChatUsageSnapshot(multiMemberChat);
+  assert.equal(picked.contextUsagePct, 25);
+  assert.equal(picked.contextTokens, 250_000);
+});
+
 test("all frontend JavaScript files in src/ui pass node --check with zero syntax errors", () => {
   const jsFiles = fs
     .readdirSync(UI_DIR)
