@@ -3681,10 +3681,16 @@ function createMultiTabWorkbenchHarness({
           parseHtmlIntoPane(el, v, mkEl);
         } else if (el.hasAttribute("data-wb-non-browser-stage")) {
           el.children.length = 0;
-          if (String(v || "").trim()) {
+          const raw = String(v || "");
+          if (raw.trim()) {
             const marker = mkEl("div");
             marker.setAttribute("data-wb-stage-content", "1");
             el.appendChild(marker);
+            if (raw.includes("data-wb-omni-list")) {
+              const omniList = mkEl("div");
+              omniList.setAttribute("data-wb-omni-list", "");
+              el.appendChild(omniList);
+            }
           }
         }
       },
@@ -4568,7 +4574,7 @@ test("QA P1 regressions: Web onBrowserPaneRevealed mounts missing foreground ifr
     native: false,
     activeChatId: "chat_inflight_web",
     onIframeSrcSet(iframe, src) {
-      if (src === "https://slow-doomed.example/") {
+      if (src === "https://slow-doomed.example/" || src === "/api/browser-proxy/https/slow-doomed.example/") {
         releaseWebFgLoad = () => {
           iframe.contentDocument.title = "Slow Ghost";
           iframe.dispatchEvent({ type: "load" });
@@ -5983,7 +5989,9 @@ test("Workbench UI multi-background tabs (Native & Web fallback): independent ma
   assert.equal(navMsgs.some((m) => m.action === "setInspectMode" && m.slot === "background" && m.tabId === uiTab1.id && m.bgTabId === "bg-1"), true);
   assert.equal(navMsgs.some((m) => m.action === "openExternal" && m.slot === "background" && m.tabId === uiTab1.id && m.bgTabId === "bg-1"), true);
 
-  // 1d. While user is parked on auto-following uiTab1, backend opens bg-4 -> smoothly follows to uiTab4 without stealing external focus
+  // 1d. Because user manually clicked uiTab1 (bg-1) while activeBgTabId was bg-pop-1, bgTabFollowPaused=true locks user on uiTab1;
+  //     bg-4 arriving & evicting bg-pop-1 must NEVER hijack uiTab1. Clicking sync button resumes follow to uiTab4, and subsequent bg-5 follows smoothly without stealing external focus!
+  assert.equal(cs.browserShared.bgTabFollowPaused, true, "Clicking non-active bg tab must pause auto-follow");
   const externalInput = { id: "chatComposer" };
   h.doc.activeElement = externalInput;
   h.wb.onNativeBrowserActivityEvent({
@@ -6007,8 +6015,7 @@ test("Workbench UI multi-background tabs (Native & Web fallback): independent ma
   });
   const uiTab4 = cs.tabs.find((t) => t.kind === "browser" && h.wb._automation.getBrowserTabState("chat_ui_mbg", t.id)?.boundBgTabId === "bg-4");
   assert.ok(uiTab4);
-  assert.equal(cs.activeTabId, uiTab4.id, "Active auto-following bg tab should smoothly follow latest active bg-4");
-  assert.equal(h.doc.activeElement, externalInput, "Smooth bg tab follow must NEVER steal external composer focus");
+  assert.equal(cs.activeTabId, uiTab1.id, "Manually selected uiTab1 must NEVER be hijacked when bg-4 opens while follow is paused");
   assert.equal(
     cs.tabs.some((t) => t.id === uiTabPop.id),
     false,
@@ -6019,6 +6026,35 @@ test("Workbench UI multi-background tabs (Native & Web fallback): independent ma
     false,
     "Server-initiated eviction must NOT loop back DELETE request",
   );
+
+  // Clicking sync pill resumes follow -> jumps to active bg-4, and next bg-5 smoothly follows without stealing external composer focus
+  pane1.querySelector("[data-wb-sync-bg]").dispatchEvent({ type: "click" });
+  assert.equal(cs.browserShared.bgTabFollowPaused, false);
+  assert.equal(cs.activeTabId, uiTab4.id, "Clicking sync pill should resume follow to active bg-4");
+
+  h.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "uibg_5",
+    chatId: "chat_ui_mbg",
+    action: "navigate",
+    target: "background",
+    tabId: "bg-5",
+    ok: true,
+    url: "https://mbg.test/five",
+    title: "Page Five",
+    loading: false,
+    activeBackgroundTabId: "bg-5",
+    backgroundTabs: [
+      { tabId: "bg-1", url: "https://mbg.test/one", title: "Page One", loading: false, active: false, updatedAt: 101 },
+      { tabId: "bg-2", url: "https://mbg.test/two", title: "Page Two", loading: false, active: false, updatedAt: 102 },
+      { tabId: "bg-4", url: "https://mbg.test/four", title: "Page Four", loading: false, active: false, updatedAt: 104 },
+      { tabId: "bg-5", url: "https://mbg.test/five", title: "Page Five", loading: false, active: true, updatedAt: 105 },
+    ],
+  });
+  const uiTab5 = cs.tabs.find((t) => t.kind === "browser" && h.wb._automation.getBrowserTabState("chat_ui_mbg", t.id)?.boundBgTabId === "bg-5");
+  assert.ok(uiTab5);
+  assert.equal(cs.activeTabId, uiTab5.id, "Active unpaused bg tab should smoothly follow latest active bg-5");
+  assert.equal(h.doc.activeElement, externalInput, "Smooth bg tab follow must NEVER steal external composer focus");
 
   // 1e. User manually closes uiTab2 -> sends closeBackgroundTab(tabId=uiTab2.id, bgTabId="bg-2") & DELETE .../bg-2?skipDispatch=1
   const closeMsgStart = h.nativeMessages.length;
@@ -7027,4 +7063,1167 @@ test("macos/main.swift silent probe contract: parses & forwards silent, skips po
     /if\s+activeNativeBrowserCommandIds\.remove\(cmdId\)\s*!=\s*nil\s*\{\s*updateDynamicSleepAssertion\(\)\s*\}/,
     "finishActiveNativeBrowserCommand must only call updateDynamicSleepAssertion when cmdId was tracked",
   );
+});
+
+test("Multi-tab switching fix regressions: zero bounce-back on Swift applyBrowserBounds navState, in-place renderTabBar without losing clicks during high-freq bg ops, smooth follow + sync resume, and mixed tab bounds", async () => {
+  // ---- 1. Zero background activity: switching bg-2 -> bg-1 while Swift applyBrowserBounds emits navState(bg-1) + echoed telemetry MUST NEVER bounce back to bg-2 ----
+  const h1 = createMultiTabWorkbenchHarness({
+    native: true,
+    activeChatId: "chat_sw_idle",
+    chats: [{ id: "chat_sw_idle", title: "Idle Switch Chat", resources: [], previewServers: [], members: [] }],
+    onNativeMessage(msg, win) {
+      if (msg.action === "syncBounds" && msg.visible === true && msg.displaySlot === "background" && msg.bgTabId) {
+        // Simulate real Swift applyBrowserBounds() immediately emitting navState(for: revealedSlot, force: true)
+        win.__workbenchNativeBrowserEvent({
+          type: "navState",
+          chatId: msg.chatId,
+          source: "background",
+          tabId: msg.bgTabId,
+          url: msg.url,
+          title: msg.bgTabId === "bg-1" ? "Idle Page One" : "Idle Page Two",
+          loading: false,
+          canGoBack: true,
+          canGoForward: false,
+          error: "",
+        });
+      }
+    },
+  });
+  const cs1 = h1.wb._automation.getOrCreateChatState("chat_sw_idle");
+  h1.wb.openTab("chat_sw_idle", { kind: "browser", title: "浏览器" });
+
+  // Seed bg-1 and bg-2 (activeBgTabId = "bg-2", zero background tasks currently running)
+  h1.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "idle_nav_1",
+    chatId: "chat_sw_idle",
+    action: "navigate",
+    target: "background",
+    tabId: "bg-1",
+    ok: true,
+    url: "https://idle-switch.test/1",
+    title: "Idle Page One",
+    loading: false,
+    activeBackgroundTabId: "bg-1",
+    backgroundTabs: [{ tabId: "bg-1", url: "https://idle-switch.test/1", title: "Idle Page One", loading: false, active: true, updatedAt: 100 }],
+  });
+  h1.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "idle_nav_2",
+    chatId: "chat_sw_idle",
+    action: "navigate",
+    target: "background",
+    tabId: "bg-2",
+    ok: true,
+    url: "https://idle-switch.test/2",
+    title: "Idle Page Two",
+    loading: false,
+    activeBackgroundTabId: "bg-2",
+    backgroundTabs: [
+      { tabId: "bg-1", url: "https://idle-switch.test/1", title: "Idle Page One", loading: false, active: false, updatedAt: 100 },
+      { tabId: "bg-2", url: "https://idle-switch.test/2", title: "Idle Page Two", loading: false, active: true, updatedAt: 101 },
+    ],
+  });
+  const tabBg1 = cs1.tabs.find((t) => t.kind === "browser" && h1.wb._automation.getBrowserTabState("chat_sw_idle", t.id)?.boundBgTabId === "bg-1");
+  const tabBg2 = cs1.tabs.find((t) => t.kind === "browser" && h1.wb._automation.getBrowserTabState("chat_sw_idle", t.id)?.boundBgTabId === "bg-2");
+  assert.ok(tabBg1 && tabBg2);
+  assert.equal(cs1.activeTabId, tabBg2.id, "Unpaused initial flow should smoothly follow bg-1 -> bg-2");
+  assert.equal(cs1.browserShared.bgBusy, false);
+
+  const slot1 = h1.wb._automation.getChatSlot("chat_sw_idle");
+  const syncStartToBg1 = h1.nativeMessages.length;
+  // Click tabBg1 -> triggers syncBounds(bgTabId:"bg-1") -> Swift callback emits passive navState(bg-1)
+  slot1.tabsEl.querySelector(`[data-wb-tab="${tabBg1.id}"]`).dispatchEvent({ type: "click", target: { closest: () => null } });
+  await new Promise((r) => setTimeout(r, 25));
+
+  // Also simulate server echoing browser_telemetry with activeBackgroundTabId="bg-2"
+  h1.wb.onBrowserTelemetryEvent({
+    chatId: "chat_sw_idle",
+    source: "background",
+    tabId: "bg-1",
+    activeBackgroundTabId: "bg-2",
+    backgroundTabs: [
+      { tabId: "bg-1", url: "https://idle-switch.test/1", title: "Idle Page One", loading: false, active: false, updatedAt: 100 },
+      { tabId: "bg-2", url: "https://idle-switch.test/2", title: "Idle Page Two", loading: false, active: true, updatedAt: 101 },
+    ],
+  });
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.equal(cs1.activeTabId, tabBg1.id, "Clicking bg-1 while activeBgTabId=bg-2 must NEVER bounce back to bg-2");
+  assert.equal(cs1.browserShared.bgTabFollowPaused, true, "Switching away from activeBgTabId must pause auto-follow");
+  const visibleSyncsToBg1 = h1.nativeMessages
+    .slice(syncStartToBg1)
+    .filter((m) => m.action === "syncBounds" && m.visible === true);
+  assert.ok(visibleSyncsToBg1.length >= 1, "Switching to bg-1 must emit visible syncBounds");
+  const lastSyncBg1 = visibleSyncsToBg1[visibleSyncsToBg1.length - 1];
+  assert.equal(lastSyncBg1.displaySlot, "background");
+  assert.equal(lastSyncBg1.tabId, tabBg1.id);
+  assert.equal(lastSyncBg1.bgTabId, "bg-1");
+  assert.equal(lastSyncBg1.url, "https://idle-switch.test/1");
+
+  // Repeat switching bg-1 -> bg-2 -> bg-1 via delegated click on tabsEl -> remains rock solid
+  const tabBg2El = slot1.tabsEl.querySelector(`[data-wb-tab="${tabBg2.id}"]`);
+  slot1.tabsEl.dispatchEvent({
+    type: "click",
+    target: { closest: (sel) => (sel === "[data-wb-tab]" ? tabBg2El : null) },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(cs1.activeTabId, tabBg2.id);
+
+  const tabBg1El = slot1.tabsEl.querySelector(`[data-wb-tab="${tabBg1.id}"]`);
+  slot1.tabsEl.dispatchEvent({
+    type: "click",
+    target: { closest: (sel) => (sel === "[data-wb-tab]" ? tabBg1El : null) },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(cs1.activeTabId, tabBg1.id, "Delegated click back to bg-1 must stay pinned on bg-1");
+
+  // ---- 2. High-frequency bg-2 ops + opening bg-3 while user switches to bg-1 / foreground tab / terminal: renderTabBar patches in-place without rebuilding nodes or stealing activeTabId ----
+  h1.wb.openTab("chat_sw_idle", { kind: "browser", url: "https://fg-independent.test/docs", title: "FG Docs", newTab: true });
+  const tabFg = cs1.tabs.find((t) => t.kind === "browser" && t.id !== tabBg1.id && t.id !== tabBg2.id);
+  h1.wb.openTab("chat_sw_idle", { kind: "terminal", title: "终端" });
+  const tabTerm = cs1.tabs.find((t) => t.kind === "terminal");
+  assert.ok(tabFg && tabTerm);
+
+  // Switch user to bg-1 first and snapshot exact DOM element identities + scrollIntoView counters
+  slot1.tabsEl.querySelector(`[data-wb-tab="${tabBg1.id}"]`).dispatchEvent({ type: "click", target: { closest: () => null } });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(cs1.activeTabId, tabBg1.id);
+
+  const origTabBg1Node = slot1.tabsEl.querySelector(`[data-wb-tab="${tabBg1.id}"]`);
+  const origTabBg2Node = slot1.tabsEl.querySelector(`[data-wb-tab="${tabBg2.id}"]`);
+  const origTabFgNode = slot1.tabsEl.querySelector(`[data-wb-tab="${tabFg.id}"]`);
+  const origTabTermNode = slot1.tabsEl.querySelector(`[data-wb-tab="${tabTerm.id}"]`);
+  let scrollIntoViewCalls = 0;
+  for (const node of [origTabBg1Node, origTabBg2Node, origTabFgNode, origTabTermNode]) {
+    node.scrollIntoView = () => {
+      scrollIntoViewCalls++;
+    };
+  }
+
+  // Rapid busy start/end/navState bursts on bg-2
+  for (let step = 1; step <= 4; step++) {
+    h1.wb.onNativeBrowserActivityEvent({
+      phase: "start",
+      cmdId: `burst_${step}`,
+      chatId: "chat_sw_idle",
+      action: "click",
+      target: "background",
+      tabId: "bg-2",
+      activeBackgroundTabId: "bg-2",
+      backgroundTabs: [
+        { tabId: "bg-1", url: "https://idle-switch.test/1", title: "Idle Page One", loading: false, active: false, updatedAt: 100 },
+        { tabId: "bg-2", url: "https://idle-switch.test/2", title: `BG2 Step ${step}`, loading: false, active: true, updatedAt: 110 + step },
+      ],
+    });
+    assert.equal(
+      slot1.tabsEl.querySelector(`[data-wb-tab="${tabBg1.id}"]`),
+      origTabBg1Node,
+      "renderTabBar must patch in-place during bg busy start without recreating bg-1 tab node",
+    );
+    assert.equal(
+      slot1.tabsEl.querySelector(`[data-wb-tab="${tabBg2.id}"]`),
+      origTabBg2Node,
+      "renderTabBar must patch in-place during bg busy start without recreating bg-2 tab node",
+    );
+    assert.ok(origTabBg2Node.querySelector(".wb-tab-bg-dot"), "Busy dot should be inserted in-place while bg-2 is busy");
+    assert.equal(cs1.activeTabId, tabBg1.id, "High-frequency bg-2 start must never steal activeTabId from bg-1");
+
+    h1.wb.onNativeBrowserActivityEvent({
+      phase: "end",
+      cmdId: `burst_${step}`,
+      chatId: "chat_sw_idle",
+      action: "click",
+      target: "background",
+      tabId: "bg-2",
+      ok: true,
+      url: "https://idle-switch.test/2",
+      title: `BG2 Step ${step}`,
+      loading: false,
+      activeBackgroundTabId: "bg-2",
+      backgroundTabs: [
+        { tabId: "bg-1", url: "https://idle-switch.test/1", title: "Idle Page One", loading: false, active: false, updatedAt: 100 },
+        { tabId: "bg-2", url: "https://idle-switch.test/2", title: `BG2 Step ${step}`, loading: false, active: true, updatedAt: 120 + step },
+      ],
+    });
+    assert.equal(origTabBg2Node.querySelector(".wb-tab-bg-dot"), null, "Busy dot should be removed in-place when bg-2 becomes idle");
+    assert.equal(origTabBg2Node.querySelector(".wb-tab-title").textContent, `BG2 Step ${step}`, "Tab title should update in-place");
+  }
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(scrollIntoViewCalls, 0, "renderTabBar must NOT call scrollIntoView when activeTabId did not change");
+
+  // Background opens brand new bg-3 while user is on bg-1 -> appends bg-3 incrementally WITHOUT destroying surviving nodes or pulling activeTabId!
+  h1.wb.onNativeBrowserActivityEvent({
+    phase: "start",
+    cmdId: "burst_open_3",
+    chatId: "chat_sw_idle",
+    action: "navigate",
+    target: "background",
+    tabId: "bg-3",
+    url: "https://idle-switch.test/3",
+    activeBackgroundTabId: "bg-3",
+    backgroundTabs: [
+      { tabId: "bg-1", url: "https://idle-switch.test/1", title: "Idle Page One", loading: false, active: false, updatedAt: 100 },
+      { tabId: "bg-2", url: "https://idle-switch.test/2", title: "BG2 Step 4", loading: false, active: false, updatedAt: 124 },
+      { tabId: "bg-3", url: "https://idle-switch.test/3", title: "Page Three", loading: true, active: true, updatedAt: 130 },
+    ],
+  });
+  const tabBg3 = cs1.tabs.find((t) => t.kind === "browser" && h1.wb._automation.getBrowserTabState("chat_sw_idle", t.id)?.boundBgTabId === "bg-3");
+  assert.ok(tabBg3);
+  assert.equal(cs1.activeTabId, tabBg1.id, "Opening bg-3 must never yank user away from bg-1");
+  assert.equal(slot1.tabsEl.querySelector(`[data-wb-tab="${tabBg1.id}"]`), origTabBg1Node, "Surviving bg-1 tab node must not be destroyed when bg-3 is appended");
+  assert.equal(slot1.tabsEl.querySelector(`[data-wb-tab="${tabFg.id}"]`), origTabFgNode, "Surviving fg tab node must not be destroyed when bg-3 is appended");
+  assert.equal(slot1.tabsEl.querySelector(`[data-wb-tab="${tabTerm.id}"]`), origTabTermNode, "Surviving terminal tab node must not be destroyed when bg-3 is appended");
+
+  // User switches to independent foreground tab & terminal while bg-3 finishes and bg-4 opens -> never yanked back!
+  origTabFgNode.dispatchEvent({ type: "click", target: { closest: () => null } });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(cs1.activeTabId, tabFg.id);
+  const fgSyncMsg = [...h1.nativeMessages].reverse().find((m) => m.action === "syncBounds" && m.visible === true);
+  assert.equal(fgSyncMsg?.displaySlot, "foreground");
+  assert.equal(fgSyncMsg?.tabId, tabFg.id);
+  assert.equal(fgSyncMsg?.url, "https://fg-independent.test/docs");
+
+  h1.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "burst_open_3",
+    chatId: "chat_sw_idle",
+    action: "navigate",
+    target: "background",
+    tabId: "bg-3",
+    ok: true,
+    url: "https://idle-switch.test/3",
+    title: "Page Three",
+    loading: false,
+    activeBackgroundTabId: "bg-3",
+    backgroundTabs: [
+      { tabId: "bg-1", url: "https://idle-switch.test/1", title: "Idle Page One", loading: false, active: false, updatedAt: 100 },
+      { tabId: "bg-2", url: "https://idle-switch.test/2", title: "BG2 Step 4", loading: false, active: false, updatedAt: 124 },
+      { tabId: "bg-3", url: "https://idle-switch.test/3", title: "Page Three", loading: false, active: true, updatedAt: 131 },
+    ],
+  });
+  assert.equal(cs1.activeTabId, tabFg.id, "Completing bg-3 must never yank user away from foreground browser tab");
+
+  origTabTermNode.dispatchEvent({ type: "click", target: { closest: () => null } });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(cs1.activeTabId, tabTerm.id);
+  const termHideMsg = [...h1.nativeMessages].reverse().find((m) => m.action === "syncBounds");
+  assert.equal(termHideMsg?.visible, false, "Switching to terminal must hide native browser immediately");
+
+  h1.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "burst_open_4",
+    chatId: "chat_sw_idle",
+    action: "navigate",
+    target: "background",
+    tabId: "bg-4",
+    ok: true,
+    url: "https://idle-switch.test/4",
+    title: "Page Four",
+    loading: false,
+    activeBackgroundTabId: "bg-4",
+    backgroundTabs: [
+      { tabId: "bg-1", url: "https://idle-switch.test/1", title: "Idle Page One", loading: false, active: false, updatedAt: 100 },
+      { tabId: "bg-2", url: "https://idle-switch.test/2", title: "BG2 Step 4", loading: false, active: false, updatedAt: 124 },
+      { tabId: "bg-3", url: "https://idle-switch.test/3", title: "Page Three", loading: false, active: false, updatedAt: 131 },
+      { tabId: "bg-4", url: "https://idle-switch.test/4", title: "Page Four", loading: false, active: true, updatedAt: 140 },
+    ],
+  });
+  const tabBg4 = cs1.tabs.find((t) => t.kind === "browser" && h1.wb._automation.getBrowserTabState("chat_sw_idle", t.id)?.boundBgTabId === "bg-4");
+  assert.ok(tabBg4);
+  assert.equal(cs1.activeTabId, tabTerm.id, "Opening bg-4 must never yank user away from terminal tab");
+
+  // ---- 3. Smooth unpaused follow (bg-1 -> bg-2 -> popup), pause & toolbar sync resume, and focus-inside-pane protection ----
+  // Click bg-1, inspect bgPill paused state, click sync button to resume follow -> jumps to active bg-4
+  slot1.tabsEl.querySelector(`[data-wb-tab="${tabBg1.id}"]`).dispatchEvent({ type: "click", target: { closest: () => null } });
+  await new Promise((r) => setTimeout(r, 20));
+  const bg1Pane = h1.wb._automation.getBrowserTabPane("chat_sw_idle", tabBg1.id).paneEl;
+  assert.equal(bg1Pane.querySelector("[data-wb-bg-pill-text]").textContent, "已暂停同步");
+
+  const syncResumeStart = h1.nativeMessages.length;
+  bg1Pane.querySelector("[data-wb-sync-bg]").dispatchEvent({ type: "click" });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(cs1.browserShared.bgTabFollowPaused, false, "Clicking sync button must reset bgTabFollowPaused");
+  assert.equal(cs1.activeTabId, tabBg4.id, "Clicking sync button must jump to active bg-4");
+  const resumeSyncMsg = [...h1.nativeMessages.slice(syncResumeStart)].reverse().find((m) => m.action === "syncBounds" && m.visible === true);
+  assert.equal(resumeSyncMsg?.bgTabId, "bg-4");
+
+  // Now unpaused on bg-4 -> target=_blank popup (makeActive: true) smoothly follows to bg-pop-1
+  h1.win.__workbenchNativeBrowserEvent({
+    type: "navState",
+    chatId: "chat_sw_idle",
+    source: "background",
+    tabId: "bg-pop-1",
+    url: "https://idle-switch.test/popup",
+    title: "Popup Tab",
+    loading: false,
+    makeActive: true,
+    openedFromTabId: "bg-4",
+  });
+  const tabPop = cs1.tabs.find((t) => t.kind === "browser" && h1.wb._automation.getBrowserTabState("chat_sw_idle", t.id)?.boundBgTabId === "bg-pop-1");
+  assert.ok(tabPop);
+  assert.equal(cs1.activeTabId, tabPop.id, "Unpaused active bg tab should follow explicit makeActive=true popup");
+
+  // Passive navState (without makeActive: true) for bg-2 must NOT switch away from tabPop
+  h1.win.__workbenchNativeBrowserEvent({
+    type: "navState",
+    chatId: "chat_sw_idle",
+    source: "background",
+    tabId: "bg-2",
+    url: "https://idle-switch.test/2-refreshed",
+    title: "BG2 Refreshed",
+    loading: false,
+  });
+  assert.equal(cs1.activeTabId, tabPop.id, "Passive navState without makeActive=true must never switch active tab");
+
+  // Focus inside active browser pane protects against auto-follow even when unpaused
+  const popPane = h1.wb._automation.getBrowserTabPane("chat_sw_idle", tabPop.id).paneEl;
+  h1.doc.activeElement = popPane.querySelector("[data-wb-browser-url]");
+  h1.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "burst_open_5_focus_guard",
+    chatId: "chat_sw_idle",
+    action: "navigate",
+    target: "background",
+    tabId: "bg-5",
+    ok: true,
+    url: "https://idle-switch.test/5",
+    title: "Page Five",
+    loading: false,
+    activeBackgroundTabId: "bg-5",
+    backgroundTabs: [
+      { tabId: "bg-pop-1", url: "https://idle-switch.test/popup", title: "Popup Tab", loading: false, active: false, updatedAt: 145 },
+      { tabId: "bg-5", url: "https://idle-switch.test/5", title: "Page Five", loading: false, active: true, updatedAt: 150 },
+    ],
+  });
+  assert.equal(cs1.activeTabId, tabPop.id, "Active focus inside browser pane must block auto-follow switch");
+  h1.doc.activeElement = null;
+
+  // ---- 4. Multi-foreground & mixed tabs (Native + Web) free switching with accurate bounds ----
+  h1.wb.openTab("chat_sw_idle", { kind: "browser", url: "https://fg-second.test/app", title: "FG Second", newTab: true });
+  const tabFg2 = cs1.tabs.find((t) => t.kind === "browser" && t.url === "https://fg-second.test/app");
+  assert.ok(tabFg2);
+  await new Promise((r) => setTimeout(r, 20));
+
+  for (const [targetTab, expectedSlot, expectedBgTabId, expectedUrl] of [
+    [tabFg, "foreground", undefined, "https://fg-independent.test/docs"],
+    [tabFg2, "foreground", undefined, "https://fg-second.test/app"],
+    [tabBg2, "background", "bg-2", "https://idle-switch.test/2-refreshed"],
+    [tabBg1, "background", "bg-1", "https://idle-switch.test/1"],
+    [tabFg, "foreground", undefined, "https://fg-independent.test/docs"],
+  ]) {
+    const startIdx = h1.nativeMessages.length;
+    slot1.tabsEl.querySelector(`[data-wb-tab="${targetTab.id}"]`).dispatchEvent({ type: "click", target: { closest: () => null } });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(cs1.activeTabId, targetTab.id);
+    const syncMsg = [...h1.nativeMessages.slice(startIdx)].reverse().find((m) => m.action === "syncBounds" && m.visible === true);
+    assert.ok(syncMsg, `Switching to ${targetTab.id} must emit visible syncBounds`);
+    assert.equal(syncMsg.displaySlot, expectedSlot);
+    assert.equal(syncMsg.tabId, targetTab.id);
+    assert.equal(syncMsg.bgTabId, expectedBgTabId);
+    assert.equal(syncMsg.url, expectedUrl);
+  }
+
+  // Web mode mixed multi-bg & foreground tabs: bg-1 <-> bg-2 <-> fg-1 <-> files isolates bgIframes accurately
+  const hw = createMultiTabWorkbenchHarness({
+    native: false,
+    activeChatId: "chat_sw_web",
+    chats: [
+      {
+        id: "chat_sw_web",
+        title: "Web Switch Chat",
+        resources: [],
+        previewDomain: "sw-web.dev.example.test",
+        previewServers: [
+          {
+            id: "srv_sw_web",
+            status: "running",
+            domain: "sw-web.dev.example.test",
+            url: "https://sw-web.dev.example.test",
+            localUrl: "http://127.0.0.1:45811",
+            port: 45811,
+          },
+        ],
+        members: [],
+      },
+    ],
+    onIframeSrcSet(iframe, src) {
+      if (src && src !== "about:blank") {
+        iframe.contentDocument.title = `Web:${src}`;
+        setTimeout(() => iframe.dispatchEvent({ type: "load" }), 5);
+      }
+    },
+  });
+  const wcs = hw.wb._automation.getOrCreateChatState("chat_sw_web");
+  hw.wb.openTab("chat_sw_web", { kind: "browser", title: "浏览器" });
+  await hw.wb.handleBrowserCommand({
+    cmdId: "sw_web_1",
+    chatId: "chat_sw_web",
+    action: "navigate",
+    tabId: "bg-1",
+    params: { url: "https://sw-web.dev.example.test/one" },
+  });
+  await hw.wb.handleBrowserCommand({
+    cmdId: "sw_web_2",
+    chatId: "chat_sw_web",
+    action: "navigate",
+    tabId: "bg-2",
+    params: { url: "https://sw-web.dev.example.test/two" },
+  });
+  hw.wb.openTab("chat_sw_web", { kind: "browser", url: "https://sw-web.dev.example.test/fg", title: "Web FG", newTab: true });
+  hw.wb.openTab("chat_sw_web", { kind: "files", title: "文件" });
+
+  const wTabBg1 = wcs.tabs.find((t) => t.kind === "browser" && hw.wb._automation.getBrowserTabState("chat_sw_web", t.id)?.boundBgTabId === "bg-1");
+  const wTabBg2 = wcs.tabs.find((t) => t.kind === "browser" && hw.wb._automation.getBrowserTabState("chat_sw_web", t.id)?.boundBgTabId === "bg-2");
+  const wTabFg = wcs.tabs.find((t) => t.kind === "browser" && t.id !== wTabBg1.id && t.id !== wTabBg2.id);
+  const wTabFiles = wcs.tabs.find((t) => t.kind === "files");
+  const wBg1Entry = hw.wb._automation.getBgIframeEntry("chat_sw_web", "bg-1");
+  const wBg2Entry = hw.wb._automation.getBgIframeEntry("chat_sw_web", "bg-2");
+  const wSlot = hw.wb._automation.getChatSlot("chat_sw_web");
+
+  wSlot.tabsEl.querySelector(`[data-wb-tab="${wTabBg1.id}"]`).dispatchEvent({ type: "click", target: { closest: () => null } });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(wcs.activeTabId, wTabBg1.id);
+  assert.equal(wBg1Entry.iframe.style.opacity, "1", "Web bg-1 iframe must be mirrored when bg-1 tab is active");
+  assert.equal(wBg2Entry.iframe.style.opacity, "0", "Web bg-2 iframe must stay offscreen when bg-1 tab is active");
+
+  wSlot.tabsEl.querySelector(`[data-wb-tab="${wTabBg2.id}"]`).dispatchEvent({ type: "click", target: { closest: () => null } });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(wcs.activeTabId, wTabBg2.id);
+  assert.equal(wBg1Entry.iframe.style.opacity, "0", "Web bg-1 iframe must hide when bg-2 tab is active");
+  assert.equal(wBg2Entry.iframe.style.opacity, "1", "Web bg-2 iframe must be mirrored when bg-2 tab is active");
+
+  wSlot.tabsEl.querySelector(`[data-wb-tab="${wTabFg.id}"]`).dispatchEvent({ type: "click", target: { closest: () => null } });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(wcs.activeTabId, wTabFg.id);
+  assert.equal(wBg1Entry.iframe.style.opacity, "0", "Web bg-1 iframe must hide on foreground browser tab");
+  assert.equal(wBg2Entry.iframe.style.opacity, "0", "Web bg-2 iframe must hide on foreground browser tab");
+
+  wSlot.tabsEl.querySelector(`[data-wb-tab="${wTabFiles.id}"]`).dispatchEvent({ type: "click", target: { closest: () => null } });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(wcs.activeTabId, wTabFiles.id);
+  assert.equal(wBg1Entry.iframe.style.opacity, "0");
+  assert.equal(wBg2Entry.iframe.style.opacity, "0");
+
+  // Web #workbenchBgAutomationHost non-stacking contract: MUST use position:absolute (NEVER position:fixed,
+  // which creates a z=0 stacking context in Chromium/Blink & WebKit and traps child z-index:28 iframes behind .wb-shell z=26)
+  const bgHostEl = hw.wb._automation.ensureBgAutomationHost();
+  assert.ok(bgHostEl, "Web bg automation host element must exist");
+  const bgHostCss = String(bgHostEl.style?.cssText || "");
+  assert.match(bgHostCss, /(?:^|;)\s*position\s*:\s*absolute\b/i, "bgHost must use position:absolute to stay non-stacking");
+  assert.doesNotMatch(bgHostCss, /\bposition\s*:\s*fixed\b/i, "bgHost must NEVER use position:fixed (creates z=0 stacking context in Blink/WebKit)");
+  assert.doesNotMatch(bgHostCss, /\b(?:z-index|isolation|transform|filter|contain)\s*:/i, "bgHost must not set stacking-context properties");
+  const wbJsSrc = fs.readFileSync(WORKBENCH_JS_PATH, "utf8");
+  const ensureHostBlock = wbJsSrc.slice(
+    wbJsSrc.indexOf("function ensureBgAutomationHost()"),
+    wbJsSrc.indexOf("function getOrCreateBgIframe("),
+  );
+  assert.match(
+    ensureHostBlock,
+    /host\.style\.cssText\s*=\s*[\s\S]*?position:absolute;left:0;top:0;width:0;height:0;overflow:visible;pointer-events:none;/,
+    "ensureBgAutomationHost must pin non-stacking position:absolute cssText",
+  );
+  assert.doesNotMatch(
+    ensureHostBlock,
+    /host\.style\.cssText\s*=\s*[\s\S]*?position\s*:\s*fixed/i,
+    "ensureBgAutomationHost must NEVER regress to position:fixed",
+  );
+
+  // Swift static contracts for multi-tab switching hygiene
+  const swiftSrc = fs.readFileSync(MAIN_SWIFT_PATH, "utf8");
+  assert.match(
+    swiftSrc,
+    /if wasHidden && bwv\.url != nil \{\s*emitBrowserNavState\(for: slot, force: true, forceDirectServerSync: false\)\s*\}/,
+    "applyBrowserBounds reveal should avoid redundant forced direct server telemetry sync",
+  );
+  assert.match(
+    swiftSrc,
+    /if displaySlot == \.background \{\s*displayedBackgroundTabId = resolvedUIBackgroundTabId\(from: dict, chatId: normActiveChat, preferDisplayed: false\)\s*\} else \{\s*displayedBackgroundTabId = ""\s*\}/,
+    "handleSyncBounds must resolve unbound bg tabs against active bg tab and clear displayedBackgroundTabId on foreground switch",
+  );
+});
+
+test("Full 5-area tab interaction audit regressions: bound-tab URL/dropdown nav, multi-bg sync pill pause/resume without blanking or hijacking fg tab, closeTab/eviction matrix, collapsed/empty-to-live reveal, and cross-tab/cross-chat isolation", async () => {
+  // ---- Area 1: Bound background tab manual URL & dropdown pick + servers drawer close + paused tab title protection ----
+  const h = createMultiTabWorkbenchHarness({
+    native: true,
+    activeChatId: "chat_audit_a",
+    chats: [
+      { id: "chat_audit_a", title: "Audit Chat A", resources: [], previewServers: [], members: [] },
+      { id: "chat_audit_b", title: "Audit Chat B", resources: [], previewServers: [], members: [] },
+    ],
+  });
+  const csA = h.wb._automation.getOrCreateChatState("chat_audit_a");
+  h.wb.openTab("chat_audit_a", { kind: "browser", title: "浏览器" });
+  h.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "a1_nav1",
+    chatId: "chat_audit_a",
+    action: "navigate",
+    target: "background",
+    tabId: "bg-1",
+    ok: true,
+    url: "https://area1.test/one",
+    title: "Old One",
+    loading: false,
+    activeBackgroundTabId: "bg-1",
+    backgroundTabs: [{ tabId: "bg-1", url: "https://area1.test/one", title: "Old One", loading: false, active: true, updatedAt: 100 }],
+  });
+  h.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "a1_nav2",
+    chatId: "chat_audit_a",
+    action: "navigate",
+    target: "background",
+    tabId: "bg-2",
+    ok: true,
+    url: "https://area1.test/two",
+    title: "Page Two",
+    loading: false,
+    activeBackgroundTabId: "bg-2",
+    backgroundTabs: [
+      { tabId: "bg-1", url: "https://area1.test/one", title: "Old One", loading: false, active: false, updatedAt: 100 },
+      { tabId: "bg-2", url: "https://area1.test/two", title: "Page Two", loading: false, active: true, updatedAt: 101 },
+    ],
+  });
+  const tabA1 = csA.tabs.find((t) => t.kind === "browser" && h.wb._automation.getBrowserTabState("chat_audit_a", t.id)?.boundBgTabId === "bg-1");
+  const tabA2 = csA.tabs.find((t) => t.kind === "browser" && h.wb._automation.getBrowserTabState("chat_audit_a", t.id)?.boundBgTabId === "bg-2");
+  const btA1 = h.wb._automation.getBrowserTabState("chat_audit_a", tabA1.id);
+  const btA2 = h.wb._automation.getBrowserTabState("chat_audit_a", tabA2.id);
+  assert.ok(tabA1 && tabA2 && btA1 && btA2);
+
+  // Switch to tabA1 (bg-1) while activeBgTabId="bg-2"
+  const slotA = h.wb._automation.getChatSlot("chat_audit_a");
+  slotA.tabsEl.querySelector(`[data-wb-tab="${tabA1.id}"]`).dispatchEvent({ type: "click", target: { closest: () => null } });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(csA.activeTabId, tabA1.id);
+
+  // Open URL dropdown on tabA1 -> hides WKWebView; then navigate via URL input (while focused) -> MUST re-emit visible syncBounds, update title & URL, and NOT pollute activeBgTabId="bg-2"!
+  const paneA1 = h.wb._automation.getBrowserTabPane("chat_audit_a", tabA1.id).paneEl;
+  const dropBtnA1 = paneA1.querySelector("[data-wb-url-drop-btn]");
+  const dropA1 = paneA1.querySelector("[data-wb-url-dropdown]");
+  const urlInputA1 = paneA1.querySelector("[data-wb-browser-url]");
+  const msgBeforeDrop = h.nativeMessages.length;
+  dropBtnA1.dispatchEvent({ type: "click", stopPropagation() {} });
+  assert.equal(dropA1.classList.contains("hidden"), false);
+  assert.equal(
+    h.nativeMessages.slice(msgBeforeDrop).some((m) => m.action === "syncBounds" && m.visible === false),
+    true,
+    "Opening dropdown must hide native WKWebView",
+  );
+
+  const msgBeforeNav = h.nativeMessages.length;
+  h.doc.activeElement = urlInputA1;
+  urlInputA1.value = "manual-new.example/path";
+  urlInputA1.dispatchEvent({ type: "keydown", key: "Enter", preventDefault() {} });
+  h.doc.activeElement = null;
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.equal(dropA1.classList.contains("hidden"), true, "Navigating must close dropdown");
+  assert.equal(urlInputA1.value, "https://manual-new.example/path", "Focused URL input should reflect normalized URL");
+  assert.equal(tabA1.title, "manual-new.example", "Stale old bg title must NOT overwrite new manual URL title");
+  assert.equal(csA.browserShared.activeBgTabId, "bg-2", "Manual nav on non-active bg-1 must NOT hijack activeBgTabId from bg-2");
+  assert.equal(tabA2.url, "https://area1.test/two", "bg-2 tab must stay completely untouched");
+  assert.equal(tabA2.title, "Page Two");
+  const navAfterDrop = h.nativeMessages.slice(msgBeforeNav);
+  assert.equal(
+    navAfterDrop.some((m) => m.action === "navigate" && m.slot === "background" && m.tabId === tabA1.id && m.bgTabId === "bg-1" && m.url === "https://manual-new.example/path"),
+    true,
+  );
+  const resyncAfterDrop = [...navAfterDrop].reverse().find((m) => m.action === "syncBounds" && m.visible === true);
+  assert.ok(resyncAfterDrop, "Navigating on bound bg tab after dropdown close MUST immediately re-sync visible bounds");
+  assert.equal(resyncAfterDrop.displaySlot, "background");
+  assert.equal(resyncAfterDrop.bgTabId, "bg-1");
+  assert.equal(resyncAfterDrop.url, "https://manual-new.example/path");
+
+  // Servers drawer open on tabA1 -> hides WKWebView synchronously; entering URL closes servers drawer & restores live stage
+  const serversBtnA1 = paneA1.querySelector("[data-wb-browser-servers]");
+  const msgBeforeSrv = h.nativeMessages.length;
+  serversBtnA1.dispatchEvent({ type: "click" });
+  assert.equal(btA1.serversDrawerOpen, true);
+  assert.equal(h.nativeMessages.slice(msgBeforeSrv).some((m) => m.action === "syncBounds" && m.visible === false), true);
+  const paneA1AfterSrv = h.wb._automation.getBrowserTabPane("chat_audit_a", tabA1.id).paneEl;
+  const urlInputA1Srv = paneA1AfterSrv.querySelector("[data-wb-browser-url]");
+  urlInputA1Srv.value = "https://area1.test/after-servers";
+  urlInputA1Srv.dispatchEvent({ type: "keydown", key: "Enter", preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(btA1.serversDrawerOpen, false, "Manual URL nav on bound bg tab must close serversDrawerOpen");
+
+  // ---- Area 2: toggleBackgroundLiveSync on pure bg tab pauses follow WITHOUT blanking; on independent fg tab jumps to active bg WITHOUT mutating fg tab ----
+  h.wb.openTab("chat_audit_a", { kind: "browser", url: "https://fg-stay.test/app", title: "FG Stay", newTab: true });
+  const tabFg = csA.tabs.find((t) => t.kind === "browser" && t.id !== tabA1.id && t.id !== tabA2.id);
+  const btFg = h.wb._automation.getBrowserTabState("chat_audit_a", tabFg.id);
+  assert.ok(tabFg && btFg);
+  assert.equal(btFg.autoSyncBg, false);
+  assert.equal(btFg.boundBgTabId, "");
+
+  // Click sync pill on independent fg tab -> jumps to active bg-2 & resets bgTabFollowPaused, leaving tabFg & tabA1 completely untouched!
+  const paneFg = h.wb._automation.getBrowserTabPane("chat_audit_a", tabFg.id).paneEl;
+  paneFg.querySelector("[data-wb-sync-bg]").dispatchEvent({ type: "click" });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(csA.activeTabId, tabA2.id, "Clicking sync pill on fg tab must jump to active bg-2 tab");
+  assert.equal(csA.browserShared.bgTabFollowPaused, false);
+  assert.equal(btFg.autoSyncBg, false, "Clicking sync pill on independent fg tab must NOT mutate fg tab's autoSyncBg=true");
+  assert.equal(btFg.viewingBackground, false);
+  assert.equal(btFg.url, "https://fg-stay.test/app");
+  assert.equal(btA1.boundBgTabId, "bg-1", "Non-active tabA1 must stay bound to bg-1");
+
+  // Now on pure bound bg tab tabA2 (btA2.url === "", viewingBackground === true, bgTabFollowPaused === false):
+  // Clicking sync pill pauses auto-follow WITHOUT clearing viewingBackground to empty stage!
+  assert.equal(btA2.url, "");
+  assert.equal(btA2.viewingBackground, true);
+  const paneA2 = h.wb._automation.getBrowserTabPane("chat_audit_a", tabA2.id).paneEl;
+  paneA2.querySelector("[data-wb-sync-bg]").dispatchEvent({ type: "click" });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(csA.browserShared.bgTabFollowPaused, true, "Clicking live sync pill on pure bg tab must pause auto-follow");
+  assert.equal(btA2.viewingBackground, true, "Pausing auto-follow on pure bg tab must NOT blank out viewingBackground");
+  assert.equal(paneA2.querySelector("[data-wb-bg-pill-text]").textContent, "已暂停同步");
+
+  // Opening bg-3 while paused must NOT hijack tabA2 AND must NOT hijack independent tabFg!
+  h.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "a2_nav3",
+    chatId: "chat_audit_a",
+    action: "navigate",
+    target: "background",
+    tabId: "bg-3",
+    ok: true,
+    url: "https://area1.test/three",
+    title: "Page Three",
+    loading: false,
+    activeBackgroundTabId: "bg-3",
+    backgroundTabs: [
+      { tabId: "bg-1", url: "https://area1.test/after-servers", title: "One", loading: false, active: false, updatedAt: 100 },
+      { tabId: "bg-2", url: "https://area1.test/two", title: "Page Two", loading: false, active: false, updatedAt: 101 },
+      { tabId: "bg-3", url: "https://area1.test/three", title: "Page Three", loading: false, active: true, updatedAt: 102 },
+    ],
+  });
+  const tabA3 = csA.tabs.find((t) => t.kind === "browser" && h.wb._automation.getBrowserTabState("chat_audit_a", t.id)?.boundBgTabId === "bg-3");
+  assert.ok(tabA3, "bg-3 must append a new tab instead of overwriting independent tabFg");
+  assert.equal(csA.activeTabId, tabA2.id, "Paused pure bg tab must not be yanked to bg-3");
+  assert.equal(btFg.boundBgTabId, "", "Independent fg tab must never be bound to bg-3");
+  assert.equal(btFg.url, "https://fg-stay.test/app");
+
+  // ---- Area 5 (part 1): Hidden background tab inspectModeChanged(true) & elementPicked must be rejected ----
+  const draftsBefore = h.bridge.getDraftAttachments("chat:chat_audit_a").length;
+  h.win.__workbenchNativeBrowserEvent({
+    type: "inspectModeChanged",
+    chatId: "chat_audit_a",
+    source: "background",
+    tabId: tabA3.id,
+    bgTabId: "bg-3",
+    enabled: true,
+  });
+  assert.equal(h.wb._automation.getBrowserTabState("chat_audit_a", tabA3.id).inspectMode, false, "Hidden bg tab must NOT arm inspectMode");
+  h.win.__workbenchNativeBrowserEvent({
+    type: "elementPicked",
+    chatId: "chat_audit_a",
+    source: "background",
+    tabId: tabA3.id,
+    bgTabId: "bg-3",
+    element: { tagName: "button", selector: "#hidden-bg3" },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(h.bridge.getDraftAttachments("chat:chat_audit_a").length, draftsBefore, "Hidden bg tab elementPicked must be rejected");
+
+  // ---- Area 5 (part 2): Cross-chat Chat A <-> Chat B + Collapse & Reopen preserves exact per-chat bg tab ----
+  const csB = h.wb._automation.getOrCreateChatState("chat_audit_b");
+  h.bridge.state.activeView = { kind: "chat", id: "chat_audit_b" };
+  h.wb.onWorkspaceRendered();
+  h.wb.openTab("chat_audit_b", { kind: "browser", title: "浏览器" });
+  h.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "b_nav1",
+    chatId: "chat_audit_b",
+    action: "navigate",
+    target: "background",
+    tabId: "bg-1",
+    ok: true,
+    url: "https://chat-b.test/page",
+    title: "Chat B Page",
+    loading: false,
+    activeBackgroundTabId: "bg-1",
+    backgroundTabs: [{ tabId: "bg-1", url: "https://chat-b.test/page", title: "Chat B Page", loading: false, active: true, updatedAt: 200 }],
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  const tabB1 = csB.tabs.find((t) => t.kind === "browser");
+  assert.ok(tabB1);
+
+  // Switch back to Chat A -> hides Chat B and restores Chat A's tabA2 (bg-2, NOT bg-3!)
+  const switchBackStart = h.nativeMessages.length;
+  h.bridge.state.activeView = { kind: "chat", id: "chat_audit_a" };
+  h.wb.onWorkspaceRendered();
+  await new Promise((r) => setTimeout(r, 25));
+  const backMsgs = h.nativeMessages.slice(switchBackStart);
+  assert.equal(backMsgs.some((m) => m.action === "syncBounds" && m.visible === false && m.chatId === "chat_audit_b"), true);
+  const showChatA = [...backMsgs].reverse().find((m) => m.action === "syncBounds" && m.visible === true && m.chatId === "chat_audit_a");
+  assert.equal(showChatA?.tabId, tabA2.id);
+  assert.equal(showChatA?.bgTabId, "bg-2");
+
+  // Collapse Chat A (hideWorkbench) -> hides WKWebView; Reopen Chat A (openWorkbench) -> restores tabA2 (bg-2)
+  const collapseStart = h.nativeMessages.length;
+  h.wb.close("chat_audit_a");
+  assert.equal(h.wb.isOpen("chat_audit_a"), false);
+  assert.equal(h.nativeMessages.slice(collapseStart).some((m) => m.action === "syncBounds" && m.visible === false && m.chatId === "chat_audit_a"), true);
+
+  const reopenStart = h.nativeMessages.length;
+  h.wb.toggleForChat("chat_audit_a");
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(h.wb.isOpen("chat_audit_a"), true);
+  const reopenSync = [...h.nativeMessages.slice(reopenStart)].reverse().find((m) => m.action === "syncBounds" && m.visible === true && m.chatId === "chat_audit_a");
+  assert.equal(reopenSync?.tabId, tabA2.id);
+  assert.equal(reopenSync?.bgTabId, "bg-2");
+
+  // ---- Area 3: Close inactive bg tab, close active bg tab, hybrid tab bg-close revert, and closing all bg tabs resets bgTabFollowPaused ----
+  // Close inactive tabA1 (bg-1) -> keeps tabA2 active
+  h.wb._automation.closeTab("chat_audit_a", tabA1.id);
+  assert.equal(csA.activeTabId, tabA2.id);
+  assert.equal(csA.browserTabs.has(tabA1.id), false);
+  assert.equal(h.wb._automation.getBrowserTabPane("chat_audit_a", tabA1.id), null);
+
+  // Give tabA2 a fallback foreground URL so server-side close of bg-2 reverts tabA2 cleanly to foreground!
+  btA2.url = "https://hybrid-fg.test/home";
+  btA2.title = "Hybrid FG";
+  const revertStart = h.nativeMessages.length;
+  h.win.__workbenchNativeBrowserEvent({
+    type: "backgroundTabClosed",
+    chatId: "chat_audit_a",
+    tabId: "bg-2",
+    activeTabId: "bg-3",
+    source: "background",
+  });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(csA.tabs.some((t) => t.id === tabA2.id), true, "Hybrid tab with foreground url must survive bg-2 close");
+  assert.equal(btA2.boundBgTabId, "");
+  assert.equal(btA2.viewingBackground, false);
+  assert.equal(tabA2.url, "https://hybrid-fg.test/home");
+  assert.equal(tabA2.title, "Hybrid FG");
+  const revertSync = [...h.nativeMessages.slice(revertStart)].reverse().find((m) => m.action === "syncBounds" && m.visible === true);
+  assert.equal(revertSync?.displaySlot, "foreground", "Hybrid tab reverting from closed bg-2 must re-sync foreground bounds");
+  assert.equal(revertSync?.url, "https://hybrid-fg.test/home");
+
+  // Close last remaining bg tab (tabA3 -> bg-3) -> resets bgTabFollowPaused to false!
+  assert.equal(csA.browserShared.bgTabFollowPaused, true);
+  h.wb._automation.closeTab("chat_audit_a", tabA3.id);
+  assert.equal(csA.browserShared.bgTabs.size, 0);
+  assert.equal(csA.browserShared.bgTabFollowPaused, false, "Closing all background tabs must reset bgTabFollowPaused");
+
+  // Close remaining tabs (tabA2, tabFg) -> collapses workbench cleanly
+  h.wb._automation.closeTab("chat_audit_a", tabA2.id);
+  h.wb._automation.closeTab("chat_audit_a", tabFg.id);
+  assert.equal(csA.tabs.length, 0);
+  assert.equal(csA.open, false);
+  assert.equal(h.wb._automation.getChatSlot("chat_audit_a"), null);
+
+  // ---- Area 4: Collapsed/hidden background-created tabs (unrendered pane + blank new_tab -> loaded URL) reveal immediately ----
+  const h4 = createMultiTabWorkbenchHarness({
+    native: true,
+    activeChatId: "chat_collapsed_bg",
+    chats: [{ id: "chat_collapsed_bg", title: "Collapsed BG Chat", resources: [], previewServers: [], members: [] }],
+  });
+  const cs4 = h4.wb._automation.getOrCreateChatState("chat_collapsed_bg");
+  assert.equal(h4.wb.isOpen("chat_collapsed_bg"), false);
+  // Create bg-1 (with URL) and bg-2 (blank new_tab) while workbench is collapsed!
+  h4.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "c4_1",
+    chatId: "chat_collapsed_bg",
+    action: "navigate",
+    target: "background",
+    tabId: "bg-1",
+    ok: true,
+    url: "https://collapsed.test/one",
+    title: "Collapsed One",
+    loading: false,
+    activeBackgroundTabId: "bg-1",
+    backgroundTabs: [{ tabId: "bg-1", url: "https://collapsed.test/one", title: "Collapsed One", loading: false, active: true, updatedAt: 300 }],
+  });
+  h4.wb.onNativeBrowserActivityEvent({
+    phase: "start",
+    cmdId: "c4_2",
+    chatId: "chat_collapsed_bg",
+    action: "new_tab",
+    target: "background",
+    tabId: "bg-2",
+    activeBackgroundTabId: "bg-2",
+    backgroundTabs: [
+      { tabId: "bg-1", url: "https://collapsed.test/one", title: "Collapsed One", loading: false, active: false, updatedAt: 300 },
+      { tabId: "bg-2", url: "", title: "", loading: false, active: true, updatedAt: 301 },
+    ],
+  });
+  assert.equal(h4.wb.isOpen("chat_collapsed_bg"), false);
+  const cTab1 = cs4.tabs.find((t) => t.kind === "browser" && h4.wb._automation.getBrowserTabState("chat_collapsed_bg", t.id)?.boundBgTabId === "bg-1");
+  const cTab2 = cs4.tabs.find((t) => t.kind === "browser" && h4.wb._automation.getBrowserTabState("chat_collapsed_bg", t.id)?.boundBgTabId === "bg-2");
+  assert.ok(cTab1 && cTab2);
+
+  // Open workbench (initially on launcher), click unrendered cTab1 -> immediately renders live stage & emits visible syncBounds!
+  h4.wb.toggleForChat("chat_collapsed_bg");
+  const slot4 = h4.wb._automation.getChatSlot("chat_collapsed_bg");
+  const c1Start = h4.nativeMessages.length;
+  slot4.tabsEl.querySelector(`[data-wb-tab="${cTab1.id}"]`).dispatchEvent({ type: "click", target: { closest: () => null } });
+  await new Promise((r) => setTimeout(r, 25));
+  const c1Sync = [...h4.nativeMessages.slice(c1Start)].reverse().find((m) => m.action === "syncBounds" && m.visible === true);
+  assert.equal(c1Sync?.bgTabId, "bg-1");
+  assert.equal(c1Sync?.url, "https://collapsed.test/one");
+
+  // Click blank cTab2 -> synchronously hides WKWebView so cTab1 doesn't cover empty stage
+  const c2BlankStart = h4.nativeMessages.length;
+  slot4.tabsEl.querySelector(`[data-wb-tab="${cTab2.id}"]`).dispatchEvent({ type: "click", target: { closest: () => null } });
+  assert.equal(
+    h4.nativeMessages.slice(c2BlankStart).some((m) => m.action === "syncBounds" && m.visible === false),
+    true,
+    "Switching from live tab to blank bg tab must immediately hide previous WKWebView",
+  );
+
+  // Now bg-2 finishes navigating to a real URL -> smoothly transitions from empty stage to live & emits visible syncBounds!
+  const c2LiveStart = h4.nativeMessages.length;
+  h4.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "c4_2_nav",
+    chatId: "chat_collapsed_bg",
+    action: "navigate",
+    target: "background",
+    tabId: "bg-2",
+    ok: true,
+    url: "https://collapsed.test/two",
+    title: "Collapsed Two",
+    loading: false,
+    activeBackgroundTabId: "bg-2",
+    backgroundTabs: [
+      { tabId: "bg-1", url: "https://collapsed.test/one", title: "Collapsed One", loading: false, active: false, updatedAt: 300 },
+      { tabId: "bg-2", url: "https://collapsed.test/two", title: "Collapsed Two", loading: false, active: true, updatedAt: 305 },
+    ],
+  });
+  await new Promise((r) => setTimeout(r, 25));
+  const c2Sync = [...h4.nativeMessages.slice(c2LiveStart)].reverse().find((m) => m.action === "syncBounds" && m.visible === true);
+  assert.equal(c2Sync?.bgTabId, "bg-2");
+  assert.equal(c2Sync?.url, "https://collapsed.test/two");
+
+  // Swift static contracts for teardownBrowserSlot & handleSyncBounds foreground-tab hygiene
+  const swiftSrc = fs.readFileSync(MAIN_SWIFT_PATH, "utf8");
+  assert.match(
+    swiftSrc,
+    /let hadForegroundSlot = \(browserSlots\[key\] != nil\)[\s\S]*?if hadForegroundSlot \|\| lastDisplayedSlotSource == \.foreground \{/,
+    "teardownBrowserSlot must not blank active background slots when closing a pure background tab with no foreground slot",
+  );
+  assert.match(
+    swiftSrc,
+    /if !visible \{[\s\S]*?displayedBackgroundTabId = ""[\s\S]*?hideBrowserWebView\(disableInspect: false\)/,
+    "handleSyncBounds(!visible) must clear displayedBackgroundTabId",
+  );
+  assert.match(
+    swiftSrc,
+    /if canRecordForegroundTab \{\s*activeBrowserTabId = tabId\s*if displaySlot == \.foreground && !tabId\.isEmpty \{\s*recordActiveForegroundTab\(chatId: activeChatId, tabId: tabId\)\s*\}\s*\}/,
+    "handleSyncBounds must only record lastActiveForegroundTabIdByChat when displaySlot == .foreground",
+  );
+});
+
+test("QA Playwright E2E regressions (B5 hydration, A4.1 cross-origin bgTitle race, A4.3 independent foreground same-URL nav)", async () => {
+  // ---- 1. B5a: Fresh page reload hydrates server background tabs without expanding collapsed workbench or stealing active tab ----
+  let serverTabsB5a = [
+    { tabId: "bg-1", url: "http://127.0.0.1:4101/alpha", title: "Page Alpha", loading: false, active: false, updatedAt: 100 },
+    { tabId: "bg-2", url: "http://127.0.0.1:4101/beta", title: "Page Beta", loading: false, active: true, updatedAt: 200 },
+  ];
+  let serverActiveB5a = "bg-2";
+  const hB5a = createMultiTabWorkbenchHarness({
+    native: false,
+    activeChatId: "chat_b5_reload",
+    onApi(rec) {
+      if (rec.url === "/api/chats/chat_b5_reload/browser/tabs" && rec.method === "GET") {
+        return {
+          ok: true,
+          activeBackgroundTabId: serverActiveB5a,
+          tabs: serverTabsB5a,
+        };
+      }
+      return undefined;
+    },
+  });
+
+  hB5a.wb.onWorkspaceRendered();
+  await waitForCondition(
+    () => (hB5a.wb._automation.getChatState("chat_b5_reload")?.browserShared?.bgTabs?.size || 0) === 2,
+    2000,
+  );
+  const csB5a = hB5a.wb._automation.getChatState("chat_b5_reload");
+  assert.equal(hB5a.wb.isOpen("chat_b5_reload"), false, "B5a: hydration must NOT expand collapsed workbench");
+  assert.equal(csB5a.tabs.length, 3, "B5a: hydrated tabs should append bg-1 and bg-2 alongside launcher");
+  assert.equal(csB5a.tabs.find((t) => t.id === csB5a.activeTabId)?.kind, "launcher", "B5a: active tab must remain launcher");
+  assert.equal(csB5a.browserShared.activeBgTabId, "bg-2");
+
+  // Opening workbench shows all hydrated tabs immediately; clicking bg-1 renders fallback Web iframe & valid URL
+  hB5a.wb.toggleForChat("chat_b5_reload");
+  const slotB5a = hB5a.wb._automation.getChatSlot("chat_b5_reload");
+  const b5Tab1 = csB5a.tabs.find((t) => hB5a.wb._automation.getBrowserTabState("chat_b5_reload", t.id)?.boundBgTabId === "bg-1");
+  const b5Tab2 = csB5a.tabs.find((t) => hB5a.wb._automation.getBrowserTabState("chat_b5_reload", t.id)?.boundBgTabId === "bg-2");
+  assert.ok(b5Tab1 && b5Tab2, "B5a: both bg-1 and bg-2 must be mapped to workbench tabs");
+  assert.ok(slotB5a.tabsEl.querySelector(`[data-wb-tab="${b5Tab1.id}"]`), "B5a: bg-1 tab must appear in tab bar");
+  assert.ok(slotB5a.tabsEl.querySelector(`[data-wb-tab="${b5Tab2.id}"]`), "B5a: bg-2 tab must appear in tab bar");
+
+  const telLenBeforeHydratedClick = hB5a.apiCalls.length;
+  slotB5a.tabsEl.querySelector(`[data-wb-tab="${b5Tab1.id}"]`).dispatchEvent({ type: "click", target: { closest: () => null } });
+  assert.equal(csB5a.activeTabId, b5Tab1.id);
+  const b5Pane1 = hB5a.wb._automation.getBrowserTabPane("chat_b5_reload", b5Tab1.id)?.paneEl;
+  assert.equal(b5Pane1?.querySelector("[data-wb-browser-url]")?.value, "http://127.0.0.1:4101/alpha");
+  const fallbackIframe = b5Pane1?.querySelector("[data-wb-browser-iframe]");
+  assert.ok(fallbackIframe, "B5a: hydrated Web bg tab without offscreen bgIframe must render live fallback iframe");
+  assert.equal(
+    fallbackIframe.getAttribute("src"),
+    "/api/browser-proxy/http/127.0.0.1:4101/alpha",
+    "B5a: hydrated Web bg tab fallback iframe must route through generic browser proxy",
+  );
+  // Firing load on hydrated fallback iframe must NOT emit bogus empty foreground telemetry
+  fallbackIframe.dispatchEvent({ type: "load" });
+  const bogusFgTel = hB5a.apiCalls
+    .slice(telLenBeforeHydratedClick)
+    .filter((c) => c.url.endsWith("/browser/telemetry") && c.body?.source === "foreground");
+  assert.equal(bogusFgTel.length, 0, "B5a: hydrated bg fallback iframe load must never emit empty foreground telemetry");
+
+  // ---- 2. B5b + B5c: Hydration on open non-browser tab & SSE reconnect refresh (adds bg-3, prunes closed bg-1, guards in-flight bg-4) ----
+  let serverTabsB5b = [
+    { tabId: "bg-1", url: "https://b5.test/one", title: "B5 One", loading: false, active: false, updatedAt: 100 },
+    { tabId: "bg-2", url: "https://b5.test/two", title: "B5 Two", loading: false, active: true, updatedAt: 200 },
+  ];
+  let serverActiveB5b = "bg-2";
+  let releaseDelayedTabsFetch = null;
+  let delayNextTabsFetch = false;
+
+  const hB5b = createMultiTabWorkbenchHarness({
+    native: true,
+    activeChatId: "chat_b5_sse",
+    onApi(rec) {
+      if (rec.url === "/api/chats/chat_b5_sse/browser/tabs" && rec.method === "GET") {
+        if (delayNextTabsFetch) {
+          delayNextTabsFetch = false;
+          return new Promise((resolve) => {
+            releaseDelayedTabsFetch = () =>
+              resolve({ ok: true, activeBackgroundTabId: serverActiveB5b, tabs: serverTabsB5b });
+          });
+        }
+        return { ok: true, activeBackgroundTabId: serverActiveB5b, tabs: serverTabsB5b };
+      }
+      return undefined;
+    },
+  });
+
+  hB5b.wb.openTab("chat_b5_sse", { kind: "files", title: "文件" });
+  const csB5b = hB5b.wb._automation.getChatState("chat_b5_sse");
+  const filesTabId = csB5b.activeTabId;
+  await waitForCondition(() => csB5b.browserShared.bgTabs.size === 2, 2000);
+  assert.equal(csB5b.activeTabId, filesTabId, "B5b: initial hydration must NEVER steal active files tab");
+  assert.equal(csB5b.tabs.filter((t) => t.kind === "browser").length, 2);
+
+  // Simulate lock-screen disconnect where bg-1 was closed and bg-3 was created on server, then SSE reconnects
+  serverTabsB5b = [
+    { tabId: "bg-2", url: "https://b5.test/two", title: "B5 Two", loading: false, active: false, updatedAt: 200 },
+    { tabId: "bg-3", url: "https://b5.test/three", title: "B5 Three", loading: false, active: true, updatedAt: 300 },
+  ];
+  serverActiveB5b = "bg-3";
+  hB5b.wb.reconcileNativeBrowserActivity({ reason: "sse_reconnect" });
+  await waitForCondition(() => csB5b.browserShared.bgTabs.has("bg-3") && !csB5b.browserShared.bgTabs.has("bg-1"), 2000);
+  assert.equal(csB5b.activeTabId, filesTabId, "B5b: SSE reconnect re-hydration must NEVER steal active files tab");
+  assert.equal(csB5b.browserShared.activeBgTabId, "bg-3");
+  assert.deepEqual(
+    Array.from(
+      csB5b.tabs
+        .filter((t) => t.kind === "browser")
+        .map((t) => hB5b.wb._automation.getBrowserTabState("chat_b5_sse", t.id)?.boundBgTabId)
+        .sort(),
+    ),
+    ["bg-2", "bg-3"],
+    "B5b: SSE reconnect should prune server-closed bg-1 and hydrate newly created bg-3",
+  );
+
+  // B5c: In-flight SSE event creating bg-4 while reconnect GET /browser/tabs is pending must NOT be evicted by stale HTTP response
+  delayNextTabsFetch = true;
+  const raceHydrateP = hB5b.wb._automation.hydrateBackgroundTabsIfNeeded("chat_b5_sse", { force: true });
+  await waitForCondition(() => typeof releaseDelayedTabsFetch === "function", 1000);
+  hB5b.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "cmd_inflight_bg4",
+    chatId: "chat_b5_sse",
+    action: "new_tab",
+    target: "background",
+    tabId: "bg-4",
+    ok: true,
+    url: "https://b5.test/four",
+    title: "B5 Four",
+    loading: false,
+    activeBackgroundTabId: "bg-4",
+    backgroundTabs: [
+      ...serverTabsB5b.map((t) => ({ ...t, active: false })),
+      { tabId: "bg-4", url: "https://b5.test/four", title: "B5 Four", loading: false, active: true, updatedAt: 400 },
+    ],
+  });
+  assert.equal(csB5b.browserShared.bgTabs.has("bg-4"), true);
+  releaseDelayedTabsFetch();
+  await raceHydrateP;
+  assert.equal(
+    csB5b.browserShared.bgTabs.has("bg-4"),
+    true,
+    "B5c: stale in-flight GET /browser/tabs response must NOT evict newer SSE-delivered bg-4",
+  );
+
+  // ---- 3. A4.1: Cross-origin manual URL entry on bg-1 while activeBgTabId=bg-2 must NEVER leak bg-2's shared.bgTitle ----
+  const hA41 = createMultiTabWorkbenchHarness({
+    native: false,
+    activeChatId: "chat_a41",
+    onIframeSrcSet(iframe, src) {
+      if (src && src.includes("cross-origin.example/landing")) {
+        // Simulate real browser cross-origin iframe throwing SecurityError on contentDocument access
+        Object.defineProperty(iframe, "contentDocument", {
+          configurable: true,
+          get() {
+            throw new Error("SecurityError: Blocked a frame with origin");
+          },
+        });
+        // Fire load immediately (racing BEFORE any /telemetry SSE broadcast echo)
+        iframe.dispatchEvent({ type: "load" });
+      } else if (src && src !== "about:blank") {
+        iframe.contentDocument.title = src.includes("/beta") ? "Page Beta" : "Page Alpha";
+        iframe.dispatchEvent({ type: "load" });
+      }
+    },
+  });
+
+  const csA41 = hA41.wb._automation.getOrCreateChatState("chat_a41");
+  hA41.wb.openTab("chat_a41", { kind: "browser", title: "浏览器" });
+  await hA41.wb.handleBrowserCommand({
+    cmdId: "a41_nav_1",
+    chatId: "chat_a41",
+    action: "navigate",
+    target: "background",
+    tabId: "bg-1",
+    params: { url: "http://127.0.0.1:4201/alpha" },
+  });
+  await hA41.wb.handleBrowserCommand({
+    cmdId: "a41_nav_2",
+    chatId: "chat_a41",
+    action: "new_tab",
+    target: "background",
+    tabId: "bg-2",
+    params: { url: "http://127.0.0.1:4201/beta" },
+  });
+  assert.equal(csA41.browserShared.activeBgTabId, "bg-2");
+  assert.equal(csA41.browserShared.bgTitle, "Page Beta");
+
+  const a41Tab1 = csA41.tabs.find((t) => hA41.wb._automation.getBrowserTabState("chat_a41", t.id)?.boundBgTabId === "bg-1");
+  const a41Tab2 = csA41.tabs.find((t) => hA41.wb._automation.getBrowserTabState("chat_a41", t.id)?.boundBgTabId === "bg-2");
+  assert.ok(a41Tab1 && a41Tab2);
+
+  // Switch to bg-1 and manually enter cross-origin URL
+  const slotA41 = hA41.wb._automation.getChatSlot("chat_a41");
+  slotA41.tabsEl.querySelector(`[data-wb-tab="${a41Tab1.id}"]`).dispatchEvent({ type: "click", target: { closest: () => null } });
+  const a41Pane1 = hA41.wb._automation.getBrowserTabPane("chat_a41", a41Tab1.id)?.paneEl;
+  const a41UrlInput = a41Pane1?.querySelector("[data-wb-browser-url]");
+  const a41ApiStart = hA41.apiCalls.length;
+  a41UrlInput.value = "https://cross-origin.example/landing";
+  a41UrlInput.dispatchEvent({ type: "keydown", key: "Enter", preventDefault() {} });
+
+  assert.equal(
+    csA41.browserShared.bgTabs.get("bg-1")?.title,
+    "cross-origin.example",
+    "A4.1: cross-origin bg-1 iframe load must use shortUrlTitle(entry.url), NEVER bg-2's shared.bgTitle",
+  );
+  assert.equal(a41Tab1.title, "cross-origin.example", "A4.1: bg-1 tab title must be cross-origin.example");
+  assert.equal(csA41.browserShared.bgTabs.get("bg-2")?.title, "Page Beta", "A4.1: bg-2 title must remain untouched");
+  assert.equal(a41Tab2.title, "Page Beta", "A4.1: bg-2 tab title must remain untouched");
+  const a41Bg1Tels = hA41.apiCalls
+    .slice(a41ApiStart)
+    .filter((c) => c.url.endsWith("/browser/telemetry") && c.body?.tabId === "bg-1");
+  assert.ok(a41Bg1Tels.length >= 1, "A4.1: telemetry should be posted for bg-1");
+  assert.equal(
+    a41Bg1Tels.some((c) => c.body?.navState?.title === "Page Beta"),
+    false,
+    "A4.1: telemetry for bg-1 must NEVER transmit bg-2's Page Beta title",
+  );
+
+  // ---- 4. A4.3: Independent foreground tab entering exact same URL as bgUrl stays in-tab without jumping or leaving orphan blank tab ----
+  for (const modeNative of [false, true]) {
+    const hA43 = createMultiTabWorkbenchHarness({
+      native: modeNative,
+      activeChatId: modeNative ? "chat_a43_native" : "chat_a43_web",
+    });
+    const cid = modeNative ? "chat_a43_native" : "chat_a43_web";
+    const csA43 = hA43.wb._automation.getOrCreateChatState(cid);
+    hA43.wb.openTab(cid, { kind: "browser", title: "浏览器" });
+    hA43.wb.onNativeBrowserActivityEvent({
+      phase: "end",
+      cmdId: "a43_bg_1",
+      chatId: cid,
+      action: "navigate",
+      target: "background",
+      tabId: "bg-1",
+      ok: true,
+      url: "https://bg.test/alpha",
+      title: "Alpha",
+      loading: false,
+      activeBackgroundTabId: "bg-1",
+      backgroundTabs: [{ tabId: "bg-1", url: "https://bg.test/alpha", title: "Alpha", loading: false, active: true, updatedAt: 100 }],
+    });
+    hA43.wb.onNativeBrowserActivityEvent({
+      phase: "end",
+      cmdId: "a43_bg_2",
+      chatId: cid,
+      action: "new_tab",
+      target: "background",
+      tabId: "bg-2",
+      ok: true,
+      url: "https://bg.test/beta",
+      title: "Beta",
+      loading: false,
+      activeBackgroundTabId: "bg-2",
+      backgroundTabs: [
+        { tabId: "bg-1", url: "https://bg.test/alpha", title: "Alpha", loading: false, active: false, updatedAt: 100 },
+        { tabId: "bg-2", url: "https://bg.test/beta", title: "Beta", loading: false, active: true, updatedAt: 200 },
+      ],
+    });
+    assert.equal(csA43.browserShared.bgUrl, "https://bg.test/beta");
+
+    // Pause follow by clicking bg-1
+    const a43Bg1Tab = csA43.tabs.find((t) => hA43.wb._automation.getBrowserTabState(cid, t.id)?.boundBgTabId === "bg-1");
+    const slotA43 = hA43.wb._automation.getChatSlot(cid);
+    slotA43.tabsEl.querySelector(`[data-wb-tab="${a43Bg1Tab.id}"]`).dispatchEvent({ type: "click", target: { closest: () => null } });
+    assert.equal(csA43.browserShared.bgTabFollowPaused, true);
+
+    // Open a new independent blank foreground browser tab via + / newTab:true
+    hA43.wb.openTab(cid, { kind: "browser", title: "浏览器", newTab: true }, { replaceLauncher: false });
+    const fgTab = csA43.tabs.find((t) => t.id === csA43.activeTabId);
+    const fgBt = hA43.wb._automation.getBrowserTabState(cid, fgTab.id);
+    assert.equal(fgBt.boundBgTabId, "");
+    assert.equal(fgBt.autoSyncBg, false);
+    assert.equal(fgBt.url, "");
+
+    // Enter exact same URL as shared.bgUrl ("https://bg.test/beta") and press Enter
+    const fgPane = hA43.wb._automation.getBrowserTabPane(cid, fgTab.id)?.paneEl;
+    const fgUrlInput = fgPane?.querySelector("[data-wb-browser-url]");
+    const nativeStart = hA43.nativeMessages.length;
+    fgUrlInput.value = "https://bg.test/beta";
+    fgUrlInput.dispatchEvent({ type: "keydown", key: "Enter", preventDefault() {} });
+
+    assert.equal(csA43.activeTabId, fgTab.id, `A4.3 (${modeNative ? "native" : "web"}): must stay on independent fg tab without jumping`);
+    assert.equal(fgBt.url, "https://bg.test/beta", `A4.3 (${modeNative ? "native" : "web"}): fg tab must load target URL directly`);
+    assert.equal(fgBt.viewingBackground, false, `A4.3 (${modeNative ? "native" : "web"}): fg tab must stay foreground`);
+    assert.equal(fgBt.boundBgTabId, "", `A4.3 (${modeNative ? "native" : "web"}): fg tab must remain unbound`);
+    assert.equal(fgTab.title, "bg.test", `A4.3 (${modeNative ? "native" : "web"}): fg tab title must update (not remain blank orphan)`);
+    assert.equal(
+      csA43.browserShared.bgTabFollowPaused,
+      true,
+      `A4.3 (${modeNative ? "native" : "web"}): bgTabFollowPaused must NOT be inadvertently reset`,
+    );
+    if (modeNative) {
+      const fgNav = hA43.nativeMessages
+        .slice(nativeStart)
+        .find((m) => m.action === "navigate" && m.slot !== "background" && !m.bgTabId && m.tabId === fgTab.id);
+      assert.equal(fgNav?.url, "https://bg.test/beta", "A4.3 (native): must navigate foreground WKWebView slot for fgTab");
+    } else {
+      const fgPaneAfter = hA43.wb._automation.getBrowserTabPane(cid, fgTab.id)?.paneEl;
+      const fgIframe = fgPaneAfter?.querySelector("[data-wb-browser-iframe]");
+      assert.equal(
+        fgIframe?.getAttribute("src"),
+        "/api/browser-proxy/https/bg.test/beta",
+        "A4.3 (web): must render foreground proxied iframe for target URL",
+      );
+    }
+  }
 });

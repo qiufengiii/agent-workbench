@@ -3750,7 +3750,11 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         return automationSlots["\(normChat)::\(trimmed)"] != nil
     }
 
-    private func resolvedUIBackgroundTabId(from dict: [String: Any], chatId: String) -> String {
+    private func resolvedUIBackgroundTabId(
+        from dict: [String: Any],
+        chatId: String,
+        preferDisplayed: Bool = true
+    ) -> String {
         let normChat = normalizedChatId(chatId)
         if let rawBg = dict["bgTabId"] as? String {
             let trimmed = rawBg.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3769,7 +3773,8 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 return rawTab
             }
         }
-        if normChat == normalizedChatId(activeChatId),
+        if preferDisplayed,
+           normChat == normalizedChatId(activeChatId),
            !displayedBackgroundTabId.isEmpty,
            automationSlots["\(normChat)::\(displayedBackgroundTabId)"] != nil {
             return displayedBackgroundTabId
@@ -4112,17 +4117,20 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         let normActiveChat = normalizedChatId(activeChatId)
         let activeFgKey = foregroundSlotKey(chatId: normActiveChat, tabId: activeBrowserTabId)
         let wasActiveTab = (normChat == normActiveChat && key == activeFgKey)
+        let hadForegroundSlot = (browserSlots[key] != nil)
 
         teardownBrowserSlot(slotKey: key)
 
         if wasActiveTab {
-            lastBrowserVisible = false
             activeBrowserTabId = ""
-            if lastDisplayedSlotSource == .background {
-                for bgSlot in automationSlots.values where bgSlot.chatId == normChat {
-                    hideSlotWebView(bgSlot, disableInspect: true)
+            if hadForegroundSlot || lastDisplayedSlotSource == .foreground {
+                lastBrowserVisible = false
+                if lastDisplayedSlotSource == .background {
+                    for bgSlot in automationSlots.values where bgSlot.chatId == normChat {
+                        hideSlotWebView(bgSlot, disableInspect: true)
+                    }
+                    displayedBackgroundTabId = ""
                 }
-                displayedBackgroundTabId = ""
             }
         }
     }
@@ -4481,7 +4489,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         bwv.frame = clamped
         bwv.isHidden = false
         if wasHidden && bwv.url != nil {
-            emitBrowserNavState(for: slot, force: true)
+            emitBrowserNavState(for: slot, force: true, forceDirectServerSync: false)
         }
     }
 
@@ -4510,22 +4518,22 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         if !visible {
             if canRecordForegroundTab {
                 activeBrowserTabId = tabId
-                if !tabId.isEmpty {
+                if displaySlot == .foreground,
+                   !tabId.isEmpty,
+                   existingSlot(chatId: normActiveChat, tabId: tabId, source: .foreground) != nil {
                     recordActiveForegroundTab(chatId: activeChatId, tabId: tabId)
                 }
             } else if chatChanged {
                 activeBrowserTabId = ""
             }
-            if chatChanged {
-                displayedBackgroundTabId = ""
-            }
+            displayedBackgroundTabId = ""
             hideBrowserWebView(disableInspect: false)
             return
         }
 
         if canRecordForegroundTab {
             activeBrowserTabId = tabId
-            if !tabId.isEmpty {
+            if displaySlot == .foreground && !tabId.isEmpty {
                 recordActiveForegroundTab(chatId: activeChatId, tabId: tabId)
             }
         } else if displaySlot == .foreground && !hasTabIdField {
@@ -4534,8 +4542,8 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             activeBrowserTabId = ""
         }
         if displaySlot == .background {
-            displayedBackgroundTabId = resolvedUIBackgroundTabId(from: dict, chatId: normActiveChat)
-        } else if chatChanged {
+            displayedBackgroundTabId = resolvedUIBackgroundTabId(from: dict, chatId: normActiveChat, preferDisplayed: false)
+        } else {
             displayedBackgroundTabId = ""
         }
         lastDisplayedSlotSource = displaySlot
@@ -6287,7 +6295,8 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         loadingOverride: Bool? = nil,
         force: Bool = false,
         makeActive: Bool = false,
-        openedFromTabId: String? = nil
+        openedFromTabId: String? = nil,
+        forceDirectServerSync: Bool = true
     ) {
         let bwv = slot.webView
         let url = (urlOverride?.isEmpty == false) ? urlOverride! : (bwv.url?.absoluteString ?? "")
@@ -6316,7 +6325,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         let direct = shouldDirectDeliverTelemetry(chatId: slot.chatId) || forceDirectForTabMeta
         if direct {
             let serverNavSig = "\(source)|\(tabId)|\(url)|\(title)|\(loading)|\(makeActive)|\(openerStr)"
-            if force || serverNavSig != slot.lastDirectNavSentSignature {
+            if (force && forceDirectServerSync) || serverNavSig != slot.lastDirectNavSentSignature {
                 slot.lastDirectNavSentSignature = serverNavSig
                 let encodedChatId = encodeURIComponent(slot.chatId)
                 var navStateBody: [String: Any] = [

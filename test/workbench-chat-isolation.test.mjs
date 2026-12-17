@@ -387,6 +387,11 @@ function createIsolationHarness({
         urlInput.value = urlMatch ? urlMatch[1] : "";
         bodyEl.appendChild(urlInput);
 
+        const dropBtn = createMockElement("button", elementOpts);
+        dropBtn.classList.add("wb-browser-url-drop-btn");
+        dropBtn.setAttribute("data-wb-url-drop-btn", "");
+        bodyEl.appendChild(dropBtn);
+
         const dropdown = createMockElement("div", elementOpts);
         dropdown.classList.add("wb-browser-dropdown", "hidden");
         dropdown.setAttribute("data-wb-url-dropdown", "");
@@ -2393,4 +2398,208 @@ test("Web fallback UX & capabilities: IME Enter guard, back/forward/reload sync,
   const bgDomAck = h.apiCalls.find((c) => c.url.endsWith("/browser/command-result") && c.body?.cmdId === "cmd_proxy_bg_dom");
   assert.equal(bgDomAck?.body?.ok, true, "Background browser command must succeed on /api/browser-proxy/ page");
   assert.equal(bgDomAck?.body?.result?.nodes, 12);
+});
+
+test("Multi-tab switching × new UI & generic proxy intersections: closes '+'/'···'/URL dropdowns on switch, isolates proxy newTab/nav/scroll across tabs without reload, and keeps keyed renderTabBar + '···' bg sync menu coherent", async () => {
+  // ---- 1. Switching tabs closes '+' / '···' / URL dropdowns and resets aria-expanded ----
+  const h1 = createIsolationHarness({ native: true, activeChatId: "chat_a" });
+  h1.wb.openTab("chat_a", { kind: "browser", url: "https://one.example/home", title: "Tab One" });
+  h1.wb.openTab("chat_a", { kind: "browser", url: "https://two.example/home", title: "Tab Two", newTab: true });
+  await waitMs(20);
+  const cs1 = h1.wb._automation.getChatState("chat_a");
+  const [t1, t2] = cs1.tabs;
+  const slot1 = h1.getSlotEl("chat_a");
+  const tabsEl1 = slot1.querySelector("[data-wb-tabs]");
+  const addBtn1 = slot1.querySelector("[data-wb-tabbar-add-btn]");
+  const addMenu1 = slot1.querySelector("[data-wb-tabbar-add-menu]");
+  const pane2 = h1.wb._automation.getBrowserTabPane("chat_a", t2.id).paneEl;
+  const moreBtn2 = pane2.querySelector("[data-wb-browser-more-btn]");
+  const moreMenu2 = pane2.querySelector("[data-wb-browser-more-menu]");
+  const dropBtn2 = pane2.querySelector("[data-wb-url-drop-btn]");
+  const drop2 = pane2.querySelector("[data-wb-url-dropdown]");
+
+  // Open '+' menu then switch to t1 -> '+' menu closes & aria-expanded resets
+  addBtn1.dispatchEvent({ type: "click", stopPropagation() {} });
+  assert.equal(addMenu1.classList.contains("hidden"), false);
+  assert.equal(addBtn1.getAttribute("aria-expanded"), "true");
+  tabsEl1.querySelector(`[data-wb-tab="${t1.id}"]`).dispatchEvent({ type: "click", target: { closest: () => null } });
+  await waitMs(20);
+  assert.equal(cs1.activeTabId, t1.id);
+  assert.equal(addMenu1.classList.contains("hidden"), true, "Switching tab must close '+' dropdown");
+  assert.equal(addBtn1.getAttribute("aria-expanded"), "false");
+
+  // Switch back to t2, open '···' menu then switch to t1 -> '···' menu closes
+  tabsEl1.querySelector(`[data-wb-tab="${t2.id}"]`).dispatchEvent({ type: "click", target: { closest: () => null } });
+  await waitMs(20);
+  moreBtn2.dispatchEvent({ type: "click", stopPropagation() {} });
+  assert.equal(moreMenu2.classList.contains("hidden"), false);
+  assert.equal(moreBtn2.getAttribute("aria-expanded"), "true");
+  tabsEl1.querySelector(`[data-wb-tab="${t1.id}"]`).dispatchEvent({ type: "click", target: { closest: () => null } });
+  await waitMs(20);
+  assert.equal(moreMenu2.classList.contains("hidden"), true, "Switching tab must close '···' menu");
+  assert.equal(moreBtn2.getAttribute("aria-expanded"), "false");
+
+  // Switch back to t2, open URL dropdown then close t2 -> URL dropdown closes cleanly
+  tabsEl1.querySelector(`[data-wb-tab="${t2.id}"]`).dispatchEvent({ type: "click", target: { closest: () => null } });
+  await waitMs(20);
+  dropBtn2.dispatchEvent({ type: "click", stopPropagation() {} });
+  assert.equal(drop2.classList.contains("hidden"), false);
+  h1.wb._automation.closeTab("chat_a", t2.id);
+  assert.equal(cs1.activeTabId, t1.id);
+  assert.equal(drop2.classList.contains("hidden"), true, "Closing active tab must close URL dropdown");
+
+  // ---- 2. Generic reverse-proxy multi-tab switching (newTab:false + newTab:true + proxy-nav + scroll isolation) ----
+  const h2 = createIsolationHarness({ native: false, activeChatId: "chat_a" });
+  h2.wb.openTab("chat_a", { kind: "browser", url: "https://site-a.example/home", title: "Site A" });
+  const cs2 = h2.wb._automation.getChatState("chat_a");
+  const tabA = cs2.tabs[0];
+  const paneA = h2.wb._automation.getBrowserTabPane("chat_a", tabA.id).paneEl;
+  const iframeA = paneA.querySelector("[data-wb-browser-iframe]");
+  assert.ok(iframeA);
+  assert.equal(iframeA.src, "/api/browser-proxy/https/site-a.example/home");
+
+  // Same-tab proxy open on Tab A (must NOT bump navNonce / cause reload when switching away and back!)
+  h2.dispatchWindowMessage({
+    origin: h2.win.location.origin,
+    source: iframeA.contentWindow,
+    data: { type: "workbench-proxy-open", url: "https://site-a.example/feed", newTab: false },
+  });
+  assert.equal(iframeA.src, "/api/browser-proxy/https/site-a.example/feed");
+  assert.equal(paneA.querySelector("[data-wb-browser-url]").value, "https://site-a.example/feed");
+  iframeA.contentWindow.scrollTo(0, 420);
+
+  // target="_blank" proxy open -> opens Tab B
+  h2.dispatchWindowMessage({
+    origin: h2.win.location.origin,
+    source: iframeA.contentWindow,
+    data: { type: "workbench-proxy-open", url: "https://site-b.example/article", newTab: true },
+  });
+  assert.equal(cs2.tabs.length, 2);
+  const tabB = cs2.tabs.find((t) => t.id === cs2.activeTabId);
+  assert.notEqual(tabB.id, tabA.id);
+  const paneB = h2.wb._automation.getBrowserTabPane("chat_a", tabB.id).paneEl;
+  const iframeB = paneB.querySelector("[data-wb-browser-iframe]");
+  assert.ok(iframeB);
+  assert.equal(iframeB.src, "/api/browser-proxy/https/site-b.example/article");
+
+  // SPA pushState / hash navigation in Tab B + distinct scroll position
+  h2.dispatchWindowMessage({
+    origin: h2.win.location.origin,
+    source: iframeB.contentWindow,
+    data: {
+      type: "workbench-proxy-nav",
+      url: "https://site-b.example/article#comments",
+      title: "Article Comments",
+    },
+  });
+  assert.equal(paneB.querySelector("[data-wb-browser-url]").value, "https://site-b.example/article#comments");
+  assert.equal(tabB.title, "Article Comments");
+  iframeB.contentWindow.scrollTo(0, 910);
+
+  const iframeCountAfterTwoTabs = h2.createdForegroundIframes.length;
+  const slot2 = h2.getSlotEl("chat_a");
+  const tabsEl2 = slot2.querySelector("[data-wb-tabs]");
+  const origNodeA = tabsEl2.querySelector(`[data-wb-tab="${tabA.id}"]`);
+  const origNodeB = tabsEl2.querySelector(`[data-wb-tab="${tabB.id}"]`);
+
+  // Switch Tab B -> Tab A: zero iframe recreation, exact URL/title/active state, restores Tab A scrollY=420
+  origNodeA.dispatchEvent({ type: "click", target: { closest: () => null } });
+  await waitMs(25);
+  assert.equal(cs2.activeTabId, tabA.id);
+  assert.equal(h2.createdForegroundIframes.length, iframeCountAfterTwoTabs, "Switching back to Tab A after newTab:false proxy open must reuse iframe zero-reload");
+  assert.equal(paneA.querySelector("[data-wb-browser-iframe]"), iframeA);
+  assert.equal(paneA.querySelector("[data-wb-browser-url]").value, "https://site-a.example/feed");
+  assert.equal(iframeA.contentWindow.scrollY, 420, "Tab A scrollY must restore to 420 without leaking Tab B scroll");
+  assert.equal(origNodeA.classList.contains("active"), true);
+  assert.equal(origNodeB.classList.contains("active"), false);
+  assert.equal(tabsEl2.querySelector(`[data-wb-tab="${tabA.id}"]`), origNodeA, "Keyed renderTabBar must preserve Tab A DOM node in-place");
+
+  // Switch Tab A -> Tab B: zero iframe recreation, exact URL/title/active state, restores Tab B scrollY=910
+  origNodeB.dispatchEvent({ type: "click", target: { closest: () => null } });
+  await waitMs(25);
+  assert.equal(cs2.activeTabId, tabB.id);
+  assert.equal(h2.createdForegroundIframes.length, iframeCountAfterTwoTabs, "Switching back to Tab B must reuse iframe zero-reload");
+  assert.equal(paneB.querySelector("[data-wb-browser-iframe]"), iframeB);
+  assert.equal(paneB.querySelector("[data-wb-browser-url]").value, "https://site-b.example/article#comments");
+  assert.equal(iframeB.contentWindow.scrollY, 910, "Tab B scrollY must restore to 910 without leaking Tab A scroll");
+  assert.equal(origNodeB.classList.contains("active"), true);
+  assert.equal(origNodeA.classList.contains("active"), false);
+
+  // ---- 3. Web mode keyed renderTabBar + '···' bg sync menu coherence + non-active bg proxy-open non-hijack ----
+  const h3 = createIsolationHarness({ native: false, activeChatId: "chat_a" });
+  const cs3 = h3.wb._automation.getOrCreateChatState("chat_a");
+  h3.wb.openTab("chat_a", { kind: "browser", title: "浏览器" });
+  const bg1NavP = h3.wb.handleBrowserCommand({
+    cmdId: "web_mbg_1",
+    chatId: "chat_a",
+    action: "navigate",
+    target: "background",
+    tabId: "bg-1",
+    params: { url: "https://bg-one.example/page" },
+  });
+  await waitMs(10);
+  const bg1Entry = h3.wb._automation.getBgIframeEntry("chat_a", "bg-1");
+  bg1Entry.iframe.contentDocument = { title: "BG One" };
+  bg1Entry.iframe.contentWindow = { postMessage() {} };
+  bg1Entry.iframe.dispatchEvent({ type: "load" });
+  await bg1NavP;
+
+  const bg2NavP = h3.wb.handleBrowserCommand({
+    cmdId: "web_mbg_2",
+    chatId: "chat_a",
+    action: "new_tab",
+    target: "background",
+    tabId: "bg-2",
+    params: { url: "https://bg-two.example/page" },
+  });
+  await waitMs(10);
+  const bg2Entry = h3.wb._automation.getBgIframeEntry("chat_a", "bg-2");
+  bg2Entry.iframe.contentDocument = { title: "BG Two" };
+  bg2Entry.iframe.contentWindow = { postMessage() {} };
+  bg2Entry.iframe.dispatchEvent({ type: "load" });
+  await bg2NavP;
+
+  const tabBg1 = cs3.tabs.find((t) => h3.wb._automation.getBrowserTabState("chat_a", t.id)?.boundBgTabId === "bg-1");
+  const tabBg2 = cs3.tabs.find((t) => h3.wb._automation.getBrowserTabState("chat_a", t.id)?.boundBgTabId === "bg-2");
+  assert.ok(tabBg1 && tabBg2);
+  assert.equal(cs3.activeTabId, tabBg2.id);
+
+  // Manually switch to bg-1 -> pauses auto-follow, updates '···' menu sync item cleanly
+  const slot3 = h3.getSlotEl("chat_a");
+  const tabsEl3 = slot3.querySelector("[data-wb-tabs]");
+  const bg1Node = tabsEl3.querySelector(`[data-wb-tab="${tabBg1.id}"]`);
+  const bg2Node = tabsEl3.querySelector(`[data-wb-tab="${tabBg2.id}"]`);
+  bg1Node.dispatchEvent({ type: "click", target: { closest: () => null } });
+  await waitMs(20);
+  assert.equal(cs3.activeTabId, tabBg1.id);
+  assert.equal(cs3.browserShared.bgTabFollowPaused, true);
+
+  const paneBg1 = h3.wb._automation.getBrowserTabPane("chat_a", tabBg1.id).paneEl;
+  const bgMenuSync1 = paneBg1.querySelector("[data-wb-bg-menu-sync]");
+  assert.equal(bgMenuSync1.classList.contains("hidden"), false);
+  assert.equal(bgMenuSync1.querySelector("[data-wb-bg-menu-label]").textContent, "恢复后台同步");
+  assert.equal(bgMenuSync1.querySelector("[data-wb-bg-menu-state]").textContent, "已暂停同步");
+  assert.equal(bgMenuSync1.querySelector("[data-wb-bg-menu-dot]").classList.contains("is-active"), false);
+
+  // Same-tab proxy-open on non-active bg-1 must update bg-1 without hijacking activeBgTabId="bg-2" or recreating tab nodes
+  h3.dispatchWindowMessage({
+    origin: h3.win.location.origin,
+    source: bg1Entry.iframe.contentWindow,
+    data: { type: "workbench-proxy-open", url: "https://bg-one.example/next", newTab: false },
+  });
+  assert.equal(cs3.browserShared.activeBgTabId, "bg-2", "Same-tab proxy-open on non-active bg-1 must NOT hijack activeBgTabId");
+  assert.equal(cs3.activeTabId, tabBg1.id, "Must stay on user-selected bg-1 tab");
+  assert.equal(tabsEl3.querySelector(`[data-wb-tab="${tabBg1.id}"]`), bg1Node, "Tab DOM node must survive in-place during bg update");
+  assert.equal(tabsEl3.querySelector(`[data-wb-tab="${tabBg2.id}"]`), bg2Node, "Sibling tab DOM node must survive in-place");
+
+  // Open '···' menu and click [data-wb-bg-menu-sync] -> closes menu, resumes follow, jumps cleanly to active bg-2
+  const moreBtnBg1 = paneBg1.querySelector("[data-wb-browser-more-btn]");
+  const moreMenuBg1 = paneBg1.querySelector("[data-wb-browser-more-menu]");
+  moreBtnBg1.dispatchEvent({ type: "click", stopPropagation() {} });
+  assert.equal(moreMenuBg1.classList.contains("hidden"), false);
+  bgMenuSync1.dispatchEvent({ type: "click" });
+  await waitMs(20);
+  assert.equal(moreMenuBg1.classList.contains("hidden"), true, "Clicking bg sync item must close '···' menu");
+  assert.equal(cs3.browserShared.bgTabFollowPaused, false);
+  assert.equal(cs3.activeTabId, tabBg2.id, "Clicking '恢复后台同步' in '···' menu must jump to active bg-2 tab");
 });
