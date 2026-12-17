@@ -491,6 +491,13 @@ const DEFAULT_AUTO_RESUME_ON_STARTUP = true;
 const DEFAULT_RECOVERY_STARTUP_DELAY_MS = 1500;
 const DEFAULT_MAX_AUTO_RESUME_ATTEMPTS = 2;
 const DEFAULT_RECOVERY_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_AUTO_COMPACT_ENABLED = true;
+const DEFAULT_AUTO_COMPACT_THRESHOLD_PCT = 85;
+const DEFAULT_AUTO_COMPACT_COOLDOWN_MS = 60_000;
+const MIN_AUTO_COMPACT_THRESHOLD_PCT = 50;
+const MAX_AUTO_COMPACT_THRESHOLD_PCT = 98;
+const MAX_AUTO_COMPACT_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+const AUTO_COMPACT_CONTEXT_SANITY_MULTIPLIER = 1.5;
 const CHECKPOINT_PROGRESS_PERSIST_MS = 4000;
 const CHECKPOINT_WORKLOG_TAIL_LIMIT = 10;
 const VALID_CHECKPOINT_STATUSES = new Set(["live", "pending", "resuming", "paused", "failed"]);
@@ -548,9 +555,15 @@ function hasGitDirInAncestors(dirPath) {
   return false;
 }
 
-function normalizeUsageSnapshot(raw, fallbackModel = "", fallbackContextWindowMax = 0) {
+export function normalizeUsageSnapshot(raw, fallbackModel = "", fallbackContextWindowMax = 0) {
   if (!raw || typeof raw !== "object") return null;
   const fallbackCtx = Math.max(0, Math.round(Number(fallbackContextWindowMax || 0)) || 0);
+  const rawReliable =
+    raw.contextUsageReliable !== undefined
+      ? raw.contextUsageReliable
+      : raw.context_usage_reliable !== undefined
+        ? raw.context_usage_reliable
+        : undefined;
   const hasCanonical =
     raw.inputTokens !== undefined ||
     raw.outputTokens !== undefined ||
@@ -568,6 +581,7 @@ function normalizeUsageSnapshot(raw, fallbackModel = "", fallbackContextWindowMa
         contextWindowMax: Math.max(0, Math.round(Number(raw.contextWindowMax || 0)) || 0),
         durationMs: Math.max(0, Math.round(Number(raw.durationMs || 0)) || 0),
         model: String(raw.model || fallbackModel || "").trim(),
+        contextUsageReliable: rawReliable !== false,
       }
     : extractTurnUsage(
         raw,
@@ -580,19 +594,37 @@ function normalizeUsageSnapshot(raw, fallbackModel = "", fallbackContextWindowMa
     base.totalTokens > 0
       ? base.totalTokens
       : base.inputTokens + base.outputTokens + base.thinkingTokens;
-  const contextTokens = base.contextTokens > 0 ? base.contextTokens : base.inputTokens || totalTokens;
+  let contextUsageReliable =
+    rawReliable !== undefined ? rawReliable !== false : base.contextUsageReliable !== false;
+  // Never backfill contextTokens from cumulative inputTokens/totalTokens when contextUsageReliable === false
+  const contextTokens = contextUsageReliable
+    ? base.contextTokens > 0
+      ? base.contextTokens
+      : base.inputTokens || totalTokens
+    : base.contextTokens;
   const contextWindowMax =
     base.contextWindowMax > 0
       ? base.contextWindowMax
       : fallbackCtx > 0
         ? fallbackCtx
         : resolveContextWindowMax(base.model || fallbackModel);
-  const rawPct =
+  if (contextWindowMax > 0 && contextTokens > contextWindowMax * AUTO_COMPACT_CONTEXT_SANITY_MULTIPLIER) {
+    contextUsageReliable = false;
+  }
+  const explicitPct =
     raw.contextUsagePct !== undefined && Number.isFinite(Number(raw.contextUsagePct))
       ? Number(raw.contextUsagePct)
-      : contextWindowMax > 0
-        ? (contextTokens / contextWindowMax) * 100
-        : 0;
+      : base.contextUsagePct !== undefined && Number.isFinite(Number(base.contextUsagePct))
+        ? Number(base.contextUsagePct)
+        : null;
+  const rawPct =
+    contextTokens <= 0
+      ? 0
+      : explicitPct !== null
+        ? explicitPct
+        : contextWindowMax > 0
+          ? (contextTokens / contextWindowMax) * 100
+          : 0;
   const contextUsagePct = Math.min(100, Math.max(0, Math.round(rawPct * 10) / 10));
   return {
     inputTokens: base.inputTokens,
@@ -603,12 +635,13 @@ function normalizeUsageSnapshot(raw, fallbackModel = "", fallbackContextWindowMa
     contextTokens,
     contextWindowMax,
     contextUsagePct,
+    contextUsageReliable,
     durationMs: base.durationMs,
     ...(base.model ? { model: base.model } : {}),
   };
 }
 
-function accumulateMemberUsage(prev, turnUsage, fallbackContextWindowMax = 0) {
+export function accumulateMemberUsage(prev, turnUsage, fallbackContextWindowMax = 0) {
   if (!turnUsage) return prev || null;
   const p = prev && typeof prev === "object" ? prev : null;
   const fallbackCtx = Math.max(0, Math.round(Number(fallbackContextWindowMax || 0)) || 0);
@@ -620,14 +653,28 @@ function accumulateMemberUsage(prev, turnUsage, fallbackContextWindowMax = 0) {
   const durationMs = (Number(p?.durationMs) || 0) + (Number(turnUsage.durationMs) || 0);
   const turns = (Number(p?.turns) || 0) + 1;
   const model = turnUsage.model || p?.model || "";
-  const contextTokens = turnUsage.contextTokens > 0 ? turnUsage.contextTokens : Number(p?.contextTokens || 0);
+  const hasTurnContext = Number(turnUsage.contextTokens || 0) > 0;
+  const hasPrevContext = Number(p?.contextTokens || 0) > 0;
+  const turnReliable = turnUsage.contextUsageReliable !== false;
+  const contextTokens = hasTurnContext ? Number(turnUsage.contextTokens) : Number(p?.contextTokens || 0);
   const contextWindowMax =
     turnUsage.contextWindowMax > 0
       ? turnUsage.contextWindowMax
       : Number(p?.contextWindowMax || 0) ||
         (fallbackCtx > 0 ? fallbackCtx : resolveContextWindowMax(model));
-  const rawPct = contextWindowMax > 0 ? (contextTokens / contextWindowMax) * 100 : 0;
+  const rawPct = contextWindowMax > 0 && contextTokens > 0 ? (contextTokens / contextWindowMax) * 100 : 0;
   const contextUsagePct = Math.min(100, Math.max(0, Math.round(rawPct * 10) / 10));
+  let contextUsageReliable;
+  if (hasTurnContext) {
+    contextUsageReliable = turnReliable;
+  } else if (hasPrevContext) {
+    contextUsageReliable = turnReliable && p?.contextUsageReliable !== false;
+  } else {
+    contextUsageReliable = turnReliable;
+  }
+  if (contextWindowMax > 0 && contextTokens > contextWindowMax * AUTO_COMPACT_CONTEXT_SANITY_MULTIPLIER) {
+    contextUsageReliable = false;
+  }
   return {
     inputTokens,
     outputTokens,
@@ -637,6 +684,7 @@ function accumulateMemberUsage(prev, turnUsage, fallbackContextWindowMax = 0) {
     contextTokens,
     contextWindowMax,
     contextUsagePct,
+    contextUsageReliable,
     durationMs,
     turns,
     ...(model ? { model } : {}),
@@ -766,6 +814,44 @@ export function normalizeCollabRecoveryConfig(raw = {}) {
       src.recoveryMaxAgeMs !== undefined && src.recoveryMaxAgeMs !== null && src.recoveryMaxAgeMs !== ""
         ? clampInt(src.recoveryMaxAgeMs, 0, 30 * 24 * 60 * 60 * 1000, DEFAULT_RECOVERY_MAX_AGE_MS)
         : DEFAULT_RECOVERY_MAX_AGE_MS,
+  };
+}
+
+export function normalizeCollabAutoCompactConfig(raw = {}, fallback = null) {
+  const src = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  const fb = fallback && typeof fallback === "object" && !Array.isArray(fallback) ? fallback : {};
+  const fbEnabled =
+    fb.enabled !== undefined && fb.enabled !== null ? Boolean(fb.enabled) : DEFAULT_AUTO_COMPACT_ENABLED;
+  const fbThreshold = clampInt(
+    fb.thresholdPct,
+    MIN_AUTO_COMPACT_THRESHOLD_PCT,
+    MAX_AUTO_COMPACT_THRESHOLD_PCT,
+    DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
+  );
+  const fbCooldown = clampInt(
+    fb.cooldownMs,
+    0,
+    MAX_AUTO_COMPACT_COOLDOWN_MS,
+    DEFAULT_AUTO_COMPACT_COOLDOWN_MS,
+  );
+  return {
+    enabled:
+      src.enabled !== undefined && src.enabled !== null
+        ? Boolean(src.enabled)
+        : fbEnabled,
+    thresholdPct:
+      src.thresholdPct !== undefined && src.thresholdPct !== null && src.thresholdPct !== ""
+        ? clampInt(
+            src.thresholdPct,
+            MIN_AUTO_COMPACT_THRESHOLD_PCT,
+            MAX_AUTO_COMPACT_THRESHOLD_PCT,
+            fbThreshold,
+          )
+        : fbThreshold,
+    cooldownMs:
+      src.cooldownMs !== undefined && src.cooldownMs !== null && src.cooldownMs !== ""
+        ? clampInt(src.cooldownMs, 0, MAX_AUTO_COMPACT_COOLDOWN_MS, fbCooldown)
+        : fbCooldown,
   };
 }
 
@@ -1989,6 +2075,7 @@ export class CollabChatManager {
       options.legacyMrReviewsPath || "state/mr-reviews.json",
     );
     this.logger = options.logger || console;
+    this._now = typeof options.now === "function" ? options.now : () => Date.now();
     this.chatStore = new ChatStore({
       statePath: this.statePath,
       chatsDir: options.chatsDir,
@@ -2021,6 +2108,7 @@ export class CollabChatManager {
       recoveryStartupDelayMs: DEFAULT_RECOVERY_STARTUP_DELAY_MS,
       maxAutoResumeAttempts: DEFAULT_MAX_AUTO_RESUME_ATTEMPTS,
       recoveryMaxAgeMs: DEFAULT_RECOVERY_MAX_AGE_MS,
+      autoCompact: normalizeCollabAutoCompactConfig(),
       maxSafetyRounds: 18,
       verifyMaxAttempts: DEFAULT_VERIFY_MAX_ATTEMPTS,
       zombieSweepIntervalMs: 15_000,
@@ -2096,6 +2184,7 @@ export class CollabChatManager {
     this._runtimes = new Map(); // key -> { busy, inTurn, startedAt, lastActivity, liveWorkLog, depsWarming, activeBatchId, activeTaskId }
     this._queues = new Map(); // key -> Array<job>
     this._draining = new Set(); // key
+    this._activeCompacts = new Map(); // key -> { mode, startedAt, promise }
     this._activeBatches = new Map(); // batchId -> { chatId, batch }
     this._pendingWorktreePrep = new Map(); // key -> Promise
     this._offGateway = null;
@@ -2287,6 +2376,7 @@ export class CollabChatManager {
         collabCfg.recoveryMaxAgeMs !== ""
           ? clampInt(collabCfg.recoveryMaxAgeMs, 0, 30 * 24 * 60 * 60 * 1000, DEFAULT_RECOVERY_MAX_AGE_MS)
           : this._config.recoveryMaxAgeMs ?? DEFAULT_RECOVERY_MAX_AGE_MS,
+      autoCompact: normalizeCollabAutoCompactConfig(collabCfg.autoCompact, this._config.autoCompact),
       maxSafetyRounds: Math.max(3, Number(mrCfg.maxSafetyRounds ?? 18)),
       verifyMaxAttempts:
         collabCfg.verifyMaxAttempts !== undefined && collabCfg.verifyMaxAttempts !== null && collabCfg.verifyMaxAttempts !== ""
@@ -2321,6 +2411,10 @@ export class CollabChatManager {
       usePortless: this._config.previewUsePortless ?? true,
       repoCommands: this._config.previewRepoCommands || {},
     };
+  }
+
+  getAutoCompactConfig() {
+    return normalizeCollabAutoCompactConfig(this._config.autoCompact);
   }
 
   _getScalingDefaults() {
@@ -2703,6 +2797,13 @@ export class CollabChatManager {
         planSteps: [],
         progress: null,
         verification: null,
+        compacting: false,
+        compactingMode: "",
+        compactingStartedAt: 0,
+        lastAutoCompactAttemptAt: 0,
+        lastAutoCompactCompletedAt: 0,
+        lastAutoCompactTurnSeq: 0,
+        resetEpoch: 0,
       };
       this._runtimes.set(key, rt);
     }
@@ -2775,6 +2876,7 @@ export class CollabChatManager {
         if (!member || member.engine !== "agy") continue;
         const key = this._runtimeKey(chat.id, member.id);
         const rt = this._runtimes.get(key) || null;
+        if (rt?.compacting || this._activeCompacts.has(key)) continue;
         const isDraining = this._draining.has(key);
         const session = this._sessions.get(key) || null;
         const lastTouch = Number(rt?.lastProgressAt || rt?.startedAt || 0);
@@ -3692,6 +3794,9 @@ export class CollabChatManager {
       runtime: {
         busy: Boolean(rt.busy),
         inTurn: Boolean(rt.inTurn),
+        compacting: Boolean(rt.compacting || this._activeCompacts.has(key)),
+        compactingMode: String(rt.compactingMode || this._activeCompacts.get(key)?.mode || ""),
+        compactingStartedAt: Number(rt.compactingStartedAt || this._activeCompacts.get(key)?.startedAt || 0),
         startedAt: Number(rt.startedAt || 0),
         lastActivity: String(rt.lastActivity || ""),
         liveWorkLog,
@@ -3702,7 +3807,16 @@ export class CollabChatManager {
         pendingJobs,
         progress,
         verification,
-        usage: rt.liveUsage || m.lastUsage || null,
+        usage: (() => {
+          const rawUsage = rt.liveUsage || m.lastUsage || null;
+          if (!rawUsage || typeof rawUsage !== "object") return null;
+          const ctx = Number(rawUsage.contextTokens || 0);
+          const max = Number(rawUsage.contextWindowMax || 0);
+          if (max > 0 && ctx > max * AUTO_COMPACT_CONTEXT_SANITY_MULTIPLIER && rawUsage.contextUsageReliable !== false) {
+            return { ...rawUsage, contextUsageReliable: false };
+          }
+          return rawUsage;
+        })(),
       },
     };
   }
@@ -3765,8 +3879,25 @@ export class CollabChatManager {
     const permissionMode = normalizePermissionMode(chat.permissionMode, "full_auto");
     const pendingApprovals = this.permissionGuard ? this.permissionGuard.listPending(chat.id) : [];
     const checkpoints = Array.isArray(chat.checkpoints) ? chat.checkpoints : [];
+    const compactingMember =
+      members.find((m) => m.runtime?.compacting && m.runtime?.compactingMode === "auto") ||
+      members.find((m) => m.runtime?.compacting) ||
+      null;
+    const isCompacting = Boolean(compactingMember);
+    const compactingMode = String(compactingMember?.runtime?.compactingMode || "");
+    const compactingMemberId = String(compactingMember?.id || "");
+    const compactingMemberLabel = String(compactingMember?.label || "");
     const chatUsageSummary = (() => {
-      let primary = null;
+      const isReliableUsage = (u) => {
+        if (!u || typeof u !== "object") return false;
+        if (u.contextUsageReliable === false) return false;
+        const ctx = Number(u.contextTokens || 0);
+        const max = Number(u.contextWindowMax || 0);
+        if (max > 0 && ctx > max * AUTO_COMPACT_CONTEXT_SANITY_MULTIPLIER) return false;
+        return true;
+      };
+      let primaryReliable = null;
+      let primaryFallback = null;
       let totalInput = 0;
       let totalOutput = 0;
       let totalCached = 0;
@@ -3782,13 +3913,58 @@ export class CollabChatManager {
           totalTokens += Number(cum.totalTokens || 0);
         }
         const live = m.runtime?.usage || m.lastUsage || cum;
-        if (live && (!primary || Number(live.contextUsagePct || 0) > Number(primary.contextUsagePct || 0))) {
-          primary = live;
+        if (!live) continue;
+        if (isReliableUsage(live)) {
+          if (
+            !primaryReliable ||
+            Number(live.contextUsagePct || 0) > Number(primaryReliable.contextUsagePct || 0) ||
+            (Number(live.contextUsagePct || 0) === Number(primaryReliable.contextUsagePct || 0) &&
+              Number(live.contextTokens || 0) > Number(primaryReliable.contextTokens || 0))
+          ) {
+            primaryReliable = live;
+          }
+        } else if (
+          !primaryFallback ||
+          Number(live.totalTokens || 0) > Number(primaryFallback.totalTokens || 0) ||
+          Number(live.contextUsagePct || 0) > Number(primaryFallback.contextUsagePct || 0)
+        ) {
+          primaryFallback = live;
         }
       }
-      if (!primary && totalTokens === 0) return null;
+      const primary = primaryReliable || primaryFallback;
+      if (!primary && totalTokens === 0 && !isCompacting) return null;
+      const fallbackMember = compactingMember || members.find((m) => m.role === "moderator") || members[0] || null;
+      const basePrimary = primary
+        ? { ...primary }
+        : {
+            inputTokens: 0,
+            outputTokens: 0,
+            cachedTokens: 0,
+            thinkingTokens: 0,
+            totalTokens: 0,
+            contextTokens: 0,
+            contextWindowMax: fallbackMember
+              ? this._resolveMemberContextWindowMax(fallbackMember, chat)
+              : resolveContextWindowMax(""),
+            contextUsagePct: 0,
+            contextUsageReliable: true,
+            durationMs: 0,
+            ...(fallbackMember?.effectiveModel ? { model: fallbackMember.effectiveModel } : {}),
+          };
+      if (
+        Number(basePrimary.contextWindowMax || 0) > 0 &&
+        Number(basePrimary.contextTokens || 0) > Number(basePrimary.contextWindowMax) * AUTO_COMPACT_CONTEXT_SANITY_MULTIPLIER
+      ) {
+        basePrimary.contextUsageReliable = false;
+      }
+      if (basePrimary.contextUsageReliable === false && Number(basePrimary.contextTokens || 0) <= 0) {
+        basePrimary.contextUsagePct = 0;
+      }
       return {
-        ...(primary || {}),
+        ...basePrimary,
+        compacting: isCompacting,
+        compactingMode,
+        ...(compactingMemberId ? { compactingMemberId, compactingMemberLabel } : {}),
         cumulativeInputTokens: totalInput,
         cumulativeOutputTokens: totalOutput,
         cumulativeCachedTokens: totalCached,
@@ -3847,6 +4023,8 @@ export class CollabChatManager {
         pendingPermissions: pendingApprovals,
         checkpointsCount: checkpoints.length,
         usage: chatUsageSummary,
+        compacting: isCompacting,
+        compactingMode,
         workspaceId,
         workspaceFolders,
         scaling: effScaling,
@@ -3882,6 +4060,8 @@ export class CollabChatManager {
       pendingPermissions: pendingApprovals,
       checkpoints,
       usage: chatUsageSummary,
+      compacting: isCompacting,
+      compactingMode,
       workspaceId,
       workspaceFolders,
       scaling: effScaling,
@@ -5754,12 +5934,13 @@ export class CollabChatManager {
           terminalState: "aborted",
         });
       }
+      const preservedRt = latestRt || prevRt || {};
       this._runtimes.set(key, {
         busy: false,
         inTurn: false,
         turnSeq: prevTurnSeq,
         startedAt: 0,
-        lastActivity: "",
+        lastActivity: preservedRt.compacting ? String(preservedRt.lastActivity || "") : "",
         liveWorkLog: [],
         depsWarming: false,
         activeBatchId: null,
@@ -5776,6 +5957,13 @@ export class CollabChatManager {
           summary: wasBusy ? "已由人工中止，跳过自检" : "",
           checkedAt: wasBusy ? Date.now() : 0,
         }),
+        compacting: Boolean(preservedRt.compacting),
+        compactingMode: String(preservedRt.compactingMode || ""),
+        compactingStartedAt: Number(preservedRt.compactingStartedAt || 0),
+        lastAutoCompactAttemptAt: Number(preservedRt.lastAutoCompactAttemptAt || 0),
+        lastAutoCompactCompletedAt: Number(preservedRt.lastAutoCompactCompletedAt || 0),
+        lastAutoCompactTurnSeq: Number(preservedRt.lastAutoCompactTurnSeq || 0),
+        resetEpoch: Number(preservedRt.resetEpoch || 0),
       });
       if (member.status === "running" || member.status === "interrupted") member.status = "idle";
       this._clearCheckpointInFlight(chat, memberId, { clearQueue });
@@ -6024,17 +6212,32 @@ export class CollabChatManager {
     const member = chat.members.find((m) => m.id === memberId);
     if (!member || member.engine !== "agy") throw new Error("仅支持重置 AI 角色成员上下文");
 
-    await this.abortMemberTurn(chatId, memberId, "重置角色上下文", { clearQueue: true });
     const key = this._runtimeKey(chatId, memberId);
+    // Bump resetEpoch & release any in-flight compact lock BEFORE aborting so an in-flight compact
+    // waking from abortTurn immediately sees the new epoch and never writes stale compactedSummary / timeline.
+    const rtBeforeReset = this._getRuntime(chatId, memberId);
+    const nextResetEpoch = (Number(rtBeforeReset.resetEpoch) || 0) + 1;
+    rtBeforeReset.resetEpoch = nextResetEpoch;
+    rtBeforeReset.compacting = false;
+    rtBeforeReset.compactingMode = "";
+    rtBeforeReset.compactingStartedAt = 0;
+    this._activeCompacts.delete(key);
+
+    await this.abortMemberTurn(chatId, memberId, "重置角色上下文", { clearQueue: true });
     this._primed.delete(key);
-    const rtAfterReset = this._runtimes.get(key);
-    if (rtAfterReset) {
-      rtAfterReset.planSteps = [];
-      rtAfterReset.progress = null;
-      rtAfterReset.verification = null;
-      rtAfterReset.lastProgressAt = 0;
-      rtAfterReset.liveUsage = null;
-    }
+    const rtAfterReset = this._getRuntime(chatId, memberId);
+    rtAfterReset.planSteps = [];
+    rtAfterReset.progress = null;
+    rtAfterReset.verification = null;
+    rtAfterReset.lastProgressAt = 0;
+    rtAfterReset.liveUsage = null;
+    rtAfterReset.compacting = false;
+    rtAfterReset.compactingMode = "";
+    rtAfterReset.compactingStartedAt = 0;
+    rtAfterReset.lastAutoCompactAttemptAt = 0;
+    rtAfterReset.lastAutoCompactCompletedAt = 0;
+    rtAfterReset.lastAutoCompactTurnSeq = 0;
+    rtAfterReset.resetEpoch = Math.max(Number(rtAfterReset.resetEpoch || 0), nextResetEpoch);
     member.conversationId = "";
     member.lastUsage = null;
     member.cumulativeUsage = null;
@@ -7546,6 +7749,11 @@ export class CollabChatManager {
     try {
       const queue = this._queues.get(key);
       while (!this._stopping && !this._stopped && queue && queue.length > 0) {
+        const activeCompact = this._activeCompacts.get(key);
+        if (activeCompact?.promise) {
+          await activeCompact.promise.catch(() => {});
+          continue;
+        }
         const chat = this._getRawChat(chatId);
         const member = chat?.members?.find((m) => m.id === memberId);
         if (!chat || !member) {
@@ -7827,8 +8035,20 @@ export class CollabChatManager {
               if (p?.usage && typeof p.usage === "object") {
                 const liveNorm = normalizeUsageSnapshot(p.usage, effectiveModel, memberContextWindowMax);
                 if (liveNorm) {
-                  rt.liveUsage = liveNorm;
-                  member.lastUsage = liveNorm;
+                  const liveHasAnyToken =
+                    liveNorm.inputTokens > 0 ||
+                    liveNorm.outputTokens > 0 ||
+                    liveNorm.cachedTokens > 0 ||
+                    liveNorm.thinkingTokens > 0 ||
+                    liveNorm.totalTokens > 0 ||
+                    liveNorm.contextTokens > 0;
+                  const prevContextTokens = Number(member.lastUsage?.contextTokens || 0);
+                  const shouldSkipOverwrite =
+                    !liveHasAnyToken || (liveNorm.contextTokens <= 0 && prevContextTokens > 0);
+                  if (!shouldSkipOverwrite) {
+                    rt.liveUsage = liveNorm;
+                    member.lastUsage = liveNorm;
+                  }
                 }
               }
               let planStepsChanged = false;
@@ -8382,7 +8602,32 @@ export class CollabChatManager {
               });
             }
 
-            job.resolve({ entry: msgEntry, chat: this._formatChatForApi(chat), verification: rt.verification });
+            let autoCompacted = null;
+            if (finalCheck.ok && turnUsage) {
+              const autoCheck = this._shouldAutoCompactAfterTurn(chat, member, turnUsage);
+              if (autoCheck.shouldCompact) {
+                try {
+                  autoCompacted = await this.compactMemberContext(chat.id, {
+                    memberId: member.id,
+                    mode: "auto",
+                    reason: autoCheck.reason,
+                    triggerUsage: turnUsage,
+                    _fromDrainLoop: true,
+                  });
+                } catch (compactErr) {
+                  this.logger.warn?.(
+                    `[collab] auto-compact failed (${chat.id}/${member.label}): ${compactErr.message}`,
+                  );
+                }
+              }
+            }
+
+            job.resolve({
+              entry: msgEntry,
+              chat: this._formatChatForApi(chat),
+              verification: rt.verification,
+              ...(autoCompacted ? { autoCompacted: true, compactResult: autoCompacted } : {}),
+            });
             break;
           } catch (err) {
             if (this._stopping || this._stopped) {
@@ -13660,7 +13905,74 @@ export class CollabChatManager {
     return { ok: true, chat: formatted };
   }
 
-  async compactMemberContext(chatId, { memberId = "" } = {}) {
+  _shouldAutoCompactAfterTurn(chat, member, turnUsage, { now = this._now() } = {}) {
+    if (this._stopping || this._stopped) {
+      return { shouldCompact: false, reason: "stopping" };
+    }
+    const cfg = this.getAutoCompactConfig();
+    if (cfg.enabled !== true) {
+      return { shouldCompact: false, reason: "disabled" };
+    }
+    if (!chat || !this._isChatLive(chat) || chat.status === "archived") {
+      return { shouldCompact: false, reason: "chat_not_live" };
+    }
+    if (!member || member.engine !== "agy") {
+      return { shouldCompact: false, reason: "unsupported_engine" };
+    }
+    if (!Array.isArray(chat.members) || !chat.members.some((m) => m.id === member.id)) {
+      return { shouldCompact: false, reason: "member_removed" };
+    }
+    const key = this._runtimeKey(chat.id, member.id);
+    const rt = this._runtimes.get(key) || null;
+    if (rt?.aborted) {
+      return { shouldCompact: false, reason: "aborted" };
+    }
+    if (rt?.compacting || this._activeCompacts.has(key)) {
+      return { shouldCompact: false, reason: "already_compacting" };
+    }
+    if (!member.lastUsage) {
+      return { shouldCompact: false, reason: "already_reset" };
+    }
+    if (!turnUsage || typeof turnUsage !== "object") {
+      return { shouldCompact: false, reason: "no_turn_usage" };
+    }
+    if (turnUsage.contextUsageReliable === false) {
+      return { shouldCompact: false, reason: "unreliable_usage" };
+    }
+    const contextTokens = Number(turnUsage.contextTokens || 0);
+    const contextWindowMax = Number(turnUsage.contextWindowMax || 0);
+    const contextUsagePct = Number(turnUsage.contextUsagePct || 0);
+    if (!(contextTokens > 0 && contextWindowMax > 0)) {
+      return { shouldCompact: false, reason: "missing_context_metrics" };
+    }
+    if (contextTokens > contextWindowMax * AUTO_COMPACT_CONTEXT_SANITY_MULTIPLIER) {
+      this.logger.warn?.(
+        `[collab] auto-compact skipped due to anomalous contextTokens (${chat.id}/${member.label}: ${contextTokens} > ${contextWindowMax} * ${AUTO_COMPACT_CONTEXT_SANITY_MULTIPLIER})`,
+      );
+      return { shouldCompact: false, reason: "context_tokens_exceeds_sanity_cap" };
+    }
+    if (contextUsagePct < cfg.thresholdPct) {
+      return { shouldCompact: false, reason: "below_threshold" };
+    }
+    if (rt && rt.turnSeq > 0 && rt.lastAutoCompactTurnSeq === rt.turnSeq) {
+      return { shouldCompact: false, reason: "same_turn" };
+    }
+    if (rt && rt.lastAutoCompactAttemptAt > 0 && cfg.cooldownMs > 0 && now - rt.lastAutoCompactAttemptAt < cfg.cooldownMs) {
+      return { shouldCompact: false, reason: "cooldown" };
+    }
+    const pctRounded = Math.round(contextUsagePct);
+    return {
+      shouldCompact: true,
+      reason: `水位 ${pctRounded}% 达到阈值 ${cfg.thresholdPct}%`,
+      thresholdPct: cfg.thresholdPct,
+      usagePct: contextUsagePct,
+    };
+  }
+
+  async compactMemberContext(
+    chatId,
+    { memberId = "", reason = "", mode = "manual", triggerUsage = null, _fromDrainLoop = false } = {},
+  ) {
     const chat = this._getRawChat(chatId);
     if (!chat) {
       const err = new Error(`协作对话不存在: ${chatId}`);
@@ -13682,99 +13994,307 @@ export class CollabChatManager {
       throw err;
     }
 
+    const normalizedMode = mode === "auto" ? "auto" : "manual";
     const key = this._runtimeKey(chat.id, member.id);
-    if (this._runtimes.get(key)?.busy || this._runtimes.get(key)?.inTurn) {
-      await this.abortMemberTurn(chat.id, member.id, "执行上下文压缩 (/compact)", { clearQueue: false }).catch(() => {});
+    const existingCompact = this._activeCompacts.get(key);
+    if (existingCompact?.promise) {
+      const sharedRes = await existingCompact.promise;
+      return {
+        ...sharedRes,
+        coalesced: true,
+        requestedMode: normalizedMode,
+        mode: existingCompact.mode,
+        chat: this._formatChatForApi(chat),
+      };
     }
 
-    const compactPrompt = buildCompactPrompt(chat, member);
-    const memberProvider = normalizeProviderId(member.provider);
-    const effectiveCwd = this.getEffectiveCwd(chat, member);
-    const effectiveModel = this.getEffectiveModel(member, chat);
-    const memberContextWindowMax = this._resolveMemberContextWindowMax(member, chat, effectiveModel);
+    const startedAt = this._now();
+    const rt = this._getRuntime(chat.id, member.id);
+    const startResetEpoch = Number(rt.resetEpoch || 0);
+    if (normalizedMode === "auto") {
+      rt.lastAutoCompactAttemptAt = startedAt;
+      if (rt.turnSeq > 0) rt.lastAutoCompactTurnSeq = rt.turnSeq;
+    }
+    rt.compacting = true;
+    rt.compactingMode = normalizedMode;
+    rt.compactingStartedAt = startedAt;
+    rt.lastActivity =
+      normalizedMode === "auto"
+        ? `${member.label} 正在自动压缩上下文...`
+        : `${member.label} 正在压缩上下文...`;
 
-    let summary = "";
-    try {
-      if (memberProvider !== DEFAULT_PROVIDER_ID) {
-        const providerRuntime = this._resolveProviderRuntimeOverrides(memberProvider);
-        const memberEnv = this._buildMemberEnv(chat, member);
-        if (memberProvider === "codex" && providerRuntime.codexHome) {
-          memberEnv.CODEX_HOME = providerRuntime.codexHome;
-        }
-        const res = await this.providerRegistry.run({
-          provider: memberProvider,
-          prompt: compactPrompt,
-          cwd: effectiveCwd,
-          model: effectiveModel,
-          effort: member.effort || "",
-          permissionMode: "readonly",
-          resumeId: String(member.conversationId || "").trim(),
-          contextWindowMax: memberContextWindowMax,
-          ...(providerRuntime.bin ? { bin: providerRuntime.bin } : {}),
-          env: memberEnv,
-          timeoutMs: Math.min(120_000, this._config.turnTimeoutMs || 120_000),
-          idleTimeoutMs: Math.min(120_000, this._config.idleTimeoutMs || 120_000),
-        });
-        summary = String(res?.response ?? res?.text ?? "").trim();
-      } else {
-        const session = this._ensureMemberSession(chat, member);
-        const res = await session.sendTurn(compactPrompt, Math.min(120_000, this._config.turnTimeoutMs || 120_000), {
-          idleTimeoutMs: Math.min(120_000, this._config.idleTimeoutMs || 120_000),
-        });
-        summary = String(res?.response ?? res?.text ?? "").trim();
-      }
-    } catch (err) {
-      this.logger.warn?.(`[collab] compactMemberContext model turn failed (${chat.id}/${member.label}): ${err.message}`);
-    }
-
-    if (!summary) {
-      // Deterministic extractive fallback when live model summary is unavailable
-      summary = compactPrompt.slice(0, 1800);
-    }
-
-    // Close warm process and reset conversationId + cumulativeUsage cleanly
-    const activeSession = this._sessions.get(key);
-    if (activeSession) {
-      this._sessions.delete(key);
-      await activeSession.closeAndWait({ immediate: true }).catch(() => {});
-    }
-    const pAbort = this._providerAborts.get(key);
-    if (pAbort) {
-      this._providerAborts.delete(key);
-      try {
-        pAbort.abort("上下文已压缩");
-      } catch {}
-    }
-    this._primed.delete(key);
-    member.conversationId = "";
-    member.lastUsage = null;
-    member.cumulativeUsage = null;
-    member.compactedSummary = summary;
-    member.status = "idle";
-    const rt = this._runtimes.get(key);
-    if (rt) {
-      rt.liveUsage = null;
-      rt.planSteps = [];
-      rt.progress = null;
-    }
-
-    this._appendTimeline(chat, {
-      kind: "system",
-      sender: { memberId: "system", role: "system", label: "上下文压缩", roleTag: "" },
-      text: `已为「${member.label}」执行上下文压缩（/compact）并重置会话窗口。\n\n${summary}`,
-      meta: {
-        eventType: "context_compacted",
-        memberId: member.id,
-        memberLabel: member.label,
-      },
+    let resolveCompact;
+    let rejectCompact;
+    const compactPromise = new Promise((resolve, reject) => {
+      resolveCompact = resolve;
+      rejectCompact = reject;
     });
-
-    return {
-      ok: true,
-      memberId: member.id,
-      summary,
-      chat: this._formatChatForApi(chat),
+    const compactEntry = {
+      mode: normalizedMode,
+      startedAt,
+      resetEpoch: startResetEpoch,
+      promise: compactPromise,
     };
+    this._activeCompacts.set(key, compactEntry);
+
+    (async () => {
+      let lockCleared = false;
+      const isResetOrStale = () => {
+        const latestRt = this._runtimes.get(key);
+        const currentEpoch = Number(latestRt?.resetEpoch || 0);
+        const stillMember = Array.isArray(chat.members) && chat.members.some((m) => m.id === member.id);
+        return currentEpoch !== startResetEpoch || !stillMember;
+      };
+      const clearCompactingState = () => {
+        if (lockCleared) return;
+        lockCleared = true;
+        const ownsLock = this._activeCompacts.get(key) === compactEntry;
+        if (ownsLock) {
+          this._activeCompacts.delete(key);
+          const curRt = this._runtimes.get(key);
+          if (curRt) {
+            curRt.compacting = false;
+            curRt.compactingMode = "";
+            curRt.compactingStartedAt = 0;
+            if (!curRt.busy && !curRt.inTurn) {
+              curRt.lastActivity = "";
+            }
+          }
+        }
+      };
+
+      try {
+        this._emitChatUpdated(chat, { persist: false });
+        this._emit("context_compacting", {
+          chatId: chat.id,
+          memberId: member.id,
+          memberLabel: member.label,
+          mode: normalizedMode,
+          compacting: true,
+          startedAt,
+          ...(triggerUsage ? { triggerUsage } : {}),
+        });
+
+        const curRtBeforeAbort = this._runtimes.get(key);
+        if (!_fromDrainLoop && (curRtBeforeAbort?.busy || curRtBeforeAbort?.inTurn)) {
+          await this.abortMemberTurn(chat.id, member.id, "执行上下文压缩 (/compact)", { clearQueue: false }).catch(
+            () => {},
+          );
+        }
+
+        if (this._stopping || this._stopped || !this._isChatLive(chat) || isResetOrStale()) {
+          const wasReset = isResetOrStale();
+          clearCompactingState();
+          return {
+            ok: false,
+            aborted: true,
+            ...(wasReset ? { reset: true } : {}),
+            mode: normalizedMode,
+            memberId: member.id,
+            summary: "",
+            chat: this._isChatLive(chat) ? this._formatChatForApi(chat) : null,
+          };
+        }
+
+        const compactPrompt = buildCompactPrompt(chat, member);
+        const memberProvider = normalizeProviderId(member.provider);
+        const effectiveCwd = this.getEffectiveCwd(chat, member);
+        const effectiveModel = this.getEffectiveModel(member, chat);
+        const memberContextWindowMax = this._resolveMemberContextWindowMax(member, chat, effectiveModel);
+
+        let summary = "";
+        let usedFallbackSummary = false;
+        let compactSession = null;
+        try {
+          if (memberProvider !== DEFAULT_PROVIDER_ID) {
+            const providerRuntime = this._resolveProviderRuntimeOverrides(memberProvider);
+            const memberEnv = this._buildMemberEnv(chat, member);
+            if (memberProvider === "codex" && providerRuntime.codexHome) {
+              memberEnv.CODEX_HOME = providerRuntime.codexHome;
+            }
+            const res = await this.providerRegistry.run({
+              provider: memberProvider,
+              prompt: compactPrompt,
+              cwd: effectiveCwd,
+              model: effectiveModel,
+              effort: member.effort || "",
+              permissionMode: "readonly",
+              resumeId: String(member.conversationId || "").trim(),
+              contextWindowMax: memberContextWindowMax,
+              ...(providerRuntime.bin ? { bin: providerRuntime.bin } : {}),
+              env: memberEnv,
+              timeoutMs: Math.min(120_000, this._config.turnTimeoutMs || 120_000),
+              idleTimeoutMs: Math.min(120_000, this._config.idleTimeoutMs || 120_000),
+            });
+            summary = String(res?.response ?? res?.text ?? "").trim();
+          } else {
+            compactSession = this._ensureMemberSession(chat, member);
+            const res = await compactSession.sendTurn(compactPrompt, Math.min(120_000, this._config.turnTimeoutMs || 120_000), {
+              idleTimeoutMs: Math.min(120_000, this._config.idleTimeoutMs || 120_000),
+            });
+            summary = String(res?.response ?? res?.text ?? "").trim();
+          }
+        } catch (err) {
+          this.logger.warn?.(
+            `[collab] compactMemberContext model turn failed (${chat.id}/${member.label}, mode=${normalizedMode}): ${err.message}`,
+          );
+        }
+
+        // Guard BEFORE closing sessions or mutating member/timeline: if resetMemberContext or member removal
+        // occurred while awaiting the model turn, abort cleanly without touching newer sessions/state or writing timeline.
+        if (this._stopping || this._stopped || !this._isChatLive(chat) || isResetOrStale()) {
+          const wasReset = isResetOrStale();
+          if (compactSession && this._sessions.get(key) === compactSession) {
+            this._sessions.delete(key);
+            await compactSession.closeAndWait({ immediate: true }).catch(() => {});
+          }
+          clearCompactingState();
+          return {
+            ok: false,
+            aborted: true,
+            ...(wasReset ? { reset: true } : {}),
+            mode: normalizedMode,
+            memberId: member.id,
+            summary: "",
+            chat: this._isChatLive(chat) ? this._formatChatForApi(chat) : null,
+          };
+        }
+
+        if (!summary) {
+          // Deterministic extractive fallback when live model summary is unavailable
+          usedFallbackSummary = true;
+          summary = compactPrompt.replace(/^请执行上下文压缩[^\n]*\n*/, "").trim().slice(0, 1800) || compactPrompt.slice(0, 1800);
+        }
+
+        // Close warm process and reset conversationId + cumulativeUsage cleanly
+        const activeSession = this._sessions.get(key);
+        if (activeSession) {
+          this._sessions.delete(key);
+          await activeSession.closeAndWait({ immediate: true }).catch(() => {});
+        }
+        const pAbort = this._providerAborts.get(key);
+        if (pAbort) {
+          this._providerAborts.delete(key);
+          try {
+            pAbort.abort("上下文已压缩");
+          } catch {}
+        }
+        this._primed.delete(key);
+
+        if (this._stopping || this._stopped || !this._isChatLive(chat) || isResetOrStale()) {
+          const wasReset = isResetOrStale();
+          clearCompactingState();
+          return {
+            ok: false,
+            aborted: true,
+            ...(wasReset ? { reset: true } : {}),
+            mode: normalizedMode,
+            memberId: member.id,
+            summary: "",
+            chat: this._isChatLive(chat) ? this._formatChatForApi(chat) : null,
+          };
+        }
+
+        member.conversationId = "";
+        member.lastUsage = null;
+        member.cumulativeUsage = null;
+        member.compactedSummary = summary;
+        member.status = "idle";
+        const curRt = this._runtimes.get(key);
+        if (curRt) {
+          curRt.liveUsage = null;
+          curRt.planSteps = [];
+          curRt.progress = null;
+          if (normalizedMode === "auto") {
+            curRt.lastAutoCompactCompletedAt = this._now();
+          }
+        }
+
+        // Clear compacting flag BEFORE emitting timeline/chat_updated so clients immediately see compacting=false and 0% usage
+        clearCompactingState();
+
+        const thresholdPct = this.getAutoCompactConfig().thresholdPct;
+        const pctRounded =
+          triggerUsage && Number.isFinite(Number(triggerUsage.contextUsagePct))
+            ? Math.round(Number(triggerUsage.contextUsagePct))
+            : null;
+        const cleanReason = String(reason || "").trim();
+        const autoReasonText =
+          cleanReason || (pctRounded !== null ? `水位 ${pctRounded}% 达到阈值 ${thresholdPct}%` : `水位达到阈值 ${thresholdPct}%`);
+        const systemText =
+          normalizedMode === "auto"
+            ? `已为「${member.label}」执行自动上下文压缩（${autoReasonText}）并重置会话窗口。\n\n${summary}`
+            : `已为「${member.label}」执行上下文压缩（/compact）并重置会话窗口。\n\n${summary}`;
+
+        this._appendTimeline(chat, {
+          kind: "system",
+          sender: {
+            memberId: "system",
+            role: "system",
+            label: normalizedMode === "auto" ? "自动上下文压缩" : "上下文压缩",
+            roleTag: "",
+          },
+          text: systemText,
+          meta: {
+            eventType: "context_compacted",
+            mode: normalizedMode,
+            memberId: member.id,
+            memberLabel: member.label,
+            ...(cleanReason ? { reason: cleanReason } : {}),
+            ...(normalizedMode === "auto" ? { thresholdPct } : {}),
+            ...(triggerUsage
+              ? {
+                  triggerUsage: {
+                    contextTokens: Number(triggerUsage.contextTokens || 0),
+                    contextWindowMax: Number(triggerUsage.contextWindowMax || 0),
+                    contextUsagePct: Number(triggerUsage.contextUsagePct || 0),
+                  },
+                }
+              : {}),
+            ...(usedFallbackSummary ? { usedFallbackSummary: true } : {}),
+          },
+        });
+
+        const formattedChat = this._formatChatForApi(chat);
+        this._emit("context_compacted", {
+          chatId: chat.id,
+          memberId: member.id,
+          memberLabel: member.label,
+          mode: normalizedMode,
+          summary,
+          usedFallbackSummary,
+          ...(triggerUsage ? { triggerUsage } : {}),
+          chat: formattedChat,
+        });
+
+        return {
+          ok: true,
+          mode: normalizedMode,
+          memberId: member.id,
+          summary,
+          usedFallbackSummary,
+          chat: formattedChat,
+        };
+      } finally {
+        const hadPendingLock = !lockCleared && this._activeCompacts.get(key) === compactEntry;
+        clearCompactingState();
+        if (hadPendingLock && !this._stopping && !this._stopped && this._isChatLive(chat)) {
+          this._emitChatUpdated(chat, { persist: false });
+        }
+        if (
+          !_fromDrainLoop &&
+          !isResetOrStale() &&
+          !this._stopping &&
+          !this._stopped &&
+          !this._draining.has(key) &&
+          (this._queues.get(key) || []).length > 0
+        ) {
+          void this._drainMemberQueue(chat.id, member.id);
+        }
+      }
+    })().then(resolveCompact, rejectCompact);
+
+    return compactPromise;
   }
 
   async runAutomationTask(automation = {}) {

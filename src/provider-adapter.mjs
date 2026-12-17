@@ -8,6 +8,7 @@ import {
   buildAgyPermissionArgs,
   buildToolWorkLogEntry,
   extractTurnUsage,
+  hasEffectiveUsageTokens,
   resolveContextWindowMax,
 } from "./agy-pool.mjs";
 
@@ -1124,6 +1125,7 @@ export function createClaudeStreamState(initialModel = "") {
     workLog: [],
     planSteps: null,
     toolByUseId: new Map(),
+    usageStepIndexByMsgId: new Map(),
     textChunks: [],
     usageSteps: [],
     finalText: "",
@@ -1145,12 +1147,27 @@ export function parseClaudeStreamEvent(obj, state) {
 
   if (type === "assistant") {
     const msg = obj.message && typeof obj.message === "object" ? obj.message : obj;
-    if (msg.model) state.model = String(msg.model).trim();
+    const isSubagent = Boolean(obj.parent_tool_use_id);
+    if (!isSubagent && msg.model) state.model = String(msg.model).trim();
     const blocks = Array.isArray(msg.content) ? msg.content : [];
     const stepIndex = ++state.stepSeq;
-    if (msg.usage && typeof msg.usage === "object") {
+    // Only record main-thread assistant messages for conversation context occupancy;
+    // subagent assistant messages carry the subagent's separate smaller context window.
+    if (!isSubagent && msg.usage && typeof msg.usage === "object") {
+      const msgId = typeof msg.id === "string" ? msg.id.trim() : "";
+      let usageStepIdx = stepIndex;
+      if (msgId) {
+        if (!(state.usageStepIndexByMsgId instanceof Map)) {
+          state.usageStepIndexByMsgId = new Map();
+        }
+        if (state.usageStepIndexByMsgId.has(msgId)) {
+          usageStepIdx = state.usageStepIndexByMsgId.get(msgId);
+        } else {
+          state.usageStepIndexByMsgId.set(msgId, stepIndex);
+        }
+      }
       state.usageSteps.push({
-        step_index: stepIndex,
+        step_index: usageStepIdx,
         model: msg.model || state.model,
         usage: msg.usage,
       });
@@ -1198,8 +1215,9 @@ export function parseClaudeStreamEvent(obj, state) {
       }
     }
 
-    const usage = extractTurnUsage(null, state.usageSteps, state.model);
-    if (!usage.durationMs) usage.durationMs = Math.max(0, Date.now() - state.startedAt);
+    const rawUsage = extractTurnUsage(null, state.usageSteps, state.model);
+    if (!rawUsage.durationMs) rawUsage.durationMs = Math.max(0, Date.now() - state.startedAt);
+    const usage = hasEffectiveUsageTokens(rawUsage) ? rawUsage : null;
     return {
       summary: progressSummary,
       stepType: lastToolName ? "tool" : "agent_response",
@@ -1230,8 +1248,9 @@ export function parseClaudeStreamEvent(obj, state) {
       });
       updated.id = rec.entry.id;
       upsertWorkLog(state.workLog, updated);
-      const usage = extractTurnUsage(null, state.usageSteps, state.model);
-      if (!usage.durationMs) usage.durationMs = Math.max(0, Date.now() - state.startedAt);
+      const rawUsage = extractTurnUsage(null, state.usageSteps, state.model);
+      if (!rawUsage.durationMs) rawUsage.durationMs = Math.max(0, Date.now() - state.startedAt);
+      const usage = hasEffectiveUsageTokens(rawUsage) ? rawUsage : null;
       const detail = updated.target && updated.target !== rec.mappedName ? `: ${updated.target}` : "";
       progress = {
         summary: `完成 ${rec.mappedName}${detail}`,
@@ -1262,16 +1281,225 @@ export function parseClaudeStreamEvent(obj, state) {
   return null;
 }
 
-export function createCodexStreamState(initialModel = "", { contextWindowMax = 0 } = {}) {
+const MAX_CODEX_ROLLOUT_CACHE = 64;
+const _codexRolloutPathCache = new Map();
+
+function codexRolloutCacheSet(key, value) {
+  if (_codexRolloutPathCache.has(key)) _codexRolloutPathCache.delete(key);
+  _codexRolloutPathCache.set(key, value);
+  if (_codexRolloutPathCache.size > MAX_CODEX_ROLLOUT_CACHE) {
+    const oldest = _codexRolloutPathCache.keys().next().value;
+    if (oldest !== undefined) _codexRolloutPathCache.delete(oldest);
+  }
+}
+
+export function findCodexSessionRolloutPath(
+  threadId,
+  { codexHome = "", env = process.env, homeDir = "" } = {},
+) {
+  const tid = String(threadId || "").trim();
+  if (!tid || tid.includes("/") || tid.includes("\\") || tid.includes("..")) return "";
+  const resolvedCodexHome = resolveCodexHome({ codexHome, env, homeDir });
+  const cacheKey = `${resolvedCodexHome}\0${tid}`;
+  const cached = _codexRolloutPathCache.get(cacheKey);
+  if (cached && fs.existsSync(cached)) {
+    codexRolloutCacheSet(cacheKey, cached);
+    return cached;
+  }
+  if (cached) _codexRolloutPathCache.delete(cacheKey);
+
+  const suffix = `-${tid}.jsonl`;
+  const exact = `${tid}.jsonl`;
+  const matchesFile = (name) => name === exact || name.endsWith(suffix);
+
+  const scanDirDescending = (dir, depth = 0) => {
+    if (depth > 4) return "";
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return "";
+    }
+    const subdirs = [];
+    for (const entry of entries) {
+      if (entry.isFile() && matchesFile(entry.name)) {
+        return path.join(dir, entry.name);
+      }
+      if (entry.isDirectory()) {
+        subdirs.push(entry.name);
+      }
+    }
+    // Walk newest YYYY/MM/DD directories first so active/recent sessions hit in O(1)
+    subdirs.sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
+    for (const sub of subdirs) {
+      const found = scanDirDescending(path.join(dir, sub), depth + 1);
+      if (found) return found;
+    }
+    return "";
+  };
+
+  for (const relDir of ["sessions", "archived_sessions"]) {
+    const root = path.join(resolvedCodexHome, relDir);
+    if (!fs.existsSync(root)) continue;
+    const found = scanDirDescending(root, 0);
+    if (found) {
+      codexRolloutCacheSet(cacheKey, found);
+      return found;
+    }
+  }
+  return "";
+}
+
+function hasPositiveCodexContextTokens(usageObj) {
+  if (!usageObj || typeof usageObj !== "object") return false;
+  return (
+    toPositiveInt(
+      usageObj.input_tokens ?? usageObj.inputTokens ?? usageObj.prompt_tokens ?? usageObj.promptTokens,
+    ) > 0 ||
+    toPositiveInt(usageObj.total_tokens ?? usageObj.totalTokens) > 0
+  );
+}
+
+function parseCodexSingleStepUsageLine(line) {
+  if (
+    !line ||
+    (!line.includes("token_count") && !line.includes("token_usage_record") && !line.includes("last_token_usage"))
+  ) {
+    return null;
+  }
+  let obj;
+  try {
+    obj = JSON.parse(line);
+  } catch {
+    return null;
+  }
+  if (!obj || typeof obj !== "object") return null;
+
+  if (obj.type === "event_msg" && obj.payload?.type === "token_count") {
+    const info = obj.payload?.info && typeof obj.payload.info === "object" ? obj.payload.info : obj.payload;
+    const lastUsage = info?.last_token_usage ?? info?.lastTokenUsage ?? null;
+    if (hasPositiveCodexContextTokens(lastUsage)) {
+      return {
+        usage: lastUsage,
+        model: String(obj.payload?.model || info?.model || "").trim(),
+        modelContextWindow: toPositiveInt(info?.model_context_window ?? info?.modelContextWindow),
+      };
+    }
+    return null;
+  }
+
+  if (obj.type === "token_count") {
+    const info = obj.info && typeof obj.info === "object" ? obj.info : obj;
+    const lastUsage = info?.last_token_usage ?? info?.lastTokenUsage ?? null;
+    if (hasPositiveCodexContextTokens(lastUsage)) {
+      return {
+        usage: lastUsage,
+        model: String(obj.model || info?.model || "").trim(),
+        modelContextWindow: toPositiveInt(info?.model_context_window ?? info?.modelContextWindow),
+      };
+    }
+    return null;
+  }
+
+  if (obj.type === "token_usage_record") {
+    const payload = obj.payload && typeof obj.payload === "object" ? obj.payload : obj;
+    if (hasPositiveCodexContextTokens(payload.usage)) {
+      return {
+        usage: payload.usage,
+        model: String(payload.model || "").trim(),
+        modelContextWindow: toPositiveInt(payload.model_context_window ?? payload.modelContextWindow),
+      };
+    }
+  }
+
+  return null;
+}
+
+export function readCodexRolloutLatestUsage(
+  threadId,
+  { codexHome = "", env = process.env, homeDir = "", minByteOffset = 0, rolloutPath = "" } = {},
+) {
+  const filePath =
+    rolloutPath && fs.existsSync(rolloutPath)
+      ? rolloutPath
+      : findCodexSessionRolloutPath(threadId, { codexHome, env, homeDir });
+  if (!filePath) return null;
+
+  let fd;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const stat = fs.fstatSync(fd);
+    const safeMin = Math.max(0, Number(minByteOffset) || 0);
+    if (stat.size <= 0 || stat.size <= safeMin) return null;
+
+    const scanChunk = (startOffset, endOffset) => {
+      const readLen = endOffset - startOffset;
+      if (readLen <= 0) return null;
+      const buf = Buffer.allocUnsafe(readLen);
+      let totalRead = 0;
+      while (totalRead < readLen) {
+        const n = fs.readSync(fd, buf, totalRead, readLen - totalRead, startOffset + totalRead);
+        if (n <= 0) break;
+        totalRead += n;
+      }
+      if (totalRead <= 0) return null;
+      let text = (totalRead === readLen ? buf : buf.subarray(0, totalRead)).toString("utf8");
+      if (startOffset > safeMin && startOffset > 0) {
+        const firstNl = text.indexOf("\n");
+        text = firstNl >= 0 ? text.slice(firstNl + 1) : "";
+      }
+      if (!text.trim()) return null;
+      const lines = text.split(/\r?\n/);
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const trimmed = lines[i].trim();
+        if (!trimmed) continue;
+        const parsed = parseCodexSingleStepUsageLine(trimmed);
+        if (parsed) return { ...parsed, filePath };
+      }
+      return null;
+    };
+
+    const TAIL_BYTES = 256 * 1024;
+    const tailStart = Math.max(safeMin, stat.size - TAIL_BYTES);
+    const tailHit = scanChunk(tailStart, stat.size);
+    if (tailHit) return tailHit;
+
+    // Fallback scan up to 4MB earlier within this turn if a huge tool output followed token_count
+    if (tailStart > safeMin) {
+      const MAX_BACKSCAN = 4 * 1024 * 1024;
+      const widerStart = Math.max(safeMin, stat.size - MAX_BACKSCAN);
+      const overlapEnd = Math.min(stat.size, tailStart + 4096);
+      return scanChunk(widerStart, overlapEnd);
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close error
+      }
+    }
+  }
+}
+
+export function createCodexStreamState(initialModel = "", { contextWindowMax = 0, isResumed = false } = {}) {
   return {
     conversationId: "",
     model: String(initialModel || "").trim(),
     contextWindowMax: toPositiveInt(contextWindowMax),
+    rolloutContextWindowMax: 0,
+    isResumed: Boolean(isResumed),
     stepSeq: 0,
     workLog: [],
     planSteps: null,
     textByItemId: new Map(),
     commentaryByItemId: new Map(),
+    toolItemIds: new Set(),
+    itemUsageStepIdxById: new Map(),
+    turnCompletedCount: 0,
     usageSteps: [],
     finalResultObj: null,
     error: "",
@@ -1279,10 +1507,21 @@ export function createCodexStreamState(initialModel = "", { contextWindowMax = 0
   };
 }
 
+const CODEX_TOOL_ITEM_TYPES = new Set([
+  "command_execution",
+  "file_change",
+  "mcp_tool_call",
+  "web_search",
+  "function_call",
+  "custom_tool_call",
+  "local_shell_call",
+]);
+
 export function parseCodexStreamEvent(obj, state) {
   if (!obj || typeof obj !== "object") return null;
   const type = String(obj.type || "").trim();
-  const usageOpts = state.contextWindowMax > 0 ? { contextWindowMax: state.contextWindowMax } : null;
+  const effectiveWindowMax = state.contextWindowMax > 0 ? state.contextWindowMax : state.rolloutContextWindowMax || 0;
+  const usageOpts = effectiveWindowMax > 0 ? { contextWindowMax: effectiveWindowMax } : null;
 
   if (type === "thread.started") {
     const tid = String(obj.thread_id || obj.session_id || "").trim();
@@ -1291,7 +1530,46 @@ export function parseCodexStreamEvent(obj, state) {
     return null;
   }
 
+  // Handle single-step token telemetry events when emitted directly on stdout JSONL
+  if (type === "token_count" || (type === "event_msg" && obj.payload?.type === "token_count")) {
+    const info =
+      type === "token_count"
+        ? obj.info && typeof obj.info === "object"
+          ? obj.info
+          : obj
+        : obj.payload?.info && typeof obj.payload.info === "object"
+          ? obj.payload.info
+          : obj.payload;
+    const lastUsage = info?.last_token_usage ?? info?.lastTokenUsage ?? null;
+    const explicitWin = toPositiveInt(info?.model_context_window ?? info?.modelContextWindow);
+    if (explicitWin > 0 && !state.rolloutContextWindowMax) {
+      state.rolloutContextWindowMax = explicitWin;
+    }
+    if (hasPositiveCodexContextTokens(lastUsage)) {
+      state.usageSteps.push({
+        step_index: ++state.stepSeq,
+        model: String(obj.model || obj.payload?.model || info?.model || state.model || "").trim(),
+        usage: lastUsage,
+      });
+    }
+    return null;
+  }
+
+  if (type === "token_usage_record") {
+    const payload = obj.payload && typeof obj.payload === "object" ? obj.payload : obj;
+    if (payload.model) state.model = String(payload.model).trim();
+    if (hasPositiveCodexContextTokens(payload.usage)) {
+      state.usageSteps.push({
+        step_index: ++state.stepSeq,
+        model: String(payload.model || state.model || "").trim(),
+        usage: payload.usage,
+      });
+    }
+    return null;
+  }
+
   if (type === "turn.started") {
+    const rawUsage = extractTurnUsage(null, state.usageSteps, state.model, usageOpts);
     return {
       summary: "正在思考与执行...",
       stepType: "agent_response",
@@ -1301,7 +1579,7 @@ export function parseCodexStreamEvent(obj, state) {
       conversationId: state.conversationId,
       workLog: state.workLog.map((w) => ({ ...w })),
       planSteps: state.planSteps ? state.planSteps.map((s) => ({ ...s })) : null,
-      usage: extractTurnUsage(null, state.usageSteps, state.model, usageOpts),
+      usage: hasEffectiveUsageTokens(rawUsage) ? rawUsage : null,
     };
   }
 
@@ -1311,6 +1589,28 @@ export function parseCodexStreamEvent(obj, state) {
     const itemType = String(item.type || "").trim();
     const isDone = type === "item.completed";
     const stepIndex = ++state.stepSeq;
+
+    if (CODEX_TOOL_ITEM_TYPES.has(itemType)) {
+      if (!(state.toolItemIds instanceof Set)) {
+        state.toolItemIds = new Set();
+      }
+      state.toolItemIds.add(itemId);
+    }
+    if (item.usage && typeof item.usage === "object") {
+      if (!(state.itemUsageStepIdxById instanceof Map)) {
+        state.itemUsageStepIdxById = new Map();
+      }
+      let usageStepIdx = state.itemUsageStepIdxById.get(itemId);
+      if (usageStepIdx === undefined) {
+        usageStepIdx = stepIndex;
+        state.itemUsageStepIdxById.set(itemId, usageStepIdx);
+      }
+      state.usageSteps.push({
+        step_index: usageStepIdx,
+        model: item.model || state.model,
+        usage: item.usage,
+      });
+    }
 
     let summary = "";
     let toolName = "";
@@ -1456,8 +1756,9 @@ export function parseCodexStreamEvent(obj, state) {
       return null;
     }
 
-    const usage = extractTurnUsage(null, state.usageSteps, state.model, usageOpts);
-    if (!usage.durationMs) usage.durationMs = Math.max(0, Date.now() - state.startedAt);
+    const rawUsage = extractTurnUsage(null, state.usageSteps, state.model, usageOpts);
+    if (!rawUsage.durationMs) rawUsage.durationMs = Math.max(0, Date.now() - state.startedAt);
+    const usage = hasEffectiveUsageTokens(rawUsage) ? rawUsage : null;
     return {
       summary,
       stepType,
@@ -1473,14 +1774,25 @@ export function parseCodexStreamEvent(obj, state) {
 
   if (type === "turn.completed") {
     state.finalResultObj = obj;
+    state.turnCompletedCount = (Number(state.turnCompletedCount) || 0) + 1;
     // A completed turn supersedes any earlier transient reconnect error event
     state.error = "";
     if (obj.model) state.model = String(obj.model).trim();
-    if (obj.usage && typeof obj.usage === "object") {
+    // Codex turn.completed.usage is cumulative across all tool steps / thread turns.
+    // Only record explicit single-step last_token_usage in state.usageSteps.
+    const lastStepUsage =
+      obj.last_token_usage ??
+      obj.lastTokenUsage ??
+      obj.usage?.last_token_usage ??
+      obj.usage?.lastTokenUsage ??
+      obj.info?.last_token_usage ??
+      obj.info?.lastTokenUsage ??
+      null;
+    if (hasPositiveCodexContextTokens(lastStepUsage)) {
       state.usageSteps.push({
         step_index: ++state.stepSeq,
         model: obj.model || state.model,
-        usage: obj.usage,
+        usage: lastStepUsage,
       });
     }
     return null;
@@ -1792,7 +2104,9 @@ function createAgyAdapter() {
           permissionMode,
         });
         const defaultModel = this?.defaultModel || preset.defaultModel;
-        const usage = result.usage || extractTurnUsage(result, [], model || defaultModel);
+        const usage =
+          result.usage ||
+          extractTurnUsage(result, [], model || defaultModel, { resultIsCumulative: Boolean(resumeId) });
         return {
           provider: "agy",
           conversationId: String(result.conversation_id || resumeId || ""),
@@ -1828,7 +2142,11 @@ function createAgyAdapter() {
       try {
         const result = await session.sendTurn(prompt, timeoutMs, { onProgress, idleTimeoutMs });
         const defaultModel = this?.defaultModel || preset.defaultModel;
-        const usage = result.usage || extractTurnUsage(result, [], session.model || model || defaultModel);
+        const usage =
+          result.usage ||
+          extractTurnUsage(result, [], session.model || model || defaultModel, {
+            resultIsCumulative: Boolean(resumeId),
+          });
         return {
           provider: "agy",
           conversationId: String(result.conversation_id || session.conversationId || resumeId || ""),
@@ -1874,6 +2192,19 @@ function createClaudeAdapter() {
       const defaultModel = this?.defaultModel || preset.defaultModel;
       const state = createClaudeStreamState(model || defaultModel);
 
+      const computeClaudeUsage = () => {
+        const resultIsCumulative = Boolean(
+          state.finalResultObj &&
+            (Number(state.finalResultObj.num_turns ?? state.finalResultObj.numTurns ?? 0) > 1 ||
+              state.toolByUseId.size > 0),
+        );
+        const usage = extractTurnUsage(state.finalResultObj, state.usageSteps, state.model || model || defaultModel, {
+          resultIsCumulative,
+        });
+        if (!usage.durationMs) usage.durationMs = Math.max(0, Date.now() - state.startedAt);
+        return usage;
+      };
+
       return runJsonlSubprocess({
         providerId: "claude",
         bin: claudeBin,
@@ -1886,8 +2217,7 @@ function createClaudeAdapter() {
         idleTimeoutMs,
         spawnFn,
         getTimeoutContext() {
-          const usage = extractTurnUsage(state.finalResultObj, state.usageSteps, state.model || model || defaultModel);
-          if (!usage.durationMs) usage.durationMs = Math.max(0, Date.now() - state.startedAt);
+          const usage = computeClaudeUsage();
           return {
             workLog: state.workLog.map((w) => ({ ...w })).slice(-MAX_WORKLOG_ENTRIES),
             planSteps: Array.isArray(state.planSteps) ? state.planSteps.map((s) => ({ ...s })) : [],
@@ -1909,8 +2239,7 @@ function createClaudeAdapter() {
           const finalWorkLog = state.workLog
             .map((w) => ({ ...w, state: w.state === "running" ? "done" : w.state }))
             .slice(-MAX_WORKLOG_ENTRIES);
-          const usage = extractTurnUsage(state.finalResultObj, state.usageSteps, state.model || model || defaultModel);
-          if (!usage.durationMs) usage.durationMs = Math.max(0, Date.now() - state.startedAt);
+          const usage = computeClaudeUsage();
 
           if (state.error || (code !== 0 && !state.finalResultObj)) {
             const err = new Error(
@@ -2002,7 +2331,67 @@ function createCodexAdapter() {
         (isConfiguredDefaultModel ? toPositiveInt(discovery?.configContextWindow ?? this?.configContextWindow) : 0) ||
         0;
 
-      const state = createCodexStreamState(targetModel, { contextWindowMax: resolvedContextWindowMax });
+      const resolvedCodexHome = resolveCodexHome({ env: env ? { ...process.env, ...env } : process.env });
+      const cleanResumeId = String(resumeId || "").trim();
+      const isResumed = Boolean(cleanResumeId);
+      let preTurnRolloutPath = "";
+      let preTurnRolloutSize = 0;
+      if (isResumed) {
+        preTurnRolloutPath = findCodexSessionRolloutPath(cleanResumeId, { codexHome: resolvedCodexHome });
+        if (preTurnRolloutPath) {
+          try {
+            preTurnRolloutSize = fs.statSync(preTurnRolloutPath).size || 0;
+          } catch {
+            preTurnRolloutSize = 0;
+          }
+        }
+      }
+
+      const state = createCodexStreamState(targetModel, {
+        contextWindowMax: resolvedContextWindowMax,
+        isResumed,
+      });
+
+      const computeCodexUsage = () => {
+        const steps = Array.isArray(state.usageSteps) ? [...state.usageSteps] : [];
+        let rolloutWindowMax = state.rolloutContextWindowMax || 0;
+        let rolloutModel = "";
+        if (steps.length === 0) {
+          const tid = state.conversationId || cleanResumeId;
+          if (tid) {
+            const sameAsResumed = isResumed && tid === cleanResumeId;
+            const rolloutRec = readCodexRolloutLatestUsage(tid, {
+              codexHome: resolvedCodexHome,
+              minByteOffset: sameAsResumed ? preTurnRolloutSize : 0,
+              rolloutPath: sameAsResumed ? preTurnRolloutPath : "",
+            });
+            if (rolloutRec?.usage) {
+              rolloutModel = rolloutRec.model || "";
+              if (rolloutRec.modelContextWindow > 0 && !rolloutWindowMax) {
+                rolloutWindowMax = rolloutRec.modelContextWindow;
+              }
+              steps.push({
+                step_index: state.stepSeq + 1,
+                model: rolloutModel || state.model || targetModel,
+                usage: rolloutRec.usage,
+              });
+            }
+          }
+        }
+        const effectiveWindowMax = resolvedContextWindowMax || rolloutWindowMax || 0;
+        const resultIsCumulative = Boolean(
+          isResumed ||
+            (state.toolItemIds instanceof Set && state.toolItemIds.size > 0) ||
+            (state.commentaryByItemId instanceof Map && state.commentaryByItemId.size > 0) ||
+            (Number(state.turnCompletedCount) || 0) > 1,
+        );
+        const usage = extractTurnUsage(state.finalResultObj, steps, state.model || rolloutModel || targetModel, {
+          ...(effectiveWindowMax > 0 ? { contextWindowMax: effectiveWindowMax } : {}),
+          resultIsCumulative,
+        });
+        if (!usage.durationMs) usage.durationMs = Math.max(0, Date.now() - state.startedAt);
+        return usage;
+      };
 
       return runJsonlSubprocess({
         providerId: "codex",
@@ -2016,13 +2405,7 @@ function createCodexAdapter() {
         idleTimeoutMs,
         spawnFn,
         getTimeoutContext() {
-          const usage = extractTurnUsage(
-            state.finalResultObj,
-            state.usageSteps,
-            state.model || targetModel,
-            resolvedContextWindowMax > 0 ? { contextWindowMax: resolvedContextWindowMax } : null,
-          );
-          if (!usage.durationMs) usage.durationMs = Math.max(0, Date.now() - state.startedAt);
+          const usage = computeCodexUsage();
           return {
             workLog: state.workLog.map((w) => ({ ...w })).slice(-MAX_WORKLOG_ENTRIES),
             planSteps: Array.isArray(state.planSteps) ? state.planSteps.map((s) => ({ ...s })) : [],
@@ -2044,13 +2427,7 @@ function createCodexAdapter() {
           const finalWorkLog = state.workLog
             .map((w) => ({ ...w, state: w.state === "running" ? "done" : w.state }))
             .slice(-MAX_WORKLOG_ENTRIES);
-          const usage = extractTurnUsage(
-            state.finalResultObj,
-            state.usageSteps,
-            state.model || targetModel,
-            resolvedContextWindowMax > 0 ? { contextWindowMax: resolvedContextWindowMax } : null,
-          );
-          if (!usage.durationMs) usage.durationMs = Math.max(0, Date.now() - state.startedAt);
+          const usage = computeCodexUsage();
 
           if (state.error || (code !== 0 && !state.finalResultObj)) {
             const err = new Error(

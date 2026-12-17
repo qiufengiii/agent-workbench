@@ -11,7 +11,12 @@ import { fileURLToPath } from "node:url";
 import { AgentBridge } from "./bridge.mjs";
 import { createPluginHost } from "./plugin-host.mjs";
 import { WorktreeManager } from "./worktree-manager.mjs";
-import { CollabChatManager, ROLE_TEMPLATES, normalizeCollabRecoveryConfig } from "./collab-chat-manager.mjs";
+import {
+  CollabChatManager,
+  ROLE_TEMPLATES,
+  normalizeCollabAutoCompactConfig,
+  normalizeCollabRecoveryConfig,
+} from "./collab-chat-manager.mjs";
 import { DEFAULT_PREVIEW_DOMAIN_SUFFIX, ResourceManager } from "./resource-manager.mjs";
 import { BrowserBridge } from "./browser-bridge.mjs";
 import { BrowserWatcherManager } from "./browser-watcher.mjs";
@@ -2270,6 +2275,7 @@ export function createAdminServer(options = {}) {
     return {
       ...base,
       ...normalizeCollabRecoveryConfig(base),
+      autoCompact: normalizeCollabAutoCompactConfig(base.autoCompact),
     };
   };
 
@@ -3861,7 +3867,12 @@ export function createAdminServer(options = {}) {
       broadcastPermissionSse(ev);
     } else if (ev.type === "permission_mode_changed") {
       broadcastSse(ev.type, ev);
-    } else if (ev.type === "checkpoint_created" || ev.type === "context_usage") {
+    } else if (
+      ev.type === "checkpoint_created" ||
+      ev.type === "context_usage" ||
+      ev.type === "context_compacting" ||
+      ev.type === "context_compacted"
+    ) {
       broadcastSse(ev.type, ev);
     }
     scheduleStatusBroadcast();
@@ -5890,9 +5901,14 @@ export function createAdminServer(options = {}) {
       const rawChat = requireChat(chatId);
       const body = await readJsonBody(req);
       const memberId = String(body?.memberId || "").trim();
+      const reason = String(body?.reason || "").trim();
 
       if (typeof collabChats.compactMemberContext === "function") {
-        const result = await collabChats.compactMemberContext(chatId, { memberId });
+        const result = await collabChats.compactMemberContext(chatId, {
+          memberId,
+          ...(reason ? { reason } : {}),
+          mode: "manual",
+        });
         return sendJson(res, 200, { ok: true, ...result });
       }
       if (typeof collabChats.compactChat === "function") {

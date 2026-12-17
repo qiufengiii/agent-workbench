@@ -469,6 +469,23 @@ export function resolveContextWindowMax(modelName, override = null) {
   return DEFAULT_CONTEXT_WINDOW_MAX;
 }
 
+function readMaxNonNegInt(nested, obj, keys) {
+  let best = 0;
+  if (nested && typeof nested === "object") {
+    for (const k of keys) {
+      const v = toNonNegInt(nested[k]);
+      if (v > best) best = v;
+    }
+  }
+  if (obj && typeof obj === "object") {
+    for (const k of keys) {
+      const v = toNonNegInt(obj[k]);
+      if (v > best) best = v;
+    }
+  }
+  return best;
+}
+
 function extractRawUsageSlice(obj) {
   if (!obj || typeof obj !== "object") return null;
   const nested =
@@ -479,68 +496,90 @@ function extractRawUsageSlice(obj) {
     null;
   const src = nested ? { ...obj, ...nested } : obj;
 
-  const inputTokens = toNonNegInt(
-    src.input_tokens ?? src.inputTokens ?? src.prompt_tokens ?? src.promptTokens ?? src.promptTokenCount,
-  );
-  const outputTokens = toNonNegInt(
-    src.output_tokens ??
-      src.outputTokens ??
-      src.completion_tokens ??
-      src.completionTokens ??
-      src.candidatesTokenCount,
-  );
+  const inputTokens = readMaxNonNegInt(nested, obj, [
+    "input_tokens",
+    "inputTokens",
+    "prompt_tokens",
+    "promptTokens",
+    "promptTokenCount",
+  ]);
+  const outputTokens = readMaxNonNegInt(nested, obj, [
+    "output_tokens",
+    "outputTokens",
+    "completion_tokens",
+    "completionTokens",
+    "candidatesTokenCount",
+  ]);
 
   // Separate additive cache tokens (Anthropic / agy transcript convention) vs subset cached tokens (OpenAI/generic)
-  const cacheRead = toNonNegInt(
-    src.cache_read_tokens ??
-      src.cacheReadTokens ??
-      src.cache_read_input_tokens ??
-      src.cacheReadInputTokens,
-  );
-  const cacheCreation = toNonNegInt(
-    src.cache_creation_tokens ??
-      src.cacheCreationTokens ??
-      src.cache_creation_input_tokens ??
-      src.cacheCreationInputTokens,
-  );
-  const genericCached = toNonNegInt(
-    src.cached_tokens ??
-      src.cachedTokens ??
-      src.cached_input_tokens ??
-      src.cachedInputTokens ??
-      src.cachedContentTokenCount ??
-      src.prompt_tokens_details?.cached_tokens ??
-      src.input_tokens_details?.cached_tokens,
+  const cacheRead = readMaxNonNegInt(nested, obj, [
+    "cache_read_tokens",
+    "cacheReadTokens",
+    "cache_read_input_tokens",
+    "cacheReadInputTokens",
+  ]);
+  const cacheCreation = readMaxNonNegInt(nested, obj, [
+    "cache_creation_tokens",
+    "cacheCreationTokens",
+    "cache_creation_input_tokens",
+    "cacheCreationInputTokens",
+  ]);
+  const genericCached = Math.max(
+    readMaxNonNegInt(nested, obj, [
+      "cached_tokens",
+      "cachedTokens",
+      "cached_input_tokens",
+      "cachedInputTokens",
+      "cachedContentTokenCount",
+    ]),
+    toNonNegInt(
+      nested?.prompt_tokens_details?.cached_tokens ??
+        nested?.input_tokens_details?.cached_tokens ??
+        obj.prompt_tokens_details?.cached_tokens ??
+        obj.input_tokens_details?.cached_tokens,
+    ),
   );
 
   const hasSeparateCacheFields = cacheRead > 0 || cacheCreation > 0;
   const cachedTokens = hasSeparateCacheFields ? cacheRead + cacheCreation : genericCached;
 
-  const thinkingTokens = toNonNegInt(
-    src.thinking_tokens ??
-      src.thinkingTokens ??
-      src.reasoning_tokens ??
-      src.reasoningTokens ??
-      src.thoughtsTokenCount ??
-      src.output_tokens_details?.reasoning_tokens ??
-      src.completion_tokens_details?.reasoning_tokens,
+  const thinkingTokens = Math.max(
+    readMaxNonNegInt(nested, obj, [
+      "thinking_tokens",
+      "thinkingTokens",
+      "reasoning_tokens",
+      "reasoningTokens",
+      "reasoning_output_tokens",
+      "reasoningOutputTokens",
+      "thoughtsTokenCount",
+    ]),
+    toNonNegInt(
+      nested?.output_tokens_details?.reasoning_tokens ??
+        nested?.output_tokens_details?.thinking_tokens ??
+        nested?.completion_tokens_details?.reasoning_tokens ??
+        obj.output_tokens_details?.reasoning_tokens ??
+        obj.output_tokens_details?.thinking_tokens ??
+        obj.completion_tokens_details?.reasoning_tokens,
+    ),
   );
 
-  const explicitTotal = toNonNegInt(
-    src.total_tokens ?? src.totalTokens ?? src.totalTokenCount,
+  const explicitTotal = readMaxNonNegInt(nested, obj, [
+    "total_tokens",
+    "totalTokens",
+    "totalTokenCount",
+  ]);
+  const durationMs = Math.max(
+    toNonNegMs(nested?.duration_ms ?? nested?.durationMs, nested?.duration_seconds ?? nested?.durationSeconds),
+    toNonNegMs(obj.duration_ms ?? obj.durationMs, obj.duration_seconds ?? obj.durationSeconds),
   );
-  const durationMs = toNonNegMs(
-    src.duration_ms ?? src.durationMs ?? obj.duration_ms ?? obj.durationMs,
-    src.duration_seconds ?? src.durationSeconds ?? obj.duration_seconds ?? obj.durationSeconds,
-  );
-  const explicitWindowMax = toNonNegInt(
-    src.context_window_max ??
-      src.contextWindowMax ??
-      src.context_window ??
-      src.contextWindow ??
-      obj.context_window_max ??
-      obj.contextWindowMax,
-  );
+  const explicitWindowMax = readMaxNonNegInt(nested, obj, [
+    "context_window_max",
+    "contextWindowMax",
+    "context_window",
+    "contextWindow",
+    "model_context_window",
+    "modelContextWindow",
+  ]);
   const model = String(src.model || obj.model || "").trim();
 
   const hasAnyToken =
@@ -558,16 +597,24 @@ function extractRawUsageSlice(obj) {
       : 0;
   const promptInput = inputTokens + additiveCache;
   const computedTotal = explicitTotal > 0 ? explicitTotal : promptInput + outputTokens + thinkingTokens;
-  const contextTokens = promptInput + outputTokens;
+  // Single-step context window occupancy requires prompt input (or explicit total_tokens),
+  // never a partial thinking-only or output-only delta update.
+  const hasContextMetrics = promptInput > 0 || explicitTotal > 0;
+  const contextTokens = promptInput > 0 ? promptInput + outputTokens : explicitTotal > 0 ? explicitTotal : 0;
 
   return {
     hasAnyToken,
+    hasContextMetrics,
     inputTokens,
     outputTokens,
+    cacheRead,
+    cacheCreation,
+    genericCached,
     cachedTokens,
     thinkingTokens,
+    promptInput,
     totalTokens: computedTotal,
-    contextTokens: contextTokens > 0 ? contextTokens : computedTotal,
+    contextTokens,
     explicitTotal,
     durationMs,
     explicitWindowMax,
@@ -578,9 +625,53 @@ function extractRawUsageSlice(obj) {
   };
 }
 
+function mergeStepUsageRecords(existing, incoming, stepIdx = null) {
+  const a = extractRawUsageSlice(existing);
+  const b = extractRawUsageSlice(incoming);
+  if (!a && !b) return null;
+  const resolvedStepIdx = Number.isFinite(Number(stepIdx))
+    ? Number(stepIdx)
+    : b?.stepIndex !== null && b?.stepIndex !== undefined
+      ? b.stepIndex
+      : a?.stepIndex !== null && a?.stepIndex !== undefined
+        ? a.stepIndex
+        : undefined;
+  const merged = {
+    ...(resolvedStepIdx !== undefined ? { step_index: resolvedStepIdx } : {}),
+    model: b?.model || a?.model || "",
+    input_tokens: Math.max(a?.inputTokens || 0, b?.inputTokens || 0),
+    output_tokens: Math.max(a?.outputTokens || 0, b?.outputTokens || 0),
+    cache_read_tokens: Math.max(a?.cacheRead || 0, b?.cacheRead || 0),
+    cache_creation_tokens: Math.max(a?.cacheCreation || 0, b?.cacheCreation || 0),
+    cached_tokens: Math.max(a?.genericCached || 0, b?.genericCached || 0),
+    thinking_tokens: Math.max(a?.thinkingTokens || 0, b?.thinkingTokens || 0),
+    total_tokens: Math.max(a?.explicitTotal || 0, b?.explicitTotal || 0),
+    duration_ms: Math.max(a?.durationMs || 0, b?.durationMs || 0),
+    context_window_max: b?.explicitWindowMax || a?.explicitWindowMax || 0,
+  };
+  return merged;
+}
+
+/**
+ * Return true iff a normalized usage object carries at least one positive token metric.
+ * Used to avoid emitting all-zero usage snapshots on early onProgress callbacks before
+ * any tokens have been collected for the current turn.
+ */
+export function hasEffectiveUsageTokens(usage) {
+  if (!usage || typeof usage !== "object") return false;
+  return (
+    toNonNegInt(usage.totalTokens) > 0 ||
+    toNonNegInt(usage.inputTokens) > 0 ||
+    toNonNegInt(usage.outputTokens) > 0 ||
+    toNonNegInt(usage.cachedTokens) > 0 ||
+    toNonNegInt(usage.thinkingTokens) > 0 ||
+    toNonNegInt(usage.contextTokens) > 0
+  );
+}
+
 /**
  * Extract and aggregate turn token/cache/context usage from a result object and/or step events.
- * Always returns a normalized usage object with contextWindowMax and contextUsagePct.
+ * Always returns a normalized usage object with contextWindowMax, contextUsagePct, and contextUsageReliable.
  */
 export function extractTurnUsage(resultObj = null, steps = [], modelName = "", options = null) {
   const resultSlice = extractRawUsageSlice(resultObj);
@@ -597,15 +688,47 @@ export function extractTurnUsage(resultObj = null, steps = [], modelName = "", o
       const prevPos = stepByIdx.get(slice.stepIndex);
       if (prevPos !== undefined) {
         const prev = dedupedSteps[prevPos];
+        const mergedInput = Math.max(prev.inputTokens, slice.inputTokens);
+        const mergedOutput = Math.max(prev.outputTokens, slice.outputTokens);
+        const mergedCacheRead = Math.max(prev.cacheRead, slice.cacheRead);
+        const mergedCacheCreation = Math.max(prev.cacheCreation, slice.cacheCreation);
+        const mergedGenericCached = Math.max(prev.genericCached, slice.genericCached);
+        const hasSepCache = mergedCacheRead > 0 || mergedCacheCreation > 0;
+        const mergedCached = hasSepCache ? mergedCacheRead + mergedCacheCreation : mergedGenericCached;
+        const mergedThinking = Math.max(prev.thinkingTokens, slice.thinkingTokens);
+        const mergedExplicitTotal = Math.max(prev.explicitTotal, slice.explicitTotal);
+        const mergedAdditiveCache = hasSepCache
+          ? mergedCacheRead + mergedCacheCreation
+          : mergedGenericCached > mergedInput
+            ? mergedGenericCached
+            : 0;
+        const mergedPromptInput = mergedInput + mergedAdditiveCache;
+        const mergedHasContext = mergedPromptInput > 0 || mergedExplicitTotal > 0;
+        const mergedContext =
+          mergedPromptInput > 0
+            ? mergedPromptInput + mergedOutput
+            : mergedExplicitTotal > 0
+              ? mergedExplicitTotal
+              : 0;
+        const mergedTotal =
+          mergedExplicitTotal > 0
+            ? mergedExplicitTotal
+            : Math.max(prev.totalTokens, slice.totalTokens, mergedPromptInput + mergedOutput + mergedThinking);
         dedupedSteps[prevPos] = {
           ...prev,
           ...slice,
-          inputTokens: Math.max(prev.inputTokens, slice.inputTokens),
-          outputTokens: Math.max(prev.outputTokens, slice.outputTokens),
-          cachedTokens: Math.max(prev.cachedTokens, slice.cachedTokens),
-          thinkingTokens: Math.max(prev.thinkingTokens, slice.thinkingTokens),
-          totalTokens: Math.max(prev.totalTokens, slice.totalTokens),
-          contextTokens: Math.max(prev.contextTokens, slice.contextTokens),
+          inputTokens: mergedInput,
+          outputTokens: mergedOutput,
+          cacheRead: mergedCacheRead,
+          cacheCreation: mergedCacheCreation,
+          genericCached: mergedGenericCached,
+          cachedTokens: mergedCached,
+          thinkingTokens: mergedThinking,
+          promptInput: mergedPromptInput,
+          explicitTotal: mergedExplicitTotal,
+          totalTokens: mergedTotal,
+          hasContextMetrics: mergedHasContext,
+          contextTokens: mergedContext,
           durationMs: Math.max(prev.durationMs, slice.durationMs),
           model: slice.model || prev.model,
           explicitWindowMax: slice.explicitWindowMax || prev.explicitWindowMax,
@@ -627,6 +750,7 @@ export function extractTurnUsage(resultObj = null, steps = [], modelName = "", o
   let stepTotal = 0;
   let stepDurationMs = 0;
   let lastStepContextTokens = 0;
+  let lastIndexedContextStep = -Infinity;
   let stepModel = "";
   let stepWindowMax = 0;
   let stepsWithTokens = 0;
@@ -642,26 +766,44 @@ export function extractTurnUsage(resultObj = null, steps = [], modelName = "", o
       stepCached += s.cachedTokens;
       stepThinking += s.thinkingTokens;
       stepTotal += s.totalTokens;
-      if (s.contextTokens > 0) {
-        lastStepContextTokens = s.contextTokens;
+      if (s.hasContextMetrics && s.contextTokens > 0) {
+        if (s.stepIndex !== null) {
+          if (s.stepIndex >= lastIndexedContextStep) {
+            lastIndexedContextStep = s.stepIndex;
+            lastStepContextTokens = s.contextTokens;
+          }
+        } else {
+          lastStepContextTokens = s.contextTokens;
+        }
       }
     }
   }
+
+  const fallbackContextSlice =
+    options && typeof options === "object" && options.fallbackContextStep
+      ? extractRawUsageSlice(options.fallbackContextStep)
+      : null;
 
   const resolvedModel =
     String(modelName || "").trim() ||
     resultSlice?.model ||
     stepModel ||
+    fallbackContextSlice?.model ||
     "";
 
   // Check if resultObj also carries a modelUsage map (e.g. Claude stream-json result)
   let modelUsageWindow = 0;
   if (resultObj && typeof resultObj.modelUsage === "object" && resultObj.modelUsage) {
-    for (const entry of Object.values(resultObj.modelUsage)) {
+    const targetModelLower = resolvedModel.toLowerCase();
+    for (const [mKey, entry] of Object.entries(resultObj.modelUsage)) {
       const cw = toNonNegInt(entry?.contextWindow ?? entry?.context_window);
-      if (cw > 0) {
+      if (cw <= 0) continue;
+      if (targetModelLower && String(mKey || "").trim().toLowerCase() === targetModelLower) {
         modelUsageWindow = cw;
         break;
+      }
+      if (!modelUsageWindow) {
+        modelUsageWindow = cw;
       }
     }
   }
@@ -678,6 +820,7 @@ export function extractTurnUsage(resultObj = null, steps = [], modelName = "", o
     modelUsageWindow ||
     stepWindowMax ||
     fallbackWindowMax ||
+    fallbackContextSlice?.explicitWindowMax ||
     resolveContextWindowMax(resolvedModel);
 
   let inputTokens = 0;
@@ -686,6 +829,7 @@ export function extractTurnUsage(resultObj = null, steps = [], modelName = "", o
   let thinkingTokens = 0;
   let totalTokens = 0;
   let contextTokens = 0;
+  let contextUsageReliable = false;
 
   if (resultSlice?.hasAnyToken) {
     inputTokens = resultSlice.inputTokens || stepInput;
@@ -696,21 +840,58 @@ export function extractTurnUsage(resultObj = null, steps = [], modelName = "", o
       resultSlice.explicitTotal > 0
         ? resultSlice.explicitTotal
         : Math.max(resultSlice.totalTokens, stepTotal);
-    contextTokens =
-      stepsWithTokens > 1 && lastStepContextTokens > 0
-        ? lastStepContextTokens
-        : Math.max(lastStepContextTokens, resultSlice.contextTokens);
   } else if (stepsWithTokens > 0) {
     inputTokens = stepInput;
     outputTokens = stepOutput;
     cachedTokens = stepCached;
     thinkingTokens = stepThinking;
     totalTokens = stepTotal;
-    contextTokens = lastStepContextTokens > 0 ? lastStepContextTokens : stepTotal;
+  }
+
+  const explicitCumulative = Boolean(
+    options && typeof options === "object" && options.resultIsCumulative === true,
+  );
+  const resultMultiTurnHint = Boolean(
+    resultObj &&
+      typeof resultObj === "object" &&
+      (toNonNegInt(resultObj.num_turns ?? resultObj.numTurns) > 1 ||
+        toNonNegInt(resultObj.num_steps ?? resultObj.numSteps) > 1 ||
+        toNonNegInt(resultObj.turns) > 1 ||
+        toNonNegInt(resultObj.steps) > 1),
+  );
+  const resultExceedsWindow = Boolean(
+    resultSlice?.hasContextMetrics &&
+      contextWindowMax > 0 &&
+      (resultSlice.promptInput > contextWindowMax * 1.05 ||
+        resultSlice.contextTokens > contextWindowMax * 1.15),
+  );
+  const resultLooksCumulative = explicitCumulative || resultMultiTurnHint || resultExceedsWindow;
+
+  if (lastStepContextTokens > 0) {
+    // Always prefer the real single-step context metric (even when stepsWithTokens === 1),
+    // never let a cumulative session/turn result overwrite it via Math.max.
+    contextTokens = lastStepContextTokens;
+    contextUsageReliable = true;
+  } else if (fallbackContextSlice?.hasContextMetrics && fallbackContextSlice.contextTokens > 0) {
+    // Stale pre-turn single-step transcript snapshot: keep watermark bounded without claiming fresh reliability
+    contextTokens = fallbackContextSlice.contextTokens;
+    contextUsageReliable = false;
+  } else if (resultSlice?.hasContextMetrics && resultSlice.contextTokens > 0) {
+    if (resultLooksCumulative) {
+      // Do not pass a cumulative multi-step/session aggregate off as single-step context occupancy
+      contextTokens = 0;
+      contextUsageReliable = false;
+    } else {
+      contextTokens = resultSlice.contextTokens;
+      contextUsageReliable = true;
+    }
+  } else {
+    contextTokens = 0;
+    contextUsageReliable = false;
   }
 
   const durationMs = resultSlice?.durationMs || stepDurationMs || 0;
-  const rawPct = contextWindowMax > 0 ? (contextTokens / contextWindowMax) * 100 : 0;
+  const rawPct = contextWindowMax > 0 && contextTokens > 0 ? (contextTokens / contextWindowMax) * 100 : 0;
   const contextUsagePct = Math.min(100, Math.max(0, Math.round(rawPct * 10) / 10));
 
   return {
@@ -723,6 +904,7 @@ export function extractTurnUsage(resultObj = null, steps = [], modelName = "", o
     contextWindowMax,
     contextUsagePct,
     durationMs,
+    contextUsageReliable,
     ...(resolvedModel ? { model: resolvedModel } : {}),
   };
 }
@@ -998,11 +1180,33 @@ function parseUsageLine(line, outMap) {
     step_index: idx,
     model: obj.model || "",
     input_tokens: obj.input_tokens ?? obj.usage?.input_tokens ?? 0,
-    cache_read_tokens: obj.cache_read_tokens ?? obj.usage?.cache_read_tokens ?? 0,
-    cache_creation_tokens: obj.cache_creation_tokens ?? obj.usage?.cache_creation_tokens ?? 0,
-    cached_tokens: obj.cached_tokens ?? obj.usage?.cached_tokens ?? 0,
+    cache_read_tokens:
+      obj.cache_read_tokens ??
+      obj.cache_read_input_tokens ??
+      obj.usage?.cache_read_tokens ??
+      obj.usage?.cache_read_input_tokens ??
+      0,
+    cache_creation_tokens:
+      obj.cache_creation_tokens ??
+      obj.cache_creation_input_tokens ??
+      obj.usage?.cache_creation_tokens ??
+      obj.usage?.cache_creation_input_tokens ??
+      0,
+    cached_tokens:
+      obj.cached_tokens ??
+      obj.cached_input_tokens ??
+      obj.usage?.cached_tokens ??
+      obj.usage?.cached_input_tokens ??
+      0,
     output_tokens: obj.output_tokens ?? obj.usage?.output_tokens ?? 0,
-    thinking_tokens: obj.thinking_tokens ?? obj.usage?.thinking_tokens ?? 0,
+    thinking_tokens:
+      obj.thinking_tokens ??
+      obj.reasoning_tokens ??
+      obj.reasoning_output_tokens ??
+      obj.usage?.thinking_tokens ??
+      obj.usage?.reasoning_tokens ??
+      obj.usage?.reasoning_output_tokens ??
+      0,
     total_tokens: obj.total_tokens ?? obj.usage?.total_tokens ?? 0,
     duration_seconds: obj.duration_seconds ?? 0,
     duration_ms: obj.duration_ms ?? 0,
@@ -1140,6 +1344,28 @@ export function readTranscriptUsageByStep(
     if (idx >= minStepIndex) filtered.set(idx, rec);
   }
   return filtered;
+}
+
+export function readTranscriptLatestUsage(
+  conversationId,
+  { brainDirs = DEFAULT_BRAIN_DIRS, readerState = null } = {},
+) {
+  const map = readTranscriptUsageByStep(conversationId, {
+    minStepIndex: 0,
+    brainDirs,
+    readerState,
+  });
+  let latest = null;
+  let maxIdx = -1;
+  for (const [idx, rec] of map) {
+    const slice = extractRawUsageSlice(rec);
+    if (!slice || !slice.hasContextMetrics || slice.contextTokens <= 0) continue;
+    if (idx >= maxIdx) {
+      maxIdx = idx;
+      latest = rec;
+    }
+  }
+  return latest;
 }
 
 function parseLastTranscriptRowFromText(raw) {
@@ -1453,6 +1679,9 @@ export class AgyStreamSession {
     this.agyBin = agyBin;
     this.permissionMode = String(permissionMode || "").trim();
     this.args = this.permissionMode ? buildAgyPermissionArgs(this.permissionMode, args) : args;
+    this._isResumed =
+      Array.isArray(this.args) &&
+      this.args.some((a) => a === "--resume" || String(a || "").startsWith("--resume="));
     this.model = String(model || "").trim() || extractModelFromArgs(this.args);
     this.brainDirs = Array.isArray(brainDirs) && brainDirs.length > 0 ? brainDirs : DEFAULT_BRAIN_DIRS;
     this.cwd = cwd;
@@ -1682,7 +1911,7 @@ export class AgyStreamSession {
             }
             const hasPlanSteps = Array.isArray(pending.planSteps) && pending.planSteps.length > 0;
             const liveUsage = this._computePendingUsage(pending, null);
-            const hasUsage = Boolean(liveUsage && liveUsage.totalTokens > 0);
+            const hasUsage = hasEffectiveUsageTokens(liveUsage);
             if (summary || pending.workLog.length > 0 || hasPlanSteps || hasUsage) {
               try {
                 pending.onProgress({
@@ -1694,7 +1923,7 @@ export class AgyStreamSession {
                   conversationId: this.conversationId || "",
                   workLog: pending.workLog.map((w) => ({ ...w })),
                   planSteps: hasPlanSteps ? pending.planSteps.map((s) => ({ ...s })) : null,
-                  usage: liveUsage,
+                  usage: hasUsage ? liveUsage : null,
                 });
               } catch {
                 // Ignore progress listener error
@@ -1876,6 +2105,18 @@ export class AgyStreamSession {
       }
     }
 
+    let preTurnMaxStepIndex = -1;
+    if (this.conversationId) {
+      const existingTranscriptSteps = readTranscriptUsageByStep(this.conversationId, {
+        minStepIndex: 0,
+        brainDirs: this.brainDirs,
+        readerState: this._transcriptUsageReader,
+      });
+      for (const idx of existingTranscriptSteps.keys()) {
+        if (idx > preTurnMaxStepIndex) preTurnMaxStepIndex = idx;
+      }
+    }
+
     return new Promise((resolve, reject) => {
       const pending = {
         resolve,
@@ -1890,8 +2131,10 @@ export class AgyStreamSession {
         planSteps: null,
         askUserQuestions: [],
         stepUsageMap: new Map(),
+        fallbackContextStep: null,
         startedAt: Date.now(),
         minStepIndex: null,
+        preTurnMaxStepIndex,
       };
 
       if (timeoutMs > 0) {
@@ -2086,15 +2329,36 @@ export class AgyStreamSession {
     const slice = extractRawUsageSlice(stepObj);
     if (!slice || (!slice.hasAnyToken && !slice.durationMs && !slice.model)) return;
     const key = Number.isFinite(stepIdx) && stepIdx >= 0 ? stepIdx : `anon_${pending.stepUsageMap.size}`;
-    pending.stepUsageMap.set(key, {
-      ...stepObj,
-      step_index: Number.isFinite(stepIdx) ? stepIdx : stepObj.step_index,
-    });
+    const existing = pending.stepUsageMap.get(key);
+    const normalizedStepIdx = Number.isFinite(stepIdx) ? stepIdx : stepObj.step_index;
+    const merged = existing
+      ? mergeStepUsageRecords(existing, stepObj, normalizedStepIdx)
+      : mergeStepUsageRecords(null, stepObj, normalizedStepIdx);
+    if (merged) {
+      pending.stepUsageMap.set(key, merged);
+      if (extractRawUsageSlice(merged)?.hasContextMetrics) {
+        pending.fallbackContextStep = null;
+      }
+    }
+  }
+
+  _hasCurrentTurnContextStep(pending) {
+    if (!pending?.stepUsageMap) return false;
+    for (const rec of pending.stepUsageMap.values()) {
+      const s = extractRawUsageSlice(rec);
+      if (s && s.hasContextMetrics && s.contextTokens > 0) return true;
+    }
+    return false;
   }
 
   _mergeTranscriptUsage(pending) {
     if (!this.conversationId || !pending) return;
-    const minIdx = pending.minStepIndex ?? 0;
+    const minIdx =
+      pending.minStepIndex !== null
+        ? pending.minStepIndex
+        : pending.preTurnMaxStepIndex >= 0
+          ? pending.preTurnMaxStepIndex + 1
+          : 0;
     const map = readTranscriptUsageByStep(this.conversationId, {
       minStepIndex: minIdx,
       brainDirs: this.brainDirs,
@@ -2103,26 +2367,63 @@ export class AgyStreamSession {
     for (const [idx, rec] of map) {
       if (rec.model && !this.model) this.model = String(rec.model).trim();
       const existing = pending.stepUsageMap.get(idx);
-      if (!existing) {
-        pending.stepUsageMap.set(idx, rec);
-      } else {
-        // Merge transcript fields into stream step record without losing thinking_tokens or duration
-        pending.stepUsageMap.set(idx, {
-          ...rec,
-          ...existing,
-          input_tokens: existing.usage?.input_tokens ?? existing.input_tokens ?? rec.input_tokens,
-          cache_read_tokens: existing.usage?.cache_read_tokens ?? existing.cache_read_tokens ?? rec.cache_read_tokens,
-          output_tokens: existing.usage?.output_tokens ?? existing.output_tokens ?? rec.output_tokens,
-          thinking_tokens: existing.usage?.thinking_tokens ?? existing.thinking_tokens ?? rec.thinking_tokens,
-          model: existing.model || rec.model || "",
-        });
+      const merged = mergeStepUsageRecords(existing, rec, idx);
+      if (merged) {
+        pending.stepUsageMap.set(idx, merged);
       }
+    }
+
+    if (this._hasCurrentTurnContextStep(pending)) {
+      pending.fallbackContextStep = null;
+      return;
+    }
+
+    // Fallback when minStepIndex was missing/shifted or no current-turn PLANNER_RESPONSE matched:
+    // inspect the latest PLANNER_RESPONSE across the conversation transcript.
+    const latest = readTranscriptLatestUsage(this.conversationId, {
+      brainDirs: this.brainDirs,
+      readerState: this._transcriptUsageReader,
+    });
+    if (!latest) return;
+    if (latest.model && !this.model) this.model = String(latest.model).trim();
+    const latestIdx = Number(latest.step_index ?? -1);
+    const isFreshForTurn =
+      pending.preTurnMaxStepIndex < 0 ||
+      latestIdx > pending.preTurnMaxStepIndex ||
+      (pending.minStepIndex !== null && latestIdx >= pending.minStepIndex);
+    if (isFreshForTurn && latestIdx >= 0) {
+      const existing = pending.stepUsageMap.get(latestIdx);
+      const merged = mergeStepUsageRecords(existing, latest, latestIdx);
+      if (merged) {
+        pending.stepUsageMap.set(latestIdx, merged);
+        pending.fallbackContextStep = null;
+      }
+    } else {
+      // Latest transcript row predates this turn (e.g. transcript not yet flushed or non-planner turn):
+      // keep it as a bounded fallback context snapshot without marking it reliable for auto-compact.
+      pending.fallbackContextStep = latest;
     }
   }
 
   _computePendingUsage(pending, resultObj = null) {
-    const steps = pending?.stepUsageMap ? [...pending.stepUsageMap.values()] : [];
-    const usage = extractTurnUsage(resultObj, steps, this.model);
+    const steps = pending?.stepUsageMap
+      ? [...pending.stepUsageMap.values()].sort((a, b) => {
+          const ai = Number(a?.step_index);
+          const bi = Number(b?.step_index);
+          const aFinite = Number.isFinite(ai);
+          const bFinite = Number.isFinite(bi);
+          if (aFinite && bFinite) return ai - bi;
+          if (aFinite) return -1;
+          if (bFinite) return 1;
+          return 0;
+        })
+      : [];
+    const hasToolCalls = Boolean(pending?.workLog?.some((w) => w && w.kind === "tool"));
+    const resultIsCumulative = Boolean(resultObj && (this.turnCount > 0 || this._isResumed || hasToolCalls));
+    const usage = extractTurnUsage(resultObj, steps, this.model, {
+      resultIsCumulative,
+      fallbackContextStep: resultObj ? pending?.fallbackContextStep || null : null,
+    });
     if (!usage.durationMs && pending?.startedAt) {
       usage.durationMs = Math.max(0, Date.now() - pending.startedAt);
     }

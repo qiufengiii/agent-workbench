@@ -124,7 +124,12 @@
     "autoResumeOnStartup": true,
     "recoveryStartupDelayMs": 1500,
     "maxAutoResumeAttempts": 2,
-    "recoveryMaxAgeMs": 86400000
+    "recoveryMaxAgeMs": 86400000,
+    "autoCompact": {
+      "enabled": true,
+      "thresholdPct": 85,
+      "cooldownMs": 60000
+    }
   },
   "preview": {
     "domainSuffix": "localhost",

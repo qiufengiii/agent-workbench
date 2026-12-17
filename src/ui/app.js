@@ -8740,7 +8740,7 @@ function updateLiveAreaForSlot(slotName, container, view, { skipAutoScroll = fal
     ...(chat.members || []).map((m) => {
       const p = m.runtime?.progress;
       const v = m.runtime?.verification;
-      return `${m.id}:${m.status || ""}:${m.runtime?.busy ? 1 : 0}:${p?.source || ""}:${p?.percent ?? ""}:${p?.status || ""}:${p?.currentStepIndex || 0}:${p?.currentDetail || ""}:${v?.status || ""}:${v?.attempts || 0}:${v?.checkedAt || 0}`;
+      return `${m.id}:${m.status || ""}:${m.runtime?.busy ? 1 : 0}:${m.runtime?.compacting ? 1 : 0}:${m.runtime?.compactingMode || ""}:${p?.source || ""}:${p?.percent ?? ""}:${p?.status || ""}:${p?.currentStepIndex || 0}:${p?.currentDetail || ""}:${v?.status || ""}:${v?.attempts || 0}:${v?.checkedAt || 0}`;
     }),
   ].join("||");
   if (typeof syncFailedMessageRetryButtons === "function") {
@@ -14540,31 +14540,80 @@ function resolveChatPermissionMode(chat) {
   return "safe_auto";
 }
 
+function resolveChatCompactingState(chat) {
+  const cid = String(chat?.id || "").trim();
+  const localManual = Boolean(cid && state.compactingChats?.has?.(cid));
+  const members = Array.isArray(chat?.members) ? chat.members : [];
+  const compactingMember =
+    members.find((m) => m?.runtime?.compacting && m?.runtime?.compactingMode === "auto") ||
+    members.find((m) => m?.runtime?.compacting) ||
+    null;
+  const backendCompacting = Boolean(chat?.compacting || chat?.usage?.compacting || compactingMember);
+  const rawMode = String(
+    compactingMember?.runtime?.compactingMode ||
+      chat?.compactingMode ||
+      chat?.usage?.compactingMode ||
+      "",
+  )
+    .trim()
+    .toLowerCase();
+  const compacting = localManual || backendCompacting;
+  const mode = compacting ? (rawMode === "auto" ? "auto" : "manual") : "";
+  return {
+    compacting,
+    mode,
+    memberId: String(compactingMember?.id || chat?.usage?.compactingMemberId || ""),
+    memberLabel: String(compactingMember?.label || chat?.usage?.compactingMemberLabel || ""),
+  };
+}
+
 function extractChatUsageSnapshot(chat) {
   if (!chat || typeof chat !== "object") return null;
-  if (chat.usage && typeof chat.usage === "object" && Number(chat.usage.totalTokens || chat.usage.inputTokens || 0) > 0) {
+  if (
+    chat.usage &&
+    typeof chat.usage === "object" &&
+    Number(chat.usage.totalTokens || chat.usage.inputTokens || chat.usage.contextTokens || 0) > 0
+  ) {
     return chat.usage;
   }
   const members = Array.isArray(chat.members) ? chat.members : [];
-  let best = null;
+  const isReliableUsage = (u) => {
+    if (!u || typeof u !== "object") return false;
+    if (u.contextUsageReliable === false) return false;
+    const ctx = Number(u.contextTokens || 0);
+    const max = Number(u.contextWindowMax || 0);
+    if (max > 0 && ctx > max * 1.5) return false;
+    return true;
+  };
+  let bestReliable = null;
+  let bestFallback = null;
   for (const m of members) {
-    const u = m?.runtime?.usage || m?.usage;
-    if (u && typeof u === "object" && Number(u.totalTokens || u.inputTokens || 0) > 0) {
-      if (!best || Number(u.contextUsagePct || 0) >= Number(best.contextUsagePct || 0)) {
-        best = u;
+    const u = m?.runtime?.usage || m?.lastUsage || m?.usage;
+    if (u && typeof u === "object" && Number(u.totalTokens || u.inputTokens || u.contextTokens || 0) > 0) {
+      if (isReliableUsage(u)) {
+        if (!bestReliable || Number(u.contextUsagePct || 0) >= Number(bestReliable.contextUsagePct || 0)) {
+          bestReliable = u;
+        }
+      } else if (!bestFallback || Number(u.totalTokens || 0) >= Number(bestFallback.totalTokens || 0)) {
+        bestFallback = u;
       }
     }
   }
-  if (best) return best;
+  if (bestReliable || bestFallback) return bestReliable || bestFallback;
   const tl = Array.isArray(chat.timeline) ? chat.timeline : [];
   for (let i = tl.length - 1; i >= 0; i--) {
-    const u = tl[i]?.meta?.usage || tl[i]?.usage;
-    if (u && typeof u === "object" && Number(u.totalTokens || u.inputTokens || 0) > 0) {
+    const item = tl[i];
+    const evType = item?.meta?.eventType;
+    if (evType === "context_compacted" || evType === "member_context_reset") {
+      break;
+    }
+    const u = item?.meta?.usage || item?.usage;
+    if (u && typeof u === "object" && Number(u.totalTokens || u.inputTokens || u.contextTokens || 0) > 0) {
       return u;
     }
   }
   const modMember = members.find((m) => m.role === "moderator") || members[0];
-  const modelName = modMember?.effectiveModel || modMember?.model || state.config?.agent?.model || "";
+  const modelName = chat.usage?.model || modMember?.effectiveModel || modMember?.model || state.config?.agent?.model || "";
   const modelMeta = describeActiveModel(modelName, modMember?.effort || "", modMember?.provider || "agy");
   const isGemini = /gemini|orchestrator/i.test(modelName);
   const isGpt = /gpt|codex|^o[134]\b/i.test(modelName);
@@ -14575,7 +14624,10 @@ function extractChatUsageSnapshot(chat) {
     thinkingTokens: 0,
     totalTokens: 0,
     contextTokens: 0,
-    contextWindowMax: modelMeta?.contextWindowMax || (isGemini ? 1_000_000 : isGpt ? 272_000 : 200_000),
+    contextWindowMax:
+      Number(chat.usage?.contextWindowMax || 0) ||
+      modelMeta?.contextWindowMax ||
+      (isGemini ? 1_000_000 : isGpt ? 272_000 : 200_000),
     contextUsagePct: 0,
     durationMs: 0,
     model: modelName,
@@ -14606,15 +14658,21 @@ function syncContextMeterForContainer(container, chat) {
   const usage = extractChatUsageSnapshot(chat);
   if (!usage) {
     if (host.innerHTML) host.innerHTML = "";
+    if (host.dataset) host.dataset.ctxMeterSig = "";
     return;
   }
-  const compactLoading = state.compactingChats.has(chat.id);
-  const sig = `${usage.contextUsagePct}|${usage.totalTokens}|${usage.inputTokens}|${usage.outputTokens}|${usage.cachedTokens}|${usage.thinkingTokens}|${usage.contextWindowMax}|${compactLoading ? 1 : 0}`;
+  const compactState = resolveChatCompactingState(chat);
+  const compactLoading = compactState.compacting;
+  const compactMode = compactState.mode;
+  const reliableFlag = usage.contextUsageReliable === false ? 0 : 1;
+  const sig = `${chat.id}|${usage.contextUsagePct}|${usage.contextTokens}|${reliableFlag}|${usage.totalTokens}|${usage.inputTokens}|${usage.outputTokens}|${usage.cachedTokens}|${usage.thinkingTokens}|${usage.contextWindowMax}|${usage.model || ""}|${compactLoading ? 1 : 0}|${compactMode}`;
   if (host.dataset?.ctxMeterSig === sig && host.innerHTML) return;
   if (host.dataset) host.dataset.ctxMeterSig = sig;
   host.innerHTML = window.WorkbenchContextMeter.renderHtml(usage, {
     chatId: chat.id,
+    memberId: compactState.memberId,
     compactLoading,
+    compactMode,
     showCompactButton: "auto",
   });
   window.WorkbenchContextMeter.bindEvents(host, {
@@ -14651,9 +14709,15 @@ async function setChatPermissionMode(chatId, nextMode) {
 
 async function triggerChatCompact(chatId) {
   const cid = String(chatId || "").trim();
-  if (!cid || state.compactingChats.has(cid)) return;
-  state.compactingChats.add(cid);
   const localChat = state.chats.find((c) => c.id === cid);
+  const compactState = resolveChatCompactingState(localChat);
+  if (!cid || state.compactingChats.has(cid) || compactState.compacting) {
+    if (compactState.compacting && !state.compactingChats.has(cid)) {
+      showToast(compactState.mode === "auto" ? "当前正在自动压缩上下文，请稍候" : "当前正在压缩上下文，请稍候");
+    }
+    return;
+  }
+  state.compactingChats.add(cid);
   if (localChat) {
     syncContextMeterForContainer(document.getElementById("primaryPane"), localChat);
     if (state.splitView) syncContextMeterForContainer(document.getElementById("secondaryPane"), localChat);
@@ -14663,6 +14727,7 @@ async function triggerChatCompact(chatId) {
       method: "POST",
       body: "{}",
     });
+    state.compactingChats.delete(cid);
     if (res?.chat) upsertChatInState(res.chat);
     showToast(res?.summary || "已触发上下文压缩 (/compact)");
   } catch (err) {
@@ -20174,6 +20239,56 @@ function connectSse() {
         }
       }
       window.WorkbenchInboxPanel?.handleEvent?.({ type: "chat_updated", chatId: chat.id, chat });
+    } catch {}
+  });
+
+  es.addEventListener("context_compacting", (ev) => {
+    try {
+      const payload = JSON.parse(ev.data);
+      const cid = String(payload?.chatId || "").trim();
+      if (!cid) return;
+      const localChat = state.chats.find((c) => c.id === cid);
+      if (!localChat) return;
+      const nextMode = String(payload.mode || "manual").trim().toLowerCase() === "auto" ? "auto" : "manual";
+      localChat.compacting = true;
+      localChat.compactingMode = nextMode;
+      if (localChat.usage && typeof localChat.usage === "object") {
+        localChat.usage = { ...localChat.usage, compacting: true, compactingMode: nextMode };
+      }
+      if (state.activeView?.kind === "chat" && state.activeView.id === cid) {
+        syncContextMeterForContainer(document.getElementById("primaryPane"), localChat);
+      }
+      if (state.splitView && state.secondaryView?.kind === "chat" && state.secondaryView.id === cid) {
+        syncContextMeterForContainer(document.getElementById("secondaryPane"), localChat);
+      }
+    } catch {}
+  });
+
+  es.addEventListener("context_compacted", (ev) => {
+    try {
+      const payload = JSON.parse(ev.data);
+      const cid = String(payload?.chatId || payload?.chat?.id || "").trim();
+      if (!cid) return;
+      state.compactingChats.delete(cid);
+      if (payload?.chat && typeof payload.chat === "object") {
+        upsertChatInState(payload.chat, { defer: true });
+      }
+      const targetChat = payload?.chat || state.chats.find((c) => c.id === cid);
+      if (targetChat) {
+        if (!payload?.chat) {
+          targetChat.compacting = false;
+          targetChat.compactingMode = "";
+          if (targetChat.usage && typeof targetChat.usage === "object") {
+            targetChat.usage = { ...targetChat.usage, compacting: false, compactingMode: "" };
+          }
+        }
+        if (state.activeView?.kind === "chat" && state.activeView.id === cid) {
+          syncContextMeterForContainer(document.getElementById("primaryPane"), targetChat);
+        }
+        if (state.splitView && state.secondaryView?.kind === "chat" && state.secondaryView.id === cid) {
+          syncContextMeterForContainer(document.getElementById("secondaryPane"), targetChat);
+        }
+      }
     } catch {}
   });
 
