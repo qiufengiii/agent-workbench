@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import http from "node:http";
 import https from "node:https";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -55,8 +56,13 @@ import { ExtensionsManager } from "./extensions-manager.mjs";
 import { exportChatToMarkdown, exportChatToHtml } from "./chat-exporter.mjs";
 import { PermissionGuard, PERMISSION_MODES, normalizePermissionMode } from "./permission-guard.mjs";
 import { CheckpointManager } from "./checkpoint-manager.mjs";
+import { SseDeltaBus } from "./transport/sse-delta-bus.mjs";
+import { AsyncCheckpointScheduler } from "./transport/async-checkpoint.mjs";
+import { PerfMetricsCollector } from "./transport/perf-metrics.mjs";
+import { SessionPoolManager } from "./runtime/session-pool-manager.mjs";
 import {
   applyPluginModelPresets,
+  createProviderSessionFactories,
   defaultProviderRegistry,
   detectAvailableProviders,
   expandHomePath,
@@ -276,7 +282,7 @@ const brotliDecompressAsync = promisify(zlib.brotliDecompress);
 
 const COMPRESS_MIN_BYTES = 1024;
 const STATIC_COMPRESS_MIN_BYTES = 512;
-const STATIC_CACHE_MAX_ENTRIES = 64;
+const STATIC_CACHE_MAX_ENTRIES = 96;
 const PROXY_SCRIPT_CACHE_MAX = 32;
 const SSE_MAX_BACKPRESSURE_BYTES = 2 * 1024 * 1024;
 const COMPRESSIBLE_MIME_RE = /^(?:text\/|application\/(?:javascript|json|manifest\+json|xml)|image\/svg\+xml)/i;
@@ -2472,6 +2478,28 @@ export function createAdminServer(options = {}) {
       logger,
     });
 
+  const hasCustomChatSessionFactory = Boolean(
+    options.chatSessionFactory || options.orchestratorSessionFactory,
+  );
+  const sessionPoolCfg = rawConfig.sessionPool || rawConfig.collab?.sessionPool || {};
+  const sessionPoolManager =
+    options.sessionPoolManager !== undefined
+      ? options.sessionPoolManager
+      : !hasCustomChatSessionFactory && sessionPoolCfg.enabled !== false
+        ? new SessionPoolManager({
+            maxWarmSessions: sessionPoolCfg.maxWarmSessions ?? 8,
+            maxStandbyPerProfile: sessionPoolCfg.maxStandbyPerProfile ?? 2,
+            maxTotalProcesses: sessionPoolCfg.maxTotalProcesses ?? 12,
+            warmIdleTtlMs: sessionPoolCfg.warmIdleTtlMs ?? 15 * 60 * 1000,
+            standbyIdleTtlMs: sessionPoolCfg.standbyIdleTtlMs ?? 10 * 60 * 1000,
+            sweepIntervalMs: sessionPoolCfg.sweepIntervalMs ?? 30 * 1000,
+            factories: createProviderSessionFactories({
+              getRawConfig: () => rawConfig,
+              logger,
+            }),
+          })
+        : null;
+
   const bridge =
     options.bridge ||
     new AgentBridge(normalizeBridgeConfig(rawConfig, rootDir, profile, pluginHost), {
@@ -2482,6 +2510,14 @@ export function createAdminServer(options = {}) {
       ...(options.channels ? { channels: options.channels } : {}),
       ...(options.client ? { client: options.client } : {}),
     });
+
+  const attachSessionPoolToBridge = () => {
+    if (options.bridge || !sessionPoolManager) return;
+    if (bridge?.agentRunner && typeof bridge.agentRunner.setSessionPoolManager === "function") {
+      bridge.agentRunner.setSessionPoolManager(sessionPoolManager);
+    }
+  };
+  attachSessionPoolToBridge();
   const worktreeManager =
     options.worktreeManager ||
     new WorktreeManager({
@@ -2567,6 +2603,49 @@ export function createAdminServer(options = {}) {
       stateDir: stateDirPath,
     });
 
+  const sseDeltaBus =
+    options.sseDeltaBus ||
+    new SseDeltaBus({
+      coalesceWindowMs: rawConfig.sse?.coalesceWindowMs ?? 32,
+      maxBackpressureBytes: SSE_MAX_BACKPRESSURE_BYTES,
+      logger,
+    });
+
+  const broadcastChatUpdated = (chat, { legacyOnly = false } = {}) => {
+    if (!chat || typeof chat !== "object") return;
+    const chatId = String(chat.id || "").trim();
+    const busStats = sseDeltaBus.getStats();
+    if (busStats.clientCount === 0) {
+      if (sseClients.size > 0) {
+        broadcastSse("chat_updated", { chat });
+      }
+      return;
+    }
+    if (legacyOnly) {
+      if (busStats.legacyClientCount > 0) {
+        sseDeltaBus.emitLegacyFullChat(chat, { forceAll: false });
+      } else if (chatId) {
+        sseDeltaBus.setChatFullSizeEstimate(chatId, chat);
+      }
+      return;
+    }
+    sseDeltaBus.emitLegacyFullChat(chat, { forceAll: true });
+  };
+
+  const perfMetrics =
+    options.perfMetrics ||
+    new PerfMetricsCollector({
+      capacity: rawConfig.perf?.metricsCapacity ?? 200,
+    });
+
+  const asyncCheckpointScheduler =
+    options.asyncCheckpointScheduler ||
+    new AsyncCheckpointScheduler({
+      dirtyCacheTtlMs: rawConfig.checkpoint?.dirtyCacheTtlMs ?? 1000,
+      skipWhenClean: rawConfig.checkpoint?.skipWhenClean !== false,
+      logger,
+    });
+
   const terminalManager =
     options.terminalManager ||
     new TerminalManager({
@@ -2620,6 +2699,9 @@ export function createAdminServer(options = {}) {
       automationStore,
       permissionGuard,
       checkpointManager,
+      asyncCheckpointScheduler,
+      perfMetrics,
+      ...(sessionPoolManager ? { sessionPoolManager } : {}),
       pluginHost,
       sessionFactory: options.chatSessionFactory || options.orchestratorSessionFactory,
       logger,
@@ -2745,7 +2827,7 @@ export function createAdminServer(options = {}) {
               } else {
                 collabChats._persistState?.();
               }
-              broadcastSse("chat_updated", { chat: formatted });
+              broadcastChatUpdated(formatted);
             }
           }
           return;
@@ -2761,7 +2843,7 @@ export function createAdminServer(options = {}) {
               } else {
                 collabChats._persistState?.();
               }
-              broadcastSse("chat_updated", { chat: formatted });
+              broadcastChatUpdated(formatted);
             }
           }
         }
@@ -3403,6 +3485,7 @@ export function createAdminServer(options = {}) {
     }
 
     const status = await bridge.reloadConfig(normalizeBridgeConfig(rawConfig, rootDir, profile, pluginHost));
+    attachSessionPoolToBridge();
     bindChannelAdapterListeners();
     worktreeManager.applyConfig(rawConfig.mrReview || {});
     codeReviewGateway?.applyConfig?.(rawConfig.mrReview || {});
@@ -3863,13 +3946,57 @@ export function createAdminServer(options = {}) {
   });
 
   collabChats.onEvent((ev) => {
+    if (!ev || typeof ev !== "object") return;
+    if (ev.type === "turn_stream") {
+      sseDeltaBus.emitTurnStream(ev);
+      return;
+    }
+    if (ev.type === "member_progress") {
+      chatsRev++;
+      sseDeltaBus.emitMemberProgress(ev);
+      if (ev.busy !== undefined) {
+        scheduleStatusBroadcast();
+      }
+      return;
+    }
     chatsRev++;
+    if (ev.type === "message_appended") {
+      const flushMemberId =
+        ev.memberId || ev.message?.sender?.memberId || ev.message?.memberId || ev.message?.fromMemberId || "";
+      if (ev.chatId && flushMemberId) {
+        sseDeltaBus.flushTurnStream(ev.chatId, flushMemberId);
+      }
+      sseDeltaBus.emitMessageAppended(ev);
+      scheduleInboxBroadcast();
+      scheduleStatusBroadcast();
+      return;
+    }
+    if (ev.type === "message_updated") {
+      sseDeltaBus.emitMessageUpdated(ev);
+      return;
+    }
+    if (ev.type === "chat_meta_delta") {
+      sseDeltaBus.emitChatMetaDelta(ev);
+      scheduleStatusBroadcast();
+      return;
+    }
     if (ev.type === "chat_updated") {
-      broadcastSse("chat_updated", { chat: ev.chat });
+      const isLegacyOnly = Boolean(
+        ev.legacyOnly ||
+          ev.deltaCovered ||
+          ev.structural === false ||
+          ev.reason === "message_appended" ||
+          ev.reason === "message_updated" ||
+          ev.reason === "member_progress" ||
+          ev.reason === "chat_meta_delta",
+      );
+      broadcastChatUpdated(ev.chat, { legacyOnly: isLegacyOnly });
       scheduleInboxBroadcast();
     } else if (ev.type === "chat_removed") {
       terminalManager.closeChatTerminals?.(ev.chatId);
       permissionGuard.cancelChatApprovals?.(ev.chatId, "协作对话已删除");
+      asyncCheckpointScheduler.cancel(ev.chatId);
+      sseDeltaBus.clearChatState(ev.chatId);
       broadcastSse("chat_removed", { chatId: ev.chatId });
       scheduleInboxBroadcast();
     } else if (
@@ -4079,6 +4206,18 @@ export function createAdminServer(options = {}) {
     }
 
     if (method === "GET" && pathname === "/api/events") {
+      const deltaParam = String(urlObj.searchParams.get("delta") || "").trim().toLowerCase();
+      const supportsDelta = deltaParam === "1" || deltaParam === "true";
+      const rawClientId = String(urlObj.searchParams.get("clientId") || "").trim();
+      const clientId = rawClientId || `sse_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
+      const rawChats = String(urlObj.searchParams.get("chats") || "").trim();
+      const activeChatIds = rawChats
+        ? rawChats
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [];
+
       res.writeHead(200, {
         "Content-Type": "text/event-stream; charset=utf-8",
         "Cache-Control": "no-cache, no-transform",
@@ -4086,16 +4225,133 @@ export function createAdminServer(options = {}) {
         "X-Accel-Buffering": "no",
       });
       res._remoteSessionId = req._remoteAuth?.session?.id || null;
-      const initialJson = JSON.stringify(getCombinedStatus());
-      lastBroadcastStatusJson = initialJson;
-      res.write(`event: status\ndata: ${initialJson}\n\n`);
+      res._sseClientId = clientId;
+      res._supportsDelta = supportsDelta;
+
+      try {
+        if (supportsDelta) {
+          res.write(`event: sse_hello\ndata: ${JSON.stringify({ clientId, supportsDelta: true })}\n\n`);
+        }
+        const initialJson = JSON.stringify(getCombinedStatus());
+        lastBroadcastStatusJson = initialJson;
+        res.write(`event: status\ndata: ${initialJson}\n\n`);
+      } catch {
+        try {
+          res.destroy();
+        } catch {}
+        return;
+      }
+
       sseClients.add(res);
+      sseDeltaBus.registerClient(clientId, res, { activeChatIds, supportsDelta });
+
+      let cleaned = false;
       const cleanup = () => {
+        if (cleaned) return;
+        cleaned = true;
         sseClients.delete(res);
+        if (sseDeltaBus._clients?.get(clientId)?.res === res) {
+          sseDeltaBus.unregisterClient(clientId);
+        }
       };
       req.on("close", cleanup);
+      res.on("close", cleanup);
       res.on("error", cleanup);
       return;
+    }
+
+    if (method === "POST" && pathname === "/api/events/focus") {
+      const body = await readJsonBody(req);
+      const clientId = String(body?.clientId || "").trim();
+      if (!clientId) {
+        return sendJson(res, 400, { ok: false, error: "clientId is required" });
+      }
+      const rawIds = body?.activeChatIds !== undefined ? body.activeChatIds : body?.chatIds;
+      let normalizedChatIds = [];
+      let focusArg = [];
+      if (rawIds === null) {
+        focusArg = null;
+        normalizedChatIds = [];
+      } else if (rawIds === undefined) {
+        focusArg = [];
+        normalizedChatIds = [];
+      } else if (Array.isArray(rawIds)) {
+        normalizedChatIds = rawIds.map((s) => String(s || "").trim()).filter(Boolean);
+        focusArg = normalizedChatIds;
+      } else {
+        return sendJson(res, 400, { ok: false, error: "activeChatIds must be an array of strings" });
+      }
+      const updated = sseDeltaBus.setClientFocus(clientId, focusArg);
+      return sendJson(res, 200, {
+        ok: true,
+        clientId,
+        activeChatIds: normalizedChatIds,
+        updated,
+      });
+    }
+
+    if (method === "POST" && pathname === "/api/pool/prewarm") {
+      const body = await readJsonBody(req);
+      const spec = {
+        ...(body?.chatId ? { chatId: String(body.chatId).trim() } : {}),
+        ...(body?.workspaceId ? { workspaceId: String(body.workspaceId).trim() } : {}),
+        ...(body?.cwd ? { cwd: String(body.cwd).trim() } : {}),
+        ...(body?.provider ? { provider: String(body.provider).trim() } : {}),
+        ...(body?.model ? { model: String(body.model).trim() } : {}),
+        ...(body?.effort ? { effort: String(body.effort).trim() } : {}),
+        ...(body?.permissionMode ? { permissionMode: String(body.permissionMode).trim() } : {}),
+        ...(Number.isFinite(Number(body?.count)) && Number(body.count) > 0
+          ? { count: Math.min(8, Math.floor(Number(body.count))) }
+          : {}),
+      };
+      let scheduled = false;
+      if (typeof collabChats.hintWarmWorkspace === "function") {
+        try {
+          const hintRes = collabChats.hintWarmWorkspace(spec);
+          if (hintRes && typeof hintRes.then === "function") {
+            scheduled = true;
+            hintRes.catch((err) => {
+              logger.warn?.(`[admin] pool prewarm failed: ${err?.message || err}`);
+            });
+          } else if (hintRes && typeof hintRes === "object") {
+            scheduled = hintRes.scheduled !== undefined ? Boolean(hintRes.scheduled) : true;
+          } else {
+            scheduled = Boolean(hintRes);
+          }
+        } catch (err) {
+          logger.warn?.(`[admin] pool prewarm failed: ${err?.message || err}`);
+          scheduled = false;
+        }
+      }
+      return sendJson(res, 200, { ok: true, scheduled });
+    }
+
+    if (method === "GET" && pathname === "/api/perf/metrics") {
+      const rawWindowMs = urlObj.searchParams.get("windowMs");
+      const parsedWindowMs = rawWindowMs !== null && rawWindowMs !== "" ? Number(rawWindowMs) : undefined;
+      const summaryOpts =
+        Number.isFinite(parsedWindowMs) && parsedWindowMs > 0 ? { windowMs: parsedWindowMs } : {};
+      const turns =
+        (typeof collabChats.getPerfSummary === "function" ? collabChats.getPerfSummary(summaryOpts) : null) ||
+        perfMetrics.getSummary(summaryOpts);
+      const pool =
+        (typeof collabChats.getPoolStats === "function" ? collabChats.getPoolStats() : null) ||
+        sessionPoolManager?.getStats?.() ||
+        null;
+      const sse = sseDeltaBus.getStats();
+      const checkpoint =
+        (typeof collabChats.getCheckpointStats === "function" ? collabChats.getCheckpointStats() : null) ||
+        asyncCheckpointScheduler.getStats();
+      const contextDelta =
+        typeof collabChats.getContextDeltaStats === "function" ? collabChats.getContextDeltaStats() : null;
+      return sendJson(res, 200, {
+        ok: true,
+        turns,
+        pool,
+        sse,
+        checkpoint,
+        contextDelta,
+      });
     }
 
     if (method === "GET" && pathname === "/api/native-browser/events") {
@@ -5762,7 +6018,7 @@ export function createAdminServer(options = {}) {
         }
         chatsRev++;
         updatedChat = collabChats.getChat(chatId);
-        if (updatedChat) broadcastSse("chat_updated", { chat: updatedChat });
+        if (updatedChat) broadcastChatUpdated(updatedChat);
       }
       return sendJson(res, 200, {
         ok: true,
@@ -5832,6 +6088,7 @@ export function createAdminServer(options = {}) {
         }
         if (!targetMessageId && cp.messageId) targetMessageId = cp.messageId;
         if (scope === "code" || scope === "both") {
+          await asyncCheckpointScheduler.waitPending(chatId, "", 5000);
           codeResult = await checkpointManager.rewindCode(chatId, checkpointId);
         }
       }
@@ -5847,7 +6104,7 @@ export function createAdminServer(options = {}) {
           }
           chatsRev++;
           const formatted = collabChats.getChat(chatId);
-          if (formatted) broadcastSse("chat_updated", { chat: formatted });
+          if (formatted) broadcastChatUpdated(formatted);
         } else if (scope === "chat") {
           return sendJson(res, 404, { ok: false, error: `Message not found: ${targetMessageId}` });
         }
@@ -5900,7 +6157,7 @@ export function createAdminServer(options = {}) {
         chatsRev++;
       }
       const finalChat = collabChats.getChat(created.id) || created;
-      broadcastSse("chat_updated", { chat: finalChat });
+      broadcastChatUpdated(finalChat);
       return sendJson(res, 201, {
         ok: true,
         chat: finalChat,
@@ -6939,6 +7196,7 @@ export function createAdminServer(options = {}) {
       if (method === "GET") {
         const chat = collabChats.getChat(chatId);
         if (!chat) return sendJson(res, 404, { ok: false, error: `Chat not found: ${chatId}` });
+        sseDeltaBus.setChatFullSizeEstimate(chatId, chat);
         return sendJson(res, 200, { ok: true, chat });
       }
       if (method === "PATCH") {
@@ -7509,6 +7767,13 @@ export function createAdminServer(options = {}) {
     { name: "voice-input.js", attr: "src", re: /src="\/voice-input\.js(?:\?[^"]*)?"/ },
     { name: "file-mention-picker.js", attr: "src", re: /src="\/file-mention-picker\.js(?:\?[^"]*)?"/ },
     { name: "mermaid-lite.js", attr: "src", re: /src="\/mermaid-lite\.js(?:\?[^"]*)?"/ },
+    { name: "modules/stream-bubble.css", attr: "href", re: /href="\/modules\/stream-bubble\.css(?:\?[^"]*)?"/ },
+    { name: "modules/bootstrap.js", attr: "src", re: /src="\/modules\/bootstrap\.js(?:\?[^"]*)?"/ },
+    { name: "modules/sse-delta-client.js", attr: "src", re: /src="\/modules\/sse-delta-client\.js(?:\?[^"]*)?"/ },
+    { name: "modules/stream-bubble.js", attr: "src", re: /src="\/modules\/stream-bubble\.js(?:\?[^"]*)?"/ },
+    { name: "modules/timeline-virtualizer.js", attr: "src", re: /src="\/modules\/timeline-virtualizer\.js(?:\?[^"]*)?"/ },
+    { name: "modules/dom-patcher.js", attr: "src", re: /src="\/modules\/dom-patcher\.js(?:\?[^"]*)?"/ },
+    { name: "modules/perf-hud.js", attr: "src", re: /src="\/modules\/perf-hud\.js(?:\?[^"]*)?"/ },
   ];
 
   const sendCachedStaticAsset = async (req, res, asset, { cacheControl = "no-cache" } = {}) => {
@@ -8119,9 +8384,11 @@ export function createAdminServer(options = {}) {
     browserWatcher?.close?.();
     browserBridge.close();
     await collabChats.stop();
+    asyncCheckpointScheduler.dispose();
     collabChats?.chatStore?.flushSync?.();
     memoryStore?.flush?.();
     await resourceManager.stopAll();
+    sseDeltaBus.dispose();
     for (const res of sseClients) {
       try { res.end(); } catch {}
     }
@@ -8131,6 +8398,11 @@ export function createAdminServer(options = {}) {
     }
     nativeBrowserClients.clear();
     await bridge.stop({ stopAllChannels: true });
+    if (sessionPoolManager && typeof sessionPoolManager.shutdown === "function") {
+      try {
+        await sessionPoolManager.shutdown();
+      } catch {}
+    }
     await pluginHost.unloadAll?.();
     remoteAuth.flush();
     flushLogsSync();
@@ -8170,6 +8442,10 @@ export function createAdminServer(options = {}) {
     workspaceStore,
     permissionGuard,
     checkpointManager,
+    sseDeltaBus,
+    perfMetrics,
+    asyncCheckpointScheduler,
+    sessionPoolManager,
     terminalManager,
     terminalWsServer,
     automationStore,

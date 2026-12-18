@@ -6,6 +6,15 @@ const VALID_VERIFICATION_STATUSES = new Set(["idle", "checking", "passed", "retr
 
 const CRITICAL_ACTION_TYPES = new Set(["invite_role", "handoff", "allocate_roles"]);
 const DISPATCH_ACTION_TYPES = new Set(["invite_role", "handoff", "allocate_roles", "mr_control", "abort_member"]);
+const HANDOFF_OR_WAIT_ACTION_TYPES = new Set([
+  "allocate_roles",
+  "invite_role",
+  "handoff",
+  "ask_user_question",
+  "ask_user_questions",
+  "askuserquestion",
+  "browser_watch",
+]);
 
 const BLOCKED_OR_WAITING_RE =
   /等待(?:用户|主人|你|外部|确认|授权|登录|审批|拍板|回复|输入|提供|人工)|请(?:先)?(?:确认|授权|登录|提供|拍板|决定|审批|回复)|需要(?:你|主人|用户)(?:确认|授权|提供|拍板|登录|审批)|受阻|阻塞(?:于|原因|无法)|无法继续|暂无法|等待\s*SSO|SSO\s*登录|缺少(?:凭据|权限|信息)/i;
@@ -510,6 +519,29 @@ export function inspectTurnCompletion({
   };
 
   // Check B: Exact Checklist Closure (update_steps)
+  // If this turn explicitly hands off, dispatches downstream roles, asks the user a structured
+  // question, or registers a browser watch (without failing), remaining downstream steps are
+  // intentionally deferred rather than forgotten — never trigger false-positive retries.
+  const hasFailedHandoffOrWait = safeResults.some(
+    (r) =>
+      r &&
+      HANDOFF_OR_WAIT_ACTION_TYPES.has(String(r.type || "").trim().toLowerCase()) &&
+      r.ok === false &&
+      !isGuardrailPausedAction(r),
+  );
+  const hasSucceededHandoffOrWait = safeResults.some(
+    (r) =>
+      r &&
+      HANDOFF_OR_WAIT_ACTION_TYPES.has(String(r.type || "").trim().toLowerCase()) &&
+      (r.ok === true || isGuardrailPausedAction(r)),
+  );
+  const hasPendingHandoffOrWait =
+    safeResults.length === 0 &&
+    safeParseErrors.length === 0 &&
+    safeActions.some((a) => a && HANDOFF_OR_WAIT_ACTION_TYPES.has(String(a.type || "").trim().toLowerCase()));
+  const intentionallyHandedOffOrWaiting =
+    hasSucceededHandoffOrWait || (hasPendingHandoffOrWait && !hasFailedHandoffOrWait);
+
   if (!error && progress && progress.source === "steps" && Array.isArray(progress.steps) && progress.steps.length > 0) {
     for (const s of progress.steps) {
       if (!s) continue;
@@ -519,7 +551,7 @@ export function inspectTurnCompletion({
     }
     if (unfinishedSteps.length > 0) {
       const explicitlyWaitingOrBlocked = BLOCKED_OR_WAITING_RE.test(getProseClean());
-      if (!explicitlyWaitingOrBlocked) {
+      if (!explicitlyWaitingOrBlocked && !intentionallyHandedOffOrWaiting) {
         const preview =
           unfinishedSteps
             .slice(0, 3)
@@ -591,6 +623,8 @@ export function inspectTurnCompletion({
         : progress.totalSteps;
       if (doneCnt >= progress.totalSteps) {
         summary = `结果符合预期（${progress.totalSteps}/${progress.totalSteps} 步完成）`;
+      } else if (intentionallyHandedOffOrWaiting) {
+        summary = `已完成阶段交接/等待挂起（${doneCnt}/${progress.totalSteps} 步）`;
       } else {
         summary = `已完成阶段汇报（等待外部确认，${doneCnt}/${progress.totalSteps} 步）`;
       }

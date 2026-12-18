@@ -2,6 +2,7 @@ import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import { StringDecoder } from "node:string_decoder";
 import {
   AgyStreamSession,
@@ -11,6 +12,19 @@ import {
   hasEffectiveUsageTokens,
   resolveContextWindowMax,
 } from "./agy-pool.mjs";
+import {
+  StreamDeltaAccumulator,
+  extractClaudeStreamDelta,
+  extractCodexStreamDelta,
+} from "./runtime/stream-delta-parser.mjs";
+import {
+  ClaudeStreamSession,
+  isClaudePersistentIncompatibleError,
+} from "./runtime/claude-stream-session.mjs";
+import { CodexStreamSession } from "./runtime/codex-stream-session.mjs";
+import { SessionPoolManager, buildProfileKey } from "./runtime/session-pool-manager.mjs";
+
+export { ClaudeStreamSession, CodexStreamSession, SessionPoolManager, buildProfileKey };
 
 export const DEFAULT_PROVIDER_ID = "agy";
 
@@ -77,7 +91,7 @@ export const PROVIDER_PRESETS = Object.freeze({
       resume: true,
       effort: true,
       permissionModes: ["readonly", "safe_auto", "full_auto"],
-      warmPool: false,
+      warmPool: true,
     },
     models: [
       { id: "opus", label: "Claude Opus (Latest)", baseId: "claude-opus", effort: "", provider: "Anthropic", contextWindowMax: 200_000 },
@@ -98,7 +112,7 @@ export const PROVIDER_PRESETS = Object.freeze({
       resume: true,
       effort: true,
       permissionModes: ["readonly", "safe_auto", "full_auto"],
-      warmPool: false,
+      warmPool: true,
     },
     models: [
       { id: "gpt-5", label: "GPT-5", baseId: "gpt-5", baseLabel: "GPT-5", effort: "", defaultEffort: "medium", supportedEfforts: ["low", "medium", "high", "xhigh"], effortMode: "flag", provider: "OpenAI", cliProvider: "codex", contextWindowMax: 272_000, isDefault: true, description: "" },
@@ -146,6 +160,32 @@ export function resolveBinaryPath(bin, { env = process.env, extraDirs = COMMON_B
     if (isExecutableFile(candidate)) return candidate;
   }
   return "";
+}
+
+/**
+ * Resolve a provider CLI binary to its canonical executable path so that
+ * hintWarmWorkspace / prewarmBurst / SessionPoolManager / provider adapters
+ * always produce identical buildProfileKey(profile).bin values.
+ */
+export function resolveCanonicalProviderBin(providerId = DEFAULT_PROVIDER_ID, { bin = "", env = null } = {}) {
+  const cleanProvider = String(providerId || DEFAULT_PROVIDER_ID).trim().toLowerCase() || DEFAULT_PROVIDER_ID;
+  const preset = PROVIDER_PRESETS[cleanProvider];
+  const fallbackBinary = preset?.binary || cleanProvider;
+  const effectiveEnv =
+    env && typeof env === "object"
+      ? Object.prototype.hasOwnProperty.call(env, "PATH")
+        ? env
+        : { ...process.env, ...env }
+      : process.env;
+  const homeDir = effectiveEnv?.HOME || os.homedir();
+  const expanded = expandHomePath(String(bin || "").trim(), homeDir);
+  if (expanded) {
+    if (!expanded.includes(path.sep) && !(process.platform === "win32" && expanded.includes("/"))) {
+      return resolveBinaryPath(expanded, { env: effectiveEnv }) || expanded;
+    }
+    return path.resolve(expanded);
+  }
+  return resolveBinaryPath(fallbackBinary, { env: effectiveEnv }) || fallbackBinary;
 }
 
 function defaultExecFile(bin, args, opts = {}) {
@@ -941,8 +981,14 @@ export function buildClaudeCliArgs({
   permissionMode = "",
   resumeId = "",
   extraArgs = [],
+  includePartialMessages = false,
 } = {}) {
-  const args = ["-p", "--output-format", "stream-json", "--verbose"];
+  const args = ["-p", "--output-format", "stream-json"];
+  const extras = Array.isArray(extraArgs) ? extraArgs.map((a) => String(a)) : [];
+  if (includePartialMessages && !extras.includes("--include-partial-messages")) {
+    args.push("--include-partial-messages");
+  }
+  args.push("--verbose");
   const cleanResume = String(resumeId || "").trim();
   if (cleanResume) {
     args.push("--resume", cleanResume);
@@ -959,8 +1005,8 @@ export function buildClaudeCliArgs({
   if (claudePerm) {
     args.push("--permission-mode", claudePerm);
   }
-  if (Array.isArray(extraArgs) && extraArgs.length > 0) {
-    args.push(...extraArgs.map((a) => String(a)));
+  if (extras.length > 0) {
+    args.push(...extras);
   }
   return args;
 }
@@ -1034,7 +1080,14 @@ export function buildCodexCliArgs({
   return args;
 }
 
-function buildAgyCliArgs({ model = "", effort = "", permissionMode = "", resumeId = "", extraArgs = [] } = {}) {
+export function buildAgyCliArgs({
+  model = "",
+  effort = "",
+  permissionMode = "",
+  resumeId = "",
+  addDirs = [],
+  extraArgs = [],
+} = {}) {
   const args = [];
   const cleanModel = String(model || "").trim();
   if (cleanModel) args.push("--model", cleanModel);
@@ -1042,10 +1095,190 @@ function buildAgyCliArgs({ model = "", effort = "", permissionMode = "", resumeI
   if (cleanEffort) args.push("--effort", cleanEffort);
   const cleanResume = String(resumeId || "").trim();
   if (cleanResume) args.push("--resume", cleanResume);
-  if (Array.isArray(extraArgs) && extraArgs.length > 0) {
-    args.push(...extraArgs.map((a) => String(a)));
+  const extras = Array.isArray(extraArgs) ? extraArgs.map((a) => String(a)) : [];
+  if (Array.isArray(addDirs) && addDirs.length > 0) {
+    const seenDirs = new Set();
+    for (const rawDir of addDirs) {
+      const cleanDir = String(rawDir || "").trim();
+      if (!cleanDir || seenDirs.has(cleanDir)) continue;
+      seenDirs.add(cleanDir);
+      args.push("--add-dir", cleanDir);
+    }
+  }
+  if (extras.length > 0) {
+    args.push(...extras);
   }
   return permissionMode ? buildAgyPermissionArgs(permissionMode, args) : args;
+}
+
+function readProviderFactoryConfigOverrides(providerId, getRawConfig, logger = null) {
+  const empty = { bin: "", codexHome: "" };
+  if (typeof getRawConfig !== "function") return empty;
+  try {
+    const rawCfg = getRawConfig();
+    if (!rawCfg || typeof rawCfg !== "object") return empty;
+    const normalized = normalizeProvidersConfig(rawCfg.providers);
+    const rawItem = rawCfg.providers?.items?.[providerId];
+    const item = normalized.items?.[providerId] || {};
+    let bin = String(item.binPath || rawItem?.bin || "").trim();
+    if (!bin && providerId === DEFAULT_PROVIDER_ID) {
+      bin = String(rawCfg.agent?.agyBin || rawCfg.agyBin || "").trim();
+    }
+    const codexHome =
+      providerId === "codex"
+        ? String(item.codexHome || rawItem?.codexHome || "").trim()
+        : "";
+    return { bin, codexHome };
+  } catch (err) {
+    logger?.warn?.(`[provider-adapter] failed to read config for ${providerId}: ${err?.message || String(err)}`);
+    return empty;
+  }
+}
+
+function extractFactoryCallOptions(rawOpts = {}) {
+  const raw = rawOpts && typeof rawOpts === "object" ? rawOpts : {};
+  const nested = raw.profile && typeof raw.profile === "object" ? raw.profile : null;
+  const merged = nested ? { ...nested, ...raw } : raw;
+  return {
+    cwd: String(merged.cwd || process.cwd()).trim() || process.cwd(),
+    model: String(merged.model || "").trim(),
+    effort: String(merged.effort || "").trim(),
+    permissionMode: String(merged.permissionMode || "").trim(),
+    addDirs: Array.isArray(merged.addDirs) ? merged.addDirs.map((d) => String(d || "").trim()).filter(Boolean) : [],
+    bin: String(merged.bin || "").trim(),
+    env: merged.env && typeof merged.env === "object" ? merged.env : null,
+    extraArgs: Array.isArray(merged.extraArgs) ? merged.extraArgs.map((a) => String(a)) : [],
+    brainDirs: Array.isArray(merged.brainDirs) && merged.brainDirs.length > 0 ? merged.brainDirs : undefined,
+    codexHome: String(merged.codexHome || "").trim(),
+    skipGitRepoCheck: merged.skipGitRepoCheck !== undefined ? Boolean(merged.skipGitRepoCheck) : true,
+    contextWindowMax: toPositiveInt(merged.contextWindowMax),
+    transportMode: String(merged.transportMode || "auto").trim() || "auto",
+    resumeConversationId: String(merged.resumeConversationId || merged.resumeId || "").trim(),
+    onConversationId: typeof merged.onConversationId === "function" ? merged.onConversationId : null,
+    initTimeoutMs: Number.isFinite(Number(merged.initTimeoutMs)) && Number(merged.initTimeoutMs) > 0 ? Number(merged.initTimeoutMs) : undefined,
+    initReadyDelayMs: merged.initReadyDelayMs !== undefined ? merged.initReadyDelayMs : undefined,
+    waitForInit: merged.waitForInit !== undefined ? merged.waitForInit : undefined,
+  };
+}
+
+function mergeFactoryEnv(baseEnv, profileEnv, codexHome = "") {
+  const out = {};
+  if (baseEnv && typeof baseEnv === "object") {
+    for (const [k, v] of Object.entries(baseEnv)) {
+      if (v !== undefined) out[k] = v;
+    }
+  }
+  if (profileEnv && typeof profileEnv === "object") {
+    for (const [k, v] of Object.entries(profileEnv)) {
+      if (v !== undefined) out[k] = v;
+    }
+  }
+  const cleanCodexHome = String(codexHome || "").trim();
+  if (cleanCodexHome && !out.CODEX_HOME) {
+    const homeDir = out.HOME || process.env.HOME || os.homedir();
+    out.CODEX_HOME = expandHomePath(cleanCodexHome, homeDir);
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+/**
+ * Create unified persistent session factories for agy / claude / codex suitable for
+ * SessionPoolManager({ factories }) or sessionPoolManager.registerFactory(provider, fn).
+ *
+ * Compatible with both flat SessionPoolManager payloads ({ cwd, model, ..., resumeConversationId })
+ * and nested payloads ({ provider, profile: { cwd, model, ... }, resumeConversationId }).
+ */
+export function createProviderSessionFactories({
+  env = null,
+  getRawConfig = null,
+  logger = console,
+  spawnFn = undefined,
+} = {}) {
+  const effectiveSpawnFn = typeof spawnFn === "function" ? spawnFn : undefined;
+
+  return {
+    agy(rawOpts = {}) {
+      const opts = extractFactoryCallOptions(rawOpts);
+      const overrides = readProviderFactoryConfigOverrides("agy", getRawConfig, logger);
+      const mergedEnv = mergeFactoryEnv(env, opts.env, "");
+      const agyBin = resolveCanonicalProviderBin("agy", {
+        bin: opts.bin || overrides.bin,
+        env: mergedEnv || process.env,
+      });
+      const args = buildAgyCliArgs({
+        model: opts.model,
+        effort: opts.effort,
+        permissionMode: opts.permissionMode,
+        resumeId: opts.resumeConversationId,
+        addDirs: opts.addDirs,
+        extraArgs: opts.extraArgs,
+      });
+      return new AgyStreamSession({
+        agyBin,
+        args,
+        cwd: opts.cwd,
+        env: mergedEnv || undefined,
+        model: opts.model || "",
+        permissionMode: opts.permissionMode || "",
+        ...(opts.brainDirs ? { brainDirs: opts.brainDirs } : {}),
+        ...(opts.initTimeoutMs ? { initTimeoutMs: opts.initTimeoutMs } : {}),
+        ...(opts.onConversationId ? { onConversationId: opts.onConversationId } : {}),
+        ...(effectiveSpawnFn ? { spawnFn: effectiveSpawnFn } : {}),
+      });
+    },
+
+    claude(rawOpts = {}) {
+      const opts = extractFactoryCallOptions(rawOpts);
+      const overrides = readProviderFactoryConfigOverrides("claude", getRawConfig, logger);
+      const mergedEnv = mergeFactoryEnv(env, opts.env, "");
+      const claudeBin = resolveCanonicalProviderBin("claude", {
+        bin: opts.bin || overrides.bin,
+        env: mergedEnv || process.env,
+      });
+      return new ClaudeStreamSession({
+        bin: claudeBin,
+        cwd: opts.cwd,
+        env: mergedEnv,
+        model: opts.model,
+        effort: opts.effort,
+        permissionMode: opts.permissionMode,
+        resumeId: opts.resumeConversationId,
+        addDirs: opts.addDirs,
+        extraArgs: opts.extraArgs,
+        ...(opts.initTimeoutMs ? { initTimeoutMs: opts.initTimeoutMs } : {}),
+        ...(opts.initReadyDelayMs !== undefined ? { initReadyDelayMs: opts.initReadyDelayMs } : {}),
+        ...(opts.waitForInit !== undefined ? { waitForInit: opts.waitForInit } : {}),
+        ...(opts.onConversationId ? { onConversationId: opts.onConversationId } : {}),
+        ...(effectiveSpawnFn ? { spawnFn: effectiveSpawnFn } : {}),
+      });
+    },
+
+    codex(rawOpts = {}) {
+      const opts = extractFactoryCallOptions(rawOpts);
+      const overrides = readProviderFactoryConfigOverrides("codex", getRawConfig, logger);
+      const mergedEnv = mergeFactoryEnv(env, opts.env, opts.codexHome || overrides.codexHome);
+      const codexBin = resolveCanonicalProviderBin("codex", {
+        bin: opts.bin || overrides.bin,
+        env: mergedEnv || process.env,
+      });
+      return new CodexStreamSession({
+        bin: codexBin,
+        cwd: opts.cwd,
+        env: mergedEnv,
+        model: opts.model,
+        effort: opts.effort,
+        permissionMode: opts.permissionMode,
+        resumeId: opts.resumeConversationId,
+        skipGitRepoCheck: opts.skipGitRepoCheck,
+        contextWindowMax: opts.contextWindowMax,
+        extraArgs: opts.extraArgs,
+        transportMode: opts.transportMode,
+        ...(opts.initTimeoutMs ? { initTimeoutMs: opts.initTimeoutMs } : {}),
+        ...(opts.onConversationId ? { onConversationId: opts.onConversationId } : {}),
+        ...(effectiveSpawnFn ? { spawnFn: effectiveSpawnFn } : {}),
+      });
+    },
+  };
 }
 
 // ==================== Stream Parsers ====================
@@ -2066,6 +2299,15 @@ function runJsonlSubprocess({
 
 // ==================== Built-in Provider Adapters ====================
 
+function bindAbortSignalToSession(signal, session, providerId) {
+  if (!signal || !session) return () => {};
+  const onAbort = () => {
+    void session.abortTurn(signal?.reason || `${providerId} turn aborted by signal`);
+  };
+  signal.addEventListener("abort", onAbort, { once: true });
+  return () => signal.removeEventListener("abort", onAbort);
+}
+
 function createAgyAdapter() {
   const preset = PROVIDER_PRESETS.agy;
   return {
@@ -2078,11 +2320,13 @@ function createAgyAdapter() {
       effort = "",
       permissionMode = "",
       resumeId = "",
+      addDirs = [],
       onProgress = null,
       signal = null,
       timeoutMs = 120_000,
       idleTimeoutMs = 0,
       pool = null,
+      sessionPoolManager = null,
       bin = "",
       env = null,
       extraArgs = [],
@@ -2092,9 +2336,94 @@ function createAgyAdapter() {
         throw makeAbortError(signal.reason || "agy turn aborted before start");
       }
 
+      const defaultModel = this?.defaultModel || preset.defaultModel;
+      const agyBin = resolveCanonicalProviderBin("agy", { bin, env });
+      const hasSessionPool = Boolean(sessionPoolManager && typeof sessionPoolManager.acquire === "function");
+
+      // Prefer unified profile-keyed SessionPoolManager whenever injected (supports custom model/effort/bin warm reuse)
+      if (hasSessionPool) {
+        const profile = {
+          provider: "agy",
+          cwd,
+          model,
+          effort,
+          permissionMode,
+          addDirs,
+          bin: agyBin,
+          extraArgs,
+        };
+        const { session, hitType, acquireMs, profileKey } = await sessionPoolManager.acquire({
+          provider: "agy",
+          profile,
+          resumeConversationId: resumeId || "",
+          sessionFactory: ({ resumeConversationId }) =>
+            new AgyStreamSession({
+              agyBin,
+              args: buildAgyCliArgs({
+                model,
+                effort,
+                permissionMode,
+                resumeId: resumeConversationId,
+                addDirs,
+                extraArgs,
+              }),
+              cwd,
+              env: env || undefined,
+              model: model || "",
+              permissionMode: permissionMode || "",
+              ...(brainDirs ? { brainDirs } : {}),
+            }),
+        });
+
+        const unbindAbort = bindAbortSignalToSession(signal, session, "agy");
+        let released = false;
+        try {
+          const result = await session.sendTurn(prompt, timeoutMs, { onProgress, idleTimeoutMs });
+          const cid = String(result.conversation_id || session.conversationId || resumeId || "");
+          sessionPoolManager.release(session, {
+            conversationId: cid,
+            profileKey,
+            reusable: Boolean(cid && session.alive && !signal?.aborted),
+          });
+          released = true;
+
+          const usage =
+            result.usage ||
+            extractTurnUsage(result, [], session.model || model || defaultModel, {
+              resultIsCumulative: Boolean(resumeId),
+            });
+          return {
+            provider: "agy",
+            conversationId: cid,
+            response: String(result.response ?? result.text ?? ""),
+            workLog: Array.isArray(result.workLog) ? result.workLog : [],
+            planSteps: Array.isArray(result.planSteps) ? result.planSteps : [],
+            pendingAskUserQuestions: Array.isArray(result.pendingAskUserQuestions) ? result.pendingAskUserQuestions : [],
+            usage,
+            warmHit: hitType !== "cold",
+            hitType,
+            acquireMs,
+            rawResult: result,
+          };
+        } catch (err) {
+          if (!released) {
+            sessionPoolManager.release(session, {
+              conversationId: resumeId || session.conversationId || "",
+              profileKey,
+              reusable: false,
+            });
+            released = true;
+          }
+          throw err;
+        } finally {
+          unbindAbort();
+        }
+      }
+
       // Delegate to an existing AgySessionPool when provided and no custom model/effort/bin override prevents pool reuse
       const canUsePool = Boolean(pool && typeof pool.runMainTurn === "function" && !model && !effort && !bin && (!extraArgs || extraArgs.length === 0));
       if (canUsePool) {
+        const t0 = performance.now();
         const { result, warmHit } = await pool.runMainTurn({
           prompt,
           resumeConversationId: resumeId || undefined,
@@ -2103,7 +2432,8 @@ function createAgyAdapter() {
           onProgress,
           permissionMode,
         });
-        const defaultModel = this?.defaultModel || preset.defaultModel;
+        const acquireMs = Math.round((performance.now() - t0) * 1000) / 1000;
+        const hitType = warmHit ? (resumeId ? "warm" : "standby") : "cold";
         const usage =
           result.usage ||
           extractTurnUsage(result, [], model || defaultModel, { resultIsCumulative: Boolean(resumeId) });
@@ -2116,12 +2446,14 @@ function createAgyAdapter() {
           pendingAskUserQuestions: Array.isArray(result.pendingAskUserQuestions) ? result.pendingAskUserQuestions : [],
           usage,
           warmHit: Boolean(warmHit),
+          hitType,
+          acquireMs,
           rawResult: result,
         };
       }
 
-      const agyBin = expandHomePath(String(bin || "").trim(), env?.HOME) || resolveBinaryPath(preset.binary, { env }) || preset.binary;
-      const cliArgs = buildAgyCliArgs({ model, effort, permissionMode, resumeId, extraArgs });
+      const t0 = performance.now();
+      const cliArgs = buildAgyCliArgs({ model, effort, permissionMode, resumeId, addDirs, extraArgs });
       const session = new AgyStreamSession({
         agyBin,
         args: cliArgs,
@@ -2131,17 +2463,12 @@ function createAgyAdapter() {
         permissionMode: permissionMode || "",
         ...(brainDirs ? { brainDirs } : {}),
       });
+      const acquireMs = Math.round((performance.now() - t0) * 1000) / 1000;
 
-      const onAbort = () => {
-        void session.abortTurn(signal?.reason || "agy turn aborted by signal");
-      };
-      if (signal) {
-        signal.addEventListener("abort", onAbort, { once: true });
-      }
+      const unbindAbort = bindAbortSignalToSession(signal, session, "agy");
 
       try {
         const result = await session.sendTurn(prompt, timeoutMs, { onProgress, idleTimeoutMs });
-        const defaultModel = this?.defaultModel || preset.defaultModel;
         const usage =
           result.usage ||
           extractTurnUsage(result, [], session.model || model || defaultModel, {
@@ -2156,10 +2483,12 @@ function createAgyAdapter() {
           pendingAskUserQuestions: Array.isArray(result.pendingAskUserQuestions) ? result.pendingAskUserQuestions : [],
           usage,
           warmHit: false,
+          hitType: "cold",
+          acquireMs,
           rawResult: result,
         };
       } finally {
-        if (signal) signal.removeEventListener("abort", onAbort);
+        unbindAbort();
         session.close({ immediate: false });
       }
     },
@@ -2178,6 +2507,7 @@ function createClaudeAdapter() {
       effort = "",
       permissionMode = "",
       resumeId = "",
+      addDirs = [],
       onProgress = null,
       signal = null,
       timeoutMs = 120_000,
@@ -2186,85 +2516,315 @@ function createClaudeAdapter() {
       env = null,
       extraArgs = [],
       spawnFn = spawn,
+      sessionPoolManager = null,
+      persistent = undefined,
+      includePartialMessages = true,
+      initReadyDelayMs = undefined,
+      waitForInit = undefined,
     } = {}) {
-      const claudeBin = expandHomePath(String(bin || "").trim(), env?.HOME) || resolveBinaryPath(preset.binary, { env }) || preset.binary;
-      const args = buildClaudeCliArgs({ model, effort, permissionMode, resumeId, extraArgs });
-      const defaultModel = this?.defaultModel || preset.defaultModel;
-      const state = createClaudeStreamState(model || defaultModel);
+      if (signal?.aborted) {
+        throw makeAbortError(signal.reason || "claude turn aborted before start");
+      }
 
-      const computeClaudeUsage = () => {
-        const resultIsCumulative = Boolean(
-          state.finalResultObj &&
-            (Number(state.finalResultObj.num_turns ?? state.finalResultObj.numTurns ?? 0) > 1 ||
-              state.toolByUseId.size > 0),
-        );
-        const usage = extractTurnUsage(state.finalResultObj, state.usageSteps, state.model || model || defaultModel, {
-          resultIsCumulative,
+      const claudeBin = resolveCanonicalProviderBin("claude", { bin, env });
+      const defaultModel = this?.defaultModel || preset.defaultModel;
+
+      const runOneShotClaude = ({ enablePartialMessages = includePartialMessages !== false, fallbackFromPersistent = false } = {}) => {
+        const args = buildClaudeCliArgs({
+          model,
+          effort,
+          permissionMode,
+          resumeId,
+          extraArgs,
+          includePartialMessages: Boolean(enablePartialMessages),
         });
-        if (!usage.durationMs) usage.durationMs = Math.max(0, Date.now() - state.startedAt);
-        return usage;
+        const state = createClaudeStreamState(model || defaultModel);
+        const deltaAcc = new StreamDeltaAccumulator();
+        let sawToolSinceLastText = false;
+
+        const computeClaudeUsage = () => {
+          const resultIsCumulative = Boolean(
+            state.finalResultObj &&
+              (Number(state.finalResultObj.num_turns ?? state.finalResultObj.numTurns ?? 0) > 1 ||
+                state.toolByUseId.size > 0),
+          );
+          const usage = extractTurnUsage(state.finalResultObj, state.usageSteps, state.model || model || defaultModel, {
+            resultIsCumulative,
+          });
+          if (!usage.durationMs) usage.durationMs = Math.max(0, Date.now() - state.startedAt);
+          return usage;
+        };
+
+        const emitEnrichedProgress = (baseFields) => {
+          if (typeof onProgress !== "function") return;
+          const payload = deltaAcc.nextProgressPayload(baseFields);
+          try {
+            onProgress(payload);
+          } catch {
+            // Ignore progress callback error
+          }
+        };
+
+        return runJsonlSubprocess({
+          providerId: "claude",
+          bin: claudeBin,
+          args,
+          prompt,
+          cwd,
+          env,
+          signal,
+          timeoutMs,
+          idleTimeoutMs,
+          spawnFn,
+          getTimeoutContext() {
+            const usage = computeClaudeUsage();
+            return {
+              workLog: state.workLog.map((w) => ({ ...w })).slice(-MAX_WORKLOG_ENTRIES),
+              planSteps: Array.isArray(state.planSteps) ? state.planSteps.map((s) => ({ ...s })) : [],
+              usage,
+              conversationId: state.conversationId || "",
+            };
+          },
+          onLine(obj) {
+            if (!obj || typeof obj !== "object") return;
+            const evType = String(obj.type || "").trim();
+
+            if (evType === "stream_event" || evType === "content_block_delta" || evType === "content_block_start") {
+              const extracted = extractClaudeStreamDelta(obj);
+              if (extracted.sessionId) state.conversationId = extracted.sessionId;
+              if (extracted.textDelta) {
+                if (sawToolSinceLastText) {
+                  deltaAcc.markBlockBoundary("\n\n");
+                  sawToolSinceLastText = false;
+                }
+                deltaAcc.appendTextDelta(extracted.textDelta);
+                const rawUsage = extractTurnUsage(null, state.usageSteps, state.model);
+                emitEnrichedProgress({
+                  summary: "正在生成回复...",
+                  stepType: "agent_response",
+                  state: "ACTIVE",
+                  toolName: "",
+                  stepIndex: state.stepSeq,
+                  conversationId: state.conversationId,
+                  workLog: state.workLog.map((w) => ({ ...w })),
+                  planSteps: state.planSteps ? state.planSteps.map((s) => ({ ...s })) : null,
+                  usage: hasEffectiveUsageTokens(rawUsage) ? rawUsage : null,
+                  isFinalText: false,
+                });
+              } else if (extracted.thinkingDelta) {
+                deltaAcc.appendThinkingDelta(extracted.thinkingDelta);
+                const rawUsage = extractTurnUsage(null, state.usageSteps, state.model);
+                emitEnrichedProgress({
+                  summary: "正在思考...",
+                  stepType: "thinking",
+                  state: "ACTIVE",
+                  toolName: "",
+                  stepIndex: state.stepSeq,
+                  conversationId: state.conversationId,
+                  workLog: state.workLog.map((w) => ({ ...w })),
+                  planSteps: state.planSteps ? state.planSteps.map((s) => ({ ...s })) : null,
+                  usage: hasEffectiveUsageTokens(rawUsage) ? rawUsage : null,
+                  isFinalText: false,
+                });
+              }
+              return;
+            }
+
+            const prog = parseClaudeStreamEvent(obj, state);
+            if (evType === "assistant") {
+              const extracted = extractClaudeStreamDelta(obj);
+              if (prog?.toolName) {
+                sawToolSinceLastText = true;
+              }
+              if (extracted.snapshotText) {
+                if (sawToolSinceLastText && !prog?.toolName) {
+                  deltaAcc.markBlockBoundary("\n\n");
+                  sawToolSinceLastText = false;
+                }
+                deltaAcc.setSnapshotText(extracted.snapshotText);
+              }
+              if (prog) {
+                emitEnrichedProgress({
+                  ...prog,
+                  isFinalText: Boolean(extracted.isFinalAssistant && !prog.toolName && deltaAcc.accumulatedText),
+                });
+              }
+              return;
+            }
+
+            if (prog) {
+              emitEnrichedProgress({ ...prog, isFinalText: false });
+            }
+          },
+          onClose({ code, stderr }) {
+            const finalWorkLog = state.workLog
+              .map((w) => ({ ...w, state: w.state === "running" ? "done" : w.state }))
+              .slice(-MAX_WORKLOG_ENTRIES);
+            const usage = computeClaudeUsage();
+
+            if (state.error || (code !== 0 && !state.finalResultObj)) {
+              const err = new Error(
+                state.error || `claude exited with code ${code}${stderr ? `: ${stderr}` : ""}`,
+              );
+              err.exitCode = code;
+              err.workLog = finalWorkLog;
+              err.usage = usage;
+              if (state.conversationId) err.conversationId = state.conversationId;
+              throw err;
+            }
+
+            const response = state.finalText || deltaAcc.accumulatedText.trim() || state.textChunks.join("\n").trim();
+            return {
+              provider: "claude",
+              conversationId: state.conversationId || String(resumeId || ""),
+              response,
+              workLog: finalWorkLog,
+              planSteps: Array.isArray(state.planSteps) ? state.planSteps : [],
+              pendingAskUserQuestions: [],
+              usage,
+              warmHit: false,
+              hitType: "cold",
+              acquireMs: 0,
+              ...(fallbackFromPersistent ? { fallbackFromPersistent: true } : {}),
+              rawResult: state.finalResultObj || {},
+            };
+          },
+        });
       };
 
-      return runJsonlSubprocess({
-        providerId: "claude",
-        bin: claudeBin,
-        args,
-        prompt,
-        cwd,
-        env,
-        signal,
-        timeoutMs,
-        idleTimeoutMs,
-        spawnFn,
-        getTimeoutContext() {
-          const usage = computeClaudeUsage();
-          return {
-            workLog: state.workLog.map((w) => ({ ...w })).slice(-MAX_WORKLOG_ENTRIES),
-            planSteps: Array.isArray(state.planSteps) ? state.planSteps.map((s) => ({ ...s })) : [],
-            usage,
-            conversationId: state.conversationId || "",
-          };
-        },
-        onLine(obj) {
-          const prog = parseClaudeStreamEvent(obj, state);
-          if (prog && typeof onProgress === "function") {
-            try {
-              onProgress(prog);
-            } catch {
-              // Ignore progress callback error
-            }
-          }
-        },
-        onClose({ code, stderr }) {
-          const finalWorkLog = state.workLog
-            .map((w) => ({ ...w, state: w.state === "running" ? "done" : w.state }))
-            .slice(-MAX_WORKLOG_ENTRIES);
-          const usage = computeClaudeUsage();
+      const hasPool = Boolean(sessionPoolManager && typeof sessionPoolManager.acquire === "function");
+      const usePersistent = persistent !== false && (hasPool || persistent === true);
 
-          if (state.error || (code !== 0 && !state.finalResultObj)) {
-            const err = new Error(
-              state.error || `claude exited with code ${code}${stderr ? `: ${stderr}` : ""}`,
-            );
-            err.exitCode = code;
-            err.workLog = finalWorkLog;
-            err.usage = usage;
-            if (state.conversationId) err.conversationId = state.conversationId;
-            throw err;
-          }
+      if (usePersistent) {
+        const profile = {
+          provider: "claude",
+          cwd,
+          model,
+          effort,
+          permissionMode,
+          addDirs,
+          bin: claudeBin,
+          extraArgs,
+        };
+        const createSession = ({ resumeConversationId }) =>
+          new ClaudeStreamSession({
+            bin: claudeBin,
+            cwd,
+            env,
+            model,
+            effort,
+            permissionMode,
+            resumeId: resumeConversationId,
+            addDirs,
+            extraArgs,
+            spawnFn,
+            ...(initReadyDelayMs !== undefined ? { initReadyDelayMs } : {}),
+            ...(waitForInit !== undefined ? { waitForInit } : {}),
+          });
 
-          const response = state.finalText || state.textChunks.join("\n").trim();
+        let session = null;
+        let hitType = "cold";
+        let acquireMs = 0;
+        let profileKey = "";
+
+        try {
+          if (hasPool) {
+            const acquired = await sessionPoolManager.acquire({
+              provider: "claude",
+              profile,
+              resumeConversationId: resumeId || "",
+              sessionFactory: createSession,
+            });
+            session = acquired.session;
+            hitType = acquired.hitType;
+            acquireMs = acquired.acquireMs;
+            profileKey = acquired.profileKey;
+          } else {
+            const t0 = performance.now();
+            session = createSession({ resumeConversationId: resumeId || "" });
+            acquireMs = Math.round((performance.now() - t0) * 1000) / 1000;
+          }
+        } catch (acqErr) {
+          const canFallback =
+            !signal?.aborted &&
+            (acqErr?.cliIncompatible ||
+              acqErr?.fallbackRequired ||
+              acqErr?.supportsPersistent === false ||
+              isClaudePersistentIncompatibleError(acqErr?.message || acqErr?.stderr || ""));
+          if (canFallback) {
+            const disablePartial = /--include-partial-messages/i.test(String(acqErr?.stderr || acqErr?.message || ""));
+            return runOneShotClaude({
+              enablePartialMessages: includePartialMessages !== false && !disablePartial,
+              fallbackFromPersistent: true,
+            });
+          }
+          throw acqErr;
+        }
+
+        const unbindAbort = bindAbortSignalToSession(signal, session, "claude");
+        let released = false;
+        try {
+          const result = await session.sendTurn(prompt, timeoutMs, { onProgress, idleTimeoutMs });
+          const cid = String(result.conversationId || result.conversation_id || session.conversationId || resumeId || "");
+          if (hasPool) {
+            sessionPoolManager.release(session, {
+              conversationId: cid,
+              profileKey,
+              reusable: Boolean(cid && session.alive && session.supportsPersistent !== false && !signal?.aborted),
+            });
+          } else {
+            session.close({ immediate: false });
+          }
+          released = true;
+
           return {
             provider: "claude",
-            conversationId: state.conversationId || String(resumeId || ""),
-            response,
-            workLog: finalWorkLog,
-            planSteps: Array.isArray(state.planSteps) ? state.planSteps : [],
-            pendingAskUserQuestions: [],
-            usage,
-            rawResult: state.finalResultObj || {},
+            conversationId: cid,
+            response: String(result.response ?? result.text ?? ""),
+            workLog: Array.isArray(result.workLog) ? result.workLog : [],
+            planSteps: Array.isArray(result.planSteps) ? result.planSteps : [],
+            pendingAskUserQuestions: Array.isArray(result.pendingAskUserQuestions) ? result.pendingAskUserQuestions : [],
+            usage: result.usage,
+            warmHit: hitType !== "cold",
+            hitType,
+            acquireMs,
+            rawResult: result,
           };
-        },
-      });
+        } catch (err) {
+          if (!released) {
+            if (hasPool) {
+              sessionPoolManager.release(session, {
+                conversationId: resumeId || session.conversationId || "",
+                profileKey,
+                reusable: false,
+              });
+            } else {
+              session.close({ immediate: true });
+            }
+            released = true;
+          }
+          const canFallback =
+            !signal?.aborted &&
+            !err?.aborted &&
+            !err?.timedOut &&
+            (err?.cliIncompatible ||
+              err?.fallbackRequired ||
+              err?.supportsPersistent === false ||
+              isClaudePersistentIncompatibleError(err?.message || err?.stderr || ""));
+          if (canFallback) {
+            const disablePartial = /--include-partial-messages/i.test(String(err?.stderr || err?.message || ""));
+            return runOneShotClaude({
+              enablePartialMessages: includePartialMessages !== false && !disablePartial,
+              fallbackFromPersistent: true,
+            });
+          }
+          throw err;
+        } finally {
+          unbindAbort();
+        }
+      }
+
+      return runOneShotClaude({ enablePartialMessages: includePartialMessages !== false });
     },
   };
 }
@@ -2282,6 +2842,7 @@ function createCodexAdapter() {
       effort = "",
       permissionMode = "",
       resumeId = "",
+      addDirs = [],
       onProgress = null,
       signal = null,
       timeoutMs = 120_000,
@@ -2292,17 +2853,15 @@ function createCodexAdapter() {
       contextWindowMax = 0,
       extraArgs = [],
       spawnFn = spawn,
+      sessionPoolManager = null,
+      persistent = undefined,
+      transportMode = "auto",
     } = {}) {
-      const codexBin = expandHomePath(String(bin || "").trim(), env?.HOME) || resolveBinaryPath(preset.binary, { env }) || preset.binary;
-      const args = buildCodexCliArgs({
-        cwd,
-        model,
-        effort,
-        permissionMode,
-        resumeId,
-        skipGitRepoCheck: Boolean(skipGitRepoCheck),
-        extraArgs,
-      });
+      if (signal?.aborted) {
+        throw makeAbortError(signal.reason || "codex turn aborted before start");
+      }
+
+      const codexBin = resolveCanonicalProviderBin("codex", { bin, env });
 
       let discovery = null;
       if (env?.CODEX_HOME) {
@@ -2331,8 +2890,123 @@ function createCodexAdapter() {
         (isConfiguredDefaultModel ? toPositiveInt(discovery?.configContextWindow ?? this?.configContextWindow) : 0) ||
         0;
 
-      const resolvedCodexHome = resolveCodexHome({ env: env ? { ...process.env, ...env } : process.env });
       const cleanResumeId = String(resumeId || "").trim();
+      const hasPool = Boolean(sessionPoolManager && typeof sessionPoolManager.acquire === "function");
+      const usePersistent = persistent !== false && (hasPool || persistent === true);
+
+      if (usePersistent) {
+        const profile = {
+          provider: "codex",
+          cwd,
+          model: targetModel,
+          effort,
+          permissionMode,
+          addDirs,
+          bin: codexBin,
+          extraArgs,
+        };
+        const createSession = ({ resumeConversationId }) =>
+          new CodexStreamSession({
+            bin: codexBin,
+            cwd,
+            env,
+            model: targetModel,
+            effort,
+            permissionMode,
+            resumeId: resumeConversationId,
+            skipGitRepoCheck: Boolean(skipGitRepoCheck),
+            contextWindowMax: resolvedContextWindowMax,
+            extraArgs,
+            transportMode,
+            spawnFn,
+          });
+
+        let session;
+        let hitType = "cold";
+        let acquireMs = 0;
+        let profileKey = "";
+
+        if (hasPool) {
+          const acquired = await sessionPoolManager.acquire({
+            provider: "codex",
+            profile,
+            resumeConversationId: cleanResumeId,
+            sessionFactory: createSession,
+          });
+          session = acquired.session;
+          hitType = acquired.hitType;
+          acquireMs = acquired.acquireMs;
+          profileKey = acquired.profileKey;
+        } else {
+          const t0 = performance.now();
+          session = createSession({ resumeConversationId: cleanResumeId });
+          acquireMs = Math.round((performance.now() - t0) * 1000) / 1000;
+        }
+
+        const unbindAbort = bindAbortSignalToSession(signal, session, "codex");
+        let released = false;
+        try {
+          const result = await session.sendTurn(prompt, timeoutMs, {
+            onProgress,
+            idleTimeoutMs,
+            threadId: cleanResumeId,
+          });
+          const cid = String(result.conversationId || result.conversation_id || session.conversationId || cleanResumeId || "");
+          if (hasPool) {
+            sessionPoolManager.release(session, {
+              conversationId: cid,
+              profileKey,
+              reusable: Boolean(cid && session.alive && session.supportsPersistent !== false && !signal?.aborted),
+            });
+          } else {
+            session.close({ immediate: false });
+          }
+          released = true;
+
+          return {
+            provider: "codex",
+            conversationId: cid,
+            response: String(result.response ?? result.text ?? ""),
+            workLog: Array.isArray(result.workLog) ? result.workLog : [],
+            planSteps: Array.isArray(result.planSteps) ? result.planSteps : [],
+            pendingAskUserQuestions: [],
+            usage: result.usage,
+            warmHit: hitType !== "cold",
+            hitType,
+            acquireMs,
+            transport: result.transport || session.activeTransport || "app-server",
+            rawResult: result.rawResult || result,
+          };
+        } catch (err) {
+          if (!released) {
+            if (hasPool) {
+              sessionPoolManager.release(session, {
+                conversationId: cleanResumeId || session.conversationId || "",
+                profileKey,
+                reusable: false,
+              });
+            } else {
+              session.close({ immediate: true });
+            }
+            released = true;
+          }
+          throw err;
+        } finally {
+          unbindAbort();
+        }
+      }
+
+      const args = buildCodexCliArgs({
+        cwd,
+        model,
+        effort,
+        permissionMode,
+        resumeId,
+        skipGitRepoCheck: Boolean(skipGitRepoCheck),
+        extraArgs,
+      });
+
+      const resolvedCodexHome = resolveCodexHome({ env: env ? { ...process.env, ...env } : process.env });
       const isResumed = Boolean(cleanResumeId);
       let preTurnRolloutPath = "";
       let preTurnRolloutSize = 0;
@@ -2351,6 +3025,9 @@ function createCodexAdapter() {
         contextWindowMax: resolvedContextWindowMax,
         isResumed,
       });
+      const deltaAcc = new StreamDeltaAccumulator();
+      const seenTextItemIds = new Set();
+      let sawToolSinceLastText = false;
 
       const computeCodexUsage = () => {
         const steps = Array.isArray(state.usageSteps) ? [...state.usageSteps] : [];
@@ -2414,10 +3091,41 @@ function createCodexAdapter() {
           };
         },
         onLine(obj) {
+          const extracted = extractCodexStreamDelta(obj);
           const prog = parseCodexStreamEvent(obj, state);
+          if (prog?.toolName) {
+            sawToolSinceLastText = true;
+          }
+          const itemId = String(obj?.item?.id || "");
+          if (extracted.textDelta) {
+            if (sawToolSinceLastText) {
+              deltaAcc.markBlockBoundary("\n\n");
+              sawToolSinceLastText = false;
+            }
+            if (itemId) seenTextItemIds.add(itemId);
+            deltaAcc.appendTextDelta(extracted.textDelta);
+          } else if (extracted.snapshotText) {
+            if (sawToolSinceLastText && (!itemId || !seenTextItemIds.has(itemId))) {
+              deltaAcc.markBlockBoundary("\n\n");
+              sawToolSinceLastText = false;
+            }
+            if (itemId) seenTextItemIds.add(itemId);
+            deltaAcc.setSnapshotText(extracted.snapshotText, { blockId: itemId });
+          }
+          if (extracted.thinkingDelta) {
+            if (typeof obj?.item?.delta === "string" && obj.item.delta) {
+              deltaAcc.appendThinkingDelta(extracted.thinkingDelta);
+            } else {
+              deltaAcc.setSnapshotThinking(extracted.thinkingDelta);
+            }
+          }
           if (prog && typeof onProgress === "function") {
+            const enriched = deltaAcc.nextProgressPayload({
+              ...prog,
+              isFinalText: false,
+            });
             try {
-              onProgress(prog);
+              onProgress(enriched);
             } catch {
               // Ignore progress callback error
             }
@@ -2462,6 +3170,10 @@ function createCodexAdapter() {
             planSteps: Array.isArray(state.planSteps) ? state.planSteps : [],
             pendingAskUserQuestions: [],
             usage,
+            warmHit: false,
+            hitType: "cold",
+            acquireMs: 0,
+            transport: "exec",
             rawResult: state.finalResultObj || {},
           };
         },

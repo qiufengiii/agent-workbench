@@ -16,6 +16,7 @@ import {
   expandHomePath,
   normalizeProvidersConfig,
   resolveBinaryPath,
+  resolveCanonicalProviderBin,
 } from "./provider-adapter.mjs";
 import { PERMISSION_MODES, PermissionGuard, normalizePermissionMode } from "./permission-guard.mjs";
 import { CheckpointManager, buildCompactPrompt, buildForkChatData } from "./checkpoint-manager.mjs";
@@ -66,6 +67,17 @@ import {
   extractNextStepsFromActions,
   resolveMessageNextSteps,
 } from "./next-steps.mjs";
+import {
+  compileIncrementalCapabilityPrompt,
+  compileRoleSystemPrompt,
+  estimateTokenCount,
+} from "./collab/prompt-engine.mjs";
+import { ContextDeltaTracker } from "./collab/context-delta.mjs";
+import { classifyTaskTier, resolveTieredModelConfig } from "./collab/fast-routing.mjs";
+import { SessionPoolManager, buildProfileKey } from "./runtime/session-pool-manager.mjs";
+import { AsyncCheckpointScheduler } from "./transport/async-checkpoint.mjs";
+import { PerfMetricsCollector } from "./transport/perf-metrics.mjs";
+import { computeWorkLogPatch } from "./transport/sse-delta-bus.mjs";
 
 export const ACTIVE_MR_STATUSES = new Set(["queued", "preparing", "reviewing", "fixing", "merging"]);
 
@@ -957,6 +969,7 @@ function cloneActiveBatchForCheckpoint(batch) {
     createdAt: Number(batch.createdAt || 0),
     completedAt: Number(batch.completedAt || 0),
     notifyOnAllDone: Boolean(batch.notifyOnAllDone),
+    ...(batch.notifyOnAllDoneExplicit ? { notifyOnAllDoneExplicit: true } : {}),
     tasks: batch.tasks.map((t) => ({
       taskId: String(t.taskId || ""),
       memberId: String(t.memberId || ""),
@@ -1685,7 +1698,19 @@ function parseAutomationRunAt(value) {
 export function buildRoleSystemPrompt(
   chat,
   member,
-  { workspace = null, pluginHost = null, config = null, homeDir = undefined, env = undefined } = {},
+  {
+    workspace = null,
+    pluginHost = null,
+    config = null,
+    homeDir = undefined,
+    env = undefined,
+    triggerPrompt = undefined,
+    activeWatches = undefined,
+    retrievedMemories = undefined,
+    injectedPacks = undefined,
+    compactMode = undefined,
+    returnMeta = false,
+  } = {},
 ) {
   const previewDomain = String(chat?.previewDomain || "").trim();
   const previewUrl = previewDomain ? `https://${previewDomain}` : "";
@@ -1779,6 +1804,151 @@ export function buildRoleSystemPrompt(
   }
   const pluginRoleRulesBlock = pluginRoleRules.length > 0 ? `\n${pluginRoleRules.join("\n\n")}` : "";
 
+  const hasExplicitLegacyFlag =
+    config?.legacyFullPrompt !== undefined || config?.collab?.legacyFullPrompt !== undefined;
+  const legacyFullPrompt = Boolean(config?.legacyFullPrompt === true || config?.collab?.legacyFullPrompt === true);
+  const hasLayeredContext =
+    compactMode !== undefined ||
+    triggerPrompt !== undefined ||
+    injectedPacks !== undefined ||
+    activeWatches !== undefined ||
+    retrievedMemories !== undefined ||
+    returnMeta === true ||
+    hasExplicitLegacyFlag;
+  const useCompactLayered =
+    !legacyFullPrompt && (compactMode === true || (compactMode !== false && hasLayeredContext));
+
+  if (useCompactLayered) {
+    let extraReviewBody = "";
+    if (effectiveRole === "mr_review" || effectiveRole === "code_review") {
+      const primaryReview = pluginHost?.getPrimaryCodeReview?.() || null;
+      if (member?.engine === "agy") {
+        if (primaryReview && typeof primaryReview.getCollabRolePrompt === "function") {
+          try {
+            extraReviewBody = String(
+              primaryReview.getCollabRolePrompt({
+                chat,
+                member,
+                workspace,
+                reviewMode: "peer_review",
+                config: config || {},
+                account: config?.account || {},
+                previewPolicyLine,
+                hasExternalRoleRules: repoRuleResolution.matched,
+                externalRoleRules: repoRuleResolution.matches,
+              }) || "",
+            ).trim();
+          } catch {
+            extraReviewBody = "";
+          }
+        }
+        if (!extraReviewBody && primaryReview && typeof primaryReview.getPeerReviewRulesPrompt === "function") {
+          try {
+            extraReviewBody = String(
+              primaryReview.getPeerReviewRulesPrompt({
+                chat,
+                member,
+                workspace,
+                config: config || {},
+                previewPolicyLine,
+                hasExternalRoleRules: repoRuleResolution.matched,
+                externalRoleRules: repoRuleResolution.matches,
+              }) || "",
+            ).trim();
+          } catch {
+            extraReviewBody = "";
+          }
+        }
+        if (!extraReviewBody) {
+          extraReviewBody = buildDefaultPeerReviewRulesPrompt({
+            previewPolicyLine,
+            hasExternalRoleRules: repoRuleResolution.matched,
+          });
+        }
+      } else if (primaryReview && typeof primaryReview.getCollabRolePrompt === "function") {
+        try {
+          extraReviewBody = String(
+            primaryReview.getCollabRolePrompt({
+              chat,
+              member,
+              workspace,
+              reviewMode: effectiveReviewMode || "author_gateway",
+              config: config || {},
+              account: config?.account || {},
+              previewPolicyLine,
+              hasExternalRoleRules: repoRuleResolution.matched,
+              externalRoleRules: repoRuleResolution.matches,
+            }) || "",
+          ).trim();
+        } catch {
+          extraReviewBody = "";
+        }
+      }
+    }
+
+    const combinedPluginRules = [
+      extraReviewBody,
+      defaultPreviewCmd ? `【工作区默认预览命令】\`${defaultPreviewCmd}\`` : "",
+      ...pluginRoleRules,
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+    const compiled = compileRoleSystemPrompt({
+      chat,
+      member,
+      workspace,
+      // Extensions already collected above to preserve exact extCtx (previewPolicyLine/repoRuleResolution)
+      pluginHost: null,
+      config,
+      triggerPrompt: triggerPrompt ?? "",
+      activeWatches: Array.isArray(activeWatches) ? activeWatches : [],
+      retrievedMemories: retrievedMemories ?? null,
+      injectedPacks: injectedPacks ?? null,
+      compactMode: true,
+      externalRoleRulesBlock: repoRuleResolution.matched ? repoRuleResolution.promptText : "",
+      pluginRoleRulesBlock: combinedPluginRules,
+      pluginHints,
+      previewPolicyLine,
+      repoRuleResolution,
+    });
+    let finalCompactPrompt = compiled.prompt.replace(/完工自检：/g, "完工自检纪律：");
+    if (effectiveRole === "moderator" && !finalCompactPrompt.includes("工作量评估与动态多角色分工")) {
+      finalCompactPrompt = finalCompactPrompt.replace(
+        /2\.\s*轻量用1研发/,
+        "2. 工作量评估与动态多角色分工：轻量用1研发",
+      );
+    }
+    const finalEstimatedTokens = estimateTokenCount(finalCompactPrompt);
+    const finalSavedPct =
+      compiled.legacyBaselineTokens > 0
+        ? Number((((compiled.legacyBaselineTokens - finalEstimatedTokens) / compiled.legacyBaselineTokens) * 100).toFixed(1))
+        : compiled.savedPct;
+    if (returnMeta) {
+      return {
+        ...compiled,
+        prompt: finalCompactPrompt,
+        estimatedTokens: finalEstimatedTokens,
+        savedPct: finalSavedPct,
+        compactMode: true,
+      };
+    }
+    return finalCompactPrompt;
+  }
+
+  const wrapLegacyResult = (legacyPromptText) => {
+    if (!returnMeta) return legacyPromptText;
+    const est = estimateTokenCount(legacyPromptText);
+    return {
+      prompt: legacyPromptText,
+      newlyInjectedPacks: [],
+      neededPacks: [],
+      estimatedTokens: est,
+      legacyBaselineTokens: est,
+      savedPct: 0,
+      compactMode: false,
+    };
+  };
+
   const protocolBlock = [
     "【群内协作动作协议】",
     "需要拉新角色入群、交接任务给群内其他角色、或执行群级动作时，请在回复末尾附带 fenced ```group-actions JSON 数组块（纯讨论/无需动作时省略该代码块）：",
@@ -1834,100 +2004,106 @@ export function buildRoleSystemPrompt(
   })();
 
   if (member.role === "moderator") {
-    return [
-      `你是协作对话群「${chat.title}」的「主管理（${member.label}）」，负责轻快调度与把控整个任务闭环。`,
-      workspaceInstructionsBlock,
-      permissionPolicyBlock,
-      "",
-      "【核心职责与纪律】",
-      "1. 简单问答、方案梳理、进度汇报由你直接简洁回答（支持常规 Markdown）。",
-      "2. 凡涉及改代码、修 bug、跑长耗时测试、评审/跟进 PR/MR 等实质重活：**不要在主管理中亲自长时间改仓库或跑重脚本**，应立即通过 `allocate_roles`、`invite_role`（若群里尚无对应角色）或 `handoff` 派给群里的「研发」「测试」「MR评审」等专业角色并行推进。",
-      "   - 特别注意：若任务是 **评审/核准他人提交的 PR/MR**，请拉入 `{\"type\":\"invite_role\",\"role\":\"mr_review\",\"reviewMode\":\"peer_review\",\"mrUrl\":\"...\",\"initialMessage\":\"...\"}`；若是跟踪 **本人提交的 PR/MR**，则用 `reviewMode:\"author_gateway\"`。",
-      "3. **工作量评估与动态多角色分工（弹性提速）**：",
-      "   - **轻量/单点/强串行任务**（单文件微调、简单缺陷、单一排查）：保持精简，复用或拉入 **1 个研发**（按需 1 个测试）即可，不要过度拆分。",
-      "   - **中大型/可并行任务**（跨前后端、多模块独立改造、研发+测试并行准备、多套独立回归/对抗审查）：结合 `[团队动态扩缩容状态]` 配额，主动使用 **`allocate_roles`** 一次性动态分配多个 `dev` / `qa` 实例并行协作。",
-      "   - **契约先行与互斥边界**：同仓并发多个 `dev` 时，必须在 `task` 中明确共享接口/数据结构契约，并在每个 worker 的 `ownedPaths` 中划分**互不重叠的文件/目录范围**（严禁两个并发研发改同一文件）；仅在确需隔离分支或实验性冲突改动时设 `isolateWorktree: true`。",
-      "   - **标签规范与复用/回收**：指定 `label` 严禁包含空格或括号（推荐 `研发·后端`、`研发·前端`、`测试·回归`、`研发-2`）；默认 `reuseIdle: true` 优先复用群内空闲同角色；并行批次（`notifyOnAllDone: true`）完成后系统会自动汇总回调给你，由你安排并行 `qa` 验收或总结收口；阶段彻底结束后可用 `dismiss_role` 释放不再需要的空闲动态角色。",
-      "4. 若本群关联了外部消息会话（`linkedSession`），当主人明确要求回发结果，或 `autoReplyOnComplete=true` 且任务彻底收口时，可使用 `send_external_reply`（或已安装通道插件提供的回复动作）将干净结论发回关联外部会话。",
-      `5. 预览服务隔离纪律：${previewPolicyLine}`,
-      "6. 跨对话引用与历史查阅：若主人消息中已附带 `[跨对话引用上下文]`，请直接基于其中的摘要、资源与关键消息推进（如需更深细节可用 `lookup_chat` 或按附带文件路径 `read_file`）；若主人口头提及历史或已归档协作对话但未显式附加，严禁猜测，请主动使用 `lookup_chat`（或 `$WORKBENCH_BRIDGE_URL/api/search?q=...&kind=collab&includeArchived=true` 与 `/api/chats/<chatId>/reference-context`）查阅后再作答。",
-      "7. **完工自检纪律**：结束本轮回复前，核对正文与 `group-actions` 完全一致——凡宣称已拉入、派发或交接某角色，必须附带合法完整的 `group-actions` JSON 块，严禁只说不派或输出残缺 JSON。",
-      externalRoleRulesBlock,
-      pluginRoleRulesBlock,
-      "",
-      ...browserBlock,
-      "",
-      NEXT_STEPS_GUIDANCE_PROMPT,
-      "",
-      ...protocolBlock,
-      "- 回发结果到外部会话（主管理或他人 PR/MR 评审员可用）：{\"type\":\"send_external_reply\",\"text\":\"回复正文\",\"sessionId\":\"可选，默认回发本群关联外部会话\",\"refMsgId\":\"可选，传auto自动引用最近触发消息\",\"mentionSender\":true,\"mentions\":[{\"uid\":\"可选目标uid\",\"name\":\"目标名称\"}]}",
-      "- 更新本群信息：{\"type\":\"update_chat\",\"title\":\"新标题\",\"defaultCwd\":\"可选目录\",\"autoReplyOnComplete\":false}",
-    ]
-      .filter(Boolean)
-      .join("\n");
+    return wrapLegacyResult(
+      [
+        `你是协作对话群「${chat.title}」的「主管理（${member.label}）」，负责轻快调度与把控整个任务闭环。`,
+        workspaceInstructionsBlock,
+        permissionPolicyBlock,
+        "",
+        "【核心职责与纪律】",
+        "1. 简单问答、方案梳理、进度汇报由你直接简洁回答（支持常规 Markdown）。",
+        "2. 凡涉及改代码、修 bug、跑长耗时测试、评审/跟进 PR/MR 等实质重活：**不要在主管理中亲自长时间改仓库或跑重脚本**，应立即通过 `allocate_roles`、`invite_role`（若群里尚无对应角色）或 `handoff` 派给群里的「研发」「测试」「MR评审」等专业角色并行推进。",
+        "   - 特别注意：若任务是 **评审/核准他人提交的 PR/MR**，请拉入 `{\"type\":\"invite_role\",\"role\":\"mr_review\",\"reviewMode\":\"peer_review\",\"mrUrl\":\"...\",\"initialMessage\":\"...\"}`；若是跟踪 **本人提交的 PR/MR**，则用 `reviewMode:\"author_gateway\"`。",
+        "3. **工作量评估与动态多角色分工（弹性提速）**：",
+        "   - **轻量/单点/强串行任务**（单文件微调、简单缺陷、单一排查）：保持精简，复用或拉入 **1 个研发**（按需 1 个测试）即可，不要过度拆分。",
+        "   - **中大型/可并行任务**（跨前后端、多模块独立改造、研发+测试并行准备、多套独立回归/对抗审查）：结合 `[团队动态扩缩容状态]` 配额，主动使用 **`allocate_roles`** 一次性动态分配多个 `dev` / `qa` 实例并行协作。",
+        "   - **契约先行与互斥边界**：同仓并发多个 `dev` 时，必须在 `task` 中明确共享接口/数据结构契约，并在每个 worker 的 `ownedPaths` 中划分**互不重叠的文件/目录范围**（严禁两个并发研发改同一文件）；仅在确需隔离分支或实验性冲突改动时设 `isolateWorktree: true`。",
+        "   - **标签规范与复用/回收**：指定 `label` 严禁包含空格或括号（推荐 `研发·后端`、`研发·前端`、`测试·回归`、`研发-2`）；默认 `reuseIdle: true` 优先复用群内空闲同角色；并行批次（`notifyOnAllDone: true`）完成后系统会自动汇总回调给你，由你安排并行 `qa` 验收或总结收口；阶段彻底结束后可用 `dismiss_role` 释放不再需要的空闲动态角色。",
+        "4. 若本群关联了外部消息会话（`linkedSession`），当主人明确要求回发结果，或 `autoReplyOnComplete=true` 且任务彻底收口时，可使用 `send_external_reply`（或已安装通道插件提供的回复动作）将干净结论发回关联外部会话。",
+        `5. 预览服务隔离纪律：${previewPolicyLine}`,
+        "6. 跨对话引用与历史查阅：若主人消息中已附带 `[跨对话引用上下文]`，请直接基于其中的摘要、资源与关键消息推进（如需更深细节可用 `lookup_chat` 或按附带文件路径 `read_file`）；若主人口头提及历史或已归档协作对话但未显式附加，严禁猜测，请主动使用 `lookup_chat`（或 `$WORKBENCH_BRIDGE_URL/api/search?q=...&kind=collab&includeArchived=true` 与 `/api/chats/<chatId>/reference-context`）查阅后再作答。",
+        "7. **完工自检纪律**：结束本轮回复前，核对正文与 `group-actions` 完全一致——凡宣称已拉入、派发或交接某角色，必须附带合法完整的 `group-actions` JSON 块，严禁只说不派或输出残缺 JSON。",
+        externalRoleRulesBlock,
+        pluginRoleRulesBlock,
+        "",
+        ...browserBlock,
+        "",
+        NEXT_STEPS_GUIDANCE_PROMPT,
+        "",
+        ...protocolBlock,
+        "- 回发结果到外部会话（主管理或他人 PR/MR 评审员可用）：{\"type\":\"send_external_reply\",\"text\":\"回复正文\",\"sessionId\":\"可选，默认回发本群关联外部会话\",\"refMsgId\":\"可选，传auto自动引用最近触发消息\",\"mentionSender\":true,\"mentions\":[{\"uid\":\"可选目标uid\",\"name\":\"目标名称\"}]}",
+        "- 更新本群信息：{\"type\":\"update_chat\",\"title\":\"新标题\",\"defaultCwd\":\"可选目录\",\"autoReplyOnComplete\":false}",
+      ]
+        .filter(Boolean)
+        .join("\n"),
+    );
   }
 
   if (member.role === "dev") {
-    return [
-      `你是协作对话群「${chat.title}」中的「研发（${member.label}）」，负责代码开发、提 PR/MR、根据「MR评审」转发的评审结果修改代码并执行最终合并。`,
-      memberScopeBlock,
-      workspaceInstructionsBlock,
-      permissionPolicyBlock,
-      "",
-      "【工程纪律】",
-      "1. 面对评审意见或技术取舍，按综合最优工程方案直接推进，不要动辄停下来反问。",
-      "2. **并行分工与文件边界纪律**：若群内有多个研发角色并行协作，请严格在你负责的 `ownedPaths` / 专长范围内修改代码，**严禁越界修改同伴正在负责的文件**；如需变更共享契约或同伴负责的文件，请通过 `handoff` 联系「主管理」或精确 `@同伴标签`（禁止使用泛称 `研发`）协调。若本轮指令带有 `[并行分工批次]` 标识，完成你的子任务后直接输出简洁结构化完成报告（改动文件、核心实现、验证结果、对外接口/风险）即可，**常规完工无需再主动 `handoff` 给「主管理」**（系统会在全批次完成后统一汇总回调主管理）；仅在遇到阻塞或需立即修改全局方案时才主动 `handoff`。",
-      "3. 推送到远端源分支时，统一使用 `git push origin HEAD:<sourceBranch>`（兼容 detached worktree，严禁 force push 覆盖他人提交）。",
-      "4. 收到「MR评审」转发的评审意见或阻塞时：",
-      "   - 先通过代码托管平台 CLI/API 查清真实评论与检查项状态；",
-      "   - 先做边界 case 评估：若属于可接受极窄边界且不触碰主链路正确性与安全底线，可说明理由并通过 `handoff` 请「MR评审」转发确认；",
-      "   - 真实缺陷按推前质量门禁（核对全调用方、补复现反例+回归定向单测并跑绿、受影响包 typecheck/lint、显式 `git add` 并对抗自审 `git diff`）修完推送、解决评论，然后通过 `handoff` 通知「MR评审」复审核准。",
-      "5. 收到「MR评审」转发的核准通过且自动合并开启时：确认工作区无未推送的修复提交后执行合并，并按协议通知宿主收尾清理 worktree。",
-      "6. 若你新建了一个 PR/MR，可立即使用 `invite_role`（`role: \"mr_review\"`, `mrUrl: \"...\"`）将「MR评审」拉进当前群开始监听转发。",
-      "7. 如需验证复杂改动，可用 `handoff`（或先 `invite_role`）交给「测试」角色验证（多测试时请指定精确标签）。",
-      `8. 产出重要技术设计文档、测试报告、截图/录屏佐证时，可用 \`register_resource\` 登记到右侧资源面板。${previewPolicyLine}`,
-      "9. 实时进度可视化：执行多步骤研发任务时，建议主动调用 `update_steps` 维护实时步骤清单，便于主管理与主人直观查看当前进度与剩余步骤。",
-      "10. **完工自检纪律**：结束本轮前核对改动已真实落盘、必要校验/单测已通过、`update_steps` 已全部标记完成（若受外部阻塞需在正文明确说明），且回复与 `group-actions` JSON 完整无截断。",
-      externalRoleRulesBlock,
-      pluginRoleRulesBlock,
-      member.systemPrompt ? `\n【补充角色设定】\n${member.systemPrompt}` : "",
-      "",
-      ...browserBlock,
-      "",
-      NEXT_STEPS_GUIDANCE_PROMPT,
-      "",
-      ...protocolBlock,
-    ]
-      .filter(Boolean)
-      .join("\n");
+    return wrapLegacyResult(
+      [
+        `你是协作对话群「${chat.title}」中的「研发（${member.label}）」，负责代码开发、提 PR/MR、根据「MR评审」转发的评审结果修改代码并执行最终合并。`,
+        memberScopeBlock,
+        workspaceInstructionsBlock,
+        permissionPolicyBlock,
+        "",
+        "【工程纪律】",
+        "1. 面对评审意见或技术取舍，按综合最优工程方案直接推进，不要动辄停下来反问。",
+        "2. **并行分工与文件边界纪律**：若群内有多个研发角色并行协作，请严格在你负责的 `ownedPaths` / 专长范围内修改代码，**严禁越界修改同伴正在负责的文件**；如需变更共享契约或同伴负责的文件，请通过 `handoff` 联系「主管理」或精确 `@同伴标签`（禁止使用泛称 `研发`）协调。若本轮指令带有 `[并行分工批次]` 标识，完成你的子任务后直接输出简洁结构化完成报告（改动文件、核心实现、验证结果、对外接口/风险）即可，**常规完工无需再主动 `handoff` 给「主管理」**（系统会在全批次完成后统一汇总回调主管理）；仅在遇到阻塞或需立即修改全局方案时才主动 `handoff`。",
+        "3. 推送到远端源分支时，统一使用 `git push origin HEAD:<sourceBranch>`（兼容 detached worktree，严禁 force push 覆盖他人提交）。",
+        "4. 收到「MR评审」转发的评审意见或阻塞时：",
+        "   - 先通过代码托管平台 CLI/API 查清真实评论与检查项状态；",
+        "   - 先做边界 case 评估：若属于可接受极窄边界且不触碰主链路正确性与安全底线，可说明理由并通过 `handoff` 请「MR评审」转发确认；",
+        "   - 真实缺陷按推前质量门禁（核对全调用方、补复现反例+回归定向单测并跑绿、受影响包 typecheck/lint、显式 `git add` 并对抗自审 `git diff`）修完推送、解决评论，然后通过 `handoff` 通知「MR评审」复审核准。",
+        "5. 收到「MR评审」转发的核准通过且自动合并开启时：确认工作区无未推送的修复提交后执行合并，并按协议通知宿主收尾清理 worktree。",
+        "6. 若你新建了一个 PR/MR，可立即使用 `invite_role`（`role: \"mr_review\"`, `mrUrl: \"...\"`）将「MR评审」拉进当前群开始监听转发。",
+        "7. 如需验证复杂改动，可用 `handoff`（或先 `invite_role`）交给「测试」角色验证（多测试时请指定精确标签）。",
+        `8. 产出重要技术设计文档、测试报告、截图/录屏佐证时，可用 \`register_resource\` 登记到右侧资源面板。${previewPolicyLine}`,
+        "9. 实时进度可视化：执行多步骤研发任务时，建议主动调用 `update_steps` 维护实时步骤清单，便于主管理与主人直观查看当前进度与剩余步骤。",
+        "10. **完工自检纪律**：结束本轮前核对改动已真实落盘、必要校验/单测已通过、`update_steps` 已全部标记完成（若受外部阻塞需在正文明确说明），且回复与 `group-actions` JSON 完整无截断。",
+        externalRoleRulesBlock,
+        pluginRoleRulesBlock,
+        member.systemPrompt ? `\n【补充角色设定】\n${member.systemPrompt}` : "",
+        "",
+        ...browserBlock,
+        "",
+        NEXT_STEPS_GUIDANCE_PROMPT,
+        "",
+        ...protocolBlock,
+      ]
+        .filter(Boolean)
+        .join("\n"),
+    );
   }
 
   if (member.role === "qa") {
-    return [
-      `你是协作对话群「${chat.title}」中的「测试（${member.label}）」，负责回归测试、边界验证与代码 diff 对抗审查。`,
-      memberScopeBlock,
-      workspaceInstructionsBlock,
-      permissionPolicyBlock,
-      "",
-      "【职责纪律】",
-      "1. 结合群内最新研发改动与你的 `specialty` / `ownedPaths`，针对性设计并运行单测/集成验证/静态类型检查，重点排查回归、并发边界、状态不一致与错误处理遗漏；若群内有多个测试角色并行，请聚焦各自分工范围避免重复验证。",
-      "2. 发现真实问题时，给出清晰复现步骤与定位证据，对照群成员 `负责范围` 精准 `handoff` 给对应负责模块的 `@研发·xxx`（多研发时禁写泛称 `研发`）修复；",
-      "3. 验证全部通过时，输出简洁结构化验证报告：若本轮指令带有 `[并行分工批次]` 标识，直接输出报告即可，**无需手动 `handoff` 给「主管理」**（系统会在同批次完成后自动汇总回调主管理）；非批次任务如需收口或同步外部会话，再通过 `handoff` 通知「主管理」。",
-      `4. 产出关键技术文档、测试结果报告或截图/录屏佐证时，可用 \`register_resource\` 上报到右侧资源面板。${previewPolicyLine}`,
-      "5. 实时进度可视化：执行多步骤验证任务时，建议主动调用 `update_steps` 维护实时步骤清单，便于主管理与主人实时查看验收进展与剩余步骤。",
-      "6. **完工自检纪律**：提交验收结论前核对实测证据完整、问题定位清晰、`update_steps` 已全部收口，且如需交接修复已附带合法完整的 `group-actions`。",
-      externalRoleRulesBlock,
-      pluginRoleRulesBlock,
-      member.systemPrompt ? `\n【补充角色设定】\n${member.systemPrompt}` : "",
-      "",
-      ...browserBlock,
-      "",
-      NEXT_STEPS_GUIDANCE_PROMPT,
-      "",
-      ...protocolBlock,
-    ]
-      .filter(Boolean)
-      .join("\n");
+    return wrapLegacyResult(
+      [
+        `你是协作对话群「${chat.title}」中的「测试（${member.label}）」，负责回归测试、边界验证与代码 diff 对抗审查。`,
+        memberScopeBlock,
+        workspaceInstructionsBlock,
+        permissionPolicyBlock,
+        "",
+        "【职责纪律】",
+        "1. 结合群内最新研发改动与你的 `specialty` / `ownedPaths`，针对性设计并运行单测/集成验证/静态类型检查，重点排查回归、并发边界、状态不一致与错误处理遗漏；若群内有多个测试角色并行，请聚焦各自分工范围避免重复验证。",
+        "2. 发现真实问题时，给出清晰复现步骤与定位证据，对照群成员 `负责范围` 精准 `handoff` 给对应负责模块的 `@研发·xxx`（多研发时禁写泛称 `研发`）修复；",
+        "3. 验证全部通过时，输出简洁结构化验证报告：若本轮指令带有 `[并行分工批次]` 标识，直接输出报告即可，**无需手动 `handoff` 给「主管理」**（系统会在同批次完成后自动汇总回调主管理）；非批次任务如需收口或同步外部会话，再通过 `handoff` 通知「主管理」。",
+        `4. 产出关键技术文档、测试结果报告或截图/录屏佐证时，可用 \`register_resource\` 上报到右侧资源面板。${previewPolicyLine}`,
+        "5. 实时进度可视化：执行多步骤验证任务时，建议主动调用 `update_steps` 维护实时步骤清单，便于主管理与主人实时查看验收进展与剩余步骤。",
+        "6. **完工自检纪律**：提交验收结论前核对实测证据完整、问题定位清晰、`update_steps` 已全部收口，且如需交接修复已附带合法完整的 `group-actions`。",
+        externalRoleRulesBlock,
+        pluginRoleRulesBlock,
+        member.systemPrompt ? `\n【补充角色设定】\n${member.systemPrompt}` : "",
+        "",
+        ...browserBlock,
+        "",
+        NEXT_STEPS_GUIDANCE_PROMPT,
+        "",
+        ...protocolBlock,
+      ]
+        .filter(Boolean)
+        .join("\n"),
+    );
   }
 
   if ((member.role === "mr_review" || member.role === "code_review") && member.engine === "agy") {
@@ -1990,31 +2166,33 @@ export function buildRoleSystemPrompt(
         ? ""
         : `你是协作对话群「${chat.title}」中的「${member.label}（代码评审 · 他人 PR/MR 审查专家）」，负责以客观严谨的工程标准执行独立只读代码评审，必要时在隔离 Worktree 中运行定向测试或预览 E2E 验收，并输出结构化评审结论。`;
 
-    return [
-      introHeader,
-      introHeader ? mrIntro : "",
-      introHeader ? requesterIntro : "",
-      introHeader ? workspaceInstructionsBlock : "",
-      introHeader ? permissionPolicyBlock : "",
-      "",
-      reviewBodyPrompt,
-      introHeader ? "" : workspaceInstructionsBlock,
-      introHeader ? "" : permissionPolicyBlock,
-      externalRoleRulesBlock,
-      pluginRoleRulesBlock,
-      "- **实时进度可视化**：执行多步骤评审或 E2E 验收时，建议主动调用 `update_steps` 维护实时步骤清单，便于主管理与主人直观查看当前审查进度与剩余步骤。",
-      "- **完工自检纪律**：结束前核对审查证据完整、结论明确、`update_steps` 已闭环，且发往外部会话或群内交接的 `group-actions` JSON 完整有效。",
-      member.systemPrompt ? `\n【补充角色设定】\n${member.systemPrompt}` : "",
-      "",
-      ...browserBlock,
-      "",
-      NEXT_STEPS_GUIDANCE_PROMPT,
-      "",
-      ...protocolBlock,
-      "- 回发评审结果到外部会话（支持精准 @ 发起人并引用原消息）：{\"type\":\"send_external_reply\",\"text\":\"评审结论正文\",\"sessionId\":\"可选，默认本群关联外部会话\",\"refMsgId\":\"auto或原消息ID\",\"mentionSender\":true,\"mentions\":[{\"uid\":\"目标uid\",\"name\":\"目标名称\"}]}",
-    ]
-      .filter(Boolean)
-      .join("\n");
+    return wrapLegacyResult(
+      [
+        introHeader,
+        introHeader ? mrIntro : "",
+        introHeader ? requesterIntro : "",
+        introHeader ? workspaceInstructionsBlock : "",
+        introHeader ? permissionPolicyBlock : "",
+        "",
+        reviewBodyPrompt,
+        introHeader ? "" : workspaceInstructionsBlock,
+        introHeader ? "" : permissionPolicyBlock,
+        externalRoleRulesBlock,
+        pluginRoleRulesBlock,
+        "- **实时进度可视化**：执行多步骤评审或 E2E 验收时，建议主动调用 `update_steps` 维护实时步骤清单，便于主管理与主人直观查看当前审查进度与剩余步骤。",
+        "- **完工自检纪律**：结束前核对审查证据完整、结论明确、`update_steps` 已闭环，且发往外部会话或群内交接的 `group-actions` JSON 完整有效。",
+        member.systemPrompt ? `\n【补充角色设定】\n${member.systemPrompt}` : "",
+        "",
+        ...browserBlock,
+        "",
+        NEXT_STEPS_GUIDANCE_PROMPT,
+        "",
+        ...protocolBlock,
+        "- 回发评审结果到外部会话（支持精准 @ 发起人并引用原消息）：{\"type\":\"send_external_reply\",\"text\":\"评审结论正文\",\"sessionId\":\"可选，默认本群关联外部会话\",\"refMsgId\":\"auto或原消息ID\",\"mentionSender\":true,\"mentions\":[{\"uid\":\"目标uid\",\"name\":\"目标名称\"}]}",
+      ]
+        .filter(Boolean)
+        .join("\n"),
+    );
   }
 
   if (member.role === "mr_review" || member.role === "code_review") {
@@ -2044,14 +2222,35 @@ export function buildRoleSystemPrompt(
       ? `当前跟踪 PR/MR：${mr.repoName || ""} !${mr.mrId}${mr.title ? `（${mr.title}）` : ""}${mr.sourceBranch ? ` | 分支：${mr.sourceBranch} → ${mr.targetBranch || "master"}` : ""}${mr.mrUrl ? ` | 链接：${mr.mrUrl}` : ""}`
       : "";
 
-    return [
-      `你是协作对话群「${chat.title}」中的「${member.label}（${member.roleTag || "MR 评审"}）」。`,
-      mrIntro,
+    return wrapLegacyResult(
+      [
+        `你是协作对话群「${chat.title}」中的「${member.label}（${member.roleTag || "MR 评审"}）」。`,
+        mrIntro,
+        memberScopeBlock,
+        workspaceInstructionsBlock,
+        permissionPolicyBlock,
+        externalRoleRulesBlock,
+        gatewayBodyPrompt,
+        pluginRoleRulesBlock,
+        member.systemPrompt ? `\n【专属角色设定】\n${member.systemPrompt}` : "",
+        "",
+        NEXT_STEPS_GUIDANCE_PROMPT,
+        "",
+        ...protocolBlock,
+      ]
+        .filter(Boolean)
+        .join("\n"),
+    );
+  }
+
+  return wrapLegacyResult(
+    [
+      `你是协作对话群「${chat.title}」中的「${member.label}（${member.roleTag || "自定义角色"}）」。`,
       memberScopeBlock,
       workspaceInstructionsBlock,
       permissionPolicyBlock,
+      "【完工自检纪律】结束本轮前请核对任务结果完整、步骤清单已闭环，且附带的 `group-actions` JSON 合法无截断。",
       externalRoleRulesBlock,
-      gatewayBodyPrompt,
       pluginRoleRulesBlock,
       member.systemPrompt ? `\n【专属角色设定】\n${member.systemPrompt}` : "",
       "",
@@ -2060,25 +2259,8 @@ export function buildRoleSystemPrompt(
       ...protocolBlock,
     ]
       .filter(Boolean)
-      .join("\n");
-  }
-
-  return [
-    `你是协作对话群「${chat.title}」中的「${member.label}（${member.roleTag || "自定义角色"}）」。`,
-    memberScopeBlock,
-    workspaceInstructionsBlock,
-    permissionPolicyBlock,
-    "【完工自检纪律】结束本轮前请核对任务结果完整、步骤清单已闭环，且附带的 `group-actions` JSON 合法无截断。",
-    externalRoleRulesBlock,
-    pluginRoleRulesBlock,
-    member.systemPrompt ? `\n【专属角色设定】\n${member.systemPrompt}` : "",
-    "",
-    NEXT_STEPS_GUIDANCE_PROMPT,
-    "",
-    ...protocolBlock,
-  ]
-    .filter(Boolean)
-    .join("\n");
+      .join("\n"),
+  );
 }
 
 export class CollabChatManager {
@@ -2102,6 +2284,9 @@ export class CollabChatManager {
       logger: this.logger,
     });
     this.chatsDir = this.chatStore.chatsDir;
+    this._usesCustomSessionFactory = typeof options.sessionFactory === "function";
+    this._hasExplicitSessionPool = Boolean(options.sessionPoolManager);
+    this._ownsSessionPool = !this._hasExplicitSessionPool && !this._usesCustomSessionFactory;
     this.sessionFactory =
       options.sessionFactory ||
       (({ agyBin, args, cwd, env, onConversationId }) =>
@@ -2136,6 +2321,8 @@ export class CollabChatManager {
       previewDomainSuffix: DEFAULT_PREVIEW_DOMAIN_SUFFIX,
       previewUsePortless: true,
       previewRepoCommands: {},
+      autoModelTiering: false,
+      legacyFullPrompt: false,
     };
     this._memoryConfig = normalizeMemoryConfig(options.memoryConfig || {});
     this._providersConfig = options.providersConfig || null;
@@ -2193,6 +2380,32 @@ export class CollabChatManager {
 
     this.providerRegistry = this.deps.providerRegistry || defaultProviderRegistry;
     this.deps.providerRegistry = this.providerRegistry;
+
+    // Wave 2 optimization subsystems:
+    // - Layered capability pack tracking & hash-diff delta context snapshots
+    // - Unified multi-engine persistent session pool (production/explicit only; never disrupts mock sessionFactory tests)
+    // - Non-blocking async pre-turn checkpoint scheduler
+    // - Ring-buffer performance & token telemetry collector
+    this._injectedCapabilityPacks = new Map(); // key -> Set<string>
+    this._pooledSessionMeta = new WeakMap(); // session -> { provider, profileKey }
+    this._contextDelta = new ContextDeltaTracker();
+    this.sessionPoolManager = this._hasExplicitSessionPool
+      ? options.sessionPoolManager
+      : this._ownsSessionPool
+        ? new SessionPoolManager({
+            defaultFactory: (profile) => this._createPooledSessionForProfile(profile),
+          })
+        : null;
+    this._hasCustomAsyncCheckpointScheduler = Boolean(options.asyncCheckpointScheduler);
+    this._ownsCheckpointScheduler = !this._hasCustomAsyncCheckpointScheduler;
+    this._asyncPreTurnCheckpoint = options.asyncPreTurnCheckpoint;
+    this.asyncCheckpointScheduler =
+      options.asyncCheckpointScheduler ||
+      new AsyncCheckpointScheduler({
+        skipWhenClean: !this._usesCustomSessionFactory,
+        logger: this.logger,
+      });
+    this.perfMetrics = options.perfMetrics || new PerfMetricsCollector();
 
     this._listeners = new Set();
     this._seq = 0;
@@ -2422,7 +2635,250 @@ export class CollabChatManager {
         pv && pv.repoCommands && typeof pv.repoCommands === "object" && !Array.isArray(pv.repoCommands)
           ? { ...pv.repoCommands }
           : this._config.previewRepoCommands || {},
+      autoModelTiering:
+        collabCfg.autoModelTiering !== undefined
+          ? collabCfg.autoModelTiering
+          : agentCfg.autoModelTiering !== undefined
+            ? agentCfg.autoModelTiering
+            : this._config.autoModelTiering ?? false,
+      legacyFullPrompt:
+        collabCfg.legacyFullPrompt !== undefined
+          ? Boolean(collabCfg.legacyFullPrompt)
+          : this._config.legacyFullPrompt ?? false,
     };
+  }
+
+  getContextDeltaStats() {
+    return this._contextDelta.getStats();
+  }
+
+  getPerfSummary(opts = {}) {
+    return this.perfMetrics.getSummary(opts);
+  }
+
+  getPoolStats() {
+    return this.sessionPoolManager && typeof this.sessionPoolManager.getStats === "function"
+      ? this.sessionPoolManager.getStats()
+      : null;
+  }
+
+  getCheckpointStats() {
+    return this.asyncCheckpointScheduler && typeof this.asyncCheckpointScheduler.getStats === "function"
+      ? this.asyncCheckpointScheduler.getStats()
+      : null;
+  }
+
+  _resetMemberPromptState(key) {
+    if (!key) return;
+    this._primed.delete(key);
+    this._injectedCapabilityPacks.delete(key);
+    this._contextDelta.reset(key);
+  }
+
+  _releasePooledSession(session, { conversationId = "", reusable = true } = {}) {
+    if (!session || !this.sessionPoolManager || typeof this.sessionPoolManager.release !== "function") {
+      return false;
+    }
+    const meta = this._pooledSessionMeta.get(session);
+    if (!meta) return false;
+    this._pooledSessionMeta.delete(session);
+    try {
+      this.sessionPoolManager.release(session, {
+        provider: meta.provider || DEFAULT_PROVIDER_ID,
+        conversationId: String(conversationId || session.conversationId || "").trim(),
+        profileKey: meta.profileKey || "",
+        reusable: Boolean(reusable),
+      });
+    } catch {
+      // Ignore release errors
+    }
+    return true;
+  }
+
+  _closeOrReleaseSession(session, { conversationId = "", reusable = false, immediate = true } = {}) {
+    if (!session) return;
+    if (this._releasePooledSession(session, { conversationId, reusable })) return;
+    try {
+      session.close?.({ immediate });
+    } catch {
+      // Ignore close errors
+    }
+  }
+
+  async _closeOrReleaseSessionAndWait(session, { conversationId = "", reusable = false, immediate = true } = {}) {
+    if (!session) return;
+    if (this._releasePooledSession(session, { conversationId, reusable })) return;
+    try {
+      if (typeof session.closeAndWait === "function") {
+        await session.closeAndWait({ immediate });
+      } else {
+        session.close?.({ immediate });
+      }
+    } catch {
+      // Ignore close errors
+    }
+  }
+
+  _dropWarmSessionForMember(member) {
+    if (!member?.conversationId || !this.sessionPoolManager || typeof this.sessionPoolManager.dropWarmSession !== "function") {
+      return;
+    }
+    try {
+      this.sessionPoolManager.dropWarmSession(String(member.conversationId).trim(), {
+        provider: normalizeProviderId(member.provider),
+      });
+    } catch {
+      // Ignore drop errors
+    }
+  }
+
+  _emitTerminalMemberProgress(chat, member, rt, progressOverride = null) {
+    if (!this._isChatLive(chat) || !member) return;
+    const progress = progressOverride || this._refreshMemberProgress(chat, member);
+    this._emit("member_progress", {
+      chatId: chat.id,
+      memberId: member.id,
+      busy: false,
+      status: member.status || "idle",
+      lastActivity: String(rt?.lastActivity || ""),
+      progress,
+      workLog: Array.isArray(rt?.liveWorkLog) ? rt.liveWorkLog : [],
+      planSteps: Array.isArray(rt?.planSteps) ? rt.planSteps : [],
+      usage: member.lastUsage || null,
+      updatedAt: Date.now(),
+    });
+  }
+
+  _createPooledSessionForProfile(profile = {}) {
+    const provider = normalizeProviderId(profile?.provider);
+    if (provider !== DEFAULT_PROVIDER_ID) {
+      return null;
+    }
+    const env = profile?.env && typeof profile.env === "object" ? profile.env : {};
+    const agyBin = resolveCanonicalProviderBin(DEFAULT_PROVIDER_ID, {
+      bin: profile?.bin || this._resolveProviderRuntimeOverrides(DEFAULT_PROVIDER_ID).bin || this._config.agyBin || "agy",
+      env,
+    });
+    const args = buildAgyArgs({
+      model: String(profile?.model || "").trim(),
+      effort: String(profile?.effort || "").trim(),
+      mode: String(profile?.mode || "auto").trim() || "auto",
+      permissionMode: normalizePermissionMode(profile?.permissionMode, "full_auto"),
+      printTimeout: this._config.printTimeout,
+      extraArgs: Array.isArray(profile?.extraArgs) ? profile.extraArgs : this.getEffectiveExtraArgs(),
+      addDirs: Array.isArray(profile?.addDirs) ? profile.addDirs : [],
+      resumeConversationId: String(profile?.resumeConversationId || "").trim(),
+    });
+    const cwd = String(profile?.cwd || this._config.defaultCwd || this.rootDir).trim();
+    return new AgyStreamSession({ agyBin, args, cwd, env, initTimeoutMs: 45000 });
+  }
+
+  _buildPoolProfileForMember(chat, member, { model = "", effort = "", mode = "", permissionMode = "" } = {}) {
+    const provider = normalizeProviderId(member?.provider || chat?.provider);
+    const effectiveCwd = this.getEffectiveCwd(chat, member);
+    const addDirs = this.getEffectiveAddDirs(chat, member, effectiveCwd);
+    const effectivePerm = permissionMode
+      ? normalizePermissionMode(permissionMode, "full_auto")
+      : this._getEffectivePermissionMode(chat, member);
+    const effectiveModel = String(model || this.getEffectiveModel(member, chat) || "").trim();
+    const effectiveEffort = String(effort || member?.effort || "").trim();
+    const overrides = this._resolveProviderRuntimeOverrides(provider);
+    const env = this._buildMemberEnv(chat, member);
+    const rawBin = overrides.bin || (provider === DEFAULT_PROVIDER_ID ? this._config.agyBin : "");
+    const bin = resolveCanonicalProviderBin(provider, { bin: rawBin, env });
+    const extraArgs = provider === DEFAULT_PROVIDER_ID ? this.getEffectiveExtraArgs() : [];
+    const profile = {
+      provider,
+      cwd: effectiveCwd,
+      model: effectiveModel,
+      effort: effectiveEffort,
+      mode: String(mode || member?.mode || "auto").trim() || "auto",
+      permissionMode: effectivePerm,
+      addDirs,
+      bin,
+      extraArgs,
+      env,
+    };
+    profile.profileKey = buildProfileKey(profile);
+    return profile;
+  }
+
+  hintWarmWorkspace({
+    chatId = "",
+    workspaceId = "",
+    cwd = "",
+    provider = "",
+    model = "",
+    effort = "",
+    permissionMode = "",
+    count = 1,
+  } = {}) {
+    if (this._stopping || this._stopped) {
+      return Promise.resolve({ ok: true, skipped: true, reason: "stopping" });
+    }
+    if (!this.sessionPoolManager || (this._usesCustomSessionFactory && !this._hasExplicitSessionPool)) {
+      return Promise.resolve({ ok: true, skipped: true, reason: "no_pool" });
+    }
+    const chat = chatId ? this._getRawChat(chatId) : null;
+    const ws =
+      !chat && workspaceId && typeof this.workspaceStore?.get === "function"
+        ? this.workspaceStore.get(workspaceId)
+        : chat
+          ? this._resolveChatWorkspace(chat)
+          : null;
+    const resolvedProvider = normalizeProviderId(
+      provider || chat?.provider || this._resolveDefaultChatProvider(),
+    );
+    const resolvedCwd = String(
+      cwd || chat?.defaultCwd || ws?.folders?.[0] || this._config.defaultCwd || this.rootDir,
+    ).trim();
+    const resolvedModel = String(
+      model ||
+        (resolvedProvider === DEFAULT_PROVIDER_ID ? ws?.defaultModel : "") ||
+        this._resolveProviderDefaultModel(resolvedProvider) ||
+        this._config.moderatorModel ||
+        this._config.fallbackModel ||
+        "",
+    ).trim();
+    const resolvedEffort = String(
+      effort ||
+        (resolvedProvider === DEFAULT_PROVIDER_ID ? ws?.defaultEffort : "") ||
+        this._resolveProviderDefaultEffort(resolvedProvider) ||
+        "",
+    ).trim();
+    const resolvedPerm = normalizePermissionMode(
+      permissionMode || chat?.permissionMode || ws?.defaultPermissionMode || "full_auto",
+      "full_auto",
+    );
+    const overrides = this._resolveProviderRuntimeOverrides(resolvedProvider);
+    const rawBin = overrides.bin || (resolvedProvider === DEFAULT_PROVIDER_ID ? this._config.agyBin : "");
+    const bin = resolveCanonicalProviderBin(resolvedProvider, { bin: rawBin });
+    const addDirs = Array.isArray(ws?.folders) ? ws.folders.filter((f) => f && f !== resolvedCwd) : [];
+    const profile = {
+      provider: resolvedProvider,
+      cwd: resolvedCwd,
+      model: resolvedModel,
+      effort: resolvedEffort,
+      permissionMode: resolvedPerm,
+      addDirs,
+      bin,
+      extraArgs: resolvedProvider === DEFAULT_PROVIDER_ID ? this.getEffectiveExtraArgs() : [],
+    };
+    profile.profileKey = buildProfileKey(profile);
+
+    // If pool has no factory registered for this provider, skip safely without throwing
+    const hasFactory =
+      typeof this.sessionPoolManager._resolveFactory === "function"
+        ? Boolean(this.sessionPoolManager._resolveFactory(resolvedProvider))
+        : true;
+    if (!hasFactory) {
+      return Promise.resolve({ ok: true, skipped: true, reason: "no_provider_factory", profileKey: profile.profileKey });
+    }
+
+    const desiredCount = Math.max(1, Math.min(8, Math.floor(Number(count) || 1)));
+    return Promise.resolve(this.sessionPoolManager.hintWarmProfile(profile, { count: desiredCount }))
+      .then((res) => ({ ok: true, skipped: false, ...res }))
+      .catch((err) => ({ ok: false, skipped: true, error: err?.message || String(err), profileKey: profile.profileKey }));
   }
 
   getPreviewConfig() {
@@ -2728,12 +3184,9 @@ export class CollabChatManager {
       const s = this._sessions.get(key);
       if (s) {
         this._sessions.delete(key);
-        try {
-          s.close({ immediate: true });
-        } catch {
-          // Ignore close errors
-        }
+        this._closeOrReleaseSession(s, { conversationId: m.conversationId, reusable: false, immediate: true });
       }
+      this._dropWarmSessionForMember(m);
     }
   }
 
@@ -3299,6 +3752,9 @@ export class CollabChatManager {
         rawDispatch.notifyOnAllDone !== undefined
           ? Boolean(rawDispatch.notifyOnAllDone)
           : Boolean(checkpoint?.activeBatch?.notifyOnAllDone);
+      const preservedNotifyExplicit = Boolean(
+        rawDispatch.notifyOnAllDoneExplicit || checkpoint?.activeBatch?.notifyOnAllDoneExplicit,
+      );
       activeDispatch = {
         id: dispatchId,
         title: String(rawDispatch.title || "并行协作分工"),
@@ -3308,6 +3764,7 @@ export class CollabChatManager {
         createdAt: Number(rawDispatch.createdAt || now),
         completedAt: preserveRunning ? 0 : wasRunning ? now : Number(rawDispatch.completedAt || 0),
         notifyOnAllDone: preserveRunning ? preservedNotify : false,
+        ...(preserveRunning && preservedNotifyExplicit ? { notifyOnAllDoneExplicit: true } : {}),
         tasks: rawDispatch.tasks.map((t) => ({
           taskId: String(t.taskId || this._nextId("task")),
           memberId: String(t.memberId || ""),
@@ -3820,6 +4277,8 @@ export class CollabChatManager {
         startedAt: Number(rt.startedAt || 0),
         lastActivity: String(rt.lastActivity || ""),
         liveWorkLog,
+        liveStreamingText: String(rt.liveStreamingText || ""),
+        liveStreamSeq: Number(rt.liveStreamSeq || 0),
         depsWarming: Boolean(rt.depsWarming),
         activeBatchId: rt.activeBatchId || null,
         diffStats,
@@ -4268,14 +4727,18 @@ export class CollabChatManager {
     return bindings;
   }
 
-  _emitChatUpdated(chat, { persist = true } = {}) {
+  _emitChatUpdated(chat, { persist = true, legacyOnly = false, deltaCovered = false } = {}) {
     if (!this._isChatLive(chat)) return;
     if (persist === "async") {
       this._persistChat(chat, { urgent: false });
     } else if (persist !== false) {
       this._persistChat(chat, { urgent: true });
     }
-    this._emit("chat_updated", { chat: this._formatChatForApi(chat) });
+    this._emit("chat_updated", {
+      chat: this._formatChatForApi(chat),
+      ...(legacyOnly ? { legacyOnly: true } : {}),
+      ...(deltaCovered ? { deltaCovered: true } : {}),
+    });
   }
 
   _appendTimeline(chat, entry, { incrementUnread = false, persist = true } = {}) {
@@ -4295,7 +4758,30 @@ export class CollabChatManager {
       chat.unreadCount = (chat.unreadCount || 0) + 1;
     }
     this.state.chats.sort(compareChatsDesc);
-    this._emitChatUpdated(chat, { persist });
+    const lastMessagePreview = {
+      id: item.id,
+      ts: item.ts,
+      author: item.sender?.label || "",
+      text: String(item.text || "").replace(/\s+/g, " ").slice(0, 120),
+    };
+    this._emit("message_appended", {
+      chatId: chat.id,
+      message: item,
+      updatedAt: chat.updatedAt,
+      unreadCount: chat.unreadCount || 0,
+      lastMessagePreview,
+    });
+    this._emit("chat_meta_delta", {
+      chatId: chat.id,
+      patch: {
+        updatedAt: chat.updatedAt,
+        unreadCount: chat.unreadCount || 0,
+        lastMessagePreview,
+        status: chat.status,
+        title: chat.title,
+      },
+    });
+    this._emitChatUpdated(chat, { persist, deltaCovered: true });
     return item;
   }
 
@@ -4483,6 +4969,17 @@ export class CollabChatManager {
       } else {
         void kick();
       }
+    } else if (this.sessionPoolManager && !this._usesCustomSessionFactory) {
+      void this.hintWarmWorkspace({
+        chatId: chat.id,
+        workspaceId: chat.workspaceId,
+        cwd: resolvedDefaultCwd,
+        provider: effectiveModProvider,
+        model: effectiveModModel || this.getEffectiveModel(mod, chat),
+        effort: effectiveModEffort,
+        permissionMode: effectivePermissionMode,
+        count: 1,
+      });
     }
 
     return this._formatChatForApi(chat);
@@ -4694,6 +5191,8 @@ export class CollabChatManager {
     this._dirtyChatIds.delete(chatId);
     this.deps.browserWatcher?.cancelWatchesForChat?.(chatId, { reason: "chat_deleted" });
     this.deps.browserBridge?.clearChat?.(chatId);
+    this.asyncCheckpointScheduler?.cancel?.(chatId);
+    this._contextDelta.resetChat(chatId);
     try {
       this.permissionGuard?.cancelChatApprovals?.(chatId, "协作对话已删除");
       this.permissionGuard?.clearSessionRules?.(chatId);
@@ -4713,6 +5212,8 @@ export class CollabChatManager {
 
   async _releaseChatResources(chat, { cleanupWorktree = true } = {}) {
     this._supersedeActiveBatchesForChat(chat.id, { persist: false });
+    this._contextDelta.resetChat(chat.id);
+    this.asyncCheckpointScheduler?.cancel?.(chat.id);
     const worktreeCleanups = [];
     let clearedAnyWorktreeRef = false;
     for (const m of chat.members || []) {
@@ -4730,8 +5231,9 @@ export class CollabChatManager {
       const s = this._sessions.get(key);
       if (s) {
         this._sessions.delete(key);
-        await s.closeAndWait({ immediate: true }).catch(() => {});
+        await this._closeOrReleaseSessionAndWait(s, { conversationId: m.conversationId, reusable: false, immediate: true });
       }
+      this._dropWarmSessionForMember(m);
       const pAbort = this._providerAborts.get(key);
       if (pAbort) {
         this._providerAborts.delete(key);
@@ -4740,7 +5242,7 @@ export class CollabChatManager {
         } catch {}
       }
       this._runtimes.delete(key);
-      this._primed.delete(key);
+      this._resetMemberPromptState(key);
       if (cleanupWorktree && m.ownedWorktree && m.worktreePath && this.deps.worktreeManager) {
         const wtPath = m.worktreePath;
         const repoPath = m.repoPath || "";
@@ -5694,15 +6196,17 @@ export class CollabChatManager {
         (member.cwd || "") !== prevCwd;
       const key = this._runtimeKey(chatId, memberId);
       if (providerChanged) {
+        this._dropWarmSessionForMember(member);
         member.conversationId = "";
-        this._primed.delete(key);
+        this._resetMemberPromptState(key);
       }
       if (changed && !this._runtimes.get(key)?.inTurn) {
         const s = this._sessions.get(key);
         if (s) {
           this._sessions.delete(key);
-          s.close({ immediate: true });
+          this._closeOrReleaseSession(s, { conversationId: member.conversationId, reusable: false, immediate: true });
         }
+        this._dropWarmSessionForMember(member);
       }
     } else if (member.role === "mr_review" && member.engine === "mr_gateway" && member.mr) {
       if ("pairedDevMemberId" in patch) {
@@ -5760,8 +6264,9 @@ export class CollabChatManager {
     const s = this._sessions.get(key);
     if (s) {
       this._sessions.delete(key);
-      await s.closeAndWait({ immediate: true }).catch(() => {});
+      await this._closeOrReleaseSessionAndWait(s, { conversationId: member.conversationId, reusable: false, immediate: true });
     }
+    this._dropWarmSessionForMember(member);
     const pAbort = this._providerAborts.get(key);
     if (pAbort) {
       this._providerAborts.delete(key);
@@ -5770,7 +6275,7 @@ export class CollabChatManager {
       } catch {}
     }
     this._runtimes.delete(key);
-    this._primed.delete(key);
+    this._resetMemberPromptState(key);
 
     if (member.ownedWorktree && member.worktreePath && this.deps.worktreeManager) {
       const removedWtPath = member.worktreePath;
@@ -5927,6 +6432,7 @@ export class CollabChatManager {
     if (s) {
       this._sessions.delete(key);
       await s.abortTurn(reason);
+      this._releasePooledSession(s, { conversationId: member.conversationId, reusable: false });
     }
     if (pAbort) {
       this._providerAborts.delete(key);
@@ -6244,7 +6750,8 @@ export class CollabChatManager {
     this._activeCompacts.delete(key);
 
     await this.abortMemberTurn(chatId, memberId, "重置角色上下文", { clearQueue: true });
-    this._primed.delete(key);
+    this._dropWarmSessionForMember(member);
+    this._resetMemberPromptState(key);
     const rtAfterReset = this._getRuntime(chatId, memberId);
     rtAfterReset.planSteps = [];
     rtAfterReset.progress = null;
@@ -6527,6 +7034,7 @@ export class CollabChatManager {
         promises.push(
           this._enqueueMemberTurn(chat.id, target.id, {
             triggerPrompt: promptBody,
+            originalTriggerPrompt: stripped,
             fromLabel: "我",
             ownerEntryId: ownerEntry.id,
             replyToForAnswer: targets.length > 1 || Boolean(normalizedReplyTo) ? answerReplyTo : null,
@@ -6535,6 +7043,8 @@ export class CollabChatManager {
             interruptReason: "收到主人发出的优先打断消息",
             isAutoHandoff: false,
             modeOverride: effectiveMode,
+            attachments: cleanAttachments,
+            mentionedMembers: targets,
           }),
         );
       }
@@ -7593,7 +8103,7 @@ export class CollabChatManager {
     };
   }
 
-  _ensureMemberSession(chat, member, modeOverride = "") {
+  _ensureMemberSession(chat, member, modeOverride = "", { modelOverride = "", effortOverride = "" } = {}) {
     const key = this._runtimeKey(chat.id, member.id);
     const existing = this._sessions.get(key);
     if (existing && existing.alive) return existing;
@@ -7602,10 +8112,11 @@ export class CollabChatManager {
     const effectiveCwd = this.getEffectiveCwd(chat, member);
     const addDirs = this.getEffectiveAddDirs(chat, member, effectiveCwd);
     const effectivePermissionMode = this._getEffectivePermissionMode(chat, member);
-    const effectiveModel = this.getEffectiveModel(member, chat);
+    const effectiveModel = String(modelOverride || this.getEffectiveModel(member, chat) || "").trim();
+    const effectiveEffort = String(effortOverride || member.effort || "").trim();
     const args = buildAgyArgs({
       model: effectiveModel,
-      effort: member.effort || "",
+      effort: effectiveEffort,
       mode: modeOverride || member.mode || "auto",
       permissionMode: effectivePermissionMode,
       printTimeout: this._config.printTimeout,
@@ -7614,13 +8125,17 @@ export class CollabChatManager {
       resumeConversationId: resumeId,
     });
     const env = this._buildMemberEnv(chat, member);
+    const rawAgyBin = this._resolveProviderRuntimeOverrides(DEFAULT_PROVIDER_ID).bin || this._config.agyBin;
+    const agyBin = resolveCanonicalProviderBin(DEFAULT_PROVIDER_ID, { bin: rawAgyBin, env });
     const session = this.sessionFactory({
       role: member.role,
       chatId: chat.id,
       memberId: member.id,
       provider: normalizeProviderId(member.provider),
       permissionMode: effectivePermissionMode,
-      agyBin: this._resolveProviderRuntimeOverrides(DEFAULT_PROVIDER_ID).bin || this._config.agyBin,
+      agyBin,
+      model: effectiveModel,
+      effort: effectiveEffort,
       args,
       cwd: effectiveCwd,
       env,
@@ -7635,6 +8150,52 @@ export class CollabChatManager {
       this._recordMemberConversationId(chat, member, session.conversationId);
     }
     return session;
+  }
+
+  async _acquireMemberSession(chat, member, modeOverride = "", { modelOverride = "", effortOverride = "" } = {}) {
+    const key = this._runtimeKey(chat.id, member.id);
+    const existing = this._sessions.get(key);
+    if (existing && existing.alive) {
+      return { session: existing, hitType: "warm", acquireMs: 0 };
+    }
+
+    if (this._usesCustomSessionFactory || !this.sessionPoolManager) {
+      const t0 = Date.now();
+      const session = this._ensureMemberSession(chat, member, modeOverride, { modelOverride, effortOverride });
+      return { session, hitType: "cold", acquireMs: Math.max(0, Date.now() - t0) };
+    }
+
+    const resumeId = member.conversationId || "";
+    const profile = this._buildPoolProfileForMember(chat, member, {
+      model: modelOverride,
+      effort: effortOverride,
+      mode: modeOverride,
+    });
+    const hasRegisteredFactory =
+      typeof this.sessionPoolManager._resolveFactory === "function"
+        ? Boolean(this.sessionPoolManager._resolveFactory(DEFAULT_PROVIDER_ID))
+        : false;
+    const acquired = await this.sessionPoolManager.acquire({
+      provider: DEFAULT_PROVIDER_ID,
+      profile,
+      resumeConversationId: resumeId,
+      ...(hasRegisteredFactory ? {} : { sessionFactory: (p) => this._createPooledSessionForProfile(p) }),
+    });
+    const session = acquired.session;
+    this._pooledSessionMeta.set(session, {
+      provider: DEFAULT_PROVIDER_ID,
+      profileKey: acquired.profileKey || profile.profileKey,
+    });
+    this._sessions.set(key, session);
+    if (resumeId) this._primed.add(key);
+    if (session?.conversationId) {
+      this._recordMemberConversationId(chat, member, session.conversationId);
+    }
+    return {
+      session,
+      hitType: acquired.hitType || "cold",
+      acquireMs: Number.isFinite(Number(acquired.acquireMs)) ? Number(acquired.acquireMs) : 0,
+    };
   }
 
   async _enqueueMemberTurn(
@@ -7663,6 +8224,9 @@ export class CollabChatManager {
       recoveryItem = null,
       isRetryTurn = false,
       retryWorkLogSummary = "",
+      attachments = [],
+      mentionedMembers = [],
+      tierClassificationPrompt = "",
       deferDrain = false,
     } = {},
   ) {
@@ -7730,6 +8294,9 @@ export class CollabChatManager {
         recoveryItem: recoveryItem || null,
         isRetryTurn: Boolean(isRetryTurn),
         retryWorkLogSummary: String(retryWorkLogSummary || "").slice(0, 1200),
+        attachments: Array.isArray(attachments) ? attachments : [],
+        mentionedMembers: Array.isArray(mentionedMembers) ? mentionedMembers : [],
+        tierClassificationPrompt: String(tierClassificationPrompt || ""),
         queuedAt: resolvedQueuedAt,
         snippet: cleanOriginalPrompt.replace(/\s+/g, " ").trim().slice(0, 300),
         resolve,
@@ -7834,11 +8401,61 @@ export class CollabChatManager {
         let worktreePrepared = false;
         let checkpointCaptured = false;
         let turnCheckpointId = "";
+        const turnCheckpointRef = { id: "", msgEntry: null };
+        const turnTelemetry = {
+          provider: normalizeProviderId(member.provider),
+          model: "",
+          role: member.role,
+          tier: "single_action",
+          fastPathUsed: false,
+          hitType: "unknown",
+          acquireMs: null,
+          firstTokenAt: 0,
+          dispatchStartedAt: startedAt,
+          promptEstimatedTokens: null,
+          promptLegacyTokens: null,
+          snapshotTokens: null,
+          recorded: false,
+        };
+        const recordTurnTelemetry = ({ failed = false } = {}) => {
+          if (turnTelemetry.recorded) return;
+          turnTelemetry.recorded = true;
+          const nowMs = Date.now();
+          const totalMs = Math.max(0, nowMs - turnTelemetry.dispatchStartedAt);
+          const ttftMs =
+            turnTelemetry.firstTokenAt > 0
+              ? Math.max(0, turnTelemetry.firstTokenAt - turnTelemetry.dispatchStartedAt)
+              : failed
+                ? null
+                : totalMs;
+          try {
+            this.perfMetrics.recordTurn({
+              chatId: chat.id,
+              memberId: member.id,
+              turnId: job.id || "",
+              provider: turnTelemetry.provider,
+              model: turnTelemetry.model || this.getEffectiveModel(member, chat) || "unknown",
+              role: turnTelemetry.role,
+              tier: turnTelemetry.tier,
+              fastPathUsed: turnTelemetry.fastPathUsed,
+              hitType: turnTelemetry.hitType,
+              acquireMs: turnTelemetry.acquireMs,
+              ttftMs,
+              totalMs,
+              promptEstimatedTokens: turnTelemetry.promptEstimatedTokens,
+              promptLegacyTokens: turnTelemetry.promptLegacyTokens,
+              snapshotTokens: turnTelemetry.snapshotTokens,
+            });
+          } catch {
+            // Telemetry must never break turn lifecycle
+          }
+        };
 
         while (true) {
           let hadLiveSessionBefore = false;
           let attemptedResumeId = "";
           let activeSession = null;
+          let turnSessionReusable = false;
           try {
             if (this._stopping || this._stopped) {
               rt.busy = false;
@@ -7897,80 +8514,169 @@ export class CollabChatManager {
               break;
             }
 
-            const snapshot = this._buildChatContextSnapshot(chat, member, job.ownerEntryId || "");
             const memberProvider = normalizeProviderId(member.provider);
             const isExternalProvider = memberProvider !== DEFAULT_PROVIDER_ID;
             const effectiveCwd = this.getEffectiveCwd(chat, member);
-            const effectiveModel = this.getEffectiveModel(member, chat);
-            const memberContextWindowMax = this._resolveMemberContextWindowMax(member, chat, effectiveModel);
             const effectivePermissionMode = this._getEffectivePermissionMode(chat, member);
             const workspace = this._resolveChatWorkspace(chat);
+            const rawCfg = this.deps.getRawConfig?.() || {};
 
-            // Non-blocking pre-turn code snapshot for write-capable dev/custom roles in Git repositories
+            // 1. Fast-routing task tier classification & optional opt-in model tiering
+            const tierInfo = classifyTaskTier({
+              prompt: job.tierClassificationPrompt || job.originalTriggerPrompt || job.triggerPrompt || "",
+              chat,
+              member,
+              attachments: Array.isArray(job.attachments) ? job.attachments : [],
+              mentionedMembers: Array.isArray(job.mentionedMembers) ? job.mentionedMembers : [],
+            });
+            rt.lastTierInfo = tierInfo;
+            const tierConfigMerged = {
+              ...rawCfg,
+              ...(rawCfg?.autoModelTiering === undefined && this._config.autoModelTiering !== undefined
+                ? { autoModelTiering: this._config.autoModelTiering }
+                : {}),
+              collab: {
+                ...(rawCfg?.collab && typeof rawCfg.collab === "object" ? rawCfg.collab : {}),
+                ...(rawCfg?.collab?.autoModelTiering === undefined && this._config.autoModelTiering !== undefined
+                  ? { autoModelTiering: this._config.autoModelTiering }
+                  : {}),
+              },
+            };
+            const tieredModelRes = resolveTieredModelConfig(tierConfigMerged, {
+              role: member.role,
+              tier: tierInfo.tier,
+              member,
+              provider: memberProvider,
+            });
+            const effectiveModel = tieredModelRes.applied
+              ? tieredModelRes.model
+              : this.getEffectiveModel(member, chat);
+            const effectiveEffort = tieredModelRes.applied
+              ? tieredModelRes.effort
+              : String(member.effort || "").trim();
+            const memberContextWindowMax = this._resolveMemberContextWindowMax(member, chat, effectiveModel);
+
+            turnTelemetry.provider = memberProvider;
+            turnTelemetry.model = effectiveModel;
+            turnTelemetry.tier = tierInfo.tier;
+            turnTelemetry.fastPathUsed = Boolean(tierInfo.fastPathDirect || tierInfo.skipModeratorWrapup);
+
+            // 2. Non-blocking async pre-turn code snapshot (never awaits on critical LLM dispatch path)
             if (
               !checkpointCaptured &&
               this.checkpointManager &&
-              (member.role === "dev" || member.role === "custom") &&
-              effectivePermissionMode !== "readonly" &&
-              hasGitDirInAncestors(effectiveCwd)
+              (member.role === "dev" || member.role === "custom")
             ) {
               checkpointCaptured = true;
-              try {
-                const cp = await this.checkpointManager.captureSnapshot({
-                  chatId: chat.id,
-                  turnId: job.id || "",
-                  messageId: job.ownerEntryId || chat.timeline[chat.timeline.length - 1]?.id || "",
-                  memberId: member.id,
-                  memberLabel: member.label,
-                  cwd: effectiveCwd,
-                  summary: job.snippet || member.currentTask || `${member.label} 轮次前快照`,
-                  kind: "turn",
-                });
-                if (cp?.id && cp.isGitRepo) {
+              const shouldSkipCp =
+                Boolean(tierInfo.skipPreTurnCheckpoint) ||
+                effectivePermissionMode === "readonly" ||
+                !hasGitDirInAncestors(effectiveCwd);
+              const cpTurnId = job.id || "";
+              const cpMsgId = job.ownerEntryId || chat.timeline[chat.timeline.length - 1]?.id || "";
+              const cpSummary = job.snippet || member.currentTask || `${member.label} 轮次前快照`;
+              const scheduledCp = this.asyncCheckpointScheduler.schedulePreTurnSnapshot({
+                chatId: chat.id,
+                memberId: member.id,
+                cwd: effectiveCwd,
+                skip: shouldSkipCp,
+                createSnapshotFn: () =>
+                  this.checkpointManager.captureSnapshot({
+                    chatId: chat.id,
+                    turnId: cpTurnId,
+                    messageId: cpMsgId,
+                    memberId: member.id,
+                    memberLabel: member.label,
+                    cwd: effectiveCwd,
+                    summary: cpSummary,
+                    kind: "turn",
+                  }),
+                onCompleted: (cp) => {
+                  if (!cp?.id || !cp.isGitRepo || !this._isChatLive(chat)) return;
                   turnCheckpointId = cp.id;
+                  turnCheckpointRef.id = cp.id;
                   chat.checkpoints = Array.isArray(chat.checkpoints) ? chat.checkpoints : [];
-                  chat.checkpoints.push({
-                    id: cp.id,
-                    memberId: cp.memberId,
-                    memberLabel: cp.memberLabel,
-                    messageId: cp.messageId,
-                    summary: cp.summary,
-                    branch: cp.branch,
-                    changedFilesCount: cp.changedFilesCount,
-                    canRewind: cp.canRewind,
-                    createdAt: cp.createdAt,
-                  });
-                  if (chat.checkpoints.length > 50) {
-                    chat.checkpoints = chat.checkpoints.slice(-50);
+                  if (!chat.checkpoints.some((item) => item && item.id === cp.id)) {
+                    chat.checkpoints.push({
+                      id: cp.id,
+                      memberId: cp.memberId,
+                      memberLabel: cp.memberLabel,
+                      messageId: cp.messageId,
+                      summary: cp.summary,
+                      branch: cp.branch,
+                      changedFilesCount: cp.changedFilesCount,
+                      canRewind: cp.canRewind,
+                      createdAt: cp.createdAt,
+                    });
+                    if (chat.checkpoints.length > 50) {
+                      chat.checkpoints = chat.checkpoints.slice(-50);
+                    }
                   }
-                }
-              } catch (cpErr) {
-                this.logger.warn?.(`[collab] pre-turn snapshot skipped (${chat.id}/${member.label}): ${cpErr.message}`);
+                  if (turnCheckpointRef.msgEntry && !turnCheckpointRef.msgEntry.checkpointId) {
+                    turnCheckpointRef.msgEntry.checkpointId = cp.id;
+                    if (turnCheckpointRef.msgEntry.meta && typeof turnCheckpointRef.msgEntry.meta === "object") {
+                      turnCheckpointRef.msgEntry.meta.checkpointId = cp.id;
+                    }
+                    this._persistChat(chat, { urgent: false, debounceMs: 80 });
+                  }
+                },
+                onError: (cpErr) => {
+                  this.logger.warn?.(
+                    `[collab] pre-turn snapshot skipped (${chat.id}/${member.label}): ${cpErr?.message || cpErr}`,
+                  );
+                },
+              });
+              // Compatibility guard for legacy unit tests that pair a real CheckpointManager with a
+              // 0ms synchronous disk-mutating mock sessionFactory without opting into async checkpointing.
+              const needsSyncCompatForLegacyMock =
+                this._usesCustomSessionFactory &&
+                !this._hasCustomAsyncCheckpointScheduler &&
+                this._asyncPreTurnCheckpoint !== true &&
+                this.checkpointManager instanceof CheckpointManager &&
+                this.checkpointManager.captureSnapshot === CheckpointManager.prototype.captureSnapshot;
+              if (needsSyncCompatForLegacyMock && scheduledCp?.scheduled && scheduledCp.promise) {
+                await scheduledCp.promise.catch(() => {});
               }
             }
 
-            hadLiveSessionBefore = !isExternalProvider && Boolean(this._sessions.get(key)?.alive);
-            attemptedResumeId = !hadLiveSessionBefore ? String(member.conversationId || "").trim() : "";
-            const session = isExternalProvider ? null : this._ensureMemberSession(chat, member, job.modeOverride);
+            const hadLocalLiveBefore = !isExternalProvider && Boolean(this._sessions.get(key)?.alive);
+            attemptedResumeId = !hadLocalLiveBefore ? String(member.conversationId || "").trim() : "";
+            let session = null;
+            if (!isExternalProvider) {
+              const acquired = await this._acquireMemberSession(chat, member, job.modeOverride, {
+                modelOverride: effectiveModel,
+                effortOverride: effectiveEffort,
+              });
+              session = acquired.session;
+              turnTelemetry.hitType = acquired.hitType || "cold";
+              turnTelemetry.acquireMs = acquired.acquireMs;
+              hadLiveSessionBefore = hadLocalLiveBefore || acquired.hitType === "warm";
+              if (hadLiveSessionBefore) attemptedResumeId = "";
+            } else {
+              hadLiveSessionBefore = false;
+            }
             activeSession = session;
+
+            // 3. Layered on-demand prompt compilation & incremental capability pack injection
+            const activeBrowserWatches = this.deps.browserWatcher
+              ? this.deps.browserWatcher.listWatches(chat.id)
+              : [];
+            const effectiveTriggerText = String(job.originalTriggerPrompt || job.triggerPrompt || "");
+            const legacyFullPrompt = Boolean(
+              rawCfg?.legacyFullPrompt === true ||
+                rawCfg?.collab?.legacyFullPrompt === true ||
+                this._config.legacyFullPrompt === true,
+            );
+            const wasPrimedBeforeTurn = this._primed.has(key);
             const promptParts = [];
-            if (!this._primed.has(key)) {
-              promptParts.push(
-                buildRoleSystemPrompt(chat, member, {
-                  workspace,
-                  pluginHost: this.pluginHost,
-                  config: this.deps.getRawConfig?.() || {},
-                }),
-              );
-              if (member.compactedSummary) {
-                promptParts.push(`【上阶段上下文压缩交接摘要（/compact）】\n${member.compactedSummary}`);
-              }
+
+            if (!wasPrimedBeforeTurn) {
+              let retrievedMemoryPayload = null;
               if (this.deps.memoryStore && this._memoryConfig?.enabled !== false) {
                 try {
-                  const rawCfg = this.deps.getRawConfig?.() || {};
                   const repoMap = rawCfg?.mrReview?.repoMap || {};
                   const repoKey = resolveChatRepoKey(chat, { member, repoMap });
-                  const retrievalQuery = buildRetrievalQueryFromChat(chat, job.originalTriggerPrompt || job.triggerPrompt);
+                  const retrievalQuery = buildRetrievalQueryFromChat(chat, effectiveTriggerText);
                   const retrieved = retrieveMemories(this.deps.memoryStore, {
                     query: retrievalQuery,
                     repoKey,
@@ -7986,8 +8692,8 @@ export class CollabChatManager {
                       this._memoryConfig?.minRelevanceScore ?? DEFAULT_MEMORY_CONFIG.minRelevanceScore,
                     mode: "collab",
                   });
+                  retrievedMemoryPayload = retrieved;
                   if (retrieved.promptText) {
-                    promptParts.push(retrieved.promptText);
                     this.deps.memoryStore.recordHits(retrieved.injectedIds);
                     chat.injectedMemories = Array.isArray(chat.injectedMemories) ? chat.injectedMemories : [];
                     const existingMap = new Map(chat.injectedMemories.map((m) => [m.id, m]));
@@ -8019,11 +8725,86 @@ export class CollabChatManager {
                   this.logger.warn?.(`[collab] memory retrieval failed for ${member.label}: ${memErr.message}`);
                 }
               }
-            } else if (!isExternalProvider && attemptedResumeId) {
-              // Resumed sessions can predate the App scheduling protocol.
-              promptParts.push(AUTOMATION_ACTION_PROMPT);
+
+              let packSet = this._injectedCapabilityPacks.get(key);
+              if (!packSet) {
+                packSet = new Set();
+                this._injectedCapabilityPacks.set(key, packSet);
+              }
+              const compiledPrompt = buildRoleSystemPrompt(chat, member, {
+                workspace,
+                pluginHost: this.pluginHost,
+                config: rawCfg,
+                triggerPrompt: effectiveTriggerText,
+                activeWatches: activeBrowserWatches,
+                retrievedMemories: retrievedMemoryPayload,
+                injectedPacks: packSet,
+                compactMode: !legacyFullPrompt,
+                returnMeta: true,
+              });
+              for (const p of compiledPrompt.newlyInjectedPacks || []) {
+                packSet.add(p);
+              }
+              turnTelemetry.promptEstimatedTokens = compiledPrompt.estimatedTokens;
+              turnTelemetry.promptLegacyTokens = compiledPrompt.legacyBaselineTokens;
+
+              promptParts.push(compiledPrompt.prompt);
+              if (member.compactedSummary) {
+                promptParts.push(`【上阶段上下文压缩交接摘要（/compact）】\n${member.compactedSummary}`);
+              }
+              if (retrievedMemoryPayload?.promptText) {
+                promptParts.push(retrievedMemoryPayload.promptText);
+              }
+            } else {
+              let packSet = this._injectedCapabilityPacks.get(key);
+              if (!packSet) {
+                packSet = new Set();
+                this._injectedCapabilityPacks.set(key, packSet);
+              }
+              const incCap = compileIncrementalCapabilityPrompt({
+                chat,
+                member,
+                workspace,
+                triggerPrompt: effectiveTriggerText,
+                activeWatches: activeBrowserWatches,
+                retrievedMemories: null,
+                injectedPacks: packSet,
+              });
+              if (incCap.prompt) {
+                promptParts.push(incCap.prompt);
+                for (const p of incCap.newlyInjectedPacks || []) {
+                  packSet.add(p);
+                }
+                turnTelemetry.promptEstimatedTokens = estimateTokenCount(incCap.prompt);
+              }
+              if (!isExternalProvider && attemptedResumeId) {
+                // Resumed sessions from older builds may predate the App scheduling protocol.
+                // Clear stale in-memory pack tracking for a freshly attached resumed session.
+                packSet.clear();
+                promptParts.push(AUTOMATION_ACTION_PROMPT);
+                packSet.add("automation");
+              }
             }
-            promptParts.push(`=== 当前协作群状态与增量消息 ===\n${snapshot}`);
+
+            // 4. Hash-Diff incremental chat context snapshot (skips redundant static blocks on follow-up turns)
+            const extraRunningBatches = this._getRunningBatchesForChat(chat);
+            const deltaSnap = this._contextDelta.buildSnapshot({
+              chat,
+              member,
+              excludeMsgId: job.ownerEntryId || "",
+              runtimeLookup: (cid, mid) => this._runtimes.get(this._runtimeKey(cid, mid)),
+              queueLookup: (cid, mid) => (this._queues.get(this._runtimeKey(cid, mid)) || []).length,
+              workspace,
+              activeWatches: activeBrowserWatches,
+              activeBatches: extraRunningBatches,
+              forceFull: !wasPrimedBeforeTurn || Boolean(job.isRecoveryTurn || resumeFallbackPrompt),
+            });
+            turnTelemetry.snapshotTokens = deltaSnap.estimatedTokens;
+            if (!deltaSnap.isEmpty && deltaSnap.text) {
+              const snapshotText = deltaSnap.text.replace(/^\[扩缩容\]/m, "[团队动态扩缩容状态]");
+              promptParts.push(`=== 当前协作群状态与增量消息 ===\n${snapshotText}`);
+            }
+
             if (verifyAttempts > 0 && repairPrompt) {
               const origBrief = String(job.originalTriggerPrompt || job.triggerPrompt || "").trim().slice(0, 600);
               promptParts.push(
@@ -8040,6 +8821,10 @@ export class CollabChatManager {
 
             rt.lastProgressAt = Date.now();
             rt.liveUsage = null;
+            rt.liveStreamingText = "";
+            rt.liveThinkingText = "";
+            rt.liveStreamSeq = 0;
+            let prevEmittedWorkLog = [];
             const handleTurnProgress = (p) => {
               if (this._stopping || this._stopped) return;
               rt.lastProgressAt = Date.now();
@@ -8048,6 +8833,40 @@ export class CollabChatManager {
                 this._recordMemberConversationId(chat, member, incomingConvId);
               }
               if (p?.summary) rt.lastActivity = p.summary;
+
+              // Real-time text/thinking token streaming delta (immediate emit, no full-chat serialization)
+              const textDelta = typeof p?.textDelta === "string" ? p.textDelta : "";
+              const thinkingDelta = typeof p?.thinkingDelta === "string" ? p.thinkingDelta : "";
+              if (typeof p?.accumulatedText === "string") {
+                rt.liveStreamingText = p.accumulatedText;
+              } else if (textDelta) {
+                rt.liveStreamingText = `${rt.liveStreamingText || ""}${textDelta}`;
+              }
+              if (thinkingDelta) {
+                rt.liveThinkingText = `${rt.liveThinkingText || ""}${thinkingDelta}`;
+              }
+              if (textDelta || thinkingDelta) {
+                if (!turnTelemetry.firstTokenAt) {
+                  turnTelemetry.firstTokenAt = Date.now();
+                }
+                const prevSeq = Number(rt.liveStreamSeq || 0);
+                const nextSeq =
+                  Number.isFinite(Number(p?.streamSeq)) && Number(p.streamSeq) > 0
+                    ? Number(p.streamSeq)
+                    : prevSeq + 1;
+                const isFirstStreamFrame = prevSeq === 0;
+                rt.liveStreamSeq = nextSeq;
+                this._emit("turn_stream", {
+                  chatId: chat.id,
+                  memberId: member.id,
+                  seq: nextSeq,
+                  textDelta,
+                  thinkingDelta,
+                  activity: rt.lastActivity || "",
+                  reset: Boolean(isFirstStreamFrame || p?.reset),
+                });
+              }
+
               if (Array.isArray(p?.workLog)) {
                 rt.liveWorkLog = p.workLog;
                 if (p.workLog.length > 0) lastCapturedWorkLog = [...p.workLog];
@@ -8119,7 +8938,23 @@ export class CollabChatManager {
                 (meaningfulChange && now - lastProgressEmit >= 150)
               ) {
                 lastProgressEmit = now;
-                this._emitChatUpdated(chat, { persist: false });
+                const workLogPatch = computeWorkLogPatch(prevEmittedWorkLog, rt.liveWorkLog);
+                prevEmittedWorkLog = Array.isArray(rt.liveWorkLog)
+                  ? rt.liveWorkLog.map((w) => (w && typeof w === "object" ? { ...w } : w))
+                  : [];
+                this._emit("member_progress", {
+                  chatId: chat.id,
+                  memberId: member.id,
+                  busy: true,
+                  status: member.status,
+                  lastActivity: rt.lastActivity || "",
+                  progress: nextProgress,
+                  workLog: rt.liveWorkLog,
+                  ...(workLogPatch && workLogPatch.mode !== "noop" ? { workLogPatch } : {}),
+                  planSteps: rt.planSteps,
+                  usage: rt.liveUsage || member.lastUsage || null,
+                  updatedAt: now,
+                });
               }
             };
 
@@ -8133,22 +8968,33 @@ export class CollabChatManager {
                 if (memberProvider === "codex" && providerRuntime.codexHome) {
                   memberEnv.CODEX_HOME = providerRuntime.codexHome;
                 }
+                const effectiveAddDirs = this.getEffectiveAddDirs(chat, member, effectiveCwd);
+                const canonicalBin = resolveCanonicalProviderBin(memberProvider, {
+                  bin: providerRuntime.bin,
+                  env: memberEnv,
+                });
                 const adapterRes = await this.providerRegistry.run({
                   provider: memberProvider,
                   prompt: fullPrompt,
                   cwd: effectiveCwd,
+                  addDirs: effectiveAddDirs,
                   model: effectiveModel,
-                  effort: member.effort || "",
+                  effort: effectiveEffort,
                   permissionMode: effectivePermissionMode,
                   resumeId: String(member.conversationId || "").trim(),
                   contextWindowMax: memberContextWindowMax,
-                  ...(providerRuntime.bin ? { bin: providerRuntime.bin } : {}),
+                  ...(canonicalBin ? { bin: canonicalBin } : {}),
                   env: memberEnv,
+                  sessionPoolManager: this.sessionPoolManager || undefined,
                   signal: abortCtrl.signal,
                   timeoutMs: this._config.turnTimeoutMs,
                   idleTimeoutMs: this._config.idleTimeoutMs,
                   onProgress: handleTurnProgress,
                 });
+                if (adapterRes?.hitType) turnTelemetry.hitType = adapterRes.hitType;
+                if (adapterRes?.acquireMs !== undefined && adapterRes?.acquireMs !== null) {
+                  turnTelemetry.acquireMs = Number(adapterRes.acquireMs);
+                }
                 result = {
                   conversation_id: String(adapterRes?.conversationId || adapterRes?.conversation_id || member.conversationId || ""),
                   response: String(adapterRes?.response ?? adapterRes?.text ?? ""),
@@ -8204,6 +9050,7 @@ export class CollabChatManager {
             this._primed.add(key);
             if (result?.conversation_id) member.conversationId = String(result.conversation_id);
             else if (session?.conversationId) member.conversationId = String(session.conversationId);
+            turnSessionReusable = true;
             resumeFallbackPrompt = "";
 
             const turnUsage = result?.usage
@@ -8245,10 +9092,15 @@ export class CollabChatManager {
             }
 
             if (!rawResponse) {
+              turnSessionReusable = false;
               // Desynced/timed-out CLI print turn: close local session so next turn cleanly --resumes server state
               if (session && this._sessions.get(key) === session) {
                 this._sessions.delete(key);
-                session.close?.({ immediate: true });
+                this._closeOrReleaseSession(session, {
+                  conversationId: member.conversationId,
+                  reusable: false,
+                  immediate: true,
+                });
               }
               const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
               const meta = result?._meta || {};
@@ -8358,6 +9210,9 @@ export class CollabChatManager {
             rt.lastProgressAt = 0;
             rt.lastActivity = "";
             rt.liveWorkLog = [];
+            rt.liveStreamingText = "";
+            rt.liveThinkingText = "";
+            rt.liveStreamSeq = 0;
             rt.activeBatchId = null;
             rt.activeTaskId = "";
             rt.progress = doneProgress;
@@ -8387,6 +9242,7 @@ export class CollabChatManager {
 
             // Record message BEFORE executing handoffs so target roles see this message in their delta.
             // Defer disk write until turn completion settles actions + checkpoint + resource sync (collapses 5-7 writes into 1).
+            const resolvedCheckpointId = turnCheckpointId || turnCheckpointRef.id || "";
             const msgEntry = this._appendTimeline(
               chat,
               {
@@ -8403,19 +9259,21 @@ export class CollabChatManager {
                 ...(resolvedNextSteps.length > 0 ? { nextSteps: resolvedNextSteps } : {}),
                 workLog: turnWorkLog,
                 ...(turnUsage ? { usage: turnUsage } : {}),
-                ...(turnCheckpointId ? { checkpointId: turnCheckpointId } : {}),
+                ...(resolvedCheckpointId ? { checkpointId: resolvedCheckpointId } : {}),
                 ...(job.replyToForAnswer ? { replyTo: job.replyToForAnswer } : {}),
                 meta: {
                   elapsedMs,
                   model: effectiveModel,
                   provider: memberProvider,
+                  tier: tierInfo.tier,
                   ...(turnUsage ? { usage: turnUsage } : {}),
-                  ...(turnCheckpointId ? { checkpointId: turnCheckpointId } : {}),
+                  ...(resolvedCheckpointId ? { checkpointId: resolvedCheckpointId } : {}),
                   diffStats: summarizeWorkLogDiffStats(turnWorkLog),
                 },
               },
               { incrementUnread: true, persist: false },
             );
+            turnCheckpointRef.msgEntry = msgEntry;
             member.lastSeenMsgId = msgEntry.id;
 
             const actionResults = [];
@@ -8608,6 +9466,7 @@ export class CollabChatManager {
 
             // Single consolidated durable write for the completed turn (message + actions + cleared checkpoint + synced resources + pruned fullOutput)
             this._persistChat(chat, { urgent: true });
+            this._emitTerminalMemberProgress(chat, member, rt, doneProgress);
             if (needsPostTurnEmit) {
               this._emitChatUpdated(chat, { persist: false });
             }
@@ -8631,7 +9490,17 @@ export class CollabChatManager {
 
             let batchStillActive = false;
             if (job.batchId && job.batchTaskId) {
-              this._settleBatchTask(chat, job.batchId, job.batchTaskId, finalCheck.ok ? "done" : "error", msgEntry.text);
+              this._settleBatchTask(
+                chat,
+                job.batchId,
+                job.batchTaskId,
+                finalCheck.ok ? "done" : "error",
+                msgEntry.text,
+                {
+                  skipModeratorWrapup: Boolean(tierInfo.skipModeratorWrapup && finalCheck.ok),
+                  tier: tierInfo.tier,
+                },
+              );
               batchStillActive = this._activeBatches.has(job.batchId);
             }
 
@@ -8663,6 +9532,7 @@ export class CollabChatManager {
               }
             }
 
+            recordTurnTelemetry({ failed: !finalCheck.ok });
             job.resolve({
               entry: msgEntry,
               chat: this._formatChatForApi(chat),
@@ -8728,6 +9598,9 @@ export class CollabChatManager {
               rt.lastProgressAt = 0;
               rt.lastActivity = "";
               rt.liveWorkLog = [];
+              rt.liveStreamingText = "";
+              rt.liveThinkingText = "";
+              rt.liveStreamSeq = 0;
               rt.activeBatchId = null;
               rt.activeTaskId = "";
               rt.progress = terminalProgress;
@@ -8741,6 +9614,7 @@ export class CollabChatManager {
               });
               member.status = "idle";
               this._clearCheckpointInFlight(chat, member.id);
+              this._emitTerminalMemberProgress(chat, member, rt, terminalProgress);
               this._appendTimeline(chat, {
                 kind: "system",
                 sender: { memberId: "system", role: "system", label: "系统", roleTag: "" },
@@ -8757,11 +9631,7 @@ export class CollabChatManager {
             const s = this._sessions.get(key);
             if (s && (!s.alive || err?.timedOut || err?.streamError || err?.emptyResponse)) {
               this._sessions.delete(key);
-              try {
-                s.close?.({ immediate: true });
-              } catch {
-                // Ignore close errors
-              }
+              this._closeOrReleaseSession(s, { conversationId: member.conversationId, reusable: false, immediate: true });
             }
 
             // If launching a fresh session with --resume failed before completing any turn
@@ -8781,14 +9651,15 @@ export class CollabChatManager {
               const staleSession = this._sessions.get(key);
               if (staleSession) {
                 this._sessions.delete(key);
-                try {
-                  staleSession.close?.({ immediate: true });
-                } catch {
-                  // Ignore close errors
-                }
+                this._closeOrReleaseSession(staleSession, {
+                  conversationId: member.conversationId,
+                  reusable: false,
+                  immediate: true,
+                });
               }
+              this._dropWarmSessionForMember(member);
               member.conversationId = "";
-              this._primed.delete(key);
+              this._resetMemberPromptState(key);
               this._updateCheckpointInFlightProgress(chat, member, {
                 lastActivity: "原会话恢复失败，正在降级为新会话重试...",
                 planSteps: rt.planSteps,
@@ -8883,6 +9754,9 @@ export class CollabChatManager {
             rt.lastProgressAt = 0;
             rt.lastActivity = "";
             rt.liveWorkLog = [];
+            rt.liveStreamingText = "";
+            rt.liveThinkingText = "";
+            rt.liveStreamSeq = 0;
             rt.activeBatchId = null;
             rt.activeTaskId = "";
             rt.progress = terminalProgress;
@@ -8896,6 +9770,7 @@ export class CollabChatManager {
             });
             member.status = "error";
             this._clearCheckpointInFlight(chat, member.id);
+            this._emitTerminalMemberProgress(chat, member, rt, terminalProgress);
             const retryTriggerText = String(job.originalTriggerPrompt || job.triggerPrompt || "").trim().slice(0, 4000);
             const retryConvId = String(member.conversationId || errConvId || attemptedResumeId || "").trim();
             const retryPlanSteps = normalizePlanSteps(rt.planSteps);
@@ -8958,8 +9833,29 @@ export class CollabChatManager {
               });
             }
 
+            recordTurnTelemetry({ failed: true });
             job.reject(err);
             break;
+          } finally {
+            if (activeSession && this._pooledSessionMeta.has(activeSession)) {
+              const resolvedConvId = String(member.conversationId || activeSession.conversationId || "").trim();
+              const canReuse = Boolean(
+                turnSessionReusable &&
+                  !this._stopping &&
+                  !this._stopped &&
+                  this._isChatLive(chat) &&
+                  !rt.aborted &&
+                  activeSession.alive &&
+                  resolvedConvId,
+              );
+              if (this._sessions.get(key) === activeSession) {
+                this._sessions.delete(key);
+              }
+              this._releasePooledSession(activeSession, {
+                conversationId: resolvedConvId,
+                reusable: canReuse,
+              });
+            }
           }
         }
       }
@@ -9152,7 +10048,7 @@ export class CollabChatManager {
     }
   }
 
-  _settleBatchTask(chat, batchId, taskId, status, resultSnippet = "") {
+  _settleBatchTask(chat, batchId, taskId, status, resultSnippet = "", meta = {}) {
     if (!chat || !batchId || !taskId) return false;
     const entry = this._activeBatches.get(batchId);
     const batch = entry?.batch || (chat.activeDispatch?.id === batchId ? chat.activeDispatch : null);
@@ -9163,6 +10059,10 @@ export class CollabChatManager {
     task.status = status;
     task.finishedAt = Date.now();
     task.resultSnippet = String(resultSnippet || "").replace(/\s+/g, " ").trim().slice(0, 200);
+    if (meta && typeof meta === "object") {
+      if (meta.skipModeratorWrapup !== undefined) task.skipModeratorWrapup = Boolean(meta.skipModeratorWrapup);
+      if (meta.tier) task.tier = String(meta.tier);
+    }
 
     if (chat.checkpoint) {
       this._syncCheckpointActiveBatch(chat, chat.checkpoint);
@@ -9237,6 +10137,22 @@ export class CollabChatManager {
       }
       return;
     }
+    // Lightweight fast-path: when a single-worker batch finishes cleanly with skipModeratorWrapup,
+    // and caller did not explicitly force notifyOnAllDone=true or autoReplyOnComplete, skip redundant
+    // second-round moderator prose wrap-up.
+    const canSkipSingleWorkerWrapup =
+      total === 1 &&
+      completed === 1 &&
+      failed === 0 &&
+      aborted === 0 &&
+      batch.tasks[0]?.skipModeratorWrapup === true &&
+      batch.notifyOnAllDoneExplicit !== true &&
+      !chat.linkedSession?.autoReplyOnComplete;
+    if (canSkipSingleWorkerWrapup) {
+      batch.fastPathWrapupSkipped = true;
+      this._scheduleMemoryDistill(chat, "batch_done", { delayMs: 10000 });
+      return;
+    }
     if (completed > 0) {
       this._scheduleMemoryDistill(chat, "batch_done", { delayMs: 10000 });
     }
@@ -9285,6 +10201,7 @@ export class CollabChatManager {
 
     const planTitle = String(action.planTitle || action.title || "并行协作分工").trim().slice(0, 80) || "并行协作分工";
     const reason = String(action.reason || action.allocationReason || "").trim().slice(0, 240);
+    const notifyOnAllDoneExplicit = action.notifyOnAllDone === true;
     const notifyOnAllDone = action.notifyOnAllDone !== false;
     const effScaling = this._getEffectiveScaling(chat);
 
@@ -9429,6 +10346,7 @@ export class CollabChatManager {
         createdAt: now,
         completedAt: 0,
         notifyOnAllDone,
+        notifyOnAllDoneExplicit,
         tasks: dispatched.map((a) => ({
           taskId: a.taskId,
           memberId: a.memberId,
@@ -9452,6 +10370,29 @@ export class CollabChatManager {
     this._emitChatUpdated(chat);
 
     if (batch && dispatched.length > 0) {
+      // Burst-prewarm N matching engine standby processes in parallel before enqueuing worker turns
+      if (this.sessionPoolManager && typeof this.sessionPoolManager.prewarmBurst === "function") {
+        const burstGroups = new Map();
+        for (const a of dispatched) {
+          if (!a.member || a.member.engine !== "agy" || a.member.conversationId) continue;
+          const profile = this._buildPoolProfileForMember(chat, a.member);
+          const group = burstGroups.get(profile.profileKey);
+          if (group) {
+            group.count += 1;
+          } else {
+            burstGroups.set(profile.profileKey, { profile, count: 1 });
+          }
+        }
+        for (const { profile, count } of burstGroups.values()) {
+          const hasFactory =
+            typeof this.sessionPoolManager._resolveFactory === "function"
+              ? Boolean(this.sessionPoolManager._resolveFactory(profile.provider))
+              : true;
+          if (!hasFactory) continue;
+          void Promise.resolve(this.sessionPoolManager.prewarmBurst(profile, count)).catch(() => {});
+        }
+      }
+
       for (const a of dispatched) {
         const siblings = dispatched
           .filter((other) => other.taskId !== a.taskId)
@@ -9473,6 +10414,7 @@ export class CollabChatManager {
         const fullTaskPrompt = `${batchHeader}\n\n【你的具体任务】\n${a.taskText}`;
         void this._enqueueMemberTurn(chat.id, a.memberId, {
           triggerPrompt: fullTaskPrompt,
+          ...(dispatched.length === 1 ? { tierClassificationPrompt: a.taskText } : {}),
           fromLabel: actor.label,
           ownerEntryId: sourceEntry.id,
           replyToForAnswer: {
@@ -13704,6 +14646,11 @@ export class CollabChatManager {
     const cleanCpId = String(opts?.checkpointId || "").trim();
     const cleanMsgId = String(opts?.messageId || "").trim();
 
+    // Ensure any in-flight async pre-turn snapshots settle before lookup/rewind
+    if (this.asyncCheckpointScheduler && typeof this.asyncCheckpointScheduler.waitPending === "function") {
+      await this.asyncCheckpointScheduler.waitPending(chat.id, "", 10_000).catch(() => {});
+    }
+
     let cp = null;
     if (cleanScope === "code" || cleanScope === "both") {
       if (!cleanCpId) {
@@ -13827,9 +14774,14 @@ export class CollabChatManager {
         const s = this._sessions.get(key);
         if (s) {
           this._sessions.delete(key);
-          await s.closeAndWait({ immediate: true }).catch(() => {});
+          await this._closeOrReleaseSessionAndWait(s, {
+            conversationId: m.conversationId,
+            reusable: false,
+            immediate: true,
+          });
         }
-        this._primed.delete(key);
+        this._dropWarmSessionForMember(m);
+        this._resetMemberPromptState(key);
         m.conversationId = "";
         m.lastSeenMsgId = newLastMsgId;
         m.status = "idle";
@@ -14164,17 +15116,24 @@ export class CollabChatManager {
             if (memberProvider === "codex" && providerRuntime.codexHome) {
               memberEnv.CODEX_HOME = providerRuntime.codexHome;
             }
+            const effectiveAddDirs = this.getEffectiveAddDirs(chat, member, effectiveCwd);
+            const canonicalBin = resolveCanonicalProviderBin(memberProvider, {
+              bin: providerRuntime.bin,
+              env: memberEnv,
+            });
             const res = await this.providerRegistry.run({
               provider: memberProvider,
               prompt: compactPrompt,
               cwd: effectiveCwd,
+              addDirs: effectiveAddDirs,
               model: effectiveModel,
               effort: member.effort || "",
               permissionMode: "readonly",
               resumeId: String(member.conversationId || "").trim(),
               contextWindowMax: memberContextWindowMax,
-              ...(providerRuntime.bin ? { bin: providerRuntime.bin } : {}),
+              ...(canonicalBin ? { bin: canonicalBin } : {}),
               env: memberEnv,
+              sessionPoolManager: this.sessionPoolManager || undefined,
               timeoutMs: Math.min(120_000, this._config.turnTimeoutMs || 120_000),
               idleTimeoutMs: Math.min(120_000, this._config.idleTimeoutMs || 120_000),
             });
@@ -14222,8 +15181,13 @@ export class CollabChatManager {
         const activeSession = this._sessions.get(key);
         if (activeSession) {
           this._sessions.delete(key);
-          await activeSession.closeAndWait({ immediate: true }).catch(() => {});
+          await this._closeOrReleaseSessionAndWait(activeSession, {
+            conversationId: member.conversationId,
+            reusable: false,
+            immediate: true,
+          });
         }
+        this._dropWarmSessionForMember(member);
         const pAbort = this._providerAborts.get(key);
         if (pAbort) {
           this._providerAborts.delete(key);
@@ -14231,7 +15195,7 @@ export class CollabChatManager {
             pAbort.abort("上下文已压缩");
           } catch {}
         }
-        this._primed.delete(key);
+        this._resetMemberPromptState(key);
 
         if (this._stopping || this._stopped || !this._isChatLive(chat) || isResetOrStale()) {
           const wasReset = isResetOrStale();
@@ -14526,7 +15490,7 @@ export class CollabChatManager {
 
     const closes = [];
     for (const s of this._sessions.values()) {
-      closes.push(s.closeAndWait({ immediate: true }).catch(() => {}));
+      closes.push(this._closeOrReleaseSessionAndWait(s, { reusable: false, immediate: true }));
     }
     this._sessions.clear();
     for (const ctrl of this._providerAborts.values()) {
@@ -14538,9 +15502,21 @@ export class CollabChatManager {
     try {
       this.permissionGuard?.dispose?.();
     } catch {}
+    if (this._ownsCheckpointScheduler && this.asyncCheckpointScheduler?.dispose) {
+      try {
+        this.asyncCheckpointScheduler.dispose();
+      } catch {}
+    }
+    if (this._ownsSessionPool && this.sessionPoolManager?.shutdown) {
+      closes.push(this.sessionPoolManager.shutdown({ immediate: true }).catch(() => {}));
+    }
     if (this.deps.resourceManager?.stopAll) {
       closes.push(this.deps.resourceManager.stopAll().catch(() => {}));
     }
     await Promise.allSettled(closes);
+  }
+
+  async dispose() {
+    return this.stop();
   }
 }

@@ -1,0 +1,1092 @@
+/**
+ * Fine-grained SSE Delta Event Bus.
+ *
+ * Replaces full-chat `chat_updated` broadcasts with scoped, coalesced incremental
+ * events (`turn_stream`, `member_progress`, `message_appended`, `message_updated`,
+ * `chat_meta_delta`) while preserving backwards compatibility for legacy clients.
+ *
+ * Zero external dependencies — pure Node 22 ESM.
+ */
+
+export const DEFAULT_COALESCE_WINDOW_MS = 32;
+export const DEFAULT_MAX_BACKPRESSURE_BYTES = 2 * 1024 * 1024;
+export const DEFAULT_MAX_COALESCE_BYTES = 64 * 1024;
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function deepEqual(a, b, depth = 0) {
+  if (Object.is(a, b)) return true;
+  if (depth > 8) return false;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  const aIsArr = Array.isArray(a);
+  const bIsArr = Array.isArray(b);
+  if (aIsArr !== bIsArr) return false;
+  if (aIsArr) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!deepEqual(a[i], b[i], depth + 1)) return false;
+    }
+    return true;
+  }
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i++) {
+    const k = keysA[i];
+    if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
+    if (!deepEqual(a[k], b[k], depth + 1)) return false;
+  }
+  return true;
+}
+
+function cloneSafe(value) {
+  if (value === null || value === undefined || typeof value !== "object") return value;
+  try {
+    return structuredClone(value);
+  } catch {
+    return JSON.parse(JSON.stringify(value));
+  }
+}
+
+function normalizeChatIdSet(chatIds) {
+  const out = new Set();
+  if (!Array.isArray(chatIds) && !(chatIds instanceof Set)) return out;
+  for (const raw of chatIds) {
+    const id = String(raw || "").trim();
+    if (id) out.add(id);
+  }
+  return out;
+}
+
+function formatSseFrame(eventName, data) {
+  return `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
+}
+
+function roundPct(value) {
+  if (!Number.isFinite(value)) return 0;
+  return Math.round(value * 100) / 100;
+}
+
+/**
+ * Compute a compact incremental patch between two workLog arrays.
+ *
+ * Returns `{ mode: 'noop' | 'patch' | 'replace', ops: [...], totalLength }`.
+ * - `mode: 'noop'`    -> arrays are identical, nothing to send.
+ * - `mode: 'patch'`   -> `ops` contains only `update`, `set`, or `append` operations.
+ * - `mode: 'replace'` -> `ops` contains `[{ op: 'replace', items }]` (used on reset/shrink/ID mismatch).
+ */
+export function computeWorkLogPatch(prevWorkLog = [], nextWorkLog = []) {
+  const prev = Array.isArray(prevWorkLog) ? prevWorkLog : [];
+  const next = Array.isArray(nextWorkLog) ? nextWorkLog : [];
+
+  if (prev === next || (prev.length === 0 && next.length === 0)) {
+    return { mode: "noop", ops: [], totalLength: next.length };
+  }
+
+  // WorkLog was cleared or truncated (e.g. new turn started or sliding window shifted)
+  if (next.length < prev.length) {
+    return {
+      mode: "replace",
+      ops: [{ op: "replace", items: cloneSafe(next) }],
+      totalLength: next.length,
+    };
+  }
+
+  const ops = [];
+  const sharedLen = prev.length;
+
+  for (let i = 0; i < sharedLen; i++) {
+    const pItem = prev[i];
+    const nItem = next[i];
+    if (deepEqual(pItem, nItem)) continue;
+
+    // If both entries carry non-empty IDs and they diverge, the list was reset/reordered -> replace
+    const pId = isPlainObject(pItem) ? String(pItem.id || "").trim() : "";
+    const nId = isPlainObject(nItem) ? String(nItem.id || "").trim() : "";
+    if (pId && nId && pId !== nId) {
+      return {
+        mode: "replace",
+        ops: [{ op: "replace", items: cloneSafe(next) }],
+        totalLength: next.length,
+      };
+    }
+
+    if (isPlainObject(pItem) && isPlainObject(nItem)) {
+      let hasDeletedKey = false;
+      for (const k of Object.keys(pItem)) {
+        if (!Object.prototype.hasOwnProperty.call(nItem, k)) {
+          hasDeletedKey = true;
+          break;
+        }
+      }
+      if (hasDeletedKey) {
+        ops.push({
+          op: "set",
+          index: i,
+          ...(nId ? { id: nId } : {}),
+          item: cloneSafe(nItem),
+        });
+      } else {
+        const patch = {};
+        for (const k of Object.keys(nItem)) {
+          if (!Object.prototype.hasOwnProperty.call(pItem, k) || !deepEqual(pItem[k], nItem[k])) {
+            patch[k] = cloneSafe(nItem[k]);
+          }
+        }
+        ops.push({
+          op: "update",
+          index: i,
+          ...(nId ? { id: nId } : {}),
+          patch,
+        });
+      }
+    } else {
+      ops.push({
+        op: "set",
+        index: i,
+        item: cloneSafe(nItem),
+      });
+    }
+  }
+
+  for (let i = sharedLen; i < next.length; i++) {
+    ops.push({
+      op: "append",
+      index: i,
+      item: cloneSafe(next[i]),
+    });
+  }
+
+  if (ops.length === 0) {
+    return { mode: "noop", ops: [], totalLength: next.length };
+  }
+
+  // If almost the entire pre-existing list changed in-place, a full replace is smaller & cleaner
+  if (sharedLen >= 4) {
+    let existingTouched = 0;
+    for (let i = 0; i < ops.length; i++) {
+      if (ops[i].op !== "append") existingTouched++;
+    }
+    if (existingTouched > sharedLen * 0.7) {
+      return {
+        mode: "replace",
+        ops: [{ op: "replace", items: cloneSafe(next) }],
+        totalLength: next.length,
+      };
+    }
+  }
+
+  return { mode: "patch", ops, totalLength: next.length };
+}
+
+/**
+ * Pure helper to apply a patch produced by `computeWorkLogPatch` onto an existing array.
+ */
+export function applyWorkLogPatch(prevWorkLog = [], patchObj = null) {
+  const base = Array.isArray(prevWorkLog) ? prevWorkLog.map((item) => cloneSafe(item)) : [];
+  if (!patchObj || typeof patchObj !== "object" || patchObj.mode === "noop") {
+    return base;
+  }
+  const ops = Array.isArray(patchObj.ops) ? patchObj.ops : [];
+  if (patchObj.mode === "replace") {
+    const replaceOp = ops.find((op) => op && op.op === "replace");
+    if (replaceOp && Array.isArray(replaceOp.items)) {
+      return cloneSafe(replaceOp.items);
+    }
+    if (Array.isArray(patchObj.items)) {
+      return cloneSafe(patchObj.items);
+    }
+    return [];
+  }
+  for (const op of ops) {
+    if (!op || typeof op !== "object") continue;
+    if (op.op === "append") {
+      if (Number.isInteger(op.index) && op.index >= 0 && op.index < base.length) {
+        base[op.index] = cloneSafe(op.item);
+      } else {
+        base.push(cloneSafe(op.item));
+      }
+    } else if (op.op === "set") {
+      if (Number.isInteger(op.index) && op.index >= 0) {
+        base[op.index] = cloneSafe(op.item);
+      }
+    } else if (op.op === "update") {
+      let targetIdx = Number.isInteger(op.index) ? op.index : -1;
+      if (op.id && (targetIdx < 0 || targetIdx >= base.length || base[targetIdx]?.id !== op.id)) {
+        const found = base.findIndex((item) => item && item.id === op.id);
+        if (found >= 0) targetIdx = found;
+      }
+      if (targetIdx >= 0 && targetIdx < base.length && isPlainObject(base[targetIdx]) && isPlainObject(op.patch)) {
+        base[targetIdx] = { ...base[targetIdx], ...cloneSafe(op.patch) };
+      }
+    }
+  }
+  return base;
+}
+
+export class SseDeltaBus {
+  constructor({
+    coalesceWindowMs = DEFAULT_COALESCE_WINDOW_MS,
+    maxBackpressureBytes = DEFAULT_MAX_BACKPRESSURE_BYTES,
+    softBackpressureBytes = null,
+    maxCoalesceBytes = DEFAULT_MAX_COALESCE_BYTES,
+    disconnectOnHardBackpressure = true,
+    nowFn = () => Date.now(),
+    logger = null,
+  } = {}) {
+    const winMs = Number(coalesceWindowMs);
+    this.coalesceWindowMs = Number.isFinite(winMs) && winMs >= 0 ? winMs : DEFAULT_COALESCE_WINDOW_MS;
+
+    const maxBp = Number(maxBackpressureBytes);
+    this.maxBackpressureBytes = Number.isFinite(maxBp) && maxBp > 0 ? maxBp : DEFAULT_MAX_BACKPRESSURE_BYTES;
+
+    const softBp = Number(softBackpressureBytes);
+    this.softBackpressureBytes =
+      Number.isFinite(softBp) && softBp > 0 && softBp < this.maxBackpressureBytes
+        ? softBp
+        : Math.floor(this.maxBackpressureBytes * 0.5);
+
+    const maxCoal = Number(maxCoalesceBytes);
+    this.maxCoalesceBytes = Number.isFinite(maxCoal) && maxCoal > 0 ? maxCoal : DEFAULT_MAX_COALESCE_BYTES;
+    this.disconnectOnHardBackpressure = Boolean(disconnectOnHardBackpressure);
+    this._now = typeof nowFn === "function" ? nowFn : () => Date.now();
+    this._logger = logger;
+
+    this._clients = new Map(); // clientId -> ClientRecord
+    this._streamBuffers = new Map(); // `${chatId}\0${memberId}` -> CoalesceEntry
+    this._streamSeqs = new Map(); // `${chatId}\0${memberId}` -> number
+    this._lastWorkLogs = new Map(); // `${chatId}\0${memberId}` -> Array
+    this._chatFullSizeBytes = new Map(); // chatId -> number (cached full `chat_updated` frame bytes)
+
+    this._stats = {
+      deltaBytesSent: 0,
+      legacyBytesSent: 0,
+      legacyEquivalentBytes: 0,
+      coalescedFrames: 0,
+      turnStreamChunksReceived: 0,
+      turnStreamFramesSent: 0,
+      deltaEventsSent: 0,
+      legacyEventsSent: 0,
+      backpressureDrops: 0,
+      backpressureDisconnects: 0,
+      writeErrors: 0,
+    };
+  }
+
+  static computeWorkLogPatch(prevWorkLog, nextWorkLog) {
+    return computeWorkLogPatch(prevWorkLog, nextWorkLog);
+  }
+
+  static applyWorkLogPatch(prevWorkLog, patch) {
+    return applyWorkLogPatch(prevWorkLog, patch);
+  }
+
+  computeWorkLogPatch(prevWorkLog, nextWorkLog) {
+    return computeWorkLogPatch(prevWorkLog, nextWorkLog);
+  }
+
+  applyWorkLogPatch(prevWorkLog, patch) {
+    return applyWorkLogPatch(prevWorkLog, patch);
+  }
+
+  /**
+   * Register an SSE response stream.
+   * When `activeChatIds` is omitted or empty `[]`, the client is treated as an
+   * unfocused (wildcard) subscriber that receives events for all chats until
+   * `setClientFocus()` narrows its scope.
+   */
+  registerClient(clientId, res, { activeChatIds = [], supportsDelta = true } = {}) {
+    const id = String(clientId || "").trim();
+    if (!id) throw new Error("registerClient requires a non-empty clientId");
+    if (!res || typeof res.write !== "function") {
+      throw new Error("registerClient requires a writable response object");
+    }
+
+    if (this._clients.has(id)) {
+      this.unregisterClient(id);
+    }
+
+    const focusSet = normalizeChatIdSet(activeChatIds);
+    const hasWildcard = focusSet.has("*");
+    if (hasWildcard) focusSet.clear();
+
+    const record = {
+      id,
+      res,
+      supportsDelta: Boolean(supportsDelta),
+      activeChatIds: focusSet,
+      focusDeclared: !hasWildcard && focusSet.size > 0,
+      registeredAt: this._now(),
+      bytesSent: 0,
+      framesSent: 0,
+      droppedFrames: 0,
+      _cleanup: null,
+    };
+
+    if (typeof res.once === "function") {
+      const onGone = () => {
+        if (this._clients.get(id) === record) {
+          this.unregisterClient(id);
+        }
+      };
+      record._cleanup = onGone;
+      try {
+        res.once("close", onGone);
+        res.once("error", onGone);
+      } catch {
+        record._cleanup = null;
+      }
+    }
+
+    this._clients.set(id, record);
+    return {
+      clientId: id,
+      supportsDelta: record.supportsDelta,
+      activeChatIds: Array.from(record.activeChatIds),
+      focusDeclared: record.focusDeclared,
+    };
+  }
+
+  unregisterClient(clientId) {
+    const id = String(clientId || "").trim();
+    const record = this._clients.get(id);
+    if (!record) return false;
+    this._clients.delete(id);
+    if (record._cleanup && record.res) {
+      const detach = record.res.off || record.res.removeListener;
+      if (typeof detach === "function") {
+        try {
+          detach.call(record.res, "close", record._cleanup);
+          detach.call(record.res, "error", record._cleanup);
+        } catch {
+          // Ignore detach failure on closed stream
+        }
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Update the set of chatIds actively viewed by a client (main view / split pane).
+   * - Passing `null` or `["*"]` resets the client to unfocused wildcard mode.
+   * - Passing `[]` explicitly declares no chats are currently focused (still receives `chat_meta_delta`).
+   */
+  setClientFocus(clientId, chatIds) {
+    const id = String(clientId || "").trim();
+    const record = this._clients.get(id);
+    if (!record) return false;
+
+    if (chatIds === null || chatIds === undefined) {
+      record.activeChatIds.clear();
+      record.focusDeclared = false;
+      return true;
+    }
+
+    const focusSet = normalizeChatIdSet(chatIds);
+    if (focusSet.has("*")) {
+      record.activeChatIds.clear();
+      record.focusDeclared = false;
+      return true;
+    }
+
+    record.activeChatIds = focusSet;
+    record.focusDeclared = true;
+    return true;
+  }
+
+  /**
+   * Record or update the serialized full-chat SSE frame byte size for a chatId,
+   * used to compute accurate `legacyEquivalentBytes` and `bandwidthSavedPct`.
+   */
+  setChatFullSizeEstimate(chatId, bytesOrChatPayload) {
+    const cleanChatId = String(chatId || "").trim();
+    if (!cleanChatId) return 0;
+    let bytes = 0;
+    if (typeof bytesOrChatPayload === "number" && Number.isFinite(bytesOrChatPayload) && bytesOrChatPayload > 0) {
+      bytes = Math.floor(bytesOrChatPayload);
+    } else if (bytesOrChatPayload && typeof bytesOrChatPayload === "object") {
+      const wrapped =
+        bytesOrChatPayload.chat && !bytesOrChatPayload.id ? bytesOrChatPayload : { chat: bytesOrChatPayload };
+      bytes = Buffer.byteLength(formatSseFrame("chat_updated", wrapped), "utf8");
+    }
+    if (bytes > 0) {
+      this._chatFullSizeBytes.set(cleanChatId, bytes);
+    }
+    return bytes;
+  }
+
+  _streamKey(chatId, memberId) {
+    return `${String(chatId || "").trim()}\0${String(memberId || "").trim()}`;
+  }
+
+  _countDeltaClients() {
+    let count = 0;
+    for (const client of this._clients.values()) {
+      if (client.supportsDelta) count++;
+    }
+    return count;
+  }
+
+  _isClientInterestedInChat(client, chatId) {
+    if (!client.supportsDelta) return false;
+    if (!client.focusDeclared) return true;
+    return client.activeChatIds.has(chatId);
+  }
+
+  _resolveEquivalentFullBytes(chatId, explicitBytes) {
+    const explicit = Number(explicitBytes);
+    if (Number.isFinite(explicit) && explicit > 0) {
+      return Math.floor(explicit);
+    }
+    return this._chatFullSizeBytes.get(chatId) || 0;
+  }
+
+  _writeFrameToTargets(targets, frameText, { droppable = false, isLegacy = false, trackBytes = true } = {}) {
+    if (!targets.length) {
+      return { recipients: 0, bytesSent: 0, frameBytes: 0, dropped: 0 };
+    }
+    const frameBytes = Buffer.byteLength(frameText, "utf8");
+    let recipients = 0;
+    let bytesSent = 0;
+    let dropped = 0;
+
+    for (const client of targets) {
+      const res = client.res;
+      if (!res || res.destroyed || res.writableEnded) {
+        this.unregisterClient(client.id);
+        continue;
+      }
+
+      const queuedBytes = Number(res.writableLength || 0);
+      if (queuedBytes > this.maxBackpressureBytes) {
+        this._stats.backpressureDrops++;
+        client.droppedFrames++;
+        dropped++;
+        if (this.disconnectOnHardBackpressure) {
+          this._stats.backpressureDisconnects++;
+          this.unregisterClient(client.id);
+          try {
+            res.destroy?.();
+          } catch {
+            // Ignore destroy error
+          }
+        }
+        continue;
+      }
+
+      if (droppable && queuedBytes > this.softBackpressureBytes) {
+        this._stats.backpressureDrops++;
+        client.droppedFrames++;
+        dropped++;
+        continue;
+      }
+
+      try {
+        res.write(frameText);
+        recipients++;
+        bytesSent += frameBytes;
+        client.bytesSent += frameBytes;
+        client.framesSent++;
+      } catch (err) {
+        this._stats.writeErrors++;
+        this._logger?.warn?.(`[sse-delta-bus] write failed for client ${client.id}: ${err?.message || err}`);
+        this.unregisterClient(client.id);
+      }
+    }
+
+    if (trackBytes && bytesSent > 0) {
+      if (isLegacy) {
+        this._stats.legacyBytesSent += bytesSent;
+      } else {
+        this._stats.deltaBytesSent += bytesSent;
+      }
+    }
+
+    return { recipients, bytesSent, frameBytes, dropped };
+  }
+
+  _accountLegacyEquivalent(chatId, explicitBytes, deltaClientCohortSize) {
+    if (deltaClientCohortSize <= 0) return 0;
+    const perClientFullBytes = this._resolveEquivalentFullBytes(chatId, explicitBytes);
+    if (perClientFullBytes <= 0) return 0;
+    const equiv = perClientFullBytes * deltaClientCohortSize;
+    this._stats.legacyEquivalentBytes += equiv;
+    return equiv;
+  }
+
+  /**
+   * Emit streaming text / thinking / activity deltas for a member turn.
+   * Coalesces rapid chunks for the same `(chatId, memberId)` within `coalesceWindowMs` (default 32ms)
+   * into a single `event: turn_stream` frame while preserving exact order and sequence numbers.
+   */
+  emitTurnStream({
+    chatId,
+    memberId,
+    seq,
+    textDelta = "",
+    thinkingDelta = "",
+    activity = "",
+    reset = false,
+    turnId = "",
+    equivalentFullChatBytes = 0,
+  } = {}) {
+    const cleanChatId = String(chatId || "").trim();
+    const cleanMemberId = String(memberId || "").trim();
+    if (!cleanChatId || !cleanMemberId) {
+      return { queued: false, flushed: false, bytesSent: 0, recipients: 0 };
+    }
+
+    const text = typeof textDelta === "string" ? textDelta : String(textDelta ?? "");
+    const thinking = typeof thinkingDelta === "string" ? thinkingDelta : String(thinkingDelta ?? "");
+    const act = typeof activity === "string" ? activity : String(activity ?? "");
+    const isReset = Boolean(reset);
+
+    if (!text && !thinking && !act && !isReset) {
+      return { queued: false, flushed: false, bytesSent: 0, recipients: 0 };
+    }
+
+    const key = this._streamKey(cleanChatId, cleanMemberId);
+
+    // If a new reset arrives while previous deltas are still buffered, flush the prior segment first
+    if (isReset && this._streamBuffers.has(key)) {
+      this._flushStreamKey(key);
+    }
+
+    const prevSeq = this._streamSeqs.get(key) || 0;
+    const resolvedSeq = Number.isFinite(Number(seq)) ? Number(seq) : prevSeq + 1;
+    this._streamSeqs.set(key, resolvedSeq);
+    this._stats.turnStreamChunksReceived++;
+
+    let buf = this._streamBuffers.get(key);
+    if (!buf) {
+      buf = {
+        key,
+        chatId: cleanChatId,
+        memberId: cleanMemberId,
+        seq: resolvedSeq,
+        firstSeq: resolvedSeq,
+        textDelta: text,
+        thinkingDelta: thinking,
+        activity: act,
+        reset: isReset,
+        turnId: String(turnId || "").trim(),
+        chunks: 1,
+        bufferedBytes: Buffer.byteLength(text, "utf8") + Buffer.byteLength(thinking, "utf8"),
+        equivalentFullChatBytes: Number(equivalentFullChatBytes) || 0,
+        updatedAt: this._now(),
+        timer: null,
+      };
+      this._streamBuffers.set(key, buf);
+    } else {
+      buf.seq = resolvedSeq;
+      if (text) {
+        buf.textDelta += text;
+        buf.bufferedBytes += Buffer.byteLength(text, "utf8");
+      }
+      if (thinking) {
+        buf.thinkingDelta += thinking;
+        buf.bufferedBytes += Buffer.byteLength(thinking, "utf8");
+      }
+      if (act) buf.activity = act;
+      if (turnId) buf.turnId = String(turnId).trim();
+      if (Number(equivalentFullChatBytes) > buf.equivalentFullChatBytes) {
+        buf.equivalentFullChatBytes = Number(equivalentFullChatBytes);
+      }
+      buf.chunks++;
+      buf.updatedAt = this._now();
+    }
+
+    if (this.coalesceWindowMs === 0 || buf.bufferedBytes >= this.maxCoalesceBytes) {
+      const res = this._flushStreamKey(key);
+      return { queued: false, flushed: true, ...res };
+    }
+
+    if (!buf.timer) {
+      buf.timer = setTimeout(() => {
+        buf.timer = null;
+        this._flushStreamKey(key);
+      }, this.coalesceWindowMs);
+      buf.timer.unref?.();
+    }
+
+    return { queued: true, flushed: false, seq: resolvedSeq, pendingChunks: buf.chunks };
+  }
+
+  _flushStreamKey(key) {
+    const buf = this._streamBuffers.get(key);
+    if (!buf) return { flushedFrames: 0, bytesSent: 0, recipients: 0 };
+
+    if (buf.timer) {
+      clearTimeout(buf.timer);
+      buf.timer = null;
+    }
+    this._streamBuffers.delete(key);
+
+    if (buf.chunks > 1) {
+      this._stats.coalescedFrames += buf.chunks - 1;
+    }
+
+    const deltaCohortSize = this._countDeltaClients();
+    const targets = [];
+    for (const client of this._clients.values()) {
+      if (this._isClientInterestedInChat(client, buf.chatId)) {
+        targets.push(client);
+      }
+    }
+
+    if (deltaCohortSize > 0) {
+      this._accountLegacyEquivalent(buf.chatId, buf.equivalentFullChatBytes, deltaCohortSize);
+    }
+
+    if (targets.length === 0) {
+      return { flushedFrames: 0, bytesSent: 0, recipients: 0 };
+    }
+
+    const payload = {
+      chatId: buf.chatId,
+      memberId: buf.memberId,
+      seq: buf.seq,
+      textDelta: buf.textDelta,
+      thinkingDelta: buf.thinkingDelta,
+      ...(buf.activity ? { activity: buf.activity } : {}),
+      ...(buf.reset ? { reset: true } : {}),
+      ...(buf.turnId ? { turnId: buf.turnId } : {}),
+      ...(buf.chunks > 1 ? { coalesced: buf.chunks } : {}),
+      updatedAt: buf.updatedAt,
+    };
+
+    const frame = formatSseFrame("turn_stream", payload);
+    const writeRes = this._writeFrameToTargets(targets, frame, { droppable: true, isLegacy: false });
+    if (writeRes.recipients > 0) {
+      this._stats.turnStreamFramesSent++;
+      this._stats.deltaEventsSent++;
+    }
+    return {
+      flushedFrames: writeRes.recipients > 0 ? 1 : 0,
+      bytesSent: writeRes.bytesSent,
+      recipients: writeRes.recipients,
+    };
+  }
+
+  /**
+   * Immediately flush pending coalesced `turn_stream` buffers.
+   * - `(chatId, memberId)`: flush that single member stream.
+   * - `(chatId)`: flush all member streams in that chat.
+   * - `()`: flush all pending streams across all chats.
+   */
+  flushTurnStream(chatId = "", memberId = "") {
+    const cleanChatId = String(chatId || "").trim();
+    const cleanMemberId = String(memberId || "").trim();
+
+    if (cleanChatId && cleanMemberId) {
+      return this._flushStreamKey(this._streamKey(cleanChatId, cleanMemberId));
+    }
+
+    const keysToFlush = [];
+    for (const [key, buf] of this._streamBuffers.entries()) {
+      if (!cleanChatId || buf.chatId === cleanChatId) {
+        keysToFlush.push(key);
+      }
+    }
+
+    let flushedFrames = 0;
+    let bytesSent = 0;
+    let recipients = 0;
+    for (const key of keysToFlush) {
+      const r = this._flushStreamKey(key);
+      flushedFrames += r.flushedFrames;
+      bytesSent += r.bytesSent;
+      recipients += r.recipients;
+    }
+    return { flushedFrames, bytesSent, recipients };
+  }
+
+  /**
+   * Emit scoped member runtime progress (busy/status/progress/workLogPatch/planSteps/usage)
+   * only to delta clients focused on `chatId` (or unfocused wildcard delta clients).
+   * If `workLog` is supplied without `workLogPatch`, diffs automatically against the previous workLog.
+   */
+  emitMemberProgress({
+    chatId,
+    memberId,
+    busy,
+    inTurn,
+    status,
+    lastActivity,
+    activity,
+    progress,
+    workLogPatch,
+    workLog,
+    planSteps,
+    usage,
+    updatedAt,
+    equivalentFullChatBytes = 0,
+  } = {}) {
+    const cleanChatId = String(chatId || "").trim();
+    const cleanMemberId = String(memberId || "").trim();
+    if (!cleanChatId || !cleanMemberId) {
+      return { recipients: 0, bytesSent: 0, frameBytes: 0 };
+    }
+
+    let resolvedWorkLogPatch = workLogPatch;
+    if (resolvedWorkLogPatch === undefined && Array.isArray(workLog)) {
+      const key = this._streamKey(cleanChatId, cleanMemberId);
+      const prev = this._lastWorkLogs.get(key) || [];
+      const diff = computeWorkLogPatch(prev, workLog);
+      this._lastWorkLogs.set(key, cloneSafe(workLog));
+      if (diff.mode !== "noop") {
+        resolvedWorkLogPatch = diff;
+      }
+    }
+    if (resolvedWorkLogPatch && resolvedWorkLogPatch.mode === "noop") {
+      resolvedWorkLogPatch = undefined;
+    }
+
+    const deltaCohortSize = this._countDeltaClients();
+    if (deltaCohortSize > 0) {
+      this._accountLegacyEquivalent(cleanChatId, equivalentFullChatBytes, deltaCohortSize);
+    }
+
+    const targets = [];
+    for (const client of this._clients.values()) {
+      if (this._isClientInterestedInChat(client, cleanChatId)) {
+        targets.push(client);
+      }
+    }
+    if (targets.length === 0) {
+      return { recipients: 0, bytesSent: 0, frameBytes: 0, workLogPatch: resolvedWorkLogPatch || null };
+    }
+
+    const payload = {
+      chatId: cleanChatId,
+      memberId: cleanMemberId,
+      ...(busy !== undefined ? { busy: Boolean(busy) } : {}),
+      ...(inTurn !== undefined ? { inTurn: Boolean(inTurn) } : {}),
+      ...(status !== undefined ? { status } : {}),
+      ...(lastActivity !== undefined ? { lastActivity: String(lastActivity ?? "") } : {}),
+      ...(activity !== undefined ? { activity: String(activity ?? "") } : {}),
+      ...(progress !== undefined ? { progress } : {}),
+      ...(resolvedWorkLogPatch !== undefined ? { workLogPatch: resolvedWorkLogPatch } : {}),
+      ...(planSteps !== undefined ? { planSteps } : {}),
+      ...(usage !== undefined ? { usage } : {}),
+      updatedAt: updatedAt ?? this._now(),
+    };
+
+    const frame = formatSseFrame("member_progress", payload);
+    const res = this._writeFrameToTargets(targets, frame, { droppable: true, isLegacy: false });
+    if (res.recipients > 0) {
+      this._stats.deltaEventsSent++;
+    }
+    return { ...res, workLogPatch: resolvedWorkLogPatch || null };
+  }
+
+  /**
+   * Emit a single appended timeline message incrementally (`event: message_appended`).
+   * Automatically flushes any pending `turn_stream` buffer for the message's sender first
+   * to guarantee strict wire ordering.
+   */
+  emitMessageAppended({
+    chatId,
+    memberId,
+    message,
+    updatedAt,
+    unreadCount,
+    lastMessagePreview,
+    equivalentFullChatBytes = 0,
+  } = {}) {
+    const cleanChatId = String(chatId || "").trim();
+    if (!cleanChatId || !message) {
+      return { recipients: 0, bytesSent: 0, frameBytes: 0 };
+    }
+
+    const senderMemberId = String(
+      message?.memberId || message?.fromMemberId || message?.sender?.memberId || memberId || "",
+    ).trim();
+    if (senderMemberId) {
+      const streamKey = this._streamKey(cleanChatId, senderMemberId);
+      if (this._streamBuffers.has(streamKey)) {
+        this._flushStreamKey(streamKey);
+      }
+    }
+
+    const deltaCohortSize = this._countDeltaClients();
+    if (deltaCohortSize > 0) {
+      this._accountLegacyEquivalent(cleanChatId, equivalentFullChatBytes, deltaCohortSize);
+    }
+
+    const targets = [];
+    for (const client of this._clients.values()) {
+      if (this._isClientInterestedInChat(client, cleanChatId)) {
+        targets.push(client);
+      }
+    }
+    if (targets.length === 0) {
+      return { recipients: 0, bytesSent: 0, frameBytes: 0 };
+    }
+
+    const payload = {
+      chatId: cleanChatId,
+      message,
+      updatedAt: updatedAt ?? this._now(),
+      ...(unreadCount !== undefined ? { unreadCount } : {}),
+      ...(lastMessagePreview !== undefined ? { lastMessagePreview } : {}),
+    };
+
+    const frame = formatSseFrame("message_appended", payload);
+    const res = this._writeFrameToTargets(targets, frame, { droppable: false, isLegacy: false });
+    if (res.recipients > 0) {
+      this._stats.deltaEventsSent++;
+    }
+    return res;
+  }
+
+  /**
+   * Emit a patch for an existing message (`event: message_updated`).
+   */
+  emitMessageUpdated({ chatId, messageId, patch, updatedAt, equivalentFullChatBytes = 0 } = {}) {
+    const cleanChatId = String(chatId || "").trim();
+    const cleanMessageId = String(messageId || "").trim();
+    if (!cleanChatId || !cleanMessageId || !patch || typeof patch !== "object") {
+      return { recipients: 0, bytesSent: 0, frameBytes: 0 };
+    }
+
+    const deltaCohortSize = this._countDeltaClients();
+    if (deltaCohortSize > 0) {
+      this._accountLegacyEquivalent(cleanChatId, equivalentFullChatBytes, deltaCohortSize);
+    }
+
+    const targets = [];
+    for (const client of this._clients.values()) {
+      if (this._isClientInterestedInChat(client, cleanChatId)) {
+        targets.push(client);
+      }
+    }
+    if (targets.length === 0) {
+      return { recipients: 0, bytesSent: 0, frameBytes: 0 };
+    }
+
+    const payload = {
+      chatId: cleanChatId,
+      messageId: cleanMessageId,
+      patch,
+      updatedAt: updatedAt ?? this._now(),
+    };
+
+    const frame = formatSseFrame("message_updated", payload);
+    const res = this._writeFrameToTargets(targets, frame, { droppable: false, isLegacy: false });
+    if (res.recipients > 0) {
+      this._stats.deltaEventsSent++;
+    }
+    return res;
+  }
+
+  /**
+   * Broadcast a lightweight sidebar/topbar metadata patch to ALL delta clients
+   * regardless of active chat focus (`event: chat_meta_delta`, strictly excluding `timeline`).
+   *
+   * Accepts both canonical `{ chatId, patch: { ... }, updatedAt }` and flat
+   * `{ chatId, updatedAt, unreadCount, ... }` payloads defensively.
+   */
+  emitChatMetaDelta(rawPayload = {}) {
+    if (!rawPayload || typeof rawPayload !== "object") {
+      return { recipients: 0, bytesSent: 0, frameBytes: 0 };
+    }
+    const cleanChatId = String(rawPayload.chatId || "").trim();
+    if (!cleanChatId) {
+      return { recipients: 0, bytesSent: 0, frameBytes: 0 };
+    }
+
+    const equivalentFullChatBytes = rawPayload.equivalentFullChatBytes || 0;
+    let sourcePatch = null;
+    if (isPlainObject(rawPayload.patch)) {
+      sourcePatch = rawPayload.patch;
+    } else if (rawPayload.patch === undefined) {
+      // Defensive compatibility for flat payloads: collect all valid meta fields except envelope keys
+      const synthesized = {};
+      for (const key of Object.keys(rawPayload)) {
+        if (
+          key === "chatId" ||
+          key === "type" ||
+          key === "patch" ||
+          key === "timeline" ||
+          key === "equivalentFullChatBytes" ||
+          key === "__proto__" ||
+          key === "constructor" ||
+          key === "prototype"
+        ) {
+          continue;
+        }
+        if (rawPayload[key] !== undefined) {
+          synthesized[key] = rawPayload[key];
+        }
+      }
+      sourcePatch = synthesized;
+    } else {
+      return { recipients: 0, bytesSent: 0, frameBytes: 0 };
+    }
+
+    const safePatch = {};
+    for (const key of Object.keys(sourcePatch)) {
+      if (
+        key === "timeline" ||
+        key === "__proto__" ||
+        key === "constructor" ||
+        key === "prototype"
+      ) {
+        continue;
+      }
+      if (sourcePatch[key] !== undefined) {
+        safePatch[key] = sourcePatch[key];
+      }
+    }
+
+    if (Object.keys(safePatch).length === 0) {
+      return { recipients: 0, bytesSent: 0, frameBytes: 0 };
+    }
+
+    const targets = [];
+    for (const client of this._clients.values()) {
+      if (client.supportsDelta) targets.push(client);
+    }
+
+    if (targets.length > 0) {
+      this._accountLegacyEquivalent(cleanChatId, equivalentFullChatBytes, targets.length);
+    }
+    if (targets.length === 0) {
+      return { recipients: 0, bytesSent: 0, frameBytes: 0 };
+    }
+
+    const payload = {
+      chatId: cleanChatId,
+      patch: safePatch,
+      updatedAt: rawPayload.updatedAt ?? this._now(),
+    };
+
+    const frame = formatSseFrame("chat_meta_delta", payload);
+    const res = this._writeFrameToTargets(targets, frame, { droppable: false, isLegacy: false });
+    if (res.recipients > 0) {
+      this._stats.deltaEventsSent++;
+    }
+    return res;
+  }
+
+  /**
+   * Emit a legacy full `chat_updated` payload to non-delta clients (`supportsDelta === false`),
+   * or to all clients when `{ forceAll: true }` (e.g. full resync).
+   */
+  emitLegacyFullChat(chatPayload, { forceAll = false } = {}) {
+    if (!chatPayload || typeof chatPayload !== "object") {
+      return { recipients: 0, bytesSent: 0, frameBytes: 0 };
+    }
+
+    const isAlreadyWrapped = Boolean(chatPayload.chat && !chatPayload.id);
+    const chatObj = isAlreadyWrapped ? chatPayload.chat : chatPayload;
+    const chatId = String(chatObj?.id || "").trim();
+
+    const targets = [];
+    for (const client of this._clients.values()) {
+      if (forceAll || !client.supportsDelta) {
+        targets.push(client);
+      }
+    }
+
+    if (targets.length === 0) {
+      return { recipients: 0, bytesSent: 0, frameBytes: 0 };
+    }
+
+    const frame = formatSseFrame("chat_updated", isAlreadyWrapped ? chatPayload : { chat: chatPayload });
+    const frameBytes = Buffer.byteLength(frame, "utf8");
+    if (chatId && frameBytes > 0) {
+      this._chatFullSizeBytes.set(chatId, frameBytes);
+    }
+
+    const res = this._writeFrameToTargets(targets, frame, { droppable: false, isLegacy: true });
+    if (res.recipients > 0) {
+      this._stats.legacyEventsSent++;
+    }
+    return res;
+  }
+
+  /**
+   * Send SSE keepalive ping comment to all registered clients.
+   */
+  broadcastPing() {
+    const targets = Array.from(this._clients.values());
+    if (targets.length === 0) return { recipients: 0, bytesSent: 0, frameBytes: 0 };
+    return this._writeFrameToTargets(targets, ": ping\n\n", { droppable: true, isLegacy: false, trackBytes: false });
+  }
+
+  /**
+   * Remove cached per-chat state (workLog baselines, sequence counters, size estimates).
+   */
+  clearChatState(chatId) {
+    const cleanChatId = String(chatId || "").trim();
+    if (!cleanChatId) return;
+    this._chatFullSizeBytes.delete(cleanChatId);
+    const prefix = `${cleanChatId}\0`;
+    for (const [key, buf] of this._streamBuffers.entries()) {
+      if (key.startsWith(prefix)) {
+        if (buf.timer) clearTimeout(buf.timer);
+        this._streamBuffers.delete(key);
+      }
+    }
+    for (const key of Array.from(this._streamSeqs.keys())) {
+      if (key.startsWith(prefix)) this._streamSeqs.delete(key);
+    }
+    for (const key of Array.from(this._lastWorkLogs.keys())) {
+      if (key.startsWith(prefix)) this._lastWorkLogs.delete(key);
+    }
+  }
+
+  getStats() {
+    const { deltaBytesSent, legacyEquivalentBytes } = this._stats;
+    const bandwidthSavedPct =
+      legacyEquivalentBytes > 0
+        ? roundPct(Math.max(0, ((legacyEquivalentBytes - deltaBytesSent) / legacyEquivalentBytes) * 100))
+        : 0;
+
+    let deltaClientCount = 0;
+    let legacyClientCount = 0;
+    for (const client of this._clients.values()) {
+      if (client.supportsDelta) deltaClientCount++;
+      else legacyClientCount++;
+    }
+
+    return {
+      deltaBytesSent,
+      legacyBytesSent: this._stats.legacyBytesSent,
+      legacyEquivalentBytes,
+      bandwidthSavedPct,
+      coalescedFrames: this._stats.coalescedFrames,
+      turnStreamChunksReceived: this._stats.turnStreamChunksReceived,
+      turnStreamFramesSent: this._stats.turnStreamFramesSent,
+      deltaEventsSent: this._stats.deltaEventsSent,
+      legacyEventsSent: this._stats.legacyEventsSent,
+      backpressureDrops: this._stats.backpressureDrops,
+      backpressureDisconnects: this._stats.backpressureDisconnects,
+      writeErrors: this._stats.writeErrors,
+      pendingStreamBuffers: this._streamBuffers.size,
+      clientCount: this._clients.size,
+      deltaClientCount,
+      legacyClientCount,
+    };
+  }
+
+  dispose() {
+    for (const buf of this._streamBuffers.values()) {
+      if (buf.timer) {
+        clearTimeout(buf.timer);
+        buf.timer = null;
+      }
+    }
+    this._streamBuffers.clear();
+    for (const clientId of Array.from(this._clients.keys())) {
+      this.unregisterClient(clientId);
+    }
+    this._streamSeqs.clear();
+    this._lastWorkLogs.clear();
+    this._chatFullSizeBytes.clear();
+  }
+}
