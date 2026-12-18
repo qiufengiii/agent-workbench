@@ -378,7 +378,7 @@ function createMockDocument() {
 
 function loadAppDeltaHarness() {
   const appSrc = fs.readFileSync(path.join(UI_DIR, "app.js"), "utf8");
-  const startMarker = "// ==================== Native ESM Delta, Stream Bubble, Virtualizer, Prewarm & Perf HUD ====================";
+  const startMarker = "// ==================== Native ESM Delta, Prewarm & Perf HUD ====================";
   const endMarker = '  es.addEventListener("context_compacting"';
   const startIdx = appSrc.indexOf(startMarker);
   const endIdx = appSrc.indexOf(endMarker, startIdx);
@@ -691,8 +691,9 @@ test("bootstrap.js mounts all Wave 1 modules to window.WorkbenchModules, dispatc
   ctrl.destroy();
 });
 
-test("src/ui/index.html loads stream-bubble.css before mobile.css, loads bootstrap.js module, and includes monitorPerfHudSlot", () => {
+test("src/ui/index.html loads stream-bubble.css before mobile.css, loads bootstrap.js module, includes monitorPerfHudSlot, and stream-bubble.css has zero message-area side effects", () => {
   const html = fs.readFileSync(path.join(UI_DIR, "index.html"), "utf8");
+  const css = fs.readFileSync(path.join(UI_DIR, "modules", "stream-bubble.css"), "utf8");
   const streamCssIdx = html.indexOf('<link rel="stylesheet" href="/modules/stream-bubble.css"');
   const mobileCssIdx = html.indexOf('<link rel="stylesheet" href="/mobile.css"');
   const bootstrapIdx = html.indexOf('<script type="module" src="/modules/bootstrap.js"></script>');
@@ -704,6 +705,7 @@ test("src/ui/index.html loads stream-bubble.css before mobile.css, loads bootstr
   assert.ok(mobileCssIdx > streamCssIdx, "stream-bubble.css must appear before mobile.css");
   assert.ok(bootstrapIdx >= 0, "bootstrap.js module script tag missing");
   assert.ok(monitorPanelIdx >= 0 && hudSlotIdx > monitorPanelIdx && hudSlotIdx < auditPanelIdx, "monitorPerfHudSlot must live inside settings-panel-monitor");
+  assert.equal(/\.gc-row\b|\.gc-live-card\b|\.gc-column\b|\.gc-bubble\b|\.composer-attached-bar\b/.test(css), false, "stream-bubble.css must never style original message or live-card selectors");
 });
 
 test("app.js connectSse connects /api/events?delta=1, reports focus on sse_hello, and avoids duplicate focus POSTs", async () => {
@@ -736,7 +738,7 @@ test("app.js connectSse connects /api/events?delta=1, reports focus on sse_hello
   assert.deepEqual(focusCalls()[1].body, { clientId: "client_abc", activeChatIds: ["chat_1", "chat_2"] });
 });
 
-test("app.js handles turn_stream -> message_appended seamless handoff, member_progress, message_updated, and chat_meta_delta without full timeline rebuild", () => {
+test("app.js ignores turn_stream on message DOM while driving original message flow via member_progress, message_appended, message_updated, and chat_meta_delta without full timeline rebuild", () => {
   const h = loadAppDeltaHarness();
   const { doc, sandbox } = h;
 
@@ -757,7 +759,7 @@ test("app.js handles turn_stream -> message_appended seamless handoff, member_pr
   };
   sandbox.state.chats = [chat];
 
-  // Mount primary pane with existing historical DOM node
+  // Mount primary pane with original 8e03cf6 DOM structure (no stream-bubbles-host, no virtual-timeline)
   const primaryPane = doc.registerId("primaryPane", doc.createElement("div"));
   primaryPane.innerHTML = `
     <div class="gc-pane" data-chat-pane-id="chat_1">
@@ -767,7 +769,6 @@ test("app.js handles turn_stream -> message_appended seamless handoff, member_pr
       <div class="chat-scroll" data-timeline-scroll>
         <div class="chat-column gc-column">
           <article class="gc-row" id="gc-msg-hist_1" data-msg-id="hist_1">请优化架构</article>
-          <div class="gc-stream-bubbles-host" data-stream-bubbles-host></div>
           <div class="live-stream-area hidden" data-live-stream></div>
         </div>
       </div>
@@ -781,21 +782,17 @@ test("app.js handles turn_stream -> message_appended seamless handoff, member_pr
   sandbox.connectSse();
   const es = h.eventSources[0];
 
-  // 1. Burst turn_stream deltas + stale out-of-order seq
+  // 1. turn_stream events are silently ignored -> ZERO custom stream bubbles / parallel bars injected into message DOM
   es.emit("turn_stream", { chatId: "chat_1", memberId: "mem_dev", seq: 1, textDelta: "正在", activity: "Read src/ui/app.js" });
   es.emit("turn_stream", { chatId: "chat_1", memberId: "mem_dev", seq: 2, textDelta: "优化中" });
-  es.emit("turn_stream", { chatId: "chat_1", memberId: "mem_dev", seq: 1, textDelta: "STALE_DUP" }); // ignored!
-
-  // Flush single rAF
   h.flushRafAll();
-  const streamBubble = primaryPane.querySelector('[data-stream-bubble="mem_dev"]');
-  assert.ok(streamBubble, "stream bubble should mount under [data-stream-bubbles-host]");
-  assert.ok(streamBubble.querySelector(".sb-content").innerHTML.includes("正在优化中"));
-  assert.ok(!streamBubble.querySelector(".sb-content").innerHTML.includes("STALE_DUP"));
+  assert.equal(primaryPane.querySelector("[data-stream-bubbles-host]"), null, "must never inject [data-stream-bubbles-host]");
+  assert.equal(primaryPane.querySelector("[data-stream-bubble]"), null, "must never render custom stream bubble");
+  assert.equal(primaryPane.querySelector(".sb-parallel-bar"), null, "must never render .sb-parallel-bar");
   assert.strictEqual(primaryPane.querySelector('[data-msg-id="hist_1"]'), histEl, "history DOM node must never be touched");
   assert.equal(gcCol._counters.innerHTMLWrites, colInnerWritesBefore, "gc-column must not rewrite innerHTML");
 
-  // 2. member_progress with workLogPatch -> updates liveWorkLog in place, never clones timeline
+  // 2. member_progress with workLogPatch -> updates liveWorkLog in place, never clones timeline, drives original updateLiveAreaForSlot
   es.emit("member_progress", {
     chatId: "chat_1",
     memberId: "mem_dev",
@@ -807,8 +804,9 @@ test("app.js handles turn_stream -> message_appended seamless handoff, member_pr
   assert.strictEqual(chat.timeline[0], histMsg);
   assert.equal(chat.members[0].runtime.liveWorkLog.length, 1);
   assert.equal(h.calls.updateLiveArea.length, 1);
+  assert.ok(h.calls.syncContextMeter.includes("chat_1"));
 
-  // 3. message_appended -> clears streaming bubble seamlessly and inserts ONLY 1 new message node!
+  // 3. message_appended -> inserts ONLY new message node directly inside .gc-column before [data-live-stream] (no .gc-vitem wrapper)
   es.emit("message_appended", {
     chatId: "chat_1",
     message: {
@@ -822,10 +820,11 @@ test("app.js handles turn_stream -> message_appended seamless handoff, member_pr
     lastMessagePreview: { id: "msg_2", author: "研发·前端", text: "优化已完成！" },
   });
 
-  assert.equal(primaryPane.querySelector('[data-stream-bubble="mem_dev"]'), null, "stream bubble must clear on message_appended");
   assert.strictEqual(primaryPane.querySelector('[data-msg-id="hist_1"]'), histEl, "historical message node preserved identically");
   const newMsgEl = primaryPane.querySelector('[data-msg-id="msg_2"]');
   assert.ok(newMsgEl, "new message node inserted incrementally");
+  assert.strictEqual(newMsgEl.parentNode, gcCol, "message node must be direct child of .gc-column");
+  assert.equal(primaryPane.querySelector(".gc-vitem"), null, "must not wrap appended nodes in .gc-vitem");
   assert.equal(newMsgEl.textContent, "优化已完成！");
   assert.equal(gcCol._counters.innerHTMLWrites, colInnerWritesBefore, "0 full timeline innerHTML rebuilds");
   assert.equal(h.calls.renderCollabChatPane, 0, "must not fall back to full pane render");
@@ -881,7 +880,7 @@ test("app.js triggerPoolPrewarm enforces 15s cooldown per target and swallows ne
   assert.equal(prewarmCalls().length, 3);
 });
 
-test("app.js mounts Calm Monochrome Perf HUD on #monitorPerfHudSlot, patches sidebar keyed list, and virtualizes >40 messages", async () => {
+test("app.js mounts Calm Monochrome Perf HUD on #monitorPerfHudSlot and patches sidebar keyed list without innerHTML rebuild", async () => {
   const h = loadAppDeltaHarness();
   const { doc, sandbox } = h;
 
@@ -923,50 +922,28 @@ test("app.js mounts Calm Monochrome Perf HUD on #monitorPerfHudSlot, patches sid
   assert.equal(sidebarList._counters.innerHTMLWrites, writesBefore, "keyed patch must not overwrite sidebar innerHTML");
   assert.deepEqual(sidebarList.children, [row3, row1, row2], "DOM node instances must be reused in place");
   assert.equal(row3.querySelector(".thread-row-title").textContent, "会话 C（最新）");
-
-  // 3. Long conversation virtualization (> 40 items)
-  const longPane = doc.createElement("div");
-  longPane.innerHTML = `
-    <div class="gc-pane" data-chat-pane-id="chat_long">
-      <div class="chat-scroll" data-timeline-scroll>
-        <div class="chat-column gc-column">
-          <div class="gc-virtual-timeline" data-virtual-timeline></div>
-        </div>
-      </div>
-    </div>`;
-  const longTimeline = Array.from({ length: 65 }, (_, i) => ({
-    id: `lm_${i}`,
-    kind: i % 2 === 0 ? "owner" : "member",
-    text: `Message ${i}`,
-    ts: 1000 + i * 10,
-  }));
-  const longChat = { id: "chat_long", title: "Long", members: [], timeline: longTimeline };
-  const tv = sandbox.mountCollabTimelineVirtualizer(longPane, longChat, longTimeline, {
-    chat: longChat,
-    members: [],
-    memberById: new Map(),
-    streamMode: "focus",
-    activeFilter: "",
-    lastOwnerMsgId: "lm_64",
-    lastMemberMsgId: "lm_63",
-    lastModeratorMsgId: "",
-    container: longPane,
-  });
-  assert.ok(tv);
-  const st = tv.getState();
-  assert.equal(st.mode, "virtual");
-  assert.equal(st.itemCount, 65);
-  assert.ok(st.mountedCount < 25, `expected virtualized DOM count < 25, got ${st.mountedCount}`);
-  tv.destroy();
 });
 
-test("Wave 4 P0-4 regression: renderCollabChatPane with >40 messages keeps container._gcVirtualizer alive after observeCollabProseResize", () => {
+test("Restored 8e03cf6 message UI: renderCollabChatPane renders direct message flow without virtualizer or stream-bubbles host even for >50 messages", () => {
   const appSrc = fs.readFileSync(path.join(UI_DIR, "app.js"), "utf8");
+  for (const forbidden of [
+    "data-stream-bubbles-host",
+    "data-virtual-timeline",
+    "sb-parallel-bar",
+    "StreamBubbleController",
+    "TimelineVirtualizer",
+    "syncConvergedStreamTakeoverForSlot",
+    "mountCollabTimelineVirtualizer",
+    "gc-vitem",
+  ]) {
+    assert.equal(appSrc.includes(forbidden), false, `src/ui/app.js must not retain removed message UI token: ${forbidden}`);
+  }
+
   const obsStart = appSrc.indexOf("function observeCollabProseResize(");
   const obsEnd = appSrc.indexOf("function syncExpandAllButton(", obsStart);
   const renderStart = appSrc.indexOf("function renderCollabChatPane(");
   const renderEnd = appSrc.indexOf("// ==================== Pane 2: Independent Auto-Reply Channel Session ====================", renderStart);
-  const deltaStart = appSrc.indexOf("// ==================== Native ESM Delta, Stream Bubble, Virtualizer, Prewarm & Perf HUD ====================");
+  const deltaStart = appSrc.indexOf("// ==================== Native ESM Delta, Prewarm & Perf HUD ====================");
   const deltaEnd = appSrc.indexOf("function connectSse()", deltaStart);
   assert.ok(obsStart >= 0 && obsEnd > obsStart, "observeCollabProseResize not found");
   assert.ok(renderStart >= 0 && renderEnd > renderStart, "renderCollabChatPane not found");
@@ -1108,7 +1085,7 @@ test("Wave 4 P0-4 regression: renderCollabChatPane with >40 messages keeps conta
   vm.runInContext(
     `${appSrc.slice(obsStart, obsEnd)}\n${appSrc.slice(deltaStart, deltaEnd)}\n${appSrc.slice(renderStart, renderEnd)}`,
     sandbox,
-    { filename: "app-p04-virtualizer-lifecycle.vm.js" },
+    { filename: "app-restored-timeline-ui.vm.js" },
   );
 
   const bigTimeline = Array.from({ length: 55 }, (_, i) => ({
@@ -1120,7 +1097,7 @@ test("Wave 4 P0-4 regression: renderCollabChatPane with >40 messages keeps conta
   }));
   const bigChat = {
     id: "chat_big",
-    title: "超长对话虚拟化回归",
+    title: "原版消息流验证",
     status: "active",
     defaultCwd: "/repo",
     members: [{ id: "mod", role: "moderator", label: "主管理", provider: "agy", runtime: {} }],
@@ -1130,23 +1107,16 @@ test("Wave 4 P0-4 regression: renderCollabChatPane with >40 messages keeps conta
 
   sandbox.renderCollabChatPane(container, bigChat, { slotName: "primary" });
 
-  assert.equal(proseObserveRan, true, "observeCollabProseResize should have run during renderCollabChatPane");
-  assert.ok(typeof container._gcProseResizeCleanup === "function", "_gcProseResizeCleanup should be installed");
-  assert.ok(typeof container._gcVirtualizerCleanup === "function", "_gcVirtualizerCleanup should be decoupled from _gcProseResizeCleanup");
-  assert.ok(container._gcVirtualizer, "container._gcVirtualizer must remain alive after observeCollabProseResize");
-  assert.equal(container._gcVirtualizer._destroyed, false, "TimelineVirtualizer must NOT be destroyed");
-  const st = container._gcVirtualizer.getState();
-  assert.equal(st.mode, "virtual");
-  assert.equal(st.itemCount, 55);
-  assert.ok(st.mountedCount < 25, `expected virtualized DOM count < 25, got ${st.mountedCount}`);
-
-  // Calling observeCollabProseResize again must NEVER touch or destroy _gcVirtualizer
-  sandbox.observeCollabProseResize(container, bigChat.id);
-  assert.ok(container._gcVirtualizer && container._gcVirtualizer._destroyed === false, "re-running observeCollabProseResize must not destroy virtualizer");
-
-  // Explicit _gcVirtualizerCleanup tears it down cleanly
-  container._gcVirtualizerCleanup();
-  assert.equal(container._gcVirtualizer, null);
+  assert.equal(proseObserveRan, true, "observeCollabProseResize should run during renderCollabChatPane");
+  assert.equal(container._gcVirtualizer, undefined, "must NOT mount TimelineVirtualizer");
+  assert.equal(container.querySelector("[data-virtual-timeline]"), null, "must NOT render [data-virtual-timeline]");
+  assert.equal(container.querySelector("[data-stream-bubbles-host]"), null, "must NOT render [data-stream-bubbles-host]");
+  assert.equal(container.querySelector(".sb-parallel-bar"), null, "must NOT render .sb-parallel-bar");
+  const gcCol = container.querySelector(".chat-column.gc-column");
+  assert.ok(gcCol, "original .chat-column.gc-column must exist");
+  assert.equal(gcCol.querySelectorAll(".gc-row").length, 55, "all 55 messages render directly inside .gc-column");
+  assert.ok(gcCol.querySelector("[data-live-stream]"), "original trailing [data-live-stream] must exist");
+  assert.equal(gcCol.children[gcCol.children.length - 1].hasAttribute("data-live-stream"), true, "[data-live-stream] must be the trailing child of .gc-column");
 });
 
 test("Wave 4 P2-1 & P2-2 regressions: extractChatUsageSnapshot prefers live member.runtime.usage and workbench:modules-ready disposes prior focusReporter", () => {
@@ -1243,11 +1213,11 @@ test("Wave 4 P2-1 & P2-2 regressions: extractChatUsageSnapshot prefers live memb
   assert.equal(disposedCount, 1, "workbench:modules-ready must dispose previous _focusReporter before resetting");
 });
 
-test("Plan A integration: app.js converges parallel sub-roles into 1 static bar, eliminates duplicate .gc-live-card-body cards, hides protocol tails, and respects focus & sticky scroll", () => {
+test("Restored 8e03cf6 live-card UI: updateLiveAreaForSlot renders original .gc-live-card and attached bar for parallel workers driven by delta SSE", () => {
   const appSrc = fs.readFileSync(path.join(UI_DIR, "app.js"), "utf8");
   const liveStart = appSrc.indexOf("function renderLiveMemberBubbleHtml(");
   const liveEnd = appSrc.indexOf("// ==================== Multi-Role Collaboration Chat Helpers ====================", liveStart);
-  const deltaStart = appSrc.indexOf("// ==================== Native ESM Delta, Stream Bubble, Virtualizer, Prewarm & Perf HUD ====================");
+  const deltaStart = appSrc.indexOf("// ==================== Native ESM Delta, Prewarm & Perf HUD ====================");
   const deltaEnd = appSrc.indexOf('  es.addEventListener("context_compacting"', deltaStart);
   assert.ok(liveStart >= 0 && liveEnd > liveStart, "live section not found in src/ui/app.js");
   assert.ok(deltaStart >= 0 && deltaEnd > deltaStart, "delta section not found in src/ui/app.js");
@@ -1285,7 +1255,6 @@ test("Plan A integration: app.js converges parallel sub-roles into 1 static bar,
     }
   }
 
-  const rafQueue = [];
   const sandbox = {
     window: mockWin,
     document: doc,
@@ -1296,10 +1265,7 @@ test("Plan A integration: app.js converges parallel sub-roles into 1 static bar,
     clearTimeout,
     setInterval,
     clearInterval,
-    requestAnimationFrame: (cb) => {
-      rafQueue.push(cb);
-      return rafQueue.length;
-    },
+    requestAnimationFrame: () => 1,
     cancelAnimationFrame: () => {},
     Date,
     Math,
@@ -1327,7 +1293,7 @@ test("Plan A integration: app.js converges parallel sub-roles into 1 static bar,
       workspaces: [],
       collapsedWorkspaces: {},
       showArchivedChats: false,
-      activeView: { kind: "chat", id: "chat_plan_a" },
+      activeView: { kind: "chat", id: "chat_live_orig" },
       secondaryView: null,
       splitView: false,
       settingsOpen: false,
@@ -1426,19 +1392,18 @@ test("Plan A integration: app.js converges parallel sub-roles into 1 static bar,
   vm.runInContext(
     `${appSrc.slice(liveStart, liveEnd)}\n${appSrc.slice(deltaStart, deltaEnd)}\n}\n`,
     sandbox,
-    { filename: "app-plan-a-integration.vm.js" },
+    { filename: "app-restored-live-card.vm.js" },
   );
 
   const chat = {
-    id: "chat_plan_a",
-    title: "方案A收敛验证",
+    id: "chat_live_orig",
+    title: "原版实时进度卡验证",
     status: "active",
     updatedAt: 1000,
     members: [
       { id: "mod_1", role: "moderator", label: "主管理", runtime: { busy: false, inTurn: false, liveWorkLog: [] } },
       { id: "dev_be", role: "dev", label: "研发·后端", runtime: { busy: true, inTurn: true, startedAt: 1001, lastActivity: "Edit src/server.mjs", liveWorkLog: [] } },
       { id: "dev_fe", role: "dev", label: "研发·前端", runtime: { busy: true, inTurn: true, startedAt: 1002, lastActivity: "Grep src/ui/app.js", liveWorkLog: [] } },
-      { id: "qa_1", role: "qa", label: "测试·回归", runtime: { busy: true, inTurn: true, startedAt: 1003, lastActivity: "", liveWorkLog: [] } },
     ],
     timeline: [
       { id: "msg_owner_1", kind: "owner", text: "请并行推进重构", ts: 1000 },
@@ -1448,153 +1413,59 @@ test("Plan A integration: app.js converges parallel sub-roles into 1 static bar,
 
   const primaryPane = doc.registerId("primaryPane", doc.createElement("div"));
   primaryPane.innerHTML = `
-    <div class="gc-pane" data-chat-pane-id="chat_plan_a">
+    <div class="gc-pane" data-chat-pane-id="chat_live_orig">
       <div class="chat-scroll" data-timeline-scroll>
         <div class="chat-column gc-column">
           <article class="gc-row" id="gc-msg-msg_owner_1" data-msg-id="msg_owner_1">请并行推进重构</article>
-          <div class="gc-live-slot" data-live-member-slot="mod_1"></div>
           <div class="gc-live-slot" data-live-member-slot="dev_be"></div>
           <div class="gc-live-slot" data-live-member-slot="dev_fe"></div>
-          <div class="gc-live-slot" data-live-member-slot="qa_1"></div>
-          <div class="gc-stream-bubbles-host" data-stream-bubbles-host></div>
           <div class="live-stream-area hidden" data-live-stream></div>
         </div>
       </div>
       <div class="composer-attached-bar hidden" data-attached-bar></div>
     </div>`;
 
-  const scroller = primaryPane.querySelector("[data-timeline-scroll]");
-  scroller.clientHeight = 500;
-  scroller.scrollHeight = 1000;
-  scroller.scrollTop = 500; // at bottom
-
   sandbox.connectSse();
   const es = eventSources[0];
 
-  // 1. Run updateLiveAreaForSlot with 3 parallel workers busy -> ZERO .gc-live-card-body cards, 1 static .sb-parallel-bar!
-  sandbox.updateLiveAreaForSlot("primary", primaryPane, { kind: "chat", id: "chat_plan_a" });
-  assert.equal(primaryPane.querySelectorAll(".gc-live-card-body").length, 0, "parallel workers taken over by converged bar must NOT render duplicate .gc-live-card-body");
-  assert.equal(primaryPane.querySelectorAll("[data-stream-bubble]").length, 0, "parallel workers must NOT stack [data-stream-bubble] nodes");
-  const parallelBars = primaryPane.querySelectorAll(".sb-parallel-bar");
-  assert.equal(parallelBars.length, 1);
-  assert.equal(parallelBars[0].querySelector(".sb-parallel-prefix").textContent, "并行执行中（3）：");
+  // 1. Original .gc-live-card-body renders in each member's inline live slot and attached bar shows both parallel workers
+  sandbox.updateLiveAreaForSlot("primary", primaryPane, { kind: "chat", id: "chat_live_orig" });
+  assert.equal(primaryPane.querySelectorAll(".gc-live-card-body").length, 2, "original .gc-live-card-body must render for each busy member");
+  assert.equal(primaryPane.querySelectorAll(".sb-parallel-bar").length, 0, "must NEVER render .sb-parallel-bar");
+  assert.equal(primaryPane.querySelectorAll("[data-stream-bubble]").length, 0, "must NEVER render [data-stream-bubble]");
+  assert.equal(primaryPane.querySelectorAll(".gc-live-bar-row").length, 2, "original attached bar must list busy workers");
 
-  // 2. Emit turn_stream for dev_be (with trailing group-actions JSON) and dev_fe -> click chips to toggle single preview
-  es.emit("turn_stream", {
-    chatId: "chat_plan_a",
-    memberId: "dev_be",
-    seq: 1,
-    textDelta: "服务端已收口。\n\n```group-actions\n[{\"type\":\"handoff\"}]",
-    activity: "Edit src/server.mjs",
-  });
-  es.emit("turn_stream", {
-    chatId: "chat_plan_a",
-    memberId: "dev_fe",
-    seq: 1,
-    textDelta: "流式组件已去闪烁。",
-    activity: "Grep src/ui/app.js",
-  });
-  sandbox.getOrCreateStreamBubbleController(primaryPane, "chat_plan_a").flushNow();
-  assert.equal(primaryPane.querySelectorAll(".sb-cursor").length, 0);
-  assert.equal(primaryPane.querySelectorAll("[data-stream-bubble]").length, 0);
+  // 2. turn_stream does NOT hide or replace original .gc-live-card-body
+  es.emit("turn_stream", { chatId: "chat_live_orig", memberId: "dev_be", seq: 1, textDelta: "服务端改动中..." });
+  assert.equal(primaryPane.querySelectorAll(".gc-live-card-body").length, 2);
+  assert.equal(primaryPane.querySelector("[data-stream-bubbles-host]"), null);
 
-  const chips = primaryPane.querySelectorAll(".sb-parallel-chip");
-  assert.equal(chips.length, 3);
-  chips[0].click();
-  const preview = primaryPane.querySelector(".sb-parallel-preview");
-  assert.equal(preview.classList.contains("hidden"), false);
-  assert.equal(preview.getAttribute("data-preview-member"), "dev_be");
-  assert.ok(preview.querySelector(".sb-parallel-preview-body").innerHTML.includes("服务端已收口。"));
-  assert.ok(!preview.querySelector(".sb-parallel-preview-body").innerHTML.includes("group-actions"));
-
-  // Switch preview to dev_fe, then collapse
-  primaryPane.querySelectorAll(".sb-parallel-chip")[1].click();
-  assert.equal(preview.getAttribute("data-preview-member"), "dev_fe");
-  assert.ok(preview.querySelector(".sb-parallel-preview-body").innerHTML.includes("流式组件已去闪烁。"));
-  primaryPane.querySelectorAll(".sb-parallel-chip")[1].click();
-  assert.equal(preview.classList.contains("hidden"), true);
-
-  // 3. Moderator starts busy: before turn_stream, fallback live slot works; once turn_stream arrives, duplicate .gc-live-card-body is IMMEDIATELY eliminated!
-  chat.members[0].runtime.busy = true;
-  chat.members[0].runtime.inTurn = true;
-  chat.members[0].runtime.startedAt = 1005;
-  chat.members[0].runtime.lastActivity = "正在汇总并行结果";
-  sandbox.updateLiveAreaForSlot("primary", primaryPane, { kind: "chat", id: "chat_plan_a" });
-  const modSlot = primaryPane.querySelector('[data-live-member-slot="mod_1"]');
-  assert.equal(modSlot.querySelectorAll(".gc-live-card-body").length, 1, "before turn_stream, primary moderator has fallback live slot");
-
-  // User scrolls UP -> subsequent turn_stream + member_progress must NOT hijack scrollTop!
-  scroller.scrollTop = 80;
-  es.emit("turn_stream", {
-    chatId: "chat_plan_a",
-    memberId: "mod_1",
-    seq: 1,
-    textDelta: "汇总结论如下：\n\n```group",
-    activity: "正在撰写总结",
-  });
-  sandbox.getOrCreateStreamBubbleController(primaryPane, "chat_plan_a").flushNow();
-
-  assert.equal(modSlot.querySelectorAll(".gc-live-card-body").length, 0, "turn_stream must immediately eliminate duplicate .gc-live-card-body");
-  assert.equal(modSlot.classList.contains("hidden"), true);
-  assert.equal(primaryPane.querySelectorAll(".gc-live-card-body").length, 0, "zero duplicate live cards anywhere");
-  assert.equal(primaryPane.querySelectorAll("[data-stream-bubble]").length, 1, "strictly 1 primary stream bubble");
-  const modBubble = primaryPane.querySelector('[data-stream-bubble="mod_1"]');
-  assert.ok(modBubble);
-  assert.equal(modBubble.querySelector(".sb-cursor"), null);
-  assert.equal(modBubble.querySelector(".sb-status").textContent, "生成中");
-  assert.equal(modBubble.querySelector(".sb-content").innerHTML, "<p>汇总结论如下：</p>");
-  assert.equal(scroller.scrollTop, 80, "must not force-scroll user back to bottom");
-
-  // Subsequent member_progress keeps mod_1 taken over (no duplicate card re-created) and refreshes .sb-activity
+  // 3. member_progress updates original live card in-place and adds newly busy moderator into trailing [data-live-stream]
   es.emit("member_progress", {
-    chatId: "chat_plan_a",
+    chatId: "chat_live_orig",
     memberId: "mod_1",
     busy: true,
-    activity: "正在核对最终报告",
+    inTurn: true,
+    activity: "正在汇总结果",
   });
-  sandbox.getOrCreateStreamBubbleController(primaryPane, "chat_plan_a").flushNow();
-  assert.equal(primaryPane.querySelectorAll(".gc-live-card-body").length, 0, "member_progress must not re-introduce duplicate .gc-live-card-body");
-  assert.equal(modBubble.querySelector(".sb-activity").textContent, "正在核对最终报告");
-  assert.equal(scroller.scrollTop, 80);
+  assert.equal(primaryPane.querySelectorAll(".gc-live-card-body").length, 3, "newly busy moderator renders via original trailing live stream");
+  assert.ok(primaryPane.querySelector("#gc-live-mod_1"), "moderator live card id #gc-live-mod_1 must exist");
+  assert.equal(primaryPane.querySelectorAll(".gc-live-bar-row").length, 3);
 
-  // 4. message_appended for mod_1 clears primary bubble cleanly & inserts canonical message
-  chat.members[0].runtime.busy = false;
-  chat.members[0].runtime.inTurn = false;
+  // 4. message_appended + busy=false removes finished live card and appends message directly inside .gc-column
+  es.emit("member_progress", { chatId: "chat_live_orig", memberId: "dev_be", busy: false, inTurn: false });
   es.emit("message_appended", {
-    chatId: "chat_plan_a",
+    chatId: "chat_live_orig",
     message: {
-      id: "msg_mod_final",
+      id: "msg_be_done",
       kind: "member",
-      sender: { memberId: "mod_1", role: "moderator", label: "主管理" },
-      text: "汇总结论如下：全部完工。",
+      sender: { memberId: "dev_be", role: "dev", label: "研发·后端" },
+      text: "后端已完成",
       ts: 2000,
     },
     updatedAt: 2000,
   });
-  assert.equal(primaryPane.querySelector('[data-stream-bubble="mod_1"]'), null);
-  assert.ok(primaryPane.querySelector('[data-msg-id="msg_mod_final"]'));
-
-  // 5. Explicit owner @dev_fe focus rule: when latest owner message explicitly @mentions dev_fe alone (and no moderator outputs), dev_fe becomes primary focus
-  chat.timeline.push({
-    id: "msg_owner_2",
-    kind: "owner",
-    text: "@研发·前端 单独看下样式",
-    mentions: [{ memberId: "dev_fe", label: "研发·前端" }],
-    ts: 2100,
-  });
-  const primarySet = sandbox.computeChatPrimaryStreamMemberIds(chat);
-  assert.equal(primarySet.has("mod_1"), true);
-  assert.equal(primarySet.has("dev_fe"), true);
-  assert.equal(primarySet.has("dev_be"), false);
-
-  es.emit("turn_stream", {
-    chatId: "chat_plan_a",
-    memberId: "dev_fe",
-    seq: 2,
-    textDelta: "已补充双主题验证。",
-  });
-  sandbox.getOrCreateStreamBubbleController(primaryPane, "chat_plan_a").flushNow();
-  assert.equal(primaryPane.querySelectorAll("[data-stream-bubble]").length, 1);
-  assert.ok(primaryPane.querySelector('[data-stream-bubble="dev_fe"]'), "sole @-targeted worker becomes primary focus when moderator is idle");
-  assert.equal(primaryPane.querySelectorAll(".sb-parallel-bar").length, 1, "remaining background workers stay collapsed in 1 parallel bar");
+  assert.ok(primaryPane.querySelector('[data-msg-id="msg_be_done"]'));
+  assert.equal(primaryPane.querySelector("#gc-live-dev_be"), null, "finished worker live card cleared cleanly");
+  assert.equal(primaryPane.querySelectorAll(".gc-live-card-body").length, 2, "remaining 2 busy members keep original live cards");
 });
