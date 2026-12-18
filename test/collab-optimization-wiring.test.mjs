@@ -4,7 +4,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { CollabChatManager, buildRoleSystemPrompt } from "../src/collab-chat-manager.mjs";
+import {
+  CollabChatManager,
+  buildRoleSystemPrompt,
+  extractGroupActionsFromText,
+} from "../src/collab-chat-manager.mjs";
 import { inspectTurnCompletion } from "../src/turn-completion-guard.mjs";
 import { SessionPoolManager } from "../src/runtime/session-pool-manager.mjs";
 import { AsyncCheckpointScheduler } from "../src/transport/async-checkpoint.mjs";
@@ -800,4 +804,211 @@ test("8. Wave 4 P0-6 & P1-2 & P2-3 regressions: agy pool release/warm-reuse with
   const statsAfterModErr = pool.getStats();
   assert.equal(statsAfterModErr.checkedOutCount, 0, "moderator failed turn must never leak _checkedOut");
   assert.equal(statsAfterModErr.warmCount, 0, "all errored sessions must be evicted as non-reusable");
+});
+
+test("9. extractGroupActionsFromText ignores inline backtick references in prose, parses valid line-start fences, and avoids false completion-guard retries", async (t) => {
+  // 1) Pure prose with inline ```group-actions / ```master-actions mentions must NOT trigger fence parsing or errors
+  const inlineOnly = [
+    "已排查完成：回复正文里提到 ```group-actions JSON 数组或 ` ```group-actions ` 与 ```master-actions 标记时，不应被当作代码块起点。",
+    "- 列表里提及 ```group-actions 也不应误触发",
+    "```group-actions 后面带正文说明同样不是合法围栏开头",
+    "    ```group-actions",
+    '    [{"type":"handoff","target":"不应解析"}]',
+    "    ```",
+  ].join("\n");
+  const inlineRes = extractGroupActionsFromText(inlineOnly);
+  assert.equal(inlineRes.hadActionFence, false);
+  assert.equal(inlineRes.actions.length, 0);
+  assert.equal(inlineRes.parseErrors.length, 0);
+  assert.equal(inlineRes.cleanText, inlineOnly);
+
+  // 2) Mixed prose: inline mentions before & after real line-start fenced blocks (with 0-3 leading spaces/tab, CRLF, and consecutive blocks)
+  const mixed = [
+    "先说明协议：普通讨论无需附 ```group-actions 块。",
+    "   ```group-actions   ",
+    '[{"type":"handoff","target":"研发·A","message":"处理A"}]',
+    "   ```  ",
+    "\t```master-actions",
+    '[{"type":"register_resource","kind":"doc","title":"结果文档"}]',
+    "\t```",
+    "附注：上文合法块已解析，行内提及 ```group-actions 仍原样保留。",
+  ].join("\r\n");
+  const mixedRes = extractGroupActionsFromText(mixed);
+  assert.equal(mixedRes.hadActionFence, true);
+  assert.equal(mixedRes.parseErrors.length, 0);
+  assert.equal(mixedRes.actions.length, 2);
+  assert.equal(mixedRes.actions[0].type, "handoff");
+  assert.equal(mixedRes.actions[0].target, "研发·A");
+  assert.equal(mixedRes.actions[1].type, "register_resource");
+  assert.match(mixedRes.cleanText, /普通讨论无需附 ```group-actions 块。/);
+  assert.match(mixedRes.cleanText, /行内提及 ```group-actions 仍原样保留。/);
+
+  // 3) Broken JSON closed by a line-start closing fence must NOT swallow subsequent prose containing inline triple backticks
+  const brokenWithTrailingInline = [
+    "准备派发。",
+    "```group-actions",
+    '[{"type":"handoff", BROKEN}]',
+    "```",
+    "后续说明中提到 ` ``` ` 符号应保留。",
+  ].join("\n");
+  const brokenRes = extractGroupActionsFromText(brokenWithTrailingInline);
+  assert.equal(brokenRes.hadActionFence, true);
+  assert.equal(brokenRes.actions.length, 0);
+  assert.equal(brokenRes.parseErrors.length, 1);
+  assert.match(brokenRes.parseErrors[0], /解析失败/);
+  assert.match(brokenRes.cleanText, /后续说明中提到 ` ``` ` 符号应保留。/);
+
+  // 4) End-to-end CollabChatManager: prose mentioning ```group-actions inline causes ZERO completion-guard retries
+  const tmpDir = makeTempDir();
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  let modTurns = 0;
+  const sessionFactory = createFakeSessionFactory(() => {
+    modTurns += 1;
+    return {
+      conversation_id: "conv_inline_ref",
+      response:
+        "排查结论：该问题是由于正文行内提及 ```group-actions 标记被旧正则误匹配导致，现已修复。",
+      workLog: [],
+    };
+  });
+
+  const mgr = new CollabChatManager({
+    rootDir: tmpDir,
+    sessionFactory,
+    logger: makeSilentLogger(),
+    config: { zombieSweepIntervalMs: 0, verifyMaxAttempts: 2 },
+  });
+  t.after(() => mgr.stop());
+
+  const chat = mgr.createChat({ title: "行内反引号防误触发", defaultCwd: tmpDir });
+  await mgr.sendOwnerMessage(chat.id, "解释一下这个解析缺陷");
+  assert.equal(modTurns, 1, "inline ```group-actions mention in prose must NOT trigger completion-guard retry");
+  const mod = mgr.getChat(chat.id).members.find((m) => m.role === "moderator");
+  assert.equal(mod.runtime.verification.status, "passed");
+  assert.equal(mod.runtime.verification.attempts, 0);
+});
+
+test("10. Persisted member.injectedCapabilityPacks prevents L1 re-injection across self-check retries and restart/--resume, and clears on /compact", async (t) => {
+  const tmpDir = makeTempDir();
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const promptsMgr1 = [];
+  let retryAttempt = 0;
+  const factory1 = createFakeSessionFactory(({ prompt }) => {
+    promptsMgr1.push(prompt);
+    // Simulate a self-check retry on Turn 2 when automation pack is injected for the first time
+    if (prompt.includes("触发自检续跑")) {
+      retryAttempt += 1;
+      if (retryAttempt === 1) {
+        return {
+          conversation_id: "conv_persist_l1",
+          response: "我先准备一下。\n```group-actions\n[{BROKEN}]\n```",
+          workLog: [],
+        };
+      }
+      return {
+        conversation_id: "conv_persist_l1",
+        response: "已说明定时任务方案，暂未创建。",
+        workLog: [],
+      };
+    }
+    return { conversation_id: "conv_persist_l1", response: "处理完成。", workLog: [] };
+  });
+
+  const mgr1 = new CollabChatManager({
+    rootDir: tmpDir,
+    sessionFactory: factory1,
+    logger: makeSilentLogger(),
+    config: { zombieSweepIntervalMs: 0, verifyMaxAttempts: 1 },
+  });
+
+  const chat = mgr1.createChat({ title: "L1能力包持久化防重", defaultCwd: tmpDir });
+  const modId = chat.members.find((m) => m.role === "moderator").id;
+
+  // Turn 1: triggers memory_tools + browser + preview
+  await mgr1.sendOwnerMessage(chat.id, "先查一下长期记忆，再打开浏览器截屏检查页面");
+  assert.equal(promptsMgr1.length, 1);
+  assert.match(promptsMgr1[0], /WORKBENCH_BROWSER_CTL/);
+  assert.match(promptsMgr1[0], /search_memory/);
+
+  const rawAfterT1 = mgr1.getRawChat(chat.id).members.find((m) => m.id === modId);
+  assert.ok(Array.isArray(rawAfterT1.injectedCapabilityPacks));
+  assert.ok(rawAfterT1.injectedCapabilityPacks.includes("browser"));
+  assert.ok(rawAfterT1.injectedCapabilityPacks.includes("memory_tools"));
+  assert.ok(rawAfterT1.injectedCapabilityPacks.includes("preview"));
+
+  // Turn 2: triggers automation + self-check retry -> automation must be injected on attempt 1 ONLY, NEVER on retry attempt 2
+  await mgr1.sendOwnerMessage(chat.id, "触发自检续跑：讨论一下每天早上9点的定时任务设计");
+  assert.equal(retryAttempt, 2, "Turn 2 should execute 1 initial attempt + 1 self-check retry");
+  assert.equal(promptsMgr1.length, 3);
+  assert.match(promptsMgr1[1], /create_automation/, "attempt 1 should inject automation L1 pack");
+  assert.equal(promptsMgr1[2].includes("create_automation"), false, "self-check retry must NOT re-inject automation pack");
+  assert.equal(promptsMgr1[2].includes("WORKBENCH_BROWSER_CTL"), false, "self-check retry must NOT re-inject browser pack");
+  assert.equal(promptsMgr1[2].includes("search_memory"), false, "self-check retry must NOT re-inject memory_tools pack");
+
+  await mgr1.stop();
+
+  // Simulate full app restart: brand new CollabChatManager loading the same chat from disk
+  const promptsMgr2 = [];
+  const resumeIdsMgr2 = [];
+  const factory2 = createFakeSessionFactory(({ prompt, opts }) => {
+    promptsMgr2.push(prompt);
+    resumeIdsMgr2.push(opts.resumeConversationId || "");
+    if (prompt.includes("执行上下文压缩")) {
+      return { conversation_id: opts.resumeConversationId || "conv_compact", response: "压缩摘要：已保留核心上下文。", workLog: [] };
+    }
+    return { conversation_id: opts.resumeConversationId || "conv_after_compact", response: "已继续完成。", workLog: [] };
+  });
+
+  const mgr2 = new CollabChatManager({
+    rootDir: tmpDir,
+    sessionFactory: factory2,
+    logger: makeSilentLogger(),
+    config: { zombieSweepIntervalMs: 0, verifyMaxAttempts: 1 },
+  });
+  t.after(() => mgr2.stop());
+
+  const reloadedMod = mgr2.getRawChat(chat.id).members.find((m) => m.id === modId);
+  assert.equal(reloadedMod.conversationId, "conv_persist_l1");
+  assert.ok(reloadedMod.injectedCapabilityPacks.includes("browser"));
+  assert.ok(reloadedMod.injectedCapabilityPacks.includes("memory_tools"));
+  assert.ok(reloadedMod.injectedCapabilityPacks.includes("automation"));
+
+  // Turn 3 after restart (--resume): mentioning browser + memory + automation MUST NOT re-inject any of them
+  await mgr2.sendOwnerMessage(chat.id, "重启后继续：再查一下长期记忆、截屏确认，并复核每天9点的定时任务");
+  assert.equal(promptsMgr2.length, 1);
+  assert.equal(resumeIdsMgr2[0], "conv_persist_l1", "restart turn must --resume persisted conversationId");
+  assert.equal(promptsMgr2[0].includes("按需补注能力协议"), false, "resumed session must NOT re-inject already persisted L1 packs");
+  assert.equal(promptsMgr2[0].includes("WORKBENCH_BROWSER_CTL"), false);
+  assert.equal(promptsMgr2[0].includes("search_memory"), false);
+  assert.equal(promptsMgr2[0].includes("create_automation"), false);
+
+  // Turn 4 after restart (--resume): triggering a NEW untracked L1 pack (mr_review) still injects once, then dedups
+  await mgr2.sendOwnerMessage(chat.id, "顺便评审一下 PR https://github.com/org/repo/pull/88");
+  assert.equal(promptsMgr2.length, 2);
+  assert.match(promptsMgr2[1], /按需补注能力协议/);
+  assert.match(promptsMgr2[1], /mr_review|mr_control/);
+  assert.equal(promptsMgr2[1].includes("WORKBENCH_BROWSER_CTL"), false);
+  assert.equal(promptsMgr2[1].includes("search_memory"), false);
+
+  await mgr2.sendOwnerMessage(chat.id, "再看一眼这个 PR 的评审意见");
+  assert.equal(promptsMgr2.length, 3);
+  assert.equal(promptsMgr2[2].includes("按需补注能力协议"), false, "newly added mr_review must not repeat on follow-up");
+
+  // /compact clears conversationId AND member.injectedCapabilityPacks -> next turn cleanly re-injects needed L1 packs
+  const compactRes = await mgr2.compactMemberContext(chat.id, { memberId: modId });
+  assert.equal(compactRes.ok, true);
+  const modAfterCompact = mgr2.getRawChat(chat.id).members.find((m) => m.id === modId);
+  assert.equal(modAfterCompact.conversationId, "");
+  assert.deepEqual(modAfterCompact.injectedCapabilityPacks, []);
+  assert.equal(mgr2._injectedCapabilityPacks.has(mgr2._runtimeKey(chat.id, modId)), false);
+
+  const countBeforePostCompact = promptsMgr2.length;
+  await mgr2.sendOwnerMessage(chat.id, "压缩后再次打开浏览器截屏并查一下长期记忆");
+  const postCompactPrompt = promptsMgr2[countBeforePostCompact];
+  assert.match(postCompactPrompt, /WORKBENCH_BROWSER_CTL/, "post-compact fresh session must re-allow browser L1 pack injection");
+  assert.match(postCompactPrompt, /search_memory/, "post-compact fresh session must re-allow memory_tools L1 pack injection");
+  assert.ok(modAfterCompact.injectedCapabilityPacks.includes("browser"));
+  assert.ok(modAfterCompact.injectedCapabilityPacks.includes("memory_tools"));
 });

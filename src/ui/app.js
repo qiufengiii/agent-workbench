@@ -8727,8 +8727,12 @@ function syncAttachedBarVisibility(container, chat) {
   }
   const scroller = container.querySelector("[data-timeline-scroll]");
   const onlyMember = busyMembers[0];
+  const escOnlyId = onlyMember ? CSS.escape(onlyMember.id) : "";
   const liveEl = onlyMember
-    ? container.querySelector(`#gc-live-${CSS.escape(onlyMember.id)}`)
+    ? container.querySelector(`#gc-live-${escOnlyId}`) ||
+      container.querySelector(`[data-stream-bubble="${escOnlyId}"]`) ||
+      container.querySelector(`[data-parallel-member="${escOnlyId}"]`)?.closest?.("[data-stream-parallel-bar]") ||
+      null
     : null;
   if (!scroller || !liveEl) {
     bar.classList.remove("hidden");
@@ -8805,7 +8809,12 @@ function updateLiveAreaForSlot(slotName, container, view, { skipAutoScroll = fal
     syncFailedMessageRetryButtons(container, chat);
   }
 
-  const liveKey = `chat:${chat.id}|f:${activeFilter}|${liveSig}`;
+  const streamTakenOverIds =
+    typeof syncConvergedStreamTakeoverForSlot === "function"
+      ? syncConvergedStreamTakeoverForSlot(container, chat, activeBusy)
+      : new Set();
+  const takenOverSig = streamTakenOverIds.size > 0 ? [...streamTakenOverIds].sort().join(",") : "";
+  const liveKey = `chat:${chat.id}|f:${activeFilter}|st:${takenOverSig}|${liveSig}`;
   const barNeedsHydration = Boolean(bar && busyMembers.length > 0 && !hasAttachedBarContent(bar));
   if (state.liveRenderKeys[slotName] === liveKey && !barNeedsHydration) {
     syncAttachedBarVisibility(container, chat);
@@ -8903,8 +8912,9 @@ function updateLiveAreaForSlot(slotName, container, view, { skipAutoScroll = fal
     }
   }
 
-  // Update inline chronological live slots in-place; fall back to trailing liveStream if any slot is absent
-  const activeBusyIds = new Set(activeBusy.map((m) => m.id));
+  // Update inline chronological live slots in-place; skip members already taken over by converged stream area
+  const fallbackBusy = activeBusy.filter((m) => !streamTakenOverIds.has(m.id));
+  const activeBusyIds = new Set(fallbackBusy.map((m) => m.id));
   const slotEls = new Map();
   container.querySelectorAll("[data-live-member-slot]").forEach((slotEl) => {
     const mid = slotEl.getAttribute("data-live-member-slot");
@@ -8919,7 +8929,7 @@ function updateLiveAreaForSlot(slotName, container, view, { skipAutoScroll = fal
 
   const updatedLiveRoots = [];
   const fallbackHtmlParts = [];
-  for (const m of activeBusy) {
+  for (const m of fallbackBusy) {
     const slotEl = slotEls.get(m.id);
     if (slotEl) {
       const rt = m.runtime || {};
@@ -9249,9 +9259,20 @@ function focusMemberInChat(chatId, memberId, { container = null } = {}) {
     return true;
   };
   if (host) {
-    const liveEl = host.querySelector(`#gc-live-${CSS.escape(memberId)}`);
+    const escMemberId = CSS.escape(memberId);
+    const liveEl =
+      host.querySelector(`#gc-live-${escMemberId}`) ||
+      host.querySelector(`[data-stream-bubble="${escMemberId}"]`);
     if (liveEl && !liveEl.closest(".hidden")) {
       flashEl(liveEl);
+      return;
+    }
+    const parallelChip = host.querySelector(`[data-parallel-member="${escMemberId}"]`);
+    if (parallelChip) {
+      const streamRec = typeof _paneStreamControllers !== "undefined" ? _paneStreamControllers.get(host) : null;
+      streamRec?.controller?.selectParallelPreview?.(memberId);
+      const parallelBar = parallelChip.closest("[data-stream-parallel-bar]") || parallelChip;
+      flashEl(parallelBar);
       return;
     }
     const msgs = host.querySelectorAll(`[data-sender-member-id="${CSS.escape(memberId)}"]`);
@@ -21094,6 +21115,74 @@ function destroyPaneDeltaControllers(container) {
   }
 }
 
+function computeChatPrimaryStreamMemberIds(chat) {
+  const ids = new Set();
+  if (!chat || typeof chat !== "object") return ids;
+  const members = (chat.members || []).filter((m) => m && m.id && m.role !== "system");
+  for (const m of members) {
+    if (m.role === "moderator") ids.add(m.id);
+  }
+  if (members.length === 1) {
+    ids.add(members[0].id);
+    return ids;
+  }
+  const timeline = Array.isArray(chat.timeline) ? chat.timeline : [];
+  let lastOwner = null;
+  for (let i = timeline.length - 1; i >= 0; i--) {
+    if (timeline[i]?.kind === "owner") {
+      lastOwner = timeline[i];
+      break;
+    }
+  }
+  if (lastOwner) {
+    const mentionIds = [];
+    if (Array.isArray(lastOwner.mentions) && lastOwner.mentions.length > 0) {
+      for (const ref of lastOwner.mentions) {
+        const mid = String(ref?.memberId || ref?.id || "").trim();
+        if (mid && !mentionIds.includes(mid)) mentionIds.push(mid);
+      }
+    } else if (typeof lastOwner.text === "string" && lastOwner.text.includes("@")) {
+      for (const m of members) {
+        if (m.label && lastOwner.text.includes(`@${m.label}`) && !mentionIds.includes(m.id)) {
+          mentionIds.push(m.id);
+        }
+      }
+    }
+    if (mentionIds.length === 1) {
+      ids.add(mentionIds[0]);
+    }
+  }
+  return ids;
+}
+
+function suppressDuplicateLiveSlotInPane(container, memberId) {
+  if (!container || !memberId) return false;
+  const escId =
+    typeof CSS !== "undefined" && typeof CSS.escape === "function"
+      ? CSS.escape(String(memberId))
+      : String(memberId).replace(/["\\]/g, "\\$&");
+  let suppressed = false;
+  const slotEl = container.querySelector(`[data-live-member-slot="${escId}"]`);
+  if (slotEl) {
+    if (slotEl.innerHTML) slotEl.innerHTML = "";
+    if (slotEl.dataset) slotEl.dataset.liveMemberSig = "";
+    slotEl.classList?.add?.("hidden");
+    suppressed = true;
+  }
+  const liveStream = container.querySelector("[data-live-stream]");
+  if (liveStream) {
+    const dupCard = liveStream.querySelector?.(`#gc-live-${escId}`);
+    if (dupCard && dupCard.parentNode) {
+      dupCard.parentNode.removeChild(dupCard);
+      suppressed = true;
+      if (!liveStream.children?.length) {
+        liveStream.classList?.add?.("hidden");
+      }
+    }
+  }
+  return suppressed;
+}
+
 function getOrCreateStreamBubbleController(container, chatId) {
   if (!container || !chatId) return null;
   const col = container.querySelector(".gc-column");
@@ -21129,6 +21218,10 @@ function getOrCreateStreamBubbleController(container, chatId) {
     slotContainer: host,
     scrollContainer: scroller,
     scrollThresholdPx: 80,
+    resolvePrimaryMemberIds: () => {
+      const localChat = state.chats.find((c) => c.id === chatId) || null;
+      return localChat ? computeChatPrimaryStreamMemberIds(localChat) : null;
+    },
     raf: typeof requestAnimationFrame === "function" ? (cb) => requestAnimationFrame(cb) : undefined,
     cancelRaf: typeof cancelAnimationFrame === "function" ? (id) => cancelAnimationFrame(id) : undefined,
     renderMarkdownFn: (text) =>
@@ -21143,6 +21236,77 @@ function getOrCreateStreamBubbleController(container, chatId) {
   return controller;
 }
 
+function syncConvergedStreamTakeoverForSlot(container, chat, activeBusy = []) {
+  const takenOver = new Set();
+  if (!container || !chat?.id) return takenOver;
+
+  const store = getStreamStateStore();
+  const activeStoreStreams = store?.getActiveStreams?.(chat.id) || [];
+  for (const s of activeStoreStreams) {
+    if (s?.memberId) takenOver.add(s.memberId);
+  }
+
+  const existingRec = _paneStreamControllers.get(container);
+  let ctrl = existingRec && existingRec.chatId === chat.id ? existingRec.controller : null;
+  if (ctrl?.getActiveMemberIds) {
+    for (const mid of ctrl.getActiveMemberIds()) {
+      takenOver.add(mid);
+    }
+  }
+
+  const primaryIds = computeChatPrimaryStreamMemberIds(chat);
+  const busyIdSet = new Set();
+  let membershipChanged = false;
+
+  for (const m of activeBusy || []) {
+    if (!m?.id) continue;
+    busyIdSet.add(m.id);
+    const isBackgroundParallel = m.role !== "moderator" && !primaryIds.has(m.id);
+    const alreadyTracked = takenOver.has(m.id);
+    if (!alreadyTracked && !isBackgroundParallel) continue;
+
+    if (!ctrl) {
+      ctrl = getOrCreateStreamBubbleController(container, chat.id);
+    }
+    if (!ctrl) continue;
+
+    const hadMember = typeof ctrl.hasMember === "function" ? ctrl.hasMember(m.id) : false;
+    const nextPatch = {
+      label: m.label || m.id,
+      role: m.role || "dev",
+      startedAt: m.runtime?.startedAt || 0,
+      active: true,
+    };
+    if (m.runtime?.lastActivity) {
+      nextPatch.activity = m.runtime.lastActivity;
+    }
+    ctrl.updateStream(m.id, nextPatch);
+    if (!hadMember) membershipChanged = true;
+    takenOver.add(m.id);
+  }
+
+  // Clean up activity-only parallel placeholders once their member is no longer busy
+  if (ctrl && typeof ctrl.getManagedMemberIds === "function") {
+    for (const mid of ctrl.getManagedMemberIds()) {
+      if (busyIdSet.has(mid)) continue;
+      const member = (chat.members || []).find((m) => m && m.id === mid);
+      const stillRunning = Boolean(member?.runtime?.busy || member?.runtime?.inTurn);
+      if (stillRunning) continue;
+      const rawText = typeof ctrl.getRawText === "function" ? ctrl.getRawText(mid) : "";
+      if (!rawText) {
+        ctrl.clearMember ? ctrl.clearMember(mid) : ctrl.remove(mid);
+        takenOver.delete(mid);
+      }
+    }
+  }
+
+  if (ctrl && membershipChanged) {
+    ctrl.flushNow ? ctrl.flushNow() : ctrl.flush();
+  }
+
+  return takenOver;
+}
+
 function clearStreamBubbleForMember(chatId, memberId) {
   const cid = String(chatId || "");
   const mid = String(memberId || "");
@@ -21151,7 +21315,11 @@ function clearStreamBubbleForMember(chatId, memberId) {
   for (const { container } of getVisibleChatPanes(cid)) {
     const rec = _paneStreamControllers.get(container);
     if (rec?.chatId === cid && rec.controller) {
-      rec.controller.remove(mid);
+      if (typeof rec.controller.clearMember === "function") {
+        rec.controller.clearMember(mid);
+      } else {
+        rec.controller.remove(mid);
+      }
     }
   }
 }
@@ -21175,6 +21343,12 @@ function rehydrateActiveStreamBubbles(container, chat) {
     } else {
       ctrl.updateStream(stream.memberId, evPayload);
     }
+    suppressDuplicateLiveSlotInPane(container, stream.memberId);
+  }
+  if (typeof ctrl.flushNow === "function") {
+    ctrl.flushNow();
+  } else {
+    ctrl.flush();
   }
 }
 
@@ -21581,6 +21755,9 @@ function handleSseTurnStreamEvent(payload) {
     } else {
       ctrl.appendDelta(mid, typeof enriched.textDelta === "string" ? enriched.textDelta : "", enriched);
     }
+    if (enriched.done !== true && enriched.active !== false) {
+      suppressDuplicateLiveSlotInPane(container, mid);
+    }
   }
   return true;
 }
@@ -21609,7 +21786,27 @@ function handleSseMemberProgressEvent(payload) {
   }
   if (!changed) return false;
 
+  const progressMemberId = String(payload.memberId || "").trim();
+  const progressMember = progressMemberId
+    ? (localChat.members || []).find((m) => m && m.id === progressMemberId) || null
+    : null;
   for (const { slotName, container } of getVisibleChatPanes(cid)) {
+    if (progressMemberId) {
+      const streamRec = _paneStreamControllers.get(container);
+      const ctrl = streamRec?.chatId === cid ? streamRec.controller : null;
+      if (ctrl && typeof ctrl.hasMember === "function" && ctrl.hasMember(progressMemberId)) {
+        if (payload.busy === false && !progressMember?.runtime?.inTurn && !ctrl.getRawText?.(progressMemberId)) {
+          ctrl.clearMember ? ctrl.clearMember(progressMemberId) : ctrl.remove(progressMemberId);
+        } else if (payload.activity !== undefined) {
+          ctrl.updateStream(progressMemberId, {
+            label: progressMember?.label || progressMemberId,
+            role: progressMember?.role || "dev",
+            activity: String(payload.activity || ""),
+            active: payload.busy !== false,
+          });
+        }
+      }
+    }
     updateLiveAreaForSlot(slotName, container, { kind: "chat", id: cid });
     if (typeof syncContextMeterForContainer === "function") {
       syncContextMeterForContainer(container, localChat);

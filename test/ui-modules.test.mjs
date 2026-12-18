@@ -15,9 +15,13 @@ import {
   dispatchSseDeltaEvent,
 } from "../src/ui/modules/sse-delta-client.js";
 import {
+  DEFAULT_FLUSH_INTERVAL_MS,
   StreamBubbleController,
   isContainerNearBottom,
   normalizeStreamingActivity,
+  stripStreamingProtocolTail,
+  classifyStreamFocus,
+  formatParallelMemberStatus,
 } from "../src/ui/modules/stream-bubble.js";
 import {
   patchKeyedList,
@@ -979,9 +983,9 @@ test("TimelineVirtualizer batches ResizeObserver height updates asynchronously t
   assert.equal(applyCount, 1, "destroyed virtualizer must not flush queued ResizeObserver updates");
 });
 
-/* ==================== 4. 60fps Stream Bubble & CSS Tests ==================== */
+/* ==================== 4. Converged Single-Focus Stream Bubble & CSS Tests ==================== */
 
-test("StreamBubbleController batches rapid deltas in rAF, never touches history DOM, respects sticky scroll, and hands off seamlessly", () => {
+test("StreamBubbleController batches rapid deltas in rAF (flushIntervalMs: 0), renders zero cursor, never touches history DOM, respects sticky scroll, and hands off seamlessly", () => {
   const doc = createMockDocument();
   const scroller = doc.createElement("div");
   scroller.clientHeight = 400;
@@ -1005,6 +1009,7 @@ test("StreamBubbleController batches rapid deltas in rAF, never touches history 
     scrollContainer: scroller,
     documentRef: doc,
     scrollThresholdPx: 60,
+    flushIntervalMs: 0,
     raf: (cb) => {
       rafQueue.push(cb);
       return rafQueue.length;
@@ -1045,11 +1050,14 @@ test("StreamBubbleController batches rapid deltas in rAF, never touches history 
   assert.equal(hist1.textContent, "Historical message 1");
   assert.equal(scroller._counters.innerHTMLWrites, 0);
 
-  // Dedicated bottom bubble node exists with normalized Chinese activity
+  // Dedicated bottom primary flow exists with calm static status, normalized Chinese activity, and ZERO cursor
   const bubble = ctrl.getBubbleElement("mem_dev");
   assert.ok(bubble);
   assert.equal(bubble.getAttribute("data-stream-bubble"), "mem_dev");
+  assert.equal(bubble.getAttribute("data-stream-focus"), "primary");
   assert.equal(bubble.getAttribute("data-streaming"), "true");
+  assert.equal(bubble.querySelector(".sb-status").textContent, "生成中");
+  assert.equal(bubble.querySelector(".sb-cursor"), null, "must NEVER create .sb-cursor blinking caret");
   assert.equal(bubble.querySelector(".sb-activity").textContent, "正在读取 src/ui/styles.css");
   assert.ok(bubble.querySelector(".sb-content").innerHTML.includes("tok0 "));
   assert.ok(bubble.querySelector(".sb-content").innerHTML.includes("tok39 "));
@@ -1082,31 +1090,380 @@ test("StreamBubbleController batches rapid deltas in rAF, never touches history 
   ctrl.destroy();
 });
 
-test("stream-bubble.css satisfies dual-theme tokens and AGENTS.md Calm Monochrome aesthetic redlines", () => {
+test("StreamBubbleController enforces 130ms reading cadence coalescing while flushNow() and clearMember() commit synchronously", () => {
+  const doc = createMockDocument();
+  const host = doc.createElement("div");
+
+  let fakeNow = 1000;
+  const timers = [];
+  let timerSeq = 1;
+  const rafs = [];
+  let mdRenders = 0;
+
+  const ctrl = new StreamBubbleController(host, {
+    documentRef: doc,
+    now: () => fakeNow,
+    setTimer: (cb, ms) => {
+      const entry = {
+        id: timerSeq++,
+        ms,
+        cleared: false,
+        fired: false,
+        fire() {
+          this.fired = true;
+          cb();
+        },
+      };
+      timers.push(entry);
+      return entry.id;
+    },
+    clearTimer: (id) => {
+      const found = timers.find((t) => t.id === id);
+      if (found) found.cleared = true;
+    },
+    raf: (cb) => {
+      rafs.push(cb);
+      return rafs.length;
+    },
+    cancelRaf: () => {},
+    renderMarkdownFn: (text) => {
+      mdRenders++;
+      return `<p>${text}</p>`;
+    },
+  });
+
+  assert.equal(ctrl.flushIntervalMs, 130);
+  assert.equal(DEFAULT_FLUSH_INTERVAL_MS, 130);
+
+  // 1. First delta paints immediately on first rAF (fast TTFT)
+  ctrl.appendDelta("mod_1", "第一段", { role: "moderator", label: "主管理" });
+  assert.equal(rafs.length, 1);
+  assert.equal(timers.length, 0);
+  rafs.shift()();
+  assert.equal(ctrl.flushCount, 1);
+  assert.equal(mdRenders, 1);
+  assert.equal(ctrl.getBubbleElement("mod_1").querySelector(".sb-content").innerHTML, "<p>第一段</p>");
+
+  // 2. Rapid burst within 130ms window coalesces into a single throttle timer (zero immediate rAF spam)
+  fakeNow = 1020;
+  ctrl.appendDelta("mod_1", "·A");
+  fakeNow = 1055;
+  ctrl.appendDelta("mod_1", "·B");
+  fakeNow = 1090;
+  ctrl.appendDelta("mod_1", "·C");
+
+  const activeTimers = timers.filter((t) => !t.cleared && !t.fired);
+  assert.equal(activeTimers.length, 1, "burst deltas inside 130ms must coalesce into 1 throttle timer");
+  assert.equal(activeTimers[0].ms, 110, "remaining delay should be 130 - 20 = 110ms");
+  assert.equal(rafs.length, 0, "must not schedule rAF before 130ms cadence elapses");
+  assert.equal(ctrl.flushCount, 1);
+
+  // 3. Throttle timer fires -> schedules 1 rAF -> renders all coalesced text at once
+  fakeNow = 1130;
+  activeTimers[0].fire();
+  assert.equal(rafs.length, 1);
+  rafs.shift()();
+  assert.equal(ctrl.flushCount, 2);
+  assert.equal(mdRenders, 2);
+  assert.equal(ctrl.getBubbleElement("mod_1").querySelector(".sb-content").innerHTML, "<p>第一段·A·B·C</p>");
+
+  // 4. flushNow() cancels pending 130ms timer and flushes synchronously immediately
+  fakeNow = 1150;
+  ctrl.appendDelta("mod_1", "·即时");
+  const pendingBeforeNow = timers.filter((t) => !t.cleared && !t.fired);
+  assert.equal(pendingBeforeNow.length, 1);
+  ctrl.flushNow();
+  assert.equal(pendingBeforeNow[0].cleared, true, "flushNow() must cancel pending throttle timer");
+  assert.equal(ctrl.flushCount, 3);
+  assert.equal(ctrl.getBubbleElement("mod_1").querySelector(".sb-content").innerHTML, "<p>第一段·A·B·C·即时</p>");
+
+  // 5. clearMember() removes member synchronously even during an active throttle window
+  fakeNow = 1160;
+  ctrl.appendDelta("mod_1", "·尾");
+  ctrl.clearMember("mod_1");
+  assert.equal(ctrl.getBubbleElement("mod_1"), null);
+  assert.equal(ctrl.hasMember("mod_1"), false);
+  assert.equal(timers.filter((t) => !t.cleared && !t.fired).length, 0);
+
+  ctrl.destroy();
+});
+
+test("stripStreamingProtocolTail strips partial, unclosed, and completed trailing group-actions/master-actions blocks while preserving normal code & inline backticks", () => {
+  // Partial opening fence lines
+  assert.equal(stripStreamingProtocolTail("结论已整理完成。\n\n```gr"), "结论已整理完成。");
+  assert.equal(stripStreamingProtocolTail("结论已整理完成。\n\n```group"), "结论已整理完成。");
+  assert.equal(stripStreamingProtocolTail("结论已整理完成。\n\n```group-"), "结论已整理完成。");
+  assert.equal(stripStreamingProtocolTail("结论已整理完成。\n\n```group-a"), "结论已整理完成。");
+  assert.equal(stripStreamingProtocolTail("结论已整理完成。\n\n```group-actions"), "结论已整理完成。");
+  assert.equal(stripStreamingProtocolTail("结论已整理完成。\n\n```master"), "结论已整理完成。");
+  assert.equal(stripStreamingProtocolTail("结论已整理完成。\n\n```master-actions"), "结论已整理完成。");
+
+  // Unclosed protocol block mid-JSON
+  assert.equal(
+    stripStreamingProtocolTail('改动已完成。\n\n```group-actions\n[{"type":"handoff","target":"研发'),
+    "改动已完成。",
+  );
+  assert.equal(
+    stripStreamingProtocolTail('统筹完毕。\n\n~~~master-actions\n[{"type":"suggest_next_steps"'),
+    "统筹完毕。",
+  );
+
+  // Completed trailing protocol block (with case insensitivity & trailing whitespace)
+  assert.equal(
+    stripStreamingProtocolTail('全部通过。\n\n```GROUP-ACTIONS\n[{"type":"suggest_next_steps","items":["发布"]}]\n```\n\n'),
+    "全部通过。",
+  );
+
+  // Pure protocol output -> empty visible text
+  assert.equal(stripStreamingProtocolTail('```group-actions\n[{"type":"handoff"}]'), "");
+
+  // Preserves normal code blocks (complete and unclosed)
+  const normalJs = "实现如下：\n```js\nconst ok = true;\n```";
+  assert.equal(stripStreamingProtocolTail(normalJs), normalJs);
+  const unclosedGo = "Go 代码：\n```go\npackage main";
+  assert.equal(stripStreamingProtocolTail(unclosedGo), unclosedGo);
+  const normalJson = '响应格式：\n```json\n{"ok":true}\n```';
+  assert.equal(stripStreamingProtocolTail(normalJson), normalJson);
+
+  // Preserves prose mentioning `group-actions` inline
+  const inlineMention = "请不要在正文里直接泄露 `group-actions` 原始块。";
+  assert.equal(stripStreamingProtocolTail(inlineMention), inlineMention);
+
+  // Preserves normal code block followed by trailing protocol tail
+  assert.equal(
+    stripStreamingProtocolTail('代码：\n```json\n{"a":1}\n```\n说明完成。\n```group-actions\n[{"type":"handoff"}]'),
+    '代码：\n```json\n{"a":1}\n```\n说明完成。',
+  );
+
+  // Preserves nested ```group-actions inside outer 4-backtick markdown fence
+  const nestedDoc = '示例：\n````markdown\n```group-actions\n[]\n```\n````\n结束。';
+  assert.equal(stripStreamingProtocolTail(nestedDoc), nestedDoc);
+
+  // Preserves complete raw text inside StreamBubbleController memory & avoids redundant markdown re-renders on protocol-only deltas
+  const doc = createMockDocument();
+  const host = doc.createElement("div");
+  let renderCalls = 0;
+  const ctrl = new StreamBubbleController(host, {
+    documentRef: doc,
+    flushIntervalMs: 0,
+    raf: (cb) => { cb(); return 1; },
+    cancelRaf: () => {},
+    renderMarkdownFn: (text) => {
+      renderCalls++;
+      return `<p>${text}</p>`;
+    },
+  });
+  ctrl.appendDelta("mod", "正文已完成。", { role: "moderator", label: "主管理" });
+  assert.equal(renderCalls, 1);
+  assert.equal(ctrl.getBubbleElement("mod").querySelector(".sb-content").innerHTML, "<p>正文已完成。</p>");
+
+  ctrl.appendDelta("mod", "\n\n```group");
+  ctrl.appendDelta("mod", '-actions\n[{"type":"handoff","target":"研发"}]');
+  ctrl.appendDelta("mod", "\n```");
+  assert.equal(renderCalls, 1, "trailing protocol-only deltas must NOT trigger redundant markdown renders");
+  assert.equal(ctrl.getBubbleElement("mod").querySelector(".sb-content").innerHTML, "<p>正文已完成。</p>");
+  assert.ok(ctrl.getRawText("mod").includes("```group-actions"), "raw text must remain intact in memory");
+  ctrl.destroy();
+});
+
+test("classifyStreamFocus enforces single-focus primary rule and routes background workers to parallel collapse", () => {
+  const mod = { memberId: "mod_1", role: "moderator", label: "主管理", active: true };
+  const dev1 = { memberId: "dev_1", role: "dev", label: "研发·后端", active: true };
+  const dev2 = { memberId: "dev_2", role: "dev", label: "研发·前端", active: true };
+  const qa1 = { memberId: "qa_1", role: "qa", label: "测试·回归", active: true };
+
+  // Moderator + workers -> strictly 1 primary (mod), rest parallel
+  const r1 = classifyStreamFocus([dev1, mod, dev2, qa1], { primaryMemberIds: ["mod_1"] });
+  assert.strictEqual(r1.primary, mod);
+  assert.deepEqual(r1.parallel, [dev1, dev2, qa1]);
+
+  // Parallel workers without moderator -> primary is null, ALL collapse to parallel
+  const r2 = classifyStreamFocus([dev1, dev2, qa1], { primaryMemberIds: ["mod_1"] });
+  assert.equal(r2.primary, null);
+  assert.deepEqual(r2.parallel, [dev1, dev2, qa1]);
+
+  // Single background worker when group primary is moderator -> still collapses to parallel
+  const r3 = classifyStreamFocus([dev1], { primaryMemberIds: ["mod_1"] });
+  assert.equal(r3.primary, null);
+  assert.deepEqual(r3.parallel, [dev1]);
+
+  // Owner explicitly @-mentions dev_1 and moderator is NOT outputting -> dev_1 becomes primary
+  const r4 = classifyStreamFocus([dev1, dev2], { primaryMemberIds: ["mod_1", "dev_1"] });
+  assert.strictEqual(r4.primary, dev1);
+  assert.deepEqual(r4.parallel, [dev2]);
+
+  // Owner explicitly @-mentions dev_1 BUT moderator IS outputting -> moderator wins primary
+  const r5 = classifyStreamFocus([dev1, mod], { primaryMemberIds: ["mod_1", "dev_1"] });
+  assert.strictEqual(r5.primary, mod);
+  assert.deepEqual(r5.parallel, [dev1]);
+
+  // 1-on-1 direct chat with sole non-system member
+  const r6 = classifyStreamFocus([dev1], { primaryMemberIds: ["dev_1"] });
+  assert.strictEqual(r6.primary, dev1);
+  assert.deepEqual(r6.parallel, []);
+
+  // Standalone multi-worker without primaryMemberIds -> all collapse to parallel
+  const r7 = classifyStreamFocus([dev1, dev2]);
+  assert.equal(r7.primary, null);
+  assert.deepEqual(r7.parallel, [dev1, dev2]);
+
+  // Even if two moderators stream simultaneously, at most 1 primary!
+  const mod2 = { memberId: "mod_2", role: "moderator", label: "主管理2", active: true };
+  const r8 = classifyStreamFocus([mod, mod2]);
+  assert.strictEqual(r8.primary, mod);
+  assert.deepEqual(r8.parallel, [mod2]);
+
+  // Inactive streams ignored by default
+  const r9 = classifyStreamFocus([{ ...mod, active: false }, dev1], { primaryMemberIds: ["mod_1"] });
+  assert.equal(r9.primary, null);
+  assert.deepEqual(r9.parallel, [dev1]);
+});
+
+test("StreamBubbleController collapses concurrent sub-roles into 1 static .sb-parallel-bar with single-select toggleable .sb-parallel-preview", () => {
+  const doc = createMockDocument();
+  const scroller = doc.createElement("div");
+  scroller.clientHeight = 500;
+  scroller.scrollHeight = 1200;
+  scroller.scrollTop = 700; // Near bottom
+
+  const ctrl = new StreamBubbleController(scroller, {
+    scrollContainer: scroller,
+    documentRef: doc,
+    flushIntervalMs: 0,
+    primaryMemberIds: ["mod_1"],
+    raf: (cb) => { cb(); return 1; },
+    cancelRaf: () => {},
+    renderMarkdownFn: (text) => `<p>${text}</p>`,
+  });
+
+  ctrl.appendDelta("dev_be", "后端接口重构中\n```group-actions\n[{\"type\":\"handoff\"}]", {
+    role: "dev",
+    label: "研发·后端",
+    activity: "Edit src/server.mjs",
+  });
+  ctrl.appendDelta("dev_fe", "前端样式检查中", {
+    role: "dev",
+    label: "研发·前端",
+    activity: "Grep src/ui/styles.css",
+  });
+  ctrl.updateStream("qa_1", {
+    role: "qa",
+    label: "测试·回归",
+    activity: "",
+    active: true,
+  });
+
+  // Strictly ZERO stacked primary bubbles and ZERO blinking cursors
+  assert.equal(scroller.querySelectorAll("[data-stream-bubble]").length, 0);
+  assert.equal(scroller.querySelectorAll(".sb-cursor").length, 0);
+
+  // Exactly ONE static parallel status bar summarizing all 3 sub-roles
+  const bars = scroller.querySelectorAll(".sb-parallel-bar");
+  assert.equal(bars.length, 1);
+  assert.equal(bars[0].querySelector(".sb-parallel-prefix").textContent, "并行执行中（3）：");
+
+  const chips = bars[0].querySelectorAll(".sb-parallel-chip");
+  assert.equal(chips.length, 3);
+  assert.equal(chips[0].querySelector(".sb-parallel-chip-name").textContent, "研发·后端");
+  assert.equal(chips[0].querySelector(".sb-parallel-chip-state").textContent, "编辑中");
+  assert.equal(chips[1].querySelector(".sb-parallel-chip-name").textContent, "研发·前端");
+  assert.equal(chips[1].querySelector(".sb-parallel-chip-state").textContent, "检索中");
+  assert.equal(chips[2].querySelector(".sb-parallel-chip-name").textContent, "测试·回归");
+  assert.equal(chips[2].querySelector(".sb-parallel-chip-state").textContent, "就绪");
+
+  // Preview starts collapsed
+  const previews = scroller.querySelectorAll(".sb-parallel-preview");
+  assert.equal(previews.length, 1);
+  assert.equal(previews[0].classList.contains("hidden"), true);
+
+  // Click chip 1 -> opens single preview for dev_be (with protocol tail stripped!)
+  chips[0].dispatchEvent({ type: "click" });
+  assert.equal(ctrl.getSelectedParallelMemberId(), "dev_be");
+  assert.equal(previews[0].classList.contains("hidden"), false);
+  assert.equal(previews[0].getAttribute("data-preview-member"), "dev_be");
+  assert.equal(previews[0].querySelector(".sb-parallel-preview-sender").textContent, "研发·后端");
+  assert.equal(previews[0].querySelector(".sb-parallel-preview-body").innerHTML, "<p>后端接口重构中</p>");
+  assert.ok(!previews[0].querySelector(".sb-parallel-preview-body").innerHTML.includes("group-actions"));
+
+  // Click chip 2 -> switches single preview in place to dev_fe (never 2 previews!)
+  const chipsAfterFirst = bars[0].querySelectorAll(".sb-parallel-chip");
+  assert.equal(chipsAfterFirst[0].classList.contains("is-selected"), true);
+  assert.equal(chipsAfterFirst[0].getAttribute("aria-expanded"), "true");
+  chipsAfterFirst[1].dispatchEvent({ type: "click" });
+
+  assert.equal(scroller.querySelectorAll(".sb-parallel-preview").length, 1);
+  assert.equal(ctrl.getSelectedParallelMemberId(), "dev_fe");
+  assert.equal(previews[0].classList.contains("hidden"), false);
+  assert.equal(previews[0].getAttribute("data-preview-member"), "dev_fe");
+  assert.equal(previews[0].querySelector(".sb-parallel-preview-body").innerHTML, "<p>前端样式检查中</p>");
+
+  // Click chip 2 again -> collapses preview
+  const chipsAfterSecond = bars[0].querySelectorAll(".sb-parallel-chip");
+  assert.equal(chipsAfterSecond[0].classList.contains("is-selected"), false);
+  assert.equal(chipsAfterSecond[1].classList.contains("is-selected"), true);
+  chipsAfterSecond[1].dispatchEvent({ type: "click" });
+  assert.equal(ctrl.getSelectedParallelMemberId(), null);
+  assert.equal(previews[0].classList.contains("hidden"), true);
+
+  // Scroll user UP, open chip 1 -> must NOT yank scrollTop to bottom
+  scroller.scrollTop = 100;
+  bars[0].querySelectorAll(".sb-parallel-chip")[0].dispatchEvent({ type: "click" });
+  assert.equal(scroller.scrollTop, 100, "opening preview must not hijack scrollTop when user scrolled up");
+  assert.equal(ctrl.getSelectedParallelMemberId(), "dev_be");
+
+  // Clear previewed member synchronously -> bar drops to 2 and preview collapses cleanly
+  ctrl.clearMember("dev_be");
+  assert.equal(ctrl.getSelectedParallelMemberId(), null);
+  assert.equal(previews[0].classList.contains("hidden"), true);
+  assert.equal(bars[0].querySelector(".sb-parallel-prefix").textContent, "并行执行中（2）：");
+
+  // When moderator also outputs simultaneously -> strictly 1 primary bubble + 1 parallel bar
+  ctrl.appendDelta("mod_1", "主管理汇总中", { role: "moderator", label: "主管理" });
+  assert.equal(scroller.querySelectorAll("[data-stream-bubble]").length, 1);
+  assert.equal(ctrl.getBubbleElement("mod_1").getAttribute("data-stream-bubble"), "mod_1");
+  assert.equal(scroller.querySelectorAll(".sb-parallel-bar").length, 1);
+  assert.equal(scroller.querySelectorAll(".sb-cursor").length, 0);
+
+  // Clearing remaining parallel members removes the parallel bar completely
+  ctrl.clearMember("dev_fe");
+  ctrl.clearMember("qa_1");
+  assert.equal(scroller.querySelectorAll(".sb-parallel-bar").length, 0);
+  assert.equal(formatParallelMemberStatus({ activity: "Run npm test" }), "验证中");
+
+  ctrl.destroy();
+});
+
+test("stream-bubble.css satisfies dual-theme tokens, zero cursor/animations, and AGENTS.md Calm Monochrome aesthetic redlines", () => {
   const css = fs.readFileSync(path.join(MODULES_DIR, "stream-bubble.css"), "utf8");
 
-  // Dual-theme support: light tokens + explicit html.dark overrides
+  // Dual-theme support: light tokens + explicit html.dark overrides for primary, parallel bar, preview & perf HUD
   assert.match(css, /var\(--text-primary,\s*var\(--text/);
-  assert.match(css, /var\(--surface-card/);
+  assert.match(css, /var\(--surface-subtle/);
   assert.match(css, /var\(--border/);
+  assert.match(css, /html\.dark\s+\.sb-row/);
   assert.match(css, /html\.dark\s+\.sb-bubble/);
   assert.match(css, /html\.dark\s+\.sb-body/);
-  assert.match(css, /html\.dark\s+\.sb-cursor/);
+  assert.match(css, /html\.dark\s+\.sb-parallel-bar/);
+  assert.match(css, /html\.dark\s+\.sb-parallel-chip/);
+  assert.match(css, /html\.dark\s+\.sb-parallel-preview/);
   assert.match(css, /html\.dark\s+\.perf-hud-cell/);
   assert.match(css, /html\.dark\s+\.perf-hud-table/);
   assert.match(css, /html\.dark\s+\.perf-hud-error/);
 
-  // Minimalist 1.5px caret cursor + reduced-motion support
-  assert.match(css, /width:\s*1\.5px/);
-  assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)/);
+  // Compact static parallel bar (~36px) and bounded preview (max-height: 200px; overflow-y: auto)
+  assert.match(css, /\.sb-parallel-bar\s*\{[^}]*height:\s*36px/);
+  assert.match(css, /\.sb-parallel-preview\s*\{[^}]*max-height:\s*200px[^}]*overflow-y:\s*auto/s);
 
-  // Strict aesthetic redline checks (strip CSS comments first)
+  // Strict zero-cursor & Calm Monochrome aesthetic redline checks (strip CSS comments first)
   const stripped = css.replace(/\/\*[\s\S]*?\*\//g, "");
+  assert.doesNotMatch(stripped, /\.sb-cursor\b/, "Must NOT define .sb-cursor");
+  assert.doesNotMatch(stripped, /sbCaretBlink/, "Must NOT define sbCaretBlink animation");
+  assert.doesNotMatch(stripped, /@keyframes\b/i, "Must NOT define any keyframe blink/pulse/glow/spin animation");
+  assert.doesNotMatch(stripped, /\banimation\s*:/i, "Must NOT apply CSS animations in calm streaming stylesheet");
   assert.doesNotMatch(stripped, /border-left\s*:/i, "Must NOT use colored left vertical bar");
   assert.doesNotMatch(stripped, /\bdashed\b/i, "Must NOT use dashed empty-state boxes");
   assert.doesNotMatch(stripped, /rotate\(\s*360deg\s*\)/i, "Must NOT use rotating spinners");
-  assert.doesNotMatch(stripped, /@keyframes\s+[\w-]*(?:spin|pulse|glow)/i, "Must NOT define spin/pulse/glow animations");
-  assert.doesNotMatch(stripped, /box-shadow\s*:/i, "Stream bubble & perf HUD should avoid glow/heavy box-shadows");
+  assert.doesNotMatch(stripped, /box-shadow\s*:/i, "Stream bubble & perf HUD must avoid glow/heavy box-shadows");
 });
 
 /* ==================== 5. Calm Monochrome Perf HUD Tests ==================== */
@@ -1265,6 +1622,10 @@ test("All src/ui/modules/*.js files are zero-dependency browser-safe ESM and mou
     assert.equal(typeof wm.StreamStateStore, "function");
     assert.equal(typeof wm.createFocusReporter, "function");
     assert.equal(typeof wm.StreamBubbleController, "function");
+    assert.equal(typeof wm.stripStreamingProtocolTail, "function");
+    assert.equal(typeof wm.classifyStreamFocus, "function");
+    assert.equal(typeof wm.formatParallelMemberStatus, "function");
+    assert.equal(wm.DEFAULT_FLUSH_INTERVAL_MS, 130);
     assert.equal(typeof wm.computeVirtualWindow, "function");
     assert.equal(typeof wm.TimelineVirtualizer, "function");
     assert.equal(typeof wm.patchKeyedList, "function");
