@@ -497,6 +497,57 @@ function createIsolationHarness({
         moreMenu.appendChild(moreNewTabBtn);
         bodyEl.appendChild(moreMenu);
 
+        const watchSlot = createMockElement("div", elementOpts);
+        watchSlot.classList.add("wb-watch-slot", "hidden");
+        watchSlot.setAttribute("data-wb-browser-watch-slot", "");
+        bodyEl.appendChild(watchSlot);
+
+        const bgNoticeSlot = createMockElement("div", elementOpts);
+        bgNoticeSlot.classList.add("wb-bg-notice-slot", "hidden");
+        bgNoticeSlot.setAttribute("data-wb-bg-notice-slot", "");
+        let _bgNoticeHtml = "";
+        Object.defineProperty(bgNoticeSlot, "innerHTML", {
+          get() {
+            return _bgNoticeHtml;
+          },
+          set(val) {
+            _bgNoticeHtml = String(val ?? "");
+            bgNoticeSlot.children.length = 0;
+            if (!_bgNoticeHtml.trim()) return;
+            const banner = createMockElement("div", elementOpts);
+            banner.classList.add("wb-bg-notice-banner");
+            const bgIdMatch = _bgNoticeHtml.match(/data-wb-bg-notice-bg-id="([^"]*)"/i);
+            if (bgIdMatch) banner.setAttribute("data-wb-bg-notice-bg-id", bgIdMatch[1]);
+            const titleMatch = _bgNoticeHtml.match(/class="wb-bg-notice-title">([^<]*)</i);
+            const titleSpan = createMockElement("span", elementOpts);
+            titleSpan.classList.add("wb-bg-notice-title");
+            titleSpan.textContent = titleMatch ? titleMatch[1] : "";
+            banner.appendChild(titleSpan);
+            const countMatch = _bgNoticeHtml.match(/class="wb-bg-notice-count">([^<]*)</i);
+            if (countMatch) {
+              const countSpan = createMockElement("span", elementOpts);
+              countSpan.classList.add("wb-bg-notice-count");
+              countSpan.textContent = countMatch[1];
+              banner.appendChild(countSpan);
+            }
+            for (const attr of ["data-wb-bg-notice-view", "data-wb-bg-notice-follow", "data-wb-bg-notice-dismiss"]) {
+              const m = _bgNoticeHtml.match(new RegExp(`${attr}="([^"]*)"[^>]*>([^<]*)<`, "i"));
+              if (m) {
+                const btn = createMockElement("button", elementOpts);
+                btn.classList.add("wb-bg-notice-btn");
+                btn.setAttribute(attr, m[1]);
+                btn.textContent = m[2];
+                btn.addEventListener("click", (ev) => {
+                  bgNoticeSlot.dispatchEvent({ ...ev, type: "click", target: btn });
+                });
+                banner.appendChild(btn);
+              }
+            }
+            bgNoticeSlot.appendChild(banner);
+          },
+        });
+        bodyEl.appendChild(bgNoticeSlot);
+
         const helperBar = createMockElement("div", elementOpts);
         helperBar.classList.add("wb-browser-helper-bar");
         const helperTag = s.match(/<div[^>]*data-wb-browser-helper[^>]*>/i)?.[0] || "";
@@ -2739,4 +2790,736 @@ test("Overview card subtraction & Resources Flat List: idle hides progress/tool-
   assert.match(wbCss, /\.wb-res-row\s*\{/);
   assert.doesNotMatch(wbCss, /\.wb-res-card\s*\{/);
   assert.doesNotMatch(wbCss, /\.wb-res-grid\s*\{/);
+});
+
+test("onNativeBrowserActivityEvent foreground bringToFront & non-silent navigate: opens workbench, respects explicitTabId/newTab/reuseTab, protects boundBgTabId, and keeps nativeCurrentUrlByChat scoped", async () => {
+  // ---- 1. Collapsed workbench + bringToFront:true opens workbench, rekeys speculative start tab to authoritative Swift tabId without duplicate tabs ----
+  const h1 = createIsolationHarness({ native: true, activeChatId: "chat_a" });
+  const csA = h1.wb._automation.getOrCreateChatState("chat_a");
+  assert.equal(h1.wb.isOpen("chat_a"), false);
+
+  h1.wb.onNativeBrowserActivityEvent({
+    phase: "start",
+    cmdId: "fg_btf_1",
+    chatId: "chat_a",
+    action: "navigate",
+    target: "foreground",
+    bringToFront: true,
+    tabId: "",
+    url: "https://login.example/start",
+    title: "Login",
+  });
+  assert.equal(h1.wb.isOpen("chat_a"), true, "bringToFront:true must expand collapsed workbench for current chat");
+  const startTabs = csA.tabs.filter((t) => t.kind === "browser");
+  assert.equal(startTabs.length, 1);
+
+  h1.nativeMessages.length = 0;
+  h1.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "fg_btf_1",
+    chatId: "chat_a",
+    action: "navigate",
+    target: "foreground",
+    bringToFront: true,
+    tabId: "fg-native-1",
+    activeForegroundTabId: "fg-native-1",
+    ok: true,
+    url: "https://login.example/qr",
+    title: "扫码登录",
+    loading: false,
+  });
+  const endTabs = csA.tabs.filter((t) => t.kind === "browser");
+  assert.equal(endTabs.length, 1, "reconciling Swift authoritative tabId must not leave duplicate placeholder tab");
+  assert.equal(endTabs[0].id, "fg-native-1");
+  assert.equal(csA.activeTabId, "fg-native-1");
+  assert.equal(csA.activeBrowserTabId, "fg-native-1");
+  assert.equal(csA.browserTabs.get("fg-native-1")?.url, "https://login.example/qr");
+  assert.equal(h1.wb._automation.getNativeCurrentUrl("chat_a", "fg-native-1"), "https://login.example/qr");
+  assert.equal(
+    h1.nativeMessages.some(
+      (m) =>
+        m.action === "syncBounds" &&
+        m.visible === true &&
+        m.displaySlot === "foreground" &&
+        m.tabId === "fg-native-1" &&
+        m.url === "https://login.example/qr",
+    ),
+    true,
+    "bringToFront end must syncBounds directly onto authoritative foreground tab",
+  );
+
+  // ---- 2. bringToFront respects newTab:true, reuseTab:true, and NEVER overwrites a boundBgTabId tab ----
+  // Seed a background-mapped tab (bg-1)
+  h1.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "bg_seed_1",
+    chatId: "chat_a",
+    action: "navigate",
+    target: "background",
+    tabId: "bg-1",
+    ok: true,
+    url: "https://bg-work.example/app",
+    title: "BG Work",
+    activeBackgroundTabId: "bg-1",
+    backgroundTabs: [{ tabId: "bg-1", url: "https://bg-work.example/app", title: "BG Work", active: true, updatedAt: 100 }],
+  });
+  const bgTab = csA.tabs.find((t) => csA.browserTabs.get(t.id)?.boundBgTabId === "bg-1");
+  assert.ok(bgTab);
+
+  // bringToFront with explicitTabId hitting the bg-mapped tab must allocate a fresh unbound foreground tab instead of clobbering bgTab
+  h1.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "fg_protect_bg",
+    chatId: "chat_a",
+    action: "navigate",
+    target: "foreground",
+    bringToFront: true,
+    tabId: bgTab.id,
+    ok: true,
+    url: "https://fresh-fg.example/page",
+    title: "Fresh FG",
+    loading: false,
+  });
+  assert.equal(csA.browserTabs.get(bgTab.id)?.boundBgTabId, "bg-1", "boundBgTabId tab must never be clobbered by foreground bringToFront");
+  assert.equal(csA.browserTabs.get(bgTab.id)?.viewingBackground, true);
+  assert.notEqual(csA.activeTabId, bgTab.id);
+  const freshFgTab = csA.tabs.find((t) => t.id === csA.activeTabId);
+  assert.equal(csA.browserTabs.get(freshFgTab.id)?.url, "https://fresh-fg.example/page");
+  assert.equal(h1.wb._automation.getNativeCurrentUrl("chat_a", freshFgTab.id), "https://fresh-fg.example/page");
+
+  // bringToFront with newTab:true creates a new tab even if active tab is unbound foreground
+  const countBeforeNew = csA.tabs.filter((t) => t.kind === "browser").length;
+  h1.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "fg_new_tab",
+    chatId: "chat_a",
+    action: "navigate",
+    target: "foreground",
+    bringToFront: true,
+    newTab: true,
+    ok: true,
+    url: "https://brand-new.example/doc",
+    title: "Brand New",
+    loading: false,
+  });
+  assert.equal(csA.tabs.filter((t) => t.kind === "browser").length, countBeforeNew + 1);
+  const brandNewTabId = csA.activeTabId;
+  assert.equal(csA.browserTabs.get(brandNewTabId)?.url, "https://brand-new.example/doc");
+
+  // bringToFront with reuseTab:true reuses current unbound foreground tab in place
+  const countBeforeReuse = csA.tabs.filter((t) => t.kind === "browser").length;
+  h1.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "fg_reuse_tab",
+    chatId: "chat_a",
+    action: "navigate",
+    target: "foreground",
+    bringToFront: true,
+    reuseTab: true,
+    ok: true,
+    url: "https://reused-target.example/v2",
+    title: "Reused V2",
+    loading: false,
+  });
+  assert.equal(csA.tabs.filter((t) => t.kind === "browser").length, countBeforeReuse);
+  assert.equal(csA.activeTabId, brandNewTabId);
+  assert.equal(csA.browserTabs.get(brandNewTabId)?.url, "https://reused-target.example/v2");
+
+  // Foreign chat (chat_b while viewing chat_a): bringToFront updates chat_b state without expanding DOM for chat_b
+  h1.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "fg_foreign_btf",
+    chatId: "chat_b",
+    action: "navigate",
+    target: "foreground",
+    bringToFront: true,
+    tabId: "fg-b-1",
+    ok: true,
+    url: "https://foreign-chat.example/",
+    title: "Foreign",
+    loading: false,
+  });
+  assert.equal(h1.wb.isOpen("chat_b"), false, "bringToFront on non-current chat must not open workbench");
+  assert.equal(h1.wb._automation.getChatState("chat_b")?.activeTabId, "fg-b-1");
+
+  // ---- 3. Non-silent foreground navigate WITHOUT bringToFront: reveals explicit activeForegroundTabId when workbench is visible, and never mis-writes nativeCurrentUrlByChat when tabId is omitted ----
+  // Park user on bgTab (viewingBackground=true), then run --target foreground navigate onto fg-native-1
+  const slotA = h1.getSlotEl("chat_a");
+  slotA.querySelector(`[data-wb-tab="${bgTab.id}"]`).dispatchEvent({ type: "click", target: { closest: () => null } });
+  assert.equal(csA.activeTabId, bgTab.id);
+  h1.nativeMessages.length = 0;
+
+  h1.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "fg_ctl_nav_1",
+    chatId: "chat_a",
+    action: "navigate",
+    target: "foreground",
+    tabId: "fg-native-1",
+    activeForegroundTabId: "fg-native-1",
+    ok: true,
+    url: "https://login.example/dashboard",
+    title: "Dashboard",
+    loading: false,
+  });
+  assert.equal(csA.activeTabId, "fg-native-1", "explicit foreground navigate while workbench is open must switch out of background tab onto target foreground tab");
+  assert.equal(csA.browserTabs.get("fg-native-1")?.viewingBackground, false);
+  assert.equal(h1.wb._automation.getNativeCurrentUrl("chat_a", "fg-native-1"), "https://login.example/dashboard");
+  assert.equal(
+    h1.nativeMessages.some((m) => m.action === "syncBounds" && m.visible === true && m.displaySlot === "foreground" && m.tabId === "fg-native-1"),
+    true,
+  );
+
+  // Ambiguous multi-tab foreground end with empty tabId and unmatched URL must NOT overwrite unrelated tab's nativeCurrentUrlByChat
+  const prevBrandNewNativeUrl = h1.wb._automation.getNativeCurrentUrl("chat_a", brandNewTabId);
+  h1.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "fg_ambig_empty_id",
+    chatId: "chat_a",
+    action: "navigate",
+    target: "foreground",
+    tabId: "",
+    ok: true,
+    url: "https://unknown-unmatched-slot.example/page",
+    title: "Unknown",
+    loading: false,
+  });
+  assert.equal(h1.wb._automation.getNativeCurrentUrl("chat_a", "fg-native-1"), "https://login.example/dashboard");
+  assert.equal(h1.wb._automation.getNativeCurrentUrl("chat_a", brandNewTabId), prevBrandNewNativeUrl);
+});
+
+test("Background tabs UX: smart follow recovery, 6px neutral unread dot + gentle scrollIntoView, single-line notice bar actions & Calm Monochrome CSS redlines", async () => {
+  const h = createIsolationHarness({ native: true, activeChatId: "chat_a" });
+  const cs = h.wb._automation.getOrCreateChatState("chat_a");
+
+  // 1. Collapsed workbench: opening background tab never opens workbench or triggers notice
+  h.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "bg_ux_1",
+    chatId: "chat_a",
+    action: "navigate",
+    target: "background",
+    tabId: "bg-1",
+    ok: true,
+    url: "https://bg.example/one",
+    title: "BG One",
+    activeBackgroundTabId: "bg-1",
+    backgroundTabs: [{ tabId: "bg-1", url: "https://bg.example/one", title: "BG One", active: true, updatedAt: 100 }],
+  });
+  assert.equal(h.wb.isOpen("chat_a"), false, "background page must never expand collapsed workbench");
+
+  // Expand workbench onto bg-1, then open bg-2 (auto-follows smoothly), then click back to bg-1 -> pauses auto-follow
+  const tabBg1 = cs.tabs.find((t) => cs.browserTabs.get(t.id)?.boundBgTabId === "bg-1");
+  assert.ok(tabBg1);
+  h.wb.openTab("chat_a", { kind: "browser", url: "https://bg.example/one", title: "BG One" });
+  assert.equal(h.wb.isOpen("chat_a"), true);
+
+  h.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "bg_ux_2",
+    chatId: "chat_a",
+    action: "navigate",
+    target: "background",
+    tabId: "bg-2",
+    ok: true,
+    url: "https://bg.example/two",
+    title: "BG Two",
+    activeBackgroundTabId: "bg-2",
+    backgroundTabs: [
+      { tabId: "bg-1", url: "https://bg.example/one", title: "BG One", active: false, updatedAt: 100 },
+      { tabId: "bg-2", url: "https://bg.example/two", title: "BG Two", active: true, updatedAt: 101 },
+    ],
+  });
+  const tabBg2 = cs.tabs.find((t) => cs.browserTabs.get(t.id)?.boundBgTabId === "bg-2");
+  assert.ok(tabBg2);
+  assert.equal(cs.activeTabId, tabBg2.id, "unpaused flow should follow bg-1 -> bg-2");
+
+  // Manually switch to older bg-1 -> bgTabFollowPaused becomes true
+  const slotA = h.getSlotEl("chat_a");
+  const tabsEl = slotA.querySelector("[data-wb-tabs]");
+  tabsEl.querySelector(`[data-wb-tab="${tabBg1.id}"]`).dispatchEvent({ type: "click", target: { closest: () => null } });
+  assert.equal(cs.activeTabId, tabBg1.id);
+  assert.equal(cs.browserShared.bgTabFollowPaused, true);
+
+  // 2. While paused on bg-1, new bg-3 opens -> unread dot, gentle scrollIntoView, and single-line notice bar appear + syncBounds fires
+  h.nativeMessages.length = 0;
+  h.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "bg_ux_3",
+    chatId: "chat_a",
+    action: "navigate",
+    target: "background",
+    tabId: "bg-3",
+    ok: true,
+    url: "https://bg.example/three",
+    title: "BG Three",
+    activeBackgroundTabId: "bg-3",
+    backgroundTabs: [
+      { tabId: "bg-1", url: "https://bg.example/one", title: "BG One", active: false, updatedAt: 100 },
+      { tabId: "bg-2", url: "https://bg.example/two", title: "BG Two", active: false, updatedAt: 101 },
+      { tabId: "bg-3", url: "https://bg.example/three", title: "BG Three", active: true, updatedAt: 102 },
+    ],
+  });
+  const tabBg3 = cs.tabs.find((t) => cs.browserTabs.get(t.id)?.boundBgTabId === "bg-3");
+  assert.ok(tabBg3);
+  assert.equal(cs.activeTabId, tabBg1.id, "must not yank user away from bg-1 while follow is paused");
+  assert.equal(cs.browserShared.unreadBgTabIds.has("bg-3"), true, "bg-3 must be marked unread");
+
+  const tabBg3El = tabsEl.querySelector(`[data-wb-tab="${tabBg3.id}"]`);
+  assert.ok(tabBg3El);
+  let scrolledArgs = null;
+  tabBg3El.scrollIntoView = (args) => {
+    scrolledArgs = args;
+  };
+  await waitMs(25);
+  assert.equal(tabBg3El.classList.contains("has-bg-unread"), true);
+  assert.equal(tabBg3El.getAttribute("data-wb-bg-unread"), "true");
+  assert.ok(tabBg3El.querySelector(".wb-tab-unread-dot"), "unread tab must render 6px monochrome unread dot");
+  assert.deepEqual({ ...scrolledArgs }, { inline: "nearest", block: "nearest" }, "new background tab should gently scrollIntoView");
+
+  const paneBg1 = h.wb._automation.getBrowserTabPane("chat_a", tabBg1.id).paneEl;
+  const noticeSlot1 = paneBg1.querySelector("[data-wb-bg-notice-slot]");
+  assert.ok(noticeSlot1);
+  assert.equal(noticeSlot1.classList.contains("hidden"), false, "single-line notice bar must appear beneath .wb-browser-bar");
+  assert.equal(noticeSlot1.querySelector(".wb-bg-notice-title")?.textContent, "BG Three");
+  assert.ok(
+    h.nativeMessages.some((m) => m.action === "syncBounds" && m.visible === true),
+    "showing bg notice bar must sync native WKWebView bounds",
+  );
+
+  // Clicking "关闭" hides notice bar, triggers syncBounds, and preserves unread dot on tab bar
+  h.nativeMessages.length = 0;
+  noticeSlot1.querySelector("[data-wb-bg-notice-dismiss]").dispatchEvent({ type: "click" });
+  await waitMs(25);
+  assert.equal(noticeSlot1.classList.contains("hidden"), true);
+  assert.equal(cs.browserShared.bgNotice, null);
+  assert.equal(cs.browserShared.unreadBgTabIds.has("bg-3"), true, "dismissing notice bar keeps unread dot until tab is viewed");
+  assert.ok(
+    h.nativeMessages.some((m) => m.action === "syncBounds" && m.visible === true),
+    "hiding bg notice bar must sync native WKWebView bounds",
+  );
+
+  // 3. New bg-4 arrives -> notice shows "2 个未查看"; clicking "查看" jumps to bg-4, clears bg-4 unread & hides notice while preserving bgTabFollowPaused=true
+  h.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "bg_ux_4",
+    chatId: "chat_a",
+    action: "navigate",
+    target: "background",
+    tabId: "bg-4",
+    ok: true,
+    url: "https://bg.example/four",
+    title: "BG Four",
+    activeBackgroundTabId: "bg-4",
+    backgroundTabs: [
+      { tabId: "bg-1", url: "https://bg.example/one", title: "BG One", active: false, updatedAt: 100 },
+      { tabId: "bg-2", url: "https://bg.example/two", title: "BG Two", active: false, updatedAt: 101 },
+      { tabId: "bg-3", url: "https://bg.example/three", title: "BG Three", active: false, updatedAt: 102 },
+      { tabId: "bg-4", url: "https://bg.example/four", title: "BG Four", active: true, updatedAt: 103 },
+    ],
+  });
+  const tabBg4 = cs.tabs.find((t) => cs.browserTabs.get(t.id)?.boundBgTabId === "bg-4");
+  assert.ok(tabBg4);
+  assert.equal(noticeSlot1.classList.contains("hidden"), false);
+  assert.equal(noticeSlot1.querySelector(".wb-bg-notice-count")?.textContent, "2 个未查看");
+
+  noticeSlot1.querySelector("[data-wb-bg-notice-view]").dispatchEvent({ type: "click" });
+  await waitMs(25);
+  assert.equal(cs.activeTabId, tabBg4.id, "clicking 查看 must jump directly to bg-4");
+  assert.equal(cs.browserShared.unreadBgTabIds.has("bg-4"), false, "entering bg-4 must clear its unread marker");
+  assert.equal(cs.browserShared.bgTabFollowPaused, true, "查看 peeks at the tab without forcing resume follow");
+  assert.equal(tabsEl.querySelector(`[data-wb-tab="${tabBg4.id}"] .wb-tab-unread-dot`), null);
+
+  // 4. Smart follow recovery (a): manually clicking activeBgTabId (bg-4) after switching away to bg-3 clears bg-3 unread and unpauses on bg-4
+  tabsEl.querySelector(`[data-wb-tab="${tabBg3.id}"]`).dispatchEvent({ type: "click", target: { closest: () => null } });
+  assert.equal(cs.browserShared.unreadBgTabIds.has("bg-3"), false, "clicking bg-3 clears its unread marker");
+  assert.equal(cs.browserShared.bgTabFollowPaused, true);
+  tabsEl.querySelector(`[data-wb-tab="${tabBg4.id}"]`).dispatchEvent({ type: "click", target: { closest: () => null } });
+  assert.equal(cs.browserShared.bgTabFollowPaused, false, "manually switching back to latest activeBgTabId must auto-resume follow");
+
+  // 5. Clicking "恢复跟随" on a notice bar jumps to target bg tab AND unpauses follow so next bg tab follows smoothly
+  tabsEl.querySelector(`[data-wb-tab="${tabBg1.id}"]`).dispatchEvent({ type: "click", target: { closest: () => null } });
+  assert.equal(cs.browserShared.bgTabFollowPaused, true);
+  h.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "bg_ux_5",
+    chatId: "chat_a",
+    action: "navigate",
+    target: "background",
+    tabId: "bg-5",
+    ok: true,
+    url: "https://bg.example/five",
+    title: "BG Five",
+    activeBackgroundTabId: "bg-5",
+    backgroundTabs: [
+      { tabId: "bg-1", url: "https://bg.example/one", title: "BG One", active: false, updatedAt: 100 },
+      { tabId: "bg-2", url: "https://bg.example/two", title: "BG Two", active: false, updatedAt: 101 },
+      { tabId: "bg-3", url: "https://bg.example/three", title: "BG Three", active: false, updatedAt: 102 },
+      { tabId: "bg-4", url: "https://bg.example/four", title: "BG Four", active: false, updatedAt: 103 },
+      { tabId: "bg-5", url: "https://bg.example/five", title: "BG Five", active: true, updatedAt: 104 },
+    ],
+  });
+  const tabBg5 = cs.tabs.find((t) => cs.browserTabs.get(t.id)?.boundBgTabId === "bg-5");
+  assert.ok(tabBg5);
+  assert.equal(noticeSlot1.classList.contains("hidden"), false);
+  noticeSlot1.querySelector("[data-wb-bg-notice-follow]").dispatchEvent({ type: "click" });
+  await waitMs(25);
+  assert.equal(cs.activeTabId, tabBg5.id);
+  assert.equal(cs.browserShared.bgTabFollowPaused, false, "clicking 恢复跟随 must reset bgTabFollowPaused");
+
+  // Subsequent bg-6 now auto-follows smoothly
+  h.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "bg_ux_6",
+    chatId: "chat_a",
+    action: "navigate",
+    target: "background",
+    tabId: "bg-6",
+    ok: true,
+    url: "https://bg.example/six",
+    title: "BG Six",
+    activeBackgroundTabId: "bg-6",
+    backgroundTabs: [
+      { tabId: "bg-5", url: "https://bg.example/five", title: "BG Five", active: false, updatedAt: 104 },
+      { tabId: "bg-6", url: "https://bg.example/six", title: "BG Six", active: true, updatedAt: 105 },
+    ],
+  });
+  const tabBg6 = cs.tabs.find((t) => cs.browserTabs.get(t.id)?.boundBgTabId === "bg-6");
+  assert.ok(tabBg6);
+  assert.equal(cs.activeTabId, tabBg6.id, "subsequent bg tab should smoothly follow after 恢复跟随");
+
+  // 6. Smart follow recovery on blank browser tab: follows when unfocused, NEVER steals focus when typing inside pane
+  h.wb.openTab("chat_a", { kind: "browser", title: "浏览器", newTab: true });
+  const blankTab = cs.tabs.find((t) => t.id === cs.activeTabId);
+  assert.ok(blankTab);
+  const blankPane = h.wb._automation.getBrowserTabPane("chat_a", blankTab.id).paneEl;
+  const blankUrlInput = blankPane.querySelector("[data-wb-browser-url]");
+  h.doc.activeElement = blankUrlInput;
+  cs.browserShared.bgTabFollowPaused = true;
+
+  h.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "bg_ux_7",
+    chatId: "chat_a",
+    action: "navigate",
+    target: "background",
+    tabId: "bg-7",
+    ok: true,
+    url: "https://bg.example/seven",
+    title: "BG Seven",
+    activeBackgroundTabId: "bg-7",
+    backgroundTabs: [
+      { tabId: "bg-6", url: "https://bg.example/six", title: "BG Six", active: false, updatedAt: 105 },
+      { tabId: "bg-7", url: "https://bg.example/seven", title: "BG Seven", active: true, updatedAt: 106 },
+    ],
+  });
+  assert.equal(cs.activeTabId, blankTab.id, "must NEVER steal focus when user is focused inside blank browser pane");
+  assert.equal(h.doc.activeElement, blankUrlInput);
+
+  // Blur blank pane -> next bg-8 auto-unpauses and follows smoothly
+  h.doc.activeElement = null;
+  h.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "bg_ux_8",
+    chatId: "chat_a",
+    action: "navigate",
+    target: "background",
+    tabId: "bg-8",
+    ok: true,
+    url: "https://bg.example/eight",
+    title: "BG Eight",
+    activeBackgroundTabId: "bg-8",
+    backgroundTabs: [
+      { tabId: "bg-7", url: "https://bg.example/seven", title: "BG Seven", active: false, updatedAt: 106 },
+      { tabId: "bg-8", url: "https://bg.example/eight", title: "BG Eight", active: true, updatedAt: 107 },
+    ],
+  });
+  const tabBg8 = cs.tabs.find((t) => cs.browserTabs.get(t.id)?.boundBgTabId === "bg-8");
+  assert.ok(tabBg8);
+  assert.equal(cs.browserShared.bgTabFollowPaused, false, "unfocused blank browser tab must auto-resume follow");
+  assert.equal(cs.activeTabId, tabBg8.id, "unfocused blank browser tab should follow newly opened bg-8");
+
+  // 7. Calm Monochrome CSS redlines on new styles in src/ui/styles.css
+  const stylesCss = fs.readFileSync(path.join(ROOT, "src", "ui", "styles.css"), "utf8");
+  const bgNoticeSectionStart = stylesCss.indexOf("Workbench Background Tab Unread Dot & Single-Line Notice Bar");
+  assert.ok(bgNoticeSectionStart >= 0, "styles.css must define background tab unread & notice styles");
+  const sectionCss = stylesCss.slice(bgNoticeSectionStart);
+  assert.match(sectionCss, /\.wb-tab-unread-dot\s*\{[^}]*width:\s*6px\s*;[^}]*height:\s*6px\s*;/s);
+  assert.match(sectionCss, /\.wb-bg-notice-banner\s*\{[^}]*min-height:\s*32px\s*;/s);
+  assert.match(sectionCss, /html\.dark\s+\.wb-tab-unread-dot/);
+  assert.match(sectionCss, /html\.dark\s+\.wb-bg-notice-banner/);
+  assert.ok(!/border-left/i.test(sectionCss), "forbidden border-left rail in bg notice CSS");
+  assert.ok(!/\bdashed\b/i.test(sectionCss), "forbidden dashed border in bg notice CSS");
+  assert.ok(!/@keyframes|\banimation\s*:|\b(?:pulse|glow|spin)\b|rotate\s*\(/i.test(sectionCss), "forbidden pulse/glow/spin animation in bg notice CSS");
+  assert.ok(!/var\(--red\b|var\(--red-fg\b|var\(--red-soft\b/i.test(sectionCss), "forbidden harsh red styling in bg notice CSS");
+  assert.ok(!/[→✓✔✕✗]/.test(sectionCss), "forbidden decorative symbols in bg notice CSS");
+});
+
+test("QA P1-1, P1-2 & Web handleBrowserCommand regressions: boundBgTabId start->end no duplicate tab, Swift reuse alignment + closeBrowserTab cleanup, and Web foreground fg-N/newTab result.tabId", async () => {
+  // ---- 1. [P1-1] bringToFront:true with explicitTabId pointing to a boundBgTabId tab across start -> end must NOT create duplicate tab ----
+  const h1 = createIsolationHarness({ native: true, activeChatId: "chat_a" });
+  const cs1 = h1.wb._automation.getOrCreateChatState("chat_a");
+
+  h1.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "p1_seed_bg",
+    chatId: "chat_a",
+    action: "navigate",
+    target: "background",
+    tabId: "bg-1",
+    ok: true,
+    url: "https://bg-only.example/work",
+    title: "BG Work",
+    activeBackgroundTabId: "bg-1",
+    backgroundTabs: [{ tabId: "bg-1", url: "https://bg-only.example/work", title: "BG Work", active: true, updatedAt: 100 }],
+  });
+  const bgTab = cs1.tabs.find((t) => cs1.browserTabs.get(t.id)?.boundBgTabId === "bg-1");
+  assert.ok(bgTab);
+
+  // start hits bgTab (boundBgTabId="bg-1") -> creates 1 fresh unbound foreground tab
+  h1.wb.onNativeBrowserActivityEvent({
+    phase: "start",
+    cmdId: "p1_dup_guard",
+    chatId: "chat_a",
+    action: "navigate",
+    target: "foreground",
+    bringToFront: true,
+    tabId: bgTab.id,
+    url: "https://auth.example/step1",
+    title: "Auth Step 1",
+  });
+  const tabsAfterStart = cs1.tabs.filter((t) => t.kind === "browser");
+  assert.equal(tabsAfterStart.length, 2, "start must create exactly 1 fresh foreground tab beside bg-1");
+  const createdOnStartTab = tabsAfterStart.find((t) => t.id !== bgTab.id);
+  assert.ok(createdOnStartTab);
+  assert.equal(cs1.activeTabId, createdOnStartTab.id);
+
+  // end arrives with the same explicitTabId (bgTab.id) -> MUST reuse createdOnStartTab instead of creating a 3rd tab
+  h1.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "p1_dup_guard",
+    chatId: "chat_a",
+    action: "navigate",
+    target: "foreground",
+    bringToFront: true,
+    tabId: bgTab.id,
+    ok: true,
+    url: "https://auth.example/step2",
+    title: "Auth Step 2",
+    loading: false,
+  });
+  const tabsAfterEnd = cs1.tabs.filter((t) => t.kind === "browser");
+  assert.equal(tabsAfterEnd.length, 2, "P1-1: end hitting boundBgTabId must reuse released.startTabId without creating a 3rd duplicate tab");
+  assert.equal(cs1.activeTabId, createdOnStartTab.id);
+  assert.equal(cs1.browserTabs.get(createdOnStartTab.id)?.url, "https://auth.example/step2");
+  assert.equal(cs1.browserTabs.get(createdOnStartTab.id)?.title, "Auth Step 2");
+  assert.equal(cs1.browserTabs.get(bgTab.id)?.boundBgTabId, "bg-1", "boundBgTabId tab must remain untouched");
+  assert.equal(cs1.browserTabs.get(bgTab.id)?.viewingBackground, true);
+
+  // ---- 2. [P1-2a] Default bringToFront (!newTab && !reuseTab) with empty activeForegroundTabId reuses existing unbound foreground tab (aligned with Swift) ----
+  const h2 = createIsolationHarness({ native: true, activeChatId: "chat_a" });
+  const cs2 = h2.wb._automation.getOrCreateChatState("chat_a");
+  h2.wb.openTab("chat_a", { kind: "browser", url: "https://existing-fg.example/old", title: "Existing FG" });
+  const existingFgTab = cs2.tabs.find((t) => t.kind === "browser");
+  assert.ok(existingFgTab);
+  h2.nativeMessages.length = 0;
+
+  h2.wb.onNativeBrowserActivityEvent({
+    phase: "start",
+    cmdId: "p1_2_reuse_align",
+    chatId: "chat_a",
+    action: "navigate",
+    target: "foreground",
+    bringToFront: true,
+    tabId: "",
+    activeForegroundTabId: "",
+    url: "https://new-dest.example/login",
+    title: "New Dest",
+  });
+  assert.equal(
+    cs2.tabs.filter((t) => t.kind === "browser").length,
+    1,
+    "P1-2: default bringToFront with empty activeForegroundTabId must reuse existing unbound foreground tab instead of creating speculative placeholder",
+  );
+  assert.equal(cs2.activeTabId, existingFgTab.id);
+
+  h2.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "p1_2_reuse_align",
+    chatId: "chat_a",
+    action: "navigate",
+    target: "foreground",
+    bringToFront: true,
+    tabId: existingFgTab.id,
+    activeForegroundTabId: existingFgTab.id,
+    ok: true,
+    url: "https://new-dest.example/login",
+    title: "New Dest Ready",
+    loading: false,
+  });
+  assert.equal(cs2.tabs.filter((t) => t.kind === "browser").length, 1);
+  assert.equal(cs2.activeTabId, existingFgTab.id);
+  assert.equal(cs2.browserTabs.get(existingFgTab.id)?.url, "https://new-dest.example/login");
+  assert.equal(
+    h2.nativeMessages.some((m) => m.action === "closeBrowserTab"),
+    false,
+    "reusing existing foreground tab directly should produce zero placeholder teardown churn",
+  );
+
+  // ---- 3. [P1-2b] rekeyCreatedForegroundTab & discardCreatedForegroundPlaceholderTab must send closeBrowserTab to prevent Swift slot leak ----
+  // Case 3a: start creates speculative tab (newTab:true, tabId:""), end reports authoritative new slot "fg-2" -> rekey sends closeBrowserTab(oldId) before syncBounds("fg-2")
+  h2.nativeMessages.length = 0;
+  h2.wb.onNativeBrowserActivityEvent({
+    phase: "start",
+    cmdId: "p1_2_rekey_close",
+    chatId: "chat_a",
+    action: "navigate",
+    target: "foreground",
+    bringToFront: true,
+    newTab: true,
+    tabId: "",
+    url: "https://rekey-target.example/page",
+  });
+  const speculativeRekeyId = cs2.activeTabId;
+  assert.notEqual(speculativeRekeyId, existingFgTab.id);
+  h2.nativeMessages.length = 0;
+
+  h2.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "p1_2_rekey_close",
+    chatId: "chat_a",
+    action: "navigate",
+    target: "foreground",
+    bringToFront: true,
+    newTab: true,
+    tabId: "fg-2",
+    activeForegroundTabId: "fg-2",
+    ok: true,
+    url: "https://rekey-target.example/page",
+    title: "Rekey Target",
+    loading: false,
+  });
+  assert.equal(cs2.activeTabId, "fg-2");
+  assert.equal(cs2.tabs.some((t) => t.id === speculativeRekeyId), false);
+  const rekeyCloseIdx = h2.nativeMessages.findIndex(
+    (m) => m.action === "closeBrowserTab" && m.chatId === "chat_a" && m.tabId === speculativeRekeyId,
+  );
+  const rekeySyncIdx = h2.nativeMessages.findIndex(
+    (m) => m.action === "syncBounds" && m.visible === true && m.tabId === "fg-2",
+  );
+  assert.ok(rekeyCloseIdx >= 0, "P1-2: rekeyCreatedForegroundTab must emit closeBrowserTab for old speculative tabId");
+  assert.ok(rekeySyncIdx > rekeyCloseIdx, "closeBrowserTab(oldId) must run before syncBounds(newId)");
+
+  // Case 3b: start creates speculative tab (newTab:true, tabId:""), end unexpectedly resolves onto existingFgTab.id -> discard emits closeBrowserTab(placeholderId)
+  h2.wb.onNativeBrowserActivityEvent({
+    phase: "start",
+    cmdId: "p1_2_discard_close",
+    chatId: "chat_a",
+    action: "navigate",
+    target: "foreground",
+    bringToFront: true,
+    newTab: true,
+    tabId: "",
+    url: "https://discard-target.example/page",
+  });
+  const speculativeDiscardId = cs2.activeTabId;
+  assert.notEqual(speculativeDiscardId, existingFgTab.id);
+  assert.notEqual(speculativeDiscardId, "fg-2");
+  h2.nativeMessages.length = 0;
+
+  h2.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "p1_2_discard_close",
+    chatId: "chat_a",
+    action: "navigate",
+    target: "foreground",
+    bringToFront: true,
+    tabId: existingFgTab.id,
+    activeForegroundTabId: existingFgTab.id,
+    ok: true,
+    url: "https://discard-target.example/page",
+    title: "Discard Target",
+    loading: false,
+  });
+  assert.equal(cs2.activeTabId, existingFgTab.id);
+  assert.equal(cs2.tabs.some((t) => t.id === speculativeDiscardId), false);
+  assert.equal(
+    h2.nativeMessages.some(
+      (m) => m.action === "closeBrowserTab" && m.chatId === "chat_a" && m.tabId === speculativeDiscardId,
+    ),
+    true,
+    "P1-2: discardCreatedForegroundPlaceholderTab must emit closeBrowserTab to prevent Swift slot leak",
+  );
+
+  // ---- 4. Web non-native handleBrowserCommand: explicit missing fg-N & payload.newTab === true create foreground tabs and report result.tabId + command-result tabId ----
+  const hw = createIsolationHarness({ native: false, activeChatId: "chat_a" });
+  const csw = hw.wb._automation.getOrCreateChatState("chat_a");
+
+  // 4a. Missing explicitTabId "fg-1" on foreground navigate -> creates tab "fg-1", loads iframe, returns tabId:"fg-1"
+  const webNav1P = hw.wb.handleBrowserCommand({
+    cmdId: "web_fg_alloc_1",
+    chatId: "chat_a",
+    action: "navigate",
+    target: "foreground",
+    tabId: "fg-1",
+    params: { url: "https://web-fg.example/one" },
+  });
+  await waitMs(140);
+  const paneFg1 = hw.wb._automation.getBrowserTabPane("chat_a", "fg-1")?.paneEl;
+  assert.ok(paneFg1, "Web handleBrowserCommand must materialize missing foreground explicitTabId fg-1");
+  const iframeFg1 = paneFg1.querySelector("[data-wb-browser-iframe]");
+  assert.ok(iframeFg1);
+  iframeFg1.contentDocument.title = "Web FG One";
+  iframeFg1.dispatchEvent({ type: "load" });
+  await webNav1P;
+
+  assert.equal(csw.activeTabId, "fg-1");
+  const ackFg1 = hw.apiCalls.find((c) => c.url.endsWith("/browser/command-result") && c.body?.cmdId === "web_fg_alloc_1");
+  assert.equal(ackFg1?.body?.ok, true);
+  assert.equal(ackFg1?.body?.tabId, "fg-1");
+  assert.equal(ackFg1?.body?.result?.tabId, "fg-1");
+  assert.equal(ackFg1?.body?.result?.url, "https://web-fg.example/one");
+
+  // 4b. payload.newTab === true without explicitTabId -> keeps fg-1 intact, creates a new foreground tab, returns its tabId
+  const webNav2P = hw.wb.handleBrowserCommand({
+    cmdId: "web_fg_newtab_2",
+    chatId: "chat_a",
+    action: "navigate",
+    target: "foreground",
+    newTab: true,
+    params: { url: "https://web-fg.example/two" },
+  });
+  await waitMs(140);
+  const browserTabsW = csw.tabs.filter((t) => t.kind === "browser");
+  assert.equal(browserTabsW.length, 2, "payload.newTab:true must create a second foreground tab in Web mode");
+  const newWebFgTab = browserTabsW.find((t) => t.id !== "fg-1");
+  assert.ok(newWebFgTab);
+  const paneFg2 = hw.wb._automation.getBrowserTabPane("chat_a", newWebFgTab.id)?.paneEl;
+  const iframeFg2 = paneFg2?.querySelector("[data-wb-browser-iframe]");
+  assert.ok(iframeFg2);
+  iframeFg2.contentDocument.title = "Web FG Two";
+  iframeFg2.dispatchEvent({ type: "load" });
+  await webNav2P;
+
+  assert.equal(csw.browserTabs.get("fg-1")?.url, "https://web-fg.example/one", "fg-1 must stay untouched");
+  const ackFg2 = hw.apiCalls.find((c) => c.url.endsWith("/browser/command-result") && c.body?.cmdId === "web_fg_newtab_2");
+  assert.equal(ackFg2?.body?.ok, true);
+  assert.equal(ackFg2?.body?.tabId, newWebFgTab.id);
+  assert.equal(ackFg2?.body?.result?.tabId, newWebFgTab.id);
+  assert.equal(ackFg2?.body?.result?.url, "https://web-fg.example/two");
+
+  // 4c. action:"new_tab" with explicit tabId:"fg-3" and empty URL -> creates blank foreground tab "fg-3" and returns tabId:"fg-3"
+  await hw.wb.handleBrowserCommand({
+    cmdId: "web_fg_blank_newtab",
+    chatId: "chat_a",
+    action: "new_tab",
+    target: "foreground",
+    tabId: "fg-3",
+    params: {},
+  });
+  assert.equal(csw.activeTabId, "fg-3");
+  const ackFg3 = hw.apiCalls.find((c) => c.url.endsWith("/browser/command-result") && c.body?.cmdId === "web_fg_blank_newtab");
+  assert.equal(ackFg3?.body?.ok, true);
+  assert.equal(ackFg3?.body?.tabId, "fg-3");
+  assert.equal(ackFg3?.body?.result?.tabId, "fg-3");
 });

@@ -10728,3 +10728,207 @@ html.dark .rewind-cp-card.is-highlighted {
   flex-shrink: 0;
 }
 
+/* ==========================================================================
+   Workbench Background Tab Unread Dot & Single-Line Notice Bar (Calm Monochrome)
+   ========================================================================== */
+
+.wb-tab-unread-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--text-secondary);
+  opacity: 0.72;
+  flex-shrink: 0;
+}
+
+html.dark .wb-tab-unread-dot {
+  background: var(--text-secondary);
+  opacity: 0.8;
+}
+
+/* When a background tab is both busy and unread, keep a single understated dot */
+.wb-tab-bg-dot + .wb-tab-unread-dot {
+  display: none;
+}
+
+.wb-tab.has-bg-unread:not(.active) {
+  color: var(--text-secondary);
+}
+
+html.dark .wb-tab.has-bg-unread:not(.active) {
+  color: var(--text-secondary);
+}
+
+.wb-bg-notice-slot {
+  flex-shrink: 0;
+}
+
+.wb-bg-notice-slot.hidden {
+  display: none !important;
+}
+
+.wb-bg-notice-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 32px;
+  padding: 5px 10px;
+  background: var(--surface-subtle);
+  border-bottom: 1px solid var(--border);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  line-height: 1.35;
+  flex-shrink: 0;
+}
+
+html.dark .wb-bg-notice-banner {
+  background: var(--surface-subtle);
+  border-bottom-color: var(--border);
+  color: var(--text);
+}
+
+.wb-bg-notice-main {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+
+.wb-bg-notice-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--text-secondary);
+  opacity: 0.72;
+  flex-shrink: 0;
+}
+
+html.dark .wb-bg-notice-dot {
+  background: var(--text-secondary);
+  opacity: 0.8;
+}
+
+.wb-bg-notice-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  color: var(--text);
+}
+
+.wb-bg-notice-prefix {
+  font-weight: 540;
+  color: var(--text);
+  flex-shrink: 0;
+}
+
+.wb-bg-notice-title {
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.wb-bg-notice-count {
+  font-size: 11px;
+  line-height: 1.25;
+  color: var(--text-muted);
+  background: var(--topbar-hover);
+  padding: 1px 5px;
+  border-radius: 4px;
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+html.dark .wb-bg-notice-count {
+  color: var(--text-muted);
+  background: var(--topbar-hover);
+}
+
+.wb-bg-notice-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.wb-bg-notice-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.wb-bg-notice-btn:hover {
+  background: var(--topbar-hover);
+  color: var(--text);
+}
+
+.wb-bg-notice-btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 1.5px var(--border-strong);
+}
+
+.wb-bg-notice-btn-primary {
+  background: var(--surface);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.wb-bg-notice-btn-primary:hover {
+  background: var(--topbar-hover);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+html.dark .wb-bg-notice-btn-primary {
+  background: var(--surface-raised);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+html.dark .wb-bg-notice-btn-primary:hover {
+  background: var(--topbar-active);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.wb-bg-notice-btn-dismiss {
+  color: var(--text-muted);
+}
+
+html.dark .wb-bg-notice-btn-dismiss {
+  color: var(--text-muted);
+}
+
+@container (max-width: 420px) {
+  .wb-bg-notice-banner {
+    gap: 6px;
+    padding: 5px 8px;
+  }
+
+  .wb-bg-notice-btn {
+    padding: 0 6px;
+    font-size: 11px;
+  }
+}
+

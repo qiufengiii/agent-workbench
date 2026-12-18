@@ -1526,4 +1526,208 @@ describe("BrowserWatcherManager", () => {
     mgr.close();
     assert.equal(mgr.listWatches().length, 0);
   });
+
+  it("preserves explicit foreground tabId, backfills from activeForegroundTabId/telemetry/probe, and isolates multiple foreground tabs", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+    const events = [];
+    const triggers = [];
+    const probedOpts = [];
+    let currentProbeRes = {
+      tabId: "tab-2",
+      value: {
+        url: "https://fg2.example/step1",
+        title: "FG2 Step 1",
+        readyState: "complete",
+        selectorVisibleMap: {},
+        textMatchMap: {},
+        jsResult: null,
+        jsError: "",
+        textPreview: "step1",
+      },
+    };
+    const bridge = createMockBridge({
+      summary: {
+        url: "https://fg1.example/home",
+        title: "FG1 Home",
+        loading: false,
+        activeForegroundTabId: "tab-1",
+        foregroundNavState: { url: "https://fg1.example/home", title: "FG1 Home", loading: false },
+        backgroundNavState: { url: "", title: "", loading: false },
+        activeBackgroundTabId: "",
+        backgroundTabs: [],
+      },
+      dispatchImpl: async (_chatId, opts) => {
+        probedOpts.push({ ...opts });
+        return currentProbeRes;
+      },
+    });
+
+    const mgr = new BrowserWatcherManager({
+      browserBridge: bridge,
+      onEvent: (type, payload) => events.push({ type, payload }),
+      onTrigger: (watch, matchInfo) => triggers.push({ watch, matchInfo }),
+      logger: createSilentLogger(),
+    });
+
+    // 1. Explicit foreground tabId is preserved (NOT dropped to ""), does not steal tab-1's baseline, and passes tabId to _runProbe
+    const { watch: wExplicit } = mgr.createWatch({
+      chatId: "chat_fg_multi",
+      memberId: "mem_1",
+      target: "foreground",
+      tabId: "tab-2",
+      until: { urlContains: ["/done"] },
+      pollIntervalMs: 1000,
+    });
+    assert.equal(wExplicit.target, "foreground");
+    assert.equal(wExplicit.tabId, "tab-2");
+    assert.equal(wExplicit.baselineUrl, "", "explicit tab-2 watch must not inherit active tab-1 foregroundNavState as baseline");
+    const startedEv = events.find((e) => e.payload?.phase === "started" && e.payload?.watch?.id === wExplicit.id);
+    assert.equal(startedEv?.payload?.watch?.tabId, "tab-2");
+
+    await advanceTime(t, 200);
+    assert.equal(probedOpts.length, 1);
+    assert.equal(probedOpts[0].target, "foreground");
+    assert.equal(probedOpts[0].tabId, "tab-2");
+    assert.equal(probedOpts[0].silent, true);
+
+    // 2. Telemetry from DIFFERENT foreground tab-1 must NOT trigger or pollute tab-2 watch
+    mgr.handleTelemetryEvent({
+      chatId: "chat_fg_multi",
+      source: "foreground",
+      tabId: "tab-1",
+      activeForegroundTabId: "tab-1",
+      summary: {
+        url: "https://fg1.example/done",
+        title: "Tab1 Done",
+        loading: false,
+        activeForegroundTabId: "tab-1",
+        foregroundNavState: { url: "https://fg1.example/done", title: "Tab1 Done", loading: false },
+      },
+    });
+    await advanceTime(t, 120);
+    assert.equal(triggers.length, 0, "tab-1 foreground telemetry must NEVER trigger tab-2 watch");
+    assert.equal(mgr.getWatch(wExplicit.id)?.lastUrl, "https://fg2.example/step1");
+
+    // 3. Mutation on DIFFERENT foreground tab-1 must NOT cancel tab-2 watch
+    assert.deepEqual(
+      mgr.notifyAgentBrowserMutation("chat_fg_multi", {
+        action: "navigate",
+        target: "foreground",
+        tabId: "tab-1",
+        silent: false,
+      }),
+      [],
+    );
+    assert.ok(mgr.getWatch(wExplicit.id));
+
+    // 4. Unspecified foreground tabId backfills from summary.activeForegroundTabId ("tab-1")
+    const { watch: wFromSummary } = mgr.createWatch({
+      chatId: "chat_fg_multi",
+      memberId: "mem_2",
+      target: "foreground",
+      until: { urlContains: ["/verified"] },
+      pollIntervalMs: 5000,
+    });
+    assert.equal(wFromSummary.tabId, "tab-1");
+    assert.equal(wFromSummary.baselineUrl, "https://fg1.example/home");
+
+    // Manual resume on foreground watch passes its tabId to snapshot probe
+    const probeLenBeforeResume = probedOpts.length;
+    await mgr.manualResumeWatch(wFromSummary.id);
+    assert.equal(probedOpts[probeLenBeforeResume].target, "foreground");
+    assert.equal(probedOpts[probeLenBeforeResume].tabId, "tab-1");
+
+    // 5. Mutation on matching foreground tab-2 cancels tab-2 watch cleanly
+    assert.deepEqual(
+      mgr.notifyAgentBrowserMutation("chat_fg_multi", {
+        action: "click",
+        target: "foreground",
+        tabId: "tab-2",
+        silent: false,
+      }),
+      [wExplicit.id],
+    );
+
+    // 6. Empty initial foreground tabId backfills from probe result / telemetry and surfaces on triggered event
+    bridge.setSummary({
+      url: "",
+      title: "",
+      loading: false,
+      activeForegroundTabId: "",
+      foregroundNavState: { url: "", title: "", loading: false },
+      backgroundNavState: { url: "", title: "", loading: false },
+      activeBackgroundTabId: "",
+      backgroundTabs: [],
+    });
+    const { watch: wBackfill } = mgr.createWatch({
+      chatId: "chat_fg_backfill",
+      memberId: "mem_3",
+      target: "foreground",
+      until: { urlContains: ["/ok"] },
+      pollIntervalMs: 1000,
+    });
+    assert.equal(wBackfill.tabId, "");
+
+    currentProbeRes = {
+      tabId: "tab-9",
+      value: {
+        url: "https://fg9.example/wait",
+        title: "Wait",
+        readyState: "complete",
+        selectorVisibleMap: {},
+        textMatchMap: {},
+        jsResult: null,
+        jsError: "",
+        textPreview: "wait",
+      },
+    };
+    await advanceTime(t, 200);
+    assert.equal(mgr.getWatch(wBackfill.id)?.tabId, "tab-9", "probe result tabId must backfill empty foreground watch tabId");
+
+    // Subsequent probe uses backfilled tab-9
+    currentProbeRes = {
+      tabId: "tab-9",
+      value: {
+        url: "https://fg9.example/ok",
+        title: "Done",
+        readyState: "complete",
+        selectorVisibleMap: {},
+        textMatchMap: {},
+        jsResult: null,
+        jsError: "",
+        textPreview: "done",
+      },
+    };
+    const countBeforeNext = probedOpts.length;
+    await advanceTime(t, 1000);
+    assert.equal(probedOpts[countBeforeNext].tabId, "tab-9");
+    const triggeredEv = events.find((e) => e.payload?.phase === "triggered" && e.payload?.watch?.id === wBackfill.id);
+    assert.equal(triggeredEv?.payload?.watch?.tabId, "tab-9");
+
+    // 7. Empty initial foreground tabId also backfills from foreground telemetry event
+    const { watch: wTelBackfill } = mgr.createWatch({
+      chatId: "chat_fg_tel_fill",
+      memberId: "mem_4",
+      target: "foreground",
+      until: { urlContains: ["/never"] },
+      pollIntervalMs: 10000,
+    });
+    assert.equal(wTelBackfill.tabId, "");
+    mgr.handleTelemetryEvent({
+      chatId: "chat_fg_tel_fill",
+      source: "foreground",
+      tabId: "tab-12",
+      activeForegroundTabId: "tab-12",
+      summary: {
+        url: "https://fg12.example/step",
+        title: "Step",
+        loading: false,
+        activeForegroundTabId: "tab-12",
+        foregroundNavState: { url: "https://fg12.example/step", title: "Step", loading: false },
+      },
+    });
+    assert.equal(mgr.getWatch(wTelBackfill.id)?.tabId, "tab-12");
+
+    mgr.close();
+  });
 });

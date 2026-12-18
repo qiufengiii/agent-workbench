@@ -208,6 +208,9 @@ export class BrowserBridge {
         navState: { url: "", title: "", loading: false },
         foregroundNavState: { url: "", title: "", loading: false },
         backgroundNavState: { url: "", title: "", loading: false },
+        activeForegroundTabId: "",
+        knownForegroundTabIds: new Set(),
+        fgTabSeq: 0,
         backgroundTabs: new Map(), // tabId -> { tabId, url, title, loading, canGoBack, canGoForward, error, createdAt, updatedAt, lastAccessedAt }
         activeBackgroundTabId: "",
         bgTabSeq: 0,
@@ -229,6 +232,34 @@ export class BrowserBridge {
       bucket.bgTabSeq = (bucket.bgTabSeq || 0) + 1;
       candidate = `bg-${bucket.bgTabSeq}`;
     } while (bucket.backgroundTabs.has(candidate));
+    return candidate;
+  }
+
+  _rememberForegroundTabId(bucket, tabId) {
+    const clean = String(tabId || "").trim();
+    if (!bucket || !clean) return;
+    if (!(bucket.knownForegroundTabIds instanceof Set)) {
+      bucket.knownForegroundTabIds = new Set();
+    }
+    bucket.knownForegroundTabIds.add(clean);
+    if (bucket.knownForegroundTabIds.size > 256) {
+      const oldest = bucket.knownForegroundTabIds.values().next().value;
+      if (oldest && oldest !== clean && oldest !== bucket.activeForegroundTabId) {
+        bucket.knownForegroundTabIds.delete(oldest);
+      }
+    }
+  }
+
+  _allocForegroundTabId(bucket) {
+    let candidate = "";
+    do {
+      bucket.fgTabSeq = (bucket.fgTabSeq || 0) + 1;
+      candidate = `fg-${bucket.fgTabSeq}`;
+    } while (
+      candidate === bucket.activeForegroundTabId ||
+      bucket.knownForegroundTabIds?.has(candidate)
+    );
+    this._rememberForegroundTabId(bucket, candidate);
     return candidate;
   }
 
@@ -585,6 +616,14 @@ export class BrowserBridge {
     let evictedTabIds = [];
     const batchResourceIds = new Set();
 
+    if (batchSource === "foreground" && cleanTabId) {
+      this._rememberForegroundTabId(bucket, cleanTabId);
+      if (bucket.activeForegroundTabId !== cleanTabId) {
+        bucket.activeForegroundTabId = cleanTabId;
+        navChanged = true;
+      }
+    }
+
     if (navState && typeof navState === "object") {
       if (batchSource === "background" && cleanTabId) {
         const openerTabId = String(navState.openedFromTabId || "").trim();
@@ -593,10 +632,23 @@ export class BrowserBridge {
           touch: true,
           extraProtectedTabIds: openerTabId ? [openerTabId] : null,
         });
-        navChanged = up.changed;
+        navChanged = up.changed || navChanged;
         evictedTabIds = up.evictedTabIds;
       } else {
-        navChanged = this._applyNavState(bucket, navState, batchSource);
+        const prevFgUrl = bucket.foregroundNavState.url;
+        const prevFgTitle = bucket.foregroundNavState.title;
+        const prevFgLoading = Boolean(bucket.foregroundNavState.loading);
+        if (this._applyNavState(bucket, navState, batchSource)) {
+          navChanged = true;
+        }
+        const fgNavUpdated =
+          bucket.foregroundNavState.url !== prevFgUrl ||
+          bucket.foregroundNavState.title !== prevFgTitle ||
+          Boolean(bucket.foregroundNavState.loading) !== prevFgLoading;
+        if (batchSource === "foreground" && !cleanTabId && fgNavUpdated && bucket.activeForegroundTabId) {
+          bucket.activeForegroundTabId = "";
+          navChanged = true;
+        }
         if (batchSource === "background" && bucket.activeBackgroundTabId && bucket.backgroundTabs.has(bucket.activeBackgroundTabId)) {
           const up = this._upsertBackgroundTab(bucket, bucket.activeBackgroundTabId, navState, {
             makeActive: false,
@@ -783,6 +835,7 @@ export class BrowserBridge {
         chatId: cid,
         source: batchSource,
         ...(cleanTabId ? { tabId: cleanTabId } : {}),
+        activeForegroundTabId: bucket.activeForegroundTabId || "",
         activeBackgroundTabId: bucket.activeBackgroundTabId || "",
         backgroundTabs: this._serializeBackgroundTabSummaries(bucket),
         ...(evictedTabIds.length ? { evictedTabIds } : {}),
@@ -892,6 +945,7 @@ export class BrowserBridge {
     const summary = this.getSummary(cid);
     this._emitEvent("browser_telemetry", {
       chatId: cid,
+      activeForegroundTabId: bucket?.activeForegroundTabId || "",
       summary,
       addedConsole: 0,
       addedNetwork: 0,
@@ -909,6 +963,7 @@ export class BrowserBridge {
         loading: false,
         foregroundNavState: { url: "", title: "", loading: false },
         backgroundNavState: { url: "", title: "", loading: false },
+        activeForegroundTabId: "",
         activeBackgroundTabId: "",
         backgroundTabs: [],
         consoleTotal: 0,
@@ -926,6 +981,7 @@ export class BrowserBridge {
       loading: Boolean(bucket.navState.loading),
       foregroundNavState: { ...bucket.foregroundNavState },
       backgroundNavState: { ...bucket.backgroundNavState },
+      activeForegroundTabId: bucket.activeForegroundTabId || "",
       activeBackgroundTabId: bucket.activeBackgroundTabId || "",
       backgroundTabs: this._serializeBackgroundTabs(bucket),
       consoleTotal: bucket.console.length,
@@ -1067,6 +1123,7 @@ export class BrowserBridge {
       timeoutMs = 0,
       target = "",
       tabId = "",
+      bringToFront,
       newTab = false,
       reuseTab = false,
       sameTab = false,
@@ -1095,19 +1152,33 @@ export class BrowserBridge {
       "background",
     );
     const explicitTabId = String(tabId || cleanParams.tabId || "").trim();
+    const resolvedNewTab = Boolean(newTab || cleanParams.newTab || act === "new_tab");
+    const resolvedSameTab = Boolean(sameTab || cleanParams.sameTab);
+    const resolvedReuseTab = Boolean(reuseTab || resolvedSameTab || cleanParams.reuseTab);
+    const rawBringToFront = bringToFront !== undefined ? bringToFront : cleanParams.bringToFront;
+    const isForegroundNavAction =
+      resolvedTarget === "foreground" &&
+      !isSilent &&
+      (act === "navigate" || act === "new_tab" || act === "switch_tab");
+    const resolvedBringToFront =
+      rawBringToFront !== undefined ? Boolean(rawBringToFront) : isForegroundNavAction;
 
     let resolvedTabId = explicitTabId;
     let evictedTabIds = [];
+    const needsFgNewTabAlloc =
+      resolvedTarget === "foreground" && !isSilent && resolvedNewTab && !explicitTabId;
     let bucket = this._getBucket(cid, {
-      create: resolvedTarget === "background" && (!isSilent || act === "navigate" || act === "new_tab"),
+      create:
+        (resolvedTarget === "background" && (!isSilent || act === "navigate" || act === "new_tab")) ||
+        needsFgNewTabAlloc,
     });
 
     if (resolvedTarget === "background") {
       const routing = this._resolveBackgroundCommandTab(bucket, act, cleanParams, {
         explicitTabId,
-        newTab,
-        reuseTab,
-        sameTab,
+        newTab: resolvedNewTab,
+        reuseTab: resolvedReuseTab,
+        sameTab: resolvedSameTab,
         silent: isSilent,
       });
       resolvedTabId = routing.resolvedTabId;
@@ -1118,6 +1189,11 @@ export class BrowserBridge {
       if (!isSilent && bucket && (evictedTabIds.length > 0 || act === "navigate" || act === "new_tab" || act === "switch_tab")) {
         bucket.updatedAt = Date.now();
       }
+    } else if (needsFgNewTabAlloc && bucket) {
+      resolvedTabId = this._allocForegroundTabId(bucket);
+      bucket.updatedAt = Date.now();
+    } else if (resolvedTarget === "foreground" && explicitTabId && bucket) {
+      this._rememberForegroundTabId(bucket, explicitTabId);
     }
 
     const existingBgRec =
@@ -1125,7 +1201,9 @@ export class BrowserBridge {
     const existingSlotNav =
       resolvedTarget === "background"
         ? existingBgRec || bucket?.backgroundNavState
-        : bucket?.foregroundNavState;
+        : needsFgNewTabAlloc
+          ? null
+          : bucket?.foregroundNavState;
     const startUrl =
       typeof cleanParams.url === "string" && cleanParams.url.trim()
         ? cleanParams.url.trim().slice(0, 2048)
@@ -1162,6 +1240,10 @@ export class BrowserBridge {
             url: String(slotNav?.url || pending.url || ""),
             title: String(slotNav?.title || ""),
             loading: false,
+            bringToFront: Boolean(pending.bringToFront),
+            newTab: Boolean(pending.newTab),
+            reuseTab: Boolean(pending.reuseTab),
+            activeForegroundTabId: curBucket?.activeForegroundTabId || "",
             activeBackgroundTabId: curBucket?.activeBackgroundTabId || "",
             backgroundTabs: this._serializeBackgroundTabSummaries(curBucket),
           });
@@ -1175,6 +1257,10 @@ export class BrowserBridge {
         target: resolvedTarget,
         tabId: resolvedTabId,
         url: startUrl,
+        bringToFront: resolvedBringToFront,
+        newTab: resolvedNewTab,
+        reuseTab: resolvedReuseTab,
+        sameTab: resolvedSameTab,
         evictedTabIds,
         silent: isSilent,
         channel: useNativeChannel ? "native" : "web",
@@ -1190,6 +1276,10 @@ export class BrowserBridge {
         params: cleanParams,
         target: resolvedTarget,
         ...(resolvedTarget === "background" || resolvedTabId ? { tabId: resolvedTabId } : {}),
+        ...(resolvedBringToFront ? { bringToFront: true } : {}),
+        ...(resolvedNewTab ? { newTab: true } : {}),
+        ...(resolvedReuseTab ? { reuseTab: true } : {}),
+        ...(resolvedSameTab ? { sameTab: true } : {}),
         ...(evictedTabIds.length ? { evictedTabIds } : {}),
         ...(isSilent ? { silent: true } : {}),
       };
@@ -1209,6 +1299,10 @@ export class BrowserBridge {
               target: resolvedTarget,
               tabId: resolvedTabId,
               url: startUrl,
+              bringToFront: resolvedBringToFront,
+              newTab: resolvedNewTab,
+              reuseTab: resolvedReuseTab,
+              activeForegroundTabId: bucket?.activeForegroundTabId || "",
               activeBackgroundTabId: bucket?.activeBackgroundTabId || "",
               backgroundTabs: this._serializeBackgroundTabSummaries(bucket),
               ...(evictedTabIds.length ? { evictedTabIds } : {}),
@@ -1368,7 +1462,17 @@ export class BrowserBridge {
         } else if (typeof navPatch.url === "string" || typeof navPatch.title === "string") {
           const bucket = this._getBucket(pending.chatId, { create: !isSilent });
           if (bucket) {
+            const prevFgUrl = bucket.foregroundNavState.url;
+            const prevFgTitle = bucket.foregroundNavState.title;
+            const prevFgLoading = Boolean(bucket.foregroundNavState.loading);
             this._applyNavState(bucket, navPatch, resolvedTarget);
+            const fgNavUpdated =
+              bucket.foregroundNavState.url !== prevFgUrl ||
+              bucket.foregroundNavState.title !== prevFgTitle ||
+              Boolean(bucket.foregroundNavState.loading) !== prevFgLoading;
+            if (resolvedTarget === "foreground" && !resolvedTabId && fgNavUpdated && bucket.activeForegroundTabId) {
+              bucket.activeForegroundTabId = "";
+            }
             if (!isSilent) {
               bucket.updatedAt = Date.now();
             }
@@ -1378,6 +1482,28 @@ export class BrowserBridge {
         const bucket = this._getBucket(pending.chatId, { create: false });
         if (bucket?.backgroundTabs?.has(resolvedTabId)) {
           this._upsertBackgroundTab(bucket, resolvedTabId, { loading: false, error: "" }, { makeActive: false, touch: true });
+        }
+      }
+
+      if (resolvedTarget === "foreground" && resolvedTabId) {
+        const fgBucket = this._getBucket(pending.chatId, { create: !isSilent });
+        if (fgBucket) {
+          this._rememberForegroundTabId(fgBucket, resolvedTabId);
+          if (!isSilent || !fgBucket.activeForegroundTabId) {
+            if (fgBucket.activeForegroundTabId !== resolvedTabId) {
+              fgBucket.activeForegroundTabId = resolvedTabId;
+              if (!isSilent) {
+                fgBucket.updatedAt = Date.now();
+              }
+            }
+          }
+        }
+        if (pending.action === "new_tab") {
+          finalResult = {
+            ...(result && typeof result === "object" ? result : {}),
+            tabId: resolvedTabId,
+            activeForegroundTabId: fgBucket?.activeForegroundTabId || resolvedTabId,
+          };
         }
       }
 
@@ -1414,6 +1540,10 @@ export class BrowserBridge {
           url: endUrl,
           title: endTitle,
           loading: endLoading,
+          bringToFront: Boolean(pending.bringToFront),
+          newTab: Boolean(pending.newTab),
+          reuseTab: Boolean(pending.reuseTab),
+          activeForegroundTabId: bucket?.activeForegroundTabId || "",
           activeBackgroundTabId: bucket?.activeBackgroundTabId || "",
           backgroundTabs: this._serializeBackgroundTabSummaries(bucket),
           ...(evictedTabIds.length ? { evictedTabIds } : {}),
@@ -1448,6 +1578,10 @@ export class BrowserBridge {
           url: String(slotNav?.url || pending.url || ""),
           title: String(slotNav?.title || ""),
           loading: false,
+          bringToFront: Boolean(pending.bringToFront),
+          newTab: Boolean(pending.newTab),
+          reuseTab: Boolean(pending.reuseTab),
+          activeForegroundTabId: bucket?.activeForegroundTabId || "",
           activeBackgroundTabId: bucket?.activeBackgroundTabId || "",
           backgroundTabs: this._serializeBackgroundTabSummaries(bucket),
         });
@@ -1479,6 +1613,10 @@ export class BrowserBridge {
             url: String(pending.url || ""),
             title: "",
             loading: false,
+            bringToFront: Boolean(pending.bringToFront),
+            newTab: Boolean(pending.newTab),
+            reuseTab: Boolean(pending.reuseTab),
+            activeForegroundTabId: "",
             activeBackgroundTabId: "",
             backgroundTabs: [],
           });
@@ -1506,6 +1644,10 @@ export class BrowserBridge {
           url: String(pending.url || ""),
           title: "",
           loading: false,
+          bringToFront: Boolean(pending.bringToFront),
+          newTab: Boolean(pending.newTab),
+          reuseTab: Boolean(pending.reuseTab),
+          activeForegroundTabId: "",
           activeBackgroundTabId: "",
           backgroundTabs: [],
         });

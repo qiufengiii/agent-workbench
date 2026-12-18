@@ -956,6 +956,7 @@ function createWorkbenchWatchHarness({ chats = [], activeChatId = "chat_1", nati
     window: win,
     document: doc,
     localStorage: win.localStorage,
+    CSS: { escape: (s) => String(s) },
     requestAnimationFrame: win.requestAnimationFrame,
     setTimeout,
     clearTimeout,
@@ -1236,4 +1237,222 @@ test("P2-2: background watch with empty URL never hijacks a user's non-blank for
   const bgTab = browserTabs.find((t) => t.id !== userTab.id);
   assert.equal(cs.browserTabs.get(bgTab.id)?.boundBgTabId, "bg-2");
   assert.equal(cs.activeTabId, bgTab.id);
+});
+
+test("Foreground watch bringToFront matches watchUrl when watchTabId is empty and never rolls back to stale old URL or hijacks bg tab", () => {
+  // ---- Case 1: watchTabId empty -> matches existing non-active foreground tab by watchUrl (exact & hostname) ----
+  const chat1 = {
+    id: "chat_fg_watch_match",
+    title: "前景监测 URL 匹配",
+    activeBrowserWatches: [],
+    resources: [],
+    previewServers: [],
+    members: [],
+  };
+  const h1 = createWorkbenchWatchHarness({
+    chats: [chat1],
+    activeChatId: "chat_fg_watch_match",
+    native: true,
+  });
+
+  // Open an old active tab (meta.appinn.net) and a second tab (sso.example.com/home), then focus back on meta.appinn.net
+  h1.wb.openTab("chat_fg_watch_match", {
+    kind: "browser",
+    url: "https://meta.appinn.net/t/topic/123",
+    title: "Appinn",
+  });
+  h1.wb.openTab("chat_fg_watch_match", {
+    kind: "browser",
+    url: "https://sso.example.com/home",
+    title: "SSO Home",
+    newTab: true,
+  });
+  const cs1 = h1.wb._automation.getChatState("chat_fg_watch_match");
+  const [oldTab, ssoTab] = cs1.tabs.filter((t) => t.kind === "browser");
+  cs1.activeTabId = oldTab.id;
+  cs1.activeBrowserTabId = oldTab.id;
+  h1.nativeMessages.length = 0;
+
+  // Foreground watch starts with empty tabId and same-hostname login URL
+  const watchSameHost = {
+    id: "watch_fg_host",
+    chatId: "chat_fg_watch_match",
+    target: "foreground",
+    tabId: "",
+    reason: "请完成企业 SSO 扫码",
+    status: "watching",
+    lastUrl: "https://sso.example.com/login/qr?scene=1",
+    lastTitle: "企业 SSO 登录",
+    bringToFront: true,
+  };
+  h1.wb.onBrowserWatchUpdatedEvent({
+    phase: "started",
+    chatId: "chat_fg_watch_match",
+    watch: watchSameHost,
+    activeWatches: [watchSameHost],
+    bringToFront: true,
+  });
+  h1.flushRaf();
+
+  assert.equal(cs1.activeTabId, ssoTab.id, "must switch to matching hostname foreground tab instead of active meta.appinn.net");
+  assert.equal(cs1.browserTabs.get(ssoTab.id)?.url, "https://sso.example.com/login/qr?scene=1");
+  assert.equal(cs1.browserTabs.get(oldTab.id)?.url, "https://meta.appinn.net/t/topic/123", "old unrelated tab must stay untouched");
+  assert.equal(
+    h1.wb._automation.getNativeCurrentUrl("chat_fg_watch_match", ssoTab.id),
+    "https://sso.example.com/login/qr?scene=1",
+    "nativeCurrentUrlByChat must sync before syncBounds to prevent reload",
+  );
+  assert.equal(
+    h1.nativeMessages.some((m) => m.action === "navigate"),
+    false,
+    "must NOT emit redundant navigate or roll back to old URL",
+  );
+  assert.equal(
+    h1.nativeMessages.some(
+      (m) =>
+        m.action === "syncBounds" &&
+        m.visible === true &&
+        m.displaySlot === "foreground" &&
+        m.tabId === ssoTab.id &&
+        m.url === "https://sso.example.com/login/qr?scene=1",
+    ),
+    true,
+    "must syncBounds directly onto matched foreground tab",
+  );
+
+  // ---- Case 2: watchTabId empty & watchUrl is a brand-new site while active tab is meta.appinn.net ----
+  const chat2 = {
+    id: "chat_fg_watch_newsite",
+    title: "前景监测防旧站回跳",
+    activeBrowserWatches: [],
+    resources: [],
+    previewServers: [],
+    members: [],
+  };
+  const h2 = createWorkbenchWatchHarness({
+    chats: [chat2],
+    activeChatId: "chat_fg_watch_newsite",
+    native: true,
+  });
+  h2.wb.openTab("chat_fg_watch_newsite", {
+    kind: "browser",
+    url: "https://meta.appinn.net/t/topic/999",
+    title: "Appinn",
+  });
+  const cs2 = h2.wb._automation.getChatState("chat_fg_watch_newsite");
+  const metaTab = cs2.tabs.find((t) => t.kind === "browser");
+  h2.nativeMessages.length = 0;
+
+  const watchNewSite = {
+    id: "watch_fg_newsite",
+    chatId: "chat_fg_watch_newsite",
+    target: "foreground",
+    tabId: "",
+    reason: "请扫码登录目标站点",
+    status: "watching",
+    lastUrl: "https://accounts.target.example/qr",
+    lastTitle: "目标站点登录",
+    bringToFront: true,
+  };
+  h2.wb.onBrowserWatchUpdatedEvent({
+    phase: "started",
+    chatId: "chat_fg_watch_newsite",
+    watch: watchNewSite,
+    activeWatches: [watchNewSite],
+    bringToFront: true,
+  });
+  h2.flushRaf();
+
+  const tabs2 = cs2.tabs.filter((t) => t.kind === "browser");
+  assert.equal(tabs2.length, 2, "must create a dedicated foreground tab instead of reusing different-site tab");
+  const newFgTab = tabs2.find((t) => t.id !== metaTab.id);
+  assert.ok(newFgTab);
+  assert.equal(cs2.activeTabId, newFgTab.id);
+  assert.equal(cs2.browserTabs.get(metaTab.id)?.url, "https://meta.appinn.net/t/topic/999");
+  assert.equal(cs2.browserTabs.get(newFgTab.id)?.url, "https://accounts.target.example/qr");
+  assert.equal(
+    h2.wb._automation.getNativeCurrentUrl("chat_fg_watch_newsite", newFgTab.id),
+    "https://accounts.target.example/qr",
+  );
+  assert.equal(
+    h2.nativeMessages.some((m) => m.action === "navigate" && String(m.url || "").includes("meta.appinn.net")),
+    false,
+    "must NEVER navigate native slot back to old meta.appinn.net URL",
+  );
+  assert.equal(
+    h2.nativeMessages.some((m) => m.action === "navigate"),
+    false,
+    "must NOT trigger redundant reload overwriting already-open login popup",
+  );
+  assert.equal(
+    h2.nativeMessages.some(
+      (m) =>
+        m.action === "syncBounds" &&
+        m.visible === true &&
+        m.displaySlot === "foreground" &&
+        m.tabId === newFgTab.id &&
+        m.url === "https://accounts.target.example/qr",
+    ),
+    true,
+  );
+
+  // ---- Case 3: active tab is a boundBgTabId mirror -> foreground watch creates fresh foreground tab without hijacking bg mirror ----
+  const chat3 = {
+    id: "chat_fg_watch_bgprotect",
+    title: "前景监测保护后台映射标签",
+    activeBrowserWatches: [],
+    resources: [],
+    previewServers: [],
+    members: [],
+  };
+  const h3 = createWorkbenchWatchHarness({
+    chats: [chat3],
+    activeChatId: "chat_fg_watch_bgprotect",
+    native: true,
+  });
+  h3.wb.openTab("chat_fg_watch_bgprotect", { kind: "browser", title: "浏览器" });
+  const cs3 = h3.wb._automation.getChatState("chat_fg_watch_bgprotect");
+  const bgMappedTab = cs3.tabs.find((t) => t.kind === "browser");
+  const bgMappedBt = cs3.browserTabs.get(bgMappedTab.id);
+  bgMappedBt.boundBgTabId = "bg-1";
+  bgMappedBt.viewingBackground = true;
+  cs3.browserShared.bgTabs.set("bg-1", {
+    tabId: "bg-1",
+    url: "https://bg.example/task",
+    title: "BG Task",
+    loading: false,
+    updatedAt: Date.now(),
+  });
+  cs3.browserShared.activeBgTabId = "bg-1";
+  h3.nativeMessages.length = 0;
+
+  const watchFgExplicitSlot = {
+    id: "watch_fg_slot",
+    chatId: "chat_fg_watch_bgprotect",
+    target: "foreground",
+    tabId: "fg-slot-9",
+    reason: "等待人工二次确认",
+    status: "watching",
+    lastUrl: "https://pay.example/confirm",
+    bringToFront: true,
+  };
+  h3.wb.onBrowserWatchUpdatedEvent({
+    phase: "started",
+    chatId: "chat_fg_watch_bgprotect",
+    watch: watchFgExplicitSlot,
+    activeWatches: [watchFgExplicitSlot],
+    bringToFront: true,
+  });
+  h3.flushRaf();
+
+  assert.equal(bgMappedBt.boundBgTabId, "bg-1", "background-mapped tab binding must stay intact");
+  assert.equal(bgMappedBt.viewingBackground, true, "background-mapped tab must remain in background view");
+  assert.equal(cs3.activeTabId, "fg-slot-9", "must materialize and activate exact foreground slot id");
+  assert.equal(cs3.browserTabs.get("fg-slot-9")?.url, "https://pay.example/confirm");
+  assert.equal(h3.wb._automation.getNativeCurrentUrl("chat_fg_watch_bgprotect", "fg-slot-9"), "https://pay.example/confirm");
+  assert.equal(h3.nativeMessages.some((m) => m.action === "navigate"), false);
+  assert.equal(
+    h3.nativeMessages.some((m) => m.action === "syncBounds" && m.visible === true && m.displaySlot === "foreground" && m.tabId === "fg-slot-9"),
+    true,
+  );
 });
