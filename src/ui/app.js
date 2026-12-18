@@ -7558,29 +7558,14 @@ function renderSlot(slotName, container, view, { force = false } = {}) {
   _arStructuralKeys[slotName] = "";
 
   if (!view || view.kind === "new") {
-    if (typeof container?._gcVirtualizerCleanup === "function") {
-      try { container._gcVirtualizerCleanup(); } catch {}
-      container._gcVirtualizerCleanup = null;
-    }
-    if (typeof destroyPaneDeltaControllers === "function") destroyPaneDeltaControllers(container);
     renderNewChatPane(container);
     return;
   }
   if (view.kind === "plugin") {
-    if (typeof container?._gcVirtualizerCleanup === "function") {
-      try { container._gcVirtualizerCleanup(); } catch {}
-      container._gcVirtualizerCleanup = null;
-    }
-    if (typeof destroyPaneDeltaControllers === "function") destroyPaneDeltaControllers(container);
     mountPluginViewIntoHost(container, view.id);
     return;
   }
   if (view.kind === "inbox") {
-    if (typeof container?._gcVirtualizerCleanup === "function") {
-      try { container._gcVirtualizerCleanup(); } catch {}
-      container._gcVirtualizerCleanup = null;
-    }
-    if (typeof destroyPaneDeltaControllers === "function") destroyPaneDeltaControllers(container);
     container.innerHTML = `
       <div class="chat-pane standalone-panel-pane" data-standalone-view="inbox">
         <header class="chat-topbar" data-window-drag-region>
@@ -7597,11 +7582,6 @@ function renderSlot(slotName, container, view, { force = false } = {}) {
     return;
   }
   if (view.kind === "automations") {
-    if (typeof container?._gcVirtualizerCleanup === "function") {
-      try { container._gcVirtualizerCleanup(); } catch {}
-      container._gcVirtualizerCleanup = null;
-    }
-    if (typeof destroyPaneDeltaControllers === "function") destroyPaneDeltaControllers(container);
     container.innerHTML = `
       <div class="chat-pane standalone-panel-pane" data-standalone-view="automations">
         <header class="chat-topbar" data-window-drag-region>
@@ -7620,11 +7600,6 @@ function renderSlot(slotName, container, view, { force = false } = {}) {
   if (view.kind === "chat") {
     const chat = state.chats.find((c) => c.id === view.id);
     if (!chat) {
-      if (typeof container?._gcVirtualizerCleanup === "function") {
-        try { container._gcVirtualizerCleanup(); } catch {}
-        container._gcVirtualizerCleanup = null;
-      }
-      if (typeof destroyPaneDeltaControllers === "function") destroyPaneDeltaControllers(container);
       const isSec = slotName === "secondary";
       container.innerHTML = `
         <div class="chat-pane">
@@ -7644,11 +7619,6 @@ function renderSlot(slotName, container, view, { force = false } = {}) {
         void ensureChatHydrated(chat.id);
       }
       if (!Array.isArray(chat.timeline) || chat.timeline.length === 0) {
-        if (typeof container?._gcVirtualizerCleanup === "function") {
-          try { container._gcVirtualizerCleanup(); } catch {}
-          container._gcVirtualizerCleanup = null;
-        }
-        if (typeof destroyPaneDeltaControllers === "function") destroyPaneDeltaControllers(container);
         const isSec = slotName === "secondary";
         container._gcRenderMeta = null;
         container.innerHTML = `
@@ -8727,12 +8697,8 @@ function syncAttachedBarVisibility(container, chat) {
   }
   const scroller = container.querySelector("[data-timeline-scroll]");
   const onlyMember = busyMembers[0];
-  const escOnlyId = onlyMember ? CSS.escape(onlyMember.id) : "";
   const liveEl = onlyMember
-    ? container.querySelector(`#gc-live-${escOnlyId}`) ||
-      container.querySelector(`[data-stream-bubble="${escOnlyId}"]`) ||
-      container.querySelector(`[data-parallel-member="${escOnlyId}"]`)?.closest?.("[data-stream-parallel-bar]") ||
-      null
+    ? container.querySelector(`#gc-live-${CSS.escape(onlyMember.id)}`)
     : null;
   if (!scroller || !liveEl) {
     bar.classList.remove("hidden");
@@ -8809,12 +8775,7 @@ function updateLiveAreaForSlot(slotName, container, view, { skipAutoScroll = fal
     syncFailedMessageRetryButtons(container, chat);
   }
 
-  const streamTakenOverIds =
-    typeof syncConvergedStreamTakeoverForSlot === "function"
-      ? syncConvergedStreamTakeoverForSlot(container, chat, activeBusy)
-      : new Set();
-  const takenOverSig = streamTakenOverIds.size > 0 ? [...streamTakenOverIds].sort().join(",") : "";
-  const liveKey = `chat:${chat.id}|f:${activeFilter}|st:${takenOverSig}|${liveSig}`;
+  const liveKey = `chat:${chat.id}|f:${activeFilter}|${liveSig}`;
   const barNeedsHydration = Boolean(bar && busyMembers.length > 0 && !hasAttachedBarContent(bar));
   if (state.liveRenderKeys[slotName] === liveKey && !barNeedsHydration) {
     syncAttachedBarVisibility(container, chat);
@@ -8912,9 +8873,8 @@ function updateLiveAreaForSlot(slotName, container, view, { skipAutoScroll = fal
     }
   }
 
-  // Update inline chronological live slots in-place; skip members already taken over by converged stream area
-  const fallbackBusy = activeBusy.filter((m) => !streamTakenOverIds.has(m.id));
-  const activeBusyIds = new Set(fallbackBusy.map((m) => m.id));
+  // Update inline chronological live slots in-place; fall back to trailing liveStream if any slot is absent
+  const activeBusyIds = new Set(activeBusy.map((m) => m.id));
   const slotEls = new Map();
   container.querySelectorAll("[data-live-member-slot]").forEach((slotEl) => {
     const mid = slotEl.getAttribute("data-live-member-slot");
@@ -8929,7 +8889,7 @@ function updateLiveAreaForSlot(slotName, container, view, { skipAutoScroll = fal
 
   const updatedLiveRoots = [];
   const fallbackHtmlParts = [];
-  for (const m of fallbackBusy) {
+  for (const m of activeBusy) {
     const slotEl = slotEls.get(m.id);
     if (slotEl) {
       const rt = m.runtime || {};
@@ -9259,20 +9219,9 @@ function focusMemberInChat(chatId, memberId, { container = null } = {}) {
     return true;
   };
   if (host) {
-    const escMemberId = CSS.escape(memberId);
-    const liveEl =
-      host.querySelector(`#gc-live-${escMemberId}`) ||
-      host.querySelector(`[data-stream-bubble="${escMemberId}"]`);
+    const liveEl = host.querySelector(`#gc-live-${CSS.escape(memberId)}`);
     if (liveEl && !liveEl.closest(".hidden")) {
       flashEl(liveEl);
-      return;
-    }
-    const parallelChip = host.querySelector(`[data-parallel-member="${escMemberId}"]`);
-    if (parallelChip) {
-      const streamRec = typeof _paneStreamControllers !== "undefined" ? _paneStreamControllers.get(host) : null;
-      streamRec?.controller?.selectParallelPreview?.(memberId);
-      const parallelBar = parallelChip.closest("[data-stream-parallel-bar]") || parallelChip;
-      flashEl(parallelBar);
       return;
     }
     const msgs = host.querySelectorAll(`[data-sender-member-id="${CSS.escape(memberId)}"]`);
@@ -15714,16 +15663,7 @@ function syncChatWorkbenchBadgeInDom(chat) {
 }
 
 function renderCollabChatPane(container, chat, { slotName = "primary", isSecondary = false } = {}) {
-  const virtualizeThreshold =
-    typeof COLLAB_VIRTUALIZE_THRESHOLD === "number" ? COLLAB_VIRTUALIZE_THRESHOLD : 40;
   if (!chat) {
-    if (typeof container?._gcVirtualizerCleanup === "function") {
-      try { container._gcVirtualizerCleanup(); } catch {}
-      container._gcVirtualizerCleanup = null;
-    }
-    if (typeof destroyPaneDeltaControllers === "function") {
-      destroyPaneDeltaControllers(container);
-    }
     if (typeof container?._gcProseResizeCleanup === "function") {
       container._gcProseResizeCleanup();
       container._gcProseResizeCleanup = null;
@@ -15853,48 +15793,14 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
       ? `${item.actions?.length || 0}:${Array.isArray(item.nextSteps) ? item.nextSteps.length : 0}:${String(item.text || "").length}:${Array.isArray(item.workLog) ? item.workLog.length : 0}:${item.level || ""}:${item.subtitle || ""}:${item.meta?.askUserQuestionResponse?.questionPromptId || ""}`
       : "";
 
-  // Virtualized fast-path: keep existing TimelineVirtualizer alive across updates with unchanged chrome
+  // Incremental tail-append fast path: avoid tearing down DOM / composer / IME when only new messages or busy flags changed
   const prevMeta = container._gcRenderMeta;
   const existingCol = prevMeta && prevMeta.chromeSig === chromeSig ? container.querySelector(".gc-column") : null;
   const existingLiveStream = existingCol ? existingCol.querySelector("[data-live-stream]") : null;
-  if (prevMeta && existingCol && container._gcVirtualizer && timeline.length > virtualizeThreshold) {
-    const vCtx = {
-      chat,
-      timeline,
-      members,
-      memberById,
-      streamMode,
-      activeFilter,
-      lastOwnerMsgId,
-      lastMemberMsgId,
-      lastModeratorMsgId,
-      container,
-    };
-    container._gcVirtualizerCtx = vCtx;
-    container._gcVirtualizer.setItems(timeline);
-    prevMeta.timelineIds = timeline.map((ev) => ev.id);
-    prevMeta.lastItemSig = computeTimelineItemMutSig(timeline[timeline.length - 1]);
-    syncExpandAllButton(container);
-    state.liveRenderKeys[slotName] = "";
-    updateLiveAreaForSlot(slotName, container, { kind: "chat", id: chat.id });
-    syncAttachedBarVisibility(container, chat);
-    window.WorkbenchAskUserQuestion?.syncHost?.(container, chat, {
-      api,
-      showToast,
-      onChatUpdated: (updatedChat) => {
-        if (updatedChat && updatedChat.id) upsertChatInState(updatedChat);
-      },
-    });
-    return;
-  }
-
-  // Incremental tail-append fast path: avoid tearing down DOM / composer / IME when only new messages or busy flags changed
   if (
     prevMeta &&
     existingCol &&
     existingLiveStream &&
-    !container._gcVirtualizer &&
-    timeline.length <= virtualizeThreshold &&
     prevMeta.timelineIds.length > 0 &&
     timeline.length >= prevMeta.timelineIds.length
   ) {
@@ -15950,8 +15856,7 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
         const addedEls = [...tempHost.children];
         const frag = document.createDocumentFragment();
         for (const node of addedEls) frag.appendChild(node);
-        const insertAnchor = existingCol.querySelector("[data-stream-bubbles-host]") || existingLiveStream;
-        existingCol.insertBefore(frag, insertAnchor);
+        existingCol.insertBefore(frag, existingLiveStream);
 
         const ctrl = state.chatComposerCtrls.get(chat.id);
         for (const node of addedEls) {
@@ -16048,24 +15953,12 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
     }
   }
 
-  if (typeof container?._gcVirtualizerCleanup === "function") {
-    try { container._gcVirtualizerCleanup(); } catch {}
-    container._gcVirtualizerCleanup = null;
-  }
-  if (typeof destroyPaneDeltaControllers === "function") {
-    destroyPaneDeltaControllers(container);
-  }
   if (typeof container?._gcProseResizeCleanup === "function") {
     container._gcProseResizeCleanup();
     container._gcProseResizeCleanup = null;
   }
   const snap = captureComposerState(container, { slotName });
 
-  const useVirtualTimeline = Boolean(
-    timeline.length > virtualizeThreshold &&
-      typeof window !== "undefined" &&
-      window.WorkbenchModules?.TimelineVirtualizer,
-  );
   let streamHtml = "";
   let streamTailMeta = { lastTs: 0, lastSenderId: "", lastKind: "" };
   if (!timeline.length && !activeBusyMembers.length) {
@@ -16124,14 +16017,6 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
             : ""
         }
       </div>`;
-  } else if (useVirtualTimeline) {
-    streamHtml = `<div class="gc-virtual-timeline" data-virtual-timeline></div>`;
-    const lastEv = timeline[timeline.length - 1];
-    streamTailMeta = {
-      lastTs: Number(lastEv?.ts || 0),
-      lastSenderId: lastEv?.kind === "member" ? lastEv.sender?.memberId || "" : "",
-      lastKind: lastEv?.kind || "",
-    };
   } else {
     const rendered = renderCollabTimelineItemsHtml({
       chat,
@@ -16417,7 +16302,6 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
           <div class="chat-scroll" data-timeline-scroll data-timeline-key="${esc(draftKey)}" data-timeline-ready="${!chat._summary && (timeline.length > 0 || activeBusyMembers.length > 0) ? "1" : "0"}" data-timeline-restored="0">
             <div class="chat-column gc-column">
               ${streamHtml}
-              <div class="gc-stream-bubbles-host" data-stream-bubbles-host></div>
               <div class="live-stream-area hidden" data-live-stream></div>
             </div>
           </div>
@@ -16435,25 +16319,7 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
     lastSenderId: streamTailMeta.lastSenderId,
     lastKind: streamTailMeta.lastKind,
     lastItemSig: computeTimelineItemMutSig(timeline[timeline.length - 1]),
-    virtualized: useVirtualTimeline,
   };
-
-  if (useVirtualTimeline && typeof mountCollabTimelineVirtualizer === "function") {
-    mountCollabTimelineVirtualizer(container, chat, timeline, {
-      chat,
-      members,
-      memberById,
-      streamMode,
-      activeFilter,
-      lastOwnerMsgId,
-      lastMemberMsgId,
-      lastModeratorMsgId,
-      container,
-    });
-  }
-  if (typeof rehydrateActiveStreamBubbles === "function") {
-    rehydrateActiveStreamBubbles(container, chat);
-  }
 
   const initialColWidth = Math.round(container.querySelector(".gc-column")?.getBoundingClientRect?.().width || 0);
   bindWorkLogInteractions(container);
@@ -17522,13 +17388,6 @@ function getAutoReplyOwnerSourceMeta(reason) {
 
 function renderAutoReplyPane(container, chat, { slotName = "", isSecondary = false } = {}) {
   const resolvedSlotName = slotName || (isSecondary ? "secondary" : "primary");
-  if (typeof container?._gcVirtualizerCleanup === "function") {
-    try { container._gcVirtualizerCleanup(); } catch {}
-    container._gcVirtualizerCleanup = null;
-  }
-  if (typeof destroyPaneDeltaControllers === "function") {
-    destroyPaneDeltaControllers(container);
-  }
   if (typeof container?._gcProseResizeCleanup === "function") {
     container._gcProseResizeCleanup();
     container._gcProseResizeCleanup = null;
@@ -20749,138 +20608,19 @@ function scheduleSseReconnect() {
   }, delay);
 }
 
-// ==================== Native ESM Delta, Stream Bubble, Virtualizer, Prewarm & Perf HUD ====================
+// ==================== Native ESM Delta, Prewarm & Perf HUD ====================
 
-const COLLAB_VIRTUALIZE_THRESHOLD = 40;
 const PREWARM_COOLDOWN_MS = 15_000;
 
 let sseClientId = "";
-let _streamStateStore = null;
 let _focusReporter = null;
 let _monitorPerfHud = null;
 let _monitorPerfHudSlotEl = null;
 let _lastPrewarmKey = "";
 let _lastPrewarmAt = 0;
-const _paneStreamControllers = new WeakMap();
 
 function getWorkbenchModules() {
   return typeof window !== "undefined" && window.WorkbenchModules ? window.WorkbenchModules : null;
-}
-
-function createFallbackStreamStateStore() {
-  const chats = new Map();
-  return {
-    _isFallback: true,
-    applyDelta(payload = {}) {
-      const cid = String(payload?.chatId || "");
-      const mid = String(payload?.memberId || "");
-      if (!cid || !mid) return { applied: false, state: null };
-      let map = chats.get(cid);
-      if (!map) {
-        map = new Map();
-        chats.set(cid, map);
-      }
-      let rec = map.get(mid);
-      const seq = payload.seq !== undefined && payload.seq !== null && Number.isFinite(Number(payload.seq)) ? Number(payload.seq) : null;
-      if (rec && !payload.reset && seq !== null && rec._hasSeq && seq <= rec.seq) {
-        return { applied: false, reason: seq === rec.seq ? "duplicate_seq" : "out_of_order_seq", state: { ...rec } };
-      }
-      if (!rec || payload.reset) {
-        rec = {
-          chatId: cid,
-          memberId: mid,
-          seq: 0,
-          _hasSeq: false,
-          text: "",
-          thinking: "",
-          activity: "",
-          active: true,
-          startedAt: Number(payload.startedAt || payload.ts || Date.now()),
-          firstTokenAt: 0,
-        };
-        map.set(mid, rec);
-      }
-      if (seq !== null) {
-        rec.seq = seq;
-        rec._hasSeq = true;
-      }
-      const delta = typeof payload.textDelta === "string" ? payload.textDelta : typeof payload.delta === "string" ? payload.delta : "";
-      if (delta) {
-        rec.text += delta;
-        if (!rec.firstTokenAt) rec.firstTokenAt = Number(payload.ts || Date.now());
-      } else if (typeof payload.text === "string") {
-        rec.text = payload.text;
-      }
-      if (typeof payload.thinkingDelta === "string") rec.thinking += payload.thinkingDelta;
-      if (typeof payload.activity === "string") rec.activity = payload.activity;
-      if (payload.done === true || payload.active === false) rec.active = false;
-      else rec.active = true;
-      return { applied: true, state: { ...rec } };
-    },
-    get(cid, mid) {
-      const rec = chats.get(String(cid || ""))?.get(String(mid || ""));
-      return rec ? { ...rec } : null;
-    },
-    clear(cid, mid) {
-      const map = chats.get(String(cid || ""));
-      if (!map) return false;
-      if (!mid) {
-        chats.delete(String(cid || ""));
-        return true;
-      }
-      const ok = map.delete(String(mid));
-      if (map.size === 0) chats.delete(String(cid || ""));
-      return ok;
-    },
-    reset() {
-      chats.clear();
-    },
-    getActiveStreams(cid) {
-      const out = [];
-      const iterate = (m) => {
-        for (const rec of m.values()) {
-          if (rec.active) out.push({ ...rec });
-        }
-      };
-      if (cid) {
-        const m = chats.get(String(cid));
-        if (m) iterate(m);
-      } else {
-        for (const m of chats.values()) iterate(m);
-      }
-      return out;
-    },
-  };
-}
-
-function getStreamStateStore() {
-  const mods = getWorkbenchModules();
-  if (_streamStateStore && !_streamStateStore._isFallback) {
-    return _streamStateStore;
-  }
-  if (mods?.StreamStateStore) {
-    const nextStore = new mods.StreamStateStore();
-    if (_streamStateStore && typeof _streamStateStore.getActiveStreams === "function") {
-      for (const activeRec of _streamStateStore.getActiveStreams()) {
-        nextStore.applyDelta({
-          chatId: activeRec.chatId,
-          memberId: activeRec.memberId,
-          seq: activeRec.seq,
-          text: activeRec.text,
-          thinking: activeRec.thinking,
-          activity: activeRec.activity,
-          active: activeRec.active,
-          startedAt: activeRec.startedAt,
-        });
-      }
-    }
-    _streamStateStore = nextStore;
-    return _streamStateStore;
-  }
-  if (!_streamStateStore) {
-    _streamStateStore = createFallbackStreamStateStore();
-  }
-  return _streamStateStore;
 }
 
 function getVisibleActiveChatIds() {
@@ -21095,261 +20835,6 @@ function getVisibleChatPanes(chatId) {
     }
   }
   return panes;
-}
-
-function destroyPaneDeltaControllers(container) {
-  if (!container) return;
-  if (typeof container._gcVirtualizerCleanup === "function") {
-    try { container._gcVirtualizerCleanup(); } catch {}
-    container._gcVirtualizerCleanup = null;
-  }
-  if (container._gcVirtualizer) {
-    try { container._gcVirtualizer.destroy(); } catch {}
-    container._gcVirtualizer = null;
-    container._gcVirtualizerCtx = null;
-  }
-  const streamRec = _paneStreamControllers.get(container);
-  if (streamRec?.controller) {
-    try { streamRec.controller.destroy(); } catch {}
-    _paneStreamControllers.delete(container);
-  }
-}
-
-function computeChatPrimaryStreamMemberIds(chat) {
-  const ids = new Set();
-  if (!chat || typeof chat !== "object") return ids;
-  const members = (chat.members || []).filter((m) => m && m.id && m.role !== "system");
-  for (const m of members) {
-    if (m.role === "moderator") ids.add(m.id);
-  }
-  if (members.length === 1) {
-    ids.add(members[0].id);
-    return ids;
-  }
-  const timeline = Array.isArray(chat.timeline) ? chat.timeline : [];
-  let lastOwner = null;
-  for (let i = timeline.length - 1; i >= 0; i--) {
-    if (timeline[i]?.kind === "owner") {
-      lastOwner = timeline[i];
-      break;
-    }
-  }
-  if (lastOwner) {
-    const mentionIds = [];
-    if (Array.isArray(lastOwner.mentions) && lastOwner.mentions.length > 0) {
-      for (const ref of lastOwner.mentions) {
-        const mid = String(ref?.memberId || ref?.id || "").trim();
-        if (mid && !mentionIds.includes(mid)) mentionIds.push(mid);
-      }
-    } else if (typeof lastOwner.text === "string" && lastOwner.text.includes("@")) {
-      for (const m of members) {
-        if (m.label && lastOwner.text.includes(`@${m.label}`) && !mentionIds.includes(m.id)) {
-          mentionIds.push(m.id);
-        }
-      }
-    }
-    if (mentionIds.length === 1) {
-      ids.add(mentionIds[0]);
-    }
-  }
-  return ids;
-}
-
-function suppressDuplicateLiveSlotInPane(container, memberId) {
-  if (!container || !memberId) return false;
-  const escId =
-    typeof CSS !== "undefined" && typeof CSS.escape === "function"
-      ? CSS.escape(String(memberId))
-      : String(memberId).replace(/["\\]/g, "\\$&");
-  let suppressed = false;
-  const slotEl = container.querySelector(`[data-live-member-slot="${escId}"]`);
-  if (slotEl) {
-    if (slotEl.innerHTML) slotEl.innerHTML = "";
-    if (slotEl.dataset) slotEl.dataset.liveMemberSig = "";
-    slotEl.classList?.add?.("hidden");
-    suppressed = true;
-  }
-  const liveStream = container.querySelector("[data-live-stream]");
-  if (liveStream) {
-    const dupCard = liveStream.querySelector?.(`#gc-live-${escId}`);
-    if (dupCard && dupCard.parentNode) {
-      dupCard.parentNode.removeChild(dupCard);
-      suppressed = true;
-      if (!liveStream.children?.length) {
-        liveStream.classList?.add?.("hidden");
-      }
-    }
-  }
-  return suppressed;
-}
-
-function getOrCreateStreamBubbleController(container, chatId) {
-  if (!container || !chatId) return null;
-  const col = container.querySelector(".gc-column");
-  if (!col) return null;
-
-  let host = col.querySelector("[data-stream-bubbles-host]");
-  if (!host) {
-    host = document.createElement("div");
-    host.className = "gc-stream-bubbles-host";
-    host.setAttribute("data-stream-bubbles-host", "");
-    const liveStream = col.querySelector("[data-live-stream]");
-    if (liveStream && liveStream.parentNode === col) {
-      col.insertBefore(host, liveStream);
-    } else {
-      col.appendChild(host);
-    }
-  }
-
-  const existing = _paneStreamControllers.get(container);
-  if (existing && existing.chatId === chatId && existing.host === host) {
-    return existing.controller;
-  }
-  if (existing?.controller) {
-    try { existing.controller.destroy(); } catch {}
-    _paneStreamControllers.delete(container);
-  }
-
-  const mods = getWorkbenchModules();
-  if (!mods?.StreamBubbleController) return null;
-
-  const scroller = container.querySelector("[data-timeline-scroll]") || container;
-  const controller = new mods.StreamBubbleController(col, {
-    slotContainer: host,
-    scrollContainer: scroller,
-    scrollThresholdPx: 80,
-    resolvePrimaryMemberIds: () => {
-      const localChat = state.chats.find((c) => c.id === chatId) || null;
-      return localChat ? computeChatPrimaryStreamMemberIds(localChat) : null;
-    },
-    raf: typeof requestAnimationFrame === "function" ? (cb) => requestAnimationFrame(cb) : undefined,
-    cancelRaf: typeof cancelAnimationFrame === "function" ? (id) => cancelAnimationFrame(id) : undefined,
-    renderMarkdownFn: (text) =>
-      typeof renderSafeMarkdown === "function" ? renderSafeMarkdown(text) : esc(text),
-    isScrollSuppressedFn: () =>
-      typeof shouldSuppressTimelineAutoScroll === "function"
-        ? shouldSuppressTimelineAutoScroll(container, "chat", chatId)
-        : false,
-  });
-
-  _paneStreamControllers.set(container, { chatId, host, controller });
-  return controller;
-}
-
-function syncConvergedStreamTakeoverForSlot(container, chat, activeBusy = []) {
-  const takenOver = new Set();
-  if (!container || !chat?.id) return takenOver;
-
-  const store = getStreamStateStore();
-  const activeStoreStreams = store?.getActiveStreams?.(chat.id) || [];
-  for (const s of activeStoreStreams) {
-    if (s?.memberId) takenOver.add(s.memberId);
-  }
-
-  const existingRec = _paneStreamControllers.get(container);
-  let ctrl = existingRec && existingRec.chatId === chat.id ? existingRec.controller : null;
-  if (ctrl?.getActiveMemberIds) {
-    for (const mid of ctrl.getActiveMemberIds()) {
-      takenOver.add(mid);
-    }
-  }
-
-  const primaryIds = computeChatPrimaryStreamMemberIds(chat);
-  const busyIdSet = new Set();
-  let membershipChanged = false;
-
-  for (const m of activeBusy || []) {
-    if (!m?.id) continue;
-    busyIdSet.add(m.id);
-    const isBackgroundParallel = m.role !== "moderator" && !primaryIds.has(m.id);
-    const alreadyTracked = takenOver.has(m.id);
-    if (!alreadyTracked && !isBackgroundParallel) continue;
-
-    if (!ctrl) {
-      ctrl = getOrCreateStreamBubbleController(container, chat.id);
-    }
-    if (!ctrl) continue;
-
-    const hadMember = typeof ctrl.hasMember === "function" ? ctrl.hasMember(m.id) : false;
-    const nextPatch = {
-      label: m.label || m.id,
-      role: m.role || "dev",
-      startedAt: m.runtime?.startedAt || 0,
-      active: true,
-    };
-    if (m.runtime?.lastActivity) {
-      nextPatch.activity = m.runtime.lastActivity;
-    }
-    ctrl.updateStream(m.id, nextPatch);
-    if (!hadMember) membershipChanged = true;
-    takenOver.add(m.id);
-  }
-
-  // Clean up activity-only parallel placeholders once their member is no longer busy
-  if (ctrl && typeof ctrl.getManagedMemberIds === "function") {
-    for (const mid of ctrl.getManagedMemberIds()) {
-      if (busyIdSet.has(mid)) continue;
-      const member = (chat.members || []).find((m) => m && m.id === mid);
-      const stillRunning = Boolean(member?.runtime?.busy || member?.runtime?.inTurn);
-      if (stillRunning) continue;
-      const rawText = typeof ctrl.getRawText === "function" ? ctrl.getRawText(mid) : "";
-      if (!rawText) {
-        ctrl.clearMember ? ctrl.clearMember(mid) : ctrl.remove(mid);
-        takenOver.delete(mid);
-      }
-    }
-  }
-
-  if (ctrl && membershipChanged) {
-    ctrl.flushNow ? ctrl.flushNow() : ctrl.flush();
-  }
-
-  return takenOver;
-}
-
-function clearStreamBubbleForMember(chatId, memberId) {
-  const cid = String(chatId || "");
-  const mid = String(memberId || "");
-  if (!cid || !mid) return;
-  getStreamStateStore()?.clear?.(cid, mid);
-  for (const { container } of getVisibleChatPanes(cid)) {
-    const rec = _paneStreamControllers.get(container);
-    if (rec?.chatId === cid && rec.controller) {
-      if (typeof rec.controller.clearMember === "function") {
-        rec.controller.clearMember(mid);
-      } else {
-        rec.controller.remove(mid);
-      }
-    }
-  }
-}
-
-function rehydrateActiveStreamBubbles(container, chat) {
-  if (!container || !chat?.id) return;
-  const activeStreams = getStreamStateStore()?.getActiveStreams?.(chat.id) || [];
-  if (!activeStreams.length) return;
-  const ctrl = getOrCreateStreamBubbleController(container, chat.id);
-  if (!ctrl) return;
-  const members = chat.members || [];
-  for (const stream of activeStreams) {
-    const m = members.find((x) => x && x.id === stream.memberId);
-    const evPayload = {
-      ...stream,
-      label: m?.label || stream.memberId,
-      role: m?.role || "dev",
-    };
-    if (typeof ctrl.handleStreamEvent === "function") {
-      ctrl.handleStreamEvent(evPayload);
-    } else {
-      ctrl.updateStream(stream.memberId, evPayload);
-    }
-    suppressDuplicateLiveSlotInPane(container, stream.memberId);
-  }
-  if (typeof ctrl.flushNow === "function") {
-    ctrl.flushNow();
-  } else {
-    ctrl.flush();
-  }
 }
 
 function parseSingleElementFromHtml(html) {
@@ -21622,7 +21107,7 @@ function hydrateCollabTimelineNode(node, chat, colWidth = 0) {
   hydrateMermaidInContainer(node);
 }
 
-function buildSingleCollabTimelineNode(timeline, idx, ctx) {
+function renderSingleCollabTimelineNodes(timeline, idx, ctx) {
   const item = timeline[idx];
   const prev = idx > 0 ? timeline[idx - 1] : null;
   const sliceRes = renderCollabTimelineItemsHtml({
@@ -21643,123 +21128,12 @@ function buildSingleCollabTimelineNode(timeline, idx, ctx) {
 
   const tempHost = document.createElement("div");
   tempHost.innerHTML = sliceRes.html;
-  const children = [...tempHost.children];
-  let node;
-  if (children.length === 1) {
-    node = children[0];
-  } else {
-    node = document.createElement("div");
-    node.className = "gc-vitem";
-    for (const c of children) node.appendChild(c);
-  }
+  const nodes = [...tempHost.children];
   const colWidth = Math.round(ctx.container?.querySelector(".gc-column")?.getBoundingClientRect?.().width || 0);
-  hydrateCollabTimelineNode(node, ctx.chat, colWidth);
-  if (node.dataset) {
-    node.dataset.itemMutSig = `${item.actions?.length || 0}:${Array.isArray(item.nextSteps) ? item.nextSteps.length : 0}:${String(item.text || "").length}:${Array.isArray(item.workLog) ? item.workLog.length : 0}:${item.level || ""}:${item.subtitle || ""}`;
+  for (const node of nodes) {
+    hydrateCollabTimelineNode(node, ctx.chat, colWidth);
   }
-  return node;
-}
-
-function mountCollabTimelineVirtualizer(container, chat, timeline, ctx) {
-  const mods = getWorkbenchModules();
-  const virtualHost = container.querySelector("[data-virtual-timeline]");
-  const scroller = container.querySelector("[data-timeline-scroll]");
-  if (!mods?.TimelineVirtualizer || !virtualHost || !scroller) return null;
-
-  if (typeof container._gcVirtualizerCleanup === "function") {
-    try { container._gcVirtualizerCleanup(); } catch {}
-    container._gcVirtualizerCleanup = null;
-  }
-
-  container._gcVirtualizerCtx = ctx;
-  const tv = new mods.TimelineVirtualizer(virtualHost, {
-    scrollContainer: scroller,
-    threshold: COLLAB_VIRTUALIZE_THRESHOLD,
-    overscan: 6,
-    defaultItemHeight: 160,
-    scrollThresholdPx: 80,
-    keyAttr: "data-msg-key",
-    raf: typeof requestAnimationFrame === "function" ? (cb) => requestAnimationFrame(cb) : undefined,
-    cancelRaf: typeof cancelAnimationFrame === "function" ? (id) => cancelAnimationFrame(id) : undefined,
-    isScrollSuppressedFn: () => shouldSuppressTimelineAutoScroll(container, "chat", chat.id),
-    getKey: (ev) => ev.id,
-    createNode: (_ev, idx) => {
-      const liveCtx = container._gcVirtualizerCtx || ctx;
-      const latestTimeline = liveCtx.timeline || timeline;
-      return buildSingleCollabTimelineNode(latestTimeline, idx, liveCtx);
-    },
-    updateNode: (node, ev, idx) => {
-      const nextSig = `${ev.actions?.length || 0}:${Array.isArray(ev.nextSteps) ? ev.nextSteps.length : 0}:${String(ev.text || "").length}:${Array.isArray(ev.workLog) ? ev.workLog.length : 0}:${ev.level || ""}:${ev.subtitle || ""}`;
-      if (node.dataset?.itemMutSig === nextSig) return false;
-      const liveCtx = container._gcVirtualizerCtx || ctx;
-      const latestTimeline = liveCtx.timeline || timeline;
-      const fresh = buildSingleCollabTimelineNode(latestTimeline, idx, liveCtx);
-      node.className = fresh.className;
-      node.innerHTML = fresh.innerHTML;
-      if (node.dataset) node.dataset.itemMutSig = nextSig;
-      const colWidth = Math.round(container.querySelector(".gc-column")?.getBoundingClientRect?.().width || 0);
-      hydrateCollabTimelineNode(node, liveCtx.chat, colWidth);
-      return true;
-    },
-  });
-
-  ctx.timeline = timeline;
-  tv.setItems(timeline);
-
-  // If a pending search jump targets a specific message, jump straight to its virtual index
-  const jump = typeof getActivePendingSearchJump === "function" ? getActivePendingSearchJump(container, "chat", chat.id) : null;
-  if (jump?.messageId) {
-    const jumpIdx = timeline.findIndex((ev) => ev && ev.id === jump.messageId);
-    if (jumpIdx >= 0) tv.scrollToIndex(jumpIdx, { align: "center" });
-  }
-
-  container._gcVirtualizer = tv;
-  // Decoupled lifecycle hook — never shared with _gcProseResizeCleanup so observeCollabProseResize cannot destroy tv!
-  container._gcVirtualizerCleanup = () => {
-    try { tv.destroy(); } catch {}
-    if (container._gcVirtualizer === tv) {
-      container._gcVirtualizer = null;
-      container._gcVirtualizerCtx = null;
-    }
-  };
-  return tv;
-}
-
-function handleSseTurnStreamEvent(payload) {
-  if (!payload || typeof payload !== "object") return false;
-  const cid = String(payload.chatId || "").trim();
-  const mid = String(payload.memberId || "").trim();
-  if (!cid || !mid) return false;
-
-  const store = getStreamStateStore();
-  const applied = store.applyDelta(payload);
-  if (!applied?.applied) return false;
-
-  const localChat = state.chats.find((c) => c.id === cid) || null;
-  const member = localChat?.members?.find((m) => m && m.id === mid) || null;
-  const enriched = {
-    ...payload,
-    label: payload.label || member?.label || mid,
-    role: payload.role || member?.role || "dev",
-  };
-
-  for (const { container } of getVisibleChatPanes(cid)) {
-    const emptyEl = container.querySelector(".gc-column > .gc-empty");
-    if (emptyEl) emptyEl.classList.add("hidden");
-    const ctrl = getOrCreateStreamBubbleController(container, cid);
-    if (!ctrl) continue;
-    if (typeof ctrl.handleStreamEvent === "function") {
-      ctrl.handleStreamEvent(enriched);
-    } else if (enriched.done === true || enriched.active === false) {
-      ctrl.finalize(mid, { finalText: typeof enriched.text === "string" ? enriched.text : undefined });
-    } else {
-      ctrl.appendDelta(mid, typeof enriched.textDelta === "string" ? enriched.textDelta : "", enriched);
-    }
-    if (enriched.done !== true && enriched.active !== false) {
-      suppressDuplicateLiveSlotInPane(container, mid);
-    }
-  }
-  return true;
+  return { nodes, sliceRes };
 }
 
 function handleSseMemberProgressEvent(payload) {
@@ -21781,33 +21155,20 @@ function handleSseMemberProgressEvent(payload) {
       if (payload.progress !== undefined) member.runtime.progress = payload.progress;
       if (payload.activity !== undefined) member.runtime.lastActivity = payload.activity;
       if (payload.usage !== undefined) member.runtime.usage = payload.usage;
+      const busyCount = (localChat.members || []).filter((m) => m?.runtime?.busy).length;
+      if (localChat.busyCount !== undefined) localChat.busyCount = busyCount;
+      if (localChat.busy !== undefined) localChat.busy = busyCount > 0;
       changed = true;
     }
   }
   if (!changed) return false;
 
-  const progressMemberId = String(payload.memberId || "").trim();
-  const progressMember = progressMemberId
-    ? (localChat.members || []).find((m) => m && m.id === progressMemberId) || null
-    : null;
   for (const { slotName, container } of getVisibleChatPanes(cid)) {
-    if (progressMemberId) {
-      const streamRec = _paneStreamControllers.get(container);
-      const ctrl = streamRec?.chatId === cid ? streamRec.controller : null;
-      if (ctrl && typeof ctrl.hasMember === "function" && ctrl.hasMember(progressMemberId)) {
-        if (payload.busy === false && !progressMember?.runtime?.inTurn && !ctrl.getRawText?.(progressMemberId)) {
-          ctrl.clearMember ? ctrl.clearMember(progressMemberId) : ctrl.remove(progressMemberId);
-        } else if (payload.activity !== undefined) {
-          ctrl.updateStream(progressMemberId, {
-            label: progressMember?.label || progressMemberId,
-            role: progressMember?.role || "dev",
-            activity: String(payload.activity || ""),
-            active: payload.busy !== false,
-          });
-        }
-      }
+    if (payload.busy && container.querySelector(".gc-column > .gc-empty")) {
+      renderCollabChatPane(container, localChat, { slotName, isSecondary: slotName === "secondary" });
+    } else {
+      updateLiveAreaForSlot(slotName, container, { kind: "chat", id: cid });
     }
-    updateLiveAreaForSlot(slotName, container, { kind: "chat", id: cid });
     if (typeof syncContextMeterForContainer === "function") {
       syncContextMeterForContainer(container, localChat);
     }
@@ -21854,10 +21215,6 @@ function handleSseMessageAppendedEvent(payload) {
   }
 
   const msg = payload.message;
-  const senderMemberId = msg?.sender?.memberId || "";
-  if (senderMemberId) {
-    clearStreamBubbleForMember(cid, senderMemberId);
-  }
 
   for (const { slotName, container } of visiblePanes) {
     const activeFilter = state.chatMemberFilter.get(cid) || "";
@@ -21895,33 +21252,30 @@ function handleSseMessageAppendedEvent(payload) {
     const col = container.querySelector(".gc-column");
     const scroller = container.querySelector("[data-timeline-scroll]");
     const wasAtBottom = !scroller || scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
+    const itemIdx = filteredTimeline.findIndex((ev) => ev && ev.id === msg.id);
+    const resolvedIdx = itemIdx >= 0 ? itemIdx : filteredTimeline.length - 1;
+    const prevItem = resolvedIdx > 0 ? filteredTimeline[resolvedIdx - 1] : null;
+    const needsSystemGroupRebuild = msg.kind === "system" && prevItem?.kind === "system";
 
-    if (container._gcVirtualizer) {
-      container._gcVirtualizerCtx = {
-        chat: localChat,
-        timeline: filteredTimeline,
-        members,
-        memberById,
-        streamMode,
-        activeFilter,
-        lastOwnerMsgId,
-        lastMemberMsgId,
-        lastModeratorMsgId,
-        container,
-      };
-      if (res.replaced) {
-        container._gcVirtualizer.updateItem(msg.id, msg);
-      } else {
-        container._gcVirtualizer.appendItem(msg);
-      }
-      if (prevMeta) {
-        prevMeta.timelineIds = filteredTimeline.map((ev) => ev.id);
-      }
-    } else if (col && !col.querySelector(".gc-empty") && filteredTimeline.length <= COLLAB_VIRTUALIZE_THRESHOLD) {
+    if (col && !col.querySelector(".gc-empty") && !needsSystemGroupRebuild) {
+      const activeBusyMembers =
+        typeof getSortedBusyMembers === "function"
+          ? getSortedBusyMembers(localChat, { activeFilter, onlyActiveBubble: true })
+          : members.filter((m) => Boolean(m?.runtime?.busy) && (!activeFilter || m.id === activeFilter));
+      col.querySelectorAll("[data-live-member-slot]").forEach((el) => {
+        const mid = el.getAttribute("data-live-member-slot");
+        if (!activeBusyMembers.some((m) => m.id === mid)) {
+          if (mid) {
+            const escMid = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(mid) : mid.replace(/["\\]/g, "\\$&");
+            col.querySelectorAll(`[data-live-slot-divider="${escMid}"]`).forEach((d) => d.remove());
+          }
+          el.remove();
+        }
+      });
+
       const escMsgId = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(msg.id) : String(msg.id).replace(/["\\]/g, "\\$&");
       const existingMsgEl = res.replaced ? col.querySelector(`[data-msg-id="${escMsgId}"]`) : null;
-      const itemIdx = filteredTimeline.findIndex((ev) => ev && ev.id === msg.id);
-      const node = buildSingleCollabTimelineNode(filteredTimeline, itemIdx >= 0 ? itemIdx : filteredTimeline.length - 1, {
+      const { nodes, sliceRes } = renderSingleCollabTimelineNodes(filteredTimeline, resolvedIdx, {
         chat: localChat,
         members,
         memberById,
@@ -21933,16 +21287,22 @@ function handleSseMessageAppendedEvent(payload) {
         container,
       });
       if (existingMsgEl && existingMsgEl.parentNode) {
-        existingMsgEl.parentNode.replaceChild(node, existingMsgEl);
+        const replacement =
+          nodes.find((el) => el.getAttribute?.("data-msg-id") === msg.id) || nodes[nodes.length - 1];
+        if (replacement) {
+          existingMsgEl.parentNode.replaceChild(replacement, existingMsgEl);
+        }
       } else {
-        const anchor = col.querySelector("[data-stream-bubbles-host]") || col.querySelector("[data-live-stream]");
-        col.insertBefore(node, anchor || null);
+        const anchor = col.querySelector("[data-live-stream]");
+        for (const node of nodes) {
+          col.insertBefore(node, anchor || null);
+        }
       }
       if (prevMeta) {
         prevMeta.timelineIds = filteredTimeline.map((ev) => ev.id);
-        prevMeta.lastTs = Number(msg.ts || prevMeta.lastTs || 0);
-        prevMeta.lastSenderId = msg.kind === "member" ? msg.sender?.memberId || "" : "";
-        prevMeta.lastKind = msg.kind || prevMeta.lastKind || "";
+        prevMeta.lastTs = sliceRes.lastTs || Number(msg.ts || prevMeta.lastTs || 0);
+        prevMeta.lastSenderId = sliceRes.lastSenderId || (msg.kind === "member" ? msg.sender?.memberId || "" : "");
+        prevMeta.lastKind = sliceRes.lastKind || msg.kind || prevMeta.lastKind || "";
         prevMeta.lastItemSig = `${msg.actions?.length || 0}:${Array.isArray(msg.nextSteps) ? msg.nextSteps.length : 0}:${String(msg.text || "").length}:${Array.isArray(msg.workLog) ? msg.workLog.length : 0}:${msg.level || ""}:${msg.subtitle || ""}:${msg.meta?.askUserQuestionResponse?.questionPromptId || ""}`;
       }
       if (scroller && wasAtBottom && !shouldSuppressTimelineAutoScroll(container, "chat", cid)) {
@@ -21957,14 +21317,46 @@ function handleSseMessageAppendedEvent(payload) {
         groupEl.classList.toggle("is-latest", isLatest);
         groupEl.classList.toggle("is-history", !isLatest);
       });
+      const memberMsgCounts = new Map();
+      let totalConvMsgCount = 0;
+      for (const ev of fullTimeline) {
+        if (ev.kind === "owner") totalConvMsgCount++;
+        else if (ev.kind === "member" && ev.sender?.memberId) {
+          totalConvMsgCount++;
+          memberMsgCounts.set(ev.sender.memberId, (memberMsgCounts.get(ev.sender.memberId) || 0) + 1);
+        }
+      }
+      container.querySelectorAll(".gc-filter-chip[data-filter-member]").forEach((chip) => {
+        const mid = chip.getAttribute("data-filter-member") || "";
+        const nextCount = mid ? memberMsgCounts.get(mid) || 0 : totalConvMsgCount;
+        let countEl = chip.querySelector(".gc-chip-count");
+        if (nextCount > 0) {
+          if (!countEl) {
+            countEl = document.createElement("span");
+            countEl.className = "gc-chip-count";
+            chip.appendChild(countEl);
+          }
+          const nextStr = String(nextCount);
+          if (countEl.textContent !== nextStr) countEl.textContent = nextStr;
+        } else if (countEl) {
+          countEl.remove();
+        }
+      });
     } else {
-      // Transition cleanly from empty state or upgrade > 40 items to TimelineVirtualizer
+      // Transition cleanly from empty state or regroup consecutive system messages
       renderCollabChatPane(container, localChat, { slotName, isSecondary: slotName === "secondary" });
     }
 
     state.slotKeys[slotName] = computeViewRenderKey({ kind: "chat", id: cid });
     state.liveRenderKeys[slotName] = "";
     updateLiveAreaForSlot(slotName, container, { kind: "chat", id: cid });
+    window.WorkbenchAskUserQuestion?.syncHost?.(container, localChat, {
+      api,
+      showToast: typeof showToast === "function" ? showToast : () => {},
+      onChatUpdated: (updatedChat) => {
+        if (updatedChat && updatedChat.id) upsertChatInState(updatedChat);
+      },
+    });
     syncNextStepButtonsInContainer(container, cid);
     syncExpandAllButton(container);
     syncAttachedBarVisibility(container, localChat);
@@ -22019,37 +21411,42 @@ function handleSseMessageUpdatedEvent(payload) {
     const members = localChat.members || [];
     const memberById = new Map(members.map((m) => [m.id, m]));
     const streamMode = state.chatStreamMode === "full" ? "full" : "focus";
+    let lastOwnerMsgId = "";
+    let lastMemberMsgId = "";
+    let lastModeratorMsgId = "";
+    for (let i = filteredTimeline.length - 1; i >= 0; i--) {
+      const ev = filteredTimeline[i];
+      if (!lastOwnerMsgId && ev.kind === "owner") lastOwnerMsgId = ev.id;
+      if (!lastMemberMsgId && ev.kind === "member") lastMemberMsgId = ev.id;
+      if (!lastModeratorMsgId && ev.kind === "member" && (!ev.sender?.role || ev.sender.role === "moderator")) {
+        lastModeratorMsgId = ev.id;
+      }
+      if (lastOwnerMsgId && lastMemberMsgId && lastModeratorMsgId) break;
+    }
 
-    if (container._gcVirtualizer) {
-      container._gcVirtualizerCtx = {
-        ...(container._gcVirtualizerCtx || {}),
+    const escMsgId = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(messageId) : messageId.replace(/["\\]/g, "\\$&");
+    const existingEl = container.querySelector(`[data-msg-id="${escMsgId}"]`);
+    if (existingEl && existingEl.parentNode) {
+      const idx = filteredTimeline.findIndex((ev) => ev && ev.id === messageId);
+      const scroller = container.querySelector("[data-timeline-scroll]");
+      const prevScrollTop = scroller ? scroller.scrollTop : 0;
+      const { nodes } = renderSingleCollabTimelineNodes(filteredTimeline, idx >= 0 ? idx : 0, {
         chat: localChat,
-        timeline: filteredTimeline,
         members,
         memberById,
-      };
-      container._gcVirtualizer.updateItem(messageId, updatedMsg);
-    } else {
-      const escMsgId = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(messageId) : messageId.replace(/["\\]/g, "\\$&");
-      const existingEl = container.querySelector(`[data-msg-id="${escMsgId}"]`);
-      if (existingEl && existingEl.parentNode) {
-        const idx = filteredTimeline.findIndex((ev) => ev && ev.id === messageId);
-        const scroller = container.querySelector("[data-timeline-scroll]");
-        const prevScrollTop = scroller ? scroller.scrollTop : 0;
-        const freshNode = buildSingleCollabTimelineNode(filteredTimeline, idx >= 0 ? idx : 0, {
-          chat: localChat,
-          members,
-          memberById,
-          streamMode,
-          activeFilter,
-          lastOwnerMsgId: "",
-          lastMemberMsgId: "",
-          lastModeratorMsgId: "",
-          container,
-        });
-        existingEl.parentNode.replaceChild(freshNode, existingEl);
-        if (scroller) scroller.scrollTop = prevScrollTop;
+        streamMode,
+        activeFilter,
+        lastOwnerMsgId,
+        lastMemberMsgId,
+        lastModeratorMsgId,
+        container,
+      });
+      const replacement =
+        nodes.find((el) => el.getAttribute?.("data-msg-id") === messageId) || nodes[nodes.length - 1];
+      if (replacement) {
+        existingEl.parentNode.replaceChild(replacement, existingEl);
       }
+      if (scroller) scroller.scrollTop = prevScrollTop;
     }
     state.slotKeys[slotName] = computeViewRenderKey({ kind: "chat", id: cid });
   }
@@ -22126,7 +21523,6 @@ function handleSseChatMetaDeltaEvent(payload) {
 
 if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
   window.addEventListener("workbench:modules-ready", () => {
-    getStreamStateStore();
     if (sseClientId) {
       try { _focusReporter?.dispose?.(); } catch {}
       _focusReporter = null;
@@ -22157,7 +21553,6 @@ function connectSse() {
     sseReconnectAttempt = 0;
     setSseReconnectBanner(false);
     if (recovered) {
-      getStreamStateStore()?.reset?.();
       getFocusReporter()?.reset?.();
       window.AgentWorkbench?.reconcileNativeBrowserActivity?.({ reason: "sse_reconnect" });
       void refreshStateAfterReconnect({ force: true });
@@ -22173,12 +21568,6 @@ function connectSse() {
         getFocusReporter()?.reset?.();
         reportActiveFocusToServer({ immediate: true });
       }
-    } catch {}
-  });
-
-  es.addEventListener("turn_stream", (ev) => {
-    try {
-      handleSseTurnStreamEvent(JSON.parse(ev.data));
     } catch {}
   });
 
@@ -22256,11 +21645,6 @@ function connectSse() {
       if (isViewing && chat.unreadCount > 0) {
         chat.unreadCount = 0;
         api(`/api/chats/${encodeURIComponent(chat.id)}/read`, { method: "POST" }).catch(() => {});
-      }
-      for (const m of chat.members || []) {
-        if (m && !m.runtime?.busy && !m.runtime?.inTurn) {
-          clearStreamBubbleForMember(chat.id, m.id);
-        }
       }
       upsertChatInState(chat, { defer: true });
       if (isViewing && typeof window.WorkbenchAskUserQuestion?.syncHost === "function") {
