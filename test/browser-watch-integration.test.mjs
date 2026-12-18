@@ -826,4 +826,445 @@ describe("browser-watch end-to-end integration", () => {
     admin.collabChats.updateChat(chat.id, { status: "archived" });
     assert.equal(admin.browserWatcher.listWatches(chat.id).length, 0);
   });
+
+  it("foreground browser_open + foreground browser_watch preserves tabId end-to-end across SSE, probes, and multi-tab telemetry isolation", async (t) => {
+    const tmpDir = makeTempDir("wb-watch-fg-e2e-");
+    const cwdDir = path.join(tmpDir, "repo");
+    fs.mkdirSync(cwdDir, { recursive: true });
+
+    let admin;
+    let nativeSse;
+    let uiSse;
+    t.after(async () => {
+      nativeSse?.close?.();
+      uiSse?.close?.();
+      if (admin) await admin.stop();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    const runnerCalls = [];
+    admin = createAdminServer({
+      rootDir: tmpDir,
+      configPath: path.join(tmpDir, "config.json"),
+      port: 0,
+      autoStartBridge: false,
+      takeOverStandalone: false,
+      portlessEnabled: false,
+      notifyMacOs: false,
+      disableAutomationAutoStart: true,
+      chatSessionFactory: makeFakeSessionFactory(({ prompt }) => {
+        runnerCalls.push(prompt);
+        return "已收到前台登录完成回调";
+      }),
+      initialConfig: { allowAllSessions: true, agent: { cwd: cwdDir } },
+    });
+    const { host, port } = await admin.start();
+    const base = `http://${host}:${port}`;
+
+    const chat = admin.collabChats.createChat({ title: "FG Watch E2E", defaultCwd: cwdDir });
+    const mod = chat.members[0];
+
+    nativeSse = await openSseClient(base, "/api/native-browser/events");
+    uiSse = await openSseClient(base, "/api/events");
+    await nativeSse.waitFor((e) => e.event === "ready");
+    await uiSse.waitFor((e) => e.event === "status");
+
+    // 1. Open foreground login page via browser_open(foreground: true)
+    const chatObj = admin.collabChats._requireChat(chat.id);
+    const openP = admin.collabChats._executeGroupAction(chatObj, mod, {
+      type: "browser_open",
+      url: "https://sso.example/qr",
+      title: "QR Login",
+      foreground: true,
+    }, null);
+    const navCmd = await nativeSse.waitFor((e) => e.event === "browser_cmd" && e.data?.action === "navigate");
+    assert.equal(navCmd.data.target, "foreground");
+    assert.equal(navCmd.data.bringToFront, true);
+
+    await reqJson(base, `/api/chats/${chat.id}/browser/command-result`, {
+      method: "POST",
+      body: {
+        cmdId: navCmd.data.cmdId,
+        ok: true,
+        target: "foreground",
+        tabId: "tab-7",
+        result: { url: "https://sso.example/qr", title: "QR Login", loading: false },
+      },
+    });
+    await openP;
+
+    const navEnd = await uiSse.waitFor(
+      (e) => e.event === "browser_native_activity" && e.data?.cmdId === navCmd.data.cmdId && e.data?.phase === "end",
+    );
+    assert.equal(navEnd.data.tabId, "tab-7");
+    assert.equal(navEnd.data.activeForegroundTabId, "tab-7");
+    assert.equal(navEnd.data.bringToFront, true);
+
+    // 2. Create foreground watch without explicit tabId -> auto-backfills tab-7 from activeForegroundTabId
+    const watchRes = await admin.collabChats._executeGroupAction(chatObj, mod, {
+      type: "browser_watch",
+      target: "foreground",
+      bringToFront: true,
+      reason: "请在前台完成扫码",
+      until: { urlContains: ["/dashboard"] },
+      resumePrompt: "继续前台任务",
+      pollIntervalMs: 3000,
+    }, null);
+    assert.equal(watchRes.ok, true);
+    assert.equal(watchRes.tabId, "tab-7");
+
+    const startedEv = await uiSse.waitFor(
+      (e) => e.event === "browser_watch_updated" && e.data?.phase === "started" && e.data?.watch?.id === watchRes.watchId,
+    );
+    assert.equal(startedEv.data.watch.target, "foreground");
+    assert.equal(startedEv.data.watch.tabId, "tab-7");
+
+    // 3. Initial silent probe targets foreground tab-7 specifically
+    const probe1 = await nativeSse.waitFor(
+      (e) => e.event === "browser_cmd" && e.data?.action === "eval" && e.data?.target === "foreground",
+    );
+    assert.equal(probe1.data.silent, true);
+    assert.equal(probe1.data.tabId, "tab-7");
+    await reqJson(base, `/api/chats/${chat.id}/browser/command-result`, {
+      method: "POST",
+      body: {
+        cmdId: probe1.data.cmdId,
+        ok: true,
+        target: "foreground",
+        tabId: "tab-7",
+        result: {
+          tabId: "tab-7",
+          value: {
+            url: "https://sso.example/qr",
+            title: "QR Login",
+            readyState: "complete",
+            selectorVisibleMap: {},
+            textMatchMap: {},
+            jsResult: null,
+            jsError: "",
+            textPreview: "scan",
+          },
+        },
+      },
+    });
+
+    // 4. Foreground telemetry from DIFFERENT tab-8 navigating to /dashboard must NOT trigger tab-7 watch
+    await reqJson(base, `/api/chats/${chat.id}/browser/telemetry`, {
+      method: "POST",
+      body: {
+        source: "foreground",
+        tabId: "tab-8",
+        navState: { url: "https://other.example/dashboard", title: "Other Tab", loading: false },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 180));
+    assert.equal(admin.browserWatcher.getWatch(watchRes.watchId)?.id, watchRes.watchId, "tab-8 telemetry must not trigger tab-7 watch");
+
+    // 5. Foreground telemetry on tab-7 completing login triggers watch cleanly with watch.tabId === "tab-7"
+    await reqJson(base, `/api/chats/${chat.id}/browser/telemetry`, {
+      method: "POST",
+      body: {
+        source: "foreground",
+        tabId: "tab-7",
+        navState: { url: "https://sso.example/dashboard", title: "Dashboard", loading: false },
+      },
+    });
+    const probe2 = await nativeSse.waitFor(
+      (e) =>
+        e.event === "browser_cmd" &&
+        e.data?.action === "eval" &&
+        e.data?.target === "foreground" &&
+        e.data?.cmdId !== probe1.data.cmdId,
+    );
+    assert.equal(probe2.data.tabId, "tab-7");
+    await reqJson(base, `/api/chats/${chat.id}/browser/command-result`, {
+      method: "POST",
+      body: {
+        cmdId: probe2.data.cmdId,
+        ok: true,
+        target: "foreground",
+        tabId: "tab-7",
+        result: {
+          tabId: "tab-7",
+          value: {
+            url: "https://sso.example/dashboard",
+            title: "Dashboard",
+            readyState: "complete",
+            selectorVisibleMap: {},
+            textMatchMap: {},
+            jsResult: null,
+            jsError: "",
+            textPreview: "welcome",
+          },
+        },
+      },
+    });
+
+    const triggeredEv = await uiSse.waitFor(
+      (e) => e.event === "browser_watch_updated" && e.data?.phase === "triggered" && e.data?.watch?.id === watchRes.watchId,
+    );
+    assert.equal(triggeredEv.data.watch.tabId, "tab-7");
+    assert.equal(triggeredEv.data.matchInfo.url, "https://sso.example/dashboard");
+    await waitUntil(() => runnerCalls.length >= 1, 5000);
+    assert.match(runnerCalls[0], /继续前台任务/);
+  });
+
+  it("P0-1 regression (meta.appinn.net + peerlist.io): browser_open(foreground:true, newTab:true) pre-allocates fg-1 so immediate foreground browser_watch never binds stale tab-1 or false-triggers, and empty-tabId foreground updates clear activeForegroundTabId", async (t) => {
+    const tmpDir = makeTempDir("wb-watch-p01-");
+    const cwdDir = path.join(tmpDir, "repo");
+    fs.mkdirSync(cwdDir, { recursive: true });
+
+    let admin;
+    let nativeSse;
+    let uiSse;
+    t.after(async () => {
+      nativeSse?.close?.();
+      uiSse?.close?.();
+      if (admin) await admin.stop();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    const runnerCalls = [];
+    admin = createAdminServer({
+      rootDir: tmpDir,
+      configPath: path.join(tmpDir, "config.json"),
+      port: 0,
+      autoStartBridge: false,
+      takeOverStandalone: false,
+      portlessEnabled: false,
+      notifyMacOs: false,
+      disableAutomationAutoStart: true,
+      chatSessionFactory: makeFakeSessionFactory(({ prompt }) => {
+        runnerCalls.push(prompt);
+        return "已收到 peerlist.io 登录完成通知";
+      }),
+      initialConfig: { allowAllSessions: true, agent: { cwd: cwdDir } },
+    });
+    const { host, port } = await admin.start();
+    const base = `http://${host}:${port}`;
+
+    const chat = admin.collabChats.createChat({ title: "P0-1 Appinn + Peerlist", defaultCwd: cwdDir });
+    const mod = chat.members[0];
+    const chatObj = admin.collabChats._requireChat(chat.id);
+
+    nativeSse = await openSseClient(base, "/api/native-browser/events");
+    uiSse = await openSseClient(base, "/api/events");
+    await nativeSse.waitFor((e) => e.event === "ready");
+    await uiSse.waitFor((e) => e.event === "status");
+
+    // 1. Existing foreground tab-1 is open on meta.appinn.net
+    await reqJson(base, `/api/chats/${chat.id}/browser/telemetry`, {
+      method: "POST",
+      body: {
+        source: "foreground",
+        tabId: "tab-1",
+        navState: { url: "https://meta.appinn.net/", title: "小众软件论坛", loading: false },
+      },
+    });
+    assert.equal(admin.browserBridge.getSummary(chat.id).activeForegroundTabId, "tab-1");
+
+    // 2. Agent opens peerlist.io in a NEW foreground tab via browser_open(foreground:true, newTab:true)
+    const openPeerlistP = admin.collabChats._executeGroupAction(
+      chatObj,
+      mod,
+      {
+        type: "browser_open",
+        url: "https://peerlist.io/login",
+        title: "Peerlist Login",
+        foreground: true,
+        newTab: true,
+      },
+      null,
+    );
+    const navCmd = await nativeSse.waitFor(
+      (e) => e.event === "browser_cmd" && e.data?.action === "navigate" && e.data?.params?.url === "https://peerlist.io/login",
+    );
+    assert.equal(navCmd.data.target, "foreground");
+    assert.equal(navCmd.data.newTab, true);
+    assert.equal(navCmd.data.bringToFront, true);
+    assert.equal(navCmd.data.tabId, "fg-1", "Native SSE browser_cmd must receive pre-allocated fg-1");
+
+    const navStart = await uiSse.waitFor(
+      (e) => e.event === "browser_native_activity" && e.data?.cmdId === navCmd.data.cmdId && e.data?.phase === "start",
+    );
+    assert.equal(navStart.data.tabId, "fg-1", "Web SSE browser_native_activity(start) must receive the same pre-allocated fg-1");
+    assert.equal(navStart.data.bringToFront, true);
+    assert.equal(navStart.data.newTab, true);
+
+    await reqJson(base, `/api/chats/${chat.id}/browser/command-result`, {
+      method: "POST",
+      body: {
+        cmdId: navCmd.data.cmdId,
+        ok: true,
+        target: "foreground",
+        tabId: "fg-1",
+        result: { tabId: "fg-1", url: "https://peerlist.io/login", title: "Peerlist Login", loading: false },
+      },
+    });
+    await openPeerlistP;
+
+    const navEnd = await uiSse.waitFor(
+      (e) => e.event === "browser_native_activity" && e.data?.cmdId === navCmd.data.cmdId && e.data?.phase === "end",
+    );
+    assert.equal(navEnd.data.tabId, "fg-1");
+    assert.equal(navEnd.data.activeForegroundTabId, "fg-1");
+
+    // 3. Immediately create foreground browser_watch(until: { urlChanged: true }) without explicit tabId
+    const watchRes = await admin.collabChats._executeGroupAction(
+      chatObj,
+      mod,
+      {
+        type: "browser_watch",
+        target: "foreground",
+        bringToFront: true,
+        reason: "请完成 Peerlist 登录",
+        until: { urlChanged: true },
+        resumePrompt: "Peerlist 登录完成后继续发布",
+        pollIntervalMs: 3000,
+      },
+      null,
+    );
+    assert.equal(watchRes.ok, true);
+    assert.equal(watchRes.tabId, "fg-1", "foreground watch must bind to new fg-1, NOT stale tab-1");
+
+    const watchRec = admin.browserWatcher.getWatch(watchRes.watchId);
+    assert.equal(watchRec.tabId, "fg-1");
+    assert.equal(watchRec.baselineUrl, "https://peerlist.io/login");
+
+    // Initial silent probe targets fg-1 specifically and sees peerlist.io/login -> must NOT false-trigger
+    const probe1 = await nativeSse.waitFor(
+      (e) => e.event === "browser_cmd" && e.data?.action === "eval" && e.data?.target === "foreground",
+    );
+    assert.equal(probe1.data.tabId, "fg-1");
+    assert.equal(probe1.data.silent, true);
+    await reqJson(base, `/api/chats/${chat.id}/browser/command-result`, {
+      method: "POST",
+      body: {
+        cmdId: probe1.data.cmdId,
+        ok: true,
+        target: "foreground",
+        tabId: "fg-1",
+        result: {
+          tabId: "fg-1",
+          value: {
+            url: "https://peerlist.io/login",
+            title: "Peerlist Login",
+            readyState: "complete",
+            selectorVisibleMap: {},
+            textMatchMap: {},
+            jsResult: null,
+            jsError: "",
+            textPreview: "Sign in",
+          },
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 120));
+    assert.ok(admin.browserWatcher.getWatch(watchRes.watchId), "watch must remain active on peerlist.io/login");
+    assert.equal(runnerCalls.length, 0);
+
+    // Telemetry from old tab-1 (meta.appinn.net) must NOT trigger fg-1's urlChanged watch
+    await reqJson(base, `/api/chats/${chat.id}/browser/telemetry`, {
+      method: "POST",
+      body: {
+        source: "foreground",
+        tabId: "tab-1",
+        navState: { url: "https://meta.appinn.net/t/topic/123", title: "Appinn Topic", loading: false },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 150));
+    assert.ok(admin.browserWatcher.getWatch(watchRes.watchId), "old tab-1 telemetry must NOT trigger fg-1 watch");
+    assert.equal(runnerCalls.length, 0);
+
+    // Navigating fg-1 to peerlist.io/home triggers cleanly
+    await reqJson(base, `/api/chats/${chat.id}/browser/telemetry`, {
+      method: "POST",
+      body: {
+        source: "foreground",
+        tabId: "fg-1",
+        navState: { url: "https://peerlist.io/home", title: "Peerlist Home", loading: false },
+      },
+    });
+    const probe2 = await nativeSse.waitFor(
+      (e) =>
+        e.event === "browser_cmd" &&
+        e.data?.action === "eval" &&
+        e.data?.target === "foreground" &&
+        e.data?.cmdId !== probe1.data.cmdId,
+    );
+    assert.equal(probe2.data.tabId, "fg-1");
+    await reqJson(base, `/api/chats/${chat.id}/browser/command-result`, {
+      method: "POST",
+      body: {
+        cmdId: probe2.data.cmdId,
+        ok: true,
+        target: "foreground",
+        tabId: "fg-1",
+        result: {
+          tabId: "fg-1",
+          value: {
+            url: "https://peerlist.io/home",
+            title: "Peerlist Home",
+            readyState: "complete",
+            selectorVisibleMap: {},
+            textMatchMap: {},
+            jsResult: null,
+            jsError: "",
+            textPreview: "Feed",
+          },
+        },
+      },
+    });
+
+    const trigEv = await uiSse.waitFor(
+      (e) => e.event === "browser_watch_updated" && e.data?.phase === "triggered" && e.data?.watch?.id === watchRes.watchId,
+    );
+    assert.equal(trigEv.data.watch.tabId, "fg-1");
+    assert.equal(trigEv.data.matchInfo.url, "https://peerlist.io/home");
+    await waitUntil(() => runnerCalls.length >= 1, 5000);
+    assert.match(runnerCalls[0], /Peerlist 登录完成后继续发布/);
+
+    // 4. Empty-tabId foreground command-result updating foregroundNavState clears stale activeForegroundTabId so subsequent watch never binds stale tab-1
+    await reqJson(base, `/api/chats/${chat.id}/browser/telemetry`, {
+      method: "POST",
+      body: {
+        source: "foreground",
+        tabId: "tab-1",
+        navState: { url: "https://meta.appinn.net/", title: "Appinn", loading: false },
+      },
+    });
+    assert.equal(admin.browserBridge.getSummary(chat.id).activeForegroundTabId, "tab-1");
+
+    const orphanCmdP = reqJson(base, `/api/chats/${chat.id}/browser/command`, {
+      method: "POST",
+      body: { action: "navigate", target: "foreground", params: { url: "https://peerlist.io/verify" } },
+    });
+    const orphanCmd = await nativeSse.waitFor(
+      (e) => e.event === "browser_cmd" && e.data?.action === "navigate" && e.data?.params?.url === "https://peerlist.io/verify",
+    );
+    await reqJson(base, `/api/chats/${chat.id}/browser/command-result`, {
+      method: "POST",
+      body: {
+        cmdId: orphanCmd.data.cmdId,
+        ok: true,
+        target: "foreground",
+        tabId: "",
+        result: { url: "https://peerlist.io/verify", title: "Verify", loading: false },
+      },
+    });
+    await orphanCmdP;
+    assert.equal(admin.browserBridge.getSummary(chat.id).activeForegroundTabId, "");
+    assert.equal(admin.browserBridge.getSummary(chat.id).foregroundNavState.url, "https://peerlist.io/verify");
+
+    const watchAfterOrphan = admin.browserWatcher.createWatch({
+      chatId: chat.id,
+      memberId: mod.id,
+      target: "foreground",
+      until: { urlChanged: true },
+      pollIntervalMs: 5000,
+    });
+    assert.equal(watchAfterOrphan.watch.tabId, "", "watch must NOT bind stale tab-1 after empty-tabId foreground nav update");
+    assert.equal(watchAfterOrphan.watch.baselineUrl, "https://peerlist.io/verify");
+    admin.browserWatcher.cancelWatch(watchAfterOrphan.watch.id);
+  });
 });

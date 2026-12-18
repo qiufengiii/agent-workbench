@@ -1015,6 +1015,10 @@ export class BrowserWatcherManager {
       return { url: "", title: "", loading: false };
     }
     if (target === "foreground") {
+      const activeFgId = cleanString(summary.activeForegroundTabId);
+      if (tabId && activeFgId && activeFgId !== tabId) {
+        return { url: "", title: "", loading: false };
+      }
       const fg = summary.foregroundNavState;
       if (fg && typeof fg === "object") {
         return {
@@ -1097,14 +1101,19 @@ export class BrowserWatcherManager {
     const target = normalizeTarget(raw.target);
 
     let tabId = "";
+    const explicitTabId = cleanString(raw.tabId);
     if (target === "background") {
-      const explicitTabId = cleanString(raw.tabId);
       if (explicitTabId) {
         tabId = explicitTabId;
       } else {
         const bgInfo = this.browserBridge?.getBackgroundTabs?.(chatId);
         tabId = cleanString(bgInfo?.activeBackgroundTabId) || "bg-1";
       }
+    } else if (explicitTabId) {
+      tabId = explicitTabId;
+    } else {
+      const summary = this.browserBridge?.getSummary?.(chatId);
+      tabId = cleanString(summary?.activeForegroundTabId);
     }
 
     const bringToFrontParsed = parseOptionalBool(raw.bringToFront);
@@ -1231,6 +1240,16 @@ export class BrowserWatcherManager {
     for (const rec of activeForChat) {
       if (this._watches.get(rec.id) !== rec || rec.status !== "watching") continue;
 
+      if (rec.target === "foreground" && !rec.tabId) {
+        const payloadSource = String(payload.source || "").trim().toLowerCase();
+        const candidateFgTabId =
+          (payloadSource === "foreground" ? cleanString(payload.tabId) : "") ||
+          cleanString(payload.activeForegroundTabId || payload.summary?.activeForegroundTabId);
+        if (candidateFgTabId) {
+          rec.tabId = candidateFgTabId;
+        }
+      }
+
       const slotNav = this._extractTelemetryNavState(rec, payload);
       if (!slotNav) continue;
 
@@ -1308,6 +1327,17 @@ export class BrowserWatcherManager {
     const payloadTabId = cleanString(payload.tabId);
 
     if (rec.target === "foreground") {
+      const activeFgId = cleanString(payload.activeForegroundTabId || payload.summary?.activeForegroundTabId);
+      if (rec.tabId) {
+        if (payloadSource === "foreground") {
+          const eventFgTabId = payloadTabId || activeFgId;
+          if (eventFgTabId && eventFgTabId !== rec.tabId) {
+            return null;
+          }
+        } else if (activeFgId && activeFgId !== rec.tabId) {
+          return null;
+        }
+      }
       const fg = payload.summary?.foregroundNavState;
       if (fg && typeof fg === "object") {
         return {
@@ -1442,10 +1472,18 @@ export class BrowserWatcherManager {
           timeoutMs: PROBE_TIMEOUT_MS,
           silent: true,
         };
-        if (rec.target === "background") {
+        if (rec.target === "background" || (rec.target === "foreground" && rec.tabId)) {
           cmdOpts.tabId = rec.tabId;
         }
         const rawRes = await this.browserBridge.dispatchCommand(rec.chatId, cmdOpts);
+        if (rec.target === "foreground" && !rec.tabId) {
+          const probedTabId =
+            cleanString(rawRes && typeof rawRes === "object" ? rawRes.tabId : "") ||
+            cleanString(this.browserBridge?.getSummary?.(rec.chatId)?.activeForegroundTabId);
+          if (probedTabId) {
+            rec.tabId = probedTabId;
+          }
+        }
         probe = unwrapProbeEvalResult(rawRes);
         if (!probe) probeFailed = true;
       }
@@ -1683,9 +1721,20 @@ export class BrowserWatcherManager {
 
     const activeBgTabId =
       cleanString(this.browserBridge?.getBackgroundTabs?.(cid)?.activeBackgroundTabId) || "";
+    const activeFgTabId =
+      cleanString(this.browserBridge?.getSummary?.(cid)?.activeForegroundTabId) || "";
 
     for (const rec of activeForChat) {
       if (act === "close_tab") {
+        if (normTarget === "foreground") {
+          if (rec.target !== "foreground") continue;
+          const targetTab = cleanTabId || activeFgTabId;
+          if (targetTab && rec.tabId === targetTab) {
+            this.cancelWatch(rec.id, { reason: cancelReason });
+            cancelledIds.push(rec.id);
+          }
+          continue;
+        }
         if (rec.target !== "background") continue;
         const targetTab = cleanTabId || activeBgTabId;
         if (targetTab && rec.tabId === targetTab) {
@@ -1699,8 +1748,11 @@ export class BrowserWatcherManager {
       if (rec.target !== effectiveTarget) continue;
 
       if (effectiveTarget === "foreground") {
-        this.cancelWatch(rec.id, { reason: cancelReason });
-        cancelledIds.push(rec.id);
+        const effectiveFgTabId = cleanTabId || activeFgTabId;
+        if (!rec.tabId || !effectiveFgTabId || rec.tabId === effectiveFgTabId) {
+          this.cancelWatch(rec.id, { reason: cancelReason });
+          cancelledIds.push(rec.id);
+        }
       } else {
         const effectiveTabId = cleanTabId || activeBgTabId || "bg-1";
         if (rec.tabId === effectiveTabId) {
@@ -1759,10 +1811,18 @@ export class BrowserWatcherManager {
           timeoutMs: MANUAL_RESUME_PROBE_TIMEOUT_MS,
           silent: true,
         };
-        if (rec.target === "background") {
+        if (rec.target === "background" || (rec.target === "foreground" && rec.tabId)) {
           cmdOpts.tabId = rec.tabId;
         }
         const rawRes = await this.browserBridge.dispatchCommand(rec.chatId, cmdOpts);
+        if (rec.target === "foreground" && !rec.tabId) {
+          const probedTabId =
+            cleanString(rawRes && typeof rawRes === "object" ? rawRes.tabId : "") ||
+            cleanString(this.browserBridge?.getSummary?.(rec.chatId)?.activeForegroundTabId);
+          if (probedTabId) {
+            rec.tabId = probedTabId;
+          }
+        }
         const probe = unwrapProbeEvalResult(rawRes);
         if (probe) {
           url = this._resolveUrl(probe.url, rec.chatId);

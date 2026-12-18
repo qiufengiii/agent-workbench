@@ -975,6 +975,9 @@
           bgTabs: new Map(), // bgTabId -> { tabId, url, title, loading, canGoBack, canGoForward, error, busy, busyCount, actionLabel, updatedAt }
           activeBgTabId: "",
           bgTabFollowPaused: false,
+          unreadBgTabIds: new Set(),
+          bgNotice: null, // { bgTabId, tabId, url, title, updatedAt }
+          dismissedBgNoticeKey: "",
           agentBusy: false,
           fgBusyCount: 0,
           agentActionLabel: "",
@@ -2065,6 +2068,9 @@
     } else if (shared.bgTabs && shared.bgTabs.size === 0) {
       shared.activeBgTabId = "";
       shared.bgTabFollowPaused = false;
+      if (shared.unreadBgTabIds instanceof Set) shared.unreadBgTabIds.clear();
+      shared.bgNotice = null;
+      shared.dismissedBgNoticeKey = "";
       shared.bgUrl = "";
       shared.bgTitle = "";
       shared.bgLoading = false;
@@ -2072,6 +2078,21 @@
       shared.bgCanGoForward = false;
       shared.bgError = "";
     }
+  }
+
+  function clearBgTabUnread(cs, bgTabId) {
+    const tid = String(bgTabId || "").trim();
+    if (!cs?.browserShared || !tid) return false;
+    const shared = cs.browserShared;
+    let changed = false;
+    if (shared.unreadBgTabIds instanceof Set && shared.unreadBgTabIds.delete(tid)) {
+      changed = true;
+    }
+    if (shared.bgNotice && shared.bgNotice.bgTabId === tid) {
+      shared.bgNotice = null;
+      changed = true;
+    }
+    return changed;
   }
 
   function upsertLocalBgTab(cs, bgTabId, patch = {}, { makeActive = false, touch = true } = {}) {
@@ -2149,6 +2170,7 @@
     if (!cs?.browserShared) return false;
     const shared = cs.browserShared;
     const existed = Boolean(shared.bgTabs?.delete(tid));
+    clearBgTabUnread(cs, tid);
     if (shared.activeBgTabId === tid) {
       let nextActive = null;
       for (const rec of shared.bgTabs.values()) {
@@ -2188,12 +2210,13 @@
     } else if (existed && getChatSlot(cid)) {
       renderTabBar(cid);
     }
+    refreshBackgroundNoticeUi(cid);
     return existed || Boolean(mapped);
   }
 
   function reconcileBackgroundWorkbenchTabs(
     chatId,
-    { activeCommand = false, prevActiveBgTabId = "", allowAutoFollowSwitch = false } = {},
+    { activeCommand = false, prevActiveBgTabId = "", allowAutoFollowSwitch = false, fromHydrate = false } = {},
   ) {
     const cid = String(chatId || "").trim();
     const cs = cid ? wb.chatStates.get(cid) : null;
@@ -2201,12 +2224,38 @@
     const shared = cs.browserShared;
     if (!(shared.bgTabs instanceof Map) || shared.bgTabs.size === 0) {
       applyBackgroundUpdateToBrowserTabs(cid, { activeCommand });
+      refreshBackgroundNoticeUi(cid);
       return;
+    }
+
+    if (!(shared.unreadBgTabIds instanceof Set)) {
+      shared.unreadBgTabIds = new Set();
+    }
+
+    const prevMappedUrlByBgId = new Map();
+    for (const t of cs.tabs || []) {
+      if (!t || t.kind !== "browser") continue;
+      const bt = cs.browserTabs?.get(t.id);
+      if (bt?.boundBgTabId) {
+        prevMappedUrlByBgId.set(bt.boundBgTabId, String(t.url || "").trim());
+      }
     }
 
     const curActiveTabBefore = cs.tabs.find((t) => t && t.id === cs.activeTabId) || null;
     const curActiveBtBefore =
       curActiveTabBefore?.kind === "browser" ? cs.browserTabs.get(curActiveTabBefore.id) || null : null;
+    const curPaneElBefore = curActiveTabBefore?.kind === "browser" ? getBrowserTabPaneEl(cid, curActiveTabBefore.id) : null;
+    const focusInsideCurPane = isNodeInsideElement(
+      curPaneElBefore,
+      typeof document !== "undefined" ? document.activeElement : null,
+    );
+    const userOnBlankBrowserTab = Boolean(
+      curActiveTabBefore?.kind === "browser" && isBlankBrowserTab(cs, curActiveTabBefore),
+    );
+    if (userOnBlankBrowserTab && !focusInsideCurPane && shared.bgTabFollowPaused) {
+      shared.bgTabFollowPaused = false;
+    }
+
     const prevBgId = String(prevActiveBgTabId || "").trim();
     const nextBgId = String(shared.activeBgTabId || "").trim();
     const userWasFollowingPrevBgTab = Boolean(
@@ -2221,11 +2270,14 @@
     );
 
     let tabsChanged = false;
+    const newlyMappedBgIds = [];
+    const urlChangedBgIds = [];
     for (const rec of shared.bgTabs.values()) {
       if (!rec || (!rec.url && !rec.busy && !rec.loading)) continue;
       let mapped = findMappedWorkbenchTabForBgTab(cs, rec.tabId);
       if (mapped) {
         const { tab, bt } = mapped;
+        const prevUrl = prevMappedUrlByBgId.get(rec.tabId) || "";
         const canSyncBgIntoTab = bt.autoSyncBg !== false && !bt.bgFollowDetached;
         if (canSyncBgIntoTab || isViewingBackground(bt.view)) {
           const nextTitle = normalizeStandardTabTitle(
@@ -2238,6 +2290,9 @@
           }
           if (rec.url && tab.url !== rec.url) {
             tab.url = rec.url;
+            if (!fromHydrate && (activeCommand || allowAutoFollowSwitch || !prevUrl)) {
+              urlChangedBgIds.push(rec.tabId);
+            }
           }
         }
         if (canSyncBgIntoTab && rec.url) {
@@ -2269,6 +2324,7 @@
             rec.title || (rec.url ? shortUrlTitle(rec.url) : "浏览器"),
           );
           if (reusableTab.title !== nextTitle) reusableTab.title = nextTitle;
+          if (rec.url && !fromHydrate) newlyMappedBgIds.push(rec.tabId);
           tabsChanged = true;
         } else {
           // Append a new mapped browser tab WITHOUT opening collapsed workbench or switching non-background tabs
@@ -2288,41 +2344,101 @@
             bgManualPause: false,
           });
           cs.tabs.push(newTab);
+          if (rec.url && !fromHydrate) newlyMappedBgIds.push(rec.tabId);
           tabsChanged = true;
         }
       }
     }
 
-    // Smoothly follow newly active background tab ONLY when ALL 5 strict conditions hold:
+    // Smoothly follow newly active background tab when ALL strict non-intrusion conditions hold:
     // (a) explicit allowAutoFollowSwitch (real bg tab activation/popup, never passive navState/telemetry),
     // (b) user has not paused tab auto-follow (!shared.bgTabFollowPaused),
-    // (c) activeBgTabId genuinely transitioned (prevBgId -> nextBgId, prevBgId !== nextBgId),
-    // (d) user was parked directly on prevBgId's mapped tab with live auto-sync active,
-    // (e) focus is not currently inside the active browser pane.
+    // (c) user was following prevBgId's mapped tab OR parked on a blank browser tab,
+    // (d) focus is not currently inside the active browser pane.
     let switchedActiveTab = false;
-    if (allowAutoFollowSwitch === true && !shared.bgTabFollowPaused && userWasFollowingPrevBgTab) {
+    const canFollowFromBlankTab = Boolean(
+      allowAutoFollowSwitch === true &&
+        !shared.bgTabFollowPaused &&
+        userOnBlankBrowserTab &&
+        !focusInsideCurPane &&
+        nextBgId &&
+        shared.bgTabs.get(nextBgId)?.url,
+    );
+    if (allowAutoFollowSwitch === true && !shared.bgTabFollowPaused && (userWasFollowingPrevBgTab || canFollowFromBlankTab)) {
       const targetMapped = findMappedWorkbenchTabForBgTab(cs, nextBgId);
-      if (targetMapped && cs.activeTabId !== targetMapped.tab.id) {
-        const curPaneEl = curActiveTabBefore ? getBrowserTabPaneEl(cid, curActiveTabBefore.id) : null;
-        const focusInsideCurPane = isNodeInsideElement(
-          curPaneEl,
-          typeof document !== "undefined" ? document.activeElement : null,
-        );
-        if (!focusInsideCurPane) {
-          onLeavingActiveTab(cid, cs, cs.activeTabId, targetMapped.tab.id);
-          cs.activeTabId = targetMapped.tab.id;
-          cs.activeBrowserTabId = targetMapped.tab.id;
-          switchedActiveTab = true;
+      if (targetMapped && cs.activeTabId !== targetMapped.tab.id && !focusInsideCurPane) {
+        onLeavingActiveTab(cid, cs, cs.activeTabId, targetMapped.tab.id);
+        cs.activeTabId = targetMapped.tab.id;
+        cs.activeBrowserTabId = targetMapped.tab.id;
+        switchedActiveTab = true;
+      }
+    }
+
+    const wbVisible = isVisibleWorkbenchForChat(cid);
+    let scrollTabId = "";
+    if (switchedActiveTab && nextBgId) {
+      clearBgTabUnread(cs, nextBgId);
+    }
+
+    if (!fromHydrate) {
+      const noteworthyBgIds = new Set([...newlyMappedBgIds, ...urlChangedBgIds]);
+      if (allowAutoFollowSwitch === true && nextBgId && prevBgId !== nextBgId && shared.bgTabs.get(nextBgId)?.url) {
+        noteworthyBgIds.add(nextBgId);
+      }
+
+      let latestNoticeBgId = "";
+      for (const bgId of noteworthyBgIds) {
+        const mapped = findMappedWorkbenchTabForBgTab(cs, bgId);
+        if (!mapped) continue;
+        const isViewingThis =
+          wbVisible &&
+          cs.activeTabId === mapped.tab.id &&
+          isViewingBackground(mapped.bt.view) &&
+          !mapped.bt.serversDrawerOpen;
+        if (isViewingThis) {
+          clearBgTabUnread(cs, bgId);
+        } else if (wbVisible) {
+          shared.unreadBgTabIds.add(bgId);
+          tabsChanged = true;
+          latestNoticeBgId = bgId;
+          scrollTabId = mapped.tab.id;
+        }
+      }
+
+      if (latestNoticeBgId) {
+        const noticeBgId = noteworthyBgIds.has(nextBgId) && shared.unreadBgTabIds.has(nextBgId) ? nextBgId : latestNoticeBgId;
+        const rec = shared.bgTabs.get(noticeBgId);
+        const mapped = findMappedWorkbenchTabForBgTab(cs, noticeBgId);
+        const noticeUrl = rec?.url || mapped?.tab?.url || "";
+        const noticeKey = `${noticeBgId}|${noticeUrl}`;
+        if (rec && mapped && shared.dismissedBgNoticeKey !== noticeKey) {
+          shared.bgNotice = {
+            bgTabId: noticeBgId,
+            tabId: mapped.tab.id,
+            url: noticeUrl,
+            title: rec.title || "",
+            updatedAt: Date.now(),
+          };
+          shared.dismissedBgNoticeKey = "";
+          if (!scrollTabId) scrollTabId = mapped.tab.id;
+        }
+      } else if (shared.bgNotice && shared.bgTabs.has(shared.bgNotice.bgTabId)) {
+        // Keep an already-visible notice title/url fresh when end event arrives with real page title
+        const curNoticeRec = shared.bgTabs.get(shared.bgNotice.bgTabId);
+        if (curNoticeRec) {
+          if (curNoticeRec.url) shared.bgNotice.url = curNoticeRec.url;
+          if (curNoticeRec.title) shared.bgNotice.title = curNoticeRec.title;
         }
       }
     }
 
-    if (switchedActiveTab && isVisibleWorkbenchForChat(cid)) {
+    if (switchedActiveTab && wbVisible) {
       renderWorkbenchShell({ forceBody: false });
       syncLiveBackgroundViewIfVisible(cid, cs.activeTabId);
+      refreshBackgroundNoticeUi(cid);
     } else {
       if ((tabsChanged || activeCommand) && getChatSlot(cid)) {
-        renderTabBar(cid);
+        renderTabBar(cid, { scrollTabId: wbVisible ? scrollTabId : "" });
       }
       for (const bt of cs.browserTabs.values()) {
         if (!bt) continue;
@@ -2339,6 +2455,7 @@
           updateBackgroundStatusIndicatorInPlace(cid, bt.tabId);
         }
       }
+      refreshBackgroundNoticeUi(cid);
     }
   }
 
@@ -2352,6 +2469,7 @@
       activeCommand = false,
       prevActiveBgTabId = null,
       allowAutoFollowSwitch = false,
+      fromHydrate = false,
     } = {},
   ) {
     const cid = String(chatId || "").trim();
@@ -2406,6 +2524,7 @@
       activeCommand,
       prevActiveBgTabId: resolvedPrevActiveBgTabId,
       allowAutoFollowSwitch: Boolean(allowAutoFollowSwitch),
+      fromHydrate: Boolean(fromHydrate),
     });
   }
 
@@ -2918,6 +3037,7 @@
             evictedTabIds: evictedTabIds.length > 0 ? evictedTabIds : null,
             activeCommand: false,
             allowAutoFollowSwitch: false,
+            fromHydrate: true,
           });
         } else if (serverTabs && serverTabs.length === 0) {
           const existingCs = wb.chatStates.get(cid);
@@ -2935,6 +3055,7 @@
                 evictedTabIds: staleIds,
                 activeCommand: false,
                 allowAutoFollowSwitch: false,
+                fromHydrate: true,
               });
             }
           } else if (res.backgroundNavState?.url) {
@@ -3871,6 +3992,7 @@
       wb.nativeCurrentUrlByChat.delete(nativeUrlKey(chatId, tabId));
       if (closingBgTabId && !fromServer) {
         const shared = cs.browserShared;
+        clearBgTabUnread(cs, closingBgTabId);
         if (shared?.bgTabs instanceof Map) {
           shared.bgTabs.delete(closingBgTabId);
           if (shared.activeBgTabId === closingBgTabId) {
@@ -3882,6 +4004,7 @@
           }
           syncSharedBgMirror(cs);
         }
+        refreshBackgroundNoticeUi(chatId);
         if (isNativeBrowser()) {
           postNative({ action: "closeBackgroundTab", chatId, tabId, bgTabId: closingBgTabId }, chatId);
         } else {
@@ -4511,28 +4634,35 @@
     }
     const shared = cs.browserShared;
     if (shared) {
+      const targetBt = targetTab.kind === "browser" ? cs.browserTabs?.get(cleanId) || null : null;
+      if (targetBt?.boundBgTabId) {
+        clearBgTabUnread(cs, targetBt.boundBgTabId);
+      }
       const activeBgId = String(shared.activeBgTabId || "").trim();
       const hasBgContext = Boolean(
         activeBgId || (shared.bgTabs instanceof Map && shared.bgTabs.size > 0) || shared.bgBusy,
       );
       if (hasBgContext) {
-        const targetBt = targetTab.kind === "browser" ? cs.browserTabs?.get(cleanId) || null : null;
         const targetIsActiveBg = Boolean(
           activeBgId &&
             targetBt &&
             targetBt.boundBgTabId === activeBgId &&
             isViewingBackground(targetBt.view),
         );
-        if (!targetIsActiveBg) {
+        const targetIsBlankBrowser = Boolean(targetTab.kind === "browser" && isBlankBrowserTab(cs, targetTab));
+        if (targetIsActiveBg || targetIsBlankBrowser) {
+          shared.bgTabFollowPaused = false;
+        } else {
           shared.bgTabFollowPaused = true;
         }
       }
     }
     renderWorkbenchShell({ forceBody: false });
+    refreshBackgroundNoticeUi(cid);
     triggerTabDataLoad(cid, targetTab);
   }
 
-  function renderTabBar(chatId) {
+  function renderTabBar(chatId, { scrollTabId = "" } = {}) {
     const slot = ensureChatSlot(chatId);
     if (!slot) return;
     const cs = getOrCreateChatState(chatId);
@@ -4568,13 +4698,17 @@
       const boundBgId = String(bt?.boundBgTabId || "").trim();
       const bgRec = boundBgId ? cs.browserShared?.bgTabs?.get(boundBgId) || null : null;
       const isBgBusy = Boolean(bgRec?.busy);
+      const isBgUnread = Boolean(boundBgId && !active && cs.browserShared?.unreadBgTabIds?.has(boundBgId));
 
       el.classList?.toggle?.("active", active);
+      el.classList?.toggle?.("has-bg-unread", isBgUnread);
       el.setAttribute?.("aria-selected", String(active));
       el.setAttribute?.("title", t.path || t.url || displayTitle);
       el.setAttribute?.("data-wb-tab-kind", t.kind);
       if (boundBgId) el.setAttribute?.("data-wb-bg-tab", boundBgId);
       else el.removeAttribute?.("data-wb-bg-tab");
+      if (isBgUnread) el.setAttribute?.("data-wb-bg-unread", "true");
+      else el.removeAttribute?.("data-wb-bg-unread");
 
       const titleEl = el.querySelector?.(".wb-tab-title");
       if (titleEl && titleEl.textContent !== displayTitle) {
@@ -4587,8 +4721,9 @@
           const dot = document.createElement("span");
           dot.classList?.add?.("wb-tab-bg-dot");
           dot.setAttribute?.("aria-hidden", "true");
-          if (titleEl && typeof el.insertBefore === "function") {
-            el.insertBefore(dot, titleEl);
+          const unreadDotRef = el.querySelector?.(".wb-tab-unread-dot") || titleEl;
+          if (unreadDotRef && typeof el.insertBefore === "function") {
+            el.insertBefore(dot, unreadDotRef);
           } else if (typeof el.appendChild === "function") {
             el.appendChild(dot);
           }
@@ -4597,6 +4732,26 @@
         if (typeof existingDot.remove === "function") existingDot.remove();
         else if (existingDot.parentNode && typeof existingDot.parentNode.removeChild === "function") {
           existingDot.parentNode.removeChild(existingDot);
+        }
+      }
+
+      const existingUnreadDot = el.querySelector?.(".wb-tab-unread-dot");
+      if (isBgUnread && !existingUnreadDot) {
+        if (typeof document?.createElement === "function") {
+          const uDot = document.createElement("span");
+          uDot.classList?.add?.("wb-tab-unread-dot");
+          uDot.setAttribute?.("data-wb-tab-unread-dot", "");
+          uDot.setAttribute?.("aria-hidden", "true");
+          if (titleEl && typeof el.insertBefore === "function") {
+            el.insertBefore(uDot, titleEl);
+          } else if (typeof el.appendChild === "function") {
+            el.appendChild(uDot);
+          }
+        }
+      } else if (!isBgUnread && existingUnreadDot) {
+        if (typeof existingUnreadDot.remove === "function") existingUnreadDot.remove();
+        else if (existingUnreadDot.parentNode && typeof existingUnreadDot.parentNode.removeChild === "function") {
+          existingUnreadDot.parentNode.removeChild(existingUnreadDot);
         }
       }
     };
@@ -4608,12 +4763,15 @@
       const bt = t.kind === "browser" ? cs.browserTabs?.get(t.id) || null : null;
       const boundBgId = String(bt?.boundBgTabId || "").trim();
       const bgRec = boundBgId ? cs.browserShared?.bgTabs?.get(boundBgId) || null : null;
+      const isBgUnread = Boolean(boundBgId && !active && cs.browserShared?.unreadBgTabIds?.has(boundBgId));
 
       el.classList?.add?.("wb-tab");
       if (active) el.classList?.add?.("active");
+      if (isBgUnread) el.classList?.add?.("has-bg-unread");
       el.setAttribute("data-wb-tab", t.id);
       el.setAttribute("data-wb-tab-kind", t.kind);
       if (boundBgId) el.setAttribute("data-wb-bg-tab", boundBgId);
+      if (isBgUnread) el.setAttribute("data-wb-bg-unread", "true");
       el.setAttribute("role", "tab");
       el.setAttribute("aria-selected", String(active));
       el.setAttribute("title", t.path || t.url || displayTitle);
@@ -4628,6 +4786,14 @@
         dot.classList?.add?.("wb-tab-bg-dot");
         dot.setAttribute("aria-hidden", "true");
         el.appendChild(dot);
+      }
+
+      if (isBgUnread) {
+        const uDot = document.createElement("span");
+        uDot.classList?.add?.("wb-tab-unread-dot");
+        uDot.setAttribute("data-wb-tab-unread-dot", "");
+        uDot.setAttribute("aria-hidden", "true");
+        el.appendChild(uDot);
       }
 
       const titleSpan = document.createElement("span");
@@ -4654,9 +4820,12 @@
           const active = t.id === cs.activeTabId;
           const displayTitle = normalizeStandardTabTitle(t.kind, t.title);
           const bt = t.kind === "browser" ? cs.browserTabs?.get(t.id) || null : null;
-          const bgRec = bt?.boundBgTabId ? cs.browserShared?.bgTabs?.get(bt.boundBgTabId) || null : null;
+          const boundBgId = String(bt?.boundBgTabId || "").trim();
+          const bgRec = boundBgId ? cs.browserShared?.bgTabs?.get(boundBgId) || null : null;
+          const isBgUnread = Boolean(boundBgId && !active && cs.browserShared?.unreadBgTabIds?.has(boundBgId));
           const bgBusyDot = bgRec?.busy ? '<span class="wb-tab-bg-dot" aria-hidden="true"></span>' : "";
-          return `<div class="wb-tab ${active ? "active" : ""}" data-wb-tab="${esc(t.id)}" data-wb-tab-kind="${esc(t.kind)}"${bt?.boundBgTabId ? ` data-wb-bg-tab="${esc(bt.boundBgTabId)}"` : ""} role="tab" aria-selected="${active}" title="${esc(t.path || t.url || displayTitle)}"><span class="wb-tab-icon">${tabIconSvg(t.kind)}</span>${bgBusyDot}<span class="wb-tab-title">${esc(displayTitle)}</span><button type="button" class="wb-tab-close" data-wb-close-tab="${esc(t.id)}" title="关闭标签" aria-label="关闭标签">${WB_SVG.close}</button></div>`;
+          const bgUnreadDot = isBgUnread ? '<span class="wb-tab-unread-dot" data-wb-tab-unread-dot aria-hidden="true"></span>' : "";
+          return `<div class="wb-tab ${active ? "active" : ""}${isBgUnread ? " has-bg-unread" : ""}" data-wb-tab="${esc(t.id)}" data-wb-tab-kind="${esc(t.kind)}"${boundBgId ? ` data-wb-bg-tab="${esc(boundBgId)}"` : ""}${isBgUnread ? ' data-wb-bg-unread="true"' : ""} role="tab" aria-selected="${active}" title="${esc(t.path || t.url || displayTitle)}"><span class="wb-tab-icon">${tabIconSvg(t.kind)}</span>${bgBusyDot}${bgUnreadDot}<span class="wb-tab-title">${esc(displayTitle)}</span><button type="button" class="wb-tab-close" data-wb-close-tab="${esc(t.id)}" title="关闭标签" aria-label="关闭标签">${WB_SVG.close}</button></div>`;
         })
         .join("");
       const renderedEls = [...(tabsEl.querySelectorAll?.("[data-wb-tab]") || [])];
@@ -4770,10 +4939,27 @@
     }
 
     slot.lastRenderedActiveTabId = cs.activeTabId || "";
-    if (cs.activeTabId && cs.activeTabId !== prevActiveRenderedId) {
-      requestAnimationFrame(() => {
-        tabsEl.querySelector(".wb-tab.active")?.scrollIntoView?.({ inline: "nearest", block: "nearest" });
-      });
+    const scrollTargetId =
+      cs.activeTabId && cs.activeTabId !== prevActiveRenderedId
+        ? cs.activeTabId
+        : scrollTabId && isVisibleWorkbenchForChat(chatId)
+          ? String(scrollTabId)
+          : "";
+    if (scrollTargetId) {
+      const runScroll = () => {
+        const escapedId =
+          typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(scrollTargetId) : scrollTargetId;
+        const targetEl =
+          scrollTargetId === cs.activeTabId
+            ? tabsEl.querySelector(".wb-tab.active")
+            : tabsEl.querySelector(`[data-wb-tab="${escapedId}"]`);
+        targetEl?.scrollIntoView?.({ inline: "nearest", block: "nearest" });
+      };
+      if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(runScroll);
+      } else {
+        runScroll();
+      }
     }
   }
 
@@ -4805,10 +4991,14 @@
       }
     }
     slot.lastBrowserViewportMode = paneEntry.viewportMode || wantMode;
+    if (bt.boundBgTabId && viewingBg && clearBgTabUnread(cs, bt.boundBgTabId)) {
+      renderTabBar(chat.id);
+    }
     updateBrowserToolbarInPlace(cs, chat.id, { tabId: tab.id, syncBounds: false });
     updateDevtoolsInPlace(chat.id, tab.id);
     updateBackgroundStatusIndicatorInPlace(chat.id, tab.id);
     updateAgentBusyIndicatorInPlace(chat.id, tab.id);
+    refreshBackgroundNoticeUi(chat.id, tab.id);
     if (!viewingBg) {
       restoreForegroundIframeScrollForPane(slot, tab.id);
     }
@@ -8728,6 +8918,8 @@
     if (!cs || !bgUrl) return false;
     shared.bgTabFollowPaused = false;
     shared.bgUrl = bgUrl;
+    if (activeBgId) clearBgTabUnread(cs, activeBgId);
+    shared.bgNotice = null;
 
     // Multi-background mode: jump cleanly to the active background tab's mapped workbench tab so auto-follow resumes
     const activeMapped = activeBgId ? findMappedWorkbenchTabForBgTab(cs, activeBgId) : null;
@@ -8770,6 +8962,7 @@
         }
       }
       refreshBrowserWatchUi(cid, mappedTab.id);
+      refreshBackgroundNoticeUi(cid);
       return true;
     }
 
@@ -9415,6 +9608,7 @@
         </div>
 
         <div class="wb-watch-slot hidden" data-wb-browser-watch-slot></div>
+        <div class="wb-bg-notice-slot hidden" data-wb-bg-notice-slot></div>
 
         <div class="wb-browser-helper-bar ${b.inspectMode ? "is-inspect" : displayedError ? "is-error" : ""} ${helperText ? "" : "hidden"}" data-wb-browser-helper data-default-msg="${esc(defaultHelperText)}">
           <span class="truncate" data-wb-helper-msg>${esc(helperText)}</span>
@@ -9960,6 +10154,7 @@
       watchUi.setWatches?.(chat.id, chat.activeBrowserWatches);
     }
     refreshBrowserWatchUi(chat.id, tab.id);
+    refreshBackgroundNoticeUi(chat.id, tab.id);
 
     // Attach per-pane ResizeObserver to viewport for native WKWebView and Web live bg iframe bounds tracking
     const viewport = bodyEl.querySelector("[data-wb-browser-viewport]");
@@ -11374,9 +11569,12 @@
     const cs = getOrCreateChatState(chatId);
     const shared = cs.browserShared;
     const explicitTabId = String(payload.tabId || params.tabId || "").trim();
+    const wantsNewTab = Boolean(payload.newTab === true || params.newTab === true || action === "new_tab");
+    let resolvedFgTabId = explicitTabId;
     const resolveFgTargetBt = () => {
-      if (explicitTabId && cs.browserTabs.has(explicitTabId)) {
-        return cs.browserTabs.get(explicitTabId);
+      const lookupId = resolvedFgTabId || explicitTabId;
+      if (lookupId && cs.browserTabs.has(lookupId)) {
+        return cs.browserTabs.get(lookupId);
       }
       return getActiveOrPendingBrowserTabState(cs);
     };
@@ -11444,17 +11642,75 @@
         }
       } else if (!isSilent && !isBackground && isViewingChat) {
         // Explicit foreground mode only: switch away from background mirror and bring target Browser tab into view
-        const explicitTab =
-          (explicitTabId && cs.tabs.find((t) => t && t.id === explicitTabId && t.kind === "browser")) ||
-          getActiveBrowserTab(cs);
+        const canCreateMissingFgTab = Boolean(
+          action === "navigate" || action === "new_tab" || wantsNewTab || payload.bringToFront === true,
+        );
+        const unboundFgTabs = getBrowserTabs(cs).filter((t) => !cs.browserTabs?.get(t.id)?.boundBgTabId);
+        let explicitTab = null;
+
+        if (explicitTabId) {
+          const byId = cs.tabs.find((t) => t && t.id === explicitTabId && t.kind === "browser") || null;
+          if (byId) {
+            if (!cs.browserTabs?.get(byId.id)?.boundBgTabId) {
+              explicitTab = byId;
+            } else if (canCreateMissingFgTab) {
+              explicitTab = createForegroundBrowserTab(cs, {
+                url: "",
+                title: String(params.title || "").trim(),
+                replaceLoneLauncher: false,
+              }).tab;
+            } else {
+              explicitTab = byId;
+            }
+          } else if (canCreateMissingFgTab && !cs.tabs.some((t) => t && t.id === explicitTabId)) {
+            explicitTab = createForegroundBrowserTab(cs, {
+              tabId: explicitTabId,
+              url: "",
+              title: String(params.title || "").trim(),
+              replaceLoneLauncher: true,
+            }).tab;
+          } else {
+            const activeBrowser = getActiveBrowserTab(cs);
+            explicitTab =
+              (activeBrowser && !cs.browserTabs?.get(activeBrowser.id)?.boundBgTabId ? activeBrowser : null) ||
+              unboundFgTabs[unboundFgTabs.length - 1] ||
+              activeBrowser ||
+              null;
+          }
+        } else if (wantsNewTab) {
+          explicitTab = createForegroundBrowserTab(cs, {
+            tabId: "",
+            url: "",
+            title: String(params.title || "").trim(),
+            replaceLoneLauncher: true,
+          }).tab;
+        } else {
+          const activeBrowser = getActiveBrowserTab(cs);
+          if (activeBrowser && !cs.browserTabs?.get(activeBrowser.id)?.boundBgTabId) {
+            explicitTab = activeBrowser;
+          } else if (unboundFgTabs.length > 0) {
+            explicitTab = unboundFgTabs[unboundFgTabs.length - 1];
+          } else if (canCreateMissingFgTab && activeBrowser && cs.browserTabs?.get(activeBrowser.id)?.boundBgTabId) {
+            explicitTab = createForegroundBrowserTab(cs, {
+              tabId: "",
+              url: "",
+              title: String(params.title || "").trim(),
+              replaceLoneLauncher: false,
+            }).tab;
+          } else {
+            explicitTab = activeBrowser || null;
+          }
+        }
+
         fgTargetBt = explicitTab ? ensureBrowserTabState(cs, explicitTab.id) : getActiveOrPendingBrowserTabState(cs);
+        if (fgTargetBt?.tabId) resolvedFgTabId = fgTargetBt.tabId;
         const wasViewingBg = isViewingBackground(fgTargetBt.view);
         setBrowserViewingBackground(chatId, false, fgTargetBt.tabId);
         const activeTab = cs.tabs.find((t) => t.id === cs.activeTabId);
         const needOpen =
           !isChatWorkbenchOpen(chatId) ||
           activeTab?.kind !== "browser" ||
-          (explicitTab && activeTab.id !== explicitTab.id) ||
+          (explicitTab && (activeTab.id !== explicitTab.id || !getBrowserTabPaneEntry(chatId, explicitTab.id))) ||
           fgTargetBt.serversDrawerOpen;
         if (needOpen) {
           fgTargetBt.serversDrawerOpen = false;
@@ -11472,6 +11728,7 @@
             });
           }
           fgTargetBt = resolveFgTargetBt();
+          if (fgTargetBt?.tabId) resolvedFgTabId = fgTargetBt.tabId;
           await sleepMs(110);
           if (!isFgTabAlive(fgTargetBt?.tabId || "")) {
             throw new Error("目标浏览器标签页已关闭");
@@ -11877,18 +12134,30 @@
           if (!isSilent && !isViewingChat) {
             throw new Error("Web 前景浏览器模式下请先切换到目标协作对话，或使用默认后台模式");
           }
-          const fgTabId = fgTargetBt?.tabId || getActiveBrowserTab(cs)?.id || "";
+          const fgTabId = fgTargetBt?.tabId || resolvedFgTabId || getActiveBrowserTab(cs)?.id || "";
+          if (fgTabId) resolvedFgTabId = fgTabId;
           if (!isSilent) {
             setBrowserViewingBackground(chatId, false, fgTabId);
           }
-          if (action === "navigate") {
+          if (action === "new_tab" && !params.url) {
+            if (isFgTabAlive(fgTabId)) {
+              const liveBt = fgTabId ? cs.browserTabs.get(fgTabId) : fgTargetBt;
+              if (liveBt) {
+                liveBt.error = "";
+                liveBt.serversDrawerOpen = false;
+              }
+              syncWebBgIframeBounds(chatId);
+              renderWorkbenchShell({ forceBody: false });
+            }
+            result = { url: "", title: "", loading: false, ...(fgTabId ? { tabId: fgTabId } : {}) };
+          } else if (action === "navigate" || (action === "new_tab" && params.url)) {
             const safeUrl = normalizeNavUrl(params.url);
             if (!safeUrl) throw new Error(`无效或不支持的 URL: ${params.url || ""}`);
             if (!cs.resourcesLoaded && !getChatPreviewServers(getChatById(chatId), cs).length) {
               await loadResourcesAndServers(chatId);
             }
             if (!isFgTabAlive(fgTabId)) {
-              result = { url: safeUrl, title: "", loading: false };
+              result = { url: safeUrl, title: "", loading: false, ...(fgTabId ? { tabId: fgTabId } : {}) };
             } else {
               const liveBt = fgTabId ? cs.browserTabs.get(fgTabId) : fgTargetBt;
               liveBt.url = safeUrl;
@@ -11921,7 +12190,7 @@
                   { source: "foreground", tabId: fgTabId },
                 );
               }
-              result = { url: finalUrl, title, loading: false };
+              result = { url: finalUrl, title, loading: false, ...(fgTabId ? { tabId: fgTabId } : {}) };
             }
           } else if (action === "reload" || action === "back" || action === "forward") {
             const iframe = queryBrowserPane(chatId, fgTabId, "[data-wb-browser-iframe]");
@@ -11949,7 +12218,7 @@
               if (targetTabObj && curUrl) targetTabObj.url = curUrl;
               updateBrowserToolbarInPlace(cs, chatId, { tabId: fgTabId, syncBounds: false });
             }
-            result = { url: curUrl, title: curTitle };
+            result = { url: curUrl, title: curTitle, ...(fgTabId ? { tabId: fgTabId } : {}) };
           } else {
             const iframe = queryBrowserPane(chatId, fgTabId, "[data-wb-browser-iframe]");
             if (!iframe?.contentWindow) throw new Error("当前浏览器未打开页面");
@@ -11983,6 +12252,9 @@
                 updateBrowserToolbarInPlace(cs, chatId, { tabId: fgTabId, syncBounds: false });
               }
             }
+            if (fgTabId && result && typeof result === "object" && !result.tabId) {
+              result = { ...result, tabId: fgTabId };
+            }
           }
         }
       }
@@ -12011,6 +12283,7 @@
         }
       }
       try {
+        const reportedTabId = isBackground ? explicitTabId : resolvedFgTabId || fgTargetBt?.tabId || explicitTabId;
         await B.api(`/api/chats/${encodeURIComponent(chatId)}/browser/command-result`, {
           method: "POST",
           body: JSON.stringify({
@@ -12019,7 +12292,7 @@
             result,
             error,
             target,
-            ...(explicitTabId ? { tabId: explicitTabId } : {}),
+            ...(reportedTabId ? { tabId: reportedTabId } : {}),
           }),
         });
       } catch {}
@@ -12197,6 +12470,152 @@
     return cleared;
   }
 
+  function parseComparableUrlParts(rawUrl) {
+    const href = normalizeNavUrl(rawUrl);
+    if (!href) return null;
+    try {
+      const u = new URL(href);
+      const cleanPath = (u.pathname || "/").replace(/\/+$/, "") || "/";
+      return {
+        href,
+        originPath: `${u.origin}${cleanPath}`,
+        hostname: u.hostname.toLowerCase(),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  function findBestForegroundBrowserTabForUrl(cs, rawUrl) {
+    if (!cs) return null;
+    const target = parseComparableUrlParts(rawUrl);
+    if (!target) return null;
+    const browserTabs = getBrowserTabs(cs);
+    if (!browserTabs.length) return null;
+
+    let bestTab = null;
+    let bestScore = -1;
+    let bestOrder = -1;
+
+    for (let i = 0; i < browserTabs.length; i++) {
+      const t = browserTabs[i];
+      const bt = cs.browserTabs?.get(t.id) || null;
+      const isBgMapped = Boolean(bt?.boundBgTabId);
+      const fgRawUrl = bt?.url || (!isBgMapped ? t.url : "");
+      const fgParts = parseComparableUrlParts(fgRawUrl);
+      if (!fgParts) continue;
+
+      let tier = 0;
+      if (fgParts.href === target.href) {
+        tier = isBgMapped ? 3 : 4;
+      } else if (!isBgMapped && fgParts.originPath === target.originPath) {
+        tier = 2;
+      } else if (!isBgMapped && fgParts.hostname === target.hostname) {
+        tier = 1;
+      }
+      if (tier <= 0) continue;
+
+      const bonus = t.id === cs.activeTabId ? 2 : t.id === cs.activeBrowserTabId ? 1 : 0;
+      const score = tier * 10 + bonus;
+      if (score > bestScore || (score === bestScore && i > bestOrder)) {
+        bestScore = score;
+        bestOrder = i;
+        bestTab = t;
+      }
+    }
+    return bestTab;
+  }
+
+  function createForegroundBrowserTab(cs, { tabId = "", url = "", title = "", replaceLoneLauncher = false } = {}) {
+    const cleanId = String(tabId || "").trim();
+    const canUseExplicitId = Boolean(cleanId && !cs.tabs.some((t) => t && t.id === cleanId));
+    const nextId = canUseExplicitId ? cleanId : `tab-${wb.tabSeq++}`;
+    const normUrl = url ? normalizeNavUrl(url) || url : "";
+    const cleanTitle = String(title || "").trim();
+    const newTab = {
+      id: nextId,
+      kind: "browser",
+      title: normalizeStandardTabTitle("browser", cleanTitle || (normUrl ? shortUrlTitle(normUrl) : "浏览器")),
+      path: "",
+      resourceId: "",
+      url: normUrl || "",
+    };
+    const bt = ensureBrowserTabState(cs, newTab.id, {
+      url: normUrl || "",
+      title: cleanTitle || "",
+      boundBgTabId: "",
+      autoSyncBg: false,
+      viewingBackground: false,
+      bgFollowDetached: false,
+      bgManualPause: false,
+      serversDrawerOpen: false,
+    });
+    if (replaceLoneLauncher && cs.tabs.length === 1 && cs.tabs[0]?.kind === "launcher") {
+      cs.tabs.splice(0, 1, newTab);
+    } else {
+      cs.tabs.push(newTab);
+    }
+    return { tab: newTab, bt };
+  }
+
+  function rekeyCreatedForegroundTab(chatId, cs, oldTabId, newTabId) {
+    const oldId = String(oldTabId || "").trim();
+    const nextId = String(newTabId || "").trim();
+    if (!cs || !oldId || !nextId || oldId === nextId) return null;
+    if (cs.tabs.some((t) => t && t.id === nextId)) return null;
+    const tab = cs.tabs.find((t) => t && t.id === oldId && t.kind === "browser");
+    const bt = cs.browserTabs?.get(oldId) || null;
+    if (!tab || !bt) return null;
+
+    tab.id = nextId;
+    bt.tabId = nextId;
+    cs.browserTabs.delete(oldId);
+    cs.browserTabs.set(nextId, bt);
+
+    const oldNavKey = nativeUrlKey(chatId, oldId);
+    if (wb.nativeCurrentUrlByChat.has(oldNavKey)) {
+      const prevUrl = wb.nativeCurrentUrlByChat.get(oldNavKey);
+      wb.nativeCurrentUrlByChat.delete(oldNavKey);
+      wb.nativeCurrentUrlByChat.set(nativeUrlKey(chatId, nextId), prevUrl);
+    }
+    if (cs.activeTabId === oldId) cs.activeTabId = nextId;
+    if (cs.activeBrowserTabId === oldId) cs.activeBrowserTabId = nextId;
+
+    const slot = getChatSlot(chatId);
+    if (slot) {
+      destroyBrowserTabPane(slot, oldId);
+    }
+    if (isNativeBrowser()) {
+      postNative({ action: "closeBrowserTab", tabId: oldId }, chatId);
+    }
+    return { tab, bt };
+  }
+
+  function discardCreatedForegroundPlaceholderTab(chatId, cs, placeholderTabId) {
+    const tid = String(placeholderTabId || "").trim();
+    if (!cs || !tid) return false;
+    const idx = cs.tabs.findIndex((t) => t && t.id === tid && t.kind === "browser");
+    if (idx < 0) return false;
+    cs.tabs.splice(idx, 1);
+    cs.browserTabs?.delete(tid);
+    wb.nativeCurrentUrlByChat.delete(nativeUrlKey(chatId, tid));
+    const slot = getChatSlot(chatId);
+    if (slot) {
+      destroyBrowserTabPane(slot, tid);
+    }
+    if (isNativeBrowser()) {
+      postNative({ action: "closeBrowserTab", tabId: tid }, chatId);
+    }
+    if (cs.activeTabId === tid) {
+      cs.activeTabId = cs.tabs[0]?.id || "";
+    }
+    if (cs.activeBrowserTabId === tid) {
+      const rem = getBrowserTabs(cs);
+      cs.activeBrowserTabId = rem.length ? rem[rem.length - 1].id : "";
+    }
+    return true;
+  }
+
   function onNativeBrowserActivityEvent(payload) {
     if (!payload || typeof payload !== "object") return;
     if (payload.silent) return;
@@ -12214,7 +12633,7 @@
       if (phase === "start") {
         cs = getOrCreateChatState(chatId);
       } else {
-        if (payload.ok === false || !payloadUrl || (B && !getChatById(chatId))) {
+        if (payload.ok === false || (!payloadUrl && payload.bringToFront !== true) || (B && !getChatById(chatId))) {
           if (cmdId) releaseTrackedNativeCmd(cmdId, { rollbackOptimistic: false, refreshUi: false });
           return;
         }
@@ -12362,35 +12781,323 @@
       return;
     }
 
-    // Foreground native activity: update toolbar & agentBusy without expanding workbench, switching tabs, or stealing focus
+    // Foreground native activity: handle explicit bringToFront (e.g. browser_open(foreground:true))
+    // and non-silent foreground navigate sync without corrupting bound background tabs or unrelated slots.
+    const activeForegroundTabId = String(payload.activeForegroundTabId || "").trim();
+    const bringToFront = payload.bringToFront === true || tracked?.bringToFront === true;
+    const wantsNewTab = payload.newTab === true || tracked?.newTab === true;
+    const wantsReuseTab = payload.reuseTab === true || payload.sameTab === true || tracked?.reuseTab === true;
+    const normalizedPayloadUrl = payloadUrl ? normalizeNavUrl(payloadUrl) || payloadUrl : "";
+    const payloadTitle = typeof payload.title === "string" ? payload.title.trim() : "";
+    const isCurrentMainChat = Boolean(B?.state?.activeView?.kind === "chat" && B.state.activeView.id === chatId);
+    const isNavAction = action === "navigate" || action === "new_tab";
+
+    let released = null;
+    if (phase === "end") {
+      if (cmdId) {
+        released = releaseTrackedNativeCmd(cmdId, { rollbackOptimistic: false, refreshUi: false });
+        if (released?.target === "background") {
+          updateBackgroundStatusIndicatorInPlace(chatId);
+        }
+      } else if ((shared.fgBusyCount || 0) > 0) {
+        shared.fgBusyCount = Math.max(0, (shared.fgBusyCount || 1) - 1);
+        shared.agentBusy = shared.fgBusyCount > 0;
+        if (!shared.agentBusy) shared.agentActionLabel = "";
+      }
+
+      // If start created a speculative foreground tab before Swift reported the real slot ID, reconcile cleanly
+      if (released?.createdOnStart && released.startTabId && explicitTabId && explicitTabId !== released.startTabId) {
+        const existingTarget = cs.tabs.find((t) => t && t.id === explicitTabId && t.kind === "browser") || null;
+        if (!existingTarget && !cs.tabs.some((t) => t && t.id === explicitTabId)) {
+          rekeyCreatedForegroundTab(chatId, cs, released.startTabId, explicitTabId);
+          released.startTabId = explicitTabId;
+        } else if (existingTarget && !cs.browserTabs?.get(existingTarget.id)?.boundBgTabId) {
+          discardCreatedForegroundPlaceholderTab(chatId, cs, released.startTabId);
+          released.optimisticApplied = false;
+          released.startTabId = "";
+        }
+      }
+    }
+
     const browserTabs = getBrowserTabs(cs);
-    const hasAmbiguousMultiTabs = !explicitTabId && browserTabs.length > 1;
-    const targetTab = explicitTabId
-      ? cs.tabs.find((t) => t && t.id === explicitTabId && t.kind === "browser") || null
-      : getActiveBrowserTab(cs);
-    const fgBt = explicitTabId
-      ? cs.browserTabs.has(explicitTabId)
-        ? cs.browserTabs.get(explicitTabId)
-        : null
-      : targetTab
-        ? ensureBrowserTabState(cs, targetTab.id)
-        : getActiveOrPendingBrowserTabState(cs);
+    const unboundFgTabs = browserTabs.filter((t) => !cs.browserTabs?.get(t.id)?.boundBgTabId);
+    const hasAmbiguousMultiTabs = !explicitTabId && !activeForegroundTabId && browserTabs.length > 1;
+
+    const resolveForegroundTarget = () => {
+      if (bringToFront) {
+        if (explicitTabId) {
+          const byId = cs.tabs.find((t) => t && t.id === explicitTabId && t.kind === "browser") || null;
+          if (byId) {
+            if (!cs.browserTabs?.get(byId.id)?.boundBgTabId) {
+              return { tab: byId, bt: ensureBrowserTabState(cs, byId.id), created: false, idMatchesNativeSlot: true };
+            }
+            // P1-1: When start already created a dedicated unbound tab to protect this boundBgTabId tab,
+            // reuse released.startTabId on end instead of allocating a second duplicate foreground tab.
+            if (phase === "end" && released?.bringToFront && released.startTabId) {
+              const startedTab = cs.tabs.find((t) => t && t.id === released.startTabId && t.kind === "browser") || null;
+              if (startedTab && !cs.browserTabs?.get(startedTab.id)?.boundBgTabId) {
+                return { tab: startedTab, bt: ensureBrowserTabState(cs, startedTab.id), created: false, idMatchesNativeSlot: false };
+              }
+            }
+            const created = createForegroundBrowserTab(cs, {
+              url: normalizedPayloadUrl,
+              title: payloadTitle,
+              replaceLoneLauncher: false,
+            });
+            return { tab: created.tab, bt: created.bt, created: true, idMatchesNativeSlot: false };
+          }
+          const created = createForegroundBrowserTab(cs, {
+            tabId: explicitTabId,
+            url: normalizedPayloadUrl,
+            title: payloadTitle,
+            replaceLoneLauncher: true,
+          });
+          return {
+            tab: created.tab,
+            bt: created.bt,
+            created: true,
+            idMatchesNativeSlot: created.tab.id === explicitTabId,
+          };
+        }
+
+        if (phase === "end" && released?.bringToFront && released.startTabId) {
+          const startedTab = cs.tabs.find((t) => t && t.id === released.startTabId && t.kind === "browser") || null;
+          if (startedTab && !cs.browserTabs?.get(startedTab.id)?.boundBgTabId) {
+            return { tab: startedTab, bt: ensureBrowserTabState(cs, startedTab.id), created: false, idMatchesNativeSlot: true };
+          }
+        }
+
+        if (wantsNewTab) {
+          const created = createForegroundBrowserTab(cs, {
+            tabId: "",
+            url: normalizedPayloadUrl,
+            title: payloadTitle,
+            replaceLoneLauncher: true,
+          });
+          return {
+            tab: created.tab,
+            bt: created.bt,
+            created: true,
+            idMatchesNativeSlot: true,
+          };
+        }
+
+        if (wantsReuseTab) {
+          if (activeForegroundTabId) {
+            const activeFgById = unboundFgTabs.find((t) => t.id === activeForegroundTabId) || null;
+            if (activeFgById) {
+              return { tab: activeFgById, bt: ensureBrowserTabState(cs, activeFgById.id), created: false, idMatchesNativeSlot: true };
+            }
+          }
+          const activeBrowser = getActiveBrowserTab(cs);
+          if (activeBrowser && !cs.browserTabs?.get(activeBrowser.id)?.boundBgTabId) {
+            return { tab: activeBrowser, bt: ensureBrowserTabState(cs, activeBrowser.id), created: false, idMatchesNativeSlot: true };
+          }
+          const fallbackUnbound = unboundFgTabs[unboundFgTabs.length - 1] || null;
+          if (fallbackUnbound) {
+            return { tab: fallbackUnbound, bt: ensureBrowserTabState(cs, fallbackUnbound.id), created: false, idMatchesNativeSlot: true };
+          }
+          const preferredId =
+            activeForegroundTabId && !cs.tabs.some((t) => t && t.id === activeForegroundTabId)
+              ? activeForegroundTabId
+              : "";
+          const created = createForegroundBrowserTab(cs, {
+            tabId: preferredId,
+            url: normalizedPayloadUrl,
+            title: payloadTitle,
+            replaceLoneLauncher: true,
+          });
+          return {
+            tab: created.tab,
+            bt: created.bt,
+            created: true,
+            idMatchesNativeSlot: !activeForegroundTabId || created.tab.id === activeForegroundTabId,
+          };
+        }
+
+        // Default bringToFront (!wantsNewTab && !wantsReuseTab):
+        // Align reuse order with Swift foreground slot resolution (activeForegroundTabId -> exact URL -> blank -> active/existing unbound fg tab -> new tab)
+        if (activeForegroundTabId) {
+          const activeFgById = unboundFgTabs.find((t) => t.id === activeForegroundTabId) || null;
+          if (activeFgById) {
+            return { tab: activeFgById, bt: ensureBrowserTabState(cs, activeFgById.id), created: false, idMatchesNativeSlot: true };
+          }
+          if (!cs.tabs.some((t) => t && t.id === activeForegroundTabId)) {
+            const created = createForegroundBrowserTab(cs, {
+              tabId: activeForegroundTabId,
+              url: normalizedPayloadUrl,
+              title: payloadTitle,
+              replaceLoneLauncher: true,
+            });
+            return { tab: created.tab, bt: created.bt, created: true, idMatchesNativeSlot: true };
+          }
+        }
+        if (normalizedPayloadUrl) {
+          const exactUrlTab = unboundFgTabs.find((t) => {
+            const bt = cs.browserTabs?.get(t.id);
+            return bt && normalizeNavUrl(bt.url || t.url) === normalizedPayloadUrl;
+          });
+          if (exactUrlTab) {
+            return { tab: exactUrlTab, bt: ensureBrowserTabState(cs, exactUrlTab.id), created: false, idMatchesNativeSlot: true };
+          }
+        }
+        const blankUnbound = unboundFgTabs.find((t) => isBlankBrowserTab(cs, t)) || null;
+        if (blankUnbound) {
+          return { tab: blankUnbound, bt: ensureBrowserTabState(cs, blankUnbound.id), created: false, idMatchesNativeSlot: true };
+        }
+        const activeBrowser = getActiveBrowserTab(cs);
+        if (activeBrowser && !cs.browserTabs?.get(activeBrowser.id)?.boundBgTabId) {
+          return { tab: activeBrowser, bt: ensureBrowserTabState(cs, activeBrowser.id), created: false, idMatchesNativeSlot: true };
+        }
+        const fallbackUnbound = unboundFgTabs[unboundFgTabs.length - 1] || null;
+        if (fallbackUnbound) {
+          return { tab: fallbackUnbound, bt: ensureBrowserTabState(cs, fallbackUnbound.id), created: false, idMatchesNativeSlot: true };
+        }
+        const created = createForegroundBrowserTab(cs, {
+          url: normalizedPayloadUrl,
+          title: payloadTitle,
+          replaceLoneLauncher: true,
+        });
+        return { tab: created.tab, bt: created.bt, created: true, idMatchesNativeSlot: true };
+      }
+
+      // Standard foreground native activity (bringToFront !== true)
+      if (explicitTabId) {
+        const byId = cs.tabs.find((t) => t && t.id === explicitTabId && t.kind === "browser") || null;
+        if (byId) {
+          const bt = cs.browserTabs?.has(explicitTabId) ? cs.browserTabs.get(explicitTabId) : ensureBrowserTabState(cs, byId.id);
+          return { tab: byId, bt, created: false, idMatchesNativeSlot: true };
+        }
+        if (
+          phase === "end" &&
+          payload.ok !== false &&
+          isNavAction &&
+          activeForegroundTabId &&
+          activeForegroundTabId === explicitTabId &&
+          isVisibleWorkbenchForChat(chatId) &&
+          !cs.tabs.some((t) => t && t.id === explicitTabId)
+        ) {
+          const created = createForegroundBrowserTab(cs, {
+            tabId: explicitTabId,
+            url: normalizedPayloadUrl,
+            title: payloadTitle,
+            replaceLoneLauncher: true,
+          });
+          return { tab: created.tab, bt: created.bt, created: true, idMatchesNativeSlot: true };
+        }
+        return {
+          tab: null,
+          bt: cs.browserTabs?.has(explicitTabId) ? cs.browserTabs.get(explicitTabId) : null,
+          created: false,
+          idMatchesNativeSlot: false,
+        };
+      }
+
+      if (activeForegroundTabId) {
+        const activeFgById = cs.tabs.find((t) => t && t.id === activeForegroundTabId && t.kind === "browser") || null;
+        if (activeFgById) {
+          return { tab: activeFgById, bt: ensureBrowserTabState(cs, activeFgById.id), created: false, idMatchesNativeSlot: true };
+        }
+      }
+
+      if (hasAmbiguousMultiTabs) {
+        if (phase === "end" && normalizedPayloadUrl) {
+          const matched = findBestForegroundBrowserTabForUrl(cs, normalizedPayloadUrl);
+          if (matched) {
+            return { tab: matched, bt: ensureBrowserTabState(cs, matched.id), created: false, idMatchesNativeSlot: true };
+          }
+        }
+        return { tab: null, bt: null, created: false, idMatchesNativeSlot: false };
+      }
+
+      const activeTab = getActiveBrowserTab(cs);
+      if (activeTab) {
+        const bt = ensureBrowserTabState(cs, activeTab.id);
+        if (bt?.boundBgTabId) {
+          return { tab: null, bt: null, created: false, idMatchesNativeSlot: false };
+        }
+        return { tab: activeTab, bt, created: false, idMatchesNativeSlot: true };
+      }
+
+      return { tab: null, bt: getActiveOrPendingBrowserTabState(cs), created: false, idMatchesNativeSlot: true };
+    };
+
+    const resolvedFg = resolveForegroundTarget();
+    const targetTab = resolvedFg.tab;
+    const fgBt = resolvedFg.bt;
+    const createdForegroundTab = Boolean(resolvedFg.created);
+    const idMatchesNativeSlot = Boolean(resolvedFg.idMatchesNativeSlot);
+
+    const revealForegroundTab = ({ expandWorkbench = false, syncNativeUrl = true } = {}) => {
+      if (!targetTab || !fgBt) return;
+      const wasServersDrawerOpen = Boolean(fgBt.serversDrawerOpen);
+      const wasViewingBg = isViewingBackground(fgBt.view);
+      fgBt.serversDrawerOpen = false;
+      setBrowserViewingBackground(chatId, false, targetTab.id);
+      if (normalizedPayloadUrl && syncNativeUrl) {
+        wb.nativeCurrentUrlByChat.set(nativeUrlKey(chatId, targetTab.id), normalizedPayloadUrl);
+      }
+      if (cs.activeTabId && cs.activeTabId !== targetTab.id) {
+        onLeavingActiveTab(chatId, cs, cs.activeTabId, targetTab.id);
+      }
+      cs.activeTabId = targetTab.id;
+      cs.activeBrowserTabId = targetTab.id;
+      let didOpenWorkbench = false;
+      if (expandWorkbench && isCurrentMainChat) {
+        openWorkbench(chatId);
+        didOpenWorkbench = true;
+      }
+      if (getChatSlot(chatId)) {
+        renderTabBar(chatId);
+      }
+      if (isVisibleWorkbenchForChat(chatId)) {
+        updateBrowserToolbarInPlace(cs, chatId, { tabId: targetTab.id, syncBounds: false });
+        updateBackgroundStatusIndicatorInPlace(chatId, targetTab.id);
+        refreshBrowserWatchUi(chatId, targetTab.id);
+        refreshBackgroundNoticeUi(chatId, targetTab.id);
+        const slot = getChatSlot(chatId);
+        const activePaneEntry = slot?.browserPanes?.get(targetTab.id) || null;
+        const needForceBody =
+          wasServersDrawerOpen ||
+          wasViewingBg ||
+          !activePaneEntry ||
+          (Boolean(fgBt.url) && isBrowserTabPaneEmptyStage(chatId, targetTab.id)) ||
+          (!isNativeBrowser() &&
+            Boolean(fgBt.url) &&
+            !queryBrowserPane(chatId, targetTab.id, "[data-wb-browser-iframe]"));
+        if (needForceBody || !didOpenWorkbench) {
+          renderWorkbenchShell({ forceBody: needForceBody });
+        }
+        if (isNativeBrowser()) {
+          syncNativeBrowserBounds({ force: true });
+        } else {
+          syncWebBgIframeBounds(chatId);
+        }
+      } else if (fgBt.title || fgBt.url) {
+        targetTab.title = normalizeStandardTabTitle("browser", fgBt.title || shortUrlTitle(fgBt.url));
+      }
+    };
 
     if (phase === "start") {
-      // When multiple browser tabs exist and start omits tabId, avoid guessing and clobbering a tab's url/loading;
+      // When multiple browser tabs exist and start omits tabId (without bringToFront), avoid guessing and clobbering;
       // wait for end (which carries the authoritative tabId) to update the exact tab cleanly.
-      const allowOptimisticTabWrite = Boolean(fgBt && !hasAmbiguousMultiTabs);
-      const isNavUrlWrite = Boolean(allowOptimisticTabWrite && action === "navigate" && payloadUrl);
+      const allowOptimisticTabWrite = Boolean(fgBt && (bringToFront || !hasAmbiguousMultiTabs));
+      const isNavUrlWrite = Boolean(allowOptimisticTabWrite && isNavAction && normalizedPayloadUrl);
       const isNavLoadingWrite = Boolean(
         allowOptimisticTabWrite && (isNavUrlWrite || action === "reload" || action === "back" || action === "forward"),
       );
-      const navKey = allowOptimisticTabWrite ? nativeUrlKey(chatId, fgBt.tabId) : "";
+      const navKeyTabId = targetTab ? targetTab.id : fgBt?.tabId || "";
+      const navKey = allowOptimisticTabWrite ? nativeUrlKey(chatId, navKeyTabId) : "";
       const startSnapshot = allowOptimisticTabWrite
         ? {
             startTabId: fgBt.tabId || "",
+            createdOnStart: createdForegroundTab,
+            bringToFront,
+            newTab: wantsNewTab,
+            reuseTab: wantsReuseTab,
             wasEmptyBeforeStart: !fgBt.url,
             optimisticApplied: isNavUrlWrite || isNavLoadingWrite,
-            optimisticUrl: isNavUrlWrite ? payloadUrl : "",
+            optimisticUrl: isNavUrlWrite ? normalizedPayloadUrl : "",
             optimisticLoading: isNavLoadingWrite,
             prevUrl: fgBt.url || "",
             prevTabUrl: targetTab ? targetTab.url || "" : "",
@@ -12400,6 +13107,10 @@
           }
         : {
             startTabId: "",
+            createdOnStart: false,
+            bringToFront,
+            newTab: wantsNewTab,
+            reuseTab: wantsReuseTab,
             wasEmptyBeforeStart: false,
             optimisticApplied: false,
             optimisticUrl: "",
@@ -12419,33 +13130,30 @@
         shared.fgBusyCount = (shared.fgBusyCount || 0) + 1;
       }
       shared.agentBusy = true;
-      shared.agentActionLabel = describeBrowserAction(action, payloadUrl ? { url: payloadUrl } : {});
+      shared.agentActionLabel = describeBrowserAction(action, normalizedPayloadUrl ? { url: normalizedPayloadUrl } : {});
       if (allowOptimisticTabWrite) {
         if (isNavUrlWrite) {
-          fgBt.url = payloadUrl;
-          if (targetTab) targetTab.url = payloadUrl;
-          wb.nativeCurrentUrlByChat.set(navKey, payloadUrl);
+          fgBt.url = normalizedPayloadUrl;
+          if (targetTab) targetTab.url = normalizedPayloadUrl;
+          if (idMatchesNativeSlot && (targetTab || !browserTabs.length)) {
+            wb.nativeCurrentUrlByChat.set(navKey, normalizedPayloadUrl);
+          }
           fgBt.loading = true;
           fgBt.error = "";
         } else if (isNavLoadingWrite) {
           fgBt.loading = true;
         }
-        updateBrowserToolbarInPlace(cs, chatId, { tabId: fgBt.tabId, syncBounds: false });
+        if (payloadTitle && !fgBt.title) {
+          fgBt.title = payloadTitle;
+        }
+        if (bringToFront && targetTab) {
+          revealForegroundTab({ expandWorkbench: true, syncNativeUrl: idMatchesNativeSlot });
+        } else {
+          updateBrowserToolbarInPlace(cs, chatId, { tabId: fgBt.tabId, syncBounds: false });
+        }
       }
       updateAgentBusyIndicatorInPlace(chatId, allowOptimisticTabWrite ? fgBt.tabId || "" : "");
       return;
-    }
-
-    let released = null;
-    if (cmdId) {
-      released = releaseTrackedNativeCmd(cmdId, { rollbackOptimistic: false, refreshUi: false });
-      if (released?.target === "background") {
-        updateBackgroundStatusIndicatorInPlace(chatId);
-      }
-    } else if ((shared.fgBusyCount || 0) > 0) {
-      shared.fgBusyCount = Math.max(0, (shared.fgBusyCount || 1) - 1);
-      shared.agentBusy = shared.fgBusyCount > 0;
-      if (!shared.agentBusy) shared.agentActionLabel = "";
     }
 
     // If start optimistically touched a different tab than the authoritative tab reported on end, roll it back cleanly
@@ -12459,11 +13167,13 @@
       const wasEmptyBeforeStart = Boolean(
         released && released.startTabId === (fgBt.tabId || "") && released.wasEmptyBeforeStart,
       );
-      const urlChanged = Boolean(payloadUrl && payloadUrl !== prevFgUrl);
-      if (payloadUrl) {
-        fgBt.url = payloadUrl;
-        if (targetTab) targetTab.url = payloadUrl;
-        wb.nativeCurrentUrlByChat.set(nativeUrlKey(chatId, fgBt.tabId), payloadUrl);
+      const urlChanged = Boolean(normalizedPayloadUrl && normalizedPayloadUrl !== prevFgUrl);
+      if (normalizedPayloadUrl) {
+        fgBt.url = normalizedPayloadUrl;
+        if (targetTab) targetTab.url = normalizedPayloadUrl;
+        if (idMatchesNativeSlot && (targetTab || !browserTabs.length)) {
+          wb.nativeCurrentUrlByChat.set(nativeUrlKey(chatId, targetTab ? targetTab.id : fgBt.tabId), normalizedPayloadUrl);
+        }
       }
       if (typeof payload.title === "string" && (payload.title || (payload.ok !== false && urlChanged))) {
         fgBt.title = payload.title;
@@ -12474,29 +13184,60 @@
       } else {
         fgBt.error = "";
       }
-      updateBrowserToolbarInPlace(cs, chatId, { tabId: fgBt.tabId, syncBounds: false });
 
-      const activeTab = cs.tabs.find((t) => t.id === cs.activeTabId);
-      const isCurrentVisibleFgTab =
-        Boolean(fgBt.url) &&
-        payload.ok !== false &&
-        isVisibleWorkbenchForChat(chatId) &&
-        !isViewingBackground(fgBt.view) &&
-        !fgBt.serversDrawerOpen &&
-        activeTab?.kind === "browser" &&
-        (!fgBt.tabId || activeTab.id === fgBt.tabId);
-
-      if (isCurrentVisibleFgTab) {
-        const emptyStage = isBrowserTabPaneEmptyStage(chatId, fgBt.tabId);
-        const paneEl = fgBt.tabId ? getBrowserTabPaneEl(chatId, fgBt.tabId) : null;
-        const focusInsidePane = isNodeInsideElement(
-          paneEl,
+      if (bringToFront && targetTab) {
+        revealForegroundTab({ expandWorkbench: true, syncNativeUrl: idMatchesNativeSlot });
+      } else {
+        const curActiveTab = cs.tabs.find((t) => t && t.id === cs.activeTabId) || null;
+        const curActiveBt = curActiveTab?.kind === "browser" ? cs.browserTabs?.get(curActiveTab.id) || null : null;
+        const curPaneEl = curActiveTab?.kind === "browser" ? getBrowserTabPaneEl(chatId, curActiveTab.id) : null;
+        const focusInsideCurPane = isNodeInsideElement(
+          curPaneEl,
           typeof document !== "undefined" ? document.activeElement : null,
         );
-        if ((wasEmptyBeforeStart || emptyStage) && !focusInsidePane) {
-          renderWorkbenchShell({ forceBody: true });
-        } else if ((!prevFgUrl || wasEmptyBeforeStart || emptyStage) && isNativeBrowser()) {
-          scheduleNativeBrowserBoundsSync({ force: true, defer: true });
+        const shouldRevealExplicitFgNav = Boolean(
+          isNavAction &&
+            payload.ok !== false &&
+            targetTab &&
+            !fgBt.boundBgTabId &&
+            explicitTabId &&
+            targetTab.id === explicitTabId &&
+            isVisibleWorkbenchForChat(chatId) &&
+            !focusInsideCurPane &&
+            ((activeForegroundTabId && activeForegroundTabId === targetTab.id) ||
+              cs.activeTabId === targetTab.id ||
+              Boolean(curActiveBt && isViewingBackground(curActiveBt.view)) ||
+              Boolean(curActiveTab?.kind === "browser" && isBlankBrowserTab(cs, curActiveTab))),
+        );
+
+        if (shouldRevealExplicitFgNav) {
+          revealForegroundTab({ expandWorkbench: false, syncNativeUrl: idMatchesNativeSlot });
+        } else {
+          updateBrowserToolbarInPlace(cs, chatId, { tabId: fgBt.tabId, syncBounds: false });
+
+          const activeTab = cs.tabs.find((t) => t.id === cs.activeTabId);
+          const isCurrentVisibleFgTab =
+            Boolean(fgBt.url) &&
+            payload.ok !== false &&
+            isVisibleWorkbenchForChat(chatId) &&
+            !isViewingBackground(fgBt.view) &&
+            !fgBt.serversDrawerOpen &&
+            activeTab?.kind === "browser" &&
+            (!fgBt.tabId || activeTab.id === fgBt.tabId);
+
+          if (isCurrentVisibleFgTab) {
+            const emptyStage = isBrowserTabPaneEmptyStage(chatId, fgBt.tabId);
+            const paneEl = fgBt.tabId ? getBrowserTabPaneEl(chatId, fgBt.tabId) : null;
+            const focusInsidePane = isNodeInsideElement(
+              paneEl,
+              typeof document !== "undefined" ? document.activeElement : null,
+            );
+            if ((wasEmptyBeforeStart || emptyStage) && !focusInsidePane) {
+              renderWorkbenchShell({ forceBody: true });
+            } else if ((!prevFgUrl || wasEmptyBeforeStart || emptyStage) && isNativeBrowser()) {
+              scheduleNativeBrowserBoundsSync({ force: true, defer: true });
+            }
+          }
         }
       }
     }
@@ -12712,6 +13453,245 @@
     return visibilityChanged;
   }
 
+  function buildBackgroundNoticeHtml(notice, { unreadCount = 0 } = {}) {
+    if (!notice || !notice.bgTabId) return "";
+    const bgIdEsc = esc(notice.bgTabId);
+    const label = String(notice.title || (notice.url ? shortUrlTitle(notice.url) : "") || notice.bgTabId).trim();
+    const fullTip = notice.url ? `后台已打开 ${label} (${notice.url})` : `后台已打开 ${label}`;
+    return (
+      `<div class="wb-bg-notice-banner" data-wb-bg-notice-bg-id="${bgIdEsc}" role="status" aria-live="polite">` +
+      `<div class="wb-bg-notice-main">` +
+      `<span class="wb-bg-notice-dot" aria-hidden="true"></span>` +
+      `<span class="wb-bg-notice-text" title="${esc(fullTip)}">` +
+      `<span class="wb-bg-notice-prefix">后台已打开</span>` +
+      `<span class="wb-bg-notice-title">${esc(label)}</span>` +
+      (unreadCount > 1 ? `<span class="wb-bg-notice-count">${unreadCount} 个未查看</span>` : "") +
+      `</span>` +
+      `</div>` +
+      `<div class="wb-bg-notice-actions">` +
+      `<button type="button" class="wb-bg-notice-btn wb-bg-notice-btn-primary" data-wb-bg-notice-view="${bgIdEsc}">查看</button>` +
+      `<button type="button" class="wb-bg-notice-btn" data-wb-bg-notice-follow="${bgIdEsc}">恢复跟随</button>` +
+      `<button type="button" class="wb-bg-notice-btn wb-bg-notice-btn-dismiss" data-wb-bg-notice-dismiss="${bgIdEsc}" aria-label="关闭提示">关闭</button>` +
+      `</div>` +
+      `</div>`
+    );
+  }
+
+  function viewBackgroundTabFromNotice(chatId, bgTabId, { resumeFollow = false } = {}) {
+    const cid = String(chatId || "").trim();
+    const cs = cid ? wb.chatStates.get(cid) : null;
+    if (!cs?.browserShared) return false;
+    const shared = cs.browserShared;
+    const targetBgId = String(bgTabId || shared.bgNotice?.bgTabId || shared.activeBgTabId || "").trim();
+    let mapped = targetBgId ? findMappedWorkbenchTabForBgTab(cs, targetBgId) : null;
+    if (!mapped && resumeFollow && shared.activeBgTabId) {
+      mapped = findMappedWorkbenchTabForBgTab(cs, shared.activeBgTabId);
+    }
+    if (!mapped) {
+      shared.bgNotice = null;
+      refreshBackgroundNoticeUi(cid);
+      return false;
+    }
+
+    const { tab: mappedTab, bt: mappedBt } = mapped;
+    const resolvedBgId = String(mappedBt.boundBgTabId || targetBgId).trim();
+    if (resumeFollow) {
+      shared.bgTabFollowPaused = false;
+      mappedBt.autoSyncBg = true;
+      mappedBt.bgManualPause = false;
+      mappedBt.bgFollowDetached = false;
+    }
+    if (resolvedBgId) {
+      clearBgTabUnread(cs, resolvedBgId);
+    }
+    shared.bgNotice = null;
+    const wasServersDrawerOpen = Boolean(mappedBt.serversDrawerOpen);
+    mappedBt.serversDrawerOpen = false;
+    setBrowserViewingBackground(cid, true, mappedTab.id);
+
+    const needTabSwitch = cs.activeTabId !== mappedTab.id;
+    if (needTabSwitch) {
+      onLeavingActiveTab(cid, cs, cs.activeTabId, mappedTab.id);
+      cs.activeTabId = mappedTab.id;
+      cs.activeBrowserTabId = mappedTab.id;
+    }
+
+    if (getChatSlot(cid)) {
+      renderTabBar(cid);
+    }
+    updateBackgroundStatusIndicatorInPlace(cid);
+    updateBrowserToolbarInPlace(cs, cid, { tabId: mappedTab.id, syncBounds: false });
+    refreshBrowserWatchUi(cid, mappedTab.id);
+    refreshBackgroundNoticeUi(cid);
+
+    if (isVisibleWorkbenchForChat(cid)) {
+      const slot = getChatSlot(cid);
+      const paneEntry = slot?.browserPanes?.get(mappedTab.id) || null;
+      const viewport = queryBrowserPane(cid, mappedTab.id, "[data-wb-browser-viewport]");
+      const needForceBody =
+        wasServersDrawerOpen ||
+        !viewport ||
+        viewport.getAttribute?.("data-wb-viewport-mode") === "empty" ||
+        viewport.getAttribute?.("data-wb-viewport-mode") === "servers" ||
+        paneEntry?.viewportMode === "empty" ||
+        paneEntry?.viewportMode === "servers" ||
+        (!paneEntry && (slot?.lastBrowserViewportMode === "empty" || slot?.lastBrowserViewportMode === "servers"));
+      if (needTabSwitch || needForceBody) {
+        renderWorkbenchShell({ forceBody: needForceBody });
+      }
+      if (isNativeBrowser()) {
+        syncNativeBrowserBounds({ force: true });
+      } else {
+        syncWebBgIframeBounds(cid);
+      }
+    }
+    return true;
+  }
+
+  function dismissBackgroundNotice(chatId, bgTabId = "") {
+    const cid = String(chatId || "").trim();
+    const cs = cid ? wb.chatStates.get(cid) : null;
+    if (!cs?.browserShared) return false;
+    const shared = cs.browserShared;
+    const notice = shared.bgNotice;
+    if (!notice) return false;
+    const targetBgId = String(bgTabId || notice.bgTabId || "").trim();
+    if (targetBgId && notice.bgTabId !== targetBgId) return false;
+    shared.dismissedBgNoticeKey = `${notice.bgTabId}|${notice.url || ""}`;
+    shared.bgNotice = null;
+    refreshBackgroundNoticeUi(cid);
+    return true;
+  }
+
+  function bindBackgroundNoticeSlotClick(slotEl, chatId) {
+    if (!slotEl || typeof slotEl.addEventListener !== "function") return;
+    slotEl._wbBgNoticeChatId = chatId;
+    if (slotEl._wbBgNoticeBound) return;
+    slotEl._wbBgNoticeBound = true;
+    slotEl.addEventListener("click", (ev) => {
+      const target = ev?.target;
+      if (!target) return;
+      const cid = slotEl._wbBgNoticeChatId || chatId;
+      const viewBtn =
+        typeof target.closest === "function"
+          ? target.closest("[data-wb-bg-notice-view]")
+          : target.getAttribute?.("data-wb-bg-notice-view") !== null
+            ? target
+            : null;
+      if (viewBtn) {
+        ev?.preventDefault?.();
+        ev?.stopPropagation?.();
+        viewBackgroundTabFromNotice(cid, viewBtn.getAttribute?.("data-wb-bg-notice-view") || "", { resumeFollow: false });
+        return;
+      }
+      const followBtn =
+        typeof target.closest === "function"
+          ? target.closest("[data-wb-bg-notice-follow]")
+          : target.getAttribute?.("data-wb-bg-notice-follow") !== null
+            ? target
+            : null;
+      if (followBtn) {
+        ev?.preventDefault?.();
+        ev?.stopPropagation?.();
+        viewBackgroundTabFromNotice(cid, followBtn.getAttribute?.("data-wb-bg-notice-follow") || "", { resumeFollow: true });
+        return;
+      }
+      const dismissBtn =
+        typeof target.closest === "function"
+          ? target.closest("[data-wb-bg-notice-dismiss]")
+          : target.getAttribute?.("data-wb-bg-notice-dismiss") !== null
+            ? target
+            : null;
+      if (dismissBtn) {
+        ev?.preventDefault?.();
+        ev?.stopPropagation?.();
+        dismissBackgroundNotice(cid, dismissBtn.getAttribute?.("data-wb-bg-notice-dismiss") || "");
+      }
+    });
+  }
+
+  function refreshBackgroundNoticeUi(chatId, tabId = "") {
+    const cid = String(chatId || "").trim();
+    if (!cid) return false;
+    const cs = wb.chatStates.get(cid);
+    const slot = getChatSlot(cid);
+    if (!cs || !slot) return false;
+
+    const shared = cs.browserShared;
+    let notice = shared?.bgNotice || null;
+    let mapped = notice?.bgTabId && shared?.bgTabs?.has(notice.bgTabId) ? findMappedWorkbenchTabForBgTab(cs, notice.bgTabId) : null;
+    if (notice && !mapped) {
+      shared.bgNotice = null;
+      notice = null;
+    }
+
+    const unreadCount = shared?.unreadBgTabIds instanceof Set ? shared.unreadBgTabIds.size : 0;
+    const filterTabId = String(tabId || "").trim();
+    const targets = [];
+    if (slot.browserPanes && slot.browserPanes.size > 0) {
+      for (const [paneTabId, paneEntry] of slot.browserPanes.entries()) {
+        if (filterTabId && paneTabId !== filterTabId) continue;
+        const slotEl = paneEntry?.paneEl?.querySelector?.("[data-wb-bg-notice-slot]");
+        if (!slotEl) continue;
+        const bt = cs.browserTabs?.get(paneTabId) || getActiveOrPendingBrowserTabState(cs);
+        targets.push({ tabId: paneTabId, slotEl, bt });
+      }
+    } else {
+      const slotEl = queryBrowserPane(cid, filterTabId, "[data-wb-bg-notice-slot]");
+      if (slotEl) {
+        const bt = (filterTabId && cs.browserTabs?.get(filterTabId)) || getActiveOrPendingBrowserTabState(cs);
+        targets.push({ tabId: bt?.tabId || filterTabId, slotEl, bt });
+      }
+    }
+    if (!targets.length) return false;
+
+    let visibilityChanged = false;
+    for (const item of targets) {
+      const { slotEl, bt } = item;
+      bindBackgroundNoticeSlotClick(slotEl, cid);
+      const wasHidden = Boolean(slotEl.classList?.contains("hidden"));
+      const paneViewingTargetBg = Boolean(
+        notice && mapped && item.tabId === mapped.tab.id && isViewingBackground(bt?.view),
+      );
+      const shouldShow = Boolean(notice && mapped && !paneViewingTargetBg);
+      if (!shouldShow) {
+        slotEl.classList?.add("hidden");
+        if (slotEl.innerHTML !== "") slotEl.innerHTML = "";
+        slotEl._wbBgNoticeRenderKey = "";
+      } else {
+        const nextKey = `${notice.bgTabId}\u0000${notice.url || ""}\u0000${notice.title || ""}\u0000${unreadCount}`;
+        slotEl.classList?.remove("hidden");
+        if (wasHidden || slotEl._wbBgNoticeRenderKey !== nextKey || !slotEl.innerHTML) {
+          slotEl.innerHTML = buildBackgroundNoticeHtml(notice, { unreadCount });
+          slotEl._wbBgNoticeRenderKey = nextKey;
+        }
+      }
+      const isNowHidden = Boolean(slotEl.classList?.contains("hidden"));
+      if (wasHidden !== isNowHidden) {
+        visibilityChanged = true;
+      }
+    }
+
+    if (visibilityChanged && isVisibleWorkbenchForChat(cid)) {
+      if (isNativeBrowser()) {
+        const syncAfterLayout = () => {
+          if (isVisibleWorkbenchForChat(cid)) {
+            syncNativeBrowserBounds({ force: true });
+          }
+        };
+        if (typeof requestAnimationFrame === "function") {
+          requestAnimationFrame(syncAfterLayout);
+        } else {
+          syncAfterLayout();
+        }
+      } else {
+        syncWebBgIframeBounds(cid);
+      }
+    }
+
+    return visibilityChanged;
+  }
+
   function onBrowserWatchUpdatedEvent(payload) {
     if (!payload || typeof payload !== "object") return;
     const watchUi = typeof window !== "undefined" ? window.WorkbenchBrowserWatchUI : null;
@@ -12806,6 +13786,7 @@
         }
 
         if (mapped) {
+          clearBgTabUnread(cs, bgTid);
           mapped.bt.autoSyncBg = true;
           mapped.bt.bgManualPause = false;
           mapped.bt.bgFollowDetached = false;
@@ -12821,35 +13802,76 @@
             renderTabBar(chatId);
           }
           syncLiveBackgroundViewIfVisible(chatId, mapped.tab.id);
+          refreshBackgroundNoticeUi(chatId);
           didBringToFront = true;
         }
       } else {
+        const watchTitle = String(watch.lastTitle || watch.baselineTitle || "").trim();
+        // (a) Direct tabId hit in cs.tabs
         let targetTab =
-          (watchTabId && cs.tabs.find((t) => t && t.id === watchTabId && t.kind === "browser")) ||
-          getActiveBrowserTab(cs) ||
-          cs.tabs.find((t) => t && t.kind === "browser") ||
-          null;
-        if (!targetTab) {
-          const newTab = {
-            id: `tab-${wb.tabSeq++}`,
-            kind: "browser",
-            title: normalizeStandardTabTitle("browser", watchUrl ? shortUrlTitle(watchUrl) : "浏览器"),
-            path: "",
-            resourceId: "",
-            url: watchUrl || "",
-          };
-          ensureBrowserTabState(cs, newTab.id, {
-            url: watchUrl || "",
-            viewingBackground: false,
-          });
-          cs.tabs.push(newTab);
-          targetTab = newTab;
+          (watchTabId && cs.tabs.find((t) => t && t.id === watchTabId && t.kind === "browser")) || null;
+
+        // (b) Fallback: match by watchUrl (exact -> origin+pathname -> hostname) among foreground/loaded tabs
+        if (!targetTab && watchUrl) {
+          targetTab = findBestForegroundBrowserTabForUrl(cs, watchUrl);
         }
+
+        // (c) If still unmatched, create/reuse cleanly without keeping an old different-site URL or hijacking a bg-mapped tab
+        if (!targetTab) {
+          if (watchTabId && !cs.tabs.some((t) => t && t.id === watchTabId)) {
+            targetTab = createForegroundBrowserTab(cs, {
+              tabId: watchTabId,
+              url: watchUrl,
+              title: watchTitle,
+              replaceLoneLauncher: true,
+            }).tab;
+          } else {
+            const blankUnbound =
+              getBrowserTabs(cs).find((t) => !cs.browserTabs?.get(t.id)?.boundBgTabId && isBlankBrowserTab(cs, t)) ||
+              null;
+            if (blankUnbound) {
+              targetTab = blankUnbound;
+            } else if (!watchUrl) {
+              const activeBrowser = getActiveBrowserTab(cs);
+              if (activeBrowser && !cs.browserTabs?.get(activeBrowser.id)?.boundBgTabId) {
+                targetTab = activeBrowser;
+              } else {
+                targetTab = createForegroundBrowserTab(cs, {
+                  url: "",
+                  title: watchTitle,
+                  replaceLoneLauncher: true,
+                }).tab;
+              }
+            } else {
+              // Active browser tab holds a different site or is bound to a background tab -> create a dedicated foreground tab
+              targetTab = createForegroundBrowserTab(cs, {
+                url: watchUrl,
+                title: watchTitle,
+                replaceLoneLauncher: true,
+              }).tab;
+            }
+          }
+        }
+
         const targetBt = ensureBrowserTabState(cs, targetTab.id);
         const wasServersDrawerOpen = Boolean(targetBt.serversDrawerOpen);
-        if (watchUrl && !targetBt.url) {
-          targetBt.url = watchUrl;
-          targetTab.url = watchUrl;
+        if (watchUrl) {
+          const curTargetUrl = normalizeNavUrl(targetBt.url || "");
+          if (!curTargetUrl || curTargetUrl !== watchUrl) {
+            targetBt.url = watchUrl;
+            targetTab.url = watchUrl;
+            const nextTitle = watchTitle || shortUrlTitle(watchUrl);
+            targetBt.title = nextTitle;
+            targetTab.title = normalizeStandardTabTitle("browser", nextTitle);
+          } else if (watchTitle && !targetBt.title) {
+            targetBt.title = watchTitle;
+            targetTab.title = normalizeStandardTabTitle("browser", watchTitle);
+          }
+        }
+        // Sync nativeCurrentUrlByChat BEFORE openWorkbench / syncNativeBrowserBounds so navigateNativeIfNeeded
+        // reveals the already-loaded foreground slot cleanly without navigating back to an old URL or reloading modals.
+        if (targetBt.url) {
+          wb.nativeCurrentUrlByChat.set(nativeUrlKey(chatId, targetTab.id), targetBt.url);
         }
         targetBt.serversDrawerOpen = false;
         setBrowserViewingBackground(chatId, false, targetTab.id);
@@ -13008,6 +14030,9 @@
       onNativeBrowserActivityEvent,
       onBrowserWatchUpdatedEvent,
       refreshBrowserWatchUi,
+      refreshBackgroundNoticeUi,
+      viewBackgroundTabFromNotice,
+      dismissBackgroundNotice,
       syncChatCachedActiveWatches,
       reconcileNativeBrowserActivity,
       getActiveNativeCmdCount: () => wb.activeNativeCmds.size,

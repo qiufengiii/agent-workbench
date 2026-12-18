@@ -8227,3 +8227,521 @@ test("QA Playwright E2E regressions (B5 hydration, A4.1 cross-origin bgTitle rac
     }
   }
 });
+
+test("BrowserBridge foreground activeForegroundTabId tracking and bringToFront/newTab/reuseTab/sameTab native activity contract", async () => {
+  const webEvents = [];
+  const nativeEvents = [];
+  const bridgeEvents = [];
+  let nativeClients = 1;
+  let webClients = 1;
+
+  const bridge = new BrowserBridge({
+    getClientCount: () => webClients,
+    broadcastSse: (event, payload) => webEvents.push({ event, payload }),
+    getNativeClientCount: () => nativeClients,
+    broadcastNativeSse: (event, payload) => nativeEvents.push({ event, payload }),
+    onEvent: (type, payload) => bridgeEvents.push({ type, payload }),
+    defaultTimeoutMs: 120,
+    logger: { log() {}, warn() {}, error() {} },
+  });
+
+  // 1. Empty summary exposes activeForegroundTabId: ""
+  assert.equal(bridge.getSummary("chat_fg_contract").activeForegroundTabId, "");
+
+  // 2. Foreground telemetry tracks activeForegroundTabId and exposes it in summary & browser_telemetry event
+  const telSummary = bridge.ingestTelemetry("chat_fg_contract", {
+    source: "foreground",
+    tabId: "tab-3",
+    navState: { url: "https://fg.example/page1", title: "FG Page 1", loading: false },
+  });
+  assert.equal(telSummary.activeForegroundTabId, "tab-3");
+  assert.equal(bridge.getSummary("chat_fg_contract").activeForegroundTabId, "tab-3");
+  const telEv = bridgeEvents.find((e) => e.type === "browser_telemetry");
+  assert.equal(telEv?.payload?.activeForegroundTabId, "tab-3");
+  assert.equal(telEv?.payload?.summary?.activeForegroundTabId, "tab-3");
+
+  // Background telemetry must NOT overwrite activeForegroundTabId
+  bridge.ingestTelemetry("chat_fg_contract", {
+    source: "background",
+    tabId: "bg-1",
+    navState: { url: "https://bg.example/1", title: "BG 1", loading: false },
+  });
+  assert.equal(bridge.getSummary("chat_fg_contract").activeForegroundTabId, "tab-3");
+
+  // 3. Explicit foreground navigate with bringToFront/newTab/reuseTab emits them in start & end browser_native_activity
+  const webStartIdx = webEvents.length;
+  const pNav = bridge.dispatchCommand("chat_fg_contract", {
+    action: "navigate",
+    target: "foreground",
+    bringToFront: true,
+    newTab: true,
+    params: { url: "https://fg.example/login" },
+  });
+  const navNativeCmd = nativeEvents[nativeEvents.length - 1].payload;
+  assert.equal(navNativeCmd.target, "foreground");
+  assert.equal(navNativeCmd.tabId, "fg-1", "foreground newTab without explicit tabId must pre-allocate fg-1");
+  assert.equal(navNativeCmd.bringToFront, true);
+  assert.equal(navNativeCmd.newTab, true);
+
+  const navStartAct = webEvents
+    .slice(webStartIdx)
+    .find((e) => e.event === "browser_native_activity" && e.payload.phase === "start");
+  assert.ok(navStartAct);
+  assert.equal(navStartAct.payload.tabId, "fg-1", "browser_native_activity(start) must receive pre-allocated fg-1");
+  assert.equal(navStartAct.payload.bringToFront, true);
+  assert.equal(navStartAct.payload.newTab, true);
+  assert.equal(navStartAct.payload.reuseTab, false);
+  assert.equal(navStartAct.payload.activeForegroundTabId, "tab-3");
+
+  bridge.resolveCommandResult(navNativeCmd.cmdId, {
+    ok: true,
+    target: "foreground",
+    tabId: "tab-4",
+    result: { url: "https://fg.example/login", title: "Login", loading: false },
+  });
+  await pNav;
+  assert.equal(bridge.getSummary("chat_fg_contract").activeForegroundTabId, "tab-4");
+
+  const navEndAct = webEvents
+    .slice(webStartIdx)
+    .find((e) => e.event === "browser_native_activity" && e.payload.phase === "end");
+  assert.ok(navEndAct);
+  assert.equal(navEndAct.payload.tabId, "tab-4");
+  assert.equal(navEndAct.payload.activeForegroundTabId, "tab-4");
+  assert.equal(navEndAct.payload.bringToFront, true);
+  assert.equal(navEndAct.payload.newTab, true);
+  assert.equal(navEndAct.payload.reuseTab, false);
+
+  // 4. CLI non-silent foreground navigate/new_tab/switch_tab default bringToFront=true; sameTab maps to reuseTab=true
+  for (const spec of [
+    { action: "navigate", params: { url: "https://fg.example/cli" }, sameTab: true, expNewTab: false, expReuse: true },
+    { action: "new_tab", params: { url: "https://fg.example/new" }, expNewTab: true, expReuse: false },
+    { action: "switch_tab", tabId: "tab-3", params: { tabId: "tab-3" }, expNewTab: false, expReuse: false },
+  ]) {
+    const idx = webEvents.length;
+    const p = bridge.dispatchCommand("chat_fg_contract", {
+      action: spec.action,
+      target: "foreground",
+      tabId: spec.tabId || "",
+      sameTab: Boolean(spec.sameTab),
+      params: spec.params,
+    });
+    const cmd = nativeEvents[nativeEvents.length - 1].payload;
+    const startEv = webEvents.slice(idx).find((e) => e.event === "browser_native_activity" && e.payload.phase === "start");
+    assert.equal(startEv.payload.bringToFront, true, `${spec.action} foreground CLI must default bringToFront=true`);
+    assert.equal(startEv.payload.newTab, spec.expNewTab);
+    assert.equal(startEv.payload.reuseTab, spec.expReuse);
+
+    bridge.resolveCommandResult(cmd.cmdId, {
+      ok: true,
+      target: "foreground",
+      tabId: spec.tabId || "tab-5",
+      result: { url: spec.params.url || "https://fg.example/page1", title: "OK", loading: false },
+    });
+    await p;
+    const endEv = webEvents.slice(idx).find((e) => e.event === "browser_native_activity" && e.payload.phase === "end");
+    assert.equal(endEv.payload.bringToFront, true);
+    assert.equal(endEv.payload.tabId, spec.tabId || "tab-5");
+    assert.equal(endEv.payload.activeForegroundTabId, spec.tabId || "tab-5");
+  }
+
+  // 5. Explicit bringToFront=false overrides foreground nav default; non-nav foreground click defaults bringToFront=false
+  {
+    const idx = webEvents.length;
+    const pNoFront = bridge.dispatchCommand("chat_fg_contract", {
+      action: "navigate",
+      target: "foreground",
+      bringToFront: false,
+      params: { url: "https://fg.example/quiet" },
+    });
+    const cmd = nativeEvents[nativeEvents.length - 1].payload;
+    bridge.resolveCommandResult(cmd.cmdId, { ok: true, target: "foreground", tabId: "tab-3", result: { url: "https://fg.example/quiet" } });
+    await pNoFront;
+    const acts = webEvents.slice(idx).filter((e) => e.event === "browser_native_activity");
+    assert.equal(acts.length, 2);
+    assert.equal(acts[0].payload.bringToFront, false);
+    assert.equal(acts[1].payload.bringToFront, false);
+  }
+  {
+    const idx = webEvents.length;
+    const pClick = bridge.dispatchCommand("chat_fg_contract", {
+      action: "click",
+      target: "foreground",
+      tabId: "tab-3",
+      params: { selector: "#btn" },
+    });
+    const cmd = nativeEvents[nativeEvents.length - 1].payload;
+    bridge.resolveCommandResult(cmd.cmdId, { ok: true, target: "foreground", tabId: "tab-3", result: { clicked: true } });
+    await pClick;
+    const acts = webEvents.slice(idx).filter((e) => e.event === "browser_native_activity");
+    assert.equal(acts[0].payload.bringToFront, false);
+    assert.equal(acts[1].payload.bringToFront, false);
+  }
+
+  // 6. Silent foreground probe does NOT overwrite existing activeForegroundTabId, but backfills when empty
+  {
+    const pSilent = bridge.dispatchCommand("chat_fg_contract", {
+      action: "eval",
+      target: "foreground",
+      tabId: "tab-99",
+      silent: true,
+      params: { expression: "1" },
+    });
+    const cmd = nativeEvents[nativeEvents.length - 1].payload;
+    bridge.resolveCommandResult(cmd.cmdId, { ok: true, target: "foreground", tabId: "tab-99", result: { value: 1 } });
+    await pSilent;
+    assert.equal(bridge.getSummary("chat_fg_contract").activeForegroundTabId, "tab-3", "silent probe must not clobber existing activeForegroundTabId");
+
+    // Empty chat bucket gets backfilled safely
+    const pSilentFill = bridge.dispatchCommand("chat_fg_fresh", {
+      action: "eval",
+      target: "foreground",
+      silent: true,
+      params: { expression: "1" },
+    });
+    const cmdFill = nativeEvents[nativeEvents.length - 1].payload;
+    // Create bucket first (e.g. from background telemetry) so silent backfill can populate empty activeForegroundTabId
+    bridge.ingestTelemetry("chat_fg_fresh", { source: "background", tabId: "bg-1", navState: { url: "https://bg.test/" } });
+    bridge.resolveCommandResult(cmdFill.cmdId, { ok: true, target: "foreground", tabId: "tab-1", result: { value: 1 } });
+    await pSilentFill;
+    assert.equal(bridge.getSummary("chat_fg_fresh").activeForegroundTabId, "tab-1");
+  }
+
+  // 7. Web fallback channel preserves bringToFront/newTab/reuseTab/sameTab on browser_cmd
+  nativeClients = 0;
+  const webFallbackIdx = webEvents.length;
+  const pWeb = bridge.dispatchCommand("chat_fg_contract", {
+    action: "navigate",
+    target: "foreground",
+    bringToFront: true,
+    reuseTab: true,
+    params: { url: "https://fg.example/web" },
+  });
+  const webCmd = webEvents.slice(webFallbackIdx).find((e) => e.event === "browser_cmd");
+  assert.ok(webCmd);
+  assert.equal(webCmd.payload.bringToFront, true);
+  assert.equal(webCmd.payload.reuseTab, true);
+  bridge.resolveCommandResult(webCmd.payload.cmdId, { ok: true, target: "foreground", tabId: "tab-6", result: { url: "https://fg.example/web" } });
+  await pWeb;
+  assert.equal(bridge.getSummary("chat_fg_contract").activeForegroundTabId, "tab-6");
+});
+
+test("CollabChatManager browser_open(foreground:true) and AdminServer SSE passthrough bringToFront/newTab/reuseTab/activeForegroundTabId", async () => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-fg-open-e2e-"));
+  const appDir = path.join(rootDir, "app");
+  fs.mkdirSync(appDir, { recursive: true });
+
+  const admin = createAdminServer({
+    rootDir,
+    configPath: path.join(rootDir, "config.json"),
+    port: 0,
+    autoStartBridge: false,
+    takeOverStandalone: false,
+    portlessEnabled: false,
+    initialConfig: { allowAllSessions: true, agent: { cwd: appDir } },
+  });
+
+  const { host, port } = await admin.start();
+  const base = `http://${host}:${port}`;
+
+  const openSseStream = (pathname) =>
+    new Promise((resolve, reject) => {
+      const events = [];
+      const req = http.get(`${base}${pathname}`, (res) => {
+        let buf = "";
+        res.on("data", (chunk) => {
+          buf += chunk.toString("utf8");
+          let sep;
+          while ((sep = buf.indexOf("\n\n")) !== -1) {
+            const rawBlock = buf.slice(0, sep);
+            buf = buf.slice(sep + 2);
+            let eventName = "message";
+            const dataLines = [];
+            for (const line of rawBlock.split("\n")) {
+              if (line.startsWith("event:")) eventName = line.slice(6).trim();
+              else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+            }
+            if (dataLines.length) {
+              try {
+                events.push({ event: eventName, data: JSON.parse(dataLines.join("\n")) });
+              } catch {}
+            }
+          }
+        });
+        resolve({ req, res, events });
+      });
+      req.on("error", reject);
+    });
+
+  let nativeStream = null;
+  let webStream = null;
+  try {
+    const createRes = await (
+      await fetch(`${base}/api/chats`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: "FG Open E2E", defaultCwd: appDir }),
+      })
+    ).json();
+    const chatId = createRes.chat.id;
+    const chatObj = admin.collabChats._requireChat(chatId);
+    const actor = chatObj.members[0];
+
+    nativeStream = await openSseStream("/api/native-browser/events");
+    webStream = await openSseStream("/api/events");
+    await waitForCondition(() => nativeStream.events.some((e) => e.event === "ready"));
+    await waitForCondition(() => webStream.events.some((e) => e.event === "status"));
+
+    // 1. browser_open(foreground: true, newTab: true) passes bringToFront: true & newTab: true through SSE
+    const openFgP = admin.collabChats._executeGroupAction(chatObj, actor, {
+      type: "browser_open",
+      url: "https://sso.example/login",
+      title: "SSO",
+      foreground: true,
+      newTab: true,
+    }, null);
+    await waitForCondition(() => nativeStream.events.some((e) => e.event === "browser_cmd" && e.data?.target === "foreground"));
+    const fgCmd = nativeStream.events.find((e) => e.event === "browser_cmd" && e.data?.target === "foreground");
+    assert.equal(fgCmd.data.tabId, "fg-1");
+    assert.equal(fgCmd.data.bringToFront, true);
+    assert.equal(fgCmd.data.newTab, true);
+
+    await waitForCondition(() =>
+      webStream.events.some((e) => e.event === "browser_native_activity" && e.data?.cmdId === fgCmd.data.cmdId && e.data?.phase === "start"),
+    );
+    const fgStart = webStream.events.find(
+      (e) => e.event === "browser_native_activity" && e.data?.cmdId === fgCmd.data.cmdId && e.data?.phase === "start",
+    );
+    assert.equal(fgStart.data.tabId, "fg-1");
+    assert.equal(fgStart.data.bringToFront, true);
+    assert.equal(fgStart.data.newTab, true);
+    assert.equal(fgStart.data.reuseTab, false);
+    assert.equal(fgStart.data.activeForegroundTabId, "");
+
+    await fetch(`${base}/api/chats/${chatId}/browser/command-result`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        cmdId: fgCmd.data.cmdId,
+        ok: true,
+        target: "foreground",
+        tabId: "tab-11",
+        result: { url: "https://sso.example/login", title: "SSO", loading: false },
+      }),
+    });
+    const openFgRes = await openFgP;
+    assert.equal(openFgRes.ok, true);
+
+    await waitForCondition(() =>
+      webStream.events.some((e) => e.event === "browser_native_activity" && e.data?.cmdId === fgCmd.data.cmdId && e.data?.phase === "end"),
+    );
+    const fgEnd = webStream.events.find(
+      (e) => e.event === "browser_native_activity" && e.data?.cmdId === fgCmd.data.cmdId && e.data?.phase === "end",
+    );
+    assert.equal(fgEnd.data.tabId, "tab-11");
+    assert.equal(fgEnd.data.activeForegroundTabId, "tab-11");
+    assert.equal(fgEnd.data.bringToFront, true);
+    assert.equal(fgEnd.data.newTab, true);
+
+    // 2. GET /browser/tabs exposes activeForegroundTabId
+    const tabsRes = await (await fetch(`${base}/api/chats/${chatId}/browser/tabs`)).json();
+    assert.equal(tabsRes.ok, true);
+    assert.equal(tabsRes.activeForegroundTabId, "tab-11");
+    assert.equal(tabsRes.summary.activeForegroundTabId, "tab-11");
+
+    // 3. browser_open(foreground: false) does NOT set bringToFront
+    const openBgP = admin.collabChats._executeGroupAction(chatObj, actor, {
+      type: "browser_open",
+      url: "https://bg-only.example/",
+      foreground: false,
+    }, null);
+    await waitForCondition(() => nativeStream.events.some((e) => e.event === "browser_cmd" && e.data?.target === "background"));
+    const bgCmd = nativeStream.events.find((e) => e.event === "browser_cmd" && e.data?.target === "background");
+    await waitForCondition(() =>
+      webStream.events.some((e) => e.event === "browser_native_activity" && e.data?.cmdId === bgCmd.data.cmdId && e.data?.phase === "start"),
+    );
+    const bgStart = webStream.events.find(
+      (e) => e.event === "browser_native_activity" && e.data?.cmdId === bgCmd.data.cmdId && e.data?.phase === "start",
+    );
+    assert.equal(bgStart.data.bringToFront, false);
+    assert.equal(bgStart.data.activeForegroundTabId, "tab-11");
+
+    await fetch(`${base}/api/chats/${chatId}/browser/command-result`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        cmdId: bgCmd.data.cmdId,
+        ok: true,
+        target: "background",
+        tabId: bgCmd.data.tabId,
+        result: { url: "https://bg-only.example/", title: "BG", loading: false },
+      }),
+    });
+    await openBgP;
+  } finally {
+    nativeStream?.req?.destroy?.();
+    webStream?.req?.destroy?.();
+    await admin.stop();
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test("P0-1: BrowserBridge pre-allocates unique per-chat fg-N tabIds on foreground newTab/new_tab and clears stale activeForegroundTabId on empty-tabId foreground updates", async () => {
+  const webEvents = [];
+  const nativeEvents = [];
+  const bridgeEvents = [];
+  const bridge = new BrowserBridge({
+    getClientCount: () => 1,
+    broadcastSse: (event, payload) => webEvents.push({ event, payload }),
+    getNativeClientCount: () => 1,
+    broadcastNativeSse: (event, payload) => nativeEvents.push({ event, payload }),
+    onEvent: (type, payload) => bridgeEvents.push({ type, payload }),
+    defaultTimeoutMs: 200,
+    logger: { log() {}, warn() {}, error() {} },
+  });
+
+  // 1. Seed existing foreground tab-1 on meta.appinn.net
+  bridge.ingestTelemetry("chat_p0", {
+    source: "foreground",
+    tabId: "tab-1",
+    navState: { url: "https://meta.appinn.net/", title: "Appinn", loading: false },
+  });
+  assert.equal(bridge.getSummary("chat_p0").activeForegroundTabId, "tab-1");
+
+  // 2. Two consecutive concurrent foreground newTab:true commands pre-allocate distinct fg-1 & fg-2 without overwriting each other
+  const webIdx1 = webEvents.length;
+  const pNew1 = bridge.dispatchCommand("chat_p0", {
+    action: "navigate",
+    target: "foreground",
+    bringToFront: true,
+    newTab: true,
+    params: { url: "https://peerlist.io/" },
+  });
+  const cmd1 = nativeEvents[nativeEvents.length - 1].payload;
+  const start1 = webEvents.slice(webIdx1).find((e) => e.event === "browser_native_activity" && e.payload.phase === "start");
+  assert.equal(cmd1.tabId, "fg-1");
+  assert.equal(start1.payload.tabId, "fg-1");
+  assert.equal(start1.payload.bringToFront, true);
+  assert.equal(start1.payload.newTab, true);
+
+  const webIdx2 = webEvents.length;
+  const pNew2 = bridge.dispatchCommand("chat_p0", {
+    action: "new_tab",
+    target: "foreground",
+    params: {},
+  });
+  const cmd2 = nativeEvents[nativeEvents.length - 1].payload;
+  const start2 = webEvents.slice(webIdx2).find((e) => e.event === "browser_native_activity" && e.payload.phase === "start");
+  assert.equal(cmd2.tabId, "fg-2");
+  assert.equal(start2.payload.tabId, "fg-2");
+  assert.equal(start2.payload.url, "", "blank foreground new_tab must not inherit previous tab URL as startUrl");
+
+  // Per-chat sequence isolation: another chat starts at fg-1
+  const pOther = bridge.dispatchCommand("chat_other", {
+    action: "navigate",
+    target: "foreground",
+    newTab: true,
+    params: { url: "https://example.org/" },
+  });
+  const cmdOther = nativeEvents[nativeEvents.length - 1].payload;
+  assert.equal(cmdOther.tabId, "fg-1");
+  bridge.resolveCommandResult(cmdOther.cmdId, { ok: true, target: "foreground", result: { url: "https://example.org/" } });
+  await pOther;
+  assert.equal(bridge.getSummary("chat_other").activeForegroundTabId, "fg-1");
+
+  // Resolving cmd1 & cmd2 without explicit tabId in result still preserves pre-allocated fg-1 / fg-2
+  bridge.resolveCommandResult(cmd1.cmdId, {
+    ok: true,
+    target: "foreground",
+    result: { url: "https://peerlist.io/", title: "Peerlist", loading: false },
+  });
+  await pNew1;
+  assert.equal(bridge.getSummary("chat_p0").activeForegroundTabId, "fg-1");
+  assert.equal(bridge.getSummary("chat_p0").foregroundNavState.url, "https://peerlist.io/");
+
+  bridge.resolveCommandResult(cmd2.cmdId, {
+    ok: true,
+    target: "foreground",
+    result: { url: "about:blank", title: "", loading: false },
+  });
+  const res2 = await pNew2;
+  assert.equal(res2.tabId, "fg-2");
+  assert.equal(bridge.getSummary("chat_p0").activeForegroundTabId, "fg-2");
+
+  // Pre-existing explicit fg-3 is skipped by next auto-allocation (gets fg-4)
+  bridge.ingestTelemetry("chat_p0", {
+    source: "foreground",
+    tabId: "fg-3",
+    navState: { url: "https://manual-fg3.example/", title: "FG3", loading: false },
+  });
+  const pSkip = bridge.dispatchCommand("chat_p0", {
+    action: "navigate",
+    target: "foreground",
+    newTab: true,
+    params: { url: "https://auto-fg4.example/" },
+  });
+  const cmdSkip = nativeEvents[nativeEvents.length - 1].payload;
+  assert.equal(cmdSkip.tabId, "fg-4");
+  bridge.resolveCommandResult(cmdSkip.cmdId, { ok: true, target: "foreground", result: { url: "https://auto-fg4.example/" } });
+  await pSkip;
+
+  // 3. Empty-tabId foreground telemetry that updates foregroundNavState MUST clear stale activeForegroundTabId
+  bridge.ingestTelemetry("chat_p0", {
+    source: "foreground",
+    tabId: "tab-1",
+    navState: { url: "https://meta.appinn.net/", title: "Appinn", loading: false },
+  });
+  assert.equal(bridge.getSummary("chat_p0").activeForegroundTabId, "tab-1");
+
+  // Console-only empty-tabId telemetry without navState must NOT clear activeForegroundTabId
+  bridge.ingestTelemetry("chat_p0", {
+    source: "foreground",
+    tabId: "",
+    events: [{ category: "console", level: "log", text: "hello", ts: Date.now() }],
+  });
+  assert.equal(bridge.getSummary("chat_p0").activeForegroundTabId, "tab-1");
+
+  // Empty-tabId foreground navState update clears stale activeForegroundTabId to ""
+  const evBeforeClear = bridgeEvents.length;
+  const clearedTelSummary = bridge.ingestTelemetry("chat_p0", {
+    source: "foreground",
+    tabId: "",
+    navState: { url: "https://peerlist.io/", title: "Peerlist", loading: false },
+  });
+  assert.equal(clearedTelSummary.activeForegroundTabId, "");
+  assert.equal(clearedTelSummary.foregroundNavState.url, "https://peerlist.io/");
+  const clearTelEv = bridgeEvents.slice(evBeforeClear).find((e) => e.type === "browser_telemetry");
+  assert.equal(clearTelEv?.payload?.activeForegroundTabId, "");
+  assert.equal(clearTelEv?.payload?.summary?.activeForegroundTabId, "");
+
+  // 4. Empty-tabId foreground resolveCommandResult updating foregroundNavState MUST clear stale activeForegroundTabId
+  bridge.ingestTelemetry("chat_p0", {
+    source: "foreground",
+    tabId: "tab-1",
+    navState: { url: "https://meta.appinn.net/", title: "Appinn", loading: false },
+  });
+  assert.equal(bridge.getSummary("chat_p0").activeForegroundTabId, "tab-1");
+
+  const webIdxOrphan = webEvents.length;
+  const pOrphanNav = bridge.dispatchCommand("chat_p0", {
+    action: "navigate",
+    target: "foreground",
+    params: { url: "https://peerlist.io/launch" },
+  });
+  const cmdOrphan = nativeEvents[nativeEvents.length - 1].payload;
+  assert.equal(cmdOrphan.tabId, "");
+  bridge.resolveCommandResult(cmdOrphan.cmdId, {
+    ok: true,
+    target: "foreground",
+    tabId: "",
+    result: { url: "https://peerlist.io/launch", title: "Peerlist Launch", loading: false },
+  });
+  await pOrphanNav;
+  assert.equal(bridge.getSummary("chat_p0").foregroundNavState.url, "https://peerlist.io/launch");
+  assert.equal(bridge.getSummary("chat_p0").activeForegroundTabId, "", "empty-tabId foreground resolveCommandResult must clear stale activeForegroundTabId");
+  const orphanEnd = webEvents
+    .slice(webIdxOrphan)
+    .find((e) => e.event === "browser_native_activity" && e.payload.phase === "end");
+  assert.equal(orphanEnd?.payload?.tabId, "");
+  assert.equal(orphanEnd?.payload?.activeForegroundTabId, "");
+});

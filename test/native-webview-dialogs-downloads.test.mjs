@@ -53,6 +53,7 @@ test(
   { skip: process.platform !== "darwin" },
   () => {
     const swiftSrc = fs.readFileSync(MAIN_SWIFT_PATH, "utf8");
+    const fgSlotPolicySrc = extractBalancedBlock(swiftSrc, "internal enum NativeForegroundSlotPolicy");
     const filenamePolicySrc = extractBalancedBlock(swiftSrc, "internal enum NativeDownloadFilenamePolicy");
     const bgPolicySrc = extractBalancedBlock(swiftSrc, "internal enum NativeBackgroundSilencePolicy");
     const revealPolicySrc = extractBalancedBlock(swiftSrc, "internal enum NativeRevealPathPolicy");
@@ -75,6 +76,8 @@ test(
     const harnessSwift = `
 import Cocoa
 import Foundation
+
+${fgSlotPolicySrc}
 
 ${bgPolicySrc}
 
@@ -308,6 +311,128 @@ expectEqual(
     "symlink escaping Downloads rejected"
 )
 
+// ===== 4. NativeForegroundSlotPolicy (foreground slot routing, recency/natural ordering & orphan adoption) =====
+// 4a. Fresh active foreground tab (lastDisplayedSlotIsForeground == true) returns activeBrowserTabId even before its slot exists
+expectEqual(
+    NativeForegroundSlotPolicy.resolveForegroundCommandTabId(
+        explicitTabId: "",
+        isActiveChat: true,
+        activeBrowserTabId: "tab-1",
+        lastDisplayedSlotIsForeground: true,
+        hasSlotForActiveBrowserTab: false,
+        rememberedTabId: "",
+        hasSlotForRememberedTab: false,
+        candidates: []
+    ),
+    "tab-1",
+    "fresh foreground tabId must not fall back to empty orphan when displayed slot is foreground"
+)
+
+// When displaying background mirror and activeBrowserTabId has no foreground slot, fall back to remembered/candidate foreground slot
+expectEqual(
+    NativeForegroundSlotPolicy.resolveForegroundCommandTabId(
+        explicitTabId: "",
+        isActiveChat: true,
+        activeBrowserTabId: "tab-bg-view",
+        lastDisplayedSlotIsForeground: false,
+        hasSlotForActiveBrowserTab: false,
+        rememberedTabId: "tab-2",
+        hasSlotForRememberedTab: true,
+        candidates: [
+            .init(tabId: "tab-2", lastActiveAt: 10.0, activeSeq: 2),
+            .init(tabId: "tab-9", lastActiveAt: 5.0, activeSeq: 1),
+        ]
+    ),
+    "tab-2",
+    "background mirror active tab without foreground slot falls back to remembered foreground tab"
+)
+
+// 4b. Multi-foreground fallback selects higher lastActiveAt, then activeSeq, then natural numeric suffix (tab-10 > tab-9, NEVER lexicographical)
+expectEqual(
+    NativeForegroundSlotPolicy.selectBestFallbackTabId(from: [
+        .init(tabId: "tab-9", lastActiveAt: 100.0, activeSeq: 5),
+        .init(tabId: "tab-10", lastActiveAt: 100.0, activeSeq: 5),
+        .init(tabId: "tab-2", lastActiveAt: 100.0, activeSeq: 5),
+    ]),
+    "tab-10",
+    "equal-timestamp tie-break picks tab-10 over tab-9 (numeric suffix, not string sort)"
+)
+
+expectEqual(
+    NativeForegroundSlotPolicy.selectBestFallbackTabId(from: [
+        .init(tabId: "tab-9", lastActiveAt: 100.0, activeSeq: 4),
+        .init(tabId: "tab-3", lastActiveAt: 120.0, activeSeq: 6),
+        .init(tabId: "tab-10", lastActiveAt: 110.0, activeSeq: 5),
+    ]),
+    "tab-3",
+    "recency timestamp wins over higher tab number"
+)
+
+expectEqual(
+    NativeForegroundSlotPolicy.selectBestFallbackTabId(from: [
+        .init(tabId: "tab-10", lastActiveAt: 200.0, activeSeq: 8),
+        .init(tabId: "tab-4", lastActiveAt: 200.0, activeSeq: 9),
+    ]),
+    "tab-4",
+    "monotonic activeSeq breaks identical uptime ties"
+)
+
+// wantsNewTab without explicit tabId returns empty so existing foreground tab is not overwritten
+expectEqual(
+    NativeForegroundSlotPolicy.resolveForegroundCommandTabId(
+        explicitTabId: "",
+        isActiveChat: true,
+        activeBrowserTabId: "tab-1",
+        lastDisplayedSlotIsForeground: true,
+        hasSlotForActiveBrowserTab: true,
+        rememberedTabId: "tab-1",
+        hasSlotForRememberedTab: true,
+        candidates: [.init(tabId: "tab-1", lastActiveAt: 10.0, activeSeq: 1)],
+        wantsNewTab: true
+    ),
+    "",
+    "foreground newTab without explicit tabId must not overwrite existing tab-1"
+)
+
+// Explicit tabId always wins even with wantsNewTab
+expectEqual(
+    NativeForegroundSlotPolicy.resolveForegroundCommandTabId(
+        explicitTabId: "tab-5",
+        isActiveChat: true,
+        activeBrowserTabId: "tab-1",
+        lastDisplayedSlotIsForeground: true,
+        hasSlotForActiveBrowserTab: true,
+        rememberedTabId: "tab-1",
+        hasSlotForRememberedTab: true,
+        candidates: [],
+        wantsNewTab: true
+    ),
+    "tab-5",
+    "explicit foreground tabId wins"
+)
+
+// 4c. Orphan slot adoption predicate
+expectEqual(
+    NativeForegroundSlotPolicy.shouldAdoptOrphanSlot(hasOrphanSlot: true, targetTabId: "tab-1", hasTargetSlot: false),
+    true,
+    "adopt orphan slot when orphan exists and named target slot does not exist"
+)
+expectEqual(
+    NativeForegroundSlotPolicy.shouldAdoptOrphanSlot(hasOrphanSlot: true, targetTabId: "tab-1", hasTargetSlot: true),
+    false,
+    "do not adopt orphan slot when target slot already exists"
+)
+expectEqual(
+    NativeForegroundSlotPolicy.shouldAdoptOrphanSlot(hasOrphanSlot: true, targetTabId: "   ", hasTargetSlot: false),
+    false,
+    "do not adopt orphan slot into empty tabId"
+)
+expectEqual(
+    NativeForegroundSlotPolicy.shouldAdoptOrphanSlot(hasOrphanSlot: false, targetTabId: "tab-1", hasTargetSlot: false),
+    false,
+    "do not adopt when no orphan slot exists"
+)
+
 print("SWIFT_ALL_NATIVE_POLICIES_OK")
 `;
 
@@ -334,7 +459,7 @@ test("macos/main.swift implements upload, direct ~/Downloads download, popup win
   // Automation command lifecycle tracks activeAutomationCommandIds and clears prior user gesture
   assert.match(
     swiftSrc,
-    /if slot\.isBackground\s*\{\s*slot\.activeAutomationCommandIds\.insert\(cmdId\)\s*\(bwv as\? BackgroundAutomationWebView\)\?\.clearUserInteraction\(\)\s*\}/,
+    /if slot\.isBackground(?:\s*&&\s*!silent)?\s*\{\s*slot\.activeAutomationCommandIds\.insert\(cmdId\)\s*\(bwv as\? BackgroundAutomationWebView\)\?\.clearUserInteraction\(\)\s*\}/,
   );
   assert.match(
     swiftSrc,
@@ -435,6 +560,38 @@ test("macos/main.swift implements upload, direct ~/Downloads download, popup win
   assert.match(swiftSrc, /buildPrintBridgeUserScript\(handlerName: innerBrowserHandlerName, forMainFrameOnly: false\)/);
   assert.match(swiftSrc, /keyEquivalent: "p"/);
   assert.match(swiftSrc, /wv\.printOperation\(with: printInfo\)/);
+
+  // 11. Foreground slot routing, recency fallback & orphan slot adoption contracts
+  const resolveCmdBlock = extractBalancedBlock(swiftSrc, "private func resolvedCommandTabId(");
+  assert.match(resolveCmdBlock, /NativeForegroundSlotPolicy\.resolveForegroundCommandTabId/);
+  assert.match(resolveCmdBlock, /lastDisplayedSlotIsForeground:\s*lastDisplayedSlotSource == \.foreground/);
+  assert.doesNotMatch(resolveCmdBlock, /\.sorted\(\)\s*\.last/);
+
+  const adoptBlock = extractBalancedBlock(swiftSrc, "private func adoptOrphanForegroundSlotIfNeeded(");
+  assert.match(adoptBlock, /NativeForegroundSlotPolicy\.shouldAdoptOrphanSlot/);
+  assert.match(adoptBlock, /browserSlots\.removeValue\(forKey:\s*normChat\)/);
+  assert.match(adoptBlock, /orphan\.tabId = normTab/);
+  assert.match(adoptBlock, /orphan\.slotKey = targetKey/);
+  assert.match(adoptBlock, /browserSlots\[targetKey\] = orphan/);
+
+  const syncBoundsBlock = extractBalancedBlock(swiftSrc, "private func handleSyncBounds(_ dict: [String: Any])");
+  assert.match(syncBoundsBlock, /adoptOrphanForegroundSlotIfNeeded\(chatId:\s*normActiveChat,\s*intoTabId:\s*tabId\)/);
+  assert.match(syncBoundsBlock, /emitBrowserNavState\(for:\s*adoptedSlot,\s*force:\s*true,\s*forceDirectServerSync:\s*true\)/);
+
+  const ensureFgBlock = extractBalancedBlock(
+    swiftSrc,
+    'private func ensureBrowserSlot(chatId: String, tabId: String = "", adoptOrphan: Bool = true) -> BrowserChatSlot?',
+  );
+  assert.match(ensureFgBlock, /if adoptOrphan,\s*!normTab\.isEmpty,\s*let adopted = adoptOrphanForegroundSlotIfNeeded\(chatId:\s*normChat,\s*intoTabId:\s*normTab\)/);
+
+  const teardownFgBlock = extractBalancedBlock(swiftSrc, "private func teardownBrowserSlot(slotKey key: String)");
+  assert.match(teardownFgBlock, /selectBestFallbackForegroundTabId\(forChatId:\s*slot\.chatId\)/);
+  assert.doesNotMatch(teardownFgBlock, /\.sorted\(\)\s*\.last/);
+
+  const execCmdBlock = extractBalancedBlock(swiftSrc, "private func executeAgentCommand(");
+  assert.match(execCmdBlock, /if target == \.foreground \{[\s\S]*?case "switch_tab":[\s\S]*?case "new_tab":/);
+  assert.match(execCmdBlock, /ensureBrowserSlot\(chatId:\s*normChat,\s*tabId:\s*targetTabId,\s*adoptOrphan:\s*false\)/);
+  assert.match(execCmdBlock, /ensureBrowserSlot\(chatId:\s*normChat,\s*tabId:\s*resolvedTargetTabId,\s*adoptOrphan:\s*!wantsNewFgSlot\)/);
 });
 
 test("app.js showToast supports action button, native browser occlusion avoidance with clamped maxWidth, and native download events", () => {

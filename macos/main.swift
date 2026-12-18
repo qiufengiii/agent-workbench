@@ -146,8 +146,8 @@ private final class ForegroundBrowserWebView: WKWebView {
 
 private final class BrowserChatSlot {
     let chatId: String
-    let tabId: String
-    let slotKey: String
+    var tabId: String
+    var slotKey: String
     let source: BrowserSlotSource
     let webView: WKWebView
     var kvoObservations: [NSKeyValueObservation] = []
@@ -161,6 +161,8 @@ private final class BrowserChatSlot {
     var isRecoveringAfterTermination: Bool = false
     var pendingNavWaiters: [PendingNavWaiter] = []
     var activeAutomationCommandIds: Set<String> = []
+    var lastActiveAt: TimeInterval = ProcessInfo.processInfo.systemUptime
+    var lastActiveSeq: UInt64 = 0
 
     var isBackground: Bool { source == .background }
 
@@ -558,6 +560,96 @@ private final class BrowserPopupEntry {
         self.parentChatId = parentChatId
         self.isMainAppOpener = isMainAppOpener
         self.isHiddenDownloadPopup = isHiddenDownloadPopup
+    }
+}
+
+internal enum NativeForegroundSlotPolicy {
+    struct CandidateSlot: Equatable {
+        let tabId: String
+        let lastActiveAt: Double
+        let activeSeq: UInt64
+    }
+
+    static func trailingNumber(in tabId: String) -> Int? {
+        let trimmed = tabId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        var digits = ""
+        for ch in trimmed.reversed() {
+            if ch.isASCII, ch.isNumber {
+                digits.append(ch)
+            } else {
+                break
+            }
+        }
+        guard !digits.isEmpty else { return nil }
+        return Int(String(digits.reversed()))
+    }
+
+    static func isHigherPriority(_ lhs: CandidateSlot, than rhs: CandidateSlot) -> Bool {
+        if lhs.lastActiveAt != rhs.lastActiveAt {
+            return lhs.lastActiveAt > rhs.lastActiveAt
+        }
+        if lhs.activeSeq != rhs.activeSeq {
+            return lhs.activeSeq > rhs.activeSeq
+        }
+        switch (trailingNumber(in: lhs.tabId), trailingNumber(in: rhs.tabId)) {
+        case let (lNum?, rNum?) where lNum != rNum:
+            return lNum > rNum
+        default:
+            return lhs.tabId > rhs.tabId
+        }
+    }
+
+    static func selectBestFallbackTabId(from candidates: [CandidateSlot]) -> String? {
+        let nonEmpty = candidates.filter { !$0.tabId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard var best = nonEmpty.first else { return nil }
+        for candidate in nonEmpty.dropFirst() {
+            if isHigherPriority(candidate, than: best) {
+                best = candidate
+            }
+        }
+        return best.tabId
+    }
+
+    static func resolveForegroundCommandTabId(
+        explicitTabId: String,
+        isActiveChat: Bool,
+        activeBrowserTabId: String,
+        lastDisplayedSlotIsForeground: Bool,
+        hasSlotForActiveBrowserTab: Bool,
+        rememberedTabId: String,
+        hasSlotForRememberedTab: Bool,
+        candidates: [CandidateSlot],
+        wantsNewTab: Bool = false
+    ) -> String {
+        let explicit = explicitTabId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !explicit.isEmpty {
+            return explicit
+        }
+        if wantsNewTab {
+            return ""
+        }
+        let activeTab = activeBrowserTabId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isActiveChat && !activeTab.isEmpty && (hasSlotForActiveBrowserTab || lastDisplayedSlotIsForeground) {
+            return activeTab
+        }
+        let remembered = rememberedTabId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !remembered.isEmpty && hasSlotForRememberedTab {
+            return remembered
+        }
+        if let best = selectBestFallbackTabId(from: candidates) {
+            return best
+        }
+        return ""
+    }
+
+    static func shouldAdoptOrphanSlot(
+        hasOrphanSlot: Bool,
+        targetTabId: String,
+        hasTargetSlot: Bool
+    ) -> Bool {
+        let cleanTarget = targetTabId.trimmingCharacters(in: .whitespacesAndNewlines)
+        return hasOrphanSlot && !cleanTarget.isEmpty && !hasTargetSlot
     }
 }
 
@@ -2021,6 +2113,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     private var consecutiveZeroNativeSSEPolls: Int = 0
     private var mainWebViewNeedsReload: Bool = false
     private var lastActiveForegroundTabIdByChat: [String: String] = [:]
+    private var foregroundSlotActiveSeq: UInt64 = 0
     private var recentNativeCommandIds: [String: TimeInterval] = [:]
     private let recentNativeCommandDedupTTL: TimeInterval = 300.0
     private let recentNativeCommandMaxEntries: Int = 500
@@ -3123,9 +3216,10 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         let params = (dict["params"] as? [String: Any]) ?? [:]
         let target = resolvedCommandTarget(from: dict, params: params)
         let normCmd = action.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let wantsNewTab = (normCmd == "new_tab") || boolValue(dict["newTab"]) || boolValue(params["newTab"])
         let tabId = (target == .background && normCmd == "new_tab")
             ? explicitCommandTabId(from: dict, params: params)
-            : resolvedCommandTabId(from: dict, params: params, chatId: chatId, target: target)
+            : resolvedCommandTabId(from: dict, params: params, chatId: chatId, target: target, wantsNewTab: wantsNewTab)
         let evictedTabIds = extractEvictedTabIds(from: dict, params: params)
         let silent = boolValue(dict["silent"]) || boolValue(params["silent"])
 
@@ -3138,7 +3232,8 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             target: target,
             directHttp: true,
             evictedTabIds: evictedTabIds,
-            silent: silent
+            silent: silent,
+            wantsNewTab: wantsNewTab
         )
     }
 
@@ -3949,23 +4044,80 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         ]
     }
 
+    private func touchForegroundSlot(_ slot: BrowserChatSlot) {
+        guard !slot.isBackground else { return }
+        foregroundSlotActiveSeq &+= 1
+        slot.lastActiveAt = ProcessInfo.processInfo.systemUptime
+        slot.lastActiveSeq = foregroundSlotActiveSeq
+    }
+
+    private func selectBestFallbackForegroundTabId(forChatId chatId: String) -> String? {
+        let normChat = normalizedChatId(chatId)
+        let candidates: [NativeForegroundSlotPolicy.CandidateSlot] = browserSlots.values
+            .filter { $0.chatId == normChat && !$0.tabId.isEmpty }
+            .map {
+                NativeForegroundSlotPolicy.CandidateSlot(
+                    tabId: $0.tabId,
+                    lastActiveAt: $0.lastActiveAt,
+                    activeSeq: $0.lastActiveSeq
+                )
+            }
+        return NativeForegroundSlotPolicy.selectBestFallbackTabId(from: candidates)
+    }
+
     private func recordActiveForegroundTab(chatId: String, tabId: String) {
         let normChat = normalizedChatId(chatId)
         let normTab = normalizedTabId(tabId)
         guard !normTab.isEmpty else { return }
         lastActiveForegroundTabIdByChat[normChat] = normTab
+        if let existing = browserSlots[foregroundSlotKey(chatId: normChat, tabId: normTab)] {
+            touchForegroundSlot(existing)
+        }
     }
 
     @discardableResult
-    private func ensureBrowserSlot(chatId: String, tabId: String = "") -> BrowserChatSlot? {
+    private func adoptOrphanForegroundSlotIfNeeded(chatId: String, intoTabId tabId: String) -> BrowserChatSlot? {
         let normChat = normalizedChatId(chatId)
         let normTab = normalizedTabId(tabId)
-        if !normTab.isEmpty {
-            recordActiveForegroundTab(chatId: normChat, tabId: normTab)
+        let targetKey = foregroundSlotKey(chatId: normChat, tabId: normTab)
+        guard NativeForegroundSlotPolicy.shouldAdoptOrphanSlot(
+            hasOrphanSlot: browserSlots[normChat] != nil,
+            targetTabId: normTab,
+            hasTargetSlot: browserSlots[targetKey] != nil
+        ) else {
+            return nil
         }
+        guard let orphan = browserSlots.removeValue(forKey: normChat) else { return nil }
+        orphan.tabId = normTab
+        orphan.slotKey = targetKey
+        orphan.lastEmittedNavSignature = ""
+        orphan.lastDirectNavSentSignature = ""
+        touchForegroundSlot(orphan)
+        browserSlots[targetKey] = orphan
+        recordActiveForegroundTab(chatId: normChat, tabId: normTab)
+        logNativeBrowser("adopted orphan foreground slot \(normChat) -> \(targetKey)")
+        return orphan
+    }
+
+    @discardableResult
+    private func ensureBrowserSlot(chatId: String, tabId: String = "", adoptOrphan: Bool = true) -> BrowserChatSlot? {
+        let normChat = normalizedChatId(chatId)
+        let normTab = normalizedTabId(tabId)
         let key = foregroundSlotKey(chatId: normChat, tabId: normTab)
         if let existing = browserSlots[key] {
+            touchForegroundSlot(existing)
+            if !normTab.isEmpty {
+                recordActiveForegroundTab(chatId: normChat, tabId: normTab)
+            }
             return existing
+        }
+        if adoptOrphan,
+           !normTab.isEmpty,
+           let adopted = adoptOrphanForegroundSlotIfNeeded(chatId: normChat, intoTabId: normTab) {
+            return adopted
+        }
+        if !normTab.isEmpty {
+            recordActiveForegroundTab(chatId: normChat, tabId: normTab)
         }
         guard let container = containerView else { return nil }
 
@@ -3986,6 +4138,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         }
 
         let slot = BrowserChatSlot(chatId: normChat, tabId: normTab, slotKey: key, source: .foreground, webView: bwv)
+        touchForegroundSlot(slot)
         attachNavObservers(to: slot)
 
         browserSlots[key] = slot
@@ -4161,12 +4314,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             activeBrowserTabId = ""
         }
         if !slot.tabId.isEmpty && lastActiveForegroundTabIdByChat[slot.chatId] == slot.tabId {
-            let fallbackTab = browserSlots.values
-                .filter { $0.chatId == slot.chatId && !$0.tabId.isEmpty }
-                .map { $0.tabId }
-                .sorted()
-                .last
-            if let fallbackTab = fallbackTab {
+            if let fallbackTab = selectBestFallbackForegroundTabId(forChatId: slot.chatId) {
                 lastActiveForegroundTabIdByChat[slot.chatId] = fallbackTab
             } else {
                 lastActiveForegroundTabIdByChat.removeValue(forKey: slot.chatId)
@@ -4531,6 +4679,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             return
         }
 
+        var adoptedOrphanSlot: BrowserChatSlot? = nil
         if canRecordForegroundTab {
             activeBrowserTabId = tabId
             if displaySlot == .foreground && !tabId.isEmpty {
@@ -4540,6 +4689,9 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             activeBrowserTabId = ""
         } else if chatChanged {
             activeBrowserTabId = ""
+        }
+        if canRecordForegroundTab && displaySlot == .foreground && !tabId.isEmpty {
+            adoptedOrphanSlot = adoptOrphanForegroundSlotIfNeeded(chatId: normActiveChat, intoTabId: tabId)
         }
         if displaySlot == .background {
             displayedBackgroundTabId = resolvedUIBackgroundTabId(from: dict, chatId: normActiveChat, preferDisplayed: false)
@@ -4554,6 +4706,9 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             lastBrowserBoundsCSS = (x: x, y: y, width: width, height: height)
         }
         applyBrowserBounds()
+        if let adoptedSlot = adoptedOrphanSlot {
+            emitBrowserNavState(for: adoptedSlot, force: true, forceDirectServerSync: true)
+        }
 
         // Fallback load: if syncBounds reveals a freshly created/unloaded slot with a known target URL, load it immediately
         let revealTabId = displaySlot == .background ? displayedBackgroundTabId : activeBrowserTabId
@@ -4655,10 +4810,21 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 ? resolvedUIBackgroundTabId(from: dict, chatId: chatId)
                 : resolvedTabId(from: dict)
             let rawUrl = (dict["url"] as? String) ?? ""
-            guard let slot = ensureSlot(chatId: chatId, tabId: tabId, source: slotSource) else { return }
+            let adoptedOrphan: BrowserChatSlot? = (slotSource == .foreground && !tabId.isEmpty)
+                ? adoptOrphanForegroundSlotIfNeeded(chatId: chatId, intoTabId: tabId)
+                : nil
+            guard let slot = adoptedOrphan ?? ensureSlot(chatId: chatId, tabId: tabId, source: slotSource) else { return }
             guard let url = normalizeBrowserURL(rawUrl, allowAbout: true) else {
                 slot.lastError = "无效的网址：\(rawUrl)"
                 emitBrowserNavState(for: slot, loadingOverride: false, force: true)
+                return
+            }
+            if adoptedOrphan != nil,
+               slot.lastError.isEmpty,
+               !slot.needsReloadAfterTermination,
+               (slot.webView.url?.absoluteString == url.absoluteString || slot.lastLoadedURL == url.absoluteString),
+               (slot.webView.isLoading || slot.webView.url != nil) {
+                emitBrowserNavState(for: slot, force: true, forceDirectServerSync: true)
                 return
             }
             slot.lastError = ""
@@ -4837,9 +5003,10 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             let params = (dict["params"] as? [String: Any]) ?? [:]
             let target = resolvedCommandTarget(from: dict, params: params)
             let normCmd = command.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let wantsNewTab = (normCmd == "new_tab") || boolValue(dict["newTab"]) || boolValue(params["newTab"])
             let tabId = (target == .background && normCmd == "new_tab")
                 ? explicitCommandTabId(from: dict, params: params)
-                : resolvedCommandTabId(from: dict, params: params, chatId: chatId, target: target)
+                : resolvedCommandTabId(from: dict, params: params, chatId: chatId, target: target, wantsNewTab: wantsNewTab)
             let evictedTabIds = extractEvictedTabIds(from: dict, params: params)
             let silent = boolValue(dict["silent"]) || boolValue(params["silent"])
             executeAgentCommand(
@@ -4850,7 +5017,8 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 params: params,
                 target: target,
                 evictedTabIds: evictedTabIds,
-                silent: silent
+                silent: silent,
+                wantsNewTab: wantsNewTab
             )
 
         default:
@@ -4913,7 +5081,8 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         from dict: [String: Any],
         params: [String: Any],
         chatId: String,
-        target: BrowserSlotSource
+        target: BrowserSlotSource,
+        wantsNewTab: Bool = false
     ) -> String {
         let normChat = normalizedChatId(chatId)
         if target == .background {
@@ -4930,31 +5099,31 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             return defaultBackgroundTabId
         }
         let topTab = resolvedTabId(from: dict)
-        if !topTab.isEmpty {
-            return topTab
-        }
         let paramTab = resolvedTabId(from: params)
-        if !paramTab.isEmpty {
-            return paramTab
-        }
-        if normChat == normalizedChatId(activeChatId),
-           !activeBrowserTabId.isEmpty,
-           existingSlot(chatId: normChat, tabId: activeBrowserTabId, source: .foreground) != nil {
-            return activeBrowserTabId
-        }
-        if let rememberedTab = lastActiveForegroundTabIdByChat[normChat],
-           !rememberedTab.isEmpty,
-           existingSlot(chatId: normChat, tabId: rememberedTab, source: .foreground) != nil {
-            return rememberedTab
-        }
-        if let deterministicTab = browserSlots.values
-            .filter({ $0.chatId == normChat && !$0.tabId.isEmpty })
-            .map({ $0.tabId })
-            .sorted()
-            .last {
-            return deterministicTab
-        }
-        return ""
+        let explicitFgTab = !topTab.isEmpty ? topTab : paramTab
+        let candidates: [NativeForegroundSlotPolicy.CandidateSlot] = browserSlots.values
+            .filter { $0.chatId == normChat && !$0.tabId.isEmpty }
+            .map {
+                NativeForegroundSlotPolicy.CandidateSlot(
+                    tabId: $0.tabId,
+                    lastActiveAt: $0.lastActiveAt,
+                    activeSeq: $0.lastActiveSeq
+                )
+            }
+        let remembered = lastActiveForegroundTabIdByChat[normChat] ?? ""
+        return NativeForegroundSlotPolicy.resolveForegroundCommandTabId(
+            explicitTabId: explicitFgTab,
+            isActiveChat: normChat == normalizedChatId(activeChatId),
+            activeBrowserTabId: activeBrowserTabId,
+            lastDisplayedSlotIsForeground: lastDisplayedSlotSource == .foreground,
+            hasSlotForActiveBrowserTab: !activeBrowserTabId.isEmpty
+                && existingSlot(chatId: normChat, tabId: activeBrowserTabId, source: .foreground) != nil,
+            rememberedTabId: remembered,
+            hasSlotForRememberedTab: !remembered.isEmpty
+                && existingSlot(chatId: normChat, tabId: remembered, source: .foreground) != nil,
+            candidates: candidates,
+            wantsNewTab: wantsNewTab
+        )
     }
 
     private func handleInnerBrowserMessage(_ dict: [String: Any], message: WKScriptMessage) {
@@ -5406,7 +5575,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         }
 
         var enrichedResult = result
-        if injectResultTabId, target == .background, !tabId.isEmpty, var dictRes = result as? [String: Any] {
+        if injectResultTabId, !tabId.isEmpty, var dictRes = result as? [String: Any] {
             if dictRes["tabId"] == nil {
                 dictRes["tabId"] = tabId
             }
@@ -5551,7 +5720,8 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         target: BrowserSlotSource = .background,
         directHttp: Bool = false,
         evictedTabIds: [String] = [],
-        silent: Bool = false
+        silent: Bool = false,
+        wantsNewTab: Bool = false
     ) {
         guard !cmdId.isEmpty else { return }
         if !silent {
@@ -5785,6 +5955,104 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             }
         }
 
+        if target == .foreground {
+            switch cmd {
+            case "switch_tab":
+                let targetTabId = normalizedTabId(tabId)
+                guard !targetTabId.isEmpty,
+                      let slot = existingSlot(chatId: normChat, tabId: targetTabId, source: .foreground) else {
+                    dispatchCommandResult(
+                        cmdId: cmdId,
+                        chatId: chatId,
+                        tabId: targetTabId,
+                        target: .foreground,
+                        ok: false,
+                        result: nil,
+                        error: "未找到指定的前台浏览器标签页：\(targetTabId.isEmpty ? "(空)" : targetTabId)",
+                        directHttp: directHttp
+                    )
+                    return
+                }
+                ensureSlotMountedWithNonZeroFrame(slot)
+                touchForegroundSlot(slot)
+                recordActiveForegroundTab(chatId: normChat, tabId: slot.tabId)
+                emitBrowserNavState(for: slot, force: true)
+                let bwv = slot.webView
+                dispatchCommandResult(
+                    cmdId: cmdId,
+                    chatId: chatId,
+                    tabId: slot.tabId,
+                    target: .foreground,
+                    ok: true,
+                    result: [
+                        "tabId": slot.tabId,
+                        "url": bwv.url?.absoluteString ?? slot.lastLoadedURL,
+                        "title": bwv.title ?? "",
+                        "loading": bwv.isLoading,
+                        "canGoBack": bwv.canGoBack,
+                        "canGoForward": bwv.canGoForward,
+                        "target": BrowserSlotSource.foreground.rawValue,
+                    ],
+                    directHttp: directHttp
+                )
+                return
+
+            case "new_tab":
+                let targetTabId = normalizedTabId(tabId)
+                guard let slot = ensureBrowserSlot(chatId: normChat, tabId: targetTabId, adoptOrphan: false) else {
+                    dispatchCommandResult(
+                        cmdId: cmdId,
+                        chatId: chatId,
+                        tabId: targetTabId,
+                        target: .foreground,
+                        ok: false,
+                        result: nil,
+                        error: "原生浏览器容器未就绪",
+                        directHttp: directHttp
+                    )
+                    return
+                }
+                ensureSlotMountedWithNonZeroFrame(slot)
+                let rawUrl = ((params["url"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if rawUrl.isEmpty {
+                    let curUrl = slot.webView.url?.absoluteString ?? ""
+                    let curTitle = slot.webView.title ?? ""
+                    emitBrowserNavState(for: slot, loadingOverride: false, force: true)
+                    dispatchCommandResult(
+                        cmdId: cmdId,
+                        chatId: chatId,
+                        tabId: slot.tabId,
+                        target: .foreground,
+                        ok: true,
+                        result: [
+                            "tabId": slot.tabId,
+                            "url": curUrl,
+                            "title": curTitle,
+                            "loading": false,
+                            "target": BrowserSlotSource.foreground.rawValue,
+                        ],
+                        directHttp: directHttp
+                    )
+                    return
+                }
+                performAgentCommand(
+                    cmdId: cmdId,
+                    chatId: chatId,
+                    slot: slot,
+                    cmd: "navigate",
+                    rawCommand: command,
+                    params: params,
+                    target: .foreground,
+                    directHttp: directHttp,
+                    silent: silent
+                )
+                return
+
+            default:
+                break
+            }
+        }
+
         let resolvedTargetTabId = target == .foreground
             ? normalizedTabId(tabId)
             : normalizedBackgroundTabId(tabId, chatId: normChat)
@@ -5792,8 +6060,9 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         if silent {
             slotOpt = existingSlot(chatId: normChat, tabId: resolvedTargetTabId, source: target)
         } else {
+            let wantsNewFgSlot = (target == .foreground) && (wantsNewTab || cmd == "new_tab" || boolValue(params["newTab"]))
             slotOpt = target == .foreground
-                ? ensureBrowserSlot(chatId: normChat, tabId: resolvedTargetTabId)
+                ? ensureBrowserSlot(chatId: normChat, tabId: resolvedTargetTabId, adoptOrphan: !wantsNewFgSlot)
                 : ensureAutomationSlot(chatId: normChat, tabId: resolvedTargetTabId, makeActive: false)
         }
         guard let slot = slotOpt else {
@@ -5840,7 +6109,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                         self.dispatchCommandResult(
                             cmdId: cmdId,
                             chatId: chatId,
-                            tabId: slotTabId,
+                            tabId: slot?.tabId ?? slotTabId,
                             target: target,
                             ok: false,
                             result: nil,
@@ -5872,6 +6141,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 registerNavWaiter(on: slot, timeoutMs: 12000.0) { [weak self, weak slot] ok, errMsg in
                     guard let self = self else { return }
                     guard ok, let slot = slot else {
+                        let currentTabId = slot?.tabId ?? slotTabId
                         if let slot = slot, slot.isRecoveringAfterTermination {
                             slot.isRecoveringAfterTermination = false
                             slot.needsReloadAfterTermination = !slot.lastLoadedURL.isEmpty
@@ -5883,7 +6153,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                         self.dispatchCommandResult(
                             cmdId: cmdId,
                             chatId: chatId,
-                            tabId: slotTabId,
+                            tabId: currentTabId,
                             target: target,
                             ok: false,
                             result: nil,
@@ -5937,6 +6207,9 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     ) {
         let slotTabId = slot.tabId
         let bwv = slot.webView
+        if !slot.isBackground && !silent {
+            touchForegroundSlot(slot)
+        }
         if slot.isBackground && !silent {
             slot.activeAutomationCommandIds.insert(cmdId)
             (bwv as? BackgroundAutomationWebView)?.clearUserInteraction()
@@ -5946,7 +6219,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         case "navigate":
             let rawUrl = (params["url"] as? String) ?? ""
             guard let url = normalizeBrowserURL(rawUrl, allowAbout: true) else {
-                dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: slotTabId, target: target, ok: false, result: nil, error: "无效的网址：\(rawUrl)", directHttp: directHttp)
+                dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: slot.tabId, target: target, ok: false, result: nil, error: "无效的网址：\(rawUrl)", directHttp: directHttp)
                 return
             }
             let timeoutMs = max(1000.0, min(60000.0, doubleValue(params["timeoutMs"]) ?? 15000.0))
@@ -5960,13 +6233,14 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             registerNavWaiter(on: slot, timeoutMs: timeoutMs, settleIfIdleMs: settleMs) { [weak self, weak slot] ok, errMsg in
                 guard let self = self else { return }
                 let finalize = {
+                    let currentTabId = slot?.tabId ?? slotTabId
                     let curUrl = slot?.webView.url?.absoluteString ?? url.absoluteString
                     let curTitle = slot?.webView.title ?? ""
                     if ok {
                         self.dispatchCommandResult(
                             cmdId: cmdId,
                             chatId: chatId,
-                            tabId: slotTabId,
+                            tabId: currentTabId,
                             target: target,
                             ok: true,
                             result: ["url": curUrl, "title": curTitle, "loading": false],
@@ -5976,7 +6250,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                         self.dispatchCommandResult(
                             cmdId: cmdId,
                             chatId: chatId,
-                            tabId: slotTabId,
+                            tabId: currentTabId,
                             target: target,
                             ok: false,
                             result: ["url": curUrl, "title": curTitle, "loading": false],
@@ -5998,7 +6272,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 dispatchCommandResult(
                     cmdId: cmdId,
                     chatId: chatId,
-                    tabId: slotTabId,
+                    tabId: slot.tabId,
                     target: target,
                     ok: true,
                     result: ["url": bwv.url?.absoluteString ?? "", "title": bwv.title ?? "", "navigated": false],
@@ -6010,7 +6284,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 dispatchCommandResult(
                     cmdId: cmdId,
                     chatId: chatId,
-                    tabId: slotTabId,
+                    tabId: slot.tabId,
                     target: target,
                     ok: true,
                     result: ["url": bwv.url?.absoluteString ?? "", "title": bwv.title ?? "", "navigated": false],
@@ -6022,12 +6296,13 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             if cmd == "reload" && slot.isRecoveringAfterTermination {
                 registerNavWaiter(on: slot, timeoutMs: timeoutMs) { [weak self, weak slot] ok, errMsg in
                     guard let self = self else { return }
+                    let currentTabId = slot?.tabId ?? slotTabId
                     let curUrl = slot?.webView.url?.absoluteString ?? slot?.lastLoadedURL ?? ""
                     let curTitle = slot?.webView.title ?? ""
                     if ok {
-                        self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: slotTabId, target: target, ok: true, result: ["url": curUrl, "title": curTitle], directHttp: directHttp)
+                        self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: currentTabId, target: target, ok: true, result: ["url": curUrl, "title": curTitle], directHttp: directHttp)
                     } else {
-                        self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: slotTabId, target: target, ok: false, result: ["url": curUrl, "title": curTitle], error: errMsg ?? "导航失败", directHttp: directHttp)
+                        self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: currentTabId, target: target, ok: false, result: ["url": curUrl, "title": curTitle], error: errMsg ?? "导航失败", directHttp: directHttp)
                     }
                 }
                 return
@@ -6043,12 +6318,13 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             }
             registerNavWaiter(on: slot, timeoutMs: timeoutMs, settleIfIdleMs: recoverTargetUrl != nil ? nil : 300.0) { [weak self, weak slot] ok, errMsg in
                 guard let self = self else { return }
+                let currentTabId = slot?.tabId ?? slotTabId
                 let curUrl = slot?.webView.url?.absoluteString ?? slot?.lastLoadedURL ?? ""
                 let curTitle = slot?.webView.title ?? ""
                 if ok {
                     slot?.isRecoveringAfterTermination = false
                     slot?.needsReloadAfterTermination = false
-                    self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: slotTabId, target: target, ok: true, result: ["url": curUrl, "title": curTitle], directHttp: directHttp)
+                    self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: currentTabId, target: target, ok: true, result: ["url": curUrl, "title": curTitle], directHttp: directHttp)
                 } else {
                     if let slot = slot, slot.isRecoveringAfterTermination {
                         slot.isRecoveringAfterTermination = false
@@ -6058,7 +6334,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                         }
                         self.resolveNavWaiters(on: slot, ok: false, error: errMsg ?? "导航失败")
                     }
-                    self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: slotTabId, target: target, ok: false, result: ["url": curUrl, "title": curTitle], error: errMsg ?? "导航失败", directHttp: directHttp)
+                    self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: currentTabId, target: target, ok: false, result: ["url": curUrl, "title": curTitle], error: errMsg ?? "导航失败", directHttp: directHttp)
                 }
             }
             if cmd == "reload" {
@@ -6108,22 +6384,23 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                     return
                 }
                 let targetWV = slot.webView
-                self.takeWebViewSnapshotWithTimeout(targetWV) { [weak self, weak targetWV] image, errMsg in
+                self.takeWebViewSnapshotWithTimeout(targetWV) { [weak self, weak slot, weak targetWV] image, errMsg in
                     guard let self = self else { return }
+                    let currentTabId = slot?.tabId ?? slotTabId
                     let url = targetWV?.url?.absoluteString ?? fallbackUrl
                     let title = targetWV?.title ?? ""
                     if let errMsg = errMsg {
-                        self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: slotTabId, target: target, ok: false, result: nil, error: errMsg, directHttp: directHttp)
+                        self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: currentTabId, target: target, ok: false, result: nil, error: errMsg, directHttp: directHttp)
                         return
                     }
                     guard let image = image, let base64 = self.pngBase64(from: image) else {
-                        self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: slotTabId, target: target, ok: false, result: nil, error: "截图编码 PNG 失败", directHttp: directHttp)
+                        self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: currentTabId, target: target, ok: false, result: nil, error: "截图编码 PNG 失败", directHttp: directHttp)
                         return
                     }
                     self.dispatchCommandResult(
                         cmdId: cmdId,
                         chatId: chatId,
-                        tabId: slotTabId,
+                        tabId: currentTabId,
                         target: target,
                         ok: true,
                         result: ["dataBase64": base64, "url": url, "title": title],
@@ -6163,20 +6440,21 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 arguments: ["cmd": cmd, "params": safeParams],
                 in: nil,
                 in: .page
-            ) { [weak self] result in
+            ) { [weak self, weak slot] result in
                 guard let self = self else { return }
+                let currentTabId = slot?.tabId ?? slotTabId
                 switch result {
                 case .success(let value):
                     if let dict = value as? [String: Any] {
                         let ok = self.boolValue(dict["ok"])
                         let errStr = (dict["error"] as? String) ?? ""
                         let resVal = dict["result"]
-                        self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: slotTabId, target: target, ok: ok, result: resVal, error: errStr, directHttp: directHttp)
+                        self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: currentTabId, target: target, ok: ok, result: resVal, error: errStr, directHttp: directHttp)
                     } else {
-                        self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: slotTabId, target: target, ok: true, result: value, directHttp: directHttp)
+                        self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: currentTabId, target: target, ok: true, result: value, directHttp: directHttp)
                     }
                 case .failure(let error):
-                    self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: slotTabId, target: target, ok: false, result: nil, error: error.localizedDescription, directHttp: directHttp)
+                    self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: currentTabId, target: target, ok: false, result: nil, error: error.localizedDescription, directHttp: directHttp)
                 }
             }
 
@@ -6233,38 +6511,40 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
 
         let handleEvalOutcome: (Result<Any, Error>, Bool) -> Void = { [weak self, weak slot] outcome, canRetryAsStmt in
             guard let self = self else { return }
+            let currentTabId = slot?.tabId ?? slotTabId
             switch outcome {
             case .success(let value):
                 if let dict = value as? [String: Any] {
                     let ok = self.boolValue(dict["ok"])
                     let errStr = (dict["error"] as? String) ?? ""
-                    self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: slotTabId, target: target, ok: ok, result: dict["result"], error: errStr, directHttp: directHttp)
+                    self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: currentTabId, target: target, ok: ok, result: dict["result"], error: errStr, directHttp: directHttp)
                 } else {
-                    self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: slotTabId, target: target, ok: true, result: ["value": value], directHttp: directHttp)
+                    self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: currentTabId, target: target, ok: true, result: ["value": value], directHttp: directHttp)
                 }
             case .failure(let error):
                 if canRetryAsStmt, let bwv = slot?.webView {
-                    bwv.callAsyncJavaScript(stmtBody, arguments: [:], in: nil, in: .page) { [weak self] retryOutcome in
+                    bwv.callAsyncJavaScript(stmtBody, arguments: [:], in: nil, in: .page) { [weak self, weak slot] retryOutcome in
                         guard let self = self else { return }
+                        let retryTabId = slot?.tabId ?? currentTabId
                         switch retryOutcome {
                         case .success(let value):
                             if let dict = value as? [String: Any] {
                                 let ok = self.boolValue(dict["ok"])
                                 let errStr = (dict["error"] as? String) ?? ""
-                                self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: slotTabId, target: target, ok: ok, result: dict["result"], error: errStr, directHttp: directHttp)
+                                self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: retryTabId, target: target, ok: ok, result: dict["result"], error: errStr, directHttp: directHttp)
                             } else {
-                                self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: slotTabId, target: target, ok: true, result: ["value": value], directHttp: directHttp)
+                                self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: retryTabId, target: target, ok: true, result: ["value": value], directHttp: directHttp)
                             }
                         case .failure(let retryErr):
                             let nsErr = retryErr as NSError
                             let detail = (nsErr.userInfo["WKJavaScriptExceptionMessage"] as? String) ?? retryErr.localizedDescription
-                            self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: slotTabId, target: target, ok: false, result: nil, error: detail, directHttp: directHttp)
+                            self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: retryTabId, target: target, ok: false, result: nil, error: detail, directHttp: directHttp)
                         }
                     }
                 } else {
                     let nsErr = error as NSError
                     let detail = (nsErr.userInfo["WKJavaScriptExceptionMessage"] as? String) ?? error.localizedDescription
-                    self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: slotTabId, target: target, ok: false, result: nil, error: detail, directHttp: directHttp)
+                    self.dispatchCommandResult(cmdId: cmdId, chatId: chatId, tabId: currentTabId, target: target, ok: false, result: nil, error: detail, directHttp: directHttp)
                 }
             }
         }

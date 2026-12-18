@@ -6838,6 +6838,7 @@ export function createAdminServer(options = {}) {
       const summary = browserBridge.getSummary(chatId);
       return sendJson(res, 200, {
         ok: true,
+        activeForegroundTabId: summary.activeForegroundTabId || "",
         activeBackgroundTabId: bg.activeBackgroundTabId,
         tabs: bg.tabs,
         foregroundNavState: summary.foregroundNavState,
@@ -6884,6 +6885,10 @@ export function createAdminServer(options = {}) {
           url: closedInfo.summary.backgroundNavState?.url || "",
           title: closedInfo.summary.backgroundNavState?.title || "",
           loading: false,
+          bringToFront: false,
+          newTab: false,
+          reuseTab: false,
+          activeForegroundTabId: closedInfo.summary.activeForegroundTabId || "",
           activeBackgroundTabId: closedInfo.activeBackgroundTabId,
           backgroundTabs: closedInfo.tabs.map((t) => ({
             tabId: t.tabId,
@@ -6945,6 +6950,8 @@ export function createAdminServer(options = {}) {
       const rawTarget = (String(body.target || "").trim() || String(params.target || "").trim()).toLowerCase();
       const target = rawTarget === "foreground" ? "foreground" : "background";
       const tabId = String(body.tabId || params.tabId || "").trim();
+      const hasBringToFront = body.bringToFront !== undefined || params.bringToFront !== undefined;
+      const bringToFront = hasBringToFront ? Boolean(body.bringToFront ?? params.bringToFront) : undefined;
       const newTab = Boolean(body.newTab ?? params.newTab);
       const reuseTab = Boolean(body.reuseTab ?? params.reuseTab);
       const sameTab = Boolean(body.sameTab ?? params.sameTab);
@@ -6957,6 +6964,7 @@ export function createAdminServer(options = {}) {
         return sendJson(res, 200, {
           ok: true,
           result: {
+            activeForegroundTabId: summary.activeForegroundTabId || "",
             activeBackgroundTabId: bg.activeBackgroundTabId,
             tabs: bg.tabs,
             foregroundNavState: summary.foregroundNavState,
@@ -7026,6 +7034,7 @@ export function createAdminServer(options = {}) {
         params,
         target,
         tabId,
+        ...(hasBringToFront ? { bringToFront } : {}),
         newTab,
         reuseTab,
         sameTab,

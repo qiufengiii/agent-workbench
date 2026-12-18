@@ -11178,7 +11178,9 @@ export class CollabChatManager {
           const target = wantsForeground ? "foreground" : "background";
           const tabId = String(action.tabId || "").trim();
           const newTab = action.newTab === true;
-          const reuseTab = action.reuseTab === true || action.sameTab === true;
+          const sameTab = action.sameTab === true;
+          const reuseTab = action.reuseTab === true || sameTab;
+          const bringToFront = wantsForeground ? true : action.bringToFront === true;
           if (this.deps.resourceManager?.registerExplicitResource) {
             try {
               this.deps.resourceManager.registerExplicitResource(
@@ -11208,9 +11210,11 @@ export class CollabChatManager {
                 action: "navigate",
                 params: { url: targetUrl },
                 target,
+                ...(bringToFront ? { bringToFront: true } : {}),
                 ...(tabId ? { tabId } : {}),
                 ...(newTab ? { newTab: true } : {}),
                 ...(reuseTab ? { reuseTab: true } : {}),
+                ...(sameTab ? { sameTab: true } : {}),
                 timeoutMs: Number(action.timeoutMs || 15000),
               });
               navigated = true;
@@ -11236,8 +11240,7 @@ export class CollabChatManager {
             memberId: actor.id,
             memberLabel: actor.label,
           });
-          const targetDesc =
-            watch.target === "background" && watch.tabId ? `${watch.target}/${watch.tabId}` : watch.target;
+          const targetDesc = watch.tabId ? `${watch.target}/${watch.tabId}` : watch.target;
           return {
             ...base,
             ok: true,
