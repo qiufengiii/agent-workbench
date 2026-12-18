@@ -1555,6 +1555,20 @@ function collectValidActionsFromParsed(parsed, actions, parseErrors) {
   parseErrors.push("group-actions JSON 必须是包含 type 字段的对象或数组");
 }
 
+function normalizeInjectedCapabilityPacks(raw) {
+  if (!raw) return [];
+  const iterable = raw instanceof Set ? raw : Array.isArray(raw) ? raw : [];
+  const seen = new Set();
+  const out = [];
+  for (const item of iterable) {
+    const clean = String(item ?? "").trim().toLowerCase();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out;
+}
+
 export function extractGroupActionsFromText(text) {
   const raw = String(text ?? "");
   if (!raw.trim()) return { cleanText: "", actions: [], parseErrors: [], hadActionFence: false };
@@ -1565,7 +1579,9 @@ export function extractGroupActionsFromText(text) {
   let hadActionFence = false;
   let cursor = 0;
 
-  const openFenceRe = /```(?:group-actions|master-actions)(?![A-Za-z0-9_-])[ \t]*(?:\r?\n)?/gi;
+  // Match only line-start fenced openings (up to 3 leading spaces/tabs) so inline
+  // backtick references to ```group-actions in prose never trigger false parse failures.
+  const openFenceRe = /^[ \t]{0,3}```(?:group-actions|master-actions)(?![A-Za-z0-9_-])[ \t]*(?:\r?\n|$)/gim;
 
   while (cursor < raw.length) {
     openFenceRe.lastIndex = cursor;
@@ -1586,12 +1602,9 @@ export function extractGroupActionsFromText(text) {
       const jsonSlice = raw.slice(balanced.start, balanced.end);
       let blockEnd = balanced.end;
       const after = raw.slice(balanced.end);
-      const closeFenceMatch = after.match(/^[ \t]*\r?\n?[ \t]*```[ \t]*(?:\r?\n|$)/);
+      const closeFenceMatch = after.match(/^[ \t]*\r?\n(?:[ \t]*\r?\n)*[ \t]{0,3}```[ \t]*(?:\r?\n|$)/);
       if (closeFenceMatch) {
         blockEnd = balanced.end + closeFenceMatch[0].length;
-      } else {
-        const inlineClose = after.match(/^\s*```/);
-        if (inlineClose) blockEnd = balanced.end + inlineClose[0].length;
       }
 
       let parsed;
@@ -1614,21 +1627,23 @@ export function extractGroupActionsFromText(text) {
       continue;
     }
 
-    // 2) Fallback strategy: scan to the LAST closing fence before any next group-actions opening fence
-    const nextOpenRe = /```(?:group-actions|master-actions)(?![A-Za-z0-9_-])[ \t]*(?:\r?\n)?/gi;
+    // 2) Fallback strategy: scan to the LAST line-start closing fence before any next group-actions opening fence
+    const nextOpenRe = /^[ \t]{0,3}```(?:group-actions|master-actions)(?![A-Za-z0-9_-])[ \t]*(?:\r?\n|$)/gim;
     nextOpenRe.lastIndex = bodyStart;
     const nextOpen = nextOpenRe.exec(raw);
     const searchEnd = nextOpen ? nextOpen.index : raw.length;
     const segment = raw.slice(bodyStart, searchEnd);
-    const lastCloseIdx = segment.lastIndexOf("```");
+    const closeFenceRe = /^[ \t]{0,3}```[ \t]*(?:\r?\n|$)/gm;
+    let lastCloseMatch = null;
+    for (const m of segment.matchAll(closeFenceRe)) {
+      lastCloseMatch = m;
+    }
 
     let inner = "";
     let blockEnd = searchEnd;
-    if (lastCloseIdx >= 0) {
-      inner = segment.slice(0, lastCloseIdx).trim();
-      blockEnd = bodyStart + lastCloseIdx + 3;
-      const tailNl = raw.slice(blockEnd).match(/^[ \t]*\r?\n/);
-      if (tailNl) blockEnd += tailNl[0].length;
+    if (lastCloseMatch) {
+      inner = segment.slice(0, lastCloseMatch.index).trim();
+      blockEnd = bodyStart + lastCloseMatch.index + lastCloseMatch[0].length;
     } else {
       inner = segment.trim();
       blockEnd = searchEnd;
@@ -1642,7 +1657,7 @@ export function extractGroupActionsFromText(text) {
         collectValidActionsFromParsed(parsed, actions, parseErrors);
       } catch (err) {
         parseErrors.push(
-          lastCloseIdx < 0
+          !lastCloseMatch
             ? `group-actions 代码块未闭合或 JSON 解析失败: ${err.message}`
             : `group-actions JSON 解析失败: ${err.message}`,
         );
@@ -2387,6 +2402,7 @@ export class CollabChatManager {
     // - Non-blocking async pre-turn checkpoint scheduler
     // - Ring-buffer performance & token telemetry collector
     this._injectedCapabilityPacks = new Map(); // key -> Set<string>
+    this._injectedCapabilityPackConvIds = new Map(); // key -> conversationId
     this._pooledSessionMeta = new WeakMap(); // session -> { provider, profileKey }
     this._contextDelta = new ContextDeltaTracker();
     this.sessionPoolManager = this._hasExplicitSessionPool
@@ -2668,11 +2684,76 @@ export class CollabChatManager {
       : null;
   }
 
-  _resetMemberPromptState(key) {
-    if (!key) return;
-    this._primed.delete(key);
-    this._injectedCapabilityPacks.delete(key);
-    this._contextDelta.reset(key);
+  _getMemberInjectedCapabilityPacks(key, member = null) {
+    let packSet = this._injectedCapabilityPacks.get(key);
+    if (!packSet) {
+      packSet = new Set();
+      this._injectedCapabilityPacks.set(key, packSet);
+    }
+    if (member && Array.isArray(member.injectedCapabilityPacks)) {
+      for (const pack of normalizeInjectedCapabilityPacks(member.injectedCapabilityPacks)) {
+        packSet.add(pack);
+      }
+    }
+    return packSet;
+  }
+
+  _recordMemberInjectedCapabilityPacks(chat, key, member, packs = [], { persist = false } = {}) {
+    const packSet = this._getMemberInjectedCapabilityPacks(key, member);
+    let changed = false;
+    for (const pack of normalizeInjectedCapabilityPacks(packs)) {
+      if (!packSet.has(pack)) {
+        packSet.add(pack);
+        changed = true;
+      }
+    }
+    if (member && typeof member === "object") {
+      const nextList = Array.from(packSet);
+      const prevList = Array.isArray(member.injectedCapabilityPacks) ? member.injectedCapabilityPacks : null;
+      const same =
+        prevList !== null &&
+        prevList.length === nextList.length &&
+        prevList.every((item, idx) => item === nextList[idx]);
+      if (!same) {
+        member.injectedCapabilityPacks = nextList;
+        changed = true;
+      }
+    }
+    if (changed && persist && chat) {
+      this._persistChat(chat, { urgent: false, debounceMs: 80 });
+    }
+    return packSet;
+  }
+
+  _restoreMemberInjectedCapabilityPacks(key, member, snapshot) {
+    if (Array.isArray(snapshot)) {
+      const normalized = normalizeInjectedCapabilityPacks(snapshot);
+      if (normalized.length > 0) {
+        this._injectedCapabilityPacks.set(key, new Set(normalized));
+      } else {
+        this._injectedCapabilityPacks.delete(key);
+      }
+      if (member && typeof member === "object") {
+        member.injectedCapabilityPacks = normalized;
+      }
+    } else {
+      this._injectedCapabilityPacks.delete(key);
+      if (member && typeof member === "object") {
+        delete member.injectedCapabilityPacks;
+      }
+    }
+  }
+
+  _resetMemberPromptState(key, member = null) {
+    if (key) {
+      this._primed.delete(key);
+      this._injectedCapabilityPacks.delete(key);
+      this._injectedCapabilityPackConvIds.delete(key);
+      this._contextDelta.reset(key);
+    }
+    if (member && typeof member === "object") {
+      member.injectedCapabilityPacks = [];
+    }
   }
 
   _releasePooledSession(session, { conversationId = "", reusable = true } = {}) {
@@ -3688,6 +3769,9 @@ export class CollabChatManager {
             ...(m.lastUsage && typeof m.lastUsage === "object" ? { lastUsage: m.lastUsage } : {}),
             ...(m.cumulativeUsage && typeof m.cumulativeUsage === "object" ? { cumulativeUsage: m.cumulativeUsage } : {}),
             ...(m.compactedSummary ? { compactedSummary: String(m.compactedSummary) } : {}),
+            ...(Array.isArray(m.injectedCapabilityPacks)
+              ? { injectedCapabilityPacks: normalizeInjectedCapabilityPacks(m.injectedCapabilityPacks) }
+              : {}),
             conversationId: nextConvId,
             specialty: normalizeSpecialty(m.specialty),
             ownedPaths: normalizeOwnedPaths(m.ownedPaths),
@@ -4164,6 +4248,7 @@ export class CollabChatManager {
       lastUsage: null,
       cumulativeUsage: null,
       compactedSummary: "",
+      injectedCapabilityPacks: [],
       status: "idle",
       createdAt: Date.now(),
     };
@@ -5400,6 +5485,7 @@ export class CollabChatManager {
       lastUsage: null,
       cumulativeUsage: null,
       compactedSummary: "",
+      injectedCapabilityPacks: [],
       status: "idle",
       createdAt: Date.now(),
     };
@@ -5991,6 +6077,7 @@ export class CollabChatManager {
       lastUsage: null,
       cumulativeUsage: null,
       compactedSummary: "",
+      injectedCapabilityPacks: [],
       status: "idle",
       createdAt: Date.now(),
       ...(peerMr ? { peerMr } : {}),
@@ -6198,7 +6285,7 @@ export class CollabChatManager {
       if (providerChanged) {
         this._dropWarmSessionForMember(member);
         member.conversationId = "";
-        this._resetMemberPromptState(key);
+        this._resetMemberPromptState(key, member);
       }
       if (changed && !this._runtimes.get(key)?.inTurn) {
         const s = this._sessions.get(key);
@@ -6275,7 +6362,7 @@ export class CollabChatManager {
       } catch {}
     }
     this._runtimes.delete(key);
-    this._resetMemberPromptState(key);
+    this._resetMemberPromptState(key, member);
 
     if (member.ownedWorktree && member.worktreePath && this.deps.worktreeManager) {
       const removedWtPath = member.worktreePath;
@@ -6751,7 +6838,7 @@ export class CollabChatManager {
 
     await this.abortMemberTurn(chatId, memberId, "重置角色上下文", { clearQueue: true });
     this._dropWarmSessionForMember(member);
-    this._resetMemberPromptState(key);
+    this._resetMemberPromptState(key, member);
     const rtAfterReset = this._getRuntime(chatId, memberId);
     rtAfterReset.planSteps = [];
     rtAfterReset.progress = null;
@@ -6769,6 +6856,7 @@ export class CollabChatManager {
     member.lastUsage = null;
     member.cumulativeUsage = null;
     member.compactedSummary = "";
+    member.injectedCapabilityPacks = [];
     this._settleRunningBatchTasksForMember(chat, memberId, "aborted", "重置角色上下文");
     this._appendTimeline(chat, {
       kind: "system",
@@ -8456,6 +8544,8 @@ export class CollabChatManager {
           let attemptedResumeId = "";
           let activeSession = null;
           let turnSessionReusable = false;
+          let packsBeforeTurn = undefined;
+          let packsUpdatedInTurn = false;
           try {
             if (this._stopping || this._stopped) {
               rt.busy = false;
@@ -8641,6 +8731,17 @@ export class CollabChatManager {
 
             const hadLocalLiveBefore = !isExternalProvider && Boolean(this._sessions.get(key)?.alive);
             attemptedResumeId = !hadLocalLiveBefore ? String(member.conversationId || "").trim() : "";
+            // If member.conversationId was externally switched to a different untracked conversation
+            // (e.g. resuming a legacy conversation ID), discard stale pack tracking BEFORE session acquire
+            // can record the new conversationId.
+            if (attemptedResumeId) {
+              const trackedConvId = this._injectedCapabilityPackConvIds.get(key) || "";
+              if (trackedConvId && trackedConvId !== attemptedResumeId) {
+                this._injectedCapabilityPacks.delete(key);
+                this._injectedCapabilityPackConvIds.delete(key);
+                delete member.injectedCapabilityPacks;
+              }
+            }
             let session = null;
             if (!isExternalProvider) {
               const acquired = await this._acquireMemberSession(chat, member, job.modeOverride, {
@@ -8669,6 +8770,12 @@ export class CollabChatManager {
             );
             const wasPrimedBeforeTurn = this._primed.has(key);
             const promptParts = [];
+
+            packsBeforeTurn = Array.isArray(member.injectedCapabilityPacks)
+              ? [...member.injectedCapabilityPacks]
+              : undefined;
+            const isLegacyUntrackedResume =
+              !isExternalProvider && Boolean(attemptedResumeId) && !Array.isArray(member.injectedCapabilityPacks);
 
             if (!wasPrimedBeforeTurn) {
               let retrievedMemoryPayload = null;
@@ -8726,11 +8833,7 @@ export class CollabChatManager {
                 }
               }
 
-              let packSet = this._injectedCapabilityPacks.get(key);
-              if (!packSet) {
-                packSet = new Set();
-                this._injectedCapabilityPacks.set(key, packSet);
-              }
+              const packSet = this._getMemberInjectedCapabilityPacks(key, member);
               const compiledPrompt = buildRoleSystemPrompt(chat, member, {
                 workspace,
                 pluginHost: this.pluginHost,
@@ -8742,8 +8845,17 @@ export class CollabChatManager {
                 compactMode: !legacyFullPrompt,
                 returnMeta: true,
               });
-              for (const p of compiledPrompt.newlyInjectedPacks || []) {
-                packSet.add(p);
+              // Record immediately so self-check retries or restart + --resume never duplicate L1 packs.
+              this._recordMemberInjectedCapabilityPacks(
+                chat,
+                key,
+                member,
+                compiledPrompt.newlyInjectedPacks || [],
+                { persist: true },
+              );
+              packsUpdatedInTurn = true;
+              if (attemptedResumeId) {
+                this._injectedCapabilityPackConvIds.set(key, attemptedResumeId);
               }
               turnTelemetry.promptEstimatedTokens = compiledPrompt.estimatedTokens;
               turnTelemetry.promptLegacyTokens = compiledPrompt.legacyBaselineTokens;
@@ -8756,11 +8868,7 @@ export class CollabChatManager {
                 promptParts.push(retrievedMemoryPayload.promptText);
               }
             } else {
-              let packSet = this._injectedCapabilityPacks.get(key);
-              if (!packSet) {
-                packSet = new Set();
-                this._injectedCapabilityPacks.set(key, packSet);
-              }
+              const packSet = this._getMemberInjectedCapabilityPacks(key, member);
               const incCap = compileIncrementalCapabilityPrompt({
                 chat,
                 member,
@@ -8772,17 +8880,29 @@ export class CollabChatManager {
               });
               if (incCap.prompt) {
                 promptParts.push(incCap.prompt);
-                for (const p of incCap.newlyInjectedPacks || []) {
-                  packSet.add(p);
-                }
+                this._recordMemberInjectedCapabilityPacks(
+                  chat,
+                  key,
+                  member,
+                  incCap.newlyInjectedPacks || [],
+                  { persist: true },
+                );
+                packsUpdatedInTurn = true;
                 turnTelemetry.promptEstimatedTokens = estimateTokenCount(incCap.prompt);
               }
-              if (!isExternalProvider && attemptedResumeId) {
-                // Resumed sessions from older builds may predate the App scheduling protocol.
-                // Clear stale in-memory pack tracking for a freshly attached resumed session.
-                packSet.clear();
-                promptParts.push(AUTOMATION_ACTION_PROMPT);
-                packSet.add("automation");
+              if (isLegacyUntrackedResume) {
+                // Resumed sessions from older builds (predating member.injectedCapabilityPacks)
+                // may predate the App scheduling protocol; backfill once without clearing tracked packs.
+                if (!packSet.has("automation")) {
+                  promptParts.push(AUTOMATION_ACTION_PROMPT);
+                  this._recordMemberInjectedCapabilityPacks(chat, key, member, ["automation"], { persist: true });
+                } else {
+                  this._recordMemberInjectedCapabilityPacks(chat, key, member, [], { persist: true });
+                }
+                packsUpdatedInTurn = true;
+              }
+              if (attemptedResumeId) {
+                this._injectedCapabilityPackConvIds.set(key, attemptedResumeId);
               }
             }
 
@@ -9050,6 +9170,9 @@ export class CollabChatManager {
             this._primed.add(key);
             if (result?.conversation_id) member.conversationId = String(result.conversation_id);
             else if (session?.conversationId) member.conversationId = String(session.conversationId);
+            if (member.conversationId) {
+              this._injectedCapabilityPackConvIds.set(key, String(member.conversationId).trim());
+            }
             turnSessionReusable = true;
             resumeFallbackPrompt = "";
 
@@ -9551,6 +9674,11 @@ export class CollabChatManager {
             if (errConvId) {
               this._recordMemberConversationId(chat, member, errConvId);
             }
+            // If a cold un-primed turn failed before establishing any server conversation,
+            // restore tracked packs so the next fresh turn still injects required L1 packs.
+            if (packsUpdatedInTurn && !String(member.conversationId || "").trim() && !this._primed.has(key)) {
+              this._restoreMemberInjectedCapabilityPacks(key, member, packsBeforeTurn);
+            }
             const capturedWorkLog =
               Array.isArray(err?.workLog) && err.workLog.length
                 ? err.workLog
@@ -9659,7 +9787,7 @@ export class CollabChatManager {
               }
               this._dropWarmSessionForMember(member);
               member.conversationId = "";
-              this._resetMemberPromptState(key);
+              this._resetMemberPromptState(key, member);
               this._updateCheckpointInFlightProgress(chat, member, {
                 lastActivity: "原会话恢复失败，正在降级为新会话重试...",
                 planSteps: rt.planSteps,
@@ -13565,6 +13693,10 @@ export class CollabChatManager {
       member.conversationId = clean;
       changed = true;
     }
+    const key = this._runtimeKey(chat.id, member.id);
+    if (this._injectedCapabilityPacks.has(key) || Array.isArray(member.injectedCapabilityPacks)) {
+      this._injectedCapabilityPackConvIds.set(key, clean);
+    }
     const inFlightItem = chat.checkpoint?.inFlight?.[member.id];
     if (inFlightItem && inFlightItem.conversationId !== clean) {
       inFlightItem.conversationId = clean;
@@ -14781,7 +14913,7 @@ export class CollabChatManager {
           });
         }
         this._dropWarmSessionForMember(m);
-        this._resetMemberPromptState(key);
+        this._resetMemberPromptState(key, m);
         m.conversationId = "";
         m.lastSeenMsgId = newLastMsgId;
         m.status = "idle";
@@ -14854,6 +14986,7 @@ export class CollabChatManager {
       lastUsage: null,
       cumulativeUsage: null,
       compactedSummary: "",
+      injectedCapabilityPacks: [],
       conversationId: "",
       status: "idle",
     }));
@@ -15215,6 +15348,8 @@ export class CollabChatManager {
         member.lastUsage = null;
         member.cumulativeUsage = null;
         member.compactedSummary = summary;
+        member.injectedCapabilityPacks = [];
+        this._resetMemberPromptState(key, member);
         member.status = "idle";
         const curRt = this._runtimes.get(key);
         if (curRt) {

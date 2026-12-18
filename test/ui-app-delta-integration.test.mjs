@@ -266,6 +266,16 @@ class MockElement {
   removeEventListener(type, fn) {
     this._listeners.get(type)?.delete(fn);
   }
+  dispatchEvent(ev) {
+    const type = typeof ev === "string" ? ev : ev?.type;
+    const set = this._listeners.get(type);
+    if (!set) return true;
+    for (const fn of Array.from(set)) fn(typeof ev === "string" ? { type } : ev);
+    return true;
+  }
+  click() {
+    this.dispatchEvent({ type: "click", target: this });
+  }
   getBoundingClientRect() {
     return { width: 720, height: this.offsetHeight || 140 };
   }
@@ -638,6 +648,9 @@ test("bootstrap.js mounts all Wave 1 modules to window.WorkbenchModules, dispatc
     "StreamStateStore",
     "createFocusReporter",
     "StreamBubbleController",
+    "stripStreamingProtocolTail",
+    "classifyStreamFocus",
+    "formatParallelMemberStatus",
     "handleStreamEvent",
     "computeVirtualWindow",
     "TimelineVirtualizer",
@@ -666,6 +679,7 @@ test("bootstrap.js mounts all Wave 1 modules to window.WorkbenchModules, dispatc
   rafs.shift()();
   const bubble = ctrl.getBubbleElement("dev_1");
   assert.ok(bubble);
+  assert.equal(bubble.querySelector(".sb-cursor"), null, "must never render .sb-cursor");
   assert.equal(bubble.querySelector(".sb-content").textContent, "hello world");
 
   // Reset + done handling
@@ -1227,4 +1241,360 @@ test("Wave 4 P2-1 & P2-2 regressions: extractChatUsageSnapshot prefers live memb
   };
   h.mockWindow.dispatchEvent(new h.mockWindow.CustomEvent("workbench:modules-ready", { detail: h.mockWindow.WorkbenchModules }));
   assert.equal(disposedCount, 1, "workbench:modules-ready must dispose previous _focusReporter before resetting");
+});
+
+test("Plan A integration: app.js converges parallel sub-roles into 1 static bar, eliminates duplicate .gc-live-card-body cards, hides protocol tails, and respects focus & sticky scroll", () => {
+  const appSrc = fs.readFileSync(path.join(UI_DIR, "app.js"), "utf8");
+  const liveStart = appSrc.indexOf("function renderLiveMemberBubbleHtml(");
+  const liveEnd = appSrc.indexOf("// ==================== Multi-Role Collaboration Chat Helpers ====================", liveStart);
+  const deltaStart = appSrc.indexOf("// ==================== Native ESM Delta, Stream Bubble, Virtualizer, Prewarm & Perf HUD ====================");
+  const deltaEnd = appSrc.indexOf('  es.addEventListener("context_compacting"', deltaStart);
+  assert.ok(liveStart >= 0 && liveEnd > liveStart, "live section not found in src/ui/app.js");
+  assert.ok(deltaStart >= 0 && deltaEnd > deltaStart, "delta section not found in src/ui/app.js");
+
+  const doc = createMockDocument();
+  const mockWin = {
+    addEventListener: () => {},
+    dispatchEvent: () => true,
+    CustomEvent: class { constructor(t, i) { this.type = t; this.detail = i?.detail; } },
+    AgentWorkbench: { reconcileNativeBrowserActivity() {} },
+    WorkbenchAskUserQuestion: { syncHost() { return false; } },
+    WorkbenchInboxPanel: { handleEvent() {} },
+  };
+  installWorkbenchModules(mockWin);
+
+  const eventSources = [];
+  class MockEventSource {
+    static CLOSED = 2;
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      this._listeners = new Map();
+      eventSources.push(this);
+    }
+    addEventListener(type, fn) {
+      if (!this._listeners.has(type)) this._listeners.set(type, new Set());
+      this._listeners.get(type).add(fn);
+    }
+    emit(type, data) {
+      const payload = typeof data === "string" ? data : JSON.stringify(data);
+      for (const fn of this._listeners.get(type) || []) fn({ data: payload });
+    }
+    close() {
+      this.readyState = MockEventSource.CLOSED;
+    }
+  }
+
+  const rafQueue = [];
+  const sandbox = {
+    window: mockWin,
+    document: doc,
+    EventSource: MockEventSource,
+    CSS: { escape: (s) => String(s) },
+    navigator: { onLine: true },
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    requestAnimationFrame: (cb) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    },
+    cancelAnimationFrame: () => {},
+    Date,
+    Math,
+    Map,
+    Set,
+    WeakMap,
+    JSON,
+    Object,
+    Array,
+    Number,
+    String,
+    Boolean,
+    console,
+    authRedirecting: false,
+    pageUnloading: false,
+    sseSource: null,
+    sseConnected: false,
+    sseEverConnected: false,
+    sseReconnectTimer: null,
+    sseReconnectAttempt: 0,
+    _lastCollabSidebarStructSig: "",
+    SVG: new Proxy({}, { get: () => "<svg/>" }),
+    state: {
+      chats: [],
+      workspaces: [],
+      collapsedWorkspaces: {},
+      showArchivedChats: false,
+      activeView: { kind: "chat", id: "chat_plan_a" },
+      secondaryView: null,
+      splitView: false,
+      settingsOpen: false,
+      settingsTab: "config",
+      chatStreamMode: "focus",
+      chatMemberFilter: new Map(),
+      chatComposerCtrls: new Map(),
+      workGroupState: new Map(),
+      workRowState: new Map(),
+      liveStepsCollapsed: new Set(),
+      liveBarExpanded: new Set(),
+      liveLastPercent: new Map(),
+      openQueuePopover: null,
+      slotKeys: { primary: "", secondary: "" },
+      liveRenderKeys: { primary: "", secondary: "" },
+      newChat: { workspaceId: "ws_1", cwd: "/repo", provider: "agy", model: "gemini-2.5-pro", effort: "high", mode: "auto" },
+    },
+    esc: (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"),
+    fmtDuration: (ms) => `${Math.round(ms / 1000)}s`,
+    fmtShortAgo: () => "刚刚",
+    normalizeCliProviderId: (p) => String(p || "agy"),
+    normalizeChatRecovery: () => null,
+    normalizeLiveActivityText: (s) => String(s || "").trim(),
+    normalizeMemberProgress: () => null,
+    normalizeMemberVerification: () => null,
+    formatCompactRemainingHint: () => "",
+    formatLiveWorkLogSummary: (wl, opts) => opts?.fallbackActivity || "正在处理...",
+    computePendingJobsSig: () => "",
+    computeLiveWorkLogSig: (wl, act) => `${(wl || []).length}:${act || ""}`,
+    computeMemberProgressSig: () => "",
+    getSortedBusyMembers: (chat, { activeFilter = "", onlyActiveBubble = false } = {}) =>
+      (chat.members || []).filter((m) => {
+        const rt = m.runtime || {};
+        if (onlyActiveBubble) return Boolean(rt.busy) && (!activeFilter || m.id === activeFilter);
+        return Boolean(rt.busy || rt.inTurn || (rt.pendingCount || 0) > 0);
+      }),
+    getMemberInstanceBadge: () => "",
+    getMemberTooltip: (m) => m.label || "",
+    renderRoleAvatar: () => '<span class="av"></span>',
+    renderLiveProgressBlockHtml: () => "",
+    renderWorkLogGroup: () => '<div class="wl">worklog</div>',
+    renderDiffStatHtml: () => "",
+    shouldShowRoleBadge: () => false,
+    getChatPendingQuestionCount: () => 0,
+    computeCollabRowPreviewText: () => "",
+    collabChatDotColor: () => "",
+    renderStatusIndicator: () => "",
+    resolveChatWorkspace: () => null,
+    formatWorkspaceFoldersTooltip: () => "",
+    compareCollabChatsDesc: (a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0),
+    getEffectiveNewChatSettings: () => ({ ...sandbox.state.newChat }),
+    renderSafeMarkdown: (text) => `<p>${sandbox.esc(text)}</p>`,
+    shouldSuppressTimelineAutoScroll: () => false,
+    computeViewRenderKey: (view) => `chat:${view?.id}`,
+    renderCollabChatRowHtml: (c) => `<div class="thread-item">${sandbox.esc(c.title)}</div>`,
+    renderCollabTimelineItemsHtml: ({ items }) => ({
+      html: items
+        .map((item) => `<article class="gc-row" id="gc-msg-${sandbox.esc(item.id)}" data-msg-id="${sandbox.esc(item.id)}">${sandbox.esc(item.text || "")}</article>`)
+        .join(""),
+      lastTs: items.length ? Number(items[items.length - 1].ts || 0) : 0,
+      lastSenderId: items.length ? items[items.length - 1].sender?.memberId || "" : "",
+      lastKind: items.length ? items[items.length - 1].kind || "" : "",
+    }),
+    bindWorkLogInteractions: () => {},
+    bindMemberInterruptButtons: () => {},
+    bindLiveProgressInteractions: () => {},
+    bindQueuePopoverTriggers: () => {},
+    syncQueuePopoverForContainer: () => {},
+    bindImagePreviewClicks: () => {},
+    bindChatRefClicks: () => {},
+    bindWorkbenchChatLinks: () => {},
+    bindCollabMemberDrawer: () => {},
+    hydrateCollapsibleProse: () => {},
+    hydrateSystemPills: () => {},
+    hydrateMermaidInContainer: () => {},
+    syncNextStepButtonsInContainer: () => {},
+    syncExpandAllButton: () => {},
+    syncPermissionDockForContainer: () => false,
+    syncContextMeterForContainer: () => {},
+    syncFailedMessageRetryButtons: () => {},
+    focusMemberInChat: () => {},
+    setSseReconnectBanner: () => {},
+    probeAuthOnSseError: () => Promise.resolve(),
+    scheduleSseReconnect: () => {},
+    refreshStateAfterReconnect: () => Promise.resolve(),
+    applyWorkspacesFromServer: () => {},
+    scheduleUiFlush: () => {},
+    renderSidebar: () => {},
+    renderCollabChatPane: () => {},
+    upsertChatInState: () => {},
+    showToast: () => {},
+    api: async () => ({ ok: true }),
+  };
+
+  vm.createContext(sandbox);
+  vm.runInContext(
+    `${appSrc.slice(liveStart, liveEnd)}\n${appSrc.slice(deltaStart, deltaEnd)}\n}\n`,
+    sandbox,
+    { filename: "app-plan-a-integration.vm.js" },
+  );
+
+  const chat = {
+    id: "chat_plan_a",
+    title: "方案A收敛验证",
+    status: "active",
+    updatedAt: 1000,
+    members: [
+      { id: "mod_1", role: "moderator", label: "主管理", runtime: { busy: false, inTurn: false, liveWorkLog: [] } },
+      { id: "dev_be", role: "dev", label: "研发·后端", runtime: { busy: true, inTurn: true, startedAt: 1001, lastActivity: "Edit src/server.mjs", liveWorkLog: [] } },
+      { id: "dev_fe", role: "dev", label: "研发·前端", runtime: { busy: true, inTurn: true, startedAt: 1002, lastActivity: "Grep src/ui/app.js", liveWorkLog: [] } },
+      { id: "qa_1", role: "qa", label: "测试·回归", runtime: { busy: true, inTurn: true, startedAt: 1003, lastActivity: "", liveWorkLog: [] } },
+    ],
+    timeline: [
+      { id: "msg_owner_1", kind: "owner", text: "请并行推进重构", ts: 1000 },
+    ],
+  };
+  sandbox.state.chats = [chat];
+
+  const primaryPane = doc.registerId("primaryPane", doc.createElement("div"));
+  primaryPane.innerHTML = `
+    <div class="gc-pane" data-chat-pane-id="chat_plan_a">
+      <div class="chat-scroll" data-timeline-scroll>
+        <div class="chat-column gc-column">
+          <article class="gc-row" id="gc-msg-msg_owner_1" data-msg-id="msg_owner_1">请并行推进重构</article>
+          <div class="gc-live-slot" data-live-member-slot="mod_1"></div>
+          <div class="gc-live-slot" data-live-member-slot="dev_be"></div>
+          <div class="gc-live-slot" data-live-member-slot="dev_fe"></div>
+          <div class="gc-live-slot" data-live-member-slot="qa_1"></div>
+          <div class="gc-stream-bubbles-host" data-stream-bubbles-host></div>
+          <div class="live-stream-area hidden" data-live-stream></div>
+        </div>
+      </div>
+      <div class="composer-attached-bar hidden" data-attached-bar></div>
+    </div>`;
+
+  const scroller = primaryPane.querySelector("[data-timeline-scroll]");
+  scroller.clientHeight = 500;
+  scroller.scrollHeight = 1000;
+  scroller.scrollTop = 500; // at bottom
+
+  sandbox.connectSse();
+  const es = eventSources[0];
+
+  // 1. Run updateLiveAreaForSlot with 3 parallel workers busy -> ZERO .gc-live-card-body cards, 1 static .sb-parallel-bar!
+  sandbox.updateLiveAreaForSlot("primary", primaryPane, { kind: "chat", id: "chat_plan_a" });
+  assert.equal(primaryPane.querySelectorAll(".gc-live-card-body").length, 0, "parallel workers taken over by converged bar must NOT render duplicate .gc-live-card-body");
+  assert.equal(primaryPane.querySelectorAll("[data-stream-bubble]").length, 0, "parallel workers must NOT stack [data-stream-bubble] nodes");
+  const parallelBars = primaryPane.querySelectorAll(".sb-parallel-bar");
+  assert.equal(parallelBars.length, 1);
+  assert.equal(parallelBars[0].querySelector(".sb-parallel-prefix").textContent, "并行执行中（3）：");
+
+  // 2. Emit turn_stream for dev_be (with trailing group-actions JSON) and dev_fe -> click chips to toggle single preview
+  es.emit("turn_stream", {
+    chatId: "chat_plan_a",
+    memberId: "dev_be",
+    seq: 1,
+    textDelta: "服务端已收口。\n\n```group-actions\n[{\"type\":\"handoff\"}]",
+    activity: "Edit src/server.mjs",
+  });
+  es.emit("turn_stream", {
+    chatId: "chat_plan_a",
+    memberId: "dev_fe",
+    seq: 1,
+    textDelta: "流式组件已去闪烁。",
+    activity: "Grep src/ui/app.js",
+  });
+  sandbox.getOrCreateStreamBubbleController(primaryPane, "chat_plan_a").flushNow();
+  assert.equal(primaryPane.querySelectorAll(".sb-cursor").length, 0);
+  assert.equal(primaryPane.querySelectorAll("[data-stream-bubble]").length, 0);
+
+  const chips = primaryPane.querySelectorAll(".sb-parallel-chip");
+  assert.equal(chips.length, 3);
+  chips[0].click();
+  const preview = primaryPane.querySelector(".sb-parallel-preview");
+  assert.equal(preview.classList.contains("hidden"), false);
+  assert.equal(preview.getAttribute("data-preview-member"), "dev_be");
+  assert.ok(preview.querySelector(".sb-parallel-preview-body").innerHTML.includes("服务端已收口。"));
+  assert.ok(!preview.querySelector(".sb-parallel-preview-body").innerHTML.includes("group-actions"));
+
+  // Switch preview to dev_fe, then collapse
+  primaryPane.querySelectorAll(".sb-parallel-chip")[1].click();
+  assert.equal(preview.getAttribute("data-preview-member"), "dev_fe");
+  assert.ok(preview.querySelector(".sb-parallel-preview-body").innerHTML.includes("流式组件已去闪烁。"));
+  primaryPane.querySelectorAll(".sb-parallel-chip")[1].click();
+  assert.equal(preview.classList.contains("hidden"), true);
+
+  // 3. Moderator starts busy: before turn_stream, fallback live slot works; once turn_stream arrives, duplicate .gc-live-card-body is IMMEDIATELY eliminated!
+  chat.members[0].runtime.busy = true;
+  chat.members[0].runtime.inTurn = true;
+  chat.members[0].runtime.startedAt = 1005;
+  chat.members[0].runtime.lastActivity = "正在汇总并行结果";
+  sandbox.updateLiveAreaForSlot("primary", primaryPane, { kind: "chat", id: "chat_plan_a" });
+  const modSlot = primaryPane.querySelector('[data-live-member-slot="mod_1"]');
+  assert.equal(modSlot.querySelectorAll(".gc-live-card-body").length, 1, "before turn_stream, primary moderator has fallback live slot");
+
+  // User scrolls UP -> subsequent turn_stream + member_progress must NOT hijack scrollTop!
+  scroller.scrollTop = 80;
+  es.emit("turn_stream", {
+    chatId: "chat_plan_a",
+    memberId: "mod_1",
+    seq: 1,
+    textDelta: "汇总结论如下：\n\n```group",
+    activity: "正在撰写总结",
+  });
+  sandbox.getOrCreateStreamBubbleController(primaryPane, "chat_plan_a").flushNow();
+
+  assert.equal(modSlot.querySelectorAll(".gc-live-card-body").length, 0, "turn_stream must immediately eliminate duplicate .gc-live-card-body");
+  assert.equal(modSlot.classList.contains("hidden"), true);
+  assert.equal(primaryPane.querySelectorAll(".gc-live-card-body").length, 0, "zero duplicate live cards anywhere");
+  assert.equal(primaryPane.querySelectorAll("[data-stream-bubble]").length, 1, "strictly 1 primary stream bubble");
+  const modBubble = primaryPane.querySelector('[data-stream-bubble="mod_1"]');
+  assert.ok(modBubble);
+  assert.equal(modBubble.querySelector(".sb-cursor"), null);
+  assert.equal(modBubble.querySelector(".sb-status").textContent, "生成中");
+  assert.equal(modBubble.querySelector(".sb-content").innerHTML, "<p>汇总结论如下：</p>");
+  assert.equal(scroller.scrollTop, 80, "must not force-scroll user back to bottom");
+
+  // Subsequent member_progress keeps mod_1 taken over (no duplicate card re-created) and refreshes .sb-activity
+  es.emit("member_progress", {
+    chatId: "chat_plan_a",
+    memberId: "mod_1",
+    busy: true,
+    activity: "正在核对最终报告",
+  });
+  sandbox.getOrCreateStreamBubbleController(primaryPane, "chat_plan_a").flushNow();
+  assert.equal(primaryPane.querySelectorAll(".gc-live-card-body").length, 0, "member_progress must not re-introduce duplicate .gc-live-card-body");
+  assert.equal(modBubble.querySelector(".sb-activity").textContent, "正在核对最终报告");
+  assert.equal(scroller.scrollTop, 80);
+
+  // 4. message_appended for mod_1 clears primary bubble cleanly & inserts canonical message
+  chat.members[0].runtime.busy = false;
+  chat.members[0].runtime.inTurn = false;
+  es.emit("message_appended", {
+    chatId: "chat_plan_a",
+    message: {
+      id: "msg_mod_final",
+      kind: "member",
+      sender: { memberId: "mod_1", role: "moderator", label: "主管理" },
+      text: "汇总结论如下：全部完工。",
+      ts: 2000,
+    },
+    updatedAt: 2000,
+  });
+  assert.equal(primaryPane.querySelector('[data-stream-bubble="mod_1"]'), null);
+  assert.ok(primaryPane.querySelector('[data-msg-id="msg_mod_final"]'));
+
+  // 5. Explicit owner @dev_fe focus rule: when latest owner message explicitly @mentions dev_fe alone (and no moderator outputs), dev_fe becomes primary focus
+  chat.timeline.push({
+    id: "msg_owner_2",
+    kind: "owner",
+    text: "@研发·前端 单独看下样式",
+    mentions: [{ memberId: "dev_fe", label: "研发·前端" }],
+    ts: 2100,
+  });
+  const primarySet = sandbox.computeChatPrimaryStreamMemberIds(chat);
+  assert.equal(primarySet.has("mod_1"), true);
+  assert.equal(primarySet.has("dev_fe"), true);
+  assert.equal(primarySet.has("dev_be"), false);
+
+  es.emit("turn_stream", {
+    chatId: "chat_plan_a",
+    memberId: "dev_fe",
+    seq: 2,
+    textDelta: "已补充双主题验证。",
+  });
+  sandbox.getOrCreateStreamBubbleController(primaryPane, "chat_plan_a").flushNow();
+  assert.equal(primaryPane.querySelectorAll("[data-stream-bubble]").length, 1);
+  assert.ok(primaryPane.querySelector('[data-stream-bubble="dev_fe"]'), "sole @-targeted worker becomes primary focus when moderator is idle");
+  assert.equal(primaryPane.querySelectorAll(".sb-parallel-bar").length, 1, "remaining background workers stay collapsed in 1 parallel bar");
 });
