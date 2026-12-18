@@ -97,6 +97,7 @@ const MIME_BY_EXT = {
   ".jsonl": "application/x-ndjson; charset=utf-8",
   ".md": "text/markdown; charset=utf-8",
   ".mdx": "text/markdown; charset=utf-8",
+  ".markdown": "text/markdown; charset=utf-8",
   ".txt": "text/plain; charset=utf-8",
   ".log": "text/plain; charset=utf-8",
   ".csv": "text/csv; charset=utf-8",
@@ -127,6 +128,7 @@ const EXT_BY_MIME = {
   "image/jpg": ".jpg",
   "image/gif": ".gif",
   "image/webp": ".webp",
+  "image/avif": ".avif",
   "image/svg+xml": ".svg",
   "video/mp4": ".mp4",
   "video/webm": ".webm",
@@ -250,8 +252,18 @@ function clipTextPreserveEnds(text, maxLen = MAX_LOG_PREVIEW_CHARS) {
   return `${trimmed.slice(0, headLen)}${marker}${trimmed.slice(trimmed.length - tailLen)}`;
 }
 
+function expandHomePath(targetPath) {
+  const raw = String(targetPath ?? "").trim();
+  if (!raw) return "";
+  if (raw === "~") return os.homedir();
+  if (raw.startsWith("~/") || (process.platform === "win32" && raw.startsWith("~\\"))) {
+    return path.join(os.homedir(), raw.slice(2));
+  }
+  return raw;
+}
+
 function canonicalizePath(targetPath) {
-  const raw = String(targetPath || "").trim();
+  const raw = expandHomePath(targetPath);
   if (!raw) return "";
   const abs = path.resolve(raw);
   try {
@@ -2131,10 +2143,21 @@ export class ResourceManager {
       throw makeHttpError("Invalid or empty file path", 403);
     }
 
+    const expanded = expandHomePath(raw);
     const workspaces = this.getChatWorkspaces(chat, fallbackCwd);
     const primaryCwd = workspaces[0]?.path || (fallbackCwd ? canonicalizePath(fallbackCwd) : "");
-    const candidateAbs = path.isAbsolute(raw) ? raw : primaryCwd ? path.resolve(primaryCwd, raw) : path.resolve(raw);
-    const resolved = canonicalizePath(candidateAbs);
+    const candidateAbs = path.isAbsolute(expanded)
+      ? expanded
+      : primaryCwd
+        ? path.resolve(primaryCwd, expanded)
+        : path.resolve(expanded);
+    return canonicalizePath(candidateAbs);
+  }
+
+  assertPathInWorkspace(chat, targetPath, fallbackCwd = "") {
+    const raw = String(targetPath ?? "").trim();
+    const resolved = this.assertPathAllowed(chat, raw, fallbackCwd);
+    const workspaces = this.getChatWorkspaces(chat, fallbackCwd);
     const roots = this._getAllowedRootsFromWorkspaces(chat, workspaces, fallbackCwd);
 
     if (!roots.some((root) => isPathInsideRoot(resolved, root))) {
@@ -2954,7 +2977,12 @@ export class ResourceManager {
           w.rawPath || paramsObj?.Path || paramsObj?.TargetFile || paramsObj?.AbsolutePath || "",
         ).trim();
         if (rawP) {
-          const absP = path.isAbsolute(rawP) ? rawP : memberCwd ? path.resolve(memberCwd, rawP) : path.resolve(rawP);
+          const expandedP = expandHomePath(rawP);
+          const absP = path.isAbsolute(expandedP)
+            ? expandedP
+            : memberCwd
+              ? path.resolve(memberCwd, expandedP)
+              : path.resolve(expandedP);
           const canonical = memoCanonical(absP);
           const kind = detectResourceKindFromPath(canonical);
           const ext = path.extname(canonical).toLowerCase();
@@ -3626,9 +3654,13 @@ export class ResourceManager {
 
     let resolvedPath = "";
     if (input.path && String(input.path).trim()) {
-      const rawP = String(input.path).trim();
+      const expandedP = expandHomePath(input.path);
       resolvedPath = canonicalizePath(
-        path.isAbsolute(rawP) ? rawP : primaryCwd ? path.resolve(primaryCwd, rawP) : path.resolve(rawP),
+        path.isAbsolute(expandedP)
+          ? expandedP
+          : primaryCwd
+            ? path.resolve(primaryCwd, expandedP)
+            : path.resolve(expandedP),
       );
     }
 

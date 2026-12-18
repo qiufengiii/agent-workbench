@@ -7821,6 +7821,29 @@
 
   // ==================== View 6: Resource Detail (Test / Doc / Evidence / Artifact) ====================
 
+  function resolveEvidenceMediaUrl(chatId, item) {
+    if (!item || typeof item !== "object") return "";
+    const isDirectMediaUrl = (u) =>
+      Boolean(
+        u &&
+          (u.startsWith("/api/") ||
+            /\.(?:png|jpe?g|webp|gif|bmp|svg|ico|avif|mp4|webm|mov|m4v|ogv)(?:[?#].*)?$/i.test(u)),
+      );
+    const rawUrl = String(item.rawUrl || "").trim();
+    const directUrl = String(item.url || "").trim();
+    const fallbackRawUrl = item.path
+      ? `/api/chats/${encodeURIComponent(chatId)}/files/raw?path=${encodeURIComponent(item.path)}`
+      : "";
+    return (
+      (isDirectMediaUrl(rawUrl) && rawUrl) ||
+      (isDirectMediaUrl(directUrl) && directUrl) ||
+      fallbackRawUrl ||
+      rawUrl ||
+      directUrl ||
+      ""
+    );
+  }
+
   function renderResourceDetailBody(chat, cs, tab, bodyEl) {
     const all = getChatResources(chat, cs);
     const res = all.find((r) => r.id === tab.resourceId);
@@ -7835,8 +7858,10 @@
     }
 
     if (res.kind === "evidence") {
-      const mediaUrl = res.url || (res.path ? `/api/chats/${encodeURIComponent(chat.id)}/files/raw?path=${encodeURIComponent(res.path)}` : "");
-      const isVid = /\.(mp4|webm|mov)$/i.test(res.path || res.url || "") || String(res.mimeType || "").startsWith("video/");
+      const mediaUrl = resolveEvidenceMediaUrl(chat.id, res);
+      const isVid =
+        /\.(mp4|webm|mov|m4v|ogv)(?:[?#].*)?$/i.test(res.path || mediaUrl || "") ||
+        String(res.mimeType || "").startsWith("video/");
       const evSourceUrl = res.sourceUrl || res.meta?.sourceUrl || res.meta?.pageUrl || "";
       bodyEl.innerHTML = `
         <div class="wb-subbar">
@@ -7953,8 +7978,10 @@
           <div class="wb-evidence-strip">
             ${linkedEvidence
               .map((ev) => {
-                const u = ev.url || (ev.path ? `/api/chats/${encodeURIComponent(chat.id)}/files/raw?path=${encodeURIComponent(ev.path)}` : "");
-                const isVid = /\.(mp4|webm|mov)$/i.test(ev.path || ev.url || "") || String(ev.mimeType || "").startsWith("video/");
+                const u = resolveEvidenceMediaUrl(chat.id, ev);
+                const isVid =
+                  /\.(mp4|webm|mov|m4v|ogv)(?:[?#].*)?$/i.test(ev.path || u || "") ||
+                  String(ev.mimeType || "").startsWith("video/");
                 return `
                 <div class="wb-evidence-thumb" data-ev-open="${esc(ev.id)}" data-ev-img="${isVid ? "" : esc(u)}" data-ev-name="${esc(ev.title || "佐证")}">
                   ${isVid ? `<video controls src="${esc(u)}"></video>` : `<img src="${esc(u)}" alt="${esc(ev.title || "")}" loading="lazy" />`}
@@ -10067,10 +10094,18 @@
   }
 
   function openFileFromChat(chatId, rawPath) {
-    const clean = String(rawPath || "").replace(/^file:\/\//i, "").split("#")[0].trim();
+    const rawStr = String(rawPath || "").trim();
+    const hadFileScheme = /^file:\/\//i.test(rawStr);
+    let clean = rawStr.replace(/^file:\/\/(?:localhost)?/i, "").split("#")[0].trim();
+    if (hadFileScheme) {
+      clean = clean.split("?")[0].trim();
+      try {
+        clean = decodeURIComponent(clean);
+      } catch {}
+    }
     if (!clean) return;
     let absPath = clean;
-    if (!absPath.startsWith("/")) {
+    if (!absPath.startsWith("/") && !/^~(?:\/|$)/.test(absPath)) {
       const chat = getChatById(chatId);
       const cs = getOrCreateChatState(chatId);
       const cwd = getPrimaryCwd(chat, cs);
