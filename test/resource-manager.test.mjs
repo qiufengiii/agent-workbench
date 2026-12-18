@@ -240,23 +240,29 @@ test("Helpers: stripAnsi, detectResourceKindFromPath, extractUrlsFromText, and p
   assert.equal(cargoRes.status, "passed");
 });
 
-test("Workspaces deduplication, primary selection, allowed roots, and path traversal rejection (403)", () => {
+test("Workspaces deduplication, primary selection, unrestricted preview paths with ~ expansion, and workspace-scoped guard (403)", () => {
   const rootDir = makeTempDir("wb-root-");
   const wsMain = path.join(rootDir, "ws-main");
   const wsDev = path.join(rootDir, "ws-dev");
   const wsMainSymlink = path.join(rootDir, "ws-main-link");
   const outsideSibling = path.join(rootDir, "ws-main-evil");
+  const outsideBrainScratch = path.join(rootDir, "external-gemini-brain", "9a125f92-6e6c-4fd2-adcb-08237939321e", "scratch");
   const fakeBrain = path.join(rootDir, "fake-brain");
   const devBrainDir = path.join(fakeBrain, "conv-dev-1");
 
   fs.mkdirSync(wsMain, { recursive: true });
   fs.mkdirSync(wsDev, { recursive: true });
   fs.mkdirSync(outsideSibling, { recursive: true });
+  fs.mkdirSync(outsideBrainScratch, { recursive: true });
   fs.mkdirSync(devBrainDir, { recursive: true });
   fs.symlinkSync(wsMain, wsMainSymlink);
 
   fs.writeFileSync(path.join(wsDev, "ok.txt"), "hello");
   fs.writeFileSync(path.join(outsideSibling, "secret.txt"), "top-secret");
+  fs.writeFileSync(
+    path.join(outsideBrainScratch, "final-01-settings-quota-daily.png"),
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+  );
   fs.symlinkSync(path.join(outsideSibling, "secret.txt"), path.join(wsDev, "escape-link.txt"));
   fs.writeFileSync(path.join(devBrainDir, "plan.md"), "# Plan");
 
@@ -282,11 +288,37 @@ test("Workspaces deduplication, primary selection, allowed roots, and path trave
     assert.equal(workspaces[0].kind, "worktree");
     assert.deepEqual(workspaces[0].memberLabels, ["研发"]);
 
-    // Allowed paths pass
+    // Preview path resolution allows workspace, brain, outside absolute paths, symlinks, and ~/ home expansion
     assert.equal(rm.assertPathAllowed(chat, path.join(wsDev, "ok.txt")), fs.realpathSync(path.join(wsDev, "ok.txt")));
     assert.equal(rm.assertPathAllowed(chat, path.join(devBrainDir, "plan.md")), fs.realpathSync(path.join(devBrainDir, "plan.md")));
+    assert.equal(
+      rm.assertPathAllowed(chat, path.join(outsideSibling, "secret.txt")),
+      fs.realpathSync(path.join(outsideSibling, "secret.txt")),
+    );
+    assert.equal(
+      rm.assertPathAllowed(chat, path.join(outsideBrainScratch, "final-01-settings-quota-daily.png")),
+      fs.realpathSync(path.join(outsideBrainScratch, "final-01-settings-quota-daily.png")),
+    );
+    assert.equal(
+      rm.assertPathAllowed(chat, path.join(wsDev, "escape-link.txt")),
+      fs.realpathSync(path.join(outsideSibling, "secret.txt")),
+    );
+    const tildeRel = ".gemini/antigravity-cli/brain/9a125f92-6e6c-4fd2-adcb-08237939321e/scratch/demo.png";
+    const resolvedTilde = rm.assertPathAllowed(chat, `~/${tildeRel}`);
+    assert.ok(resolvedTilde.startsWith(fs.realpathSync(os.homedir())));
+    assert.ok(resolvedTilde.endsWith(path.join("scratch", "demo.png")));
+    assert.equal(rm.assertPathAllowed(chat, "~"), fs.realpathSync(os.homedir()));
 
-    // Outside paths rejected with 403
+    // Basic invalid inputs (empty / whitespace / NUL byte) still rejected with 403
+    for (const invalidPath of ["", "   ", `${path.join(wsDev, "ok.txt")}\0.png`]) {
+      assert.throws(
+        () => rm.assertPathAllowed(chat, invalidPath),
+        (err) => err instanceof Error && err.statusCode === 403,
+        `Expected 403 for invalid path ${JSON.stringify(invalidPath)}`,
+      );
+    }
+
+    // Strict workspace boundary guard (used by destructive terminal/git/rewind operations) still rejects outside paths
     for (const badPath of [
       "/etc/passwd",
       path.join(outsideSibling, "secret.txt"),
@@ -295,11 +327,49 @@ test("Workspaces deduplication, primary selection, allowed roots, and path trave
       `${path.join(wsDev, "ok.txt")}\0.png`,
     ]) {
       assert.throws(
-        () => rm.assertPathAllowed(chat, badPath),
+        () => rm.assertPathInWorkspace(chat, badPath),
         (err) => err instanceof Error && err.statusCode === 403,
-        `Expected 403 for ${badPath}`,
+        `Expected 403 from assertPathInWorkspace for ${badPath}`,
       );
     }
+
+    // Outside workspace preview & directory browsing work seamlessly
+    const outsideImgPreview = rm.readFilePreview(chat, {
+      filePath: path.join(outsideBrainScratch, "final-01-settings-quota-daily.png"),
+    });
+    assert.equal(outsideImgPreview.kind, "image");
+    assert.equal(outsideImgPreview.mimeType, "image/png");
+    assert.ok(outsideImgPreview.rawUrl.includes("/files/raw?path="));
+
+    const outsideTextPreview = rm.readFilePreview(chat, {
+      filePath: path.join(outsideSibling, "secret.txt"),
+    });
+    assert.equal(outsideTextPreview.content, "top-secret");
+
+    const outsideTree = rm.listDirectory(chat, { cwd: outsideBrainScratch });
+    assert.ok(outsideTree.entries.some((e) => e.name === "final-01-settings-quota-daily.png"));
+
+    const outsideSearch = rm.searchFiles(chat, { cwd: outsideBrainScratch, query: "quota" });
+    assert.ok(outsideSearch.files.some((f) => f.name === "final-01-settings-quota-daily.png"));
+
+    // registerExplicitResource expands ~/ path instead of prefixing primaryCwd
+    const tildeRes = rm.registerExplicitResource(chat, {
+      kind: "evidence",
+      title: "Home Scratch Shot",
+      path: `~/${tildeRel}`,
+    });
+    assert.equal(tildeRes.path, resolvedTilde);
+    assert.ok(tildeRes.rawUrl.includes(encodeURIComponent(resolvedTilde)));
+
+    // Missing file returns 404, directory returns 400
+    assert.throws(
+      () => rm.readFilePreview(chat, { filePath: path.join(outsideSibling, "does-not-exist.png") }),
+      (err) => err instanceof Error && err.statusCode === 404,
+    );
+    assert.throws(
+      () => rm.readFilePreview(chat, { filePath: outsideSibling }),
+      (err) => err instanceof Error && err.statusCode === 400,
+    );
 
     // Evidence save & safe resolution / traversal rejection
     const saved = rm.saveEvidenceFile(chat, {

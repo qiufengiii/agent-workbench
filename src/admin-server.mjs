@@ -229,10 +229,12 @@ function guessMimeFromExt(filePath) {
     ".svg": "image/svg+xml",
     ".ico": "image/x-icon",
     ".bmp": "image/bmp",
+    ".avif": "image/avif",
     ".mp4": "video/mp4",
     ".webm": "video/webm",
     ".mov": "video/quicktime",
-    ".m4v": "video/x-m4v",
+    ".m4v": "video/mp4",
+    ".ogv": "video/ogg",
     ".avi": "video/x-msvideo",
     ".mp3": "audio/mpeg",
     ".wav": "audio/wav",
@@ -243,10 +245,19 @@ function guessMimeFromExt(filePath) {
     ".css": "text/css; charset=utf-8",
     ".js": "application/javascript; charset=utf-8",
     ".mjs": "application/javascript; charset=utf-8",
+    ".cjs": "application/javascript; charset=utf-8",
+    ".ts": "text/typescript; charset=utf-8",
+    ".tsx": "text/typescript; charset=utf-8",
+    ".jsx": "text/javascript; charset=utf-8",
     ".json": "application/json; charset=utf-8",
+    ".jsonl": "application/x-ndjson; charset=utf-8",
     ".xml": "application/xml; charset=utf-8",
+    ".yaml": "text/yaml; charset=utf-8",
+    ".yml": "text/yaml; charset=utf-8",
+    ".csv": "text/csv; charset=utf-8",
     ".md": "text/markdown; charset=utf-8",
     ".mdx": "text/markdown; charset=utf-8",
+    ".markdown": "text/markdown; charset=utf-8",
     ".txt": "text/plain; charset=utf-8",
     ".log": "text/plain; charset=utf-8",
     ".wasm": "application/wasm",
@@ -462,6 +473,9 @@ async function serveFileWithRange(req, res, filePath, { mimeType = "", cacheCont
   }
   if (stat.isDirectory()) {
     return sendJson(res, 400, { ok: false, error: "Target path is a directory" });
+  }
+  if (!stat.isFile()) {
+    return sendJson(res, 400, { ok: false, error: "Target path is not a regular file" });
   }
   const total = stat.size;
   const contentType = mimeType || guessMimeFromExt(filePath);
@@ -5527,14 +5541,14 @@ export function createAdminServer(options = {}) {
       const fallbackCwd = collabChats.getEffectiveCwd(chat);
       const rawCwd = String(requestedCwd || "").trim();
       if (rawCwd) {
-        return resourceManager.assertPathAllowed(chat, rawCwd, fallbackCwd);
+        return resourceManager.assertPathInWorkspace(chat, rawCwd, fallbackCwd);
       }
       const workspaces = resourceManager.getChatWorkspaces(chat, fallbackCwd);
       if (workspaces.length > 0 && workspaces[0]?.path) {
-        return resourceManager.assertPathAllowed(chat, workspaces[0].path, fallbackCwd);
+        return resourceManager.assertPathInWorkspace(chat, workspaces[0].path, fallbackCwd);
       }
       if (fallbackCwd) {
-        return resourceManager.assertPathAllowed(chat, fallbackCwd, fallbackCwd);
+        return resourceManager.assertPathInWorkspace(chat, fallbackCwd, fallbackCwd);
       }
       const err = new Error("当前对话没有可用的允许工作目录");
       err.statusCode = 400;
@@ -5549,7 +5563,7 @@ export function createAdminServer(options = {}) {
         throw err;
       }
       const candidateAbs = path.isAbsolute(cleanPath) ? cleanPath : path.resolve(allowedCwd, cleanPath);
-      resourceManager.assertPathAllowed(chat, candidateAbs, collabChats.getEffectiveCwd(chat));
+      resourceManager.assertPathInWorkspace(chat, candidateAbs, collabChats.getEffectiveCwd(chat));
       return cleanPath;
     };
 
@@ -5793,7 +5807,7 @@ export function createAdminServer(options = {}) {
           return sendJson(res, 404, { ok: false, error: `Checkpoint not found: ${checkpointId}` });
         }
         if (cp.repoRoot) {
-          resourceManager.assertPathAllowed(chat, cp.repoRoot, collabChats.getEffectiveCwd(chat));
+          resourceManager.assertPathInWorkspace(chat, cp.repoRoot, collabChats.getEffectiveCwd(chat));
         }
       }
 
@@ -6319,7 +6333,7 @@ export function createAdminServer(options = {}) {
     if (method === "GET" && chatFilesContentMatch) {
       const chatId = decodeURIComponent(chatFilesContentMatch[1]);
       const chat = requireChat(chatId);
-      const filePath = urlObj.searchParams.get("path") || "";
+      const filePath = String(urlObj.searchParams.get("path") || "").trim();
       if (!filePath) return sendJson(res, 400, { ok: false, error: "缺少 path 参数" });
       const maxBytesParam = urlObj.searchParams.get("maxBytes");
       const file = resourceManager.readFilePreview(chat, {
@@ -6334,7 +6348,7 @@ export function createAdminServer(options = {}) {
     if ((method === "GET" || method === "HEAD") && chatFilesRawMatch) {
       const chatId = decodeURIComponent(chatFilesRawMatch[1]);
       const chat = requireChat(chatId);
-      const filePath = urlObj.searchParams.get("path") || "";
+      const filePath = String(urlObj.searchParams.get("path") || "").trim();
       if (!filePath) return sendJson(res, 400, { ok: false, error: "缺少 path 参数" });
       const resolvedPath = resourceManager.assertPathAllowed(chat, filePath, collabChats.getEffectiveCwd(chat));
       await serveFileWithRange(req, res, resolvedPath, { cacheControl: "private, max-age=60" });

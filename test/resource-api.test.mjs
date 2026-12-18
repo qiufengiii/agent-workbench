@@ -135,13 +135,37 @@ function createFakeChatSessionFactory(handler) {
   };
 }
 
-test("End-to-end Resource Workbench API: workspaces, diff, files/raw Range+403, resources CRUD+rerun, preview proxy injection, element attachments & lifecycle cleanup", async () => {
+test("End-to-end Resource Workbench API: workspaces, diff, unrestricted files/raw+content+Range, resources CRUD+rerun, preview proxy injection, element attachments & lifecycle cleanup", async () => {
   const rootDir = makeTempDir("wb-res-root-");
   const repoDir = path.join(rootDir, "repo");
   const extraWorkspaceDir = path.join(rootDir, "extra-ws");
-  const outsideFile = path.join(os.tmpdir(), `wb-outside-${Date.now()}-${Math.random().toString(36).slice(2)}.txt`);
+  const outsideTmpDir = makeTempDir("wb-outside-dir-");
+  const outsideFile = path.join(outsideTmpDir, "outside-note.txt");
+  const outsidePng = path.join(outsideTmpDir, "scratch-shot.png");
+  const outsideScratchDir = path.join(
+    outsideTmpDir,
+    ".gemini",
+    "antigravity-cli",
+    "brain",
+    "9a125f92-6e6c-4fd2-adcb-08237939321e",
+    "scratch",
+  );
+  const outsideScratchPng = path.join(outsideScratchDir, "final-01-settings-quota-daily.png");
+  const outsideSvg = path.join(outsideScratchDir, "diagram.svg");
+  const outsideWebp = path.join(outsideScratchDir, "shot.webp");
+  const outsideMd = path.join(outsideScratchDir, "report.markdown");
+  const pngBytes = Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+  ]);
   fs.mkdirSync(extraWorkspaceDir, { recursive: true });
+  fs.mkdirSync(outsideScratchDir, { recursive: true });
   fs.writeFileSync(outsideFile, "top-secret-outside", "utf8");
+  fs.writeFileSync(outsidePng, pngBytes);
+  fs.writeFileSync(outsideScratchPng, pngBytes);
+  fs.writeFileSync(outsideSvg, '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"></svg>', "utf8");
+  fs.writeFileSync(outsideWebp, Buffer.from("RIFF\x00\x00\x00\x00WEBP"));
+  fs.writeFileSync(outsideMd, "# Scratch Report\nCross-workspace markdown preview.\n", "utf8");
   initTempGitRepo(repoDir);
 
   const seenPrompts = [];
@@ -280,15 +304,107 @@ test("End-to-end Resource Workbench API: workspaces, diff, files/raw Range+403, 
     assert.equal(contentRes.file.kind, "markdown");
     assert.match(contentRes.file.content, /Architecture Notes/);
 
-    // 403 path traversal & outside workspace rejection
-    const forbiddenOutside = await fetch(`${base}/api/chats/${chatId}/files/raw?path=${encodeURIComponent(outsideFile)}`);
-    assert.equal(forbiddenOutside.status, 403);
-    assert.equal((await forbiddenOutside.json()).ok, false);
+    // Outside-workspace absolute paths (/tmp, ~/.gemini/.../scratch style) are allowed for preview
+    const outsideRawTxt = await fetch(`${base}/api/chats/${chatId}/files/raw?path=${encodeURIComponent(outsideFile)}`);
+    assert.equal(outsideRawTxt.status, 200);
+    assert.equal(outsideRawTxt.headers.get("content-type"), "text/plain; charset=utf-8");
+    assert.equal(outsideRawTxt.headers.get("cache-control"), "private, max-age=60");
+    assert.equal(outsideRawTxt.headers.get("accept-ranges"), "bytes");
+    assert.equal(await outsideRawTxt.text(), "top-secret-outside");
 
-    const forbiddenTraversal = await fetch(
-      `${base}/api/chats/${chatId}/files/content?path=${encodeURIComponent(path.join(repoDir, "..", "..", "etc", "passwd"))}`,
+    const outsideRawPng = await fetch(
+      `${base}/api/chats/${chatId}/files/raw?path=${encodeURIComponent(outsideScratchPng)}`,
     );
-    assert.equal(forbiddenTraversal.status, 403);
+    assert.equal(outsideRawPng.status, 200);
+    assert.equal(outsideRawPng.headers.get("content-type"), "image/png");
+    assert.equal(outsideRawPng.headers.get("cache-control"), "private, max-age=60");
+    assert.deepEqual(Buffer.from(await outsideRawPng.arrayBuffer()), pngBytes);
+
+    const outsideHeadPng = await fetch(
+      `${base}/api/chats/${chatId}/files/raw?path=${encodeURIComponent(outsidePng)}`,
+      { method: "HEAD" },
+    );
+    assert.equal(outsideHeadPng.status, 200);
+    assert.equal(outsideHeadPng.headers.get("content-type"), "image/png");
+    assert.equal(outsideHeadPng.headers.get("content-length"), String(pngBytes.length));
+
+    const outsideRawWebp = await fetch(`${base}/api/chats/${chatId}/files/raw?path=${encodeURIComponent(outsideWebp)}`);
+    assert.equal(outsideRawWebp.status, 200);
+    assert.equal(outsideRawWebp.headers.get("content-type"), "image/webp");
+
+    const outsideRawSvg = await fetch(`${base}/api/chats/${chatId}/files/raw?path=${encodeURIComponent(outsideSvg)}`);
+    assert.equal(outsideRawSvg.status, 200);
+    assert.equal(outsideRawSvg.headers.get("content-type"), "image/svg+xml");
+
+    const outsideContentPng = await (
+      await fetch(`${base}/api/chats/${chatId}/files/content?path=${encodeURIComponent(outsideScratchPng)}`)
+    ).json();
+    assert.equal(outsideContentPng.ok, true);
+    assert.equal(outsideContentPng.file.kind, "image");
+    assert.equal(outsideContentPng.file.mimeType, "image/png");
+
+    const outsideContentMd = await (
+      await fetch(`${base}/api/chats/${chatId}/files/content?path=${encodeURIComponent(outsideMd)}`)
+    ).json();
+    assert.equal(outsideContentMd.ok, true);
+    assert.equal(outsideContentMd.file.kind, "markdown");
+    assert.equal(outsideContentMd.file.mimeType, "text/markdown; charset=utf-8");
+    assert.match(outsideContentMd.file.content, /Cross-workspace markdown preview/);
+
+    // Outside-workspace tree & search work; relPath escape from cwd still blocked with 403
+    const outsideTreeRes = await (
+      await fetch(`${base}/api/chats/${chatId}/files/tree?cwd=${encodeURIComponent(outsideScratchDir)}`)
+    ).json();
+    assert.equal(outsideTreeRes.ok, true);
+    assert.ok(outsideTreeRes.tree.entries.some((e) => e.name === "final-01-settings-quota-daily.png"));
+
+    const outsideSearchRes = await (
+      await fetch(`${base}/api/chats/${chatId}/files/search?cwd=${encodeURIComponent(outsideScratchDir)}&q=quota`)
+    ).json();
+    assert.equal(outsideSearchRes.ok, true);
+    assert.ok(outsideSearchRes.results.files.some((f) => f.name === "final-01-settings-quota-daily.png"));
+
+    const treeEscapeRes = await fetch(
+      `${base}/api/chats/${chatId}/files/tree?cwd=${encodeURIComponent(repoDir)}&path=${encodeURIComponent("../../etc")}`,
+    );
+    assert.equal(treeEscapeRes.status, 403);
+
+    // Home (~) expansion works without workspace restriction (resolves to homedir directory -> 400 on raw, 200 on tree)
+    const homeRawDir = await fetch(`${base}/api/chats/${chatId}/files/raw?path=${encodeURIComponent("~")}`);
+    assert.equal(homeRawDir.status, 400);
+    const homeMissingRes = await fetch(
+      `${base}/api/chats/${chatId}/files/raw?path=${encodeURIComponent("~/.gemini/antigravity-cli/brain/nonexistent-check-999999/missing.png")}`,
+    );
+    assert.equal(homeMissingRes.status, 404);
+
+    // Basic input validation: empty/whitespace -> 400, NUL byte -> 403, missing -> 404, directory -> 400
+    assert.equal((await fetch(`${base}/api/chats/${chatId}/files/raw?path=`)).status, 400);
+    assert.equal((await fetch(`${base}/api/chats/${chatId}/files/raw?path=%20%20`)).status, 400);
+    assert.equal((await fetch(`${base}/api/chats/${chatId}/files/content?path=%20%20`)).status, 400);
+    assert.equal(
+      (await fetch(`${base}/api/chats/${chatId}/files/raw?path=${encodeURIComponent(`${outsideFile}\0.png`)}`)).status,
+      403,
+    );
+    assert.equal(
+      (await fetch(`${base}/api/chats/${chatId}/files/content?path=${encodeURIComponent(`${outsideFile}\0.txt`)}`)).status,
+      403,
+    );
+    assert.equal(
+      (await fetch(`${base}/api/chats/${chatId}/files/raw?path=${encodeURIComponent(path.join(outsideTmpDir, "missing.png"))}`)).status,
+      404,
+    );
+    assert.equal(
+      (await fetch(`${base}/api/chats/${chatId}/files/content?path=${encodeURIComponent(path.join(outsideTmpDir, "missing.txt"))}`)).status,
+      404,
+    );
+    assert.equal(
+      (await fetch(`${base}/api/chats/${chatId}/files/raw?path=${encodeURIComponent(outsideScratchDir)}`)).status,
+      400,
+    );
+    assert.equal(
+      (await fetch(`${base}/api/chats/${chatId}/files/content?path=${encodeURIComponent(outsideScratchDir)}`)).status,
+      400,
+    );
 
     // Raw video Range 206 + 416
     const videoPath = path.join(repoDir, "sample.mp4");
@@ -320,7 +436,11 @@ test("End-to-end Resource Workbench API: workspaces, diff, files/raw Range+403, 
     assert.ok(listRes1.resources.some((r) => r.kind === "doc" && r.title === "设计方案"));
     const testResource = listRes1.resources.find((r) => r.kind === "test");
     assert.ok(testResource, "workLog test command should be auto-extracted into chat.resources");
-    assert.ok(listRes1.previewServers.some((s) => s.label === "Agent Static" && s.status === "running"));
+    // Verify static preview server directory traversal boundary is still enforced (403)
+    const agentStaticSrv = listRes1.previewServers.find((s) => s.label === "Agent Static" && s.status === "running");
+    assert.ok(agentStaticSrv?.localUrl, "expected running Agent Static preview server localUrl");
+    const staticTraversalResp = await fetch(`${agentStaticSrv.localUrl.replace(/\/$/, "")}/..%2F..%2Fetc%2Fpasswd`);
+    assert.equal(staticTraversalResp.status, 403);
 
     // 6. Resources POST (manual + base64 evidence), GET /api/resource-files Range 206, PATCH, rerun, DELETE
     const manualAdd = await (
@@ -599,7 +719,7 @@ test("End-to-end Resource Workbench API: workspaces, diff, files/raw Range+403, 
   } finally {
     await admin.stop();
     fs.rmSync(rootDir, { recursive: true, force: true });
-    fs.rmSync(outsideFile, { force: true });
+    fs.rmSync(outsideTmpDir, { recursive: true, force: true });
   }
 });
 
