@@ -351,6 +351,7 @@ test("index.html omits hardcoded bots-page and company panels and wires dynamic 
     "/chat-ref-picker.css",
     "/memory-panel.css",
     "/ask-user-question.css",
+    "/next-steps.css",
     "/selection-comment.css",
     "/mobile.css",
   ]);
@@ -377,6 +378,7 @@ test("index.html omits hardcoded bots-page and company panels and wires dynamic 
     "/chat-ref-picker.js",
     "/memory-panel.js",
     "/ask-user-question.js",
+    "/next-steps.js",
     "/sidebar-context-menu.js",
     "/selection-comment.js",
     "/app.js",
@@ -811,6 +813,253 @@ test("context-meter & app.js sync auto/manual compacting state, 0% compacting vi
   const picked = appSandbox.extractChatUsageSnapshot(multiMemberChat);
   assert.equal(picked.contextUsagePct, 25);
   assert.equal(picked.contextTokens, 250_000);
+});
+
+test("Codex & Antigravity UI softening: shared tokens, home ghost workspace picker, and slimmed sidebar rows", () => {
+  const html = readUi("index.html");
+  const styles = readUi("styles.css");
+  const mobile = readUi("mobile.css");
+  const appJs = readUi("app.js");
+
+  // 1. Shared light & soft charcoal dark tokens + theme-color sync
+  assert.match(html, /<meta\s+name="theme-color"\s+content="#141518"\s+id="themeColorMeta"\s*\/>/i);
+  assert.ok(html.includes('var themeColor = isLight ? "#ffffff" : "#141518";'), "index.html boot script must use #141518 dark theme-color");
+  assert.ok(appJs.includes('dark: "#141518"'), "app.js THEME_CHROME_COLORS.dark must be #141518");
+
+  for (const token of [
+    "--sidebar: #f6f6f7;",
+    "--sidebar-fg: #2b2d33;",
+    "--text: #1f2024;",
+    "--text-secondary: #52555e;",
+    "--text-muted: #7a7e88;",
+    "--canvas: #141518;",
+    "--sidebar: #101114;",
+    "--surface: #1a1b1f;",
+    "--surface-raised: #202227;",
+    "--text: #e6e7eb;",
+    "--ink-inverse: #141518;",
+    "--ease-soft: cubic-bezier(0.2, 0.8, 0.2, 1);",
+    "text-rendering: optimizeLegibility;",
+    "font-optical-sizing: auto;",
+    "font-size: 13.5px;",
+    "line-height: 1.55;",
+    "line-height: 1.74;",
+  ]) {
+    assert.ok(styles.includes(token), `styles.css missing Codex/Antigravity softening token: ${token}`);
+  }
+  // Error & warning semantics remain preserved
+  assert.ok(styles.includes("--red-fg: #c10007;") && styles.includes("--red-fg: #ff6467;"));
+  assert.ok(styles.includes("--amber-fg: #bb4d00;") && styles.includes("--amber-fg: #ffb900;"));
+
+  // 2. Home hero, composer & flat workspace/directory picker
+  assert.match(styles, /\.new-chat-stage\s*\{[^}]*max-width:\s*680px;/s);
+  assert.match(styles, /\.new-chat-title\s*\{[^}]*font-size:\s*24px;[^}]*font-weight:\s*500;/s);
+  assert.match(styles, /\.new-chat-ws-pill\s*\{[^}]*background:\s*transparent;/s);
+  assert.ok(styles.includes(".t3-popover.is-ws-picker-popover"), "styles.css must define flat workspace picker popover");
+  assert.ok(mobile.includes(".t3-popover.is-ws-picker-popover"), "mobile.css must include responsive workspace picker popover");
+  assert.equal(appJs.includes("t3-ws-chip-row"), false, "app.js must remove legacy .t3-ws-chip-row pill cloud");
+  assert.ok(appJs.includes("data-pop-toggle-custom-cwd"), "app.js must collapse custom CWD input behind toggle action");
+  assert.ok(appJs.includes("data-pop-create-ws"), "app.js must preserve create workspace action");
+  assert.equal(
+    appJs.includes('<span class="ws-chevron-wrap" style='),
+    false,
+    "sidebar workspace chevron must not hardcode ws.color",
+  );
+
+  // Behavioral verification of formatCompactCwdPath
+  const fmtStart = appJs.indexOf("function formatCompactCwdPath(");
+  const fmtEnd = appJs.indexOf("function getDraftAttachments(", fmtStart);
+  assert.ok(fmtStart >= 0 && fmtEnd > fmtStart, "formatCompactCwdPath must exist");
+  const fmtSandbox = { String };
+  vm.runInNewContext(`${appJs.slice(fmtStart, fmtEnd)}\nthis.formatCompactCwdPath = formatCompactCwdPath;`, fmtSandbox);
+  assert.equal(fmtSandbox.formatCompactCwdPath("/Users/alice/workspace/demo/"), "~/workspace/demo");
+  assert.equal(fmtSandbox.formatCompactCwdPath("/home/bob/app"), "~/app");
+  assert.equal(fmtSandbox.formatCompactCwdPath("/opt/project"), "/opt/project");
+
+  // 3. Behavioral verification of slimmed renderCollabChatRowHtml across idle, busy, pending-question, and recovery states
+  const escStart = appJs.indexOf("function esc(");
+  const escEnd = appJs.indexOf("function fmtTime(", escStart);
+  const sbStart = appJs.indexOf("function getChatPendingQuestionCount(");
+  const sbEnd = appJs.indexOf("let _lastCollabSidebarStructSig =", sbStart);
+  assert.ok(escStart >= 0 && escEnd > escStart && sbStart >= 0 && sbEnd > sbStart);
+
+  const rowSandbox = {
+    window: {},
+    state: { activeView: { kind: "new" }, secondaryView: null, splitView: false },
+    SVG: { folderMove: "<svg/>", pinSm: "<pin/>" },
+    getLinkedSession: (c) => (c.linkedSessionId ? { sessionId: c.linkedSessionId } : null),
+    normalizeChatRecovery: (c) => c.recovery || null,
+    formatRecoveryReason: (r) => r || "",
+    fmtShortAgo: () => "3m",
+    renderStatusIndicator: (busy, color) =>
+      busy ? '<span class="status-dot is-running"></span>' : color ? `<span class="status-dot ${color}"></span>` : "",
+    Array,
+    Number,
+    Boolean,
+    String,
+  };
+  vm.runInNewContext(`${appJs.slice(escStart, escEnd)}\n${appJs.slice(sbStart, sbEnd)}`, rowSandbox);
+
+  // Idle chat with MR + channel + lastMessagePreview -> clean single-line row, zero subrow & zero low-value pills, tooltip retains metadata
+  const idleHtml = rowSandbox.renderCollabChatRowHtml({
+    id: "chat_idle",
+    title: "闲置对话标题",
+    status: "active",
+    busy: false,
+    updatedAt: Date.now(),
+    linkedSessionId: "group_42",
+    lastMessagePreview: { author: "主管理", text: "这是一条不应占满侧边栏的预览" },
+    members: [
+      { id: "m1", label: "主管理", role: "moderator", runtime: {} },
+      { id: "m2", label: "MR评审", role: "mr_review", mr: { mrId: "998" }, runtime: {} },
+    ],
+  });
+  assert.equal(idleHtml.includes("thread-row-sub"), false, "idle collab row must be a single line without thread-row-sub");
+  assert.equal(idleHtml.includes("sidebar-role-pill"), false, "idle collab row must not render pill clutter");
+  assert.ok(idleHtml.includes("MR !998"), "idle row title tooltip should retain MR info");
+  assert.ok(idleHtml.includes("已关联外部通道"), "idle row title tooltip should retain linked channel info");
+
+  // Busy parallel chat -> renders light second line with .thread-row-preview for live patching, no parallel pill
+  const busyHtml = rowSandbox.renderCollabChatRowHtml({
+    id: "chat_busy",
+    title: "并行运行中",
+    status: "active",
+    busy: true,
+    updatedAt: Date.now(),
+    members: [
+      { id: "m1", label: "研发A", role: "dev", runtime: { busy: true, lastActivity: "编辑 styles.css" } },
+      { id: "m2", label: "研发B", role: "dev", runtime: { busy: true, lastActivity: "跑单测" } },
+    ],
+  });
+  assert.ok(busyHtml.includes("thread-row-sub"), "busy collab row must show light second-line status");
+  assert.ok(busyHtml.includes("thread-row-preview"), "busy collab row must keep .thread-row-preview for in-place updates");
+  assert.ok(busyHtml.includes("研发A、研发B"), "busy preview must mention running members");
+  assert.equal(busyHtml.includes("2并行"), false, "busy collab row must not render redundant parallel pill");
+
+  // Recovering chat -> renders second line without capsule pill
+  const recHtml = rowSandbox.renderCollabChatRowHtml({
+    id: "chat_rec",
+    title: "重启恢复对话",
+    status: "active",
+    busy: false,
+    updatedAt: Date.now(),
+    recovery: { status: "resuming", members: [{ memberLabel: "主管理", lastActivity: "恢复上下文" }] },
+    members: [{ id: "m1", label: "主管理", role: "moderator", runtime: {} }],
+  });
+  assert.ok(recHtml.includes("thread-row-sub") && recHtml.includes("断点恢复中"));
+  assert.equal(recHtml.includes("recovery-resuming"), false, "recovering row should use calm text status instead of pill");
+});
+
+test("QA fixes: topbar primary resource count contract, 1280x800 workspace popover whole-row snapping, and worker preview line-clamp", () => {
+  const styles = readUi("styles.css");
+  const mobile = readUi("mobile.css");
+  const appJs = readUi("app.js");
+
+  // 1. [P1] Topbar workbench badge counts only primary resources via WorkbenchPane contract with process/hidden fallback
+  assert.ok(
+    appJs.includes("? getChatPrimaryResourceCount(chat)"),
+    "renderCollabChatPane must compute topbar resCount via getChatPrimaryResourceCount(chat)",
+  );
+  assert.ok(
+    appJs.includes("syncChatWorkbenchBadgeInDom(targetChat)"),
+    "resource_updated SSE listener must sync topbar workbench badge in-place",
+  );
+
+  const fnStart = appJs.indexOf("function getChatPrimaryResourceCount(");
+  const fnEnd = appJs.indexOf("function renderCollabChatPane(", fnStart);
+  assert.ok(fnStart >= 0 && fnEnd > fnStart, "getChatPrimaryResourceCount helper must exist in app.js");
+
+  const sampleChat = {
+    id: "chat_res_badge",
+    resources: [
+      { id: "r_doc", kind: "doc", tier: "primary", title: "设计文档" },
+      { id: "r_plain", kind: "evidence", title: "截图佐证" },
+      { id: "r_hidden", kind: "doc", hidden: true, title: "已隐藏" },
+      { id: "r_proc_top", kind: "test", tier: "process", title: "过程命令日志" },
+      { id: "r_proc_meta", kind: "browser", meta: { tier: "process" }, title: "临时链接" },
+      { id: "r_proc_noise", kind: "artifact", meta: { noiseTier: "process" }, title: "噪音附件" },
+      { id: "r_sec", kind: "test", tier: "secondary", title: "折叠过程记录" },
+      { id: "r_sec_pinned", kind: "test", tier: "secondary", pinned: true, title: "用户置顶过程记录" },
+    ],
+  };
+
+  // Fallback path (no WorkbenchPane/AgentWorkbench helper) excludes hidden, process, and unpinned secondary
+  const fallbackSandbox = { window: {}, Number, Math, Array, String, Boolean };
+  vm.runInNewContext(
+    `${appJs.slice(fnStart, fnEnd)}\nthis.getChatPrimaryResourceCount = getChatPrimaryResourceCount;`,
+    fallbackSandbox,
+  );
+  assert.equal(fallbackSandbox.getChatPrimaryResourceCount(sampleChat), 3);
+  assert.equal(fallbackSandbox.getChatPrimaryResourceCount({ id: "c_empty", resources: [] }), 0);
+  assert.equal(fallbackSandbox.getChatPrimaryResourceCount(null), 0);
+
+  // Shared contract path: prefers window.WorkbenchPane.getPrimaryResourceCount(chat) when available
+  const contractCalls = [];
+  const contractSandbox = {
+    window: {
+      WorkbenchPane: {
+        getPrimaryResourceCount: (chat) => {
+          contractCalls.push(chat.id);
+          return 2;
+        },
+      },
+      AgentWorkbench: {
+        getPrimaryResourceCount: () => 99,
+      },
+    },
+    Number,
+    Math,
+    Array,
+    String,
+    Boolean,
+  };
+  vm.runInNewContext(
+    `${appJs.slice(fnStart, fnEnd)}\nthis.getChatPrimaryResourceCount = getChatPrimaryResourceCount;`,
+    contractSandbox,
+  );
+  assert.equal(contractSandbox.getChatPrimaryResourceCount(sampleChat), 2);
+  assert.deepEqual(contractCalls, ["chat_res_badge"]);
+
+  // Secondary global fallback: uses window.AgentWorkbench.getPrimaryResourceCount(chat) if WorkbenchPane absent
+  const agentWbSandbox = {
+    window: {
+      AgentWorkbench: {
+        getPrimaryResourceCount: () => 4,
+      },
+    },
+    Number,
+    Math,
+    Array,
+    String,
+    Boolean,
+  };
+  vm.runInNewContext(
+    `${appJs.slice(fnStart, fnEnd)}\nthis.getChatPrimaryResourceCount = getChatPrimaryResourceCount;`,
+    agentWbSandbox,
+  );
+  assert.equal(agentWbSandbox.getChatPrimaryResourceCount(sampleChat), 4);
+
+  // 2. [P2] Workspace picker popover whole-row boundary snapping & non-shrinking flex items
+  assert.match(styles, /\.t3-wsp-scroll\s*\{[^}]*position:\s*relative;[^}]*scroll-padding-block:\s*4px;/s);
+  assert.match(styles, /\.t3-wsp-item\s*\{[^}]*flex-shrink:\s*0;/s);
+  assert.match(styles, /\.t3-wsp-list\s*\{[^}]*flex-shrink:\s*0;/s);
+  assert.ok(
+    appJs.includes('t3Popover.querySelector(".t3-wsp-scroll")') &&
+      appJs.includes("wspScrollEl.style.maxHeight ="),
+    "fitModelPopoverToViewport must snap .t3-wsp-scroll maxHeight to whole item boundaries",
+  );
+
+  // 3. [P2] .gc-worker-card-preview uses margin-bottom instead of padding-bottom alongside -webkit-line-clamp: 2
+  assert.match(
+    styles,
+    /\.gc-worker-card-preview\s*\{[^}]*padding:\s*0\s+12px\s+0\s+44px;[^}]*margin:\s*0\s+0\s+9px;[^}]*-webkit-line-clamp:\s*2;/s,
+    "styles.css .gc-worker-card-preview must have 0 bottom padding and use margin-bottom to prevent 3rd-line slicing",
+  );
+  assert.match(
+    mobile,
+    /\.gc-worker-card-preview\s*\{[^}]*padding:\s*0\s+11px\s+0\s+11px;[^}]*margin-bottom:\s*8px;/s,
+    "mobile.css .gc-worker-card-preview must also replace padding-bottom with margin-bottom",
+  );
 });
 
 test("all frontend JavaScript files in src/ui pass node --check with zero syntax errors", () => {

@@ -220,19 +220,19 @@ const SVG = {
   sun: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>',
   moon: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>',
   sidebarToggle: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><line x1="9" y1="4" x2="9" y2="20"/></svg>',
-  chevronDown: '<svg class="chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>',
-  chevronRight: '<svg class="wl-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>',
+  chevronDown: '<svg class="chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>',
+  chevronRight: '<svg class="wl-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>',
   brain: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 2a3.5 3.5 0 0 0-3.2 4.9A3.5 3.5 0 0 0 4 10.2a3.5 3.5 0 0 0 1.4 6.5A3.5 3.5 0 0 0 9.5 22H12V2H9.5z"/><path d="M14.5 2a3.5 3.5 0 0 1 3.2 4.9 3.5 3.5 0 0 1 2.3 3.3 3.5 3.5 0 0 1-1.4 6.5A3.5 3.5 0 0 1 14.5 22H12V2h2.5z"/></svg>',
-  terminal: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>',
+  terminal: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>',
   file: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>',
-  edit: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>',
-  search: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>',
-  folder: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>',
-  folderSm: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>',
-  folderPlus: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><line x1="12" y1="11" x2="12" y2="17"/><line x1="9" y1="14" x2="15" y2="14"/></svg>',
-  folderMove: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><polyline points="12 11 15 14 12 17"/><line x1="9" y1="14" x2="15" y2="14"/></svg>',
-  gearSm: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>',
-  wsChevron: '<svg class="ws-chevron" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>',
+  edit: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>',
+  search: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>',
+  folder: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>',
+  folderSm: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>',
+  folderPlus: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><line x1="12" y1="11" x2="12" y2="17"/><line x1="9" y1="14" x2="15" y2="14"/></svg>',
+  folderMove: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><polyline points="12 11 15 14 12 17"/><line x1="9" y1="14" x2="15" y2="14"/></svg>',
+  gearSm: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>',
+  wsChevron: '<svg class="ws-chevron" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>',
   tool: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>',
   branch: '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>',
   layers: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>',
@@ -517,7 +517,7 @@ function renderSidebarExpandBtnHtml() {
 
 const THEME_CHROME_COLORS = {
   light: "#ffffff",
-  dark: "#0d0d10",
+  dark: "#141518",
 };
 
 let pendingMobileChromeResync = false;
@@ -5849,6 +5849,38 @@ function getChatPendingQuestionCount(chat) {
   return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
+function computeCollabRowPreviewText(c) {
+  const busy = Boolean(c.busy);
+  const rec = normalizeChatRecovery(c);
+  const isRecovering = rec?.status === "resuming";
+  const isPendingRecovery = Boolean(rec && rec.status !== "resuming");
+  const busyMembers = (c.members || []).filter((m) => m.runtime?.busy);
+  const recNames = (rec?.members || []).map((m) => m.memberLabel).filter(Boolean).slice(0, 2).join("、");
+  const recStep = (rec?.members || []).map((m) => m.lastActivity || m.taskSnippet).find(Boolean) || "";
+  if (isRecovering) {
+    if (busy && busyMembers.length > 0) {
+      return `断点恢复中 · ${busyMembers.map((m) => m.label).slice(0, 2).join("、")}：${busyMembers[0]?.runtime?.lastActivity || recStep || "恢复执行中..."}`;
+    }
+    return `断点恢复中 · ${recNames ? `${recNames}${recStep ? ` · ${recStep}` : ""}` : recStep || "正在恢复上下文..."}`;
+  }
+  if (busy) {
+    if (busyMembers.length > 2) {
+      return `${busyMembers.map((m) => m.label).slice(0, 2).join("、")} 等 ${busyMembers.length} 人并行中`;
+    }
+    if (busyMembers.length > 1) {
+      const act = busyMembers[0]?.runtime?.lastActivity || "并行处理中...";
+      return `${busyMembers.map((m) => m.label).join("、")} · ${act}`;
+    }
+    const activeLabel = busyMembers[0]?.label || "";
+    const act = busyMembers[0]?.runtime?.lastActivity || "处理中...";
+    return activeLabel ? `${activeLabel}：${act}` : act;
+  }
+  if (isPendingRecovery) {
+    return `待恢复 · ${recNames || "未完成断点"}${rec?.pauseReason ? ` · ${formatRecoveryReason(rec.pauseReason)}` : recStep ? ` · ${recStep}` : ""}`;
+  }
+  return "";
+}
+
 function renderCollabChatRowHtml(c, { showMoveAction = false } = {}) {
   const isActive =
     (state.activeView?.kind === "chat" && state.activeView.id === c.id) ||
@@ -5858,52 +5890,36 @@ function renderCollabChatRowHtml(c, { showMoveAction = false } = {}) {
   const isRecovering = rec?.status === "resuming";
   const isPendingRecovery = Boolean(rec && rec.status !== "resuming");
   const pendingQCount = getChatPendingQuestionCount(c);
-  const busyMembers = (c.members || []).filter((m) => m.runtime?.busy);
   const mrMembers = (c.members || []).filter((m) => m.role === "mr_review" && (m.mr || m.peerMr));
-  const pills = [];
-  if (pendingQCount > 0) {
-    pills.push(
-      `<span class="sidebar-role-pill ask-pending" title="${pendingQCount} 个问题等待你的确认">待确认${pendingQCount > 1 ? ` ${pendingQCount}` : ""}</span>`,
-    );
-  }
-  if (isRecovering) {
-    pills.push(`<span class="sidebar-role-pill recovery-resuming" title="应用重启后正在从断点自动恢复">断点恢复中</span>`);
-  } else if (isPendingRecovery) {
-    const recTip = rec.pauseReason
-      ? `待恢复：${formatRecoveryReason(rec.pauseReason)}`
-      : "存在未完成断点，点击进入继续恢复";
-    pills.push(`<span class="sidebar-role-pill recovery-pending" title="${esc(recTip)}">待恢复</span>`);
-  }
-  if (busyMembers.length > 1) {
-    pills.push(`<span class="sidebar-role-pill parallel">${busyMembers.length}并行</span>`);
-  }
+  const linkedSession = getLinkedSession(c);
+
+  const tooltipParts = [c.title || ""];
   if (mrMembers.length) {
-    const firstMr = mrMembers[0].mr || mrMembers[0].peerMr;
-    if (firstMr?.mrId) {
-      pills.push(`<span class="sidebar-role-pill mr">!${esc(firstMr.mrId)}${mrMembers.length > 1 ? `+${mrMembers.length - 1}` : ""}</span>`);
-    }
+    const mrIds = mrMembers
+      .map((m) => (m.mr || m.peerMr)?.mrId)
+      .filter(Boolean)
+      .map((id) => `!${id}`);
+    if (mrIds.length) tooltipParts.push(`MR ${mrIds.join(" / ")}`);
   }
-  if (getLinkedSession(c)?.sessionId) {
-    pills.push(`<span class="sidebar-role-pill channel">通道</span>`);
+  if (linkedSession?.sessionId) {
+    tooltipParts.push("已关联外部通道");
   }
+  if (c.status === "archived") {
+    tooltipParts.push("已归档");
+  }
+  if (!busy && !isRecovering && !isPendingRecovery && c.lastMessagePreview?.text) {
+    const snippet = `${c.lastMessagePreview.author ? `${c.lastMessagePreview.author}: ` : ""}${c.lastMessagePreview.text}`;
+    tooltipParts.push(snippet.length > 90 ? `${snippet.slice(0, 90)}…` : snippet);
+  }
+  const rowTooltip = tooltipParts.filter(Boolean).join("\n");
+
   const unreadBadge =
     !isActive && c.unreadCount > 0 ? `<span class="count-pill accent">${c.unreadCount}</span>` : "";
-  const recNames = (rec?.members || []).map((m) => m.memberLabel).filter(Boolean).slice(0, 2).join("、");
-  const recStep = (rec?.members || []).map((m) => m.lastActivity || m.taskSnippet).find(Boolean) || "";
-  const preview = isRecovering
-    ? busy && busyMembers.length > 0
-      ? `断点恢复中 · ${busyMembers.map((m) => m.label).slice(0, 2).join("、")}：${busyMembers[0]?.runtime?.lastActivity || recStep || "恢复执行中..."}`
-      : `断点恢复中：${recNames ? `${recNames}${recStep ? ` · ${recStep}` : ""}` : recStep || "正在恢复上下文..."}`
-    : busy
-      ? busyMembers.length > 2
-        ? `${busyMembers.map((m) => m.label).slice(0, 2).join("、")} 等 ${busyMembers.length} 人并行中`
-        : `${busyMembers.map((m) => m.label).slice(0, 2).join("、")}：${busyMembers[0]?.runtime?.lastActivity || "处理中..."}`
-      : isPendingRecovery
-        ? `待恢复：${recNames || "未完成断点"}${rec?.pauseReason ? ` · ${formatRecoveryReason(rec.pauseReason)}` : recStep ? ` · ${recStep}` : ""}`
-        : c.lastMessagePreview?.text
-          ? `${c.lastMessagePreview.author ? `${c.lastMessagePreview.author}: ` : ""}${c.lastMessagePreview.text}`
-          : `${(c.members || []).map((m) => m.label).join(" · ")}`;
-  const rightMeta = c.status === "archived" ? "已归档" : "";
+  const rightMetaHtml = unreadBadge
+    ? unreadBadge
+    : c.status === "archived"
+      ? `<span class="thread-row-time">已归档</span>`
+      : `<span class="thread-row-time">${fmtShortAgo(c.updatedAt)}</span>`;
 
   const statusIndicatorHtml = renderStatusIndicator(busy || isRecovering, collabChatDotColor(c, { isActive }));
   const isPinned = Boolean(c.pinned);
@@ -5911,29 +5927,31 @@ function renderCollabChatRowHtml(c, { showMoveAction = false } = {}) {
     ? `<span class="thread-pin-icon" title="已置顶" aria-label="已置顶">${SVG.pinSm}</span>`
     : "";
 
+  const showSubRow = busy || pendingQCount > 0 || isRecovering || isPendingRecovery;
+  const livePreview = showSubRow ? computeCollabRowPreviewText(c) : "";
+  const pendingQInlineHtml =
+    pendingQCount > 0
+      ? `<span class="sidebar-role-pill ask-pending" title="${pendingQCount} 个问题等待你的确认">待确认${pendingQCount > 1 ? ` ${pendingQCount}` : ""}</span>`
+      : "";
+  const subRowHtml = showSubRow
+    ? `<div class="thread-row-sub ${pendingQCount > 0 ? "is-attention" : "is-status"}">
+        ${pendingQInlineHtml}
+        ${livePreview ? `<span class="thread-row-preview">${esc(livePreview)}</span>` : ""}
+      </div>`
+    : "";
+
   return `
-  <div class="thread-item ${isActive ? "active" : ""} ${isPinned ? "is-pinned" : ""} ${showMoveAction ? "has-ws-action" : ""} ${isRecovering ? "is-recovering" : isPendingRecovery ? "is-recovery-pending" : ""} ${pendingQCount > 0 ? "has-pending-question" : ""}">
-    <button type="button" class="thread-row ${isActive ? "active" : ""}" data-nav-kind="chat" data-nav-id="${esc(c.id)}">
+  <div class="thread-item ${isActive ? "active" : ""} ${isPinned ? "is-pinned" : ""} ${showMoveAction ? "has-ws-action" : ""} ${showSubRow ? "has-sub" : "is-compact"} ${isRecovering ? "is-recovering" : isPendingRecovery ? "is-recovery-pending" : ""} ${pendingQCount > 0 ? "has-pending-question" : ""}">
+    <button type="button" class="thread-row ${isActive ? "active" : ""}" data-nav-kind="chat" data-nav-id="${esc(c.id)}" title="${esc(rowTooltip)}">
       <div class="thread-row-main">
+        ${statusIndicatorHtml}
         ${pinBadgeHtml}
         <span class="thread-row-title">${esc(c.title)}</span>
         <span class="thread-row-right">
-          ${statusIndicatorHtml}
-          ${unreadBadge}
-          <span class="thread-row-time">${fmtShortAgo(c.updatedAt)}</span>
+          ${rightMetaHtml}
         </span>
       </div>
-      <div class="thread-row-sub">
-        <span class="thread-row-preview">${esc(preview)}</span>
-        ${
-          pills.length || rightMeta
-            ? `<span class="sidebar-role-badges">
-          ${pills.join("")}
-          ${rightMeta ? `<span class="thread-row-meta">${esc(rightMeta)}</span>` : ""}
-        </span>`
-            : ""
-        }
-      </div>
+      ${subRowHtml}
     </button>
     ${
       showMoveAction
@@ -5961,29 +5979,6 @@ function collabChatDotColor(chat, { isActive = false } = {}) {
 
 let _lastCollabSidebarStructSig = "";
 let _lastArSidebarSig = "";
-
-function computeCollabRowPreviewText(c) {
-  const busy = Boolean(c.busy);
-  const rec = normalizeChatRecovery(c);
-  const isRecovering = rec?.status === "resuming";
-  const isPendingRecovery = Boolean(rec && rec.status !== "resuming");
-  const busyMembers = (c.members || []).filter((m) => m.runtime?.busy);
-  const recNames = (rec?.members || []).map((m) => m.memberLabel).filter(Boolean).slice(0, 2).join("、");
-  const recStep = (rec?.members || []).map((m) => m.lastActivity || m.taskSnippet).find(Boolean) || "";
-  return isRecovering
-    ? busy && busyMembers.length > 0
-      ? `断点恢复中 · ${busyMembers.map((m) => m.label).slice(0, 2).join("、")}：${busyMembers[0]?.runtime?.lastActivity || recStep || "恢复执行中..."}`
-      : `断点恢复中：${recNames ? `${recNames}${recStep ? ` · ${recStep}` : ""}` : recStep || "正在恢复上下文..."}`
-    : busy
-      ? busyMembers.length > 2
-        ? `${busyMembers.map((m) => m.label).slice(0, 2).join("、")} 等 ${busyMembers.length} 人并行中`
-        : `${busyMembers.map((m) => m.label).slice(0, 2).join("、")}：${busyMembers[0]?.runtime?.lastActivity || "处理中..."}`
-      : isPendingRecovery
-        ? `待恢复：${recNames || "未完成断点"}${rec?.pauseReason ? ` · ${formatRecoveryReason(rec.pauseReason)}` : recStep ? ` · ${recStep}` : ""}`
-        : c.lastMessagePreview?.text
-          ? `${c.lastMessagePreview.author ? `${c.lastMessagePreview.author}: ` : ""}${c.lastMessagePreview.text}`
-          : `${(c.members || []).map((m) => m.label).join(" · ")}`;
-}
 
 function renderSidebar() {
   const newChatHomeBtn = document.getElementById("btnNewChatHome");
@@ -6072,15 +6067,16 @@ function renderSidebar() {
   if (isInlineRenamingCollab) {
     // Preserve active inline rename input across SSE/polling ticks without overwriting DOM
   } else if (collabStructSig === _lastCollabSidebarStructSig && collabListEl.firstElementChild) {
-    // Patch live activity preview text in-place for busy chats without tearing down sidebar DOM
+    // Patch live activity preview text in-place for busy / recovering chats without tearing down sidebar DOM
     for (let i = 0; i < collabFiltered.length; i++) {
       const c = collabFiltered[i];
-      if (!c.busy) continue;
+      const rec = normalizeChatRecovery(c);
+      if (!c.busy && rec?.status !== "resuming") continue;
       const btn = collabListEl.querySelector(`.thread-row[data-nav-kind="chat"][data-nav-id="${CSS.escape(c.id)}"]`);
       const previewEl = btn?.querySelector(".thread-row-preview");
       if (previewEl) {
         const nextPreview = computeCollabRowPreviewText(c);
-        if (previewEl.textContent !== nextPreview) previewEl.textContent = nextPreview;
+        if (nextPreview && previewEl.textContent !== nextPreview) previewEl.textContent = nextPreview;
       }
     }
   } else {
@@ -6119,7 +6115,7 @@ function renderSidebar() {
         const shownCount = state.showArchivedChats ? chats.length : activeChatsInWs;
         const collapsedHint = isCollapsed
           ? wsPendingQ > 0
-            ? `<span class="sidebar-role-pill ask-pending" title="${wsPendingQ} 个问题待确认">待确认${wsPendingQ > 1 ? ` ${wsPendingQ}` : ""}</span>`
+            ? `<span class="ws-collapsed-pending" title="${wsPendingQ} 个问题待确认"><span class="status-dot amber"></span>${wsPendingQ}</span>`
             : wsUnread > 0
               ? `<span class="count-pill accent">${wsUnread}</span>`
               : wsBusy
@@ -6131,7 +6127,7 @@ function renderSidebar() {
       <div class="ws-group ${isCollapsed ? "collapsed" : ""}" data-ws-id="${esc(ws.id)}">
         <div class="ws-header">
           <button type="button" class="ws-toggle" data-toggle-ws="${esc(ws.id)}" title="${esc(folderTip)}" aria-expanded="${!isCollapsed}">
-            <span class="ws-chevron-wrap" style="${ws.color ? `color:${esc(ws.color)}` : ""}" aria-hidden="true">${SVG.wsChevron}</span>
+            <span class="ws-chevron-wrap" aria-hidden="true">${SVG.wsChevron}</span>
             <span class="ws-name">${esc(ws.name)}</span>
             <span class="ws-meta-right">
               ${collapsedHint}
@@ -6165,7 +6161,7 @@ function renderSidebar() {
         const ugPendingQ = ungrouped.reduce((acc, c) => acc + getChatPendingQuestionCount(c), 0);
         const ugHint = isUgCollapsed
           ? ugPendingQ > 0
-            ? `<span class="sidebar-role-pill ask-pending" title="${ugPendingQ} 个问题待确认">待确认${ugPendingQ > 1 ? ` ${ugPendingQ}` : ""}</span>`
+            ? `<span class="ws-collapsed-pending" title="${ugPendingQ} 个问题待确认"><span class="status-dot amber"></span>${ugPendingQ}</span>`
             : ugUnread > 0
               ? `<span class="count-pill accent">${ugUnread}</span>`
               : ugBusy
@@ -7164,12 +7160,8 @@ function renderNewChatPane(container) {
       : "";
 
   const subfooterLeftHtml = `
-    <button type="button" class="new-chat-ws-pill ${activeWs || eff.cwd ? "active" : ""}" data-t3-ws-cwd-btn title="${esc(wsCwdTitle)}">
-      ${
-        activeWs
-          ? `<span class="gc-ws-dot" style="--ws-color:${esc(activeWs.color || "var(--sidebar-muted)")}"></span>`
-          : SVG.folderSm
-      }
+    <button type="button" class="new-chat-ws-pill ${activeWs || eff.cwd ? "is-selected" : ""}" data-t3-ws-cwd-btn aria-haspopup="menu" aria-expanded="false" title="${esc(wsCwdTitle)}">
+      <span class="new-chat-ws-pill-icon" aria-hidden="true">${SVG.folderSm}</span>
       <span class="new-chat-ws-pill-name">${esc(wsCwdLabel)}</span>
       ${SVG.chevronDown}
     </button>
@@ -8028,8 +8020,12 @@ function toggleQueuePopover(container, chat, memberId) {
   state.chatComposerCtrls.get(chat.id)?.t3Ctrl?.closePopovers?.();
   container.querySelectorAll("[data-t3-popover]:not(.hidden), [data-slash-popover]:not(.hidden)").forEach((p) => {
     p.classList.add("hidden");
-    p.classList.remove("is-model-popover");
+    p.classList.remove("is-model-popover", "is-ws-picker-popover", "is-flip-up", "is-flip-down");
     p.innerHTML = "";
+  });
+  container.querySelectorAll("[data-t3-ws-cwd-btn].is-open").forEach((btn) => {
+    btn.classList.remove("is-open");
+    btn.setAttribute("aria-expanded", "false");
   });
   state.openQueuePopover = { chatId: chat.id, memberId };
   closeQueuePopover({ exceptContainer: container, keepState: true });
@@ -12009,6 +12005,12 @@ function shortDirLabel(cwdPath) {
   return parts[parts.length - 1] || p;
 }
 
+function formatCompactCwdPath(cwdPath) {
+  const clean = String(cwdPath || "").trim().replace(/\/+$/, "");
+  if (!clean) return "";
+  return clean.replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, "~") || clean;
+}
+
 function getDraftAttachments(draftKey) {
   return state.draftAttachments.get(draftKey) || [];
 }
@@ -13218,6 +13220,7 @@ function bindT3Composer(
   const textareaWrap = container.querySelector("[data-t3-textarea-wrap]");
   const expandBtn = container.querySelector("[data-t3-expand-btn]");
   const plusBtn = container.querySelector("[data-t3-plus-btn]");
+  const wsCwdBtn = container.querySelector("[data-t3-ws-cwd-btn]");
   const attachStrip = container.querySelector("[data-t3-attach-strip]");
   const fileInput = container.querySelector("[data-t3-file-input]");
   const t3Popover = container.querySelector("[data-t3-popover]");
@@ -13273,8 +13276,12 @@ function bindT3Composer(
       window.removeEventListener("resize", modelPopoverResizeHandler);
       modelPopoverResizeHandler = null;
     }
+    if (wsCwdBtn) {
+      wsCwdBtn.classList.remove("is-open");
+      wsCwdBtn.setAttribute("aria-expanded", "false");
+    }
     if (t3Popover) {
-      t3Popover.classList.remove("is-model-popover", "is-flip-up", "is-flip-down");
+      t3Popover.classList.remove("is-model-popover", "is-ws-picker-popover", "is-flip-up", "is-flip-down");
       if (t3Popover.style) t3Popover.style.maxHeight = "";
     }
   };
@@ -13306,7 +13313,7 @@ function bindT3Composer(
   };
 
   const fitModelPopoverToViewport = ({ allowFlip = true } = {}) => {
-    if (openPopoverKind !== "model" || !t3Popover || t3Popover.classList.contains("hidden")) return;
+    if ((openPopoverKind !== "model" && openPopoverKind !== "ws-cwd") || !t3Popover || t3Popover.classList.contains("hidden")) return;
     const anchorEl = t3Popover.offsetParent || t3Popover.parentElement || box;
     const rect = anchorEl?.getBoundingClientRect?.();
     const { top: clipTop, bottom: clipBottom, vh } = resolvePopoverClipBounds(anchorEl);
@@ -13321,19 +13328,29 @@ function bindT3Composer(
         t3Popover.closest?.(".new-chat-composer-container"),
     );
 
+    const isWsPicker = openPopoverKind === "ws-cwd";
+    const wspScrollEl = isWsPicker ? t3Popover.querySelector(".t3-wsp-scroll") : null;
     if (t3Popover.style) t3Popover.style.maxHeight = "";
-    const naturalHeight = Number(t3Popover.scrollHeight || t3Popover.offsetHeight || 0);
+    if (wspScrollEl?.style) wspScrollEl.style.maxHeight = "";
+
+    const wspChromeHeight = wspScrollEl
+      ? Math.max(0, (t3Popover.offsetHeight || 0) - (wspScrollEl.offsetHeight || 0))
+      : 0;
+    const naturalHeight = wspScrollEl
+      ? Number(wspScrollEl.scrollHeight || 0) + wspChromeHeight
+      : Number(t3Popover.scrollHeight || t3Popover.offsetHeight || 0);
     const desiredHeight = naturalHeight > 0 ? Math.min(460, naturalHeight) : 340;
+    const flipMinSpace = isWsPicker ? 310 : 280;
 
     let openDownward = isDefaultDownward;
     if (allowFlip) {
       if (isDefaultDownward) {
-        const shouldFlipUp = spaceBelow < desiredHeight && spaceBelow < 280 && spaceAbove > spaceBelow + 16;
+        const shouldFlipUp = spaceBelow < desiredHeight && spaceBelow < flipMinSpace && spaceAbove > spaceBelow + 20;
         openDownward = !shouldFlipUp;
         t3Popover.classList.toggle("is-flip-up", shouldFlipUp);
         t3Popover.classList.remove("is-flip-down");
       } else {
-        const shouldFlipDown = spaceAbove < desiredHeight && spaceAbove < 280 && spaceBelow > spaceAbove + 16;
+        const shouldFlipDown = spaceAbove < desiredHeight && spaceAbove < flipMinSpace && spaceBelow > spaceAbove + 20;
         openDownward = shouldFlipDown;
         t3Popover.classList.toggle("is-flip-down", shouldFlipDown);
         t3Popover.classList.remove("is-flip-up");
@@ -13348,6 +13365,34 @@ function bindT3Composer(
     if (t3Popover.style && availSpace > 0) {
       const clampedMaxH = Math.max(120, Math.floor(availSpace));
       t3Popover.style.maxHeight = `${clampedMaxH}px`;
+
+      // For workspace/directory picker, snap scroll viewport height to whole-row boundaries
+      // so the last visible directory entry is never sliced in half on 1280x800 or shorter viewports.
+      if (wspScrollEl?.style) {
+        const scrollAvail = Math.max(48, clampedMaxH - wspChromeHeight);
+        const scrollTotal = Number(wspScrollEl.scrollHeight || 0);
+        if (scrollTotal > scrollAvail + 1) {
+          const scrollRect = wspScrollEl.getBoundingClientRect?.();
+          const items = Array.from(wspScrollEl.querySelectorAll(".t3-wsp-item"));
+          let snappedBottom = 0;
+          for (const item of items) {
+            const ir = item.getBoundingClientRect?.();
+            const relBottom =
+              scrollRect && ir && ir.height > 0
+                ? Math.ceil(ir.bottom - scrollRect.top + (wspScrollEl.scrollTop || 0))
+                : Math.ceil((item.offsetTop || 0) + (item.offsetHeight || 0));
+            if (relBottom <= scrollAvail - 2) {
+              snappedBottom = relBottom;
+            } else {
+              break;
+            }
+          }
+          wspScrollEl.style.maxHeight =
+            snappedBottom >= 28 ? `${snappedBottom + 2}px` : `${Math.max(48, Math.floor(scrollAvail))}px`;
+        } else {
+          wspScrollEl.style.maxHeight = "";
+        }
+      }
     }
   };
 
@@ -13356,6 +13401,10 @@ function bindT3Composer(
     if (plusBtn) {
       plusBtn.classList.remove("active");
       plusBtn.setAttribute("aria-expanded", "false");
+    }
+    if (wsCwdBtn) {
+      wsCwdBtn.classList.remove("is-open");
+      wsCwdBtn.setAttribute("aria-expanded", "false");
     }
     resetModelPopoverLayout();
     if (t3Popover) {
@@ -14097,8 +14146,8 @@ function bindT3Composer(
   container.querySelector("[data-t3-model-btn]")?.addEventListener("click", toggleUnifiedModelConfigPopover);
   container.querySelector("[data-t3-mode-badge]")?.addEventListener("click", toggleUnifiedModelConfigPopover);
 
-  // Unified Home Workspace & Working Directory (CWD) Picker popover
-  container.querySelector("[data-t3-ws-cwd-btn]")?.addEventListener("click", (ev) => {
+  // Unified Home Workspace & Working Directory (CWD) Flat Menu Popover (Codex / Antigravity)
+  wsCwdBtn?.addEventListener("click", (ev) => {
     ev.stopPropagation();
     if (isPopoverOpen("ws-cwd")) {
       closeT3Popover();
@@ -14111,38 +14160,41 @@ function bindT3Composer(
       plusBtn.setAttribute("aria-expanded", "false");
     }
     openPopoverKind = "ws-cwd";
+
     const activeId = activeWorkspace?.id || "";
     const isUngroupedPicked = !activeId || activeId === WORKSPACE_NONE;
     const normCurrent = normalizeCwdPath(cwd);
     const suggestions = getCwdSuggestions(cwd, activeWorkspace);
 
-    const wsChipsHtml = (state.workspaces || [])
+    const wsItemsHtml = (state.workspaces || [])
       .map((ws) => {
         const isAct = ws.id === activeId;
         return `
-          <button type="button" class="t3-ws-chip ${isAct ? "active" : ""}" data-pick-new-ws="${esc(ws.id)}" title="${esc(formatWorkspaceFoldersTooltip(ws))}">
-            <span class="gc-ws-dot" style="--ws-color:${esc(ws.color || "var(--sidebar-muted)")}"></span>
-            <span>${esc(ws.name)}</span>
+          <button type="button" class="t3-wsp-item ${isAct ? "active" : ""}" data-pick-new-ws="${esc(ws.id)}" role="menuitemradio" aria-checked="${isAct ? "true" : "false"}" title="${esc(formatWorkspaceFoldersTooltip(ws))}">
+            <span class="t3-wsp-icon" aria-hidden="true">${SVG.folderSm}</span>
+            <span class="t3-wsp-main"><span class="t3-wsp-name">${esc(ws.name)}</span></span>
+            ${isAct ? `<span class="t3-wsp-check" aria-hidden="true">${SVG.check}</span>` : ""}
           </button>`;
       })
       .join("");
 
-    const cwdListHtml = suggestions.length
-      ? `<div class="t3-pop-list t3-pop-scroll t3-cwd-list">
+    const cwdItemsHtml = suggestions.length
+      ? `
+        <div class="t3-wsp-divider" role="separator"></div>
+        <div class="t3-wsp-sec-label">目录</div>
+        <div class="t3-wsp-list" role="group" aria-label="工作目录">
           ${suggestions
             .map((item) => {
               const isAct = Boolean(normCurrent && normalizeCwdPath(item.path) === normCurrent);
+              const compactPath = formatCompactCwdPath(item.path);
               return `
-              <button type="button" class="t3-pop-item t3-cwd-item ${isAct ? "active" : ""}" data-pick-cwd="${esc(item.path)}" title="${esc(item.path)}">
-                ${SVG.folder}
-                <div class="t3-pop-item-main">
-                  <div class="t3-cwd-row-top">
-                    <span class="t3-pop-item-title">${esc(item.label)}</span>
-                    <span class="t3-cwd-tag">${esc(item.tag)}</span>
-                  </div>
-                  <div class="t3-pop-item-desc mono t3-cwd-path">${esc(item.path)}</div>
-                </div>
-                ${isAct ? `<span class="t3-pop-check">${SVG.check}</span>` : ""}
+              <button type="button" class="t3-wsp-item is-dir ${isAct ? "active" : ""}" data-pick-cwd="${esc(item.path)}" role="menuitemradio" aria-checked="${isAct ? "true" : "false"}" title="${esc(item.path)}">
+                <span class="t3-wsp-icon" aria-hidden="true">${SVG.folderSm}</span>
+                <span class="t3-wsp-main">
+                  <span class="t3-wsp-name">${esc(item.label)}</span>
+                  <span class="t3-wsp-path">${esc(compactPath)}</span>
+                </span>
+                ${isAct ? `<span class="t3-wsp-check" aria-hidden="true">${SVG.check}</span>` : ""}
               </button>`;
             })
             .join("")}
@@ -14150,32 +14202,50 @@ function bindT3Composer(
       : "";
 
     resetModelPopoverLayout();
+    wsCwdBtn.classList.add("is-open");
+    wsCwdBtn.setAttribute("aria-expanded", "true");
+    t3Popover.classList.add("is-ws-picker-popover");
     t3Popover.classList.remove("hidden");
     t3Popover.innerHTML = `
-      <div class="t3-pop-head">
-        <span>工作区与目录</span>
-        <button type="button" class="btn btn-ghost btn-xs" data-pop-create-ws>+ 新建工作区</button>
-      </div>
-      <div class="t3-pop-section">
-        <div class="t3-pop-sec-label">工作区</div>
-        <div class="t3-ws-chip-row">
-          <button type="button" class="t3-ws-chip ${isUngroupedPicked ? "active" : ""}" data-pick-new-ws="${WORKSPACE_NONE}">
-            <span>未分组</span>
+      <div class="t3-wsp-scroll">
+        <div class="t3-wsp-sec-label">工作区</div>
+        <div class="t3-wsp-list" role="group" aria-label="工作区">
+          <button type="button" class="t3-wsp-item ${isUngroupedPicked ? "active" : ""}" data-pick-new-ws="${WORKSPACE_NONE}" role="menuitemradio" aria-checked="${isUngroupedPicked ? "true" : "false"}">
+            <span class="t3-wsp-icon" aria-hidden="true">${SVG.layers}</span>
+            <span class="t3-wsp-main"><span class="t3-wsp-name">未分组</span></span>
+            ${isUngroupedPicked ? `<span class="t3-wsp-check" aria-hidden="true">${SVG.check}</span>` : ""}
           </button>
-          ${wsChipsHtml}
+          ${wsItemsHtml}
         </div>
+        ${cwdItemsHtml}
       </div>
-      ${
-        cwdListHtml
-          ? `<div class="t3-pop-sec-label t3-pop-cwd-head">工作目录</div>${cwdListHtml}`
-          : ""
-      }
-      <div class="t3-pop-path-box t3-cwd-manual-box">
-        <div class="t3-pop-path-row">
-          <input type="text" class="input mono t3-pop-input" data-pop-cwd-input value="${esc(cwd || "")}" placeholder="/Users/..." />
-          <button type="button" class="btn btn-primary btn-xs" data-pop-save-cwd>应用</button>
+      <div class="t3-wsp-divider" role="separator"></div>
+      <div class="t3-wsp-footer">
+        <button type="button" class="t3-wsp-item t3-wsp-action" data-pop-toggle-custom-cwd>
+          <span class="t3-wsp-icon" aria-hidden="true">${SVG.terminal}</span>
+          <span class="t3-wsp-main"><span class="t3-wsp-name">自定义路径…</span></span>
+        </button>
+        <div class="t3-wsp-custom-wrap hidden" data-pop-custom-cwd-wrap>
+          <input type="text" class="t3-wsp-custom-input" data-pop-cwd-input value="${esc(cwd || "")}" placeholder="输入路径，按 Enter 应用" aria-label="自定义目录路径" />
+          <button type="button" class="t3-wsp-custom-apply" data-pop-save-cwd>应用</button>
         </div>
+        <button type="button" class="t3-wsp-item t3-wsp-action" data-pop-create-ws>
+          <span class="t3-wsp-icon" aria-hidden="true">${SVG.plus}</span>
+          <span class="t3-wsp-main"><span class="t3-wsp-name">新建工作区</span></span>
+        </button>
       </div>`;
+
+    fitModelPopoverToViewport({ allowFlip: true });
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      modelPopoverResizeHandler = () => {
+        if (!box.isConnected || !isPopoverOpen("ws-cwd")) {
+          resetModelPopoverLayout();
+          return;
+        }
+        fitModelPopoverToViewport({ allowFlip: true });
+      };
+      window.addEventListener("resize", modelPopoverResizeHandler);
+    }
 
     t3Popover.querySelectorAll("[data-pick-new-ws]").forEach((btn) => {
       btn.addEventListener("click", async () => {
@@ -14212,6 +14282,8 @@ function bindT3Composer(
       });
     });
 
+    const toggleCustomBtn = t3Popover.querySelector("[data-pop-toggle-custom-cwd]");
+    const customWrap = t3Popover.querySelector("[data-pop-custom-cwd-wrap]");
     const cwdInput = t3Popover.querySelector("[data-pop-cwd-input]");
     const saveCwd = async () => {
       const nextCwd = cwdInput?.value?.trim() || "";
@@ -14222,6 +14294,14 @@ function bindT3Composer(
       }
       focusComposerInput();
     };
+    toggleCustomBtn?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      toggleCustomBtn.classList.add("hidden");
+      customWrap?.classList.remove("hidden");
+      fitModelPopoverToViewport({ allowFlip: false });
+      cwdInput?.focus();
+      cwdInput?.select();
+    });
     t3Popover.querySelector("[data-pop-save-cwd]")?.addEventListener("click", saveCwd);
     cwdInput?.addEventListener("keydown", (e) => {
       if (e.key === "Enter") {
@@ -15439,6 +15519,64 @@ function renderCollabTimelineItemsHtml({
   return { html: parts.join(""), lastTs: prevTs, lastSenderId: prevSenderId, lastKind: prevKind };
 }
 
+function getChatPrimaryResourceCount(chat) {
+  if (!chat || typeof chat !== "object") return 0;
+  if (typeof window !== "undefined") {
+    if (typeof window.WorkbenchPane?.getPrimaryResourceCount === "function") {
+      const n = Number(window.WorkbenchPane.getPrimaryResourceCount(chat));
+      return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+    }
+    if (typeof window.AgentWorkbench?.getPrimaryResourceCount === "function") {
+      const n = Number(window.AgentWorkbench.getPrimaryResourceCount(chat));
+      return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+    }
+  }
+  const list = Array.isArray(chat.resources) ? chat.resources : [];
+  let count = 0;
+  for (const r of list) {
+    if (!r || typeof r !== "object" || r.hidden) continue;
+    if (r.tier === "process" || r.meta?.tier === "process" || r.meta?.noiseTier === "process") continue;
+    if (
+      !r.pinned &&
+      !r.manual &&
+      (r.tier === "secondary" || r.meta?.tier === "secondary" || r.meta?.noiseTier === "secondary")
+    ) {
+      continue;
+    }
+    count += 1;
+  }
+  return count;
+}
+
+function syncChatWorkbenchBadgeInDom(chat) {
+  if (!chat?.id || typeof document === "undefined") return;
+  const resCount = getChatPrimaryResourceCount(chat);
+  document.querySelectorAll("[data-toggle-workbench]").forEach((btn) => {
+    const slot = btn.closest?.(".pane-slot");
+    const slotChatId =
+      slot?.id === "secondaryPane"
+        ? state.secondaryView?.kind === "chat"
+          ? state.secondaryView.id
+          : ""
+        : state.activeView?.kind === "chat"
+          ? state.activeView.id
+          : "";
+    if (slotChatId !== chat.id) return;
+    btn.setAttribute("aria-label", `工作台${resCount ? ` (${resCount})` : ""}`);
+    let badge = btn.querySelector(".tb-wb-badge");
+    if (resCount > 0) {
+      if (!badge) {
+        badge = document.createElement("span");
+        badge.className = "tb-wb-badge";
+        btn.appendChild(badge);
+      }
+      badge.textContent = String(resCount);
+    } else if (badge) {
+      badge.remove();
+    }
+  });
+}
+
 function renderCollabChatPane(container, chat, { slotName = "primary", isSecondary = false } = {}) {
   if (!chat) {
     if (typeof container?._gcProseResizeCleanup === "function") {
@@ -15507,7 +15645,26 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
   const linkedSession = getLinkedSession(chat);
   const wbOpen = Boolean(window.AgentWorkbench?.isOpen?.(chat.id) && !state.splitView && !isSecondary);
   const ovPinned = Boolean(window.AgentWorkbench?.isOverviewPinned?.());
-  const resCount = Array.isArray(chat.resources) ? chat.resources.filter((r) => r && !r.hidden).length : 0;
+  const resCount =
+    typeof getChatPrimaryResourceCount === "function"
+      ? getChatPrimaryResourceCount(chat)
+      : typeof window !== "undefined" && typeof window.WorkbenchPane?.getPrimaryResourceCount === "function"
+        ? Number(window.WorkbenchPane.getPrimaryResourceCount(chat)) || 0
+        : typeof window !== "undefined" && typeof window.AgentWorkbench?.getPrimaryResourceCount === "function"
+          ? Number(window.AgentWorkbench.getPrimaryResourceCount(chat)) || 0
+          : Array.isArray(chat.resources)
+            ? chat.resources.filter(
+                (r) =>
+                  r &&
+                  !r.hidden &&
+                  r.tier !== "process" &&
+                  r.meta?.tier !== "process" &&
+                  r.meta?.noiseTier !== "process" &&
+                  (r.pinned ||
+                    r.manual ||
+                    (r.tier !== "secondary" && r.meta?.tier !== "secondary" && r.meta?.noiseTier !== "secondary")),
+              ).length
+            : 0;
 
   const membersChromeSig = members
     .map(
@@ -20572,7 +20729,22 @@ function connectSse() {
 
   es.addEventListener("resource_updated", (ev) => {
     try {
-      window.AgentWorkbench?.onResourceUpdatedEvent?.(JSON.parse(ev.data));
+      const payload = JSON.parse(ev.data);
+      const targetChat = payload?.chatId ? state.chats.find((c) => c.id === payload.chatId) : null;
+      if (targetChat) {
+        if (Array.isArray(payload.resources)) {
+          targetChat.resources = payload.resources;
+        } else if (payload.removedId && Array.isArray(targetChat.resources)) {
+          targetChat.resources = targetChat.resources.filter((r) => r && r.id !== payload.removedId);
+        } else if (payload.resource && typeof payload.resource === "object") {
+          if (!Array.isArray(targetChat.resources)) targetChat.resources = [];
+          const idx = targetChat.resources.findIndex((r) => r && r.id === payload.resource.id);
+          if (idx >= 0) targetChat.resources[idx] = payload.resource;
+          else targetChat.resources.unshift(payload.resource);
+        }
+      }
+      window.AgentWorkbench?.onResourceUpdatedEvent?.(payload);
+      if (targetChat) syncChatWorkbenchBadgeInDom(targetChat);
     } catch {}
   });
 
@@ -21470,8 +21642,12 @@ function bindEvents() {
       document.querySelectorAll(".modal-backdrop:not(.hidden)").forEach((m) => closeModal(m.id));
       document.querySelectorAll("[data-t3-popover]:not(.hidden)").forEach((p) => {
         p.classList.add("hidden");
-        p.classList.remove("is-model-popover");
+        p.classList.remove("is-model-popover", "is-ws-picker-popover", "is-flip-up", "is-flip-down");
         p.innerHTML = "";
+      });
+      document.querySelectorAll("[data-t3-ws-cwd-btn].is-open").forEach((btn) => {
+        btn.classList.remove("is-open");
+        btn.setAttribute("aria-expanded", "false");
       });
       window.AgentWorkbench?.syncNativeBrowserBounds?.({ force: true });
     }

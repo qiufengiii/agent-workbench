@@ -38,7 +38,7 @@
 }
 
 html.dark .sse-reconnect-banner {
-  background: rgba(22, 22, 26, 0.94);
+  background: rgba(26, 27, 31, 0.94);
   color: var(--text-secondary);
 }
 
@@ -48,7 +48,7 @@ html.dark .sse-reconnect-banner {
 }
 
 html.dark .sse-reconnect-banner.is-error {
-  background: rgba(22, 22, 26, 0.94);
+  background: rgba(26, 27, 31, 0.94);
   color: var(--red-fg);
 }
 
@@ -868,16 +868,16 @@ html.dark .remote-lan-row.is-selected {
   }
 
   html.dark .sidebar {
-    background: #101014;
+    background: var(--sidebar);
   }
 
   html.dark .sidebar-head {
-    background: #101014;
+    background: var(--sidebar);
   }
 
   html.dark .app-shell.mobile-drawer-open .sidebar,
   html.dark .sidebar.mobile-drawer-open {
-    box-shadow: 16px 0 44px rgba(0, 0, 0, 0.72), inset -1px 0 0 rgba(255, 255, 255, 0.06);
+    box-shadow: 16px 0 44px rgba(0, 0, 0, 0.56), inset -1px 0 0 rgba(255, 255, 255, 0.06);
   }
 
   .sidebar-backdrop {
@@ -1051,7 +1051,8 @@ html.dark .remote-lan-row.is-selected {
   }
 
   .new-chat-title {
-    font-size: 19px;
+    font-size: 20px;
+    font-weight: 500;
   }
 
   /* Compact Chat Topbar on Mobile (never apply macOS traffic-light clearance) */
@@ -1225,7 +1226,8 @@ html.dark .remote-lan-row.is-selected {
   }
 
   .gc-worker-card-preview {
-    padding: 0 11px 8px 11px;
+    padding: 0 11px 0 11px;
+    margin-bottom: 8px;
   }
 
   .gc-worker-card-head {
@@ -1376,13 +1378,19 @@ html.dark .remote-lan-row.is-selected {
   }
 
   .t3-popover.is-model-popover,
-  .new-chat-composer-container .t3-popover.is-model-popover {
+  .new-chat-composer-container .t3-popover.is-model-popover,
+  .t3-popover.is-ws-picker-popover,
+  .new-chat-composer-container .t3-popover.is-ws-picker-popover {
     left: 0;
     right: auto;
-    width: min(264px, calc(100vw - 24px));
+    width: min(304px, calc(100vw - 24px));
     max-width: calc(100vw - 24px);
-    max-height: min(62dvh, 380px);
+    max-height: min(64dvh, 400px);
     overflow: hidden;
+  }
+
+  .t3-popover.is-ws-picker-popover .t3-wsp-scroll {
+    max-height: min(44dvh, 260px);
   }
 
   .t3-popover.is-model-popover .t3-mc-list {
@@ -1550,21 +1558,23 @@ html.dark .remote-lan-row.is-selected {
   .icon-btn:focus-visible,
   .sidebar-new-chat-btn:focus-visible,
   .sidebar-search-trigger:focus-visible,
+  .new-chat-ws-pill:focus-visible,
   .new-chat-role-pill:focus-visible,
   .mobile-nav-btn:focus-visible,
   .wb-mobile-back-btn:focus-visible {
     outline: none;
-    box-shadow: 0 0 0 1.5px rgba(24, 24, 27, 0.2);
+    box-shadow: 0 0 0 1.5px rgba(24, 26, 32, 0.18);
   }
 
   html.dark .btn:focus-visible,
   html.dark .icon-btn:focus-visible,
   html.dark .sidebar-new-chat-btn:focus-visible,
   html.dark .sidebar-search-trigger:focus-visible,
+  html.dark .new-chat-ws-pill:focus-visible,
   html.dark .new-chat-role-pill:focus-visible,
   html.dark .mobile-nav-btn:focus-visible,
   html.dark .wb-mobile-back-btn:focus-visible {
-    box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.22);
+    box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.2);
   }
 
   .composer-box:focus-within,

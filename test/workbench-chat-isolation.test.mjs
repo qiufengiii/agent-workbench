@@ -616,6 +616,13 @@ function createIsolationHarness({
         omniList.setAttribute("data-wb-omni-list", "");
         bodyEl.appendChild(omniList);
       }
+
+      // Resources collapsible process records toggle
+      if (s.includes("data-wb-res-toggle-process")) {
+        const toggleBtn = createMockElement("button", elementOpts);
+        toggleBtn.setAttribute("data-wb-res-toggle-process", "");
+        bodyEl.appendChild(toggleBtn);
+      }
     },
     onTerminalHostHtml(hostEl, html) {
       hostEl.children.length = 0;
@@ -815,6 +822,7 @@ function createIsolationHarness({
     },
     esc: (s) => String(s ?? "").replace(/[&<>"]/g, (m) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[m]),
     fmtTime: () => "12:00:00",
+    fmtShortAgo: () => "刚刚",
     shortDirLabel: (p) => String(p || "").split("/").pop() || String(p || ""),
     showToast() {},
     closeSplitViewForWorkbench() {
@@ -2602,4 +2610,133 @@ test("Multi-tab switching × new UI & generic proxy intersections: closes '+'/'�
   assert.equal(moreMenuBg1.classList.contains("hidden"), true, "Clicking bg sync item must close '···' menu");
   assert.equal(cs3.browserShared.bgTabFollowPaused, false);
   assert.equal(cs3.activeTabId, tabBg2.id, "Clicking '恢复后台同步' in '···' menu must jump to active bg-2 tab");
+});
+
+test("Overview card subtraction & Resources Flat List: idle hides progress/tool-calls, overview keeps only high-value deliverables, resources collapse process records by default", () => {
+  const h = createIsolationHarness({ native: false, activeChatId: "chat_a" });
+  const chatA = h.bridge.state.chats.find((c) => c.id === "chat_a");
+  const csA = h.wb._automation.getOrCreateChatState("chat_a");
+  csA.resourcesList = null;
+  chatA.members = [{ id: "m1", role: "dev", label: "研发", runtime: { busy: false, pendingCount: 0 } }];
+  chatA.timeline = [
+    {
+      id: "msg_1",
+      ts: Date.now() - 5000,
+      sender: { memberId: "m1", label: "研发" },
+      workLog: [{ kind: "tool", toolName: "run_command", rawCommand: "node --test a.test.mjs" }],
+    },
+  ];
+
+  // 1. Idle chat with only secondary process records & legacy noise -> Overview hides BOTH 对话资源 and 任务进度/工具调用
+  chatA.resources = [
+    {
+      id: "res_noise_18766",
+      kind: "browser",
+      subtype: "local_url",
+      title: "127.0.0.1:18766/api/chats",
+      url: "http://127.0.0.1:18766/api/chats",
+      source: "auto",
+      pinned: false,
+      manual: false,
+    },
+    {
+      id: "res_sec_test",
+      kind: "test",
+      title: "单测 · a.test.mjs",
+      command: "node --test a.test.mjs",
+      status: "passed",
+      source: "auto",
+      tier: "secondary",
+      updatedAt: Date.now() - 1000,
+    },
+    {
+      id: "res_sec_local",
+      kind: "browser",
+      subtype: "local_url",
+      title: "localhost:5173/demo",
+      url: "http://localhost:5173/demo",
+      source: "auto",
+      tier: "secondary",
+      updatedAt: Date.now() - 2000,
+    },
+  ];
+
+  h.wb._test.renderOverviewInto(chatA, h.overviewHost, { force: true });
+  assert.ok(h.overviewHost.innerHTML.includes("概览"), "Overview card header should render");
+  assert.equal(h.overviewHost.innerHTML.includes("data-ov-res-section"), false, "Overview must hide 对话资源 when only secondary/noise resources exist");
+  assert.equal(h.overviewHost.innerHTML.includes("data-ov-progress"), false, "Overview must hide 任务进度 when chat is idle");
+  assert.equal(h.overviewHost.innerHTML.includes("工具调用"), false, "Overview must not render redundant 工具调用 noise footer");
+  assert.equal(h.win.WorkbenchPane, h.win.AgentWorkbench, "window.WorkbenchPane must alias window.AgentWorkbench");
+  assert.equal(h.win.WorkbenchPane.getPrimaryResourceCount(chatA), 0, "Shared primary resource count must exclude hidden/noise/secondary process records");
+
+  // 2. Add high-value deliverables + busy worker -> Overview shows ONLY high-value deliverables and concise active progress (no 工具调用)
+  chatA.resources.push(
+    {
+      id: "res_doc_primary",
+      kind: "doc",
+      subtype: "markdown",
+      title: "架构设计方案",
+      path: "/tmp/ws/DESIGN.md",
+      source: "agent",
+      tier: "primary",
+      updatedAt: Date.now(),
+    },
+    {
+      id: "res_mr_primary",
+      kind: "artifact",
+      subtype: "mr",
+      title: "MR !404",
+      url: "https://git.example.com/demo/-/merge_requests/404",
+      source: "auto",
+      tier: "primary",
+      updatedAt: Date.now() - 500,
+    },
+  );
+  chatA.members[0].runtime = { busy: true, startedAt: Date.now() - 3000, lastActivity: "编写单测" };
+  csA.resourcesList = null;
+
+  h.wb._test.renderOverviewInto(chatA, h.overviewHost, { force: true });
+  assert.equal(h.overviewHost.innerHTML.includes("data-ov-res-section"), true, "Overview must show 对话资源 for high-value deliverables");
+  assert.equal(h.overviewHost.innerHTML.includes("架构设计方案"), true);
+  assert.equal(h.overviewHost.innerHTML.includes("MR !404"), true);
+  assert.equal(h.overviewHost.innerHTML.includes("单测 · a.test.mjs"), false, "Overview must exclude auto secondary test commands");
+  assert.equal(h.overviewHost.innerHTML.includes("localhost:5173/demo"), false, "Overview must exclude auto secondary local URLs");
+  assert.equal(h.overviewHost.innerHTML.includes("data-ov-progress"), true, "Overview must show 任务进度 when worker is busy");
+  assert.equal(h.overviewHost.innerHTML.includes("工具调用"), false, "Active progress must still omit redundant 工具调用 footer");
+  assert.equal(h.win.WorkbenchPane.getPrimaryResourceCount(chatA), 2, "Shared primary resource count must match high-value deliverables");
+  assert.equal(h.win.AgentWorkbench.getPrimaryResourceCount("chat_a"), 2, "getPrimaryResourceCount must also support chatId lookup");
+
+  // 3. Resources panel Flat List, compact wrap-safe filter labels & collapsible 过程记录
+  csA.resourcesLoaded = true;
+  csA.resourcesList = chatA.resources;
+  h.wb.openTab("chat_a", { kind: "resources", title: "资源中心" });
+  const slotA = h.getSlotEl("chat_a");
+  const stageA = slotA.querySelector("[data-wb-non-browser-stage]");
+  assert.ok(stageA.innerHTML.includes("全部 (2)"), "Filter '全部 (N)' count must match getPrimaryResourceCount");
+  assert.ok(stageA.innerHTML.includes(">文档<") && stageA.innerHTML.includes(">测试<") && stageA.innerHTML.includes(">页面<") && stageA.innerHTML.includes(">佐证<") && stageA.innerHTML.includes(">MR<"), "Compact filter labels must be used to avoid right-edge clipping at 1280px");
+  assert.ok(stageA.innerHTML.includes("wb-res-list"), "Resources panel must use Flat List (.wb-res-list)");
+  assert.ok(stageA.innerHTML.includes("wb-res-row"), "Resources panel must render flat rows (.wb-res-row)");
+  assert.equal(stageA.innerHTML.includes("wb-res-card"), false, "Heavy .wb-res-card markup must be removed");
+  assert.equal(stageA.innerHTML.includes("wb-res-grid"), false, "Heavy .wb-res-grid markup must be removed");
+  assert.equal(stageA.innerHTML.includes("127.0.0.1:18766/api/chats"), false, "Client filter must hide legacy noisy auto URL");
+  assert.ok(stageA.innerHTML.includes("架构设计方案"), "Primary resource must be visible in main list");
+  assert.ok(stageA.innerHTML.includes("过程记录 (2)"), "Secondary process records must be grouped under collapsible 过程记录 (2)");
+  assert.equal(stageA.innerHTML.includes("data-wb-res-secondary-list"), false, "过程记录 must be collapsed by default");
+
+  // Toggle expand 过程记录 -> secondary items appear
+  const toggleBtn = stageA.querySelector("[data-wb-res-toggle-process]");
+  assert.ok(toggleBtn);
+  toggleBtn.dispatchEvent({ type: "click" });
+  assert.equal(stageA.innerHTML.includes("data-wb-res-secondary-list"), true, "Clicking 过程记录 must expand secondary flat rows");
+  assert.ok(stageA.innerHTML.includes("单测 · a.test.mjs"));
+  assert.ok(stageA.innerHTML.includes("localhost:5173/demo"));
+
+  // 4. CSS tokens alignment check
+  const wbCss = fs.readFileSync(WORKBENCH_CSS_PATH, "utf8");
+  assert.match(wbCss, /\.wb-overview-card\s*\{[^}]*rgba\(255,\s*255,\s*255,\s*0\.90\)/s);
+  assert.match(wbCss, /html\.dark\s+\.wb-overview-card\s*\{[^}]*rgba\(26,\s*27,\s*31,\s*0\.88\)/s);
+  assert.match(wbCss, /\.wb-filter-pills\s*\{[^}]*flex-wrap:\s*wrap;/s, "Filter pills container must allow wrapping without clipping");
+  assert.match(wbCss, /\.wb-res-row\s*\{/);
+  assert.doesNotMatch(wbCss, /\.wb-res-card\s*\{/);
+  assert.doesNotMatch(wbCss, /\.wb-res-grid\s*\{/);
 });
