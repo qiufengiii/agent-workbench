@@ -764,14 +764,18 @@ test("CollabChatManager broadcasts live progress, handles done/error/abort/reset
   assert.equal(liveDev.runtime.progress.currentStepTitle, "编写核心代码");
   assert.equal(liveDev.runtime.progress.remainingSummary, "还差 1 步：跑完单测");
 
-  // Verify SSE chat_updated event emitted with live progress
+  // Verify SSE live progress event emitted (lightweight member_progress or full chat_updated)
   assert.ok(
     emittedEvents.some(
       (e) =>
-        e.type === "chat_updated" &&
-        e.chat?.members?.some(
-          (m) => m.id === devMember.id && m.runtime?.progress?.source === "steps" && m.runtime?.progress?.percent === 48,
-        ),
+        (e.type === "member_progress" &&
+          e.memberId === devMember.id &&
+          e.progress?.source === "steps" &&
+          e.progress?.percent === 48) ||
+        (e.type === "chat_updated" &&
+          e.chat?.members?.some(
+            (m) => m.id === devMember.id && m.runtime?.progress?.source === "steps" && m.runtime?.progress?.percent === 48,
+          )),
     ),
   );
 

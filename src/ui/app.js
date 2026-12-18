@@ -4070,6 +4070,9 @@ function openNewChatHome({ focus = true, workspaceId } = {}) {
   }
   renderSidebar();
   renderWorkspace({ force: workspaceId !== undefined });
+  if (typeof triggerPoolPrewarm === "function") {
+    triggerPoolPrewarm();
+  }
   if (focus && !isMobileTouchDevice()) {
     const input = document.querySelector("#primaryPane [data-composer-input]");
     if (input) {
@@ -6081,49 +6084,53 @@ function renderSidebar() {
     }
   } else {
     _lastCollabSidebarStructSig = collabStructSig;
-    if (!hasWorkspaces) {
-      if (!collabFiltered.length) {
-        collabListEl.innerHTML = `<div class="cat-empty">点击上方「新建对话」开始</div>`;
+    const patchedViaKeyed =
+      typeof renderCollabSidebarWithKeyedPatch === "function" &&
+      renderCollabSidebarWithKeyedPatch(collabListEl, collabFiltered, { hasWorkspaces });
+    if (!patchedViaKeyed) {
+      if (!hasWorkspaces) {
+        if (!collabFiltered.length) {
+          collabListEl.innerHTML = `<div class="cat-empty">点击上方「新建对话」开始</div>`;
+        } else {
+          collabListEl.innerHTML = collabFiltered
+            .map((c) => renderCollabChatRowHtml(c, { showMoveAction: false }))
+            .join("");
+        }
       } else {
-        collabListEl.innerHTML = collabFiltered
-          .map((c) => renderCollabChatRowHtml(c, { showMoveAction: false }))
-          .join("");
-      }
-    } else {
-      const grouped = new Map();
-      for (const ws of state.workspaces) grouped.set(ws.id, []);
-      const ungrouped = [];
-      for (const c of collabFiltered) {
-        const ws = resolveChatWorkspace(c);
-        if (ws && grouped.has(ws.id)) grouped.get(ws.id).push(c);
-        else ungrouped.push(c);
-      }
+        const grouped = new Map();
+        for (const ws of state.workspaces) grouped.set(ws.id, []);
+        const ungrouped = [];
+        for (const c of collabFiltered) {
+          const ws = resolveChatWorkspace(c);
+          if (ws && grouped.has(ws.id)) grouped.get(ws.id).push(c);
+          else ungrouped.push(c);
+        }
 
-      const groupHtmls = state.workspaces.map((ws) => {
-        const chats = grouped.get(ws.id) || [];
-        const isCollapsed = Boolean(state.collapsedWorkspaces?.[ws.id]);
-        const folderTip = formatWorkspaceFoldersTooltip(ws);
-        const wsBusy = chats.some((c) => Boolean(c.busy));
-        const wsPendingQ = chats.reduce((acc, c) => acc + getChatPendingQuestionCount(c), 0);
-        const wsUnread = chats.reduce((acc, c) => {
-          const isCurrent =
-            (state.activeView?.kind === "chat" && state.activeView.id === c.id) ||
-            (state.splitView && state.secondaryView?.kind === "chat" && state.secondaryView.id === c.id);
-          return acc + (!isCurrent && c.unreadCount > 0 ? Number(c.unreadCount) || 0 : 0);
-        }, 0);
-        const activeChatsInWs = chats.filter((c) => c.status !== "archived").length;
-        const shownCount = state.showArchivedChats ? chats.length : activeChatsInWs;
-        const collapsedHint = isCollapsed
-          ? wsPendingQ > 0
-            ? `<span class="ws-collapsed-pending" title="${wsPendingQ} 个问题待确认"><span class="status-dot amber"></span>${wsPendingQ}</span>`
-            : wsUnread > 0
-              ? `<span class="count-pill accent">${wsUnread}</span>`
-              : wsBusy
-                ? `<span class="status-dot is-running"></span>`
-                : ""
-          : "";
+        const groupHtmls = state.workspaces.map((ws) => {
+          const chats = grouped.get(ws.id) || [];
+          const isCollapsed = Boolean(state.collapsedWorkspaces?.[ws.id]);
+          const folderTip = formatWorkspaceFoldersTooltip(ws);
+          const wsBusy = chats.some((c) => Boolean(c.busy));
+          const wsPendingQ = chats.reduce((acc, c) => acc + getChatPendingQuestionCount(c), 0);
+          const wsUnread = chats.reduce((acc, c) => {
+            const isCurrent =
+              (state.activeView?.kind === "chat" && state.activeView.id === c.id) ||
+              (state.splitView && state.secondaryView?.kind === "chat" && state.secondaryView.id === c.id);
+            return acc + (!isCurrent && c.unreadCount > 0 ? Number(c.unreadCount) || 0 : 0);
+          }, 0);
+          const activeChatsInWs = chats.filter((c) => c.status !== "archived").length;
+          const shownCount = state.showArchivedChats ? chats.length : activeChatsInWs;
+          const collapsedHint = isCollapsed
+            ? wsPendingQ > 0
+              ? `<span class="ws-collapsed-pending" title="${wsPendingQ} 个问题待确认"><span class="status-dot amber"></span>${wsPendingQ}</span>`
+              : wsUnread > 0
+                ? `<span class="count-pill accent">${wsUnread}</span>`
+                : wsBusy
+                  ? `<span class="status-dot is-running"></span>`
+                  : ""
+            : "";
 
-        return `
+          return `
       <div class="ws-group ${isCollapsed ? "collapsed" : ""}" data-ws-id="${esc(ws.id)}">
         <div class="ws-header">
           <button type="button" class="ws-toggle" data-toggle-ws="${esc(ws.id)}" title="${esc(folderTip)}" aria-expanded="${!isCollapsed}">
@@ -6147,28 +6154,28 @@ function renderSidebar() {
           }
         </div>
       </div>`;
-      });
+        });
 
-      if (ungrouped.length > 0) {
-        const isUgCollapsed = Boolean(state.collapsedWorkspaces?.__ungrouped__);
-        const ugUnread = ungrouped.reduce((acc, c) => {
-          const isCurrent =
-            (state.activeView?.kind === "chat" && state.activeView.id === c.id) ||
-            (state.splitView && state.secondaryView?.kind === "chat" && state.secondaryView.id === c.id);
-          return acc + (!isCurrent && c.unreadCount > 0 ? Number(c.unreadCount) || 0 : 0);
-        }, 0);
-        const ugBusy = ungrouped.some((c) => Boolean(c.busy));
-        const ugPendingQ = ungrouped.reduce((acc, c) => acc + getChatPendingQuestionCount(c), 0);
-        const ugHint = isUgCollapsed
-          ? ugPendingQ > 0
-            ? `<span class="ws-collapsed-pending" title="${ugPendingQ} 个问题待确认"><span class="status-dot amber"></span>${ugPendingQ}</span>`
-            : ugUnread > 0
-              ? `<span class="count-pill accent">${ugUnread}</span>`
-              : ugBusy
-                ? `<span class="status-dot is-running"></span>`
-                : ""
-          : "";
-        groupHtmls.push(`
+        if (ungrouped.length > 0) {
+          const isUgCollapsed = Boolean(state.collapsedWorkspaces?.__ungrouped__);
+          const ugUnread = ungrouped.reduce((acc, c) => {
+            const isCurrent =
+              (state.activeView?.kind === "chat" && state.activeView.id === c.id) ||
+              (state.splitView && state.secondaryView?.kind === "chat" && state.secondaryView.id === c.id);
+            return acc + (!isCurrent && c.unreadCount > 0 ? Number(c.unreadCount) || 0 : 0);
+          }, 0);
+          const ugBusy = ungrouped.some((c) => Boolean(c.busy));
+          const ugPendingQ = ungrouped.reduce((acc, c) => acc + getChatPendingQuestionCount(c), 0);
+          const ugHint = isUgCollapsed
+            ? ugPendingQ > 0
+              ? `<span class="ws-collapsed-pending" title="${ugPendingQ} 个问题待确认"><span class="status-dot amber"></span>${ugPendingQ}</span>`
+              : ugUnread > 0
+                ? `<span class="count-pill accent">${ugUnread}</span>`
+                : ugBusy
+                  ? `<span class="status-dot is-running"></span>`
+                  : ""
+            : "";
+          groupHtmls.push(`
       <div class="ws-group ws-ungrouped ${isUgCollapsed ? "collapsed" : ""}" data-ws-id="__ungrouped__">
         <div class="ws-header">
           <button type="button" class="ws-toggle" data-toggle-ws="__ungrouped__" aria-expanded="${!isUgCollapsed}">
@@ -6184,9 +6191,10 @@ function renderSidebar() {
           ${ungrouped.map((c) => renderCollabChatRowHtml(c, { showMoveAction: true })).join("")}
         </div>
       </div>`);
-      }
+        }
 
-      collabListEl.innerHTML = `<div class="ws-groups-wrap">${groupHtmls.join("")}</div>`;
+        collabListEl.innerHTML = `<div class="ws-groups-wrap">${groupHtmls.join("")}</div>`;
+      }
     }
   }
 
@@ -6946,6 +6954,17 @@ function updateNewChatSettings(patch = {}) {
     savePref("workbench_new_chat_mode", nextMode);
   }
   renderWorkspace();
+  if (
+    patch.workspaceId !== undefined ||
+    patch.cwd !== undefined ||
+    patch.provider !== undefined ||
+    patch.model !== undefined ||
+    patch.effort !== undefined
+  ) {
+    if (typeof triggerPoolPrewarm === "function") {
+      triggerPoolPrewarm();
+    }
+  }
 }
 
 function toggleNewChatRole(role, { silent = true } = {}) {
@@ -7324,6 +7343,9 @@ function renderNewChatPane(container) {
     },
     onInputChange: () => {
       newMentionCtrl.syncFromInput();
+      if (typeof triggerPoolPrewarm === "function") {
+        triggerPoolPrewarm();
+      }
     },
     onBeforeKeydown: (ev) => newMentionCtrl.handleKeydown(ev),
     onSlashCommand: async (cmd, arg = "") => {
@@ -7356,6 +7378,11 @@ function renderNewChatPane(container) {
   });
 
   if (newInput) {
+    newInput.addEventListener("focus", () => {
+      if (typeof triggerPoolPrewarm === "function") {
+        triggerPoolPrewarm();
+      }
+    });
     newInput.addEventListener("click", () => newMentionCtrl.syncFromInput());
     newInput.addEventListener("blur", () => {
       setTimeout(() => {
@@ -7531,14 +7558,29 @@ function renderSlot(slotName, container, view, { force = false } = {}) {
   _arStructuralKeys[slotName] = "";
 
   if (!view || view.kind === "new") {
+    if (typeof container?._gcVirtualizerCleanup === "function") {
+      try { container._gcVirtualizerCleanup(); } catch {}
+      container._gcVirtualizerCleanup = null;
+    }
+    if (typeof destroyPaneDeltaControllers === "function") destroyPaneDeltaControllers(container);
     renderNewChatPane(container);
     return;
   }
   if (view.kind === "plugin") {
+    if (typeof container?._gcVirtualizerCleanup === "function") {
+      try { container._gcVirtualizerCleanup(); } catch {}
+      container._gcVirtualizerCleanup = null;
+    }
+    if (typeof destroyPaneDeltaControllers === "function") destroyPaneDeltaControllers(container);
     mountPluginViewIntoHost(container, view.id);
     return;
   }
   if (view.kind === "inbox") {
+    if (typeof container?._gcVirtualizerCleanup === "function") {
+      try { container._gcVirtualizerCleanup(); } catch {}
+      container._gcVirtualizerCleanup = null;
+    }
+    if (typeof destroyPaneDeltaControllers === "function") destroyPaneDeltaControllers(container);
     container.innerHTML = `
       <div class="chat-pane standalone-panel-pane" data-standalone-view="inbox">
         <header class="chat-topbar" data-window-drag-region>
@@ -7555,6 +7597,11 @@ function renderSlot(slotName, container, view, { force = false } = {}) {
     return;
   }
   if (view.kind === "automations") {
+    if (typeof container?._gcVirtualizerCleanup === "function") {
+      try { container._gcVirtualizerCleanup(); } catch {}
+      container._gcVirtualizerCleanup = null;
+    }
+    if (typeof destroyPaneDeltaControllers === "function") destroyPaneDeltaControllers(container);
     container.innerHTML = `
       <div class="chat-pane standalone-panel-pane" data-standalone-view="automations">
         <header class="chat-topbar" data-window-drag-region>
@@ -7573,6 +7620,11 @@ function renderSlot(slotName, container, view, { force = false } = {}) {
   if (view.kind === "chat") {
     const chat = state.chats.find((c) => c.id === view.id);
     if (!chat) {
+      if (typeof container?._gcVirtualizerCleanup === "function") {
+        try { container._gcVirtualizerCleanup(); } catch {}
+        container._gcVirtualizerCleanup = null;
+      }
+      if (typeof destroyPaneDeltaControllers === "function") destroyPaneDeltaControllers(container);
       const isSec = slotName === "secondary";
       container.innerHTML = `
         <div class="chat-pane">
@@ -7592,6 +7644,11 @@ function renderSlot(slotName, container, view, { force = false } = {}) {
         void ensureChatHydrated(chat.id);
       }
       if (!Array.isArray(chat.timeline) || chat.timeline.length === 0) {
+        if (typeof container?._gcVirtualizerCleanup === "function") {
+          try { container._gcVirtualizerCleanup(); } catch {}
+          container._gcVirtualizerCleanup = null;
+        }
+        if (typeof destroyPaneDeltaControllers === "function") destroyPaneDeltaControllers(container);
         const isSec = slotName === "secondary";
         container._gcRenderMeta = null;
         container.innerHTML = `
@@ -7677,6 +7734,7 @@ function renderWorkspace({ force = false } = {}) {
     if (state.openQueuePopover) closeQueuePopover();
     window.AgentWorkbench?.onWorkspaceRendered?.();
     ensureWorkbenchDragRegions();
+    if (typeof reportActiveFocusToServer === "function") reportActiveFocusToServer();
     return;
   }
 
@@ -7702,6 +7760,7 @@ function renderWorkspace({ force = false } = {}) {
         reapplyPendingTimelineScroll(primary);
       }
       ensureWorkbenchDragRegions();
+      if (typeof reportActiveFocusToServer === "function") reportActiveFocusToServer();
       return;
     }
     state.secondaryView = secView;
@@ -7737,6 +7796,7 @@ function renderWorkspace({ force = false } = {}) {
     if (state.splitView) reapplyPendingTimelineScroll(secondary);
   }
   ensureWorkbenchDragRegions();
+  if (typeof reportActiveFocusToServer === "function") reportActiveFocusToServer();
 }
 
 // ==================== In-Place Live WorkLog & Attached Composer Bar ====================
@@ -14702,14 +14762,9 @@ function resolveChatCompactingState(chat) {
 
 function extractChatUsageSnapshot(chat) {
   if (!chat || typeof chat !== "object") return null;
-  if (
-    chat.usage &&
-    typeof chat.usage === "object" &&
-    Number(chat.usage.totalTokens || chat.usage.inputTokens || chat.usage.contextTokens || 0) > 0
-  ) {
-    return chat.usage;
-  }
   const members = Array.isArray(chat.members) ? chat.members : [];
+  const hasPositiveUsage = (u) =>
+    Boolean(u && typeof u === "object" && Number(u.totalTokens || u.inputTokens || u.contextTokens || 0) > 0);
   const isReliableUsage = (u) => {
     if (!u || typeof u !== "object") return false;
     if (u.contextUsageReliable === false) return false;
@@ -14718,17 +14773,77 @@ function extractChatUsageSnapshot(chat) {
     if (max > 0 && ctx > max * 1.5) return false;
     return true;
   };
+  const pickBetterUsage = (prev, next, reliable) => {
+    if (!prev) return next;
+    if (reliable) {
+      const prevPct = Number(prev.contextUsagePct || 0);
+      const nextPct = Number(next.contextUsagePct || 0);
+      if (nextPct !== prevPct) return nextPct > prevPct ? next : prev;
+      return Number(next.contextTokens || next.totalTokens || 0) >= Number(prev.contextTokens || prev.totalTokens || 0)
+        ? next
+        : prev;
+    }
+    return Number(next.totalTokens || next.contextTokens || 0) >= Number(prev.totalTokens || prev.contextTokens || 0)
+      ? next
+      : prev;
+  };
+
+  // Prefer live member.runtime.usage (pushed incrementally via member_progress) over stale chat.usage
+  let liveBusyReliable = null;
+  let liveBusyFallback = null;
+  let liveIdleReliable = null;
+  let liveIdleFallback = null;
+  for (const m of members) {
+    const rtUsage = m?.runtime?.usage;
+    if (!hasPositiveUsage(rtUsage)) continue;
+    const isBusy = Boolean(m?.runtime?.busy || m?.runtime?.inTurn);
+    const reliable = isReliableUsage(rtUsage);
+    if (isBusy) {
+      if (reliable) liveBusyReliable = pickBetterUsage(liveBusyReliable, rtUsage, true);
+      else liveBusyFallback = pickBetterUsage(liveBusyFallback, rtUsage, false);
+    } else {
+      if (reliable) liveIdleReliable = pickBetterUsage(liveIdleReliable, rtUsage, true);
+      else liveIdleFallback = pickBetterUsage(liveIdleFallback, rtUsage, false);
+    }
+  }
+
+  const chatUsageValid = hasPositiveUsage(chat.usage);
+  const bestBusyRuntime = liveBusyReliable || liveBusyFallback;
+  const bestIdleRuntime = liveIdleReliable || liveIdleFallback;
+
+  if (bestBusyRuntime) {
+    return chatUsageValid ? { ...chat.usage, ...bestBusyRuntime } : bestBusyRuntime;
+  }
+  if (bestIdleRuntime) {
+    if (!chatUsageValid) return bestIdleRuntime;
+    const chatReliable = isReliableUsage(chat.usage);
+    const rtReliable = isReliableUsage(bestIdleRuntime);
+    const rtUpdatedAt = Number(bestIdleRuntime.updatedAt || bestIdleRuntime.ts || 0);
+    const chatUpdatedAt = Number(chat.usage.updatedAt || chat.usage.ts || 0);
+    const rtNewerOrHigher =
+      (rtReliable && !chatReliable) ||
+      (rtUpdatedAt > 0 && rtUpdatedAt > chatUpdatedAt) ||
+      Number(bestIdleRuntime.contextTokens || 0) > Number(chat.usage.contextTokens || 0) ||
+      Number(bestIdleRuntime.totalTokens || 0) > Number(chat.usage.totalTokens || 0) ||
+      Number(bestIdleRuntime.contextUsagePct || 0) > Number(chat.usage.contextUsagePct || 0);
+    if (rtNewerOrHigher) {
+      return { ...chat.usage, ...bestIdleRuntime };
+    }
+  }
+
+  if (chatUsageValid) {
+    return chat.usage;
+  }
+
   let bestReliable = null;
   let bestFallback = null;
   for (const m of members) {
     const u = m?.runtime?.usage || m?.lastUsage || m?.usage;
-    if (u && typeof u === "object" && Number(u.totalTokens || u.inputTokens || u.contextTokens || 0) > 0) {
+    if (hasPositiveUsage(u)) {
       if (isReliableUsage(u)) {
-        if (!bestReliable || Number(u.contextUsagePct || 0) >= Number(bestReliable.contextUsagePct || 0)) {
-          bestReliable = u;
-        }
-      } else if (!bestFallback || Number(u.totalTokens || 0) >= Number(bestFallback.totalTokens || 0)) {
-        bestFallback = u;
+        bestReliable = pickBetterUsage(bestReliable, u, true);
+      } else {
+        bestFallback = pickBetterUsage(bestFallback, u, false);
       }
     }
   }
@@ -15578,7 +15693,16 @@ function syncChatWorkbenchBadgeInDom(chat) {
 }
 
 function renderCollabChatPane(container, chat, { slotName = "primary", isSecondary = false } = {}) {
+  const virtualizeThreshold =
+    typeof COLLAB_VIRTUALIZE_THRESHOLD === "number" ? COLLAB_VIRTUALIZE_THRESHOLD : 40;
   if (!chat) {
+    if (typeof container?._gcVirtualizerCleanup === "function") {
+      try { container._gcVirtualizerCleanup(); } catch {}
+      container._gcVirtualizerCleanup = null;
+    }
+    if (typeof destroyPaneDeltaControllers === "function") {
+      destroyPaneDeltaControllers(container);
+    }
     if (typeof container?._gcProseResizeCleanup === "function") {
       container._gcProseResizeCleanup();
       container._gcProseResizeCleanup = null;
@@ -15708,14 +15832,48 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
       ? `${item.actions?.length || 0}:${Array.isArray(item.nextSteps) ? item.nextSteps.length : 0}:${String(item.text || "").length}:${Array.isArray(item.workLog) ? item.workLog.length : 0}:${item.level || ""}:${item.subtitle || ""}:${item.meta?.askUserQuestionResponse?.questionPromptId || ""}`
       : "";
 
-  // Incremental tail-append fast path: avoid tearing down DOM / composer / IME when only new messages or busy flags changed
+  // Virtualized fast-path: keep existing TimelineVirtualizer alive across updates with unchanged chrome
   const prevMeta = container._gcRenderMeta;
   const existingCol = prevMeta && prevMeta.chromeSig === chromeSig ? container.querySelector(".gc-column") : null;
   const existingLiveStream = existingCol ? existingCol.querySelector("[data-live-stream]") : null;
+  if (prevMeta && existingCol && container._gcVirtualizer && timeline.length > virtualizeThreshold) {
+    const vCtx = {
+      chat,
+      timeline,
+      members,
+      memberById,
+      streamMode,
+      activeFilter,
+      lastOwnerMsgId,
+      lastMemberMsgId,
+      lastModeratorMsgId,
+      container,
+    };
+    container._gcVirtualizerCtx = vCtx;
+    container._gcVirtualizer.setItems(timeline);
+    prevMeta.timelineIds = timeline.map((ev) => ev.id);
+    prevMeta.lastItemSig = computeTimelineItemMutSig(timeline[timeline.length - 1]);
+    syncExpandAllButton(container);
+    state.liveRenderKeys[slotName] = "";
+    updateLiveAreaForSlot(slotName, container, { kind: "chat", id: chat.id });
+    syncAttachedBarVisibility(container, chat);
+    window.WorkbenchAskUserQuestion?.syncHost?.(container, chat, {
+      api,
+      showToast,
+      onChatUpdated: (updatedChat) => {
+        if (updatedChat && updatedChat.id) upsertChatInState(updatedChat);
+      },
+    });
+    return;
+  }
+
+  // Incremental tail-append fast path: avoid tearing down DOM / composer / IME when only new messages or busy flags changed
   if (
     prevMeta &&
     existingCol &&
     existingLiveStream &&
+    !container._gcVirtualizer &&
+    timeline.length <= virtualizeThreshold &&
     prevMeta.timelineIds.length > 0 &&
     timeline.length >= prevMeta.timelineIds.length
   ) {
@@ -15771,7 +15929,8 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
         const addedEls = [...tempHost.children];
         const frag = document.createDocumentFragment();
         for (const node of addedEls) frag.appendChild(node);
-        existingCol.insertBefore(frag, existingLiveStream);
+        const insertAnchor = existingCol.querySelector("[data-stream-bubbles-host]") || existingLiveStream;
+        existingCol.insertBefore(frag, insertAnchor);
 
         const ctrl = state.chatComposerCtrls.get(chat.id);
         for (const node of addedEls) {
@@ -15868,12 +16027,24 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
     }
   }
 
+  if (typeof container?._gcVirtualizerCleanup === "function") {
+    try { container._gcVirtualizerCleanup(); } catch {}
+    container._gcVirtualizerCleanup = null;
+  }
+  if (typeof destroyPaneDeltaControllers === "function") {
+    destroyPaneDeltaControllers(container);
+  }
   if (typeof container?._gcProseResizeCleanup === "function") {
     container._gcProseResizeCleanup();
     container._gcProseResizeCleanup = null;
   }
   const snap = captureComposerState(container, { slotName });
 
+  const useVirtualTimeline = Boolean(
+    timeline.length > virtualizeThreshold &&
+      typeof window !== "undefined" &&
+      window.WorkbenchModules?.TimelineVirtualizer,
+  );
   let streamHtml = "";
   let streamTailMeta = { lastTs: 0, lastSenderId: "", lastKind: "" };
   if (!timeline.length && !activeBusyMembers.length) {
@@ -15932,6 +16103,14 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
             : ""
         }
       </div>`;
+  } else if (useVirtualTimeline) {
+    streamHtml = `<div class="gc-virtual-timeline" data-virtual-timeline></div>`;
+    const lastEv = timeline[timeline.length - 1];
+    streamTailMeta = {
+      lastTs: Number(lastEv?.ts || 0),
+      lastSenderId: lastEv?.kind === "member" ? lastEv.sender?.memberId || "" : "",
+      lastKind: lastEv?.kind || "",
+    };
   } else {
     const rendered = renderCollabTimelineItemsHtml({
       chat,
@@ -16217,6 +16396,7 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
           <div class="chat-scroll" data-timeline-scroll data-timeline-key="${esc(draftKey)}" data-timeline-ready="${!chat._summary && (timeline.length > 0 || activeBusyMembers.length > 0) ? "1" : "0"}" data-timeline-restored="0">
             <div class="chat-column gc-column">
               ${streamHtml}
+              <div class="gc-stream-bubbles-host" data-stream-bubbles-host></div>
               <div class="live-stream-area hidden" data-live-stream></div>
             </div>
           </div>
@@ -16234,7 +16414,25 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
     lastSenderId: streamTailMeta.lastSenderId,
     lastKind: streamTailMeta.lastKind,
     lastItemSig: computeTimelineItemMutSig(timeline[timeline.length - 1]),
+    virtualized: useVirtualTimeline,
   };
+
+  if (useVirtualTimeline && typeof mountCollabTimelineVirtualizer === "function") {
+    mountCollabTimelineVirtualizer(container, chat, timeline, {
+      chat,
+      members,
+      memberById,
+      streamMode,
+      activeFilter,
+      lastOwnerMsgId,
+      lastMemberMsgId,
+      lastModeratorMsgId,
+      container,
+    });
+  }
+  if (typeof rehydrateActiveStreamBubbles === "function") {
+    rehydrateActiveStreamBubbles(container, chat);
+  }
 
   const initialColWidth = Math.round(container.querySelector(".gc-column")?.getBoundingClientRect?.().width || 0);
   bindWorkLogInteractions(container);
@@ -17111,6 +17309,10 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
     onInputChange: () => {
       refreshRoutePreview();
       syncMentionMenuFromInput();
+      const latestChat = state.chats.find((c) => c.id === chat.id) || chat;
+      if ((latestChat.timeline || []).length === 0 && typeof triggerPoolPrewarmForChat === "function") {
+        triggerPoolPrewarmForChat(latestChat);
+      }
     },
     onBeforeKeydown: (ev) => {
       if (mentionCtrl.handleKeydown(ev)) return true;
@@ -17147,6 +17349,12 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
   container.querySelector("[data-send-chat]")?.addEventListener("click", () => t3Ctrl.handleSubmit());
 
   if (input) {
+    input.addEventListener("focus", () => {
+      const latestChat = state.chats.find((c) => c.id === chat.id) || chat;
+      if ((latestChat.timeline || []).length === 0 && typeof triggerPoolPrewarmForChat === "function") {
+        triggerPoolPrewarmForChat(latestChat);
+      }
+    });
     input.addEventListener("click", () => syncMentionMenuFromInput());
     input.addEventListener("blur", () => {
       setTimeout(() => {
@@ -17293,6 +17501,13 @@ function getAutoReplyOwnerSourceMeta(reason) {
 
 function renderAutoReplyPane(container, chat, { slotName = "", isSecondary = false } = {}) {
   const resolvedSlotName = slotName || (isSecondary ? "secondary" : "primary");
+  if (typeof container?._gcVirtualizerCleanup === "function") {
+    try { container._gcVirtualizerCleanup(); } catch {}
+    container._gcVirtualizerCleanup = null;
+  }
+  if (typeof destroyPaneDeltaControllers === "function") {
+    destroyPaneDeltaControllers(container);
+  }
   if (typeof container?._gcProseResizeCleanup === "function") {
     container._gcProseResizeCleanup();
     container._gcProseResizeCleanup = null;
@@ -19548,6 +19763,7 @@ function closeModal(modalId) {
     const wasExtTab = state.settingsTab === "extensions";
     state.settingsOpen = false;
     clearRemotePairCountdown();
+    if (typeof pauseMonitorPerfHud === "function") pauseMonitorPerfHud();
     if (wasExtTab) void loadExtensionTemplates();
   }
   if (modalId === "sendDeliveryModal") {
@@ -19596,6 +19812,11 @@ function switchSettingsTab(tab) {
   if (tab === "extensions") {
     const extRoot = document.getElementById("extensionsPanelRoot");
     if (extRoot) window.WorkbenchExtensionsPanel?.renderInto?.(extRoot);
+  }
+  if (tab === "monitor") {
+    if (typeof mountOrRefreshMonitorPerfHud === "function") mountOrRefreshMonitorPerfHud();
+  } else if (typeof pauseMonitorPerfHud === "function") {
+    pauseMonitorPerfHud();
   }
   if (tab === "remote") {
     void loadAuthStatus();
@@ -20507,6 +20728,1219 @@ function scheduleSseReconnect() {
   }, delay);
 }
 
+// ==================== Native ESM Delta, Stream Bubble, Virtualizer, Prewarm & Perf HUD ====================
+
+const COLLAB_VIRTUALIZE_THRESHOLD = 40;
+const PREWARM_COOLDOWN_MS = 15_000;
+
+let sseClientId = "";
+let _streamStateStore = null;
+let _focusReporter = null;
+let _monitorPerfHud = null;
+let _monitorPerfHudSlotEl = null;
+let _lastPrewarmKey = "";
+let _lastPrewarmAt = 0;
+const _paneStreamControllers = new WeakMap();
+
+function getWorkbenchModules() {
+  return typeof window !== "undefined" && window.WorkbenchModules ? window.WorkbenchModules : null;
+}
+
+function createFallbackStreamStateStore() {
+  const chats = new Map();
+  return {
+    _isFallback: true,
+    applyDelta(payload = {}) {
+      const cid = String(payload?.chatId || "");
+      const mid = String(payload?.memberId || "");
+      if (!cid || !mid) return { applied: false, state: null };
+      let map = chats.get(cid);
+      if (!map) {
+        map = new Map();
+        chats.set(cid, map);
+      }
+      let rec = map.get(mid);
+      const seq = payload.seq !== undefined && payload.seq !== null && Number.isFinite(Number(payload.seq)) ? Number(payload.seq) : null;
+      if (rec && !payload.reset && seq !== null && rec._hasSeq && seq <= rec.seq) {
+        return { applied: false, reason: seq === rec.seq ? "duplicate_seq" : "out_of_order_seq", state: { ...rec } };
+      }
+      if (!rec || payload.reset) {
+        rec = {
+          chatId: cid,
+          memberId: mid,
+          seq: 0,
+          _hasSeq: false,
+          text: "",
+          thinking: "",
+          activity: "",
+          active: true,
+          startedAt: Number(payload.startedAt || payload.ts || Date.now()),
+          firstTokenAt: 0,
+        };
+        map.set(mid, rec);
+      }
+      if (seq !== null) {
+        rec.seq = seq;
+        rec._hasSeq = true;
+      }
+      const delta = typeof payload.textDelta === "string" ? payload.textDelta : typeof payload.delta === "string" ? payload.delta : "";
+      if (delta) {
+        rec.text += delta;
+        if (!rec.firstTokenAt) rec.firstTokenAt = Number(payload.ts || Date.now());
+      } else if (typeof payload.text === "string") {
+        rec.text = payload.text;
+      }
+      if (typeof payload.thinkingDelta === "string") rec.thinking += payload.thinkingDelta;
+      if (typeof payload.activity === "string") rec.activity = payload.activity;
+      if (payload.done === true || payload.active === false) rec.active = false;
+      else rec.active = true;
+      return { applied: true, state: { ...rec } };
+    },
+    get(cid, mid) {
+      const rec = chats.get(String(cid || ""))?.get(String(mid || ""));
+      return rec ? { ...rec } : null;
+    },
+    clear(cid, mid) {
+      const map = chats.get(String(cid || ""));
+      if (!map) return false;
+      if (!mid) {
+        chats.delete(String(cid || ""));
+        return true;
+      }
+      const ok = map.delete(String(mid));
+      if (map.size === 0) chats.delete(String(cid || ""));
+      return ok;
+    },
+    reset() {
+      chats.clear();
+    },
+    getActiveStreams(cid) {
+      const out = [];
+      const iterate = (m) => {
+        for (const rec of m.values()) {
+          if (rec.active) out.push({ ...rec });
+        }
+      };
+      if (cid) {
+        const m = chats.get(String(cid));
+        if (m) iterate(m);
+      } else {
+        for (const m of chats.values()) iterate(m);
+      }
+      return out;
+    },
+  };
+}
+
+function getStreamStateStore() {
+  const mods = getWorkbenchModules();
+  if (_streamStateStore && !_streamStateStore._isFallback) {
+    return _streamStateStore;
+  }
+  if (mods?.StreamStateStore) {
+    const nextStore = new mods.StreamStateStore();
+    if (_streamStateStore && typeof _streamStateStore.getActiveStreams === "function") {
+      for (const activeRec of _streamStateStore.getActiveStreams()) {
+        nextStore.applyDelta({
+          chatId: activeRec.chatId,
+          memberId: activeRec.memberId,
+          seq: activeRec.seq,
+          text: activeRec.text,
+          thinking: activeRec.thinking,
+          activity: activeRec.activity,
+          active: activeRec.active,
+          startedAt: activeRec.startedAt,
+        });
+      }
+    }
+    _streamStateStore = nextStore;
+    return _streamStateStore;
+  }
+  if (!_streamStateStore) {
+    _streamStateStore = createFallbackStreamStateStore();
+  }
+  return _streamStateStore;
+}
+
+function getVisibleActiveChatIds() {
+  const ids = [];
+  if (state.activeView?.kind === "chat" && state.activeView.id) {
+    ids.push(String(state.activeView.id));
+  }
+  if (state.splitView && state.secondaryView?.kind === "chat" && state.secondaryView.id) {
+    const secId = String(state.secondaryView.id);
+    if (!ids.includes(secId)) ids.push(secId);
+  }
+  return ids;
+}
+
+function getFocusReporter() {
+  const mods = getWorkbenchModules();
+  if (_focusReporter && !_focusReporter._isFallback) {
+    return _focusReporter;
+  }
+  const postFocusFn = async (body) => {
+    const cid = String(body?.clientId || sseClientId || "").trim();
+    if (!cid) return null;
+    return api("/api/events/focus", {
+      method: "POST",
+      body: JSON.stringify({
+        clientId: cid,
+        activeChatIds: Array.isArray(body?.activeChatIds) ? body.activeChatIds : [],
+      }),
+    });
+  };
+  if (mods?.createFocusReporter) {
+    _focusReporter?.dispose?.();
+    _focusReporter = mods.createFocusReporter({
+      debounceMs: 120,
+      endpoint: "/api/events/focus",
+      postFocusFn,
+      onError: () => {},
+    });
+    return _focusReporter;
+  }
+  if (!_focusReporter) {
+    let timer = null;
+    let lastKey = null;
+    let pending = null;
+    _focusReporter = {
+      _isFallback: true,
+      report(chatIds, opts = {}) {
+        const list = Array.from(new Set((Array.isArray(chatIds) ? chatIds : []).filter(Boolean))).sort();
+        const key = `${opts.clientId || sseClientId}:${list.join("\0")}`;
+        if (key === lastKey) return false;
+        pending = { activeChatIds: list, clientId: opts.clientId || sseClientId, key };
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          timer = null;
+          void this.flush();
+        }, 120);
+        return true;
+      },
+      async flush() {
+        clearTimeout(timer);
+        timer = null;
+        if (!pending) return false;
+        const p = pending;
+        pending = null;
+        if (p.key === lastKey) return false;
+        lastKey = p.key;
+        try {
+          await postFocusFn({ activeChatIds: p.activeChatIds, clientId: p.clientId });
+          return true;
+        } catch {
+          if (lastKey === p.key) lastKey = null;
+          return false;
+        }
+      },
+      reset() {
+        clearTimeout(timer);
+        timer = null;
+        lastKey = null;
+        pending = null;
+      },
+      dispose() {
+        clearTimeout(timer);
+        timer = null;
+      },
+    };
+  }
+  return _focusReporter;
+}
+
+function reportActiveFocusToServer({ immediate = false } = {}) {
+  if (!sseClientId) return false;
+  const reporter = getFocusReporter();
+  if (!reporter) return false;
+  const activeChatIds = getVisibleActiveChatIds();
+  const scheduled = reporter.report(activeChatIds, { clientId: sseClientId });
+  if (immediate) {
+    void reporter.flush?.();
+  }
+  return scheduled;
+}
+
+function triggerPoolPrewarm(overrides = {}) {
+  try {
+    const eff = typeof getEffectiveNewChatSettings === "function" ? getEffectiveNewChatSettings() : {};
+    const workspaceId = String(overrides.workspaceId !== undefined ? overrides.workspaceId : eff.workspaceId || "").trim();
+    const cwd = String(overrides.cwd !== undefined ? overrides.cwd : eff.cwd || "").trim();
+    const provider = String(overrides.provider !== undefined ? overrides.provider : eff.provider || "agy").trim().toLowerCase() || "agy";
+    const model = String(overrides.model !== undefined ? overrides.model : eff.model || "").trim();
+    const effort = String(overrides.effort !== undefined ? overrides.effort : eff.effort || "").trim();
+
+    const key = `${workspaceId}|${cwd}|${provider}|${model}|${effort}`;
+    const now = Date.now();
+    if (key === _lastPrewarmKey && now - _lastPrewarmAt < PREWARM_COOLDOWN_MS) {
+      return false;
+    }
+    _lastPrewarmKey = key;
+    _lastPrewarmAt = now;
+
+    api("/api/pool/prewarm", {
+      method: "POST",
+      body: JSON.stringify({ workspaceId, cwd, provider, model, effort }),
+    }).catch(() => {});
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function triggerPoolPrewarmForChat(chat) {
+  if (!chat || typeof chat !== "object") return false;
+  const mod = (chat.members || []).find((m) => m && m.role === "moderator") || chat.members?.[0] || null;
+  const provider = normalizeCliProviderId(mod?.provider || chat.provider || "agy");
+  const model = mod?.effectiveModel || mod?.model || "";
+  const effort = mod?.effort || "";
+  return triggerPoolPrewarm({
+    workspaceId: chat.workspaceId || "",
+    cwd: mod?.effectiveCwd || chat.defaultCwd || chat.cwd || "",
+    provider,
+    model,
+    effort,
+  });
+}
+
+function mountOrRefreshMonitorPerfHud() {
+  const slot = document.getElementById("monitorPerfHudSlot");
+  if (!slot) return null;
+  const mods = getWorkbenchModules();
+  if (!mods?.mountPerfHud) return null;
+
+  if (_monitorPerfHud && _monitorPerfHudSlotEl === slot) {
+    void _monitorPerfHud.refresh();
+    _monitorPerfHud.startPolling?.(10_000);
+    return _monitorPerfHud;
+  }
+
+  _monitorPerfHud?.destroy?.();
+  _monitorPerfHudSlotEl = slot;
+  _monitorPerfHud = mods.mountPerfHud(slot, {
+    fetchMetricsFn: async () => {
+      const res = await api("/api/perf/metrics");
+      if (res && typeof res === "object" && res.turns && typeof res.turns === "object") {
+        const turns = res.turns;
+        const sseBus = res.sse && typeof res.sse === "object" ? res.sse : null;
+        const hasTurnSse = Boolean(
+          Number(turns.sseBandwidth?.equivalentFullBytesTotal || 0) > 0 ||
+            Number(turns.sseCompressionRatio || 0) > 0,
+        );
+        const sseMerged =
+          !hasTurnSse && sseBus && Number(sseBus.legacyEquivalentBytes || 0) > 0
+            ? {
+                deltaBytes: Number(sseBus.deltaBytesSent || 0),
+                fullBytes: Number(sseBus.legacyEquivalentBytes || 0),
+                savedPct: Number(sseBus.bandwidthSavedPct || 0),
+                compressionRatio:
+                  Number(sseBus.deltaBytesSent || 0) > 0
+                    ? Number(sseBus.legacyEquivalentBytes) / Number(sseBus.deltaBytesSent)
+                    : undefined,
+              }
+            : undefined;
+        return {
+          ...turns,
+          ...(sseMerged ? { sse: sseMerged } : {}),
+        };
+      }
+      return res?.summary || res?.metrics || res?.data || res;
+    },
+    pollIntervalMs: 10_000,
+    autoFetch: true,
+    onError: () => {},
+  });
+  return _monitorPerfHud;
+}
+
+function pauseMonitorPerfHud() {
+  _monitorPerfHud?.stopPolling?.();
+}
+
+function getVisibleChatPanes(chatId) {
+  const cid = String(chatId || "");
+  if (!cid) return [];
+  const panes = [];
+  if (state.activeView?.kind === "chat" && state.activeView.id === cid) {
+    const primary = document.getElementById("primaryPane");
+    if (primary && primary.querySelector(".gc-pane")?.getAttribute("data-chat-pane-id") === cid) {
+      panes.push({ slotName: "primary", container: primary });
+    }
+  }
+  if (state.splitView && state.secondaryView?.kind === "chat" && state.secondaryView.id === cid) {
+    const secondary = document.getElementById("secondaryPane");
+    if (secondary && secondary.querySelector(".gc-pane")?.getAttribute("data-chat-pane-id") === cid) {
+      panes.push({ slotName: "secondary", container: secondary });
+    }
+  }
+  return panes;
+}
+
+function destroyPaneDeltaControllers(container) {
+  if (!container) return;
+  if (typeof container._gcVirtualizerCleanup === "function") {
+    try { container._gcVirtualizerCleanup(); } catch {}
+    container._gcVirtualizerCleanup = null;
+  }
+  if (container._gcVirtualizer) {
+    try { container._gcVirtualizer.destroy(); } catch {}
+    container._gcVirtualizer = null;
+    container._gcVirtualizerCtx = null;
+  }
+  const streamRec = _paneStreamControllers.get(container);
+  if (streamRec?.controller) {
+    try { streamRec.controller.destroy(); } catch {}
+    _paneStreamControllers.delete(container);
+  }
+}
+
+function getOrCreateStreamBubbleController(container, chatId) {
+  if (!container || !chatId) return null;
+  const col = container.querySelector(".gc-column");
+  if (!col) return null;
+
+  let host = col.querySelector("[data-stream-bubbles-host]");
+  if (!host) {
+    host = document.createElement("div");
+    host.className = "gc-stream-bubbles-host";
+    host.setAttribute("data-stream-bubbles-host", "");
+    const liveStream = col.querySelector("[data-live-stream]");
+    if (liveStream && liveStream.parentNode === col) {
+      col.insertBefore(host, liveStream);
+    } else {
+      col.appendChild(host);
+    }
+  }
+
+  const existing = _paneStreamControllers.get(container);
+  if (existing && existing.chatId === chatId && existing.host === host) {
+    return existing.controller;
+  }
+  if (existing?.controller) {
+    try { existing.controller.destroy(); } catch {}
+    _paneStreamControllers.delete(container);
+  }
+
+  const mods = getWorkbenchModules();
+  if (!mods?.StreamBubbleController) return null;
+
+  const scroller = container.querySelector("[data-timeline-scroll]") || container;
+  const controller = new mods.StreamBubbleController(col, {
+    slotContainer: host,
+    scrollContainer: scroller,
+    scrollThresholdPx: 80,
+    raf: typeof requestAnimationFrame === "function" ? (cb) => requestAnimationFrame(cb) : undefined,
+    cancelRaf: typeof cancelAnimationFrame === "function" ? (id) => cancelAnimationFrame(id) : undefined,
+    renderMarkdownFn: (text) =>
+      typeof renderSafeMarkdown === "function" ? renderSafeMarkdown(text) : esc(text),
+    isScrollSuppressedFn: () =>
+      typeof shouldSuppressTimelineAutoScroll === "function"
+        ? shouldSuppressTimelineAutoScroll(container, "chat", chatId)
+        : false,
+  });
+
+  _paneStreamControllers.set(container, { chatId, host, controller });
+  return controller;
+}
+
+function clearStreamBubbleForMember(chatId, memberId) {
+  const cid = String(chatId || "");
+  const mid = String(memberId || "");
+  if (!cid || !mid) return;
+  getStreamStateStore()?.clear?.(cid, mid);
+  for (const { container } of getVisibleChatPanes(cid)) {
+    const rec = _paneStreamControllers.get(container);
+    if (rec?.chatId === cid && rec.controller) {
+      rec.controller.remove(mid);
+    }
+  }
+}
+
+function rehydrateActiveStreamBubbles(container, chat) {
+  if (!container || !chat?.id) return;
+  const activeStreams = getStreamStateStore()?.getActiveStreams?.(chat.id) || [];
+  if (!activeStreams.length) return;
+  const ctrl = getOrCreateStreamBubbleController(container, chat.id);
+  if (!ctrl) return;
+  const members = chat.members || [];
+  for (const stream of activeStreams) {
+    const m = members.find((x) => x && x.id === stream.memberId);
+    const evPayload = {
+      ...stream,
+      label: m?.label || stream.memberId,
+      role: m?.role || "dev",
+    };
+    if (typeof ctrl.handleStreamEvent === "function") {
+      ctrl.handleStreamEvent(evPayload);
+    } else {
+      ctrl.updateStream(stream.memberId, evPayload);
+    }
+  }
+}
+
+function parseSingleElementFromHtml(html) {
+  const tpl = document.createElement("template");
+  tpl.innerHTML = String(html || "").trim();
+  return tpl.content.firstElementChild || null;
+}
+
+function computeCollabSidebarRowMeta(c, { showMoveAction = false } = {}) {
+  const isActive =
+    (state.activeView?.kind === "chat" && state.activeView.id === c.id) ||
+    (state.splitView && state.secondaryView?.kind === "chat" && state.secondaryView.id === c.id);
+  const busy = Boolean(c.busy);
+  const rec = normalizeChatRecovery(c);
+  const isRecovering = rec?.status === "resuming";
+  const isPendingRecovery = Boolean(rec && rec.status !== "resuming");
+  const pendingQCount = getChatPendingQuestionCount(c);
+  const showSubRow = busy || pendingQCount > 0 || isRecovering || isPendingRecovery;
+  const livePreview = showSubRow ? computeCollabRowPreviewText(c) : "";
+  const hasUnread = !isActive && Number(c.unreadCount || 0) > 0;
+  const timeLabel = c.status === "archived" ? "已归档" : fmtShortAgo(c.updatedAt);
+  const dotColor = collabChatDotColor(c, { isActive });
+  const structKey = [
+    c.pinned ? 1 : 0,
+    showMoveAction ? 1 : 0,
+    showSubRow ? 1 : 0,
+    pendingQCount,
+    hasUnread ? 1 : 0,
+    busy || isRecovering ? 1 : 0,
+    isRecovering ? 1 : 0,
+    isPendingRecovery ? 1 : 0,
+    dotColor,
+    c.status === "archived" ? 1 : 0,
+    livePreview ? 1 : 0,
+  ].join(":");
+  const fullSig = `${structKey}|${c.title || ""}|${isActive ? 1 : 0}|${hasUnread ? c.unreadCount : 0}|${timeLabel}|${livePreview}|${c.lastMessagePreview?.text || ""}`;
+  return {
+    isActive,
+    hasUnread,
+    timeLabel,
+    livePreview,
+    structKey,
+    fullSig,
+  };
+}
+
+function updateCollabSidebarRowEl(el, c, { showMoveAction = false } = {}) {
+  const mods = getWorkbenchModules();
+  const meta = computeCollabSidebarRowMeta(c, { showMoveAction });
+  if (el.dataset?.rowSig === meta.fullSig) return false;
+
+  if (el.dataset?.rowStruct === meta.structKey) {
+    const toggleCls = mods?.toggleClassIfChanged || ((n, cls, f) => { n.classList.toggle(cls, Boolean(f)); return true; });
+    const setText = mods?.setTextIfChanged || ((n, t) => { if (n.textContent === t) return false; n.textContent = t; return true; });
+    toggleCls(el, "active", meta.isActive);
+    const rowBtn = el.querySelector(".thread-row");
+    if (rowBtn) toggleCls(rowBtn, "active", meta.isActive);
+    const titleEl = el.querySelector(".thread-row-title");
+    if (titleEl) setText(titleEl, c.title || "");
+    if (meta.hasUnread) {
+      const badgeEl = el.querySelector(".thread-row-right .count-pill");
+      if (badgeEl) setText(badgeEl, String(c.unreadCount));
+    } else {
+      const timeEl = el.querySelector(".thread-row-time");
+      if (timeEl) setText(timeEl, meta.timeLabel);
+    }
+    const previewEl = el.querySelector(".thread-row-preview");
+    if (previewEl) setText(previewEl, meta.livePreview);
+    el.dataset.rowSig = meta.fullSig;
+    return true;
+  }
+
+  const fresh = parseSingleElementFromHtml(renderCollabChatRowHtml(c, { showMoveAction }));
+  if (!fresh) return false;
+  el.className = fresh.className;
+  el.innerHTML = fresh.innerHTML;
+  if (el.dataset) {
+    el.dataset.rowStruct = meta.structKey;
+    el.dataset.rowSig = meta.fullSig;
+  }
+  return true;
+}
+
+function createCollabSidebarRowEl(c, { showMoveAction = false } = {}) {
+  const meta = computeCollabSidebarRowMeta(c, { showMoveAction });
+  const el = parseSingleElementFromHtml(renderCollabChatRowHtml(c, { showMoveAction }));
+  if (el && el.dataset) {
+    el.dataset.rowStruct = meta.structKey;
+    el.dataset.rowSig = meta.fullSig;
+  }
+  return el;
+}
+
+function renderCollabSidebarWithKeyedPatch(collabListEl, collabFiltered, { hasWorkspaces = false } = {}) {
+  const mods = getWorkbenchModules();
+  if (!collabListEl || !mods?.patchKeyedList) return false;
+
+  if (!hasWorkspaces) {
+    if (!collabFiltered.length) {
+      collabListEl.innerHTML = `<div class="cat-empty">点击上方「新建对话」开始</div>`;
+      return true;
+    }
+    if (collabListEl.querySelector(".ws-groups-wrap") || collabListEl.querySelector(".cat-empty")) {
+      collabListEl.innerHTML = "";
+    }
+    mods.patchKeyedList(collabListEl, collabFiltered, {
+      keyAttr: "data-chat-key",
+      getKey: (c) => c.id,
+      createNode: (c) => createCollabSidebarRowEl(c, { showMoveAction: false }),
+      updateNode: (node, c) => updateCollabSidebarRowEl(node, c, { showMoveAction: false }),
+    });
+    return true;
+  }
+
+  const grouped = new Map();
+  for (const ws of state.workspaces) grouped.set(ws.id, []);
+  const ungrouped = [];
+  for (const c of collabFiltered) {
+    const ws = resolveChatWorkspace(c);
+    if (ws && grouped.has(ws.id)) grouped.get(ws.id).push(c);
+    else ungrouped.push(c);
+  }
+
+  const groups = state.workspaces.map((ws) => {
+    const chats = grouped.get(ws.id) || [];
+    return { id: ws.id, ws, chats, isUngrouped: false };
+  });
+  if (ungrouped.length > 0) {
+    groups.push({ id: "__ungrouped__", ws: null, chats: ungrouped, isUngrouped: true });
+  }
+
+  let wrap = collabListEl.querySelector(":scope > .ws-groups-wrap");
+  if (!wrap) {
+    collabListEl.innerHTML = `<div class="ws-groups-wrap"></div>`;
+    wrap = collabListEl.querySelector(":scope > .ws-groups-wrap");
+  }
+  if (!wrap) return false;
+
+  const buildGroupHeaderData = (entry) => {
+    const chats = entry.chats;
+    const isCollapsed = Boolean(state.collapsedWorkspaces?.[entry.id]);
+    const wsBusy = chats.some((c) => Boolean(c.busy));
+    const wsPendingQ = chats.reduce((acc, c) => acc + getChatPendingQuestionCount(c), 0);
+    const wsUnread = chats.reduce((acc, c) => {
+      const isCurrent =
+        (state.activeView?.kind === "chat" && state.activeView.id === c.id) ||
+        (state.splitView && state.secondaryView?.kind === "chat" && state.secondaryView.id === c.id);
+      return acc + (!isCurrent && c.unreadCount > 0 ? Number(c.unreadCount) || 0 : 0);
+    }, 0);
+    const activeChatsInWs = chats.filter((c) => c.status !== "archived").length;
+    const shownCount = entry.isUngrouped ? chats.length : state.showArchivedChats ? chats.length : activeChatsInWs;
+    const collapsedHint = isCollapsed
+      ? wsPendingQ > 0
+        ? `<span class="ws-collapsed-pending" title="${wsPendingQ} 个问题待确认"><span class="status-dot amber"></span>${wsPendingQ}</span>`
+        : wsUnread > 0
+          ? `<span class="count-pill accent">${wsUnread}</span>`
+          : wsBusy
+            ? `<span class="status-dot is-running"></span>`
+            : ""
+      : "";
+    const metaRightHtml = `${collapsedHint}${shownCount > 0 ? `<span class="ws-count">${shownCount}</span>` : ""}`;
+    return {
+      isCollapsed,
+      metaRightHtml,
+      folderTip: entry.ws ? formatWorkspaceFoldersTooltip(entry.ws) : "",
+      name: entry.isUngrouped ? "未分组 / 通用对话" : entry.ws.name,
+    };
+  };
+
+  const syncWsGroupList = (groupEl, entry) => {
+    const listEl = groupEl.querySelector(":scope > .ws-list");
+    if (!listEl) return;
+    if (!entry.chats.length) {
+      if (!listEl.querySelector(".ws-empty")) {
+        listEl.innerHTML = `<div class="ws-empty"><span>暂无对话</span><button type="button" class="ws-empty-new-btn" data-ws-new-chat="${esc(entry.id)}">+ 新建</button></div>`;
+      }
+      return;
+    }
+    const emptyEl = listEl.querySelector(".ws-empty");
+    if (emptyEl) emptyEl.remove();
+    mods.patchKeyedList(listEl, entry.chats, {
+      keyAttr: "data-chat-key",
+      getKey: (c) => c.id,
+      createNode: (c) => createCollabSidebarRowEl(c, { showMoveAction: true }),
+      updateNode: (node, c) => updateCollabSidebarRowEl(node, c, { showMoveAction: true }),
+    });
+  };
+
+  mods.patchKeyedList(wrap, groups, {
+    keyAttr: "data-ws-group-key",
+    getKey: (entry) => entry.id,
+    createNode: (entry) => {
+      const h = buildGroupHeaderData(entry);
+      const html = entry.isUngrouped
+        ? `<div class="ws-group ws-ungrouped ${h.isCollapsed ? "collapsed" : ""}" data-ws-id="__ungrouped__">
+            <div class="ws-header">
+              <button type="button" class="ws-toggle" data-toggle-ws="__ungrouped__" aria-expanded="${!h.isCollapsed}">
+                ${SVG.wsChevron}
+                <span class="ws-name">未分组 / 通用对话</span>
+                <span class="ws-meta-right">${h.metaRightHtml}</span>
+              </button>
+            </div>
+            <div class="ws-list"></div>
+          </div>`
+        : `<div class="ws-group ${h.isCollapsed ? "collapsed" : ""}" data-ws-id="${esc(entry.id)}">
+            <div class="ws-header">
+              <button type="button" class="ws-toggle" data-toggle-ws="${esc(entry.id)}" title="${esc(h.folderTip)}" aria-expanded="${!h.isCollapsed}">
+                <span class="ws-chevron-wrap" aria-hidden="true">${SVG.wsChevron}</span>
+                <span class="ws-name">${esc(h.name)}</span>
+                <span class="ws-meta-right">${h.metaRightHtml}</span>
+              </button>
+              <div class="ws-actions">
+                <button type="button" class="ws-act-btn" data-ws-new-chat="${esc(entry.id)}" title="在「${esc(h.name)}」下新建协作对话" aria-label="在工作区下新建协作对话">${SVG.plus}</button>
+                <button type="button" class="ws-act-btn" data-ws-edit="${esc(entry.id)}" title="管理工作区与多文件夹" aria-label="管理工作区">${SVG.gearSm}</button>
+              </div>
+            </div>
+            <div class="ws-list"></div>
+          </div>`;
+      const groupEl = parseSingleElementFromHtml(html);
+      if (groupEl) syncWsGroupList(groupEl, entry);
+      return groupEl;
+    },
+    updateNode: (groupEl, entry) => {
+      const h = buildGroupHeaderData(entry);
+      mods.toggleClassIfChanged(groupEl, "collapsed", h.isCollapsed);
+      const toggleBtn = groupEl.querySelector(":scope > .ws-header .ws-toggle");
+      if (toggleBtn) {
+        mods.setAttrIfChanged(toggleBtn, "aria-expanded", String(!h.isCollapsed));
+        if (!entry.isUngrouped) mods.setAttrIfChanged(toggleBtn, "title", h.folderTip);
+      }
+      const nameEl = groupEl.querySelector(":scope > .ws-header .ws-name");
+      if (nameEl) mods.setTextIfChanged(nameEl, h.name);
+      const metaRightEl = groupEl.querySelector(":scope > .ws-header .ws-meta-right");
+      if (metaRightEl && metaRightEl.innerHTML !== h.metaRightHtml) {
+        metaRightEl.innerHTML = h.metaRightHtml;
+      }
+      syncWsGroupList(groupEl, entry);
+      return true;
+    },
+  });
+
+  return true;
+}
+
+function patchSingleCollabSidebarRow(chat) {
+  if (!chat?.id) return false;
+  const collabListEl = document.getElementById("sidebarListCollab");
+  if (!collabListEl) return false;
+  const escId = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(chat.id) : String(chat.id).replace(/["\\]/g, "\\$&");
+  const rowEl =
+    collabListEl.querySelector(`.thread-item[data-chat-key="${escId}"]`) ||
+    collabListEl.querySelector(`.thread-row[data-nav-kind="chat"][data-nav-id="${escId}"]`)?.closest(".thread-item");
+  if (!rowEl) return false;
+  const showMoveAction = Boolean(Array.isArray(state.workspaces) && state.workspaces.length > 0);
+  const changed = updateCollabSidebarRowEl(rowEl, chat, { showMoveAction });
+  if (changed) _lastCollabSidebarStructSig = "";
+  return changed;
+}
+
+function hydrateCollabTimelineNode(node, chat, colWidth = 0) {
+  if (!node || !chat) return;
+  const ctrl = state.chatComposerCtrls.get(chat.id);
+  bindWorkLogInteractions(node);
+  bindImagePreviewClicks(node);
+  bindChatRefClicks(node);
+  bindWorkbenchChatLinks(node, chat.id);
+  bindCollabMemberDrawer(node, chat, { onMention: ctrl?.insertMentionById || null });
+  hydrateCollapsibleProse(node, chat.id, { colWidth });
+  hydrateSystemPills(node, chat.id);
+  hydrateMermaidInContainer(node);
+}
+
+function buildSingleCollabTimelineNode(timeline, idx, ctx) {
+  const item = timeline[idx];
+  const prev = idx > 0 ? timeline[idx - 1] : null;
+  const sliceRes = renderCollabTimelineItemsHtml({
+    chat: ctx.chat,
+    items: [item],
+    members: ctx.members,
+    memberById: ctx.memberById,
+    activeBusyMembers: [],
+    streamMode: ctx.streamMode,
+    activeFilter: ctx.activeFilter,
+    lastOwnerMsgId: ctx.lastOwnerMsgId,
+    lastMemberMsgId: ctx.lastMemberMsgId,
+    lastModeratorMsgId: ctx.lastModeratorMsgId,
+    initPrevTs: Number(prev?.ts || 0),
+    initPrevSenderId: prev?.kind === "member" ? prev.sender?.memberId || "" : "",
+    initPrevKind: prev?.kind || "",
+  });
+
+  const tempHost = document.createElement("div");
+  tempHost.innerHTML = sliceRes.html;
+  const children = [...tempHost.children];
+  let node;
+  if (children.length === 1) {
+    node = children[0];
+  } else {
+    node = document.createElement("div");
+    node.className = "gc-vitem";
+    for (const c of children) node.appendChild(c);
+  }
+  const colWidth = Math.round(ctx.container?.querySelector(".gc-column")?.getBoundingClientRect?.().width || 0);
+  hydrateCollabTimelineNode(node, ctx.chat, colWidth);
+  if (node.dataset) {
+    node.dataset.itemMutSig = `${item.actions?.length || 0}:${Array.isArray(item.nextSteps) ? item.nextSteps.length : 0}:${String(item.text || "").length}:${Array.isArray(item.workLog) ? item.workLog.length : 0}:${item.level || ""}:${item.subtitle || ""}`;
+  }
+  return node;
+}
+
+function mountCollabTimelineVirtualizer(container, chat, timeline, ctx) {
+  const mods = getWorkbenchModules();
+  const virtualHost = container.querySelector("[data-virtual-timeline]");
+  const scroller = container.querySelector("[data-timeline-scroll]");
+  if (!mods?.TimelineVirtualizer || !virtualHost || !scroller) return null;
+
+  if (typeof container._gcVirtualizerCleanup === "function") {
+    try { container._gcVirtualizerCleanup(); } catch {}
+    container._gcVirtualizerCleanup = null;
+  }
+
+  container._gcVirtualizerCtx = ctx;
+  const tv = new mods.TimelineVirtualizer(virtualHost, {
+    scrollContainer: scroller,
+    threshold: COLLAB_VIRTUALIZE_THRESHOLD,
+    overscan: 6,
+    defaultItemHeight: 160,
+    scrollThresholdPx: 80,
+    keyAttr: "data-msg-key",
+    raf: typeof requestAnimationFrame === "function" ? (cb) => requestAnimationFrame(cb) : undefined,
+    cancelRaf: typeof cancelAnimationFrame === "function" ? (id) => cancelAnimationFrame(id) : undefined,
+    isScrollSuppressedFn: () => shouldSuppressTimelineAutoScroll(container, "chat", chat.id),
+    getKey: (ev) => ev.id,
+    createNode: (_ev, idx) => {
+      const liveCtx = container._gcVirtualizerCtx || ctx;
+      const latestTimeline = liveCtx.timeline || timeline;
+      return buildSingleCollabTimelineNode(latestTimeline, idx, liveCtx);
+    },
+    updateNode: (node, ev, idx) => {
+      const nextSig = `${ev.actions?.length || 0}:${Array.isArray(ev.nextSteps) ? ev.nextSteps.length : 0}:${String(ev.text || "").length}:${Array.isArray(ev.workLog) ? ev.workLog.length : 0}:${ev.level || ""}:${ev.subtitle || ""}`;
+      if (node.dataset?.itemMutSig === nextSig) return false;
+      const liveCtx = container._gcVirtualizerCtx || ctx;
+      const latestTimeline = liveCtx.timeline || timeline;
+      const fresh = buildSingleCollabTimelineNode(latestTimeline, idx, liveCtx);
+      node.className = fresh.className;
+      node.innerHTML = fresh.innerHTML;
+      if (node.dataset) node.dataset.itemMutSig = nextSig;
+      const colWidth = Math.round(container.querySelector(".gc-column")?.getBoundingClientRect?.().width || 0);
+      hydrateCollabTimelineNode(node, liveCtx.chat, colWidth);
+      return true;
+    },
+  });
+
+  ctx.timeline = timeline;
+  tv.setItems(timeline);
+
+  // If a pending search jump targets a specific message, jump straight to its virtual index
+  const jump = typeof getActivePendingSearchJump === "function" ? getActivePendingSearchJump(container, "chat", chat.id) : null;
+  if (jump?.messageId) {
+    const jumpIdx = timeline.findIndex((ev) => ev && ev.id === jump.messageId);
+    if (jumpIdx >= 0) tv.scrollToIndex(jumpIdx, { align: "center" });
+  }
+
+  container._gcVirtualizer = tv;
+  // Decoupled lifecycle hook — never shared with _gcProseResizeCleanup so observeCollabProseResize cannot destroy tv!
+  container._gcVirtualizerCleanup = () => {
+    try { tv.destroy(); } catch {}
+    if (container._gcVirtualizer === tv) {
+      container._gcVirtualizer = null;
+      container._gcVirtualizerCtx = null;
+    }
+  };
+  return tv;
+}
+
+function handleSseTurnStreamEvent(payload) {
+  if (!payload || typeof payload !== "object") return false;
+  const cid = String(payload.chatId || "").trim();
+  const mid = String(payload.memberId || "").trim();
+  if (!cid || !mid) return false;
+
+  const store = getStreamStateStore();
+  const applied = store.applyDelta(payload);
+  if (!applied?.applied) return false;
+
+  const localChat = state.chats.find((c) => c.id === cid) || null;
+  const member = localChat?.members?.find((m) => m && m.id === mid) || null;
+  const enriched = {
+    ...payload,
+    label: payload.label || member?.label || mid,
+    role: payload.role || member?.role || "dev",
+  };
+
+  for (const { container } of getVisibleChatPanes(cid)) {
+    const emptyEl = container.querySelector(".gc-column > .gc-empty");
+    if (emptyEl) emptyEl.classList.add("hidden");
+    const ctrl = getOrCreateStreamBubbleController(container, cid);
+    if (!ctrl) continue;
+    if (typeof ctrl.handleStreamEvent === "function") {
+      ctrl.handleStreamEvent(enriched);
+    } else if (enriched.done === true || enriched.active === false) {
+      ctrl.finalize(mid, { finalText: typeof enriched.text === "string" ? enriched.text : undefined });
+    } else {
+      ctrl.appendDelta(mid, typeof enriched.textDelta === "string" ? enriched.textDelta : "", enriched);
+    }
+  }
+  return true;
+}
+
+function handleSseMemberProgressEvent(payload) {
+  if (!payload || typeof payload !== "object") return false;
+  const cid = String(payload.chatId || "").trim();
+  if (!cid) return false;
+  const localChat = state.chats.find((c) => c.id === cid);
+  if (!localChat) return false;
+
+  const mods = getWorkbenchModules();
+  let changed = false;
+  if (mods?.applyMemberProgress) {
+    changed = mods.applyMemberProgress(localChat, payload);
+  } else {
+    const member = (localChat.members || []).find((m) => m && m.id === payload.memberId);
+    if (member) {
+      if (!member.runtime) member.runtime = { liveWorkLog: [] };
+      if (payload.busy !== undefined) member.runtime.busy = Boolean(payload.busy);
+      if (payload.progress !== undefined) member.runtime.progress = payload.progress;
+      if (payload.activity !== undefined) member.runtime.lastActivity = payload.activity;
+      if (payload.usage !== undefined) member.runtime.usage = payload.usage;
+      changed = true;
+    }
+  }
+  if (!changed) return false;
+
+  for (const { slotName, container } of getVisibleChatPanes(cid)) {
+    updateLiveAreaForSlot(slotName, container, { kind: "chat", id: cid });
+    if (typeof syncContextMeterForContainer === "function") {
+      syncContextMeterForContainer(container, localChat);
+    }
+  }
+  patchSingleCollabSidebarRow(localChat);
+  return true;
+}
+
+function handleSseMessageAppendedEvent(payload) {
+  if (!payload || typeof payload !== "object" || !payload.message) return false;
+  const cid = String(payload.chatId || "").trim();
+  if (!cid) return false;
+  const localChat = state.chats.find((c) => c.id === cid);
+  if (!localChat) {
+    void refreshStateAfterReconnect?.({ force: false });
+    return false;
+  }
+
+  const visiblePanes = getVisibleChatPanes(cid);
+  const isViewing = visiblePanes.length > 0;
+  const effectivePayload = { ...payload };
+  if (isViewing && Number(effectivePayload.unreadCount || 0) > 0) {
+    effectivePayload.unreadCount = 0;
+    api(`/api/chats/${encodeURIComponent(cid)}/read`, { method: "POST" }).catch(() => {});
+  }
+
+  const mods = getWorkbenchModules();
+  let res;
+  if (mods?.applyMessageAppended) {
+    res = mods.applyMessageAppended(localChat, effectivePayload);
+  } else {
+    if (!Array.isArray(localChat.timeline)) localChat.timeline = [];
+    const idx = localChat.timeline.findIndex((m) => m && m.id === payload.message.id);
+    if (idx >= 0) {
+      localChat.timeline[idx] = payload.message;
+      res = { inserted: false, replaced: true };
+    } else {
+      localChat.timeline.push(payload.message);
+      res = { inserted: true, replaced: false };
+    }
+    if (effectivePayload.updatedAt) localChat.updatedAt = effectivePayload.updatedAt;
+    if (effectivePayload.unreadCount !== undefined) localChat.unreadCount = effectivePayload.unreadCount;
+    if (effectivePayload.lastMessagePreview !== undefined) localChat.lastMessagePreview = effectivePayload.lastMessagePreview;
+  }
+
+  const msg = payload.message;
+  const senderMemberId = msg?.sender?.memberId || "";
+  if (senderMemberId) {
+    clearStreamBubbleForMember(cid, senderMemberId);
+  }
+
+  for (const { slotName, container } of visiblePanes) {
+    const activeFilter = state.chatMemberFilter.get(cid) || "";
+    const matchesFilter =
+      !activeFilter ||
+      msg.sender?.memberId === activeFilter ||
+      (Array.isArray(msg.mentions) && msg.mentions.some((x) => x.memberId === activeFilter));
+    if (!matchesFilter) continue;
+
+    const fullTimeline = localChat.timeline || [];
+    const filteredTimeline = activeFilter
+      ? fullTimeline.filter(
+          (ev) =>
+            ev.sender?.memberId === activeFilter ||
+            (Array.isArray(ev.mentions) && ev.mentions.some((x) => x.memberId === activeFilter)),
+        )
+      : fullTimeline;
+    const members = localChat.members || [];
+    const memberById = new Map(members.map((m) => [m.id, m]));
+    const streamMode = state.chatStreamMode === "full" ? "full" : "focus";
+    let lastOwnerMsgId = "";
+    let lastMemberMsgId = "";
+    let lastModeratorMsgId = "";
+    for (let i = filteredTimeline.length - 1; i >= 0; i--) {
+      const ev = filteredTimeline[i];
+      if (!lastOwnerMsgId && ev.kind === "owner") lastOwnerMsgId = ev.id;
+      if (!lastMemberMsgId && ev.kind === "member") lastMemberMsgId = ev.id;
+      if (!lastModeratorMsgId && ev.kind === "member" && (!ev.sender?.role || ev.sender.role === "moderator")) {
+        lastModeratorMsgId = ev.id;
+      }
+      if (lastOwnerMsgId && lastMemberMsgId && lastModeratorMsgId) break;
+    }
+
+    const prevMeta = container._gcRenderMeta;
+    const col = container.querySelector(".gc-column");
+    const scroller = container.querySelector("[data-timeline-scroll]");
+    const wasAtBottom = !scroller || scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
+
+    if (container._gcVirtualizer) {
+      container._gcVirtualizerCtx = {
+        chat: localChat,
+        timeline: filteredTimeline,
+        members,
+        memberById,
+        streamMode,
+        activeFilter,
+        lastOwnerMsgId,
+        lastMemberMsgId,
+        lastModeratorMsgId,
+        container,
+      };
+      if (res.replaced) {
+        container._gcVirtualizer.updateItem(msg.id, msg);
+      } else {
+        container._gcVirtualizer.appendItem(msg);
+      }
+      if (prevMeta) {
+        prevMeta.timelineIds = filteredTimeline.map((ev) => ev.id);
+      }
+    } else if (col && !col.querySelector(".gc-empty") && filteredTimeline.length <= COLLAB_VIRTUALIZE_THRESHOLD) {
+      const escMsgId = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(msg.id) : String(msg.id).replace(/["\\]/g, "\\$&");
+      const existingMsgEl = res.replaced ? col.querySelector(`[data-msg-id="${escMsgId}"]`) : null;
+      const itemIdx = filteredTimeline.findIndex((ev) => ev && ev.id === msg.id);
+      const node = buildSingleCollabTimelineNode(filteredTimeline, itemIdx >= 0 ? itemIdx : filteredTimeline.length - 1, {
+        chat: localChat,
+        members,
+        memberById,
+        streamMode,
+        activeFilter,
+        lastOwnerMsgId,
+        lastMemberMsgId,
+        lastModeratorMsgId,
+        container,
+      });
+      if (existingMsgEl && existingMsgEl.parentNode) {
+        existingMsgEl.parentNode.replaceChild(node, existingMsgEl);
+      } else {
+        const anchor = col.querySelector("[data-stream-bubbles-host]") || col.querySelector("[data-live-stream]");
+        col.insertBefore(node, anchor || null);
+      }
+      if (prevMeta) {
+        prevMeta.timelineIds = filteredTimeline.map((ev) => ev.id);
+        prevMeta.lastTs = Number(msg.ts || prevMeta.lastTs || 0);
+        prevMeta.lastSenderId = msg.kind === "member" ? msg.sender?.memberId || "" : "";
+        prevMeta.lastKind = msg.kind || prevMeta.lastKind || "";
+        prevMeta.lastItemSig = `${msg.actions?.length || 0}:${Array.isArray(msg.nextSteps) ? msg.nextSteps.length : 0}:${String(msg.text || "").length}:${Array.isArray(msg.workLog) ? msg.workLog.length : 0}:${msg.level || ""}:${msg.subtitle || ""}:${msg.meta?.askUserQuestionResponse?.questionPromptId || ""}`;
+      }
+      if (scroller && wasAtBottom && !shouldSuppressTimelineAutoScroll(container, "chat", cid)) {
+        if (typeof setTimelineScrollTopProgrammatic === "function") {
+          setTimelineScrollTopProgrammatic(scroller, scroller.scrollHeight, { toBottom: true });
+        } else {
+          scroller.scrollTop = scroller.scrollHeight;
+        }
+      }
+      col.querySelectorAll(".gc-next-steps[data-next-steps-msg]").forEach((groupEl) => {
+        const isLatest = Boolean(lastMemberMsgId && groupEl.getAttribute("data-next-steps-msg") === lastMemberMsgId);
+        groupEl.classList.toggle("is-latest", isLatest);
+        groupEl.classList.toggle("is-history", !isLatest);
+      });
+    } else {
+      // Transition cleanly from empty state or upgrade > 40 items to TimelineVirtualizer
+      renderCollabChatPane(container, localChat, { slotName, isSecondary: slotName === "secondary" });
+    }
+
+    state.slotKeys[slotName] = computeViewRenderKey({ kind: "chat", id: cid });
+    state.liveRenderKeys[slotName] = "";
+    updateLiveAreaForSlot(slotName, container, { kind: "chat", id: cid });
+    syncNextStepButtonsInContainer(container, cid);
+    syncExpandAllButton(container);
+    syncAttachedBarVisibility(container, localChat);
+  }
+
+  // Reorder sidebar smoothly via keyed patch when chat recency advances
+  const prevOrder = state.chats.map((c) => c.id).join(",");
+  state.chats.sort(compareCollabChatsDesc);
+  const nextOrder = state.chats.map((c) => c.id).join(",");
+  if (prevOrder !== nextOrder) {
+    renderSidebar();
+  } else if (!patchSingleCollabSidebarRow(localChat)) {
+    renderSidebar();
+  }
+  return true;
+}
+
+function handleSseMessageUpdatedEvent(payload) {
+  if (!payload || typeof payload !== "object") return false;
+  const cid = String(payload.chatId || "").trim();
+  const messageId = String(payload.messageId || payload.id || payload.patch?.id || "").trim();
+  if (!cid || !messageId) return false;
+  const localChat = state.chats.find((c) => c.id === cid);
+  if (!localChat) return false;
+
+  const mods = getWorkbenchModules();
+  let changed = false;
+  if (mods?.applyMessageUpdated) {
+    changed = mods.applyMessageUpdated(localChat, payload);
+  } else if (Array.isArray(localChat.timeline) && payload.patch && typeof payload.patch === "object") {
+    const target = localChat.timeline.find((m) => m && m.id === messageId);
+    if (target) {
+      Object.assign(target, payload.patch);
+      changed = true;
+    }
+  }
+  if (!changed) return false;
+
+  const updatedMsg = (localChat.timeline || []).find((m) => m && m.id === messageId);
+  if (!updatedMsg) return true;
+
+  for (const { slotName, container } of getVisibleChatPanes(cid)) {
+    const activeFilter = state.chatMemberFilter.get(cid) || "";
+    const fullTimeline = localChat.timeline || [];
+    const filteredTimeline = activeFilter
+      ? fullTimeline.filter(
+          (ev) =>
+            ev.sender?.memberId === activeFilter ||
+            (Array.isArray(ev.mentions) && ev.mentions.some((x) => x.memberId === activeFilter)),
+        )
+      : fullTimeline;
+    const members = localChat.members || [];
+    const memberById = new Map(members.map((m) => [m.id, m]));
+    const streamMode = state.chatStreamMode === "full" ? "full" : "focus";
+
+    if (container._gcVirtualizer) {
+      container._gcVirtualizerCtx = {
+        ...(container._gcVirtualizerCtx || {}),
+        chat: localChat,
+        timeline: filteredTimeline,
+        members,
+        memberById,
+      };
+      container._gcVirtualizer.updateItem(messageId, updatedMsg);
+    } else {
+      const escMsgId = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(messageId) : messageId.replace(/["\\]/g, "\\$&");
+      const existingEl = container.querySelector(`[data-msg-id="${escMsgId}"]`);
+      if (existingEl && existingEl.parentNode) {
+        const idx = filteredTimeline.findIndex((ev) => ev && ev.id === messageId);
+        const scroller = container.querySelector("[data-timeline-scroll]");
+        const prevScrollTop = scroller ? scroller.scrollTop : 0;
+        const freshNode = buildSingleCollabTimelineNode(filteredTimeline, idx >= 0 ? idx : 0, {
+          chat: localChat,
+          members,
+          memberById,
+          streamMode,
+          activeFilter,
+          lastOwnerMsgId: "",
+          lastMemberMsgId: "",
+          lastModeratorMsgId: "",
+          container,
+        });
+        existingEl.parentNode.replaceChild(freshNode, existingEl);
+        if (scroller) scroller.scrollTop = prevScrollTop;
+      }
+    }
+    state.slotKeys[slotName] = computeViewRenderKey({ kind: "chat", id: cid });
+  }
+  return true;
+}
+
+function handleSseChatMetaDeltaEvent(payload) {
+  if (!payload || typeof payload !== "object") return false;
+  const cid = String(payload.chatId || "").trim();
+  if (!cid) return false;
+  const localChat = state.chats.find((c) => c.id === cid);
+  if (!localChat) return false;
+
+  const patch = payload.patch && typeof payload.patch === "object" ? { ...payload.patch } : { ...payload };
+  delete patch.chatId;
+  delete patch.timeline;
+  if (payload.updatedAt !== undefined && patch.updatedAt === undefined) {
+    patch.updatedAt = payload.updatedAt;
+  }
+
+  const visiblePanes = getVisibleChatPanes(cid);
+  if (visiblePanes.length > 0 && Number(patch.unreadCount || 0) > 0) {
+    patch.unreadCount = 0;
+    api(`/api/chats/${encodeURIComponent(cid)}/read`, { method: "POST" }).catch(() => {});
+  }
+
+  const mods = getWorkbenchModules();
+  const changed = mods?.applyChatMetaDelta ? mods.applyChatMetaDelta(localChat, patch) : (() => {
+    let dirty = false;
+    for (const [k, v] of Object.entries(patch)) {
+      if (k === "timeline" || v === undefined) continue;
+      if (localChat[k] !== v) {
+        localChat[k] = v;
+        dirty = true;
+      }
+    }
+    return dirty;
+  })();
+  if (!changed) return false;
+
+  for (const { slotName, container } of visiblePanes) {
+    if (patch.title !== undefined) {
+      const titleEl = container.querySelector(".topbar-title, [data-rename-chat]");
+      if (titleEl) {
+        const nextTitle = String(localChat.title || "");
+        if (titleEl.textContent !== nextTitle) titleEl.textContent = nextTitle;
+        titleEl.setAttribute("title", `${nextTitle}（点击重命名）`);
+      }
+    }
+    if (typeof syncContextMeterForContainer === "function") {
+      syncContextMeterForContainer(container, localChat);
+    }
+    if (
+      patch.pinned === undefined &&
+      patch.status === undefined &&
+      patch.workspaceId === undefined &&
+      patch.defaultCwd === undefined &&
+      patch.permissionMode === undefined
+    ) {
+      state.slotKeys[slotName] = computeViewRenderKey({ kind: "chat", id: cid });
+    }
+  }
+
+  const prevOrder = state.chats.map((c) => c.id).join(",");
+  state.chats.sort(compareCollabChatsDesc);
+  const nextOrder = state.chats.map((c) => c.id).join(",");
+  if (prevOrder !== nextOrder || patch.pinned !== undefined || patch.status !== undefined || patch.workspaceId !== undefined) {
+    renderSidebar();
+  } else if (!patchSingleCollabSidebarRow(localChat)) {
+    renderSidebar();
+  }
+  return true;
+}
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("workbench:modules-ready", () => {
+    getStreamStateStore();
+    if (sseClientId) {
+      try { _focusReporter?.dispose?.(); } catch {}
+      _focusReporter = null;
+      reportActiveFocusToServer({ immediate: true });
+    }
+    if (state.settingsOpen && state.settingsTab === "monitor") {
+      mountOrRefreshMonitorPerfHud();
+    }
+  });
+}
+
 function connectSse() {
   if (authRedirecting || pageUnloading) return;
   clearTimeout(sseReconnectTimer);
@@ -20515,7 +21949,7 @@ function connectSse() {
     sseSource = null;
   }
 
-  const es = new EventSource("/api/events");
+  const es = new EventSource("/api/events?delta=1");
   sseSource = es;
 
   es.onopen = () => {
@@ -20526,10 +21960,54 @@ function connectSse() {
     sseReconnectAttempt = 0;
     setSseReconnectBanner(false);
     if (recovered) {
+      getStreamStateStore()?.reset?.();
+      getFocusReporter()?.reset?.();
       window.AgentWorkbench?.reconcileNativeBrowserActivity?.({ reason: "sse_reconnect" });
       void refreshStateAfterReconnect({ force: true });
     }
   };
+
+  es.addEventListener("sse_hello", (ev) => {
+    try {
+      const payload = JSON.parse(ev.data);
+      const nextId = String(payload?.clientId || payload?.id || "").trim();
+      if (nextId) {
+        sseClientId = nextId;
+        getFocusReporter()?.reset?.();
+        reportActiveFocusToServer({ immediate: true });
+      }
+    } catch {}
+  });
+
+  es.addEventListener("turn_stream", (ev) => {
+    try {
+      handleSseTurnStreamEvent(JSON.parse(ev.data));
+    } catch {}
+  });
+
+  es.addEventListener("member_progress", (ev) => {
+    try {
+      handleSseMemberProgressEvent(JSON.parse(ev.data));
+    } catch {}
+  });
+
+  es.addEventListener("message_appended", (ev) => {
+    try {
+      handleSseMessageAppendedEvent(JSON.parse(ev.data));
+    } catch {}
+  });
+
+  es.addEventListener("message_updated", (ev) => {
+    try {
+      handleSseMessageUpdatedEvent(JSON.parse(ev.data));
+    } catch {}
+  });
+
+  es.addEventListener("chat_meta_delta", (ev) => {
+    try {
+      handleSseChatMetaDeltaEvent(JSON.parse(ev.data));
+    } catch {}
+  });
 
   es.onerror = () => {
     if (sseSource !== es || pageUnloading || authRedirecting) return;
@@ -20581,6 +22059,11 @@ function connectSse() {
       if (isViewing && chat.unreadCount > 0) {
         chat.unreadCount = 0;
         api(`/api/chats/${encodeURIComponent(chat.id)}/read`, { method: "POST" }).catch(() => {});
+      }
+      for (const m of chat.members || []) {
+        if (m && !m.runtime?.busy && !m.runtime?.inTurn) {
+          clearStreamBubbleForMember(chat.id, m.id);
+        }
       }
       upsertChatInState(chat, { defer: true });
       if (isViewing && typeof window.WorkbenchAskUserQuestion?.syncHost === "function") {

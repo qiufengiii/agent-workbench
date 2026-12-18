@@ -353,6 +353,7 @@ test("index.html omits hardcoded bots-page and company panels and wires dynamic 
     "/ask-user-question.css",
     "/next-steps.css",
     "/selection-comment.css",
+    "/modules/stream-bubble.css",
     "/mobile.css",
   ]);
   for (const href of cssHrefs) {
@@ -381,6 +382,7 @@ test("index.html omits hardcoded bots-page and company panels and wires dynamic 
     "/next-steps.js",
     "/sidebar-context-menu.js",
     "/selection-comment.js",
+    "/modules/bootstrap.js",
     "/app.js",
   ]);
   for (const src of scriptSrcs) {

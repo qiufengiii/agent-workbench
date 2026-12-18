@@ -3,7 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { AgySessionPool, buildAgySpawnError, extractAgyResultMeta } from "./agy-pool.mjs";
+import { AgySessionPool, AgyStreamSession, buildAgySpawnError, extractAgyResultMeta } from "./agy-pool.mjs";
+import { resolveCanonicalProviderBin } from "./provider-adapter.mjs";
 import { retrieveMemories } from "./memory-retriever.mjs";
 
 const DEFAULT_FAST_MODEL = "gemini-2.5-flash";
@@ -1431,6 +1432,11 @@ export class AgentRunner {
     this.config = options.config || {};
     this.execAgy = options.execAgy || execAgyCli;
     this.logger = options.logger || console;
+    this.provider = String(options.provider || "agy").trim().toLowerCase() || "agy";
+    this.sessionPoolManager = options.sessionPoolManager || null;
+    this.useSessionPoolManager =
+      options.useSessionPoolManager ??
+      Boolean(this.useWarmPool && this.sessionPoolManager && !options.pool && !options.execAgy);
 
     this.pool =
       options.pool ||
@@ -1446,7 +1452,7 @@ export class AgentRunner {
             routerCwd: this.routing.routerCwd,
             maxWarmSessions: this.maxWarmSessions,
             warmIdleTtlMs: this.warmIdleTtlMs,
-            enableStandby: this.enableStandby,
+            enableStandby: this.useSessionPoolManager ? false : this.enableStandby,
             cleanupConversation: this.routing.cleanupRouterConversations
               ? (cid) => this._cleanupConversationAsync(cid)
               : null,
@@ -1465,7 +1471,48 @@ export class AgentRunner {
     this.pluginHost = pluginHost || null;
   }
 
+  setSessionPoolManager(sessionPoolManager, { useForMain = true } = {}) {
+    this.sessionPoolManager = sessionPoolManager || null;
+    this.useSessionPoolManager = Boolean(this.sessionPoolManager && useForMain);
+  }
+
+  _buildMainPoolProfile() {
+    return {
+      provider: this.provider,
+      cwd: this.cwd,
+      model: this.model,
+      effort: this.effort,
+      permissionMode: this.mode,
+      bin: resolveCanonicalProviderBin(this.provider, { bin: this.agyBin }),
+      extraArgs: this._buildSharedMainFlags(),
+    };
+  }
+
+  _createMainAgySession({ resumeConversationId = "" } = {}) {
+    const args = [...this._buildSharedMainFlags()];
+    if (resumeConversationId) {
+      args.push("--resume", String(resumeConversationId));
+    }
+    return new AgyStreamSession({
+      agyBin: resolveCanonicalProviderBin("agy", { bin: this.agyBin }),
+      args,
+      cwd: this.cwd,
+      ...(this.model ? { model: this.model } : {}),
+    });
+  }
+
   prewarm() {
+    if (this.useSessionPoolManager && this.sessionPoolManager && typeof this.sessionPoolManager.hintWarmProfile === "function") {
+      if (this.enableStandby) {
+        this.sessionPoolManager
+          .hintWarmProfile(this._buildMainPoolProfile(), {
+            count: 1,
+            sessionFactory: (opts) => this._createMainAgySession(opts),
+          })
+          .catch(() => {});
+      }
+      return;
+    }
     if (this.pool) {
       this.pool.prewarmStandby();
     }
@@ -2166,6 +2213,45 @@ export class AgentRunner {
       memoryPromptText,
     });
 
+    if (
+      this.useSessionPoolManager &&
+      this.sessionPoolManager &&
+      typeof this.sessionPoolManager.acquire === "function"
+    ) {
+      const profile = this._buildMainPoolProfile();
+      const { session, hitType, acquireMs, profileKey } = await this.sessionPoolManager.acquire({
+        provider: this.provider,
+        profile,
+        resumeConversationId: resumeConversationId || "",
+        sessionFactory: (opts) => this._createMainAgySession(opts),
+      });
+      try {
+        const result = await session.sendTurn(prompt, this.processTimeoutMs, {
+          onProgress,
+          idleTimeoutMs: this.idleTimeoutMs,
+        });
+        const cid = String(result.conversation_id || session.conversationId || resumeConversationId || "");
+        this.sessionPoolManager.release(session, {
+          conversationId: cid,
+          profileKey,
+          reusable: Boolean(cid && session.alive),
+        });
+        return {
+          ...result,
+          _warmHit: hitType !== "cold",
+          _hitType: hitType,
+          _acquireMs: acquireMs,
+        };
+      } catch (err) {
+        this.sessionPoolManager.release(session, {
+          conversationId: resumeConversationId || session.conversationId || "",
+          profileKey,
+          reusable: false,
+        });
+        throw err;
+      }
+    }
+
     if (this.pool) {
       const { result, warmHit } = await this.pool.runMainTurn({
         prompt,
@@ -2219,6 +2305,7 @@ export class AgentRunner {
         for (const c of existing) {
           if (!this._conversationChains.has(String(c.conversationId))) {
             this.pool?.dropWarmSession(c.conversationId);
+            this.sessionPoolManager?.dropWarmSession?.(c.conversationId);
           }
         }
         this.store.clearSession(message.sessionId);
@@ -2268,6 +2355,7 @@ export class AgentRunner {
               `[agent-runner] resume ${usedResumeId} failed (${err.message}), retrying with a fresh conversation`,
             );
             this.pool?.dropWarmSession(usedResumeId);
+            this.sessionPoolManager?.dropWarmSession?.(usedResumeId);
             this.store.removeConversation(message.sessionId, usedResumeId);
             usedResumeId = null;
             agyResult = await this._invokeMainAgy(effectiveMessage, {
@@ -2282,6 +2370,7 @@ export class AgentRunner {
                 `[agent-runner] resume ${usedResumeId} timed out (${err.message}), skipping fresh-conversation retry`,
               );
               this.pool?.dropWarmSession(usedResumeId);
+              this.sessionPoolManager?.dropWarmSession?.(usedResumeId);
             }
             throw err;
           }
@@ -2318,6 +2407,8 @@ export class AgentRunner {
             agentMs,
             totalMs: Date.now() - totalStart,
             warmHit: Boolean(agyResult._warmHit),
+            ...(agyResult._hitType ? { hitType: agyResult._hitType } : {}),
+            ...(agyResult._acquireMs !== undefined ? { acquireMs: agyResult._acquireMs } : {}),
           },
         };
       });
@@ -2364,6 +2455,10 @@ export class AgentRunner {
             routerReady: false,
             routerTurns: 0,
           },
+      sessionPool:
+        this.sessionPoolManager && typeof this.sessionPoolManager.getStats === "function"
+          ? this.sessionPoolManager.getStats()
+          : null,
     };
   }
 
@@ -2377,6 +2472,7 @@ export class AgentRunner {
 
   removeThread(sessionId, conversationId) {
     this.pool?.dropWarmSession(conversationId);
+    this.sessionPoolManager?.dropWarmSession?.(conversationId);
     this.store.removeConversation(sessionId, conversationId);
   }
 
@@ -2384,6 +2480,7 @@ export class AgentRunner {
     const bucket = this.store.state.sessions?.[sessionId];
     for (const c of bucket?.conversations || []) {
       this.pool?.dropWarmSession(c.conversationId);
+      this.sessionPoolManager?.dropWarmSession?.(c.conversationId);
     }
     this.store.clearSession(sessionId);
   }

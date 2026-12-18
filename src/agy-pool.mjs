@@ -11,6 +11,7 @@ import {
   isAskUserQuestionToolName,
   summarizeAskUserQuestion,
 } from "./ask-user-question.mjs";
+import { StreamDeltaAccumulator, extractAgyStepTextDelta } from "./runtime/stream-delta-parser.mjs";
 
 export { extractAskUserQuestionFromTool, isAskUserQuestionToolName };
 
@@ -995,7 +996,7 @@ function findTranscriptPath(conversationId, brainDirs = DEFAULT_BRAIN_DIRS) {
   return "";
 }
 
-function parseThinkingLine(line, outMap) {
+function parseThinkingLine(line, outMap, responseMap = null) {
   if (!line || !line.includes("PLANNER_RESPONSE")) return;
   let obj;
   try {
@@ -1003,12 +1004,26 @@ function parseThinkingLine(line, outMap) {
   } catch {
     return;
   }
-  if (obj.type === "PLANNER_RESPONSE" && typeof obj.thinking === "string" && obj.thinking.trim()) {
-    const idx = Number(obj.step_index ?? -1);
-    if (idx < 0) return;
+  if (obj.type !== "PLANNER_RESPONSE") return;
+  const idx = Number(obj.step_index ?? -1);
+  if (idx < 0) return;
+  if (typeof obj.thinking === "string" && obj.thinking.trim()) {
     outMap.set(idx, {
       stepIndex: idx,
       thinking: obj.thinking.trim(),
+      model: obj.model || "",
+      createdAt: obj.created_at || "",
+    });
+  }
+  if (
+    responseMap instanceof Map &&
+    typeof obj.content === "string" &&
+    obj.content.trim() &&
+    (!Array.isArray(obj.tool_calls) || obj.tool_calls.length === 0)
+  ) {
+    responseMap.set(idx, {
+      stepIndex: idx,
+      content: obj.content,
       model: obj.model || "",
       createdAt: obj.created_at || "",
     });
@@ -1039,6 +1054,7 @@ function readNewTranscriptBytes(state, filePath) {
       state.remainder = "";
       state.decoder = new StringDecoder("utf8");
       state.entries.clear();
+      state.responseEntries?.clear?.();
     }
     const delta = stat.size - state.byteOffset;
     if (delta <= 0) {
@@ -1064,7 +1080,7 @@ function readNewTranscriptBytes(state, filePath) {
     while ((nlIdx = combined.indexOf("\n", start)) >= 0) {
       const line = combined.slice(start, nlIdx).trim();
       start = nlIdx + 1;
-      if (line) parseThinkingLine(line, state.entries);
+      if (line) parseThinkingLine(line, state.entries, state.responseEntries || null);
     }
     state.remainder = start < combined.length ? combined.slice(start) : "";
     // Handle a complete JSONL object on the final line even before trailing newline is flushed
@@ -1073,18 +1089,7 @@ function readNewTranscriptBytes(state, filePath) {
       if (trimmedTail.startsWith("{") && trimmedTail.endsWith("}")) {
         try {
           if (trimmedTail.includes("PLANNER_RESPONSE")) {
-            const obj = JSON.parse(trimmedTail);
-            if (obj.type === "PLANNER_RESPONSE" && typeof obj.thinking === "string" && obj.thinking.trim()) {
-              const idx = Number(obj.step_index ?? -1);
-              if (idx >= 0) {
-                state.entries.set(idx, {
-                  stepIndex: idx,
-                  thinking: obj.thinking.trim(),
-                  model: obj.model || "",
-                  createdAt: obj.created_at || "",
-                });
-              }
-            }
+            parseThinkingLine(trimmedTail, state.entries, state.responseEntries || null);
           } else {
             JSON.parse(trimmedTail);
           }
@@ -1127,6 +1132,7 @@ export function readTranscriptThinkingByStep(
       state.remainder = "";
       state.decoder = new StringDecoder("utf8");
       state.entries.clear();
+      state.responseEntries?.clear?.();
     }
   } else {
     state = _thinkingReaderCache.get(filePath);
@@ -1237,6 +1243,7 @@ function readNewTranscriptUsageBytes(state, filePath) {
       state.remainder = "";
       state.decoder = new StringDecoder("utf8");
       state.entries.clear();
+      state.responseEntries?.clear?.();
     }
     const delta = stat.size - state.byteOffset;
     if (delta <= 0) {
@@ -1310,6 +1317,7 @@ export function readTranscriptUsageByStep(
       state.remainder = "";
       state.decoder = new StringDecoder("utf8");
       state.entries.clear();
+      state.responseEntries?.clear?.();
     }
   } else {
     state = _usageReaderCache.get(filePath);
@@ -1675,6 +1683,7 @@ export class AgyStreamSession {
     permissionMode = "",
     model = "",
     brainDirs = DEFAULT_BRAIN_DIRS,
+    spawnFn = spawn,
   } = {}) {
     this.agyBin = agyBin;
     this.permissionMode = String(permissionMode || "").trim();
@@ -1688,6 +1697,7 @@ export class AgyStreamSession {
     this.env = env;
     this.initTimeoutMs = initTimeoutMs;
     this._onConversationId = typeof onConversationId === "function" ? onConversationId : null;
+    this._spawnFn = typeof spawnFn === "function" ? spawnFn : spawn;
 
     this.child = null;
     this.alive = false;
@@ -1713,6 +1723,7 @@ export class AgyStreamSession {
       remainder: "",
       decoder: new StringDecoder("utf8"),
       entries: new Map(),
+      responseEntries: new Map(),
     };
     this._transcriptUsageReader = {
       conversationId: "",
@@ -1772,7 +1783,7 @@ export class AgyStreamSession {
 
     const effectiveCwd = this.cwd || process.cwd();
     try {
-      this.child = spawn(this.agyBin, fullArgs, {
+      this.child = this._spawnFn(this.agyBin, fullArgs, {
         cwd: effectiveCwd,
         env: { ...process.env, ...(this.env || {}) },
         stdio: ["pipe", "pipe", "pipe"],
@@ -1840,6 +1851,7 @@ export class AgyStreamSession {
           let builtToolEntry = null;
           let toolName = "";
           if (stepType === "tool") {
+            pending.sawToolSinceLastText = true;
             toolName = String(step.tool_name || step.tool_info?.name || "tool");
             const toolParams = step.tool_info?.parameters || {};
             const toolOutput = step.tool_info?.output || "";
@@ -1866,6 +1878,38 @@ export class AgyStreamSession {
             });
             this._upsertWorkLogEntry(pending, builtToolEntry);
           } else if (stepType === "agent_response" || stepType === "thinking") {
+            const extractedDelta = extractAgyStepTextDelta(step);
+            if (extractedDelta.textDelta) {
+              if (pending.sawToolSinceLastText) {
+                pending.deltaAcc.markBlockBoundary("\n\n");
+                pending.sawToolSinceLastText = false;
+              }
+              pending.deltaAcc.appendTextDelta(extractedDelta.textDelta);
+            } else if (extractedDelta.snapshotText) {
+              if (pending.sawToolSinceLastText) {
+                pending.deltaAcc.markBlockBoundary("\n\n");
+                pending.sawToolSinceLastText = false;
+              }
+              pending.deltaAcc.setSnapshotText(extractedDelta.snapshotText, { blockId: `step_${stepIdx}` });
+            } else if (stepType === "agent_response" && this.conversationId) {
+              this._mergeTranscriptResponse(pending, stepIdx);
+            }
+
+            if (extractedDelta.thinkingDelta) {
+              const hasExplicitThinkingDelta = Boolean(
+                step.thinking_delta ||
+                  step.thinkingDelta ||
+                  step.thought_delta ||
+                  step.thoughtDelta ||
+                  (step.delta && typeof step.delta === "object" && (step.delta.thinking || step.delta.thought)),
+              );
+              if (hasExplicitThinkingDelta) {
+                pending.deltaAcc.appendThinkingDelta(extractedDelta.thinkingDelta);
+              } else {
+                pending.deltaAcc.setSnapshotThinking(extractedDelta.thinkingDelta);
+              }
+            }
+
             const directThink = String(step.thinking_delta || step.thinking || step.thought || "");
             if (directThink) {
               let existing = null;
@@ -1912,19 +1956,25 @@ export class AgyStreamSession {
             const hasPlanSteps = Array.isArray(pending.planSteps) && pending.planSteps.length > 0;
             const liveUsage = this._computePendingUsage(pending, null);
             const hasUsage = hasEffectiveUsageTokens(liveUsage);
-            if (summary || pending.workLog.length > 0 || hasPlanSteps || hasUsage) {
+            const hasStreamDelta = pending.deltaAcc.hasPendingDelta();
+            if (summary || pending.workLog.length > 0 || hasPlanSteps || hasUsage || hasStreamDelta) {
+              const isFinalText = Boolean(
+                stepType === "agent_response" && stepState === "DONE" && pending.deltaAcc.accumulatedText,
+              );
+              const payload = pending.deltaAcc.nextProgressPayload({
+                summary,
+                stepType,
+                state: stepState,
+                toolName: toolName || step.tool_name || step.tool_info?.name || "",
+                stepIndex: stepIdx,
+                conversationId: this.conversationId || "",
+                workLog: pending.workLog.map((w) => ({ ...w })),
+                planSteps: hasPlanSteps ? pending.planSteps.map((s) => ({ ...s })) : null,
+                usage: hasUsage ? liveUsage : null,
+                isFinalText,
+              });
               try {
-                pending.onProgress({
-                  summary,
-                  stepType,
-                  state: stepState,
-                  toolName: toolName || step.tool_name || step.tool_info?.name || "",
-                  stepIndex: stepIdx,
-                  conversationId: this.conversationId || "",
-                  workLog: pending.workLog.map((w) => ({ ...w })),
-                  planSteps: hasPlanSteps ? pending.planSteps.map((s) => ({ ...s })) : null,
-                  usage: hasUsage ? liveUsage : null,
-                });
+                pending.onProgress(payload);
               } catch {
                 // Ignore progress listener error
               }
@@ -1981,6 +2031,7 @@ export class AgyStreamSession {
                 brainDirs: this.brainDirs,
               });
             }
+            pending.deltaAcc.markFinal(String(result.response ?? result.text ?? recoveredResponse ?? ""));
             pending.resolve({
               ...result,
               ...(recoveredResponse ? { response: recoveredResponse, recoveredFromTranscript: true } : {}),
@@ -2130,6 +2181,8 @@ export class AgyStreamSession {
         workLog: [],
         planSteps: null,
         askUserQuestions: [],
+        deltaAcc: new StreamDeltaAccumulator(),
+        sawToolSinceLastText: false,
         stepUsageMap: new Map(),
         fallbackContextStep: null,
         startedAt: Date.now(),
@@ -2430,6 +2483,43 @@ export class AgyStreamSession {
     return usage;
   }
 
+  _mergeTranscriptResponse(pending, stepIdx) {
+    if (!this.conversationId || !pending?.deltaAcc) return;
+    const minIdx = pending.minStepIndex ?? 0;
+    const preMax = Number.isFinite(pending.preTurnMaxStepIndex) ? pending.preTurnMaxStepIndex : -1;
+    try {
+      readTranscriptThinkingByStep(this.conversationId, {
+        minStepIndex: minIdx,
+        brainDirs: this.brainDirs,
+        readerState: this._transcriptReader,
+      });
+    } catch {
+      return;
+    }
+    const respMap = this._transcriptReader.responseEntries;
+    if (!(respMap instanceof Map) || respMap.size === 0) return;
+
+    let bestRec = null;
+    if (Number.isFinite(stepIdx) && stepIdx >= minIdx && stepIdx > preMax && respMap.has(stepIdx)) {
+      bestRec = respMap.get(stepIdx);
+    } else {
+      let maxIdx = -Infinity;
+      for (const [idx, rec] of respMap) {
+        if (idx >= minIdx && idx > preMax && idx >= maxIdx) {
+          maxIdx = idx;
+          bestRec = rec;
+        }
+      }
+    }
+    if (bestRec?.content) {
+      if (pending.sawToolSinceLastText) {
+        pending.deltaAcc.markBlockBoundary("\n\n");
+        pending.sawToolSinceLastText = false;
+      }
+      pending.deltaAcc.setSnapshotText(bestRec.content, { blockId: `step_${bestRec.stepIndex}` });
+    }
+  }
+
   _mergeTranscriptThinking(pending, stepIdx, stepObj) {
     if (!this.conversationId) return;
     const minIdx = pending.minStepIndex ?? 0;
@@ -2529,6 +2619,7 @@ export class AgySessionPool {
 
     this.warmSessions = new Map(); // conversationId -> { session, lastUsedAt }
     this.standby = null;
+    this._profileStandbys = new Map(); // profileKey -> { session, permissionMode, createdAt }
     this._standbyRetryTimer = null;
     this._standbyCrashCount = 0;
     this.routerSession = null;
@@ -2549,7 +2640,60 @@ export class AgySessionPool {
     this._sweepTimer.unref?.();
   }
 
-  prewarmStandby() {
+  _buildStandbyProfileKey({ permissionMode = "", model = "", effort = "", cwd = "" } = {}) {
+    return JSON.stringify({
+      pm: String(permissionMode || this.permissionMode || "").trim().toLowerCase(),
+      m: String(model || "").trim(),
+      e: String(effort || "").trim().toLowerCase(),
+      c: String(cwd || this.cwd || "").trim(),
+    });
+  }
+
+  hintStandbyProfile({ permissionMode = "", model = "", effort = "", cwd = "", extraArgs = [] } = {}) {
+    if (this._closed || !this.enableStandby) return null;
+    const effectivePermMode = String(permissionMode || this.permissionMode || "").trim();
+    const effectiveCwd = String(cwd || this.cwd || process.cwd()).trim() || this.cwd;
+    const key = this._buildStandbyProfileKey({
+      permissionMode: effectivePermMode,
+      model,
+      effort,
+      cwd: effectiveCwd,
+    });
+    const existing = this._profileStandbys.get(key);
+    if (existing && existing.session?.alive && !existing.session.hasPendingTurn) {
+      return existing.session;
+    }
+    const args = [...this.mainBaseArgs];
+    if (model) args.push("--model", String(model).trim());
+    if (effort) args.push("--effort", String(effort).trim());
+    if (Array.isArray(extraArgs) && extraArgs.length > 0) {
+      args.push(...extraArgs.map((a) => String(a)));
+    }
+    const sb = new AgyStreamSession({
+      agyBin: this.agyBin,
+      args,
+      cwd: effectiveCwd,
+      ...(effectivePermMode ? { permissionMode: effectivePermMode } : {}),
+      ...(model ? { model: String(model).trim() } : {}),
+    });
+    this._profileStandbys.set(key, { session: sb, permissionMode: effectivePermMode, createdAt: Date.now() });
+    sb._exitPromise.then(() => {
+      const cur = this._profileStandbys.get(key);
+      if (cur && cur.session === sb) {
+        this._profileStandbys.delete(key);
+        if (!sb.used && sb.conversationId && this.cleanupConversation) {
+          this.cleanupConversation(sb.conversationId);
+        }
+      }
+    });
+    return sb;
+  }
+
+  prewarmStandby(profileHint = null) {
+    if (profileHint && typeof profileHint === "object") {
+      this.hintStandbyProfile(profileHint);
+      return;
+    }
     if (this._closed || !this.enableStandby) return;
     if (this.standby && this.standby.alive) return;
     if (this._standbyRetryTimer) {
@@ -2633,6 +2777,16 @@ export class AgySessionPool {
       }
     }
     if (this.warmIdleTtlMs > 0) {
+      for (const [pKey, entry] of this._profileStandbys) {
+        if (entry.session?.hasPendingTurn) continue;
+        if (!entry.session?.alive || now - entry.createdAt > this.warmIdleTtlMs) {
+          this._profileStandbys.delete(pKey);
+          entry.session?.close();
+          if (!entry.session?.used && entry.session?.conversationId && this.cleanupConversation) {
+            this.cleanupConversation(entry.session.conversationId);
+          }
+        }
+      }
       for (const [cid, entry] of this.warmSessions) {
         if (entry.session.hasPendingTurn) continue;
         if (!entry.session.alive || now - entry.lastUsedAt > this.warmIdleTtlMs) {
@@ -2685,6 +2839,8 @@ export class AgySessionPool {
         });
       }
     } else {
+      const standbyKey = this._buildStandbyProfileKey({ permissionMode: effectivePermMode, cwd: this.cwd });
+      const profileEntry = this._profileStandbys.get(standbyKey);
       if (
         this.standby &&
         this.standby.alive &&
@@ -2695,6 +2851,11 @@ export class AgySessionPool {
         warmHit = session.ready;
         this.standby = null;
         this.prewarmStandby();
+      } else if (profileEntry?.session?.alive && !profileEntry.session.hasPendingTurn) {
+        session = profileEntry.session;
+        warmHit = session.ready;
+        this._profileStandbys.delete(standbyKey);
+        this.hintStandbyProfile({ permissionMode: effectivePermMode, cwd: this.cwd });
       } else {
         session = new AgyStreamSession({
           agyBin: this.agyBin,
@@ -2891,6 +3052,7 @@ export class AgySessionPool {
       standbyAlive: Boolean(this.standby?.alive),
       standbyReady: Boolean(this.standby?.ready),
       standbyConversationId: this.standby?.conversationId || "",
+      profileStandbyCount: this._profileStandbys.size,
       warmCount: warmConversations.length,
       maxWarmSessions: this.maxWarmSessions,
       warmConversations,
@@ -2932,6 +3094,16 @@ export class AgySessionPool {
         this.cleanupConversation(sb.conversationId);
       }
     }
+
+    for (const [, entry] of this._profileStandbys) {
+      const sb = entry?.session;
+      if (!sb) continue;
+      sb.close();
+      if (!sb.used && sb.conversationId && this.cleanupConversation) {
+        this.cleanupConversation(sb.conversationId);
+      }
+    }
+    this._profileStandbys.clear();
 
     if (this.routerSession) {
       const rs = this.routerSession;
