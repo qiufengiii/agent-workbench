@@ -950,6 +950,7 @@
         filesLoadingDirs: new Set(),
         fileCache: new Map(), // path -> { loading, data, error, mdMode, htmlMode, selAnchor, selStart, selEnd }
         resourcesFilter: "all",
+        resourcesProcessOpen: false,
         resourcesLoaded: false,
         resourcesLoading: false,
         resourcesList: null, // override/fetched list; falls back to chat.resources
@@ -1111,13 +1112,160 @@
     return Boolean(buildIframeSrcForUrl(displayedUrl, servers)?.proxied);
   }
 
+  const CLIENT_NOISY_LOCAL_PORTS = new Set([18765, 18766, 5432, 3306, 6379, 27017, 9222, 9229, 2379, 9090, 9092, 11434, 7890, 7891, 1080, 1087, 8118, 8888]);
+  const CLIENT_NOISY_URL_PATH_RE =
+    /^\/(?:api|v\d+|graphql|trpc|rpc|health|healthz|ready|readyz|live|livez|ping|status|metrics|debug|pprof|webhook|webhooks|ws|wss|sse|events|stream|socket\.io|actuator|swagger|openapi|internal|admin\/api|__[^/]+|_next|@vite|@fs|@id|@react-refresh|node_modules)(?:\/|$)/i;
+  const CLIENT_NOISY_URL_ASSET_RE =
+    /\.(?:json|jsonl|xml|txt|log|csv|js|mjs|cjs|ts|tsx|jsx|css|scss|map|ico|svg|png|jpe?g|gif|webp|woff2?|ttf|eot|wasm|gz|br|zip|tar)$/i;
+  const CLIENT_NOISY_DOC_NAMES = new Set([
+    "agents.md",
+    "agents.local.md",
+    "claude.md",
+    "claude.local.md",
+    "gemini.md",
+    "codex.md",
+    "copilot.md",
+    "skill.md",
+    "readme.md",
+    "readme.mdx",
+    "readme.zh.md",
+    "readme_cn.md",
+    "changelog.md",
+    "contributing.md",
+    "license.md",
+    "task.md",
+    "tasks.md",
+    "todo.md",
+    "checklist.md",
+    "notes.md",
+    "scratch.md",
+    "draft.md",
+    "tmp.md",
+    "temp.md",
+    "debug.md",
+    "memory.md",
+  ]);
+  const CLIENT_NOISY_PATH_SEG_RE = /(?:^|\/)(?:scratch|\.dev-runtime|node_modules|\.git|\.system_generated|\.cache)(?:\/|$)/i;
+  const CLIENT_PREVIEW_DOMAIN_RE = /^https?:\/\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9-]+)*\.localhost(?::\d{2,5})?(?:\/|$)/i;
+  const CLIENT_NON_TEST_CMD_RE =
+    /^(?:(?:[A-Za-z_]\w*=\S+\s+)*)(?:curl|wget|http|grep|egrep|fgrep|rg|git|ls|ll|cat|head|tail|echo|printf|find|fd|lsof|ps|kill|pkill|jq|sed|awk|wc|stat|pwd|which|open|env|printenv)\b/i;
+
+  function isPreviewDomainUrlClient(url) {
+    return CLIENT_PREVIEW_DOMAIN_RE.test(String(url || "").trim());
+  }
+
+  function isNoisyAutoResourceClient(r) {
+    if (!r || typeof r !== "object") return true;
+    if (r.pinned || r.manual) return false;
+    const source = String(r.source || "auto").trim();
+    if (source !== "auto") return false;
+
+    if (r.kind === "browser") {
+      const rawUrl = String(r.url || "").trim();
+      if (!rawUrl) return true;
+      try {
+        const u = new URL(rawUrl);
+        const host = u.hostname.toLowerCase();
+        const port = Number(u.port || 0);
+        const isLoopback = host === "localhost" || host === "127.0.0.1" || host === "0.0.0.0" || host === "::1" || host === "[::1]";
+        const isPreview = host.endsWith(".localhost") && host !== "localhost";
+        if (isLoopback || isPreview) {
+          if (CLIENT_NOISY_URL_PATH_RE.test(u.pathname || "/") || CLIENT_NOISY_URL_ASSET_RE.test(u.pathname || "/")) return true;
+        }
+        if (isLoopback && ((port && CLIENT_NOISY_LOCAL_PORTS.has(port)) || port >= 49152)) return true;
+      } catch {
+        return true;
+      }
+      return false;
+    }
+
+    if (r.kind === "doc" || r.kind === "evidence") {
+      const p = String(r.path || "").replace(/\\/g, "/");
+      if (p) {
+        if (CLIENT_NOISY_PATH_SEG_RE.test(p)) return true;
+        const base = (p.split("/").pop() || "").toLowerCase();
+        if (/\.resolved(?:\.\d+)?$/i.test(base) || /\.metadata\.json$/i.test(base)) return true;
+        if (/\.(?:log|txt|json|jsonl|tmp|temp|bak|swp)$/i.test(base)) return true;
+        if (r.kind === "doc" && CLIENT_NOISY_DOC_NAMES.has(base)) return true;
+      }
+      return false;
+    }
+
+    if (r.kind === "test") {
+      const cmd = String(r.command || r.title || "").trim();
+      if (!cmd) return true;
+      const cleaned = cmd.replace(/^cd\s+(?:"[^"]+"|'[^']+'|\S+)\s*&&\s*/i, "").trim();
+      if (CLIENT_NON_TEST_CMD_RE.test(cleaned)) return true;
+      if (/^node\s+(?:[^\n]*\s)?(?:-e|--eval|-p|--print|-c|--check)\b/i.test(cleaned)) return true;
+      return false;
+    }
+
+    return false;
+  }
+
+  function getResourceTier(r, runningServerIdSet = null) {
+    if (!r || typeof r !== "object") return "secondary";
+    if (r.pinned || r.manual) return "primary";
+    const source = String(r.source || "auto").trim();
+    if (source === "manual" || source === "agent") return "primary";
+    if (source === "preview_server") {
+      const isUp =
+        r.status === "running" ||
+        r.status === "starting" ||
+        Boolean(runningServerIdSet && r.previewServerId && runningServerIdSet.has(r.previewServerId));
+      return isUp ? "primary" : "secondary";
+    }
+    if (r.tier === "primary" || r.tier === "secondary") return r.tier;
+    if (r.subtype === "mr") return "primary";
+    if (r.kind === "evidence" || r.kind === "doc") return "primary";
+    if (r.kind === "browser" && (r.subtype === "preview_url" || isPreviewDomainUrlClient(r.url))) return "primary";
+    return "secondary";
+  }
+
+  function isOverviewWorthyResource(r, runningServerIdSet = null) {
+    if (!r || r.hidden || isNoisyAutoResourceClient(r)) return false;
+    if (r.pinned || r.manual) return true;
+    const source = String(r.source || "auto").trim();
+    if (source === "manual" || source === "agent") return true;
+    if (source === "preview_server") {
+      return (
+        r.status === "running" ||
+        r.status === "starting" ||
+        Boolean(runningServerIdSet && r.previewServerId && runningServerIdSet.has(r.previewServerId))
+      );
+    }
+    if (r.subtype === "mr") return true;
+    if (r.kind === "evidence") return true;
+    if (r.kind === "doc") return true;
+    if (r.kind === "browser" && (r.subtype === "preview_url" || isPreviewDomainUrlClient(r.url))) return true;
+    return false;
+  }
+
   function getChatResources(chat, cs) {
     const raw = Array.isArray(cs?.resourcesList)
       ? cs.resourcesList
       : Array.isArray(chat?.resources)
         ? chat.resources
         : [];
-    return raw.filter((r) => r && !r.hidden);
+    return raw.filter((r) => r && !r.hidden && !isNoisyAutoResourceClient(r));
+  }
+
+  function getPrimaryChatResources(chat, cs = null) {
+    if (!chat || typeof chat !== "object") return [];
+    const state = cs || (chat.id ? wb.chatStates.get(chat.id) : null);
+    const all = getChatResources(chat, state);
+    const servers = getChatPreviewServers(chat, state);
+    const runningServerIdSet = new Set(
+      servers.filter((s) => s.status === "running" || s.status === "starting").map((s) => s.id),
+    );
+    return all.filter((r) => isOverviewWorthyResource(r, runningServerIdSet));
+  }
+
+  function getPrimaryResourceCount(chat) {
+    if (!chat) return 0;
+    const targetChat = typeof chat === "string" ? getChatById(chat) : chat;
+    if (!targetChat || typeof targetChat !== "object") return 0;
+    return getPrimaryChatResources(targetChat).length;
   }
 
   function getChatPreviewServers(chat, cs) {
@@ -3067,9 +3215,10 @@
 
     const cs = getOrCreateChatState(chat.id);
     const resources = getChatResources(chat, cs);
-    const { sorted: sortedRes, picked: recentRes } = pickCompactRecentResources(resources, 3);
     const servers = getChatPreviewServers(chat, cs);
     const runningServers = servers.filter((s) => s.status === "running" || s.status === "starting");
+    const overviewResources = getPrimaryChatResources(chat, cs);
+    const { sorted: sortedRes, picked: recentRes } = pickCompactRecentResources(overviewResources, 3);
     const activePreviewDomain = runningServers[0]?.domain || getChatPreviewDomain(chat, cs);
     const members = chat.members || [];
     const progress = computeChatProgressStats(chat);
@@ -3085,17 +3234,36 @@
       return `${p?.percent ?? ""}:${p?.currentStepIndex || 0}:${p?.status || ""}:${p?.remainingSummary || ""}:${v?.status || ""}:${v?.attempts || 0}`;
     };
 
+    const busyIdSet = new Set(progress.busyMembers.map((m) => m.id));
+    const verifyRank = { failed: 0, retrying: 1, checking: 2 };
+    const verifiedMembers = members
+      .map((m) => ({ m, ver: getVer(m), prog: getProg(m) }))
+      .filter(({ m, ver }) => !busyIdSet.has(m.id) && ver && (ver.status === "failed" || ver.status === "retrying" || ver.status === "checking"))
+      .sort(
+        (a, b) =>
+          (verifyRank[a.ver.status] ?? 9) - (verifyRank[b.ver.status] ?? 9) ||
+          (b.ver.checkedAt || 0) - (a.ver.checkedAt || 0),
+      )
+      .slice(0, 2);
+
+    const hasActiveBatch = Boolean(
+      batch &&
+        batch.total > 0 &&
+        (batch.status === "running" || batch.running > 0 || batch.status === "partial_failed" || batch.failed > 0),
+    );
+    const hasActiveProgress = progress.busyMembers.length > 0 || hasActiveBatch || verifiedMembers.length > 0;
+
     const sig = [
       chat.id,
       members.length,
       progress.busyCount,
       progress.queuedCount,
-      progress.toolCalls,
-      progress.statusText,
+      hasActiveProgress ? 1 : 0,
+      hasActiveProgress ? progress.statusText : "",
       members
         .map((m) => `${m.id}:${m.label}:${m.specialty || ""}:${m.currentTask || ""}:${m.runtime?.busy ? 1 : 0}:${m.runtime?.lastActivity || ""}:${m.runtime?.pendingCount || 0}:${m.runtime?.startedAt || 0}:${getProgSig(m)}`)
         .join(","),
-      batch ? `${batch.id}:${batch.status}:${batch.done}/${batch.total}:${batch.failed}:${batch.aborted}:${batch.title}` : "",
+      hasActiveBatch && batch ? `${batch.id}:${batch.status}:${batch.done}/${batch.total}:${batch.failed}:${batch.aborted}:${batch.title}` : "",
       chat.teamStats ? `${chat.teamStats.devCount}:${chat.teamStats.qaCount}:${chat.teamStats.dynamicCount}` : "",
       diffSum ? `${diffSum.files}:${diffSum.added}:${diffSum.removed}` : "",
       runningServers.length,
@@ -3107,10 +3275,6 @@
 
     if (!force && wb.overviewSig === sig && hostEl.firstElementChild) {
       // Only update elapsed clocks in place
-      const elEl = hostEl.querySelector("[data-ov-elapsed]");
-      if (elEl && progress.earliestStart) {
-        elEl.textContent = `耗时 ${fmtCompactElapsed(Date.now() - progress.earliestStart)}`;
-      }
       hostEl.querySelectorAll("[data-ov-worker-elapsed]").forEach((wEl) => {
         const ws = Number(wEl.getAttribute("data-ov-start") || 0);
         if (ws > 0) wEl.textContent = fmtCompactElapsed(Date.now() - ws);
@@ -3129,8 +3293,7 @@
 
     const resSectionHtml = recentRes.length
       ? `
-        <div class="wb-ov-divider"></div>
-        <div class="wb-ov-section">
+        <div class="wb-ov-section" data-ov-res-section>
           <div class="wb-ov-sec-head">
             <span>对话资源</span>
             ${sortedRes.length > recentRes.length ? `<button type="button" class="wb-ov-link-btn" data-ov-open="resources">全部 ${sortedRes.length}</button>` : `<button type="button" class="wb-ov-link-btn" data-ov-open="resources">管理</button>`}
@@ -3148,18 +3311,6 @@
             .join("")}
         </div>`
       : "";
-
-    const busyIdSet = new Set(progress.busyMembers.map((m) => m.id));
-    const verifyRank = { failed: 0, retrying: 1, checking: 2 };
-    const verifiedMembers = members
-      .map((m) => ({ m, ver: getVer(m), prog: getProg(m) }))
-      .filter(({ m, ver }) => !busyIdSet.has(m.id) && ver && (ver.status === "failed" || ver.status === "retrying" || ver.status === "checking"))
-      .sort(
-        (a, b) =>
-          (verifyRank[a.ver.status] ?? 9) - (verifyRank[b.ver.status] ?? 9) ||
-          (b.ver.checkedAt || 0) - (a.ver.checkedAt || 0),
-      )
-      .slice(0, 2);
 
     const renderOvVerifyPill = (ver) => {
       if (!ver || ver.status === "idle") return "";
@@ -3188,9 +3339,71 @@
          </div>`
       : "";
 
-    const hasWorkerElapsed = progress.busyMembers.some((m) => Number(m.runtime?.startedAt || 0) > 0);
-    const showFooterElapsed = !hasWorkerElapsed && (progress.earliestStart > 0 || progress.totalElapsedMs > 0);
     const idleStatusTone = batch?.status === "partial_failed" ? "is-error" : "";
+    const progressSectionHtml = hasActiveProgress
+      ? `
+        <div class="wb-ov-progress" data-ov-progress>
+          <div class="wb-ov-progress-head">
+            <span>任务进度</span>
+            ${
+              hasActiveBatch && batch && batch.total > 0
+                ? `<span class="wb-ov-batch-pill is-${esc(batch.status)}" style="margin-left:auto;" title="${esc(batch.title || "当前并行分工批次")}">${batch.done}/${batch.total}</span>`
+                : progress.busyCount > 1
+                  ? `<span class="wb-ov-parallel-pill" style="margin-left:auto;">${progress.busyCount} 并行</span>`
+                  : ""
+            }
+          </div>
+          ${
+            progress.busyMembers.length > 0
+              ? `<div class="wb-ov-workers">
+                   ${progress.busyMembers
+                     .map((m) => {
+                       const rt = m.runtime || {};
+                       const prog = getProg(m);
+                       const ver = getVer(m);
+                       const pct = prog && typeof prog.percent === "number" ? prog.percent : null;
+                       const tone = B?.getProgressToneClass ? B.getProgressToneClass(prog, ver, m) : "is-running";
+                       const startedAt = rt.startedAt || 0;
+                       const elapsedStr = startedAt ? fmtCompactElapsed(Date.now() - startedAt) : "";
+                       const qCount = rt.pendingCount || 0;
+                       const stepSub = B?.formatCompactRemainingHint ? B.formatCompactRemainingHint(prog) : "";
+                       const activity = stepSub || prog?.currentDetail || rt.lastActivity || m.currentTask || "思考与执行中...";
+                       const verTip = ver && ver.status !== "idle" && B?.formatVerificationTooltip ? `\n${B.formatVerificationTooltip(ver)}` : "";
+                       const fullTip = [
+                         `点击定位 ${m.label}`,
+                         pct !== null ? `进度 ${pct}%` : "",
+                         prog?.remainingSummary || activity,
+                       ]
+                         .filter(Boolean)
+                         .join(" · ") + verTip;
+                       const showVerFlag = Boolean(ver && (ver.status === "retrying" || ver.status === "failed"));
+                       return `
+                       <button type="button" class="wb-ov-worker-row" data-ov-jump-worker="${esc(m.id)}" title="${esc(fullTip)}">
+                         <span class="wb-ov-worker-name">${esc(m.label)}</span>
+                         ${showVerFlag ? `<span class="wb-ov-worker-flag is-${esc(ver.status)}" aria-label="${ver.status === "failed" ? "需介入" : "重试中"}"></span>` : ""}
+                         ${qCount > 0 ? `<span class="wb-ov-worker-q">排${qCount}</span>` : ""}
+                         <span class="wb-ov-worker-trail">
+                           ${pct !== null ? `<span class="wb-ov-worker-pct ${ver?.status === "retrying" ? "is-retrying" : tone === "is-error" ? "is-error" : ""}">${pct}%</span>` : ""}
+                           ${elapsedStr ? `<span class="wb-ov-worker-time" data-ov-worker-elapsed data-ov-start="${startedAt}">${elapsedStr}</span>` : ""}
+                         </span>
+                         ${
+                           pct !== null
+                             ? `<span class="wb-ov-worker-bar" aria-hidden="true"><span class="wb-ov-worker-bar-fill ${tone}" style="width:${pct}%"></span></span>`
+                             : ""
+                         }
+                       </button>`;
+                     })
+                     .join("")}
+                 </div>`
+              : hasActiveBatch
+                ? `<div class="wb-ov-status-line">
+                     <span class="wb-ov-status-text ${idleStatusTone}" title="${esc(progress.statusText)}">${esc(progress.statusText)}</span>
+                   </div>`
+                : ""
+          }
+          ${verifyRowsHtml}
+        </div>`
+      : "";
 
     hostEl.innerHTML = `
       <div class="wb-overview-card" data-wb-overview-card>
@@ -3205,6 +3418,7 @@
             </button>
             <div class="wb-ov-menu ${wb.overviewMenuOpen ? "" : "hidden"}" data-ov-menu>
               <button type="button" class="wb-ov-menu-item" data-ov-act="expand">${WB_SVG.panel}<span>展开工作台</span></button>
+              <button type="button" class="wb-ov-menu-item" data-ov-open="resources">${WB_SVG.resources}<span>资源中心</span></button>
               <button type="button" class="wb-ov-menu-item" data-ov-act="add-resource">${WB_SVG.plus}<span>手动添加资源</span></button>
               <button type="button" class="wb-ov-menu-item" data-ov-act="start-server">${WB_SVG.server}<span>启动本地服务</span></button>
               <button type="button" class="wb-ov-menu-item" data-ov-act="collapse">${WB_SVG.close}<span>收起</span></button>
@@ -3264,81 +3478,7 @@
         </nav>
 
         ${resSectionHtml}
-
-        <div class="wb-ov-divider"></div>
-        <div class="wb-ov-progress">
-          <div class="wb-ov-progress-head">
-            <span>任务进度</span>
-            ${
-              batch && batch.total > 0
-                ? `<span class="wb-ov-batch-pill is-${esc(batch.status)}" style="margin-left:auto;" title="${esc(batch.title || "当前并行分工批次")}">${batch.done}/${batch.total}</span>`
-                : progress.busyCount > 1
-                  ? `<span class="wb-ov-parallel-pill" style="margin-left:auto;">${progress.busyCount} 并行</span>`
-                  : ""
-            }
-          </div>
-          ${
-            progress.busyMembers.length > 0
-              ? `<div class="wb-ov-workers">
-                   ${progress.busyMembers
-                     .map((m) => {
-                       const rt = m.runtime || {};
-                       const prog = getProg(m);
-                       const ver = getVer(m);
-                       const pct = prog && typeof prog.percent === "number" ? prog.percent : null;
-                       const tone = B?.getProgressToneClass ? B.getProgressToneClass(prog, ver, m) : "is-running";
-                       const startedAt = rt.startedAt || 0;
-                       const elapsedStr = startedAt ? fmtCompactElapsed(Date.now() - startedAt) : "";
-                       const qCount = rt.pendingCount || 0;
-                       const stepSub = B?.formatCompactRemainingHint ? B.formatCompactRemainingHint(prog) : "";
-                       const activity = stepSub || prog?.currentDetail || rt.lastActivity || m.currentTask || "思考与执行中...";
-                       const verTip = ver && ver.status !== "idle" && B?.formatVerificationTooltip ? `\n${B.formatVerificationTooltip(ver)}` : "";
-                       const fullTip = [
-                         `点击定位 ${m.label}`,
-                         pct !== null ? `进度 ${pct}%` : "",
-                         prog?.remainingSummary || activity,
-                       ]
-                         .filter(Boolean)
-                         .join(" · ") + verTip;
-                       const showVerFlag = Boolean(ver && (ver.status === "retrying" || ver.status === "failed"));
-                       return `
-                       <button type="button" class="wb-ov-worker-row" data-ov-jump-worker="${esc(m.id)}" title="${esc(fullTip)}">
-                         <span class="wb-ov-worker-name">${esc(m.label)}</span>
-                         ${showVerFlag ? `<span class="wb-ov-worker-flag is-${esc(ver.status)}" aria-label="${ver.status === "failed" ? "需介入" : "重试中"}"></span>` : ""}
-                         ${qCount > 0 ? `<span class="wb-ov-worker-q">排${qCount}</span>` : ""}
-                         <span class="wb-ov-worker-trail">
-                           ${pct !== null ? `<span class="wb-ov-worker-pct ${ver?.status === "retrying" ? "is-retrying" : tone === "is-error" ? "is-error" : ""}">${pct}%</span>` : ""}
-                           ${elapsedStr ? `<span class="wb-ov-worker-time" data-ov-worker-elapsed data-ov-start="${startedAt}">${elapsedStr}</span>` : ""}
-                         </span>
-                         ${
-                           pct !== null
-                             ? `<span class="wb-ov-worker-bar" aria-hidden="true"><span class="wb-ov-worker-bar-fill ${tone}" style="width:${pct}%"></span></span>`
-                             : ""
-                         }
-                       </button>`;
-                     })
-                     .join("")}
-                 </div>`
-              : `<div class="wb-ov-status-line">
-                   <span class="wb-ov-status-text ${idleStatusTone}" title="${esc(progress.statusText)}">${esc(progress.statusText)}</span>
-                 </div>`
-          }
-          ${verifyRowsHtml}
-          <div class="wb-ov-progress-foot">
-            <button type="button" class="wb-ov-foot-btn" data-ov-open="resources">
-              <span class="wb-ov-foot-label">工具调用</span>
-              <span class="wb-ov-foot-trail">
-                <span class="wb-ov-foot-count">${progress.toolCalls}</span>
-                ${
-                  showFooterElapsed
-                    ? `<span class="wb-ov-foot-sep" aria-hidden="true">·</span><span class="wb-ov-foot-elapsed" data-ov-elapsed data-ov-start="${progress.earliestStart || 0}">耗时 ${fmtCompactElapsed(progress.totalElapsedMs)}</span>`
-                    : ""
-                }
-                <span class="wb-ov-item-chev" aria-hidden="true">${WB_SVG.chevRight}</span>
-              </span>
-            </button>
-          </div>
-        </div>
+        ${progressSectionHtml}
       </div>`;
 
     hostEl.querySelector("[data-ov-unpin]")?.addEventListener("click", (ev) => {
@@ -3373,7 +3513,9 @@
     });
 
     hostEl.querySelectorAll("[data-ov-open]").forEach((btn) => {
-      btn.addEventListener("click", () => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        wb.overviewMenuOpen = false;
         const k = btn.getAttribute("data-ov-open");
         const titles = { review: "变更评审", files: "文件", browser: "浏览器", terminal: "终端", members: "群成员", resources: "资源中心" };
         if (k === "browser" && !getDisplayedBrowserUrl(cs.browser) && runningServers[0]?.url) {
@@ -5174,12 +5316,14 @@
           ? `<span>${members.length}</span>`
           : "";
 
+    const primaryResCount = getPrimaryChatResources(chat, cs).length;
+
     return [
       { type: "cmd", kind: "review", icon: WB_SVG.review, title: "变更评审", metaHtml: diffMetaHtml },
       { type: "cmd", kind: "files", icon: WB_SVG.files, title: "文件" },
       { type: "cmd", kind: "browser", icon: WB_SVG.browser, title: "浏览器", metaHtml: browserMetaHtml },
       { type: "cmd", kind: "terminal", icon: WB_SVG.terminal, title: "终端" },
-      { type: "cmd", kind: "resources", icon: WB_SVG.resources, title: "资源中心", metaHtml: resources.length ? `<span>${resources.length}</span>` : "" },
+      { type: "cmd", kind: "resources", icon: WB_SVG.resources, title: "资源中心", metaHtml: primaryResCount ? `<span>${primaryResCount}</span>` : "" },
       { type: "cmd", kind: "members", icon: WB_SVG.members, title: "群成员", metaHtml: membersMetaHtml, hasChevron: true },
     ];
   }
@@ -5247,7 +5391,8 @@
              .join("")}`
         : "";
 
-      const { picked: recentRes } = pickCompactRecentResources(resources, 5);
+      const primaryResources = getPrimaryChatResources(chat, cs);
+      const { picked: recentRes } = pickCompactRecentResources(primaryResources, 5);
       const resBlock = recentRes.length
         ? `<div class="wb-launcher-divider"></div>
            <div class="wb-launcher-sec-title">近期资源</div>
@@ -7322,11 +7467,10 @@
             <div>
               <div class="wb-server-row">
                 <div class="wb-server-info">
-                  <div style="display:flex;align-items:center;gap:5px;min-width:0;">
+                  <div style="display:flex;align-items:center;gap:6px;min-width:0;">
                     <span class="wb-ov-status-dot ${s.status === "error" ? "is-error" : s.status === "running" || s.status === "starting" ? "is-active" : ""}"></span>
-                    <strong style="font-size:12px;" class="truncate">${esc(cleanSingleLineText(s.label || s.domain || s.command || "本地服务", 48))}</strong>
-                    <span class="tag">${esc(modeLabel)}</span>
-                    <span class="tag">${esc(statusLabel)}</span>
+                    <strong style="font-size:12px;font-weight:540;" class="truncate">${esc(cleanSingleLineText(s.label || s.domain || s.command || "本地服务", 48))}</strong>
+                    <span class="wb-res-inline-meta">${esc(modeLabel)} · ${esc(statusLabel)}</span>
                   </div>
                   ${
                     displayUrl
@@ -7619,18 +7763,31 @@
 
   function renderResourcesBody(chat, cs, bodyEl) {
     const all = getChatResources(chat, cs);
+    const servers = getChatPreviewServers(chat, cs);
+    const runningServerIdSet = new Set(
+      servers.filter((s) => s.status === "running" || s.status === "starting").map((s) => s.id),
+    );
     const filter = cs.resourcesFilter || "all";
-    const filtered = all
-      .filter((r) => filter === "all" || r.kind === filter)
-      .sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0));
+    const sortByRecency = (list) =>
+      [...list].sort(
+        (a, b) =>
+          (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) ||
+          (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0),
+      );
+    const primaryAll = sortByRecency(getPrimaryChatResources(chat, cs));
+    const primaryIdSet = new Set(primaryAll.map((r) => r.id));
+    const secondaryAll = sortByRecency(all.filter((r) => !primaryIdSet.has(r.id)));
+
+    const primaryFiltered = primaryAll.filter((r) => filter === "all" || r.kind === filter);
+    const secondaryFiltered = secondaryAll.filter((r) => filter === "all" || r.kind === filter);
 
     const cats = [
-      { id: "all", label: `全部 (${all.length})` },
-      { id: "doc", label: "技术文档" },
-      { id: "test", label: "测试结果" },
-      { id: "browser", label: "浏览器与服务" },
-      { id: "evidence", label: "截图录屏佐证" },
-      { id: "artifact", label: "MR与附件" },
+      { id: "all", label: primaryAll.length > 0 ? `全部 (${primaryAll.length})` : "全部", title: "全部高价值资源" },
+      { id: "doc", label: "文档", title: "技术文档" },
+      { id: "test", label: "测试", title: "测试结果" },
+      { id: "browser", label: "页面", title: "浏览器与预览服务" },
+      { id: "evidence", label: "佐证", title: "截图与录屏佐证" },
+      { id: "artifact", label: "MR", title: "MR 与其他附件" },
     ];
 
     const addFormHtml = cs.addResourceOpen
@@ -7651,47 +7808,92 @@
          </div>`
       : "";
 
-    const cardsHtml = filtered.length
-      ? `<div class="wb-res-grid">${filtered
-          .map((r) => {
-            const testMeta =
-              r.kind === "test"
-                ? `<span class="tag ${r.status === "fail" || r.status === "failed" ? "tag-red" : ""}">${
-                    r.status === "pass" || r.status === "passed"
-                      ? "通过"
-                      : r.status === "fail" || r.status === "failed"
-                        ? "失败"
-                        : r.status === "running"
-                          ? "运行中"
-                          : esc(r.status || "测试")
-                  }</span>`
-                : `<span class="tag">${esc(resourceKindLabel(r.kind))}</span>`;
-            const tc = r.testStats || r.counts || null;
-            const countsStr =
-              r.kind === "test" && tc && (tc.total > 0 || tc.passed > 0 || tc.failed > 0)
-                ? `${tc.passed || 0} 通过${tc.failed ? ` · ${tc.failed} 失败` : ""}${tc.skipped ? ` · ${tc.skipped} 跳过` : ""}`
-                : "";
-            const cardTitle = formatCleanResourceTitle(r, { maxLen: 80, fallback: "未命名资源" });
-            const cardSub = cleanSingleLineText(countsStr || r.summary || r.path || r.url || "", 120);
-            return `
-            <div class="wb-res-card ${r.pinned ? "is-pinned" : ""}" data-open-res-card="${esc(r.id)}">
-              <div class="wb-res-card-head">
-                <span class="wb-ov-item-icon">${resourceKindIcon(r)}</span>
-                <span class="wb-res-card-title" title="${esc(cleanSingleLineText(r.title || r.path || r.url || "", 240))}">${esc(cardTitle)}</span>
-                ${testMeta}
-              </div>
-              ${cardSub ? `<div class="wb-res-card-sub" title="${esc(cardSub)}">${esc(cardSub)}</div>` : ""}
-              <div class="wb-res-card-foot">
-                <span>${esc(r.memberLabel || r.author || r.source || "")}${r.updatedAt || r.createdAt ? ` · ${B.fmtShortAgo(r.updatedAt || r.createdAt)}` : ""}</span>
-                <div class="wb-res-card-ops">
-                  <button type="button" class="wb-ov-icon-btn ${r.pinned ? "active" : ""}" data-res-pin="${esc(r.id)}" data-res-pinned="${r.pinned ? "1" : "0"}" title="${r.pinned ? "取消置顶" : "置顶"}">${WB_SVG.pin}</button>
-                  <button type="button" class="wb-ov-icon-btn" data-res-del="${esc(r.id)}" title="移除资源">${WB_SVG.trash}</button>
-                </div>
-              </div>
-            </div>`;
-          })
-          .join("")}</div>`
-      : '<div class="wb-empty">当前分类下暂无资源，Agent 产出文档/测试/截图时会自动收录，也可手动添加。</div>';
+    const renderResourceRowHtml = (r, { isSecondary = false } = {}) => {
+      const isFailedTest = r.kind === "test" && (r.status === "fail" || r.status === "failed");
+      const isRunningTest = r.kind === "test" && r.status === "running";
+      const kindLabel =
+        r.kind === "test"
+          ? r.status === "pass" || r.status === "passed"
+            ? "通过"
+            : isFailedTest
+              ? "失败"
+              : isRunningTest
+                ? "运行中"
+                : r.status || "测试"
+          : r.subtype === "mr"
+            ? "MR"
+            : r.source === "preview_server"
+              ? r.status === "running" || r.status === "starting"
+                ? "预览服务"
+                : "已停止服务"
+              : resourceKindLabel(r.kind);
+      const tc = r.testStats || r.counts || null;
+      const countsStr =
+        r.kind === "test" && tc && (tc.total > 0 || tc.passed > 0 || tc.failed > 0)
+          ? `${tc.passed || 0} 通过${tc.failed ? ` · ${tc.failed} 失败` : ""}${tc.skipped ? ` · ${tc.skipped} 跳过` : ""}`
+          : "";
+      const rowTitle = formatCleanResourceTitle(r, { maxLen: 76, fallback: "未命名资源" });
+      const rawSummary = String(r.summary || "").trim();
+      const skipGenericSummary =
+        /^(?:对话提及|来自命令输出|文档链接|产物文档|产物佐证|附件)\s*\(/.test(rawSummary) ||
+        rawSummary === rowTitle;
+      const conciseSub = cleanSingleLineText(
+        countsStr || (!skipGenericSummary ? rawSummary : "") || (r.kind === "browser" ? r.url : ""),
+        96,
+      );
+      const metaParts = [];
+      if (conciseSub && conciseSub !== rowTitle) metaParts.push(conciseSub);
+      const author = String(r.memberLabel || r.author || "").trim();
+      if (author && !conciseSub.includes(author)) metaParts.push(author);
+      const ts = r.updatedAt || r.createdAt || 0;
+      if (ts) metaParts.push(B.fmtShortAgo(ts));
+      const metaTail = metaParts.join(" · ");
+
+      return `
+        <div class="wb-res-row ${r.pinned ? "is-pinned" : ""} ${isSecondary ? "is-secondary" : ""}" data-open-res-card="${esc(r.id)}" data-res-tier="${isSecondary ? "secondary" : "primary"}">
+          <span class="wb-res-row-icon${isFailedTest ? " is-error" : ""}">${resourceKindIcon(r)}</span>
+          <div class="wb-res-row-main">
+            <div class="wb-res-row-top">
+              <span class="wb-res-row-title" title="${esc(cleanSingleLineText(r.title || r.path || r.url || "", 240))}">${esc(rowTitle)}</span>
+              ${r.pinned ? '<span class="wb-res-pin-dot" title="已置顶" aria-label="已置顶"></span>' : ""}
+            </div>
+            <div class="wb-res-row-meta">
+              <span class="wb-res-meta-kind${isFailedTest ? " is-error" : isRunningTest ? " is-active" : ""}">${esc(kindLabel)}</span>
+              ${metaTail ? `<span class="wb-res-meta-sep" aria-hidden="true">·</span><span class="wb-res-meta-text" title="${esc(metaTail)}">${esc(metaTail)}</span>` : ""}
+            </div>
+          </div>
+          <div class="wb-res-row-ops">
+            <button type="button" class="wb-ov-icon-btn ${r.pinned ? "active" : ""}" data-res-pin="${esc(r.id)}" data-res-pinned="${r.pinned ? "1" : "0"}" title="${r.pinned ? "取消置顶" : "置顶"}">${WB_SVG.pin}</button>
+            <button type="button" class="wb-ov-icon-btn" data-res-del="${esc(r.id)}" title="移除资源">${WB_SVG.trash}</button>
+          </div>
+        </div>`;
+    };
+
+    const primaryListHtml = primaryFiltered.length
+      ? `<div class="wb-res-list" data-wb-res-primary-list>${primaryFiltered.map((r) => renderResourceRowHtml(r)).join("")}</div>`
+      : secondaryFiltered.length
+        ? '<div class="wb-res-quiet-note">暂无交付级资源，自动捕获的过程记录已折叠在下方。</div>'
+        : '<div class="wb-empty">当前分类下暂无资源，Agent 登记文档、预览或佐证后会展示在此，也可手动添加。</div>';
+
+    const processOpen = Boolean(cs.resourcesProcessOpen);
+    const processSectionHtml = secondaryFiltered.length
+      ? `<div class="wb-res-process-section ${processOpen ? "is-open" : ""}" data-wb-res-process-section>
+           <button type="button" class="wb-res-process-toggle" data-wb-res-toggle-process aria-expanded="${processOpen ? "true" : "false"}">
+             <span class="wb-res-process-chev" aria-hidden="true">${WB_SVG.chevRight}</span>
+             <span class="wb-res-process-label">过程记录 (${secondaryFiltered.length})</span>
+             <span class="wb-res-process-hint">自动捕获的命令与临时链接</span>
+           </button>
+           ${
+             processOpen
+               ? `<div class="wb-res-list is-secondary" data-wb-res-secondary-list>${secondaryFiltered.map((r) => renderResourceRowHtml(r, { isSecondary: true })).join("")}</div>`
+               : ""
+           }
+         </div>`
+      : "";
+
+    const showServerBox =
+      filter === "browser" ||
+      (filter === "all" && (cs.startServerOpen || cs.editingDomain || runningServerIdSet.size > 0));
 
     bodyEl.innerHTML = `
       <div class="wb-subbar">
@@ -7707,17 +7909,23 @@
         ${cats
           .map(
             (c) =>
-              `<button type="button" class="wb-filter-pill ${filter === c.id ? "active" : ""}" data-wb-res-cat="${esc(c.id)}">${esc(c.label)}</button>`,
+              `<button type="button" class="wb-filter-pill ${filter === c.id ? "active" : ""}" data-wb-res-cat="${esc(c.id)}" title="${esc(c.title || c.label)}">${esc(c.label)}</button>`,
           )
           .join("")}
       </div>
       <div class="wb-scroll">
         ${addFormHtml}
-        ${filter === "all" || filter === "browser" ? renderPreviewServersBoxHtml(chat, cs) : ""}
-        ${cardsHtml}
+        ${showServerBox ? renderPreviewServersBoxHtml(chat, cs) : ""}
+        ${primaryListHtml}
+        ${processSectionHtml}
       </div>`;
 
     bindPreviewServersBox(chat, cs, bodyEl.querySelector("[data-wb-servers-box]"));
+
+    bodyEl.querySelector("[data-wb-res-toggle-process]")?.addEventListener("click", () => {
+      cs.resourcesProcessOpen = !cs.resourcesProcessOpen;
+      renderWorkbenchShell({ forceBody: true });
+    });
 
     bodyEl.querySelector("[data-wb-toggle-add-res]")?.addEventListener("click", () => {
       cs.addResourceOpen = !cs.addResourceOpen;
@@ -12755,6 +12963,7 @@
     syncNativeBrowserBounds,
     hideNativeBrowserImmediately,
     getNativeBrowserBounds: () => (wb.nativeVisibleBounds ? { ...wb.nativeVisibleBounds } : null),
+    getPrimaryResourceCount,
     _review: {
       formatReviewCommentsForChat,
       formatPlanAnnotationsForChat,
@@ -12831,7 +13040,15 @@
       isProxiedBrowserSrc,
       buildIframeSrcForUrl,
       normalizeNavUrl,
+      isNoisyAutoResourceClient,
+      getResourceTier,
+      isOverviewWorthyResource,
+      getPrimaryChatResources,
+      getPrimaryResourceCount,
+      renderOverviewInto,
+      renderResourcesBody,
     },
     SVG: WB_SVG,
   };
+  window.WorkbenchPane = window.AgentWorkbench;
 })();

@@ -12,8 +12,14 @@ import {
   DEFAULT_PREVIEW_DOMAIN_SUFFIX,
   ResourceManager,
   buildDefaultPreviewDomain,
+  classifyResourceTier,
   detectResourceKindFromPath,
   extractUrlsFromText,
+  formatAutoTestTitle,
+  isNoisyAutoFilePath,
+  isNoisyAutoResource,
+  isNoisyAutoUrl,
+  isTestOrCheckCommand,
   normalizePreviewDomain,
   parseTestOutput,
   resolvePortlessAliasName,
@@ -1664,7 +1670,9 @@ test("ResourceManager searchFilesAsync/index cache invalidation and syncChatReso
   fs.mkdirSync(path.join(ws, "src"), { recursive: true });
   fs.mkdirSync(brainConvDir, { recursive: true });
 
-  const docPath = path.join(ws, "README.md");
+  const readmePath = path.join(ws, "README.md");
+  const docPath = path.join(ws, "DESIGN.md");
+  fs.writeFileSync(readmePath, "# Repo Readme\nHello\n", "utf8");
   fs.writeFileSync(docPath, "# Initial Title\nHello\n", "utf8");
   fs.writeFileSync(path.join(ws, "src", "alpha.js"), "export const a = 1;\n", "utf8");
 
@@ -1739,6 +1747,390 @@ test("ResourceManager searchFilesAsync/index cache invalidation and syncChatReso
     assert.equal(r6.changed, true);
     assert.ok(chat.resources.some((r) => r.url === "http://localhost:3002/b"));
   } finally {
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test("Resource noise filtering: noisy URLs, config/scratch docs, diagnostic commands, readable test titles, tiering, legacy pruning & explicit preservation", async () => {
+  // 1. Direct helper checks — noisy URLs
+  for (const badUrl of [
+    "http://127.0.0.1:18765",
+    "http://127.0.0.1:18765/api/chats",
+    "http://127.0.0.1:18766",
+    "http://localhost:18765/",
+    "http://localhost:18766/api/status",
+    "http://localhost:3000/api/users",
+    "http://127.0.0.1:8080/health",
+    "http://localhost:4000/healthz",
+    "http://localhost:4000/status",
+    "http://localhost:9000/metrics",
+    "http://127.0.0.1:54321/",
+    "https://ui-194c69.localhost/api/health",
+    "http://localhost:5173/assets/app.js",
+  ]) {
+    assert.equal(isNoisyAutoUrl(badUrl), true, `Expected noisy URL to be filtered: ${badUrl}`);
+  }
+  assert.equal(
+    isNoisyAutoUrl("http://localhost:5173/demo", { contextLine: "curl -s http://localhost:5173/demo" }),
+    true,
+    "curl line local URL must be filtered",
+  );
+  assert.equal(
+    isNoisyAutoUrl("http://localhost:5173/demo", { contextLine: "GET http://localhost:5173/demo HTTP/1.1" }),
+    true,
+    "HTTP method debug line must be filtered",
+  );
+  assert.equal(
+    isNoisyAutoUrl("http://localhost:5173/demo", {
+      command: "node --test test/a.test.mjs",
+      contextLine: "Local: http://localhost:5173/demo",
+      fromCommandOutput: true,
+    }),
+    true,
+    "Local URL printed during test run must be filtered",
+  );
+  assert.equal(isNoisyAutoUrl("https://ui-194c69.localhost"), false, "Isolated *.localhost preview domain must be kept");
+  assert.equal(isNoisyAutoUrl("https://ui-194c69.localhost/dashboard"), false);
+  assert.equal(
+    isNoisyAutoUrl("http://localhost:5173/demo", { contextLine: "本地预览在 http://localhost:5173/demo" }),
+    false,
+  );
+  assert.equal(
+    isNoisyAutoUrl("http://localhost:5173/", {
+      command: "vite --port 5173",
+      contextLine: "  ➜  Local:   http://localhost:5173/",
+      fromCommandOutput: true,
+    }),
+    false,
+  );
+
+  // 2. Direct helper checks — noisy docs & scratch files
+  for (const badPath of [
+    "/repo/AGENTS.md",
+    "/repo/CLAUDE.md",
+    "/repo/skills/foo/SKILL.md",
+    "/repo/README.md",
+    "/brain/conv-1/task.md",
+    "/brain/conv-1/scratch/report.md",
+    "/brain/conv-1/scratch/tmp-shot.png",
+    "/repo/.dev-runtime/state/report.md",
+    "/repo/node_modules/pkg/DESIGN.md",
+    "/brain/conv-1/walkthrough.md.resolved.0",
+    "/brain/conv-1/walkthrough.md.metadata.json",
+    "/repo/tmp-out.log",
+    "/repo/payload.json",
+    "/repo/notes.txt",
+  ]) {
+    assert.equal(
+      isNoisyAutoFilePath(badPath, { baseDir: "/repo", kind: badPath.endsWith(".png") ? "evidence" : "doc" }),
+      true,
+      `Expected noisy path to be filtered: ${badPath}`,
+    );
+  }
+  for (const goodPath of [
+    "/repo/DESIGN.md",
+    "/repo/docs/architecture.md",
+    "/brain/conv-1/walkthrough.md",
+    "/brain/conv-1/implementation_plan.md",
+    "/brain/conv-1/ui_proof.png",
+  ]) {
+    assert.equal(
+      isNoisyAutoFilePath(goodPath, { baseDir: "/repo", kind: goodPath.endsWith(".png") ? "evidence" : "doc" }),
+      false,
+      `Expected deliverable path to be kept: ${goodPath}`,
+    );
+  }
+
+  // 2b. Regression: historical brain_doc with non-empty repo baseDir MUST still check REL_NOISY_PATH_SEGMENTS (tmp/temp/logs/dist/build/out)
+  for (const noisyBrainPath of [
+    "/Users/demo/.gemini/antigravity-cli/brain/conv-1/tmp/draft-report.md",
+    "/Users/demo/.gemini/antigravity-cli/brain/conv-1/temp/check.md",
+    "/Users/demo/.gemini/antigravity-cli/brain/conv-1/logs/run-summary.md",
+    "/Users/demo/.gemini/antigravity-cli/brain/conv-1/dist/output.md",
+    "/tmp/wb-test-99/brain/conv-1/tmp/nested.md",
+    "/brain/tmp/direct.md",
+  ]) {
+    assert.equal(
+      isNoisyAutoFilePath(noisyBrainPath, { baseDir: "/Users/demo/repo", kind: "doc", isBrain: true }),
+      true,
+      `Expected brain_doc under noisy relative segment to be filtered even when baseDir is repo root: ${noisyBrainPath}`,
+    );
+    assert.equal(
+      isNoisyAutoResource(
+        {
+          kind: "doc",
+          subtype: "brain_doc",
+          path: noisyBrainPath,
+          source: "auto",
+          pinned: false,
+          manual: false,
+        },
+        { primaryCwd: "/Users/demo/repo" },
+      ),
+      true,
+      `Expected historical brain_doc resource to be pruned even with primaryCwd set: ${noisyBrainPath}`,
+    );
+  }
+  assert.equal(
+    isNoisyAutoFilePath("/tmp/wb-test-99/brain/conv-1/walkthrough.md", {
+      baseDir: "/tmp/wb-test-99/repo",
+      kind: "doc",
+      isBrain: true,
+    }),
+    false,
+    "Deliverable brain_doc inside OS /tmp test dir must NOT false-positive on leading /tmp",
+  );
+
+  // 3. Direct helper checks — diagnostic commands rejected, real tests normalized
+  for (const nonTestCmd of [
+    `node -e "console.log('npm test vitest')"`,
+    "node --check src/resource-manager.mjs",
+    "node -c src/ui/workbench.js",
+    "curl -s http://127.0.0.1:18766/api/chats?tap=1",
+    `grep -rn "vitest" src/`,
+    `rg -n "jest|pytest|eslint" src/ test/`,
+    "git diff test/resource-manager.test.mjs",
+    "git status --short",
+    "ls -la playwright-report",
+    "cat package.json",
+    `echo "npm run test passed"`,
+    "vitest --version",
+    "playwright install chromium",
+  ]) {
+    assert.equal(isTestOrCheckCommand(nonTestCmd), false, `Expected diagnostic command to be rejected: ${nonTestCmd}`);
+  }
+
+  const longNodeCmd =
+    "cd /Users/demo/project/worktree && unset WORKBENCH_ADMIN_PORT && node --test test/resource-manager.test.mjs test/resource-api.test.mjs 2>&1 | tail -n 30";
+  assert.equal(isTestOrCheckCommand(longNodeCmd), true);
+  assert.equal(formatAutoTestTitle(longNodeCmd), "单测 · resource-manager.test.mjs 等 2 项");
+  assert.equal(isTestOrCheckCommand("npm run test:oss"), true);
+  assert.equal(formatAutoTestTitle("npm run test:oss"), "npm · test:oss");
+  assert.equal(isTestOrCheckCommand("pnpm --filter web typecheck"), true);
+  assert.equal(formatAutoTestTitle("pnpm --filter web typecheck"), "web · typecheck");
+  assert.equal(isTestOrCheckCommand("npx tsc --noEmit"), true);
+  assert.equal(formatAutoTestTitle("npx tsc --noEmit"), "TypeScript 类型检查");
+  assert.equal(isTestOrCheckCommand("pytest tests/test_api.py"), true);
+  assert.equal(formatAutoTestTitle("pytest tests/test_api.py"), "pytest · test_api.py");
+
+  // 4. End-to-end syncChatResources + legacy pruning + explicit preservation
+  const rootDir = makeTempDir("wb-noise-root-");
+  const ws = path.join(rootDir, "repo");
+  const fakeBrain = path.join(rootDir, "brain");
+  const convDir = path.join(fakeBrain, "conv-noise-1");
+  fs.mkdirSync(path.join(ws, "scratch"), { recursive: true });
+  fs.mkdirSync(path.join(ws, ".dev-runtime"), { recursive: true });
+  fs.mkdirSync(path.join(ws, "node_modules", "pkg"), { recursive: true });
+  fs.mkdirSync(path.join(ws, "public"), { recursive: true });
+  fs.mkdirSync(path.join(convDir, "scratch"), { recursive: true });
+
+  const designPath = path.join(ws, "DESIGN.md");
+  const agentsPath = path.join(ws, "AGENTS.md");
+  const claudePath = path.join(ws, "CLAUDE.md");
+  const skillPath = path.join(ws, "SKILL.md");
+  const readmePath = path.join(ws, "README.md");
+  const scratchDocPath = path.join(ws, "scratch", "draft.md");
+  const devRuntimeDocPath = path.join(ws, ".dev-runtime", "out.md");
+  const nmDocPath = path.join(ws, "node_modules", "pkg", "GUIDE.md");
+
+  fs.writeFileSync(designPath, "# 架构设计\n");
+  fs.writeFileSync(agentsPath, "# AGENTS\n");
+  fs.writeFileSync(claudePath, "# CLAUDE\n");
+  fs.writeFileSync(skillPath, "# SKILL\n");
+  fs.writeFileSync(readmePath, "# README\n");
+  fs.writeFileSync(scratchDocPath, "# Scratch\n");
+  fs.writeFileSync(devRuntimeDocPath, "# Runtime\n");
+  fs.writeFileSync(nmDocPath, "# Vendor\n");
+  fs.writeFileSync(path.join(ws, "public", "index.html"), "<h1>Preview</h1>");
+
+  fs.writeFileSync(path.join(convDir, "task.md"), "# Task Checklist\n");
+  fs.writeFileSync(path.join(convDir, "walkthrough.md"), "# 最终验收报告\n");
+  fs.writeFileSync(path.join(convDir, "proof.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  fs.writeFileSync(path.join(convDir, "scratch", "tmp.md"), "# Temp Scratch\n");
+  fs.writeFileSync(path.join(convDir, "scratch", "tmp.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
+  const rm = new ResourceManager({
+    rootDir,
+    brainDirs: [fakeBrain],
+    portlessEnabled: false,
+    logger: { log() {}, warn() {}, error() {} },
+  });
+
+  const chat = {
+    id: "chat_noise_e2e",
+    defaultCwd: ws,
+    updatedAt: 9000,
+    members: [
+      { id: "m_dev", role: "dev", label: "研发", cwd: ws, conversationId: "conv-noise-1" },
+      {
+        id: "m_mr",
+        role: "mr_review",
+        label: "MR评审",
+        status: "reviewing",
+        mr: { repoId: "99", mrId: "777", repoName: "demo", title: "feat: calm ui", mrUrl: "https://git.example.com/demo/-/merge_requests/777" },
+      },
+    ],
+    timeline: [
+      {
+        id: "msg_noise",
+        ts: 5000,
+        sender: { memberId: "m_dev", role: "dev", label: "研发" },
+        text: [
+          "隔离预览域名：https://ui-194c69.localhost",
+          "调试命令：curl -s http://127.0.0.1:18766/api/chats",
+          "健康检查：http://localhost:3000/health 和 http://localhost:3000/metrics 和 http://127.0.0.1:18765/",
+          "临时探针：GET http://localhost:5173/check",
+        ].join("\n"),
+        workLog: [
+          { kind: "tool", toolName: "write_file", rawPath: designPath, verb: "Wrote" },
+          { kind: "tool", toolName: "edit_file", rawPath: agentsPath, verb: "Edited" },
+          { kind: "tool", toolName: "edit_file", rawPath: claudePath, verb: "Edited" },
+          { kind: "tool", toolName: "edit_file", rawPath: skillPath, verb: "Edited" },
+          { kind: "tool", toolName: "edit_file", rawPath: readmePath, verb: "Edited" },
+          { kind: "tool", toolName: "write_file", rawPath: scratchDocPath, verb: "Wrote" },
+          { kind: "tool", toolName: "write_file", rawPath: devRuntimeDocPath, verb: "Wrote" },
+          { kind: "tool", toolName: "write_file", rawPath: nmDocPath, verb: "Wrote" },
+          {
+            kind: "tool",
+            toolName: "run_command",
+            rawCommand: `rg -n "vitest" src/`,
+            exitCode: 0,
+            fullOutput: "http://127.0.0.1:4321/api/debug\n",
+          },
+          {
+            kind: "tool",
+            toolName: "run_command",
+            rawCommand: `node -e "console.log('http://127.0.0.1:4321')"`,
+            exitCode: 0,
+            fullOutput: "http://127.0.0.1:4321\n",
+          },
+          {
+            kind: "tool",
+            toolName: "run_command",
+            rawCommand: "node --check src/resource-manager.mjs",
+            exitCode: 0,
+            fullOutput: "",
+          },
+          {
+            kind: "tool",
+            toolName: "run_command",
+            rawCommand: "cd /tmp/demo && node --test test/resource-manager.test.mjs",
+            exitCode: 0,
+            fullOutput: "ℹ tests 2\nℹ pass 2\nℹ fail 0\nhttp://127.0.0.1:53210/\n",
+          },
+        ],
+        attachments: [],
+      },
+    ],
+    // Pre-existing legacy noisy auto resources + pinned legacy item
+    resources: [
+      {
+        id: "res_old_18765",
+        dedupeKey: "browser:url:http://127.0.0.1:18765/",
+        kind: "browser",
+        subtype: "local_url",
+        title: "127.0.0.1:18765/",
+        url: "http://127.0.0.1:18765/",
+        source: "auto",
+        pinned: false,
+        manual: false,
+      },
+      {
+        id: "res_old_rg",
+        dedupeKey: "test:cmd:oldrg",
+        kind: "test",
+        title: `rg -n "vitest" src/`,
+        command: `rg -n "vitest" src/`,
+        source: "auto",
+        pinned: false,
+        manual: false,
+      },
+      {
+        id: "res_old_taskmd",
+        dedupeKey: `doc:path:${path.join(convDir, "task.md")}`,
+        kind: "doc",
+        subtype: "brain_doc",
+        title: "Task Checklist",
+        path: path.join(convDir, "task.md"),
+        source: "auto",
+        pinned: false,
+        manual: false,
+      },
+      {
+        id: "res_old_brain_tmp",
+        dedupeKey: `doc:path:${path.join(convDir, "tmp", "legacy-draft.md")}`,
+        kind: "doc",
+        subtype: "brain_doc",
+        title: "Legacy Brain Tmp Doc",
+        path: path.join(convDir, "tmp", "legacy-draft.md"),
+        source: "auto",
+        pinned: false,
+        manual: false,
+      },
+      {
+        id: "res_old_pinned",
+        dedupeKey: "browser:url:http://127.0.0.1:18766/pinned-keep",
+        kind: "browser",
+        title: "Pinned Legacy Debug",
+        url: "http://127.0.0.1:18766/pinned-keep",
+        source: "auto",
+        pinned: true,
+        manual: false,
+      },
+    ],
+  };
+
+  try {
+    // Explicit agent & manual resources (must bypass auto noise filter)
+    rm.registerExplicitResource(chat, { kind: "doc", title: "显式登记的 README", path: readmePath }, { source: "agent" });
+    rm.registerExplicitResource(chat, { kind: "browser", title: "手动调试地址", url: "http://127.0.0.1:18766/custom" }, { source: "manual" });
+    await rm.startPreviewServer(chat, { mode: "static", cwd: path.join(ws, "public"), label: "静态预览服" });
+
+    rm.syncChatResources(chat);
+    const all = chat.resources;
+
+    // Legacy & newly extracted noise must all be gone
+    assert.ok(!all.some((r) => r.id === "res_old_18765"), "Legacy 127.0.0.1:18765 auto resource should be pruned");
+    assert.ok(!all.some((r) => r.id === "res_old_rg"), "Legacy rg auto test resource should be pruned");
+    assert.ok(!all.some((r) => r.id === "res_old_taskmd"), "Legacy task.md brain resource should be pruned");
+    assert.ok(!all.some((r) => r.id === "res_old_brain_tmp"), "Legacy brain_doc under tmp/ should be pruned even with primaryCwd set");
+    assert.ok(!all.some((r) => r.path && /(?:AGENTS|CLAUDE|SKILL)\.md$/i.test(r.path)), "AGENTS/CLAUDE/SKILL.md must be filtered");
+    assert.ok(!all.some((r) => r.path && /(?:\/scratch\/|\/\.dev-runtime\/|\/node_modules\/)/i.test(r.path)), "scratch/.dev-runtime/node_modules must be filtered");
+    assert.ok(!all.some((r) => r.kind === "browser" && r.source === "auto" && !r.pinned && !r.manual && r.url && /(?:18765|18766|\/health|\/metrics|\/api\/|53210|5173)/.test(r.url)), "Noisy auto browser URLs must be filtered");
+    assert.ok(!all.some((r) => r.kind === "test" && /rg\b|node\s+-e|node\s+--check/.test(r.command || "")), "Diagnostic commands must not be captured as tests");
+
+    // High-value resources preserved with tier === "primary"
+    const designDoc = all.find((r) => r.path === fs.realpathSync(designPath));
+    assert.ok(designDoc && designDoc.tier === "primary", "DESIGN.md deliverable must be primary");
+    const walkthroughDoc = all.find((r) => r.subtype === "brain_doc" && r.title === "最终验收报告");
+    assert.ok(walkthroughDoc && walkthroughDoc.tier === "primary", "walkthrough.md must be primary");
+    const proofEv = all.find((r) => r.kind === "evidence" && r.title === "proof.png");
+    assert.ok(proofEv && proofEv.tier === "primary", "proof.png must be primary");
+    const previewDomainRes = all.find((r) => r.url === "https://ui-194c69.localhost/");
+    assert.ok(previewDomainRes && previewDomainRes.subtype === "preview_url" && previewDomainRes.tier === "primary", "*.localhost preview URL must be primary");
+    const mrRes = all.find((r) => r.subtype === "mr");
+    assert.ok(mrRes && mrRes.tier === "primary", "MR resource must be primary");
+    const srvRes = all.find((r) => r.source === "preview_server");
+    assert.ok(srvRes && srvRes.tier === "primary", "Active preview server must be primary");
+    const explicitReadme = all.find((r) => r.source === "agent" && r.title === "显式登记的 README");
+    assert.ok(explicitReadme && explicitReadme.tier === "primary", "Explicit agent register_resource must bypass noise filter");
+    const manualUrl = all.find((r) => r.source === "manual" && r.title === "手动调试地址");
+    assert.ok(manualUrl && manualUrl.tier === "primary", "Manual resource must bypass noise filter");
+    const pinnedOld = all.find((r) => r.id === "res_old_pinned");
+    assert.ok(pinnedOld && pinnedOld.tier === "primary", "Pinned legacy resource must never be pruned");
+
+    // Auto real test has clean readable title + secondary tier, and pinning promotes to primary
+    const testRes = all.find((r) => r.kind === "test");
+    assert.ok(testRes, "Real node --test must be captured");
+    assert.equal(testRes.title, "单测 · resource-manager.test.mjs");
+    assert.equal(testRes.tier, "secondary");
+    assert.equal(classifyResourceTier(testRes), "secondary");
+    assert.equal(isNoisyAutoResource(testRes), false);
+
+    rm.updateChatResource(chat, testRes.id, { pinned: true });
+    assert.equal(testRes.tier, "primary", "Pinning secondary test must promote tier to primary");
+  } finally {
+    await rm.stopAllForChat(chat.id);
     fs.rmSync(rootDir, { recursive: true, force: true });
   }
 });

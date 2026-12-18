@@ -1229,3 +1229,92 @@ test("Agent Browser Control & Live Telemetry API: telemetry ingest, console/netw
     fs.rmSync(rootDir, { recursive: true, force: true });
   }
 });
+
+test("Resource API noise filtering: filters noisy workLog/URLs while keeping explicit register_resource, manual entries, preview domains, and normalized tests", async () => {
+  const rootDir = makeTempDir("wb-res-noise-api-");
+  const repoDir = path.join(rootDir, "repo");
+  initTempGitRepo(repoDir);
+  const agentsPath = path.join(repoDir, "AGENTS.md");
+  const readmePath = path.join(repoDir, "README.md");
+  const designPath = path.join(repoDir, "DESIGN.md");
+  fs.writeFileSync(agentsPath, "# AGENTS\n", "utf8");
+  fs.writeFileSync(readmePath, "# README\n", "utf8");
+  fs.writeFileSync(designPath, "# 正式方案\n", "utf8");
+
+  const admin = createAdminServer({
+    rootDir,
+    configPath: path.join(rootDir, "config.json"),
+    port: 0,
+    autoStartBridge: false,
+    takeOverStandalone: false,
+    portlessEnabled: false,
+    initialConfig: {
+      allowAllSessions: true,
+      agent: { cwd: repoDir },
+    },
+    chatSessionFactory: createFakeChatSessionFactory(async () => ({
+      response:
+        '已完成排查，预览地址 https://calm-demo.localhost ，接口调试 curl http://127.0.0.1:18766/api/chats 和 http://localhost:3000/health 。\n' +
+        '```group-actions\n[{"type":"register_resource","kind":"doc","title":"显式说明文档","path":"' +
+        readmePath.replace(/\\/g, "\\\\") +
+        '","summary":"手动登记的 README"}]\n```',
+      workLog: [
+        { kind: "tool", toolName: "edit_file", rawPath: agentsPath, verb: "Edited" },
+        { kind: "tool", toolName: "write_file", rawPath: designPath, verb: "Wrote" },
+        { kind: "tool", toolName: "run_command", rawCommand: `rg -n "vitest" src/`, exitCode: 0, fullOutput: "match\n" },
+        { kind: "tool", toolName: "run_command", rawCommand: `node -e "console.log('ok')"`, exitCode: 0, fullOutput: "http://127.0.0.1:18765/\n" },
+        {
+          kind: "tool",
+          toolName: "run_command",
+          rawCommand: "cd /tmp/app && node --test demo.test.mjs",
+          exitCode: 0,
+          fullOutput: "ℹ tests 1\nℹ pass 1\nℹ fail 0\n",
+        },
+      ],
+    })),
+  });
+
+  const { host, port } = await admin.start();
+  const base = `http://${host}:${port}`;
+
+  try {
+    const createRes = await (
+      await fetch(`${base}/api/chats`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: "Noise Filter API Test", defaultCwd: repoDir, initialRoles: [{ role: "dev", cwd: repoDir }] }),
+      })
+    ).json();
+    assert.equal(createRes.ok, true);
+    const chatId = createRes.chat.id;
+
+    const msgRes = await (
+      await fetch(`${base}/api/chats/${chatId}/messages`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: "@研发 请执行排查并输出方案" }),
+      })
+    ).json();
+    assert.equal(msgRes.ok, true);
+
+    const listRes = await (await fetch(`${base}/api/chats/${chatId}/resources`)).json();
+    assert.equal(listRes.ok, true);
+    const items = listRes.resources;
+
+    assert.ok(!items.some((r) => r.path && r.path.endsWith("AGENTS.md")), "AGENTS.md edit must not be auto-collected");
+    assert.ok(!items.some((r) => r.url && /18765|18766|\/health|\/api\//.test(r.url)), "Noisy debug/health/admin URLs must be filtered");
+    assert.ok(!items.some((r) => r.kind === "test" && /rg\b|node\s+-e/.test(r.command || "")), "Diagnostic commands must not be captured");
+
+    const explicitDoc = items.find((r) => r.title === "显式说明文档");
+    assert.ok(explicitDoc && explicitDoc.source === "agent" && explicitDoc.tier === "primary");
+    const designDoc = items.find((r) => r.title === "正式方案");
+    assert.ok(designDoc && designDoc.tier === "primary");
+    const previewUrl = items.find((r) => r.url === "https://calm-demo.localhost/");
+    assert.ok(previewUrl && previewUrl.tier === "primary");
+    const testItem = items.find((r) => r.kind === "test");
+    assert.ok(testItem && testItem.title === "单测 · demo.test.mjs" && testItem.tier === "secondary");
+  } finally {
+    await admin.stop();
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  }
+});

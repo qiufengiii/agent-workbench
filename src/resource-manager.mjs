@@ -192,17 +192,6 @@ const LANGUAGE_BY_EXT = {
   ".env": "dotenv",
 };
 
-const TEST_COMMAND_PATTERNS = [
-  /\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|test:[\w:-]+|lint|lint:[\w:-]+|typecheck|type-check|check|build|build:[\w:-]+|verify|e2e|unit)\b/i,
-  /\bnode\s+(?:[^\n]*\s)?--test\b/i,
-  /\b(?:vitest|jest|mocha|ava|tap|playwright|cypress|pytest|py\.test|nosetests|rspec|phpunit|karma)\b/i,
-  /\bpython3?\s+-m\s+(?:pytest|unittest)\b/i,
-  /\bgo\s+(?:test|vet|build)\b/i,
-  /\bcargo\s+(?:test|check|clippy|build)\b/i,
-  /\b(?:tsc|eslint|biome|oxlint|oxfmt|prettier\s+--check|flake8|mypy|ruff|pylint|rubocop)\b/i,
-  /\b(?:swift\s+(?:test|build)|xcodebuild\s+test|mvn\s+test|(?:\.\/)?gradlew?\s+test|make\s+(?:test|check|lint|build))\b/i,
-];
-
 const DOC_URL_PATTERNS = [
   /docs\.google\.com/i,
   /notion\.so/i,
@@ -215,7 +204,299 @@ const DOC_URL_PATTERNS = [
 ];
 
 const LOCAL_URL_RE = /^https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::\d{2,5})?(?:\/|$)/i;
+const PREVIEW_DOMAIN_URL_RE = /^https?:\/\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9-]+)*\.localhost(?::\d{2,5})?(?:\/|$)/i;
 const LISTEN_URL_RE = /https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):(\d{2,5})(?:\/[^\s"'`<>)\]]*)?/i;
+
+const NOISY_LOCAL_PORTS = new Set([
+  18765, // Agent Workbench release admin
+  18766, // Agent Workbench dev admin
+  5432, // PostgreSQL
+  3306, // MySQL
+  6379, // Redis
+  27017, // MongoDB
+  9222, // Chrome DevTools
+  9229, // Node inspector
+  2379, // etcd
+  9090, // Prometheus
+  9092, // Kafka
+  11434, // Ollama API
+  7890, // Local proxy
+  7891, // Local proxy
+  1080, // SOCKS proxy
+  1087, // HTTP proxy
+  8118, // Privoxy
+  8888, // Proxy / Jupyter default
+]);
+
+const NOISY_LOCAL_URL_PATH_RE =
+  /^\/(?:api|v\d+|graphql|trpc|rpc|health|healthz|ready|readyz|live|livez|ping|status|metrics|debug|pprof|webhook|webhooks|ws|wss|sse|events|stream|socket\.io|actuator|swagger|openapi|internal|admin\/api|__[^/]+|_next|@vite|@fs|@id|@react-refresh|node_modules)(?:\/|$)/i;
+
+const NOISY_LOCAL_URL_ASSET_EXT_RE =
+  /\.(?:json|jsonl|xml|txt|log|csv|js|mjs|cjs|ts|tsx|jsx|css|scss|map|ico|svg|png|jpe?g|gif|webp|woff2?|ttf|eot|wasm|gz|br|zip|tar)$/i;
+
+const URL_NOISY_CONTEXT_RE =
+  /(?:^|[\s(`"'|;&:：])(?:curl|wget|httpie|xh|ab|wrk|hey|siege|lsof|nc|netcat|fetch\s*\(|axios\b)/i;
+const URL_HTTP_METHOD_RE = /(?:^|[\s`"'(：:])(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+https?:\/\//;
+const URL_DEBUG_FLAG_RE =
+  /(?:\s-(?:X|H|d|F|s|S|i|I|v|L)\s|--data\b|--header\b|WORKBENCH_BRIDGE_URL|Authorization:|Content-Type:|HTTP\/[12](?:\.\d)?\s+\d{3}|ECONNREFUSED|EADDRINUSE)/i;
+const SERVER_BANNER_LINE_RE =
+  /(?:local|network|preview|ready|listening|running|started|serving|server|dev|app|url|address|open|visit|➜)/i;
+const ACCESS_LOG_LINE_RE =
+  /(?:\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+\/|\b(?:200|201|204|301|302|304|400|401|403|404|500|502|503)\b.*https?:\/\/|https?:\/\/.*\b(?:200|404|500)\b)/;
+
+const NOISY_AUTO_DOC_BASENAMES = new Set([
+  "agents.md",
+  "agents.local.md",
+  "claude.md",
+  "claude.local.md",
+  "gemini.md",
+  "codex.md",
+  "copilot.md",
+  "copilot-instructions.md",
+  "skill.md",
+  "readme.md",
+  "readme.mdx",
+  "readme.markdown",
+  "readme.zh.md",
+  "readme.zh-cn.md",
+  "readme_cn.md",
+  "readme_zh.md",
+  "changelog.md",
+  "history.md",
+  "contributing.md",
+  "code_of_conduct.md",
+  "security.md",
+  "license.md",
+  "task.md",
+  "tasks.md",
+  "todo.md",
+  "todos.md",
+  "checklist.md",
+  "notes.md",
+  "note.md",
+  "scratch.md",
+  "draft.md",
+  "tmp.md",
+  "temp.md",
+  "debug.md",
+  "memory.md",
+  "soul.md",
+  "heartbeat.md",
+  "identity.md",
+  "user.md",
+  "tools.md",
+]);
+
+const NOISY_AUTO_FILE_EXTS = new Set([
+  ".log",
+  ".txt",
+  ".json",
+  ".jsonl",
+  ".ndjson",
+  ".tmp",
+  ".temp",
+  ".bak",
+  ".orig",
+  ".swp",
+  ".swo",
+  ".lock",
+]);
+
+const ALWAYS_NOISY_PATH_SEGMENTS = new Set([
+  "scratch",
+  ".dev-runtime",
+  "node_modules",
+  ".git",
+  ".system_generated",
+  ".cache",
+  "__pycache__",
+  ".pytest_cache",
+  ".claude",
+  ".codex",
+  ".cursor",
+  ".github",
+  ".vscode",
+]);
+
+const REL_NOISY_PATH_SEGMENTS = new Set([
+  "tmp",
+  ".tmp",
+  "temp",
+  ".temp",
+  "logs",
+  ".logs",
+  "dist",
+  "build",
+  "out",
+  "coverage",
+  ".next",
+  ".turbo",
+  ".nuxt",
+  ".svelte-kit",
+]);
+
+const NON_TEST_LEADING_BINS = new Set([
+  "cd",
+  "export",
+  "unset",
+  "set",
+  "source",
+  ".",
+  "alias",
+  "pwd",
+  "echo",
+  "printf",
+  "cat",
+  "head",
+  "tail",
+  "less",
+  "more",
+  "wc",
+  "sort",
+  "uniq",
+  "cut",
+  "tr",
+  "sed",
+  "awk",
+  "grep",
+  "egrep",
+  "fgrep",
+  "rg",
+  "ag",
+  "fd",
+  "find",
+  "ls",
+  "ll",
+  "la",
+  "tree",
+  "stat",
+  "file",
+  "du",
+  "df",
+  "which",
+  "where",
+  "whereis",
+  "type",
+  "man",
+  "help",
+  "git",
+  "gh",
+  "curl",
+  "wget",
+  "http",
+  "xh",
+  "lsof",
+  "ps",
+  "pgrep",
+  "pkill",
+  "kill",
+  "killall",
+  "netstat",
+  "ss",
+  "nc",
+  "ncat",
+  "dig",
+  "nslookup",
+  "ping",
+  "mkdir",
+  "rm",
+  "cp",
+  "mv",
+  "touch",
+  "chmod",
+  "chown",
+  "ln",
+  "readlink",
+  "realpath",
+  "tar",
+  "zip",
+  "unzip",
+  "jq",
+  "yq",
+  "open",
+  "pbcopy",
+  "pbpaste",
+  "sleep",
+  "true",
+  "false",
+  "test",
+  "[",
+  "docker",
+  "podman",
+  "kubectl",
+  "ssh",
+  "scp",
+  "rsync",
+  "env",
+  "printenv",
+]);
+
+const DIAGNOSTIC_URL_OUTPUT_BINS = new Set([
+  "curl",
+  "wget",
+  "http",
+  "xh",
+  "ab",
+  "wrk",
+  "hey",
+  "siege",
+  "lsof",
+  "ps",
+  "ss",
+  "netstat",
+  "nc",
+  "ncat",
+  "jq",
+  "rg",
+  "grep",
+  "egrep",
+  "fgrep",
+  "cat",
+  "tail",
+  "head",
+  "git",
+  "env",
+  "printenv",
+  "echo",
+  "printf",
+  "kill",
+  "pkill",
+  "dig",
+  "nslookup",
+  "ping",
+  "ls",
+  "find",
+]);
+
+const PKG_MANAGER_TEST_SCRIPT_RE =
+  /^(?:test|test:[\w:-]+|lint|lint:[\w:-]+|typecheck|type-check|typecheck:[\w:-]+|check|check:[\w:-]+|build|build:[\w:-]+|verify|verify:[\w:-]+|e2e|e2e:[\w:-]+|unit|ci|cov|coverage)$/i;
+
+const DIRECT_TEST_RUNNER_BINS = new Set([
+  "vitest",
+  "jest",
+  "mocha",
+  "ava",
+  "tap",
+  "pytest",
+  "py.test",
+  "nosetests",
+  "rspec",
+  "phpunit",
+  "karma",
+]);
+
+const DIRECT_LINT_CHECK_BINS = new Set([
+  "tsc",
+  "eslint",
+  "biome",
+  "oxlint",
+  "oxfmt",
+  "flake8",
+  "mypy",
+  "ruff",
+  "pylint",
+  "rubocop",
+]);
 
 function makeHttpError(message, statusCode = 500) {
   const err = new Error(message);
@@ -621,10 +902,761 @@ export function parseTestOutput(rawOutput, { exitCode = null, command = "" } = {
   };
 }
 
-function isTestOrCheckCommand(command) {
-  const cmd = String(command || "").trim();
-  if (!cmd) return false;
-  return TEST_COMMAND_PATTERNS.some((re) => re.test(cmd));
+function extractUrlsWithContext(text) {
+  const raw = String(text || "");
+  if (!raw) return [];
+  const seen = new Set();
+  const out = [];
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line || !line.includes("://")) continue;
+    for (const url of extractUrlsFromText(line)) {
+      if (seen.has(url)) continue;
+      seen.add(url);
+      out.push({ url, line });
+    }
+  }
+  return out;
+}
+
+export function isPreviewDomainUrl(url) {
+  return PREVIEW_DOMAIN_URL_RE.test(String(url || "").trim());
+}
+
+function isLocalOrPreviewUrl(url) {
+  const raw = String(url || "").trim();
+  return LOCAL_URL_RE.test(raw) || PREVIEW_DOMAIN_URL_RE.test(raw);
+}
+
+export function isNoisyAutoUrl(url, { contextLine = "", command = "", fromCommandOutput = false } = {}) {
+  const raw = String(url || "").trim();
+  if (!raw) return true;
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return true;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return true;
+
+  const host = parsed.hostname.toLowerCase();
+  const port = Number(parsed.port || 0);
+  const pathname = parsed.pathname || "/";
+  const isPreviewDomain = host.endsWith(".localhost") && host !== "localhost";
+  const isLoopback =
+    host === "localhost" || host === "127.0.0.1" || host === "0.0.0.0" || host === "::1" || host === "[::1]";
+
+  if (!isPreviewDomain && !isLoopback) {
+    // External URL: check if it points to a noisy repo meta markdown file
+    const baseLower = path.basename(pathname).toLowerCase();
+    if (NOISY_AUTO_DOC_BASENAMES.has(baseLower)) return true;
+    return false;
+  }
+
+  // Block API / health / status / metrics / internal / asset paths on any local or preview domain
+  if (NOISY_LOCAL_URL_PATH_RE.test(pathname) || NOISY_LOCAL_URL_ASSET_EXT_RE.test(pathname)) {
+    return true;
+  }
+
+  // Block Workbench's own admin/dev ports and infra/debugger/ephemeral ports on loopback
+  if (isLoopback) {
+    if (port && NOISY_LOCAL_PORTS.has(port)) return true;
+    if (port >= 49152) return true;
+  }
+
+  const line = String(contextLine || "");
+  if (line) {
+    // Scope URL debug/curl/HTTP-method context checks to the local clause immediately surrounding this URL
+    // so prose like "预览地址 https://app.localhost，调试命令 curl http://127.0.0.1:18766/api/..." never falsely drops the clean preview URL.
+    const rawNoSlash = raw.replace(/\/$/, "");
+    let urlIdx = line.indexOf(raw);
+    if (urlIdx < 0) urlIdx = line.indexOf(rawNoSlash);
+    const beforeSlice = urlIdx >= 0 ? line.slice(Math.max(0, urlIdx - 96), urlIdx) : line;
+    const afterSlice = urlIdx >= 0 ? line.slice(urlIdx + rawNoSlash.length, urlIdx + rawNoSlash.length + 48) : "";
+    const localBefore = beforeSlice.split(/[，。；;\n]/).pop() || "";
+    const localAfter = afterSlice.split(/[，。；;\n]/)[0] || "";
+    const localClause = `${localBefore}${raw}${localAfter}`;
+    if (URL_NOISY_CONTEXT_RE.test(localBefore) || URL_HTTP_METHOD_RE.test(localClause) || URL_DEBUG_FLAG_RE.test(localClause)) {
+      return true;
+    }
+  }
+
+  if (fromCommandOutput) {
+    if (command && (isTestOrCheckCommand(command) || isDiagnosticOrProbeCommand(command))) {
+      return true;
+    }
+    if (line && ACCESS_LOG_LINE_RE.test(line)) {
+      return true;
+    }
+    if (isLoopback) {
+      if (!port) return true;
+      if (line && !SERVER_BANNER_LINE_RE.test(line)) return true;
+    }
+  }
+
+  return false;
+}
+
+export function isNoisyAutoFilePath(filePath, { baseDir = "", kind = "doc", isBrain = false } = {}) {
+  const raw = String(filePath || "").trim();
+  if (!raw) return true;
+  const norm = raw.replace(/\\/g, "/");
+  const baseName = path.basename(norm);
+  const baseLower = baseName.toLowerCase();
+
+  if (
+    !baseName ||
+    /\.resolved(?:\.\d+)?$/i.test(baseName) ||
+    /\.metadata\.json$/i.test(baseName) ||
+    baseName.startsWith("._") ||
+    baseName.startsWith(".#") ||
+    baseName.endsWith("~")
+  ) {
+    return true;
+  }
+
+  const segments = norm.split("/").filter(Boolean);
+  for (let i = 0; i < segments.length - 1; i++) {
+    if (ALWAYS_NOISY_PATH_SEGMENTS.has(segments[i].toLowerCase())) {
+      return true;
+    }
+  }
+  if (/\/\.gemini\/(?:config|antigravity-cli\/builtin)(?:\/|$)/i.test(norm)) {
+    return true;
+  }
+
+  let checkedRelative = false;
+  if (baseDir) {
+    const normBase = String(baseDir).replace(/\\/g, "/").replace(/\/+$/, "");
+    if (normBase && (norm === normBase || norm.startsWith(`${normBase}/`))) {
+      checkedRelative = true;
+      const rel = norm.slice(normBase.length + 1);
+      const relSegs = rel.split("/").filter(Boolean);
+      for (let i = 0; i < relSegs.length - 1; i++) {
+        if (REL_NOISY_PATH_SEGMENTS.has(relSegs[i].toLowerCase())) {
+          return true;
+        }
+      }
+    }
+  }
+  if (!checkedRelative && isBrain) {
+    const brainIdx = segments.findIndex((s) => s.toLowerCase() === "brain");
+    const nextAfterBrain = brainIdx >= 0 && brainIdx + 1 < segments.length - 1 ? segments[brainIdx + 1].toLowerCase() : "";
+    const skipPrefix =
+      brainIdx >= 0 && brainIdx + 1 < segments.length - 1
+        ? REL_NOISY_PATH_SEGMENTS.has(nextAfterBrain)
+          ? brainIdx + 1
+          : brainIdx + 2
+        : segments[0]?.toLowerCase() === "tmp"
+          ? 1
+          : (segments[0]?.toLowerCase() === "private" || segments[0]?.toLowerCase() === "var") &&
+              segments[1]?.toLowerCase() === "tmp"
+            ? 2
+            : 0;
+    for (let i = skipPrefix; i < segments.length - 1; i++) {
+      if (REL_NOISY_PATH_SEGMENTS.has(segments[i].toLowerCase())) {
+        return true;
+      }
+    }
+  }
+
+  const ext = path.extname(baseLower);
+  if (NOISY_AUTO_FILE_EXTS.has(ext)) {
+    return true;
+  }
+
+  if (kind === "doc" || DOC_EXTS.has(ext)) {
+    if (NOISY_AUTO_DOC_BASENAMES.has(baseLower)) return true;
+    if (/^(?:scratch|tmp|temp|draft|debug|task)[-_.\d]*\.(?:md|mdx|markdown)$/i.test(baseLower)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function splitShellSegments(command) {
+  const src = String(command || "");
+  if (!src.trim()) return [];
+  const segments = [];
+  let buf = "";
+  let quote = "";
+  let escaped = false;
+  let parenDepth = 0;
+
+  const pushBuf = () => {
+    const trimmed = buf.trim();
+    if (trimmed) segments.push(trimmed);
+    buf = "";
+  };
+
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (escaped) {
+      buf += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && quote !== "'") {
+      buf += ch;
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      buf += ch;
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      buf += ch;
+      continue;
+    }
+    if (ch === "(") {
+      parenDepth++;
+      buf += ch;
+      continue;
+    }
+    if (ch === ")" && parenDepth > 0) {
+      parenDepth--;
+      buf += ch;
+      continue;
+    }
+    if (parenDepth === 0) {
+      if (ch === "\n" || ch === ";") {
+        pushBuf();
+        continue;
+      }
+      if ((ch === "&" && src[i + 1] === "&") || (ch === "|" && src[i + 1] === "|")) {
+        pushBuf();
+        i++;
+        continue;
+      }
+    }
+    buf += ch;
+  }
+  pushBuf();
+  return segments;
+}
+
+function splitFirstPipeStage(segment) {
+  const src = String(segment || "");
+  let quote = "";
+  let escaped = false;
+  let parenDepth = 0;
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && quote !== "'") {
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "(") {
+      parenDepth++;
+      continue;
+    }
+    if (ch === ")" && parenDepth > 0) {
+      parenDepth--;
+      continue;
+    }
+    if (parenDepth === 0 && ch === "|" && src[i + 1] !== "|") {
+      return src.slice(0, i).trim();
+    }
+  }
+  return src.trim();
+}
+
+function tokenizeShellStage(stage) {
+  const src = String(stage || "").trim();
+  if (!src || src.startsWith("#")) return [];
+  const tokens = [];
+  let cur = "";
+  let quote = "";
+  let escaped = false;
+  let hasToken = false;
+
+  const flush = () => {
+    if (hasToken) tokens.push(cur);
+    cur = "";
+    hasToken = false;
+  };
+
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (escaped) {
+      cur += ch;
+      escaped = false;
+      hasToken = true;
+      continue;
+    }
+    if (ch === "\\" && quote !== "'") {
+      escaped = true;
+      hasToken = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) {
+        quote = "";
+      } else {
+        cur += ch;
+      }
+      hasToken = true;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      hasToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      flush();
+      continue;
+    }
+    // Stop tokenizing on shell redirection operators outside quotes
+    if (ch === ">" || ch === "<") {
+      if (!(ch === ">" && /^\d+$/.test(cur))) {
+        flush();
+      } else {
+        cur = "";
+        hasToken = false;
+      }
+      break;
+    }
+    cur += ch;
+    hasToken = true;
+  }
+  flush();
+  return tokens;
+}
+
+function stripLeadingCommandWrappers(rawTokens) {
+  const tokens = Array.isArray(rawTokens) ? rawTokens.slice() : [];
+  let idx = 0;
+
+  while (idx < tokens.length) {
+    const t = tokens[idx];
+    if (!t) {
+      idx++;
+      continue;
+    }
+    // Strip VAR=val env assignments
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) {
+      idx++;
+      continue;
+    }
+    const base = path.basename(t).toLowerCase();
+    if (base === "env") {
+      idx++;
+      while (idx < tokens.length) {
+        if (tokens[idx] === "-u" && idx + 1 < tokens.length) {
+          idx += 2;
+          continue;
+        }
+        if (tokens[idx].startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx])) {
+          idx++;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    if (base === "time" || base === "nohup" || base === "command" || base === "exec") {
+      idx++;
+      continue;
+    }
+    if (base === "nice") {
+      idx++;
+      if (tokens[idx] === "-n" && idx + 1 < tokens.length) idx += 2;
+      continue;
+    }
+    if (base === "timeout") {
+      idx++;
+      while (idx < tokens.length && tokens[idx].startsWith("-")) {
+        if ((tokens[idx] === "-s" || tokens[idx] === "-k") && idx + 1 < tokens.length) idx += 2;
+        else idx++;
+      }
+      if (idx < tokens.length && /^[\d.]+[smhd]?$/i.test(tokens[idx])) idx++;
+      continue;
+    }
+    break;
+  }
+
+  return tokens.slice(idx);
+}
+
+function unwrapRunnerTokens(tokens) {
+  let out = tokens.slice();
+  for (let guard = 0; guard < 3 && out.length > 0; guard++) {
+    const bin = path.basename(out[0]).toLowerCase();
+    if (bin === "npx" || bin === "pnpx" || bin === "bunx") {
+      let i = 1;
+      while (i < out.length && out[i].startsWith("-")) {
+        if ((out[i] === "-p" || out[i] === "--package" || out[i] === "-c") && i + 1 < out.length) i += 2;
+        else i++;
+      }
+      out = out.slice(i);
+      continue;
+    }
+    if (
+      (bin === "npm" || bin === "pnpm" || bin === "yarn" || bin === "bun") &&
+      out[1] === "exec"
+    ) {
+      let i = 2;
+      while (i < out.length && (out[i] === "--" || out[i].startsWith("-"))) i++;
+      out = out.slice(i);
+      continue;
+    }
+    if ((bin === "uv" || bin === "poetry") && out[1] === "run") {
+      out = out.slice(2);
+      continue;
+    }
+    if (bin === "bundle" && out[1] === "exec") {
+      out = out.slice(2);
+      continue;
+    }
+    break;
+  }
+  return out;
+}
+
+function isHelpOrVersionProbe(tokens) {
+  if (!tokens || tokens.length < 2) return false;
+  for (let i = 1; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t === "--help" || t === "-h" || t === "--version" || t === "-V") return true;
+  }
+  if (tokens.length === 2 && (tokens[1] === "-v" || tokens[1] === "version" || tokens[1] === "help")) {
+    return true;
+  }
+  return false;
+}
+
+function matchTestSegment(stage) {
+  const stripped = stripLeadingCommandWrappers(tokenizeShellStage(stage));
+  if (stripped.length === 0) return null;
+
+  const firstBin = path.basename(stripped[0]).toLowerCase();
+  if (NON_TEST_LEADING_BINS.has(firstBin)) return null;
+
+  const tokens = unwrapRunnerTokens(stripped);
+  if (tokens.length === 0) return null;
+
+  const bin = path.basename(tokens[0]).toLowerCase();
+  if (NON_TEST_LEADING_BINS.has(bin) || isHelpOrVersionProbe(tokens)) return null;
+
+  // 1. node --test (strictly reject -e/--eval/-p/--print/-c/--check probes)
+  if (bin === "node") {
+    let sawTestFlag = false;
+    const files = [];
+    for (let i = 1; i < tokens.length; i++) {
+      const t = tokens[i];
+      if (t === "-e" || t === "--eval" || t === "-p" || t === "--print" || t === "-c" || t === "--check" || t === "-i" || t === "--interactive") {
+        return null;
+      }
+      if (t === "--test" || t.startsWith("--test-")) {
+        if (t === "--test") sawTestFlag = true;
+        continue;
+      }
+      if (!t.startsWith("-")) {
+        if (!sawTestFlag) return null; // positional script before --test is not `node --test`
+        files.push(t);
+      } else if (
+        (t === "--test-name-pattern" || t === "--test-reporter" || t === "--test-reporter-destination" || t === "-r" || t === "--require" || t === "--import" || t === "--loader") &&
+        i + 1 < tokens.length
+      ) {
+        i++;
+      }
+    }
+    if (sawTestFlag) {
+      return { kind: "node:test", runner: "node:test", bin: "node", script: "test", workspace: "", files, stage };
+    }
+    return null;
+  }
+
+  // 2. npm / pnpm / yarn / bun scripts & sub-runners
+  if (bin === "npm" || bin === "pnpm" || bin === "yarn" || bin === "bun") {
+    let i = 1;
+    let workspace = "";
+    while (i < tokens.length) {
+      const t = tokens[i];
+      if (t === "workspace" && i + 1 < tokens.length) {
+        workspace = tokens[i + 1];
+        i += 2;
+        continue;
+      }
+      if ((t === "--filter" || t === "-F" || t === "--workspace" || t === "-w" || t === "--prefix" || t === "-C" || t === "--cwd") && i + 1 < tokens.length) {
+        if (t === "--filter" || t === "-F" || t === "--workspace" || t === "-w") workspace = tokens[i + 1];
+        i += 2;
+        continue;
+      }
+      if (t.startsWith("--filter=") || t.startsWith("--workspace=")) {
+        workspace = t.split("=").slice(1).join("=");
+        i++;
+        continue;
+      }
+      if (t.startsWith("-")) {
+        i++;
+        continue;
+      }
+      break;
+    }
+    if (tokens[i] === "run") i++;
+    const script = tokens[i] || "";
+    if (!script) return null;
+    const rest = tokens.slice(i + 1).filter((t) => t !== "--");
+
+    if (PKG_MANAGER_TEST_SCRIPT_RE.test(script)) {
+      const files = rest.filter((t) => !t.startsWith("-"));
+      return { kind: "pkg", runner: bin, bin, script, workspace, files, stage };
+    }
+
+    const scriptLower = script.toLowerCase();
+    if (DIRECT_TEST_RUNNER_BINS.has(scriptLower) || DIRECT_LINT_CHECK_BINS.has(scriptLower)) {
+      const subMatch = matchTestSegment([script, ...rest].join(" "));
+      if (subMatch) return { ...subMatch, workspace: workspace || subMatch.workspace, stage };
+    }
+    if (scriptLower === "playwright" && rest[0] === "test") {
+      const files = rest.slice(1).filter((t) => !t.startsWith("-"));
+      return { kind: "runner", runner: "playwright", bin: "playwright", script: "test", workspace, files, stage };
+    }
+    if (scriptLower === "cypress" && rest[0] === "run") {
+      return { kind: "runner", runner: "cypress", bin: "cypress", script: "run", workspace, files: [], stage };
+    }
+    return null;
+  }
+
+  // 3. Dedicated test runners
+  if (DIRECT_TEST_RUNNER_BINS.has(bin)) {
+    const files = tokens.slice(1).filter((t) => !t.startsWith("-") && t !== "run");
+    return { kind: "runner", runner: bin, bin, script: "test", workspace: "", files, stage };
+  }
+  if (bin === "playwright") {
+    if (tokens[1] !== "test") return null;
+    const files = tokens.slice(2).filter((t) => !t.startsWith("-"));
+    return { kind: "runner", runner: "playwright", bin, script: "test", workspace: "", files, stage };
+  }
+  if (bin === "cypress") {
+    if (tokens[1] !== "run") return null;
+    return { kind: "runner", runner: "cypress", bin, script: "run", workspace: "", files: [], stage };
+  }
+
+  // 4. python -m pytest|unittest (reject -c)
+  if (bin === "python" || bin === "python3") {
+    if (tokens.includes("-c")) return null;
+    if (tokens[1] === "-m" && (tokens[2] === "pytest" || tokens[2] === "unittest")) {
+      const files = tokens.slice(3).filter((t) => !t.startsWith("-"));
+      return { kind: "runner", runner: tokens[2], bin, script: tokens[2], workspace: "", files, stage };
+    }
+    return null;
+  }
+
+  // 5. go test|vet|build & cargo test|check|clippy|build
+  if (bin === "go" && (tokens[1] === "test" || tokens[1] === "vet" || tokens[1] === "build")) {
+    const files = tokens.slice(2).filter((t) => !t.startsWith("-"));
+    return { kind: "lang", runner: "go", bin, script: tokens[1], workspace: "", files, stage };
+  }
+  if (bin === "cargo" && (tokens[1] === "test" || tokens[1] === "check" || tokens[1] === "clippy" || tokens[1] === "build")) {
+    const files = tokens.slice(2).filter((t) => !t.startsWith("-"));
+    return { kind: "lang", runner: "cargo", bin, script: tokens[1], workspace: "", files, stage };
+  }
+
+  // 6. Linters & typecheckers
+  if (DIRECT_LINT_CHECK_BINS.has(bin)) {
+    const files = tokens.slice(1).filter((t) => !t.startsWith("-"));
+    return { kind: "lint", runner: bin, bin, script: "check", workspace: "", files, stage };
+  }
+  if (bin === "prettier" && (tokens.includes("--check") || tokens.includes("-c"))) {
+    const files = tokens.slice(1).filter((t) => !t.startsWith("-"));
+    return { kind: "lint", runner: "prettier", bin, script: "check", workspace: "", files, stage };
+  }
+
+  // 7. Native / JVM / Make
+  if (bin === "swift" && (tokens[1] === "test" || tokens[1] === "build")) {
+    return { kind: "lang", runner: "swift", bin, script: tokens[1], workspace: "", files: [], stage };
+  }
+  if (bin === "xcodebuild" && tokens.includes("test")) {
+    return { kind: "lang", runner: "xcodebuild", bin, script: "test", workspace: "", files: [], stage };
+  }
+  if (bin === "mvn" && (tokens.includes("test") || tokens.includes("verify"))) {
+    return { kind: "lang", runner: "mvn", bin, script: "test", workspace: "", files: [], stage };
+  }
+  if ((bin === "gradle" || bin === "gradlew") && (tokens.includes("test") || tokens.includes("check"))) {
+    return { kind: "lang", runner: "gradle", bin, script: "test", workspace: "", files: [], stage };
+  }
+  if (bin === "make" && /^(?:test|check|lint|build)$/i.test(tokens[1] || "")) {
+    return { kind: "lang", runner: "make", bin, script: tokens[1].toLowerCase(), workspace: "", files: [], stage };
+  }
+
+  return null;
+}
+
+function matchTestOrCheckCommand(command) {
+  const raw = String(command || "").trim();
+  if (!raw) return null;
+  // Reject commands with heredoc bodies (typically inline scripts/probes)
+  if (/<<[-~]?\s*['"]?[A-Za-z_]\w*['"]?/.test(raw)) return null;
+
+  const segments = splitShellSegments(raw);
+  if (segments.length === 0 || segments.length > 8) return null;
+
+  let matched = null;
+  for (const seg of segments) {
+    const firstStage = splitFirstPipeStage(seg);
+    const m = matchTestSegment(firstStage);
+    if (m) matched = m;
+  }
+  return matched;
+}
+
+function isDiagnosticOrProbeCommand(command) {
+  const raw = String(command || "").trim();
+  if (!raw) return false;
+  const segments = splitShellSegments(raw);
+  if (segments.length === 0) return false;
+  let sawRealSegment = false;
+  for (const seg of segments) {
+    const stage0 = splitFirstPipeStage(seg);
+    const stripped = stripLeadingCommandWrappers(tokenizeShellStage(stage0));
+    if (stripped.length === 0) continue;
+    const bin = path.basename(stripped[0]).toLowerCase();
+    if (bin === "cd" || bin === "export" || bin === "unset" || bin === "set") continue;
+    sawRealSegment = true;
+    if (DIAGNOSTIC_URL_OUTPUT_BINS.has(bin)) return true;
+    if (bin === "node" && stripped.some((t) => t === "-e" || t === "--eval" || t === "-p" || t === "--print" || t === "-c" || t === "--check")) {
+      return true;
+    }
+    if ((bin === "python" || bin === "python3") && stripped.includes("-c")) {
+      return true;
+    }
+  }
+  return !sawRealSegment;
+}
+
+export function isTestOrCheckCommand(command) {
+  return Boolean(matchTestOrCheckCommand(command));
+}
+
+export function formatAutoTestTitle(command, stats = null, preMatched = null) {
+  const matched = preMatched || matchTestOrCheckCommand(command);
+  const pickFileLabel = (files) => {
+    const clean = (files || [])
+      .map((f) => String(f || "").trim())
+      .filter((f) => f && !f.startsWith("-") && f !== "." && f !== "./...");
+    if (clean.length === 0) return "";
+    const firstBase = path.basename(clean[0]) || clean[0];
+    if (clean.length === 1) return firstBase;
+    return `${firstBase} 等 ${clean.length} 项`;
+  };
+
+  if (matched) {
+    const fileLabel = pickFileLabel(matched.files);
+    if (matched.kind === "node:test") {
+      return fileLabel ? `单测 · ${fileLabel}` : "Node 单元测试";
+    }
+    if (matched.kind === "pkg") {
+      const prefix = matched.workspace ? `${matched.workspace} · ` : `${matched.bin} · `;
+      return fileLabel ? `${prefix}${matched.script} (${fileLabel})`.slice(0, 60) : `${prefix}${matched.script}`.slice(0, 60);
+    }
+    if (matched.kind === "runner") {
+      const name = matched.runner;
+      return fileLabel ? `${name} · ${fileLabel}`.slice(0, 60) : `${name} 测试`;
+    }
+    if (matched.kind === "lint") {
+      if (matched.runner === "tsc") return fileLabel ? `tsc · ${fileLabel}`.slice(0, 60) : "TypeScript 类型检查";
+      return fileLabel ? `${matched.runner} · ${fileLabel}`.slice(0, 60) : `${matched.runner} 检查`;
+    }
+    if (matched.kind === "lang") {
+      const head = `${matched.bin} ${matched.script}`;
+      return fileLabel ? `${head} · ${fileLabel}`.slice(0, 60) : head;
+    }
+  }
+
+  const norm = normalizeCommandKey(command)
+    .replace(/^cd\s+(?:"[^"]+"|'[^']+'|\S+)\s*&&\s*/i, "")
+    .replace(/\s+2>&1.*$/, "");
+  if (stats?.runner && stats.runner !== "command") {
+    return `${stats.runner} 检查`;
+  }
+  return norm.length > 56 ? `${norm.slice(0, 53)}...` : norm || "测试运行";
+}
+
+export function classifyResourceTier(res) {
+  if (!res || typeof res !== "object") return "secondary";
+  if (res.pinned || res.manual) return "primary";
+  const source = String(res.source || "auto").trim();
+  if (source === "manual" || source === "agent") return "primary";
+  if (source === "preview_server") {
+    return res.status === "running" || res.status === "starting" ? "primary" : "secondary";
+  }
+  const kind = String(res.kind || "").trim();
+  const subtype = String(res.subtype || "").trim();
+  if (subtype === "mr") return "primary";
+  if (kind === "evidence") return "primary";
+  if (kind === "doc") return "primary";
+  if (kind === "browser") {
+    if (subtype === "preview_url" || isPreviewDomainUrl(res.url)) return "primary";
+    return "secondary";
+  }
+  if (kind === "test") return "secondary";
+  return "secondary";
+}
+
+export function isNoisyAutoResource(item, { primaryCwd = "" } = {}) {
+  if (!item || typeof item !== "object") return false;
+  if (item.pinned || item.manual) return false;
+  const source = String(item.source || "auto").trim();
+  if (source !== "auto") return false;
+
+  const kind = String(item.kind || "").trim();
+  const subtype = String(item.subtype || "").trim();
+
+  if (kind === "browser") {
+    if (!item.url) return true;
+    return isNoisyAutoUrl(item.url, { fromCommandOutput: false });
+  }
+
+  if (kind === "doc") {
+    if (item.path) {
+      return isNoisyAutoFilePath(item.path, {
+        baseDir: primaryCwd,
+        kind: "doc",
+        isBrain: subtype === "brain_doc",
+      });
+    }
+    if (item.url) {
+      return isNoisyAutoUrl(item.url, { fromCommandOutput: false });
+    }
+    return false;
+  }
+
+  if (kind === "evidence") {
+    if (item.path) {
+      return isNoisyAutoFilePath(item.path, {
+        baseDir: primaryCwd,
+        kind: "evidence",
+        isBrain: /\/brain\/[^/]+\//i.test(String(item.path).replace(/\\/g, "/")),
+      });
+    }
+    return false;
+  }
+
+  if (kind === "test") {
+    const cmd = String(item.command || item.title || "").trim();
+    if (!cmd) return true;
+    return !isTestOrCheckCommand(cmd);
+  }
+
+  return false;
 }
 
 function normalizeCommandKey(command) {
@@ -2903,7 +3935,7 @@ export class ResourceManager {
       ? candidate.kind
       : existing?.kind || "artifact";
 
-    return {
+    const record = {
       id: existing?.id || candidate.id || this._nextId("res"),
       dedupeKey: candidate.dedupeKey || existing?.dedupeKey || "",
       kind,
@@ -2934,15 +3966,25 @@ export class ResourceManager {
       pinned: candidate.pinned !== undefined ? Boolean(candidate.pinned) : Boolean(existing?.pinned),
       hidden: candidate.hidden !== undefined ? Boolean(candidate.hidden) : Boolean(existing?.hidden),
       manual: candidate.manual !== undefined ? Boolean(candidate.manual) : Boolean(existing?.manual),
+      tier: "secondary",
       meta: { ...(existing?.meta || {}), ...(candidate.meta || {}) },
       createdAt: Number(existing?.createdAt || candidate.createdAt || now),
       updatedAt: Number(candidate.updatedAt || existing?.updatedAt || now),
     };
+    const explicitTier = candidate.tier === "primary" || candidate.tier === "secondary" ? candidate.tier : "";
+    record.tier =
+      record.pinned || record.manual || record.source === "manual" || record.source === "agent"
+        ? "primary"
+        : explicitTier || classifyResourceTier(record);
+    return record;
   }
 
   _sortResourcesInPlace(list) {
     list.sort((a, b) => {
       if (Boolean(b.pinned) !== Boolean(a.pinned)) return b.pinned ? 1 : -1;
+      const aPri = (a.tier || classifyResourceTier(a)) === "primary" ? 1 : 0;
+      const bPri = (b.tier || classifyResourceTier(b)) === "primary" ? 1 : 0;
+      if (bPri !== aPri) return bPri - aPri;
       return Number(b.updatedAt || 0) - Number(a.updatedAt || 0);
     });
   }
@@ -2986,6 +4028,9 @@ export class ResourceManager {
           const canonical = memoCanonical(absP);
           const kind = detectResourceKindFromPath(canonical);
           const ext = path.extname(canonical).toLowerCase();
+          if ((kind === "doc" || kind === "evidence") && isNoisyAutoFilePath(canonical, { baseDir: memberCwd, kind })) {
+            continue;
+          }
           if (kind === "doc") {
             const diffSummary = w.diffStats
               ? `${w.verb || "Edited"} (+${w.diffStats.added || 0}/-${w.diffStats.removed || 0})`
@@ -3003,6 +4048,7 @@ export class ResourceManager {
                 summary: diffSummary,
                 status: "info",
                 source: "auto",
+                tier: "primary",
                 memberId,
                 memberLabel,
                 createdAt: msgTs,
@@ -3024,6 +4070,7 @@ export class ResourceManager {
                 summary: `${w.verb || "Created"} by ${memberLabel || "Agent"}`,
                 status: "info",
                 source: "auto",
+                tier: "primary",
                 memberId,
                 memberLabel,
                 createdAt: msgTs,
@@ -3034,13 +4081,14 @@ export class ResourceManager {
         }
       }
 
-      // run_command -> test results & localhost URLs
+      // run_command -> test results & valuable preview URLs
       if (toolName === "run_command") {
         const cmd = String(w.rawCommand || paramsObj?.CommandLine || w.target || "").trim();
         const rawOut = String(w.fullOutput || w.outputPreview || "");
         const cleanOut = stripAnsi(rawOut).trim();
 
-        if (cmd && isTestOrCheckCommand(cmd)) {
+        const testMatch = cmd ? matchTestOrCheckCommand(cmd) : null;
+        if (testMatch) {
           const normCmd = normalizeCommandKey(cmd);
           const dedupeKey = `test:cmd:${shortHash(`${memberCwd}::${normCmd}`, 14)}`;
           const exitCode = w.exitCode !== undefined ? w.exitCode : null;
@@ -3054,7 +4102,7 @@ export class ResourceManager {
                   ? "failed"
                   : "passed";
           const logPreview = clipTextPreserveEnds(cleanOut, MAX_LOG_PREVIEW_CHARS);
-          const title = normCmd.length > 72 ? `${normCmd.slice(0, 69)}...` : normCmd;
+          const title = formatAutoTestTitle(cmd, stats, testMatch);
 
           entries.push({
             _needsTestLogFile: Boolean(cleanOut),
@@ -3074,6 +4122,7 @@ export class ResourceManager {
               logPreview,
               logFile: "",
               source: "auto",
+              tier: "secondary",
               memberId,
               memberLabel,
               createdAt: msgTs,
@@ -3082,28 +4131,30 @@ export class ResourceManager {
           });
         }
 
-        // Detect localhost / preview URLs printed by run_command
+        // Detect valuable preview URLs printed by run_command (skip test/probe/API/health/workbench noise)
         if (cleanOut) {
-          for (const url of extractUrlsFromText(cleanOut)) {
-            if (LOCAL_URL_RE.test(url)) {
-              const normalizedUrl = url.replace("://0.0.0.0:", "://127.0.0.1:").replace("://[::1]:", "://127.0.0.1:");
-              entries.push({
-                candidate: {
-                  dedupeKey: `browser:url:${normalizedUrl}`,
-                  kind: "browser",
-                  subtype: "local_url",
-                  title: normalizedUrl.replace(/^https?:\/\//i, ""),
-                  url: normalizedUrl,
-                  summary: `来自命令输出 (${memberLabel || "Agent"})`,
-                  status: "info",
-                  source: "auto",
-                  memberId,
-                  memberLabel,
-                  createdAt: msgTs,
-                  updatedAt: msgTs,
-                },
-              });
-            }
+          for (const { url, line } of extractUrlsWithContext(cleanOut)) {
+            if (!isLocalOrPreviewUrl(url)) continue;
+            if (isNoisyAutoUrl(url, { contextLine: line, command: cmd, fromCommandOutput: true })) continue;
+            const normalizedUrl = url.replace("://0.0.0.0:", "://127.0.0.1:").replace("://[::1]:", "://127.0.0.1:");
+            const isPreview = isPreviewDomainUrl(normalizedUrl);
+            entries.push({
+              candidate: {
+                dedupeKey: `browser:url:${normalizedUrl}`,
+                kind: "browser",
+                subtype: isPreview ? "preview_url" : "local_url",
+                title: normalizedUrl.replace(/^https?:\/\//i, ""),
+                url: normalizedUrl,
+                summary: `来自命令输出 (${memberLabel || "Agent"})`,
+                status: "info",
+                source: "auto",
+                tier: isPreview ? "primary" : "secondary",
+                memberId,
+                memberLabel,
+                createdAt: msgTs,
+                updatedAt: msgTs,
+              },
+            });
           }
         }
       }
@@ -3111,19 +4162,22 @@ export class ResourceManager {
 
     // 1b. URLs mentioned in message text
     if (msg.text) {
-      for (const url of extractUrlsFromText(msg.text)) {
-        if (LOCAL_URL_RE.test(url)) {
+      for (const { url, line } of extractUrlsWithContext(msg.text)) {
+        if (isLocalOrPreviewUrl(url)) {
+          if (isNoisyAutoUrl(url, { contextLine: line, fromCommandOutput: false })) continue;
           const normalizedUrl = url.replace("://0.0.0.0:", "://127.0.0.1:").replace("://[::1]:", "://127.0.0.1:");
+          const isPreview = isPreviewDomainUrl(normalizedUrl);
           entries.push({
             candidate: {
               dedupeKey: `browser:url:${normalizedUrl}`,
               kind: "browser",
-              subtype: "local_url",
+              subtype: isPreview ? "preview_url" : "local_url",
               title: normalizedUrl.replace(/^https?:\/\//i, ""),
               url: normalizedUrl,
               summary: `对话提及 (${memberLabel || "消息"})`,
               status: "info",
               source: "auto",
+              tier: isPreview ? "primary" : "secondary",
               memberId,
               memberLabel,
               createdAt: msgTs,
@@ -3131,6 +4185,7 @@ export class ResourceManager {
             },
           });
         } else if (DOC_URL_PATTERNS.some((re) => re.test(url))) {
+          if (isNoisyAutoUrl(url, { contextLine: line, fromCommandOutput: false })) continue;
           let hostTitle = url;
           try {
             const u = new URL(url);
@@ -3149,6 +4204,7 @@ export class ResourceManager {
               summary: `文档链接 (${memberLabel || "消息"})`,
               status: "info",
               source: "auto",
+              tier: "primary",
               memberId,
               memberLabel,
               createdAt: msgTs,
@@ -3173,6 +4229,7 @@ export class ResourceManager {
               summary: "对话提及的变更请求链接",
               status: "info",
               source: "auto",
+              tier: "primary",
               memberId,
               memberLabel,
               createdAt: msgTs,
@@ -3316,18 +4373,6 @@ export class ResourceManager {
 
     const beforeList = existingList.slice();
 
-    const byKey = new Map();
-    const orderKeys = [];
-    for (const item of existingList) {
-      if (!item || typeof item !== "object") continue;
-      const key =
-        item.dedupeKey ||
-        `${item.kind || "artifact"}:${item.path || item.url || item.command || item.id}`;
-      const normalized = this._buildResourceRecord({ ...item, dedupeKey: key }, item);
-      if (!byKey.has(key)) orderKeys.push(key);
-      byKey.set(key, normalized);
-    }
-
     const canonMap = new Map();
     const memoCanonical = (p) => {
       if (!p) return "";
@@ -3346,6 +4391,37 @@ export class ResourceManager {
 
     const workspaces = this.getChatWorkspaces(chat, fallbackCwd);
     const primaryCwd = workspaces[0]?.path || (fallbackCwd ? memoCanonical(fallbackCwd) : "");
+
+    const byKey = new Map();
+    const orderKeys = [];
+    for (const item of existingList) {
+      if (!item || typeof item !== "object") continue;
+      // Prune legacy low-value auto-captured noise resources on sync while keeping pinned/manual/agent/preview/MR/evidence/deliverable docs
+      if (isNoisyAutoResource(item, { primaryCwd })) continue;
+      const key =
+        item.dedupeKey ||
+        `${item.kind || "artifact"}:${item.path || item.url || item.command || item.id}`;
+      const patchItem = { ...item, dedupeKey: key };
+      if (
+        patchItem.source === "auto" &&
+        !patchItem.manual &&
+        patchItem.kind === "test" &&
+        patchItem.command &&
+        (patchItem.title === patchItem.command ||
+          patchItem.title === normalizeCommandKey(patchItem.command) ||
+          patchItem.title.startsWith("cd ") ||
+          patchItem.title.includes("&&") ||
+          patchItem.title.endsWith("..."))
+      ) {
+        patchItem.title = formatAutoTestTitle(patchItem.command, patchItem.testStats);
+      }
+      if (patchItem.source === "auto" && patchItem.kind === "browser" && isPreviewDomainUrl(patchItem.url)) {
+        patchItem.subtype = "preview_url";
+      }
+      const normalized = this._buildResourceRecord(patchItem, item);
+      if (!byKey.has(key)) orderKeys.push(key);
+      byKey.set(key, normalized);
+    }
 
     const memberCwdCache = new Map();
     const resolveMemberCwd = (memberId) => {
@@ -3466,6 +4542,7 @@ export class ResourceManager {
             const canonical = memoCanonical(filePath);
             const mtime = Number(stat.mtimeMs || Date.now());
             if (ext === ".md" || ext === ".mdx") {
+              if (isNoisyAutoFilePath(canonical, { baseDir: brainConvDir, kind: "doc", isBrain: true })) return;
               watchPath(canonical, mtime);
               const heading = extractMarkdownTitle(canonical, stat);
               upsertExtracted({
@@ -3479,12 +4556,14 @@ export class ResourceManager {
                 summary: `产物文档 (${m.label || m.role || "Agent"})`,
                 status: "info",
                 source: "auto",
+                tier: "primary",
                 memberId: m.id || "",
                 memberLabel: m.label || "",
                 createdAt: Number(stat.birthtimeMs || mtime),
                 updatedAt: mtime,
               });
             } else if (EVIDENCE_IMAGE_EXTS.has(ext) || VIDEO_EXTS.has(ext)) {
+              if (isNoisyAutoFilePath(canonical, { baseDir: brainConvDir, kind: "evidence", isBrain: true })) return;
               const rawUrl = makeRawFileUrl(canonical);
               upsertExtracted({
                 dedupeKey: `evidence:path:${canonical}`,
@@ -3498,6 +4577,7 @@ export class ResourceManager {
                 summary: `产物佐证 (${m.label || m.role || "Agent"})`,
                 status: "info",
                 source: "auto",
+                tier: "primary",
                 memberId: m.id || "",
                 memberLabel: m.label || "",
                 createdAt: Number(stat.birthtimeMs || mtime),
@@ -3564,6 +4644,7 @@ export class ResourceManager {
         status: srv.status,
         summary: serverSummary,
         source: "preview_server",
+        tier: srv.status === "running" || srv.status === "starting" ? "primary" : "secondary",
         meta: {
           mode: srv.mode,
           port: srv.port,
@@ -3626,7 +4707,17 @@ export class ResourceManager {
       }
       for (const d of dirents) {
         if (seen >= 100) return;
-        if (d.name === ".system_generated" || d.name.startsWith(".")) continue;
+        const lowerName = d.name.toLowerCase();
+        if (
+          d.name === ".system_generated" ||
+          d.name.startsWith(".") ||
+          lowerName === "scratch" ||
+          lowerName === "node_modules" ||
+          lowerName === "tmp" ||
+          lowerName === "temp"
+        ) {
+          continue;
+        }
         const full = path.join(dir, d.name);
         if (d.isDirectory()) {
           walk(full, depth + 1);
@@ -3686,7 +4777,9 @@ export class ResourceManager {
     if (!subtype) {
       if (kind === "evidence") subtype = VIDEO_EXTS.has(ext) ? "video" : "image";
       else if (kind === "doc") subtype = resolvedPath ? (ext === ".pdf" ? "pdf" : "markdown") : "external_doc";
-      else if (kind === "browser") subtype = LOCAL_URL_RE.test(rawUrl) ? "local_url" : "external_url";
+      else if (kind === "browser") {
+        subtype = isPreviewDomainUrl(rawUrl) ? "preview_url" : LOCAL_URL_RE.test(rawUrl) ? "local_url" : "external_url";
+      }
       else if (kind === "test") subtype = "command";
       else subtype = "file";
     }
@@ -3758,6 +4851,7 @@ export class ResourceManager {
     if (patch.meta && typeof patch.meta === "object") {
       res.meta = { ...(res.meta || {}), ...patch.meta };
     }
+    res.tier = classifyResourceTier(res);
     res.updatedAt = Date.now();
     this._sortResourcesInPlace(chat.resources);
     this._bumpChatMutationVer(chat.id);
@@ -5585,8 +6679,12 @@ export class ResourceManager {
     let testsFailed = 0;
     let browsers = 0;
     let evidence = 0;
+    let primaryTotal = 0;
+    let secondaryTotal = 0;
 
     for (const r of visible) {
+      if ((r.tier || classifyResourceTier(r)) === "primary") primaryTotal++;
+      else secondaryTotal++;
       if (r.kind === "doc") docs++;
       else if (r.kind === "test") {
         tests++;
@@ -5601,6 +6699,8 @@ export class ResourceManager {
 
     return {
       total: visible.length,
+      primaryTotal,
+      secondaryTotal,
       docs,
       tests,
       testsFailed,
