@@ -11179,6 +11179,15 @@ private final class NativeVoiceDictationController {
     private var configChangeObserver: NSObjectProtocol?
     private var hasDeliveredTranscript: Bool = false
     private var didFallbackToServer: Bool = false
+    private var isSessionFinalized: Bool = false
+    private var committedText: String = ""
+    private var activeUtteranceText: String = ""
+    private var lastEmittedTranscript: String = ""
+    private var lastEmittedIsFinal: Bool = false
+    private var lastSegmentFirstTimestamp: TimeInterval?
+    private var lastSegmentEndTimestamp: TimeInterval?
+    private var lastTranscriptWallTime: TimeInterval = 0
+    private var transcriptEventSeq: UInt64 = 0
 
     init(
         appDisplayName: String,
@@ -11203,11 +11212,13 @@ private final class NativeVoiceDictationController {
         }
 
         teardownActiveEngineAndTask()
+        resetTranscriptAccumulation()
         activeSessionId = sessionId
         activeLang = lang.isEmpty ? "zh-CN" : lang
         activeInterimResults = interimResults
         hasDeliveredTranscript = false
         didFallbackToServer = false
+        isSessionFinalized = false
 
         // Guard against missing Info.plist TCC usage descriptions (prevents SIGABRT on non-bundled runs)
         let micUsage = (Bundle.main.object(forInfoDictionaryKey: "NSMicrophoneUsageDescription") as? String)?
@@ -11268,8 +11279,10 @@ private final class NativeVoiceDictationController {
         if let targetId = sessionId, !targetId.isEmpty, targetId != currentId {
             return
         }
+        isSessionFinalized = true
         activeSessionId = nil
         teardownActiveEngineAndTask()
+        resetTranscriptAccumulation()
         log("nativeVoice stopped session=\(currentId)")
         if emitEnd {
             emitEvent([
@@ -11400,6 +11413,7 @@ private final class NativeVoiceDictationController {
             queue: .main
         ) { [weak self] _ in
             guard let self = self,
+                  !self.isSessionFinalized,
                   self.activeSessionId == sessionId,
                   self.pipelineGeneration == generation else { return }
             if self.hasDeliveredTranscript {
@@ -11437,21 +11451,16 @@ private final class NativeVoiceDictationController {
         let task = recognizer.recognitionTask(with: request) { [weak self] result, error in
             DispatchQueue.main.async {
                 guard let self = self,
+                      !self.isSessionFinalized,
                       self.activeSessionId == sessionId,
                       self.pipelineGeneration == generation else { return }
                 if let result = result {
-                    let text = result.bestTranscription.formattedString
-                    if !text.isEmpty {
-                        self.hasDeliveredTranscript = true
-                        self.emitEvent([
-                            "type": "voiceTranscript",
-                            "sessionId": sessionId,
-                            "transcript": text,
-                            "isFinal": result.isFinal,
-                        ])
-                    }
-                    if result.isFinal {
-                        self.finishSession(sessionId: sessionId, reason: "final")
+                    self.handleRecognitionResult(
+                        result,
+                        sessionId: sessionId,
+                        generation: generation
+                    )
+                    if self.isSessionFinalized || self.activeSessionId != sessionId {
                         return
                     }
                 }
@@ -11477,7 +11486,7 @@ private final class NativeVoiceDictationController {
     }
 
     private func handleRecognitionError(_ error: Error, sessionId: String, generation: UInt64, wasOnDevice: Bool) {
-        guard activeSessionId == sessionId, pipelineGeneration == generation else { return }
+        guard !isSessionFinalized, activeSessionId == sessionId, pipelineGeneration == generation else { return }
         let nsErr = error as NSError
         let code = nsErr.code
         let desc = nsErr.localizedDescription
@@ -11506,6 +11515,7 @@ private final class NativeVoiceDictationController {
             didFallbackToServer = true
             log("nativeVoice on-device failed before transcript, retrying with server recognition session=\(sessionId)")
             teardownActiveEngineAndTask()
+            resetTranscriptAccumulation()
             beginRecognitionPipeline(sessionId: sessionId, preferOnDevice: false)
             return
         }
@@ -11541,10 +11551,312 @@ private final class NativeVoiceDictationController {
         )
     }
 
+    private func resetTranscriptAccumulation() {
+        committedText = ""
+        activeUtteranceText = ""
+        lastEmittedTranscript = ""
+        lastEmittedIsFinal = false
+        lastSegmentFirstTimestamp = nil
+        lastSegmentEndTimestamp = nil
+        lastTranscriptWallTime = 0
+        transcriptEventSeq = 0
+    }
+
+    private func stripTrailingPunctuation(_ text: String) -> String {
+        let punctSet = CharacterSet(charactersIn: " \t\n\r.,!?;:，。！？；：、…~～")
+        var scalars = text.unicodeScalars
+        while let last = scalars.last, punctSet.contains(last) {
+            scalars.removeLast()
+        }
+        return String(scalars)
+    }
+
+    private func isAsciiAlnum(_ ch: Character?) -> Bool {
+        guard let scalar = ch?.unicodeScalars.first, ch?.unicodeScalars.count == 1 else {
+            return false
+        }
+        return (scalar.value >= 48 && scalar.value <= 57)
+            || (scalar.value >= 65 && scalar.value <= 90)
+            || (scalar.value >= 97 && scalar.value <= 122)
+    }
+
+    private func commonPrefixLength(_ a: String, _ b: String) -> Int {
+        var count = 0
+        var iA = a.startIndex
+        var iB = b.startIndex
+        while iA < a.endIndex && iB < b.endIndex && a[iA] == b[iB] {
+            count += 1
+            iA = a.index(after: iA)
+            iB = b.index(after: iB)
+        }
+        return count
+    }
+
+    private func commonSuffixLength(_ a: String, _ b: String) -> Int {
+        let aChars = Array(a)
+        let bChars = Array(b)
+        let limit = min(aChars.count, bChars.count)
+        var count = 0
+        while count < limit && aChars[aChars.count - 1 - count] == bChars[bChars.count - 1 - count] {
+            count += 1
+        }
+        return count
+    }
+
+    private func longestCommonSubstringLength(_ a: String, _ b: String) -> Int {
+        let aAll = Array(a)
+        let bAll = Array(b)
+        guard !aAll.isEmpty && !bAll.isEmpty else { return 0 }
+        let s1 = aAll.count > 96 ? Array(aAll.suffix(96)) : aAll
+        let s2 = bAll.count > 96 ? Array(bAll.prefix(96)) : bAll
+        var prev = Array(repeating: 0, count: s2.count + 1)
+        var best = 0
+        for i in 1...s1.count {
+            var curr = Array(repeating: 0, count: s2.count + 1)
+            for j in 1...s2.count {
+                if s1[i - 1] == s2[j - 1] {
+                    curr[j] = prev[j - 1] + 1
+                    if curr[j] > best {
+                        best = curr[j]
+                    }
+                }
+            }
+            prev = curr
+        }
+        return best
+    }
+
+    private func positionalOverlapRatio(_ a: String, _ b: String) -> Double {
+        let aChars = Array(a)
+        let bChars = Array(b)
+        let limit = min(aChars.count, bChars.count)
+        guard limit > 0 else { return 0 }
+        var same = 0
+        for i in 0..<limit where aChars[i] == bChars[i] {
+            same += 1
+        }
+        return Double(same) / Double(limit)
+    }
+
+    private func isSameUtteranceRevision(_ prev: String, _ next: String) -> Bool {
+        let prevCore = stripTrailingPunctuation(prev)
+        let nextCore = stripTrailingPunctuation(next)
+        let a = prevCore.isEmpty ? prev : prevCore
+        let b = nextCore.isEmpty ? next : nextCore
+        if next.hasPrefix(prev) || prev.hasPrefix(next) { return true }
+        if a.count >= 2 && (next.hasPrefix(a) || b.hasPrefix(a) || b.contains(a)) { return true }
+        if b.count >= 2 && a.contains(b) { return true }
+        if commonPrefixLength(a, b) >= 2 { return true }
+
+        // 1-2 char head homophone correction (e.g. "给我发一下语音输入" -> "帮我发一下语音输入的问题")
+        let aChars = Array(a)
+        if aChars.count >= 3 {
+            let tail1 = String(aChars.dropFirst(1))
+            if tail1.count >= 3 && b.contains(tail1) { return true }
+        }
+        if aChars.count >= 5 {
+            let tail2 = String(aChars.dropFirst(2))
+            if tail2.count >= 3 && b.contains(tail2) { return true }
+        }
+
+        let suffixLen = commonSuffixLength(a, b)
+        let minLen = min(a.count, b.count)
+        if suffixLen >= 3 || (minLen <= 4 && suffixLen >= 2) { return true }
+
+        if minLen >= 3 {
+            let lcsLen = longestCommonSubstringLength(a, b)
+            if lcsLen >= 3 && Double(lcsLen) / Double(a.count) >= 0.5 { return true }
+        }
+
+        if b.count >= a.count && positionalOverlapRatio(a, b) >= 0.5 { return true }
+        return false
+    }
+
+    private func mergeOverlappingTranscript(_ base: String, _ next: String) -> String {
+        let aTrim = base.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bTrim = next.trimmingCharacters(in: .whitespacesAndNewlines)
+        if aTrim.isEmpty { return bTrim }
+        if bTrim.isEmpty { return aTrim }
+
+        let aCore = stripTrailingPunctuation(aTrim)
+        let bCore = stripTrailingPunctuation(bTrim)
+
+        if aTrim == bTrim { return aTrim }
+        if !aCore.isEmpty && !bCore.isEmpty && aCore == bCore {
+            return bTrim.count >= aTrim.count ? bTrim : aTrim
+        }
+        if bTrim.hasPrefix(aTrim) {
+            return bTrim
+        }
+        if aCore.count >= 2 && bTrim.hasPrefix(aCore) {
+            return bTrim
+        }
+        if bTrim.count >= 2 && aTrim.hasSuffix(bTrim) {
+            return aTrim
+        }
+        if bCore.count >= 2 && aCore.hasSuffix(bCore) {
+            if aTrim == aCore && bTrim.count > bCore.count {
+                let tailIdx = bTrim.index(bTrim.startIndex, offsetBy: bCore.count)
+                return aTrim + String(bTrim[tailIdx...])
+            }
+            return aTrim
+        }
+
+        // Suffix-prefix overlap dedup (require >= 2 chars and ASCII word boundary)
+        let aChars = Array(aTrim)
+        let bChars = Array(bTrim)
+        let maxK = min(aChars.count, bChars.count)
+        if maxK >= 2 {
+            for k in stride(from: maxK, through: 2, by: -1) {
+                var matched = true
+                for offset in 0..<k {
+                    if aChars[aChars.count - k + offset] != bChars[offset] {
+                        matched = false
+                        break
+                    }
+                }
+                if !matched { continue }
+                let overlapStr = String(bChars[0..<k])
+                if overlapStr.trimmingCharacters(in: .whitespacesAndNewlines).count < 2 {
+                    continue
+                }
+                let containsNonAscii = overlapStr.unicodeScalars.contains { $0.value > 127 }
+                if !containsNonAscii {
+                    let beforeOverlap = aChars.count > k ? aChars[aChars.count - k - 1] : nil
+                    let afterOverlap = bChars.count > k ? bChars[k] : nil
+                    if isAsciiAlnum(beforeOverlap) || isAsciiAlnum(afterOverlap) {
+                        continue
+                    }
+                }
+                let tail = String(bChars[k...])
+                return aTrim + tail
+            }
+        }
+
+        let sep = (isAsciiAlnum(aTrim.last) && isAsciiAlnum(bTrim.first)) ? " " : ""
+        return "\(aTrim)\(sep)\(bTrim)"
+    }
+
+    private func mergeTranscriptOrFallback(_ committed: String, _ active: String, _ fallback: String) -> String {
+        let merged = mergeOverlappingTranscript(committed, active)
+        return merged.isEmpty ? fallback : merged
+    }
+
+    private func handleRecognitionResult(
+        _ result: SFSpeechRecognitionResult,
+        sessionId: String,
+        generation: UInt64
+    ) {
+        guard !isSessionFinalized,
+              activeSessionId == sessionId,
+              pipelineGeneration == generation else { return }
+
+        let rawText = result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
+        let segments = result.bestTranscription.segments
+        let firstTs = segments.first?.timestamp
+        let endTs = segments.last.map { $0.timestamp + $0.duration }
+        let nowWall = ProcessInfo.processInfo.systemUptime
+
+        if rawText.isEmpty {
+            if !result.isFinal {
+                if !activeUtteranceText.isEmpty {
+                    committedText = mergeOverlappingTranscript(committedText, activeUtteranceText)
+                    activeUtteranceText = ""
+                }
+                return
+            }
+            let finalAgg = mergeTranscriptOrFallback(committedText, activeUtteranceText, lastEmittedTranscript)
+            if !finalAgg.isEmpty && (finalAgg != lastEmittedTranscript || !lastEmittedIsFinal) {
+                lastEmittedTranscript = finalAgg
+                lastEmittedIsFinal = true
+                transcriptEventSeq &+= 1
+                hasDeliveredTranscript = true
+                emitEvent([
+                    "type": "voiceTranscript",
+                    "sessionId": sessionId,
+                    "transcript": finalAgg,
+                    "isFinal": true,
+                    "seq": transcriptEventSeq,
+                    "aggregated": true,
+                ])
+            }
+            finishSession(sessionId: sessionId, reason: "final")
+            return
+        }
+
+        if activeUtteranceText.isEmpty {
+            activeUtteranceText = rawText
+        } else {
+            let prev = activeUtteranceText
+
+            if !committedText.isEmpty && rawText.hasPrefix(committedText) {
+                committedText = ""
+                activeUtteranceText = rawText
+            } else if !result.isFinal && prev.count >= 4 && prev.hasPrefix(rawText) && rawText.count * 2 < prev.count {
+                // Suppress transient partial shrinkage jitter before finalization
+                return
+            } else {
+                let isSameUtterance = isSameUtteranceRevision(prev, rawText)
+
+                var tsReset = false
+                if let ft = firstTs, let prevFirst = lastSegmentFirstTimestamp {
+                    if ft + 0.08 < prevFirst {
+                        tsReset = true
+                    } else if let prevEnd = lastSegmentEndTimestamp,
+                              ft >= prevEnd - 0.12 && ft > prevFirst + 0.4 {
+                        tsReset = true
+                    }
+                }
+                let wallPaused = lastTranscriptWallTime > 0 && (nowWall - lastTranscriptWallTime) >= 0.8
+
+                // Only split into a new committed segment when the text is NOT a same-utterance revision
+                // AND there is an actual acoustic timestamp reset or wall-clock pause (never force-split
+                // purely by length while firstTs is continuous and unpaused).
+                if !isSameUtterance && prev.count >= 2 && (tsReset || wallPaused) {
+                    committedText = mergeOverlappingTranscript(committedText, prev)
+                    activeUtteranceText = rawText
+                } else {
+                    activeUtteranceText = rawText
+                }
+            }
+        }
+
+        lastSegmentFirstTimestamp = firstTs
+        lastSegmentEndTimestamp = endTs
+        lastTranscriptWallTime = nowWall
+
+        let merged = mergeOverlappingTranscript(committedText, activeUtteranceText)
+        if !merged.isEmpty {
+            let isDuplicateFrame =
+                merged == lastEmittedTranscript
+                && (result.isFinal == lastEmittedIsFinal || (!result.isFinal && lastEmittedIsFinal))
+            if !isDuplicateFrame {
+                hasDeliveredTranscript = true
+                lastEmittedTranscript = merged
+                lastEmittedIsFinal = result.isFinal
+                transcriptEventSeq &+= 1
+                emitEvent([
+                    "type": "voiceTranscript",
+                    "sessionId": sessionId,
+                    "transcript": merged,
+                    "isFinal": result.isFinal,
+                    "seq": transcriptEventSeq,
+                    "aggregated": true,
+                ])
+            }
+        }
+
+        if result.isFinal {
+            finishSession(sessionId: sessionId, reason: "final")
+        }
+    }
+
     private func finishSession(sessionId: String, reason: String) {
-        guard activeSessionId == sessionId else { return }
+        guard !isSessionFinalized, activeSessionId == sessionId else { return }
+        isSessionFinalized = true
         activeSessionId = nil
         teardownActiveEngineAndTask()
+        resetTranscriptAccumulation()
         emitEvent([
             "type": "voiceEnd",
             "sessionId": sessionId,
@@ -11553,9 +11865,11 @@ private final class NativeVoiceDictationController {
     }
 
     private func failSession(sessionId: String, code: String, message: String) {
-        guard activeSessionId == sessionId else { return }
+        guard !isSessionFinalized, activeSessionId == sessionId else { return }
+        isSessionFinalized = true
         activeSessionId = nil
         teardownActiveEngineAndTask()
+        resetTranscriptAccumulation()
         emitEvent([
             "type": "voiceError",
             "sessionId": sessionId,

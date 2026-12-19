@@ -6749,14 +6749,20 @@ function restoreComposerState(container, snap, expectedDraftKey, { slotName = ""
   const input = container?.querySelector?.("[data-composer-input]");
   if (input && expectedDraftKey) {
     if (state.drafts.has(expectedDraftKey)) {
-      input.value = state.drafts.get(expectedDraftKey);
+      const savedDraft = state.drafts.get(expectedDraftKey);
+      if (input.value !== savedDraft) {
+        input.value = savedDraft;
+      }
     }
     window.WorkbenchSelectionComment?.syncComposerComments?.(container, expectedDraftKey);
     autoResizeTextarea(input);
-    input.addEventListener("input", () => {
-      state.drafts.set(expectedDraftKey, input.value);
-      autoResizeTextarea(input);
-    });
+    if (!input._draftSyncBound) {
+      input._draftSyncBound = true;
+      input.addEventListener("input", () => {
+        state.drafts.set(expectedDraftKey, input.value);
+        autoResizeTextarea(input);
+      });
+    }
     if (snap?.wasFocused && snap?.draftKey === expectedDraftKey) {
       input.focus();
       if (snap.selStart !== null && snap.selEnd !== null) {
@@ -7257,6 +7263,8 @@ function renderNewChatPane(container) {
 
   const submitNewChat = async () => {
     if (state.newChat.submitting) return;
+    t3Ctrl?.cancelVoiceRefine?.();
+    t3Ctrl?.stopVoice?.();
     newMentionCtrl.close();
     const liveInput = container.querySelector("[data-composer-input]");
     const text = (
@@ -7552,7 +7560,13 @@ function renderSlot(slotName, container, view, { force = false } = {}) {
     window.WorkbenchAutomationsPanel?.renderInto?.(null);
   }
   window.WorkbenchSelectionComment?.hidePopover?.();
-  window.WorkbenchVoiceInput?.stopIfInside?.(container);
+  const isSameCollabChatDom =
+    !force &&
+    view?.kind === "chat" &&
+    Boolean(container?._gcRenderMeta && container._gcRenderMeta.chatId === view.id && container.querySelector?.(".gc-column"));
+  if (!isSameCollabChatDom) {
+    window.WorkbenchVoiceInput?.stopIfInside?.(container);
+  }
   state.slotKeys[slotName] = nextKey;
   state.liveRenderKeys[slotName] = "";
   _arStructuralKeys[slotName] = "";
@@ -13161,6 +13175,7 @@ function renderT3ComposerHtml({
         <div class="composer-box t3-composer-box ${hasVisibleTopBar ? "has-reply-bar" : ""} ${isExpanded ? "is-expanded" : ""} ${isPlan ? "is-plan-mode" : ""}" data-t3-box>
           ${allowAttachments ? '<div class="t3-drop-overlay" data-t3-drop-overlay><span>松开鼠标以添加图片 / 文件附件</span></div>' : ""}
           <div class="t3-attach-strip ${attachments.length ? "" : "hidden"}" data-t3-attach-strip>${renderComposerAttachmentStripHtml(attachments)}</div>
+          <div class="voice-refine-host hidden" data-t3-voice-refine-host></div>
           <div class="t3-textarea-wrap ${isExpanded ? "has-expand-btn" : ""}" data-t3-textarea-wrap>
             <textarea class="composer-textarea" rows="2" data-composer-input data-draft-key="${esc(draftKey)}" placeholder="${esc(placeholder)}"></textarea>
             <button type="button" class="t3-expand-btn ${isExpanded ? "" : "hidden"}" data-t3-expand-btn title="${isExpanded ? "收起输入框" : "展开多行编辑"}" aria-label="展开或收起输入框">
@@ -13175,6 +13190,7 @@ function renderT3ComposerHtml({
             </div>
             <div class="t3-bar-right">
               <span class="t3-char-meta hidden" data-t3-char-meta></span>
+              <button type="button" class="t3-icon-chip t3-voice-refine-btn hidden" data-t3-voice-refine-btn title="结合上下文优化当前草稿" aria-label="结合上下文优化当前草稿">${SVG.sparkles}</button>
               <button type="button" class="t3-icon-chip t3-voice-btn" data-t3-voice-btn title="语音听写 (Alt+Shift+V)" aria-label="语音听写">${SVG.mic}</button>
               ${
                 allowStop || busy
@@ -13224,6 +13240,7 @@ function bindT3Composer(
   {
     draftKey,
     paneKind,
+    chatId = "",
     provider = "agy",
     model = "",
     effort = "",
@@ -13274,8 +13291,10 @@ function bindT3Composer(
   let curTargetLabel = String(targetMemberLabel || "").trim();
 
   let openPopoverKind = "";
+  let voiceCtrl = null;
 
   const syncT3SendState = () => {
+    voiceCtrl?._syncUi?.();
     if (!sendBtn) return;
     if (sendBtn.dataset?.sending === "1" || (paneKind === "new" && state.newChat.submitting)) {
       sendBtn.disabled = true;
@@ -14366,19 +14385,56 @@ function bindT3Composer(
 
   // Voice Dictation button (macOS Native Speech Bridge / Web Speech API via window.WorkbenchVoiceInput)
   const voiceBtn = container.querySelector("[data-t3-voice-btn]");
-  const voiceCtrl =
+  const voiceRefineBtn = container.querySelector("[data-t3-voice-refine-btn]");
+  const voiceRefineHost = container.querySelector("[data-t3-voice-refine-host]");
+  const resolvedVoiceChatId =
+    String(chatId || "").trim() ||
+    (paneKind === "chat" && String(draftKey || "").startsWith("chat:") ? String(draftKey).slice(5) : "");
+  const syncComposerAfterVoiceMutation = () => {
+    state.drafts.set(draftKey, input.value);
+    autoResizeTextarea(input);
+    syncExpandBtnVisibility();
+    refreshCharMeta();
+    syncT3SendState();
+    onInputChange?.();
+  };
+  voiceCtrl =
     voiceBtn && window.WorkbenchVoiceInput?.attach
       ? window.WorkbenchVoiceInput.attach(voiceBtn, input, {
           lang: "zh-CN",
           showToast,
-          onTranscript: () => {
-            state.drafts.set(draftKey, input.value);
-            autoResizeTextarea(input);
-            syncExpandBtnVisibility();
-            refreshCharMeta();
-            syncT3SendState();
-            onInputChange?.();
+          manualRefineBtnEl: voiceRefineBtn,
+          refineHostEl: voiceRefineHost,
+          getRefineConfig: () => ({
+            refineEnabled: state.config?.voice?.refineEnabled !== false,
+            refineMode: state.config?.voice?.refineMode || state.config?.voice?.mode || "auto",
+            processTimeoutMs: state.config?.voice?.processTimeoutMs,
+          }),
+          getRefineContext: () => {
+            const liveChat =
+              paneKind === "chat" && resolvedVoiceChatId
+                ? state.chats.find((c) => c.id === resolvedVoiceChatId) || null
+                : null;
+            const liveWs = liveChat ? resolveChatWorkspace(liveChat) : activeWorkspace;
+            const liveCwd =
+              paneKind === "new" && typeof getEffectiveNewChatSettings === "function"
+                ? getEffectiveNewChatSettings().cwd || cwd || ""
+                : liveChat?.defaultCwd || cwd || "";
+            return {
+              chatId: paneKind === "chat" ? resolvedVoiceChatId : "",
+              cwd: liveCwd,
+              workspaceName: liveWs?.name || "",
+              workspaceId: liveWs?.id || liveChat?.workspaceId || "",
+            };
           },
+          refineRequest: (payload, { signal } = {}) =>
+            api("/api/voice/refine", {
+              method: "POST",
+              body: JSON.stringify(payload),
+              signal,
+            }),
+          onTranscript: syncComposerAfterVoiceMutation,
+          onValueChange: syncComposerAfterVoiceMutation,
         })
       : null;
 
@@ -14427,6 +14483,7 @@ function bindT3Composer(
   const pickSlashCommand = async (item) => {
     closeSlashMenu();
     if (!item) return;
+    voiceCtrl?.cancelRefine?.();
     if (item.immediate) {
       input.value = "";
       state.drafts.set(draftKey, "");
@@ -14514,6 +14571,7 @@ function bindT3Composer(
   document.addEventListener("click", onDocClick);
 
   const handleSubmit = async () => {
+    voiceCtrl?.cancelRefine?.();
     voiceCtrl?.stop?.();
     const raw = input.value.trim();
     // Intercept parameterized or bare slash commands when submitted
@@ -14624,6 +14682,7 @@ function bindT3Composer(
       const cur = state.inputHistoryCursor.has(draftKey) ? state.inputHistoryCursor.get(draftKey) : hist.length;
       const nextIdx = Math.max(0, cur - 1);
       state.inputHistoryCursor.set(draftKey, nextIdx);
+      voiceCtrl?.cancelRefine?.();
       input.value = hist[nextIdx] || "";
       state.drafts.set(draftKey, input.value);
       autoResizeTextarea(input);
@@ -14642,6 +14701,7 @@ function bindT3Composer(
         ev.preventDefault();
         const nextIdx = cur + 1;
         state.inputHistoryCursor.set(draftKey, nextIdx);
+        voiceCtrl?.cancelRefine?.();
         input.value = nextIdx < hist.length ? hist[nextIdx] : "";
         state.drafts.set(draftKey, input.value);
         autoResizeTextarea(input);
@@ -14679,6 +14739,8 @@ function bindT3Composer(
     syncSendState: syncT3SendState,
     syncModelSettings,
     stopVoice: () => voiceCtrl?.stop?.(),
+    cancelVoiceRefine: () => voiceCtrl?.cancelRefine?.(),
+    syncVoiceUi: () => voiceCtrl?._syncUi?.(),
     handleSubmit,
   };
 }
@@ -15957,6 +16019,7 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
     container._gcProseResizeCleanup();
     container._gcProseResizeCleanup = null;
   }
+  window.WorkbenchVoiceInput?.stopIfInside?.(container);
   const snap = captureComposerState(container, { slotName });
 
   let streamHtml = "";
@@ -16911,6 +16974,7 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
       try {
         closeMentionMenu();
         if (!overrideText && input) {
+          t3Ctrl?.cancelVoiceRefine?.();
           input.value = "";
           state.drafts.set(draftKey, "");
           setDraftAttachments(draftKey, []);
@@ -16920,6 +16984,7 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
           refreshRoutePreview();
           t3Ctrl?.refreshAttachments();
           t3Ctrl?.syncExpandBtnVisibility?.();
+          t3Ctrl?.syncVoiceUi?.();
         }
         const activeSendTarget =
           mentionsToSend.length > 0
@@ -16966,6 +17031,7 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
             refreshRoutePreview();
             t3Ctrl?.refreshAttachments();
             t3Ctrl?.syncExpandBtnVisibility?.();
+            t3Ctrl?.syncVoiceUi?.();
           }
         }
         onError?.(err);
@@ -17085,6 +17151,7 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
   t3Ctrl = bindT3Composer(container, {
     draftKey,
     paneKind: "chat",
+    chatId: chat.id,
     provider: initialComposerTarget.provider,
     model: initialComposerTarget.model,
     effort: initialComposerTarget.effort,
@@ -18918,6 +18985,7 @@ function fillConfigForm(cfg) {
   setVal("cfgMemoryMinRelevanceScore", mem.minRelevanceScore ?? 0.55);
 
   syncPluginUiConfig(cfg);
+  window.WorkbenchVoiceInput?.syncUi?.();
   document.getElementById("cfgRawJson").value = JSON.stringify(cfg, null, 2);
 }
 
