@@ -157,6 +157,15 @@
     "injectIntoAutoReply": false,
     "autoReplyMaxChars": 1000
   },
+  "voice": {
+    "refineEnabled": true,
+    "refineMode": "auto",
+    "model": "",
+    "timeout": "15s",
+    "processTimeoutMs": 20000,
+    "contextMessages": 8,
+    "cleanupConversations": true
+  },
   "remoteAccess": {
     "enabled": false,
     "host": "127.0.0.1",

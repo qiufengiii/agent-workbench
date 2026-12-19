@@ -133,8 +133,24 @@ function createFakeElement(tagName = "div") {
 function loadVoiceInputModule(envOverrides = {}) {
   const src = readFile(path.join(UI_DIR, "voice-input.js"));
   const windowListeners = new Map();
+  const storageMap = new Map();
+  const fakeLocalStorage = {
+    getItem(k) {
+      return storageMap.has(String(k)) ? storageMap.get(String(k)) : null;
+    },
+    setItem(k, v) {
+      storageMap.set(String(k), String(v));
+    },
+    removeItem(k) {
+      storageMap.delete(String(k));
+    },
+    clear() {
+      storageMap.clear();
+    },
+  };
   const win = {
     isSecureContext: true,
+    localStorage: fakeLocalStorage,
     addEventListener(type, fn) {
       if (!windowListeners.has(type)) windowListeners.set(type, []);
       windowListeners.get(type).push(fn);
@@ -174,6 +190,7 @@ function loadVoiceInputModule(envOverrides = {}) {
         this.bubbles = Boolean(opts.bubbles);
       }
     },
+    AbortController,
     console,
     Date,
     setTimeout,
@@ -697,4 +714,845 @@ test("macos/build.sh and macos/main.swift implement native Speech bridge, Info.p
   assert.ok(
     termIdx >= 0 && mainSwift.slice(termIdx, termIdx + 240).includes("voiceDictationController?.stopAll()"),
   );
+
+  // Hardened Swift-side deduplication, pause-reset segment handling, and post-stop callback blocking
+  for (const token of [
+    "private var isSessionFinalized: Bool = false",
+    "private var transcriptEventSeq: UInt64 = 0",
+    "private func resetTranscriptAccumulation()",
+    "private func mergeOverlappingTranscript(",
+    "private func handleRecognitionResult(",
+    "private func commonSuffixLength(",
+    "private func longestCommonSubstringLength(",
+    "private func isSameUtteranceRevision(",
+    '"aggregated": true',
+    '"seq": transcriptEventSeq',
+  ]) {
+    assert.ok(mainSwift.includes(token), `macos/main.swift missing dedup/hardening token: ${token}`);
+  }
+  assert.equal(
+    mainSwift.includes("tsReset || wallPaused || prevCore.count >= 4"),
+    false,
+    "macos/main.swift must not force-split continuous unpaused utterances solely by length >= 4",
+  );
+});
+
+test("voice-input.js Web Speech deduplicates Safari/Chrome cumulative results, overlaps, repeat shortcuts, and post-stop late events", () => {
+  const instances = [];
+  class FakeSpeechRecognition {
+    constructor() {
+      this.started = false;
+      this.stopped = false;
+      instances.push(this);
+    }
+    start() {
+      this.started = true;
+      this.onstart?.();
+    }
+    stop() {
+      this.stopped = true;
+    }
+    abort() {
+      this.aborted = true;
+    }
+  }
+
+  const { api } = loadVoiceInputModule({
+    webkitSpeechRecognition: FakeSpeechRecognition,
+  });
+
+  // Direct unit checks on extractWebSpeechTranscript & mergeOverlappingTranscript
+  const { extractWebSpeechTranscript, mergeOverlappingTranscript } = api._internal;
+  assert.equal(
+    extractWebSpeechTranscript([
+      { isFinal: true, 0: { transcript: "你好" } },
+      { isFinal: false, 0: { transcript: "你好世界" } },
+    ]).combinedText,
+    "你好世界",
+    "Safari cumulative final+interim must not double into 你好你好世界",
+  );
+  assert.equal(
+    extractWebSpeechTranscript([
+      { isFinal: true, 0: { transcript: "你好，" } },
+      { isFinal: true, 0: { transcript: "你好世界" } },
+    ]).combinedText,
+    "你好世界",
+    "Cumulative final with trailing punctuation variation must deduplicate",
+  );
+  assert.equal(
+    extractWebSpeechTranscript([
+      { isFinal: true, 0: { transcript: "帮我看一下语音" } },
+      { isFinal: true, 0: { transcript: "一下语音重复问题" } },
+    ]).combinedText,
+    "帮我看一下语音重复问题",
+    "Suffix-prefix overlap across adjacent results must merge cleanly",
+  );
+  assert.equal(
+    extractWebSpeechTranscript([
+      { isFinal: true, 0: { transcript: "测试一下" } },
+      { isFinal: true, 0: { transcript: "测试一下" } },
+      { isFinal: false, 0: { transcript: "测试一下" } },
+    ]).combinedText,
+    "测试一下",
+    "Duplicate final and final/interim boundary slots must collapse",
+  );
+  assert.equal(mergeOverlappingTranscript("check", "check status"), "check status");
+  assert.equal(mergeOverlappingTranscript("hello", "world"), "hello world");
+
+  // End-to-end Web Speech continuous session with cumulative Safari/Chrome frames
+  const host = createFakeElement("div");
+  const btn = createFakeElement("button");
+  const textarea = createFakeElement("textarea");
+  host.appendChild(btn);
+  btn.offsetParent = host;
+  textarea.value = "前缀：";
+  textarea.selectionStart = 3;
+  textarea.selectionEnd = 3;
+
+  const ctrl = api.attach(btn, textarea, { autoRefine: false });
+  assert.equal(ctrl.start(), true);
+  const rec = instances[0];
+
+  rec.onresult({
+    results: [{ isFinal: false, 0: { transcript: "你好" } }],
+  });
+  assert.equal(textarea.value, "前缀：你好");
+
+  // Safari/Chrome emits cumulative results[0]="你好" (final) + results[1]="你好世界" (interim)
+  rec.onresult({
+    results: [
+      { isFinal: true, 0: { transcript: "你好" } },
+      { isFinal: false, 0: { transcript: "你好世界" } },
+    ],
+  });
+  assert.equal(textarea.value, "前缀：你好世界");
+
+  // Another cumulative final frame
+  rec.onresult({
+    results: [
+      { isFinal: true, 0: { transcript: "你好" } },
+      { isFinal: true, 0: { transcript: "你好世界" } },
+      { isFinal: true, 0: { transcript: "你好世界，请帮忙排查。" } },
+    ],
+  });
+  assert.equal(textarea.value, "前缀：你好世界，请帮忙排查。");
+
+  // Held-down keyboard shortcut (ev.repeat = true) must NOT rapidly toggle start/stop
+  textarea.dispatchEvent({
+    type: "keydown",
+    altKey: true,
+    shiftKey: true,
+    ctrlKey: false,
+    metaKey: false,
+    code: "KeyV",
+    key: "V",
+    repeat: true,
+    preventDefault() {},
+    stopPropagation() {},
+  });
+  assert.equal(ctrl.isListening(), true);
+
+  // Capture raw handler before stop to test post-stop late event blocking
+  const savedOnResult = rec.onresult;
+  ctrl.stop();
+  assert.equal(ctrl.isListening(), false);
+  savedOnResult?.({
+    results: [{ isFinal: true, 0: { transcript: "迟到幽灵文本" } }],
+  });
+  assert.equal(textarea.value, "前缀：你好世界，请帮忙排查。");
+
+  // Re-attaching a second button on the SAME textarea must cleanly destroy the old controller
+  // so pressing Alt+Shift+V fires only once (no dual-controller conflict)
+  const btn2 = createFakeElement("button");
+  host.appendChild(btn2);
+  const ctrl2 = api.attach(btn2, textarea, { autoRefine: false });
+  textarea.dispatchEvent({
+    type: "keydown",
+    altKey: true,
+    shiftKey: true,
+    ctrlKey: false,
+    metaKey: false,
+    code: "KeyV",
+    key: "V",
+    repeat: false,
+    preventDefault() {},
+    stopPropagation() {},
+  });
+  assert.equal(ctrl.isListening(), false);
+  assert.equal(ctrl2.isListening(), true);
+  ctrl2.destroy();
+});
+
+test("voice-input.js Native bridge deduplicates partial/duplicate/seq frames, handles pause resets & rollback jitter, and blocks post-stop late frames", () => {
+  const posted = [];
+  const { api, window: win } = loadVoiceInputModule({
+    __WORKBENCH_NATIVE_DESKTOP__: true,
+    __WORKBENCH_NATIVE_VOICE__: true,
+    webkit: {
+      messageHandlers: {
+        nativeDesktop: {
+          postMessage(msg) {
+            posted.push(msg);
+          },
+        },
+      },
+    },
+  });
+
+  const btn = createFakeElement("button");
+  const textarea = createFakeElement("textarea");
+  textarea.value = "";
+
+  const ctrl = api.attach(btn, textarea, { autoRefine: false });
+  assert.equal(ctrl.start(), true);
+  const sid = posted[0].sessionId;
+
+  // 1. Progressive partial frames + duplicate identical frame
+  win.dispatchEvent({
+    type: "workbench-native-desktop-event",
+    detail: { type: "voiceTranscript", sessionId: sid, seq: 1, transcript: "帮我查一下", isFinal: false },
+  });
+  assert.equal(textarea.value, "帮我查一下");
+
+  win.dispatchEvent({
+    type: "workbench-native-desktop-event",
+    detail: { type: "voiceTranscript", sessionId: sid, seq: 1, transcript: "帮我查一下", isFinal: false },
+  });
+  assert.equal(textarea.value, "帮我查一下");
+
+  win.dispatchEvent({
+    type: "workbench-native-desktop-event",
+    detail: { type: "voiceTranscript", sessionId: sid, seq: 2, transcript: "帮我查一下登录日志", isFinal: false },
+  });
+  assert.equal(textarea.value, "帮我查一下登录日志");
+
+  // 2. Transient partial shrink jitter before final must NOT wipe or duplicate
+  win.dispatchEvent({
+    type: "workbench-native-desktop-event",
+    detail: { type: "voiceTranscript", sessionId: sid, seq: 3, transcript: "帮我", isFinal: false },
+  });
+  assert.equal(textarea.value, "帮我查一下登录日志");
+
+  // 3. On-device pause reset: new unrelated utterance arrives after pause
+  win.dispatchEvent({
+    type: "workbench-native-desktop-event",
+    detail: { type: "voiceTranscript", sessionId: sid, seq: 4, transcript: "顺便跑一下单元测试", isFinal: false },
+  });
+  assert.equal(textarea.value, "帮我查一下登录日志顺便跑一下单元测试");
+
+  // 4. Subsequent frame re-emits full cumulative transcript covering both segments -> must NOT double!
+  win.dispatchEvent({
+    type: "workbench-native-desktop-event",
+    detail: {
+      type: "voiceTranscript",
+      sessionId: sid,
+      seq: 5,
+      transcript: "帮我查一下登录日志顺便跑一下单元测试。",
+      isFinal: true,
+    },
+  });
+  assert.equal(textarea.value, "帮我查一下登录日志顺便跑一下单元测试。");
+
+  // 5. stop() immediately closes session; late frames (matching sid or empty sid) must be strictly blocked
+  ctrl.stop();
+  win.dispatchEvent({
+    type: "workbench-native-desktop-event",
+    detail: { type: "voiceTranscript", sessionId: sid, seq: 6, transcript: "停止后的迟到内容", isFinal: true },
+  });
+  win.dispatchEvent({
+    type: "workbench-native-desktop-event",
+    detail: { type: "voiceTranscript", sessionId: "", transcript: "空会话迟到内容", isFinal: false },
+  });
+  assert.equal(textarea.value, "帮我查一下登录日志顺便跑一下单元测试。");
+
+  // 6. Short phonetic in-place correction ("平果" -> "苹果手机") must NOT double-concatenate
+  textarea.value = "";
+  assert.equal(ctrl.start(), true);
+  const sid2 = posted.at(-1).sessionId;
+  win.dispatchEvent({
+    type: "workbench-native-desktop-event",
+    detail: { type: "voiceTranscript", sessionId: sid2, transcript: "平果", isFinal: false },
+  });
+  assert.equal(textarea.value, "平果");
+  win.dispatchEvent({
+    type: "workbench-native-desktop-event",
+    detail: { type: "voiceTranscript", sessionId: sid2, transcript: "苹果手机", isFinal: true },
+  });
+  assert.equal(textarea.value, "苹果手机");
+
+  // 7. QA P0 regression: long utterance 1-2 char head homophone revision must NOT split/double
+  ctrl.stop();
+  textarea.value = "";
+  assert.equal(ctrl.start(), true);
+  const sid3 = posted.at(-1).sessionId;
+  win.dispatchEvent({
+    type: "workbench-native-desktop-event",
+    detail: { type: "voiceTranscript", sessionId: sid3, transcript: "给我发一下语音输入", isFinal: false },
+  });
+  assert.equal(textarea.value, "给我发一下语音输入");
+  win.dispatchEvent({
+    type: "workbench-native-desktop-event",
+    detail: { type: "voiceTranscript", sessionId: sid3, transcript: "帮我发一下语音输入的问题", isFinal: true },
+  });
+  assert.equal(
+    textarea.value,
+    "帮我发一下语音输入的问题",
+    "first-char homophone correction on a long utterance must replace in-place, never double",
+  );
+
+  // 2-char head homophone correction ("鱼音输入重复" -> "语音输入重复的问题") & common-suffix revision
+  ctrl.stop();
+  textarea.value = "";
+  assert.equal(ctrl.start(), true);
+  const sid4 = posted.at(-1).sessionId;
+  win.dispatchEvent({
+    type: "workbench-native-desktop-event",
+    detail: { type: "voiceTranscript", sessionId: sid4, transcript: "鱼音输入重复", isFinal: false },
+  });
+  win.dispatchEvent({
+    type: "workbench-native-desktop-event",
+    detail: { type: "voiceTranscript", sessionId: sid4, transcript: "语音输入重复的问题", isFinal: true },
+  });
+  assert.equal(textarea.value, "语音输入重复的问题");
+
+  assert.equal(api._internal.isSameUtteranceRevision("给我发一下", "帮我发一下"), true);
+  assert.equal(api._internal.isSameUtteranceRevision("帮我查一下登录日志", "顺便跑一下单元测试"), false);
+
+  ctrl.destroy();
+});
+
+test("voice-input.js prevents anchor-drift doubling when external draft sync or minor edits happen mid-dictation", () => {
+  const instances = [];
+  class FakeSpeechRecognition {
+    constructor() {
+      instances.push(this);
+    }
+    start() {
+      this.onstart?.();
+    }
+    stop() {}
+    abort() {}
+  }
+
+  const { api } = loadVoiceInputModule({
+    webkitSpeechRecognition: FakeSpeechRecognition,
+  });
+
+  const btn = createFakeElement("button");
+  const textarea = createFakeElement("textarea");
+  textarea.value = "开场：";
+  textarea.selectionStart = 3;
+  textarea.selectionEnd = 3;
+
+  const ctrl = api.attach(btn, textarea, { autoRefine: false });
+  assert.equal(ctrl.start(), true);
+  const rec = instances[0];
+
+  // Dictate first chunk
+  rec.onresult({
+    results: [{ isFinal: false, 0: { transcript: "修复语音重复" } }],
+  });
+  assert.equal(textarea.value, "开场：修复语音重复");
+
+  // Scenario A: External event appends a trailing newline/space after the dictated span
+  // Old buggy code called captureCursorAnchor() -> swallowed "修复语音重复" into beforeText -> doubled!
+  textarea.value = "开场：修复语音重复 ";
+  textarea.selectionStart = textarea.value.length;
+  textarea.selectionEnd = textarea.value.length;
+
+  rec.onresult({
+    results: [{ isFinal: false, 0: { transcript: "修复语音重复写入的问题" } }],
+  });
+  assert.equal(
+    textarea.value,
+    "开场：修复语音重复写入的问题 ",
+    "external trailing whitespace tweak must not swallow dictated text into beforeText",
+  );
+
+  // Scenario B: External mention/prefix insertion shifts dictated span forward without editing it
+  textarea.value = "@研发 开场：修复语音重复写入的问题 ";
+  rec.onresult({
+    results: [{ isFinal: true, 0: { transcript: "修复语音重复写入的问题并补单测" } }],
+  });
+  assert.equal(
+    textarea.value,
+    "@研发 开场：修复语音重复写入的问题并补单测 ",
+    "external prefix shift must re-locate span instead of duplicating",
+  );
+
+  // Scenario C: User clears textarea mid-dictation; cumulative engine frame must only emit new delta
+  textarea.value = "";
+  textarea.selectionStart = 0;
+  textarea.selectionEnd = 0;
+  rec.onresult({
+    results: [{ isFinal: true, 0: { transcript: "修复语音重复写入的问题并补单测，立刻验证" } }],
+  });
+  assert.equal(
+    textarea.value,
+    "，立刻验证",
+    "clearing textarea mid-dictation must strip already-emitted cumulative prefix",
+  );
+
+  // Scenario D (QA P1 regression): Clearing textarea TWICE consecutively mid-dictation must advance
+  // unstripped `lastRawCombinedText` watermark and NEVER backfill previously cleared history
+  ctrl.stop();
+  textarea.value = "";
+  textarea.selectionStart = 0;
+  textarea.selectionEnd = 0;
+  assert.equal(ctrl.start(), true);
+  const rec2 = instances.at(-1);
+
+  rec2.onresult({
+    results: [{ isFinal: false, 0: { transcript: "第一句" } }],
+  });
+  assert.equal(textarea.value, "第一句");
+
+  // Clear #1
+  textarea.value = "";
+  textarea.selectionStart = 0;
+  textarea.selectionEnd = 0;
+  rec2.onresult({
+    results: [{ isFinal: false, 0: { transcript: "第一句第二句" } }],
+  });
+  assert.equal(textarea.value, "第二句");
+
+  // Clear #2
+  textarea.value = "";
+  textarea.selectionStart = 0;
+  textarea.selectionEnd = 0;
+  rec2.onresult({
+    results: [{ isFinal: false, 0: { transcript: "第一句第二句第三句" } }],
+  });
+  assert.equal(textarea.value, "第三句");
+
+  // Frame 4 cumulative transcript must ONLY contain "第三句第四句", NEVER backfilling "第一句第二句"
+  rec2.onresult({
+    results: [{ isFinal: true, 0: { transcript: "第一句第二句第三句第四句" } }],
+  });
+  assert.equal(
+    textarea.value,
+    "第三句第四句",
+    "consecutive clears mid-dictation must never overwrite discardedPrefix and re-inject cleared history",
+  );
+
+  // Scenario E (Case 5 after clear): Manual edit inside dictated span after a prior clear must keep cumulative watermark
+  textarea.value = "自定义";
+  textarea.selectionStart = 3;
+  textarea.selectionEnd = 3;
+  rec2.onresult({
+    results: [{ isFinal: true, 0: { transcript: "第一句第二句第三句第四句第五句" } }],
+  });
+  assert.equal(textarea.value, "自定义第五句");
+
+  ctrl.destroy();
+});
+
+test("voice-input.js context-aware refinement replaces only dictated span, supports undo/redo, guards races, falls back gracefully, and respects off mode", async () => {
+  const posted = [];
+  const { api, window: win } = loadVoiceInputModule({
+    __WORKBENCH_NATIVE_DESKTOP__: true,
+    __WORKBENCH_NATIVE_VOICE__: true,
+    webkit: {
+      messageHandlers: {
+        nativeDesktop: {
+          postMessage(msg) {
+            posted.push(msg);
+          },
+        },
+      },
+    },
+  });
+
+  const host = createFakeElement("div");
+  const refineHost = createFakeElement("div");
+  const refineBtn = createFakeElement("button");
+  const btn = createFakeElement("button");
+  const textarea = createFakeElement("textarea");
+  host.appendChild(refineHost);
+  host.appendChild(refineBtn);
+  host.appendChild(btn);
+  host.appendChild(textarea);
+
+  // Pre-existing beforeText and afterText around cursor
+  textarea.value = "背景说明：【】请尽快处理";
+  textarea.selectionStart = 6;
+  textarea.selectionEnd = 6;
+
+  const refineCalls = [];
+  const valueChanges = [];
+  let pendingResolve = null;
+
+  const ctrl = api.attach(btn, textarea, {
+    lang: "zh-CN",
+    refineHostEl: refineHost,
+    manualRefineBtnEl: refineBtn,
+    getRefineConfig: () => ({ refineEnabled: true, refineMode: "auto" }),
+    getRefineContext: () => ({
+      chatId: "chat_123",
+      cwd: "/tmp/repo",
+      workspaceName: "DemoRepo",
+      workspaceId: "ws_1",
+    }),
+    refineRequest: (payload, { signal }) => {
+      const record = { payload, signal, aborted: false };
+      signal?.addEventListener?.("abort", () => {
+        record.aborted = true;
+      });
+      refineCalls.push(record);
+      return new Promise((resolve, reject) => {
+        pendingResolve = { resolve, reject, record };
+      });
+    },
+    onValueChange: (ev) => valueChanges.push(ev),
+  });
+
+  // 1. Dictate in middle of existing text -> raw text kept immediately on voiceEnd, refine starts
+  assert.equal(ctrl.start(), true);
+  const sid1 = posted.at(-1).sessionId;
+  win.dispatchEvent({
+    type: "workbench-native-desktop-event",
+    detail: { type: "voiceTranscript", sessionId: sid1, transcript: "检查鱼音输人重复bug", isFinal: true },
+  });
+  assert.equal(textarea.value, "背景说明：【检查鱼音输人重复bug】请尽快处理");
+
+  win.dispatchEvent({
+    type: "workbench-native-desktop-event",
+    detail: { type: "voiceEnd", sessionId: sid1, reason: "final" },
+  });
+
+  // Immediately keeps raw text while refining bar is shown
+  assert.equal(textarea.value, "背景说明：【检查鱼音输人重复bug】请尽快处理");
+  assert.equal(ctrl.isRefining(), true);
+  assert.equal(refineCalls.length, 1);
+  assert.deepEqual({ ...refineCalls[0].payload }, {
+    rawText: "检查鱼音输人重复bug",
+    chatId: "chat_123",
+    beforeText: "背景说明：【",
+    afterText: "】请尽快处理",
+    cwd: "/tmp/repo",
+    workspaceName: "DemoRepo",
+    workspaceId: "ws_1",
+    lang: "zh-CN",
+    mode: "auto",
+  });
+  assert.equal(refineHost.classList.contains("hidden"), false);
+  assert.equal(refineHost.children[0].getAttribute("data-voice-refine-state"), "refining");
+
+  // Resolve refine -> replaces ONLY the dictated span, preserving beforeText & afterText
+  pendingResolve.resolve({
+    ok: true,
+    rawText: "检查鱼音输人重复bug",
+    refinedText: "检查语音输入重复 Bug",
+    changed: true,
+    mode: "auto",
+    contextUsed: true,
+    fallback: false,
+    durationMs: 120,
+    model: "gemini-2.5-flash",
+  });
+  await ctrl.getLastRefinePromise();
+
+  assert.equal(ctrl.isRefining(), false);
+  assert.equal(textarea.value, "背景说明：【检查语音输入重复 Bug】请尽快处理");
+  assert.equal(valueChanges.at(-1).source, "voice-refine-applied");
+  assert.equal(refineHost.children[0].getAttribute("data-voice-refine-state"), "refined");
+
+  // 2. One-click Undo (restore raw) & Redo (re-apply refined) preserving before/after
+  assert.equal(ctrl.restoreRawText(), true);
+  assert.equal(textarea.value, "背景说明：【检查鱼音输人重复bug】请尽快处理");
+  assert.equal(refineHost.children[0].getAttribute("data-voice-refine-state"), "restored");
+
+  assert.equal(ctrl.toggleRefineVersion(), "refined");
+  assert.equal(textarea.value, "背景说明：【检查语音输入重复 Bug】请尽快处理");
+
+  // 3. Race guard: user edits textarea while refine is in flight -> immediately aborts & discards stale response
+  textarea.value = "口语原文";
+  textarea.selectionStart = 0;
+  textarea.selectionEnd = 0;
+  const manualPromise = ctrl.refineCurrentDraft({ mode: "prompt" });
+  assert.equal(ctrl.isRefining(), true);
+  assert.equal(refineCalls.at(-1).payload.force, true);
+  assert.equal(refineCalls.at(-1).payload.mode, "prompt");
+  const editRaceResolver = pendingResolve;
+
+  textarea.value = "用户手改了输入框内容";
+  textarea.dispatchEvent({ type: "input" });
+  assert.equal(editRaceResolver.record.aborted, true, "manual edit must immediately abort in-flight refine");
+  assert.equal(ctrl.isRefining(), false);
+
+  // Even if the stale promise resolves later, textarea MUST NOT be overwritten
+  editRaceResolver.resolve({
+    ok: true,
+    refinedText: "过期的旧修复结果",
+    changed: true,
+    mode: "prompt",
+    fallback: false,
+  });
+  await manualPromise;
+  assert.equal(textarea.value, "用户手改了输入框内容");
+
+  // 4. Race guard: user sends message (stop + clear) while refine is in flight -> aborts & never backfills emptied box
+  textarea.value = "";
+  textarea.selectionStart = 0;
+  textarea.selectionEnd = 0;
+  assert.equal(ctrl.start(), true);
+  const sid2 = posted.at(-1).sessionId;
+  win.dispatchEvent({
+    type: "workbench-native-desktop-event",
+    detail: { type: "voiceTranscript", sessionId: sid2, transcript: "立刻发送这句话", isFinal: true },
+  });
+  win.dispatchEvent({
+    type: "workbench-native-desktop-event",
+    detail: { type: "voiceEnd", sessionId: sid2, reason: "final" },
+  });
+  assert.equal(ctrl.isRefining(), true);
+  const sendRaceResolver = pendingResolve;
+  const sendRacePromise = ctrl.getLastRefinePromise();
+
+  // Simulate handleSubmit calling ctrl.stop() and clearing input
+  ctrl.stop();
+  textarea.value = "";
+  assert.equal(sendRaceResolver.record.aborted, true, "stop() on send must immediately abort in-flight refine");
+
+  sendRaceResolver.resolve({
+    ok: true,
+    refinedText: "绝不能回填到已清空的输入框",
+    changed: true,
+    fallback: false,
+  });
+  await sendRacePromise;
+  assert.equal(textarea.value, "", "stale refine result must NEVER backfill cleared composer after send");
+
+  // 5. Graceful fallback on backend fallback=true and network errors
+  textarea.value = "保留原文测试";
+  const fbPromise = ctrl.refineCurrentDraft();
+  pendingResolve.resolve({ ok: true, refinedText: "保留原文测试", rawText: "保留原文测试", changed: false, fallback: true, reason: "timeout" });
+  await fbPromise;
+  assert.equal(textarea.value, "保留原文测试");
+
+  const errPromise = ctrl.refineCurrentDraft();
+  pendingResolve.reject(new Error("ECONNREFUSED"));
+  await errPromise;
+  assert.equal(textarea.value, "保留原文测试");
+
+  // 6. Mode "off" skips automatic refine after dictation completely
+  ctrl.setRefineMode("off");
+  const callsBeforeOff = refineCalls.length;
+  textarea.value = "";
+  assert.equal(ctrl.start(), true);
+  const sid3 = posted.at(-1).sessionId;
+  win.dispatchEvent({
+    type: "workbench-native-desktop-event",
+    detail: { type: "voiceTranscript", sessionId: sid3, transcript: "关闭模式不请求接口", isFinal: true },
+  });
+  win.dispatchEvent({
+    type: "workbench-native-desktop-event",
+    detail: { type: "voiceEnd", sessionId: sid3, reason: "final" },
+  });
+  assert.equal(refineCalls.length, callsBeforeOff, "mode=off must NOT call /api/voice/refine automatically");
+  assert.equal(textarea.value, "关闭模式不请求接口");
+
+  // Config refineEnabled=false (when no local override) also skips automatic refine
+  const btnOff = createFakeElement("button");
+  const taOff = createFakeElement("textarea");
+  win.localStorage.clear();
+  const ctrlCfgOff = api.attach(btnOff, taOff, {
+    getRefineConfig: () => ({ refineEnabled: false }),
+    refineRequest: () => {
+      throw new Error("should not be called when refineEnabled=false");
+    },
+  });
+  assert.equal(ctrlCfgOff.getRefineMode(), "off");
+  assert.equal(ctrlCfgOff.start(), true);
+  const sid4 = posted.at(-1).sessionId;
+  win.dispatchEvent({
+    type: "workbench-native-desktop-event",
+    detail: { type: "voiceTranscript", sessionId: sid4, transcript: "服务端关闭修复", isFinal: true },
+  });
+  win.dispatchEvent({
+    type: "workbench-native-desktop-event",
+    detail: { type: "voiceEnd", sessionId: sid4, reason: "final" },
+  });
+  assert.equal(taOff.value, "服务端关闭修复");
+
+  // 7. Race guards: starting new dictation OR container replacement (stopIfInside) aborts in-flight refine;
+  // clicking "跳过" aborts refine; clicking manual refine button optimizes selected range only
+  ctrl.setRefineMode("auto");
+  textarea.value = "前缀 【口语选中段】 后缀";
+  textarea.selectionStart = 4;
+  textarea.selectionEnd = 9;
+  refineBtn.dispatchEvent({ type: "click", preventDefault() {} });
+  assert.equal(ctrl.isRefining(), true);
+  const selResolver = pendingResolve;
+  const selPromise = ctrl.getLastRefinePromise();
+  assert.equal(selResolver.record.payload.rawText, "口语选中段");
+  assert.equal(selResolver.record.payload.beforeText, "前缀 【");
+  assert.equal(selResolver.record.payload.afterText, "】 后缀");
+  selResolver.resolve({
+    ok: true,
+    rawText: "口语选中段",
+    refinedText: "书面选中段",
+    changed: true,
+    mode: "auto",
+    fallback: false,
+  });
+  await selPromise;
+  assert.equal(textarea.value, "前缀 【书面选中段】 后缀");
+
+  // Starting a new dictation while refine is in-flight must abort previous refine
+  textarea.value = "等待润色的草稿";
+  textarea.selectionStart = 0;
+  textarea.selectionEnd = 0;
+  const startRacePromise = ctrl.refineCurrentDraft();
+  const startRaceResolver = pendingResolve;
+  assert.equal(ctrl.start(), true);
+  assert.equal(startRaceResolver.record.aborted, true, "new dictation start() must abort in-flight refine");
+  startRaceResolver.resolve({ ok: true, refinedText: "旧润色不得写回", changed: true, fallback: false });
+  await startRacePromise;
+  assert.equal(textarea.value, "等待润色的草稿");
+  ctrl.stop();
+
+  // stopIfInside(host) after dictation ended must abort in-flight refine on view switch
+  textarea.value = "切页前润色草稿";
+  const switchRacePromise = ctrl.refineCurrentDraft();
+  const switchRaceResolver = pendingResolve;
+  api.stopIfInside(host);
+  assert.equal(switchRaceResolver.record.aborted, true, "stopIfInside must abort in-flight refine on chat switch");
+  switchRaceResolver.resolve({ ok: true, refinedText: "切页后不得回填", changed: true, fallback: false });
+  await switchRacePromise;
+  assert.equal(textarea.value, "切页前润色草稿");
+
+  // Clicking "跳过" button on refine bar aborts in-flight request cleanly
+  textarea.value = "跳过测试草稿";
+  const skipPromise = ctrl.refineCurrentDraft();
+  const skipResolver = pendingResolve;
+  const skipBar = refineHost.children[0];
+  const actionsWrap = skipBar.children[1];
+  const skipBtn = actionsWrap.children[0];
+  assert.equal(skipBtn.getAttribute("data-voice-refine-skip"), "1");
+  skipBtn.dispatchEvent({ type: "click", preventDefault() {} });
+  assert.equal(skipResolver.record.aborted, true, "clicking 跳过 must abort in-flight refine");
+  assert.equal(refineHost.classList.contains("hidden"), true);
+  skipResolver.resolve({ ok: true, refinedText: "被跳过的润色", changed: true, fallback: false });
+  await skipPromise;
+  assert.equal(textarea.value, "跳过测试草稿");
+
+  ctrl.destroy();
+  ctrlCfgOff.destroy();
+});
+
+test("voice-input.js synchronizes refine mode across split controllers, global setRefineMode, and visible bar mode buttons (QA P1 regression)", async () => {
+  const { api, window: win } = loadVoiceInputModule({});
+  win.localStorage.clear();
+
+  const hostA = createFakeElement("div");
+  const refineHostA = createFakeElement("div");
+  const btnA = createFakeElement("button");
+  const taA = createFakeElement("textarea");
+  hostA.appendChild(refineHostA);
+  hostA.appendChild(btnA);
+  hostA.appendChild(taA);
+
+  const hostB = createFakeElement("div");
+  const refineHostB = createFakeElement("div");
+  const btnB = createFakeElement("button");
+  const taB = createFakeElement("textarea");
+  hostB.appendChild(refineHostB);
+  hostB.appendChild(btnB);
+  hostB.appendChild(taB);
+
+  const mockRefine = async (payload) => ({
+    ok: true,
+    rawText: payload.rawText,
+    refinedText: `${payload.rawText}（已优化）`,
+    changed: true,
+    mode: payload.mode,
+    contextUsed: { hasChatContext: false, messageCount: 0, hasDraftContext: false, workspaceName: "" },
+    fallback: false,
+  });
+
+  const ctrlA = api.attach(btnA, taA, {
+    refineHostEl: refineHostA,
+    refineRequest: mockRefine,
+  });
+  const ctrlB = api.attach(btnB, taB, {
+    refineHostEl: refineHostB,
+    refineMode: "fix",
+    refineRequest: mockRefine,
+  });
+
+  // Render visible refine bars on both split panes
+  taA.value = "左屏草稿";
+  const resA = await ctrlA.refineCurrentDraft();
+  assert.equal(resA.contextUsed, false, "empty backend contextUsed object must evaluate to false");
+  taB.value = "右屏草稿";
+  await ctrlB.refineCurrentDraft();
+
+  const getModeBtn = (refineHost) => {
+    const bar = refineHost.children[0];
+    const actions = bar.children[1];
+    return actions.children.find((el) => el.getAttribute("data-voice-refine-mode") === "1");
+  };
+
+  // 1. Changing mode via ctrlA must propagate to ctrlB and refresh ctrlB's visible bar button
+  ctrlA.setRefineMode("prompt");
+  assert.equal(ctrlA.getRefineMode(), "prompt");
+  assert.equal(ctrlB.getRefineMode(), "prompt");
+  assert.equal(getModeBtn(refineHostA).textContent, "自动：提示词");
+  assert.equal(getModeBtn(refineHostB).textContent, "自动：提示词");
+
+  // 2. Global window.WorkbenchVoiceInput.setRefineMode must NOT be shadowed by stale per-controller override
+  api.setRefineMode("off");
+  assert.equal(ctrlA.getRefineMode(), "off");
+  assert.equal(ctrlB.getRefineMode(), "off");
+  assert.equal(getModeBtn(refineHostA).textContent, "自动：关闭");
+  assert.equal(getModeBtn(refineHostB).textContent, "自动：关闭");
+
+  // 3. Switching back globally to "fix" immediately updates both controllers & bars
+  api.setRefineMode("fix");
+  assert.equal(ctrlA.getRefineMode(), "fix");
+  assert.equal(ctrlB.getRefineMode(), "fix");
+  assert.equal(getModeBtn(refineHostA).textContent, "自动：纠错");
+  assert.equal(getModeBtn(refineHostB).textContent, "自动：纠错");
+
+  ctrlA.destroy();
+  ctrlB.destroy();
+});
+
+test("voice-input.css refine bar and app.js wiring satisfy Calm Monochrome & lifecycle contracts", () => {
+  const css = readFile(path.join(UI_DIR, "voice-input.css"));
+  assert.equal(/border-left:\s*[2-9]px\s+solid/i.test(css), false, "voice-input.css must not use colored left rail");
+  assert.ok(css.includes(".voice-refine-bar"), "voice-input.css must style .voice-refine-bar");
+  assert.ok(css.includes("html.dark .voice-refine-bar"), "voice-input.css must support dark mode refine bar");
+  assert.ok(css.includes(".t3-voice-refine-btn"), "voice-input.css must style manual refine button");
+  assert.ok(css.includes("html.dark .t3-voice-refine-btn"), "voice-input.css must support dark mode manual refine button");
+  // QA P1 visual geometry & contrast regressions
+  assert.ok(
+    css.includes(".t3-voice-btn.voice-input-btn") && css.includes("border-radius: 999px;"),
+    "composer voice button must stay circular (999px) when voice-input-btn class is attached",
+  );
+  assert.ok(
+    css.includes("border-top-left-radius: 17px;") && css.includes("border-top-left-radius: 19px;"),
+    "refine bar top radii must match inner radii of .composer-box (17px) and .new-chat-pane .t3-composer-box (19px)",
+  );
+  assert.ok(
+    css.includes(".composer-box.has-reply-bar .voice-refine-bar") &&
+      css.includes(".t3-attach-strip:not(.hidden):not(:empty) + .voice-refine-host .voice-refine-bar"),
+    "refine bar top corners must flatten to 0 when reply/attached/target/attach strip sits above it",
+  );
+  assert.ok(
+    css.includes("color: var(--text-secondary, #52555e);"),
+    "light-mode refine bar secondary text must use --text-secondary for >=4.5:1 contrast",
+  );
+
+  const appJs = readFile(path.join(UI_DIR, "app.js"));
+  for (const token of [
+    "data-t3-voice-refine-host",
+    "data-t3-voice-refine-btn",
+    '"/api/voice/refine"',
+    "voiceCtrl?.cancelRefine?.()",
+    "isSameCollabChatDom",
+  ]) {
+    assert.ok(appJs.includes(token), `app.js missing voice refine wiring token: ${token}`);
+  }
 });

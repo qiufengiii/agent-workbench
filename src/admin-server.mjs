@@ -31,6 +31,7 @@ import { readConversationTranscriptWorkLog } from "./agy-pool.mjs";
 import { searchConversations } from "./conversation-search.mjs";
 import { MemoryStore, normalizeMemoryConfig } from "./memory-store.mjs";
 import { MemoryDistiller } from "./memory-distiller.mjs";
+import { VoiceRefiner, normalizeVoiceConfig } from "./voice-refiner.mjs";
 import { exportMemoryToAntigravity } from "./memory-exporter.mjs";
 import {
   analyzeMemoryHygiene,
@@ -2353,6 +2354,7 @@ export function createAdminServer(options = {}) {
     const out = {
       ...normalized,
       collab: normalizeCollabCfg(normalized.collab || normalized.orchestrator || {}),
+      voice: normalizeVoiceConfig(normalized.voice || {}),
     };
     if (cfg.remoteAccess && typeof cfg.remoteAccess === "object" && !Array.isArray(cfg.remoteAccess)) {
       out.remoteAccess = {
@@ -2704,6 +2706,27 @@ export function createAdminServer(options = {}) {
       ...(sessionPoolManager ? { sessionPoolManager } : {}),
       pluginHost,
       sessionFactory: options.chatSessionFactory || options.orchestratorSessionFactory,
+      logger,
+    });
+
+  const initialVoiceConfig = normalizeVoiceConfig(rawConfig.voice || {});
+  const voiceRefiner =
+    options.voiceRefiner ||
+    new VoiceRefiner({
+      config: initialVoiceConfig,
+      agentConfig: rawConfig.agent || {},
+      providersConfig: rawConfig.providers || null,
+      routingConfig: rawConfig.conversationRouting || {},
+      triageConfig: rawConfig.pinnedGroupTriage || {},
+      memoryConfig: rawConfig.memory || {},
+      getFullConfig: () => rawConfig,
+      chatStore: collabChats?.chatStore || null,
+      getChat: (cid) => collabChats?.getRawChat?.(cid) || collabChats?.chatStore?.readChatFile?.(cid) || null,
+      getEffectiveCwd: (chat) => collabChats?.getEffectiveCwd?.(chat) || "",
+      workspaceStore,
+      runRefineLlm: options.runVoiceRefineLlm || null,
+      execAgy: options.execVoiceRefineAgy || options.execVoiceAgy || null,
+      env: buildAugmentedCommandEnv(),
       logger,
     });
 
@@ -3468,6 +3491,11 @@ export function createAdminServer(options = {}) {
     if (normalizedNext.providers !== undefined) {
       normalizedNext.providers = normalizeProvidersConfig(normalizedNext.providers);
     }
+    if (normalizedNext.voice !== undefined || rawConfig?.voice !== undefined) {
+      normalizedNext.voice = normalizeVoiceConfig(
+        normalizedNext.voice !== undefined ? normalizedNext.voice : rawConfig?.voice,
+      );
+    }
     const prevProvidersJson = JSON.stringify(rawConfig?.providers || null);
     const nextProvidersJson = JSON.stringify(normalizedNext?.providers || null);
     rawConfig = normalizedNext;
@@ -3494,8 +3522,16 @@ export function createAdminServer(options = {}) {
     }
     const nextPreviewConfig = extractPreviewConfig(rawConfig);
     const nextMemoryConfig = normalizeMemoryConfig(rawConfig.memory || {});
+    const nextVoiceConfig = normalizeVoiceConfig(rawConfig.voice || {});
     memoryStore.setRepoMap(rawConfig.mrReview?.repoMap || {});
     memoryDistiller.applyConfig(nextMemoryConfig, rawConfig.agent || {}, rawConfig.mrReview?.repoMap || {});
+    voiceRefiner?.applyConfig?.(nextVoiceConfig, {
+      agentConfig: rawConfig.agent || {},
+      providersConfig: rawConfig.providers || null,
+      routingConfig: rawConfig.conversationRouting || {},
+      triageConfig: rawConfig.pinnedGroupTriage || {},
+      memoryConfig: rawConfig.memory || {},
+    });
     collabChats.applyConfig(
       rawConfig.collab || rawConfig.orchestrator || {},
       rawConfig.agent || {},
@@ -7685,6 +7721,11 @@ export function createAdminServer(options = {}) {
       } else if (nextCfg.providers && typeof nextCfg.providers === "object" && !Array.isArray(nextCfg.providers)) {
         nextCfg.providers = normalizeProvidersConfig(nextCfg.providers);
       }
+      if (nextCfg.voice === undefined && rawConfig?.voice !== undefined) {
+        nextCfg.voice = normalizeVoiceConfig(rawConfig.voice);
+      } else if (nextCfg.voice !== undefined) {
+        nextCfg.voice = normalizeVoiceConfig(nextCfg.voice);
+      }
       const existingHash = String(rawConfig?.remoteAccess?.passwordHash || "").trim();
       if (nextCfg.remoteAccess && typeof nextCfg.remoteAccess === "object" && !Array.isArray(nextCfg.remoteAccess)) {
         const nextRemote = { ...nextCfg.remoteAccess };
@@ -7738,6 +7779,60 @@ export function createAdminServer(options = {}) {
       }
       const combinedStatus = await saveAndReloadConfig(nextCfg);
       return sendJson(res, 200, { ok: true, config: redactConfigForClient(rawConfig), status: combinedStatus });
+    }
+
+    if (method === "POST" && pathname === "/api/voice/refine") {
+      const body = await readJsonBody(req);
+      const rawText = typeof body?.rawText === "string" ? body.rawText : "";
+      if (!rawText.trim()) {
+        return sendJson(res, 400, { ok: false, error: "rawText is required" });
+      }
+
+      const abortController = new AbortController();
+      const triggerAbort = (reason) => {
+        if (!abortController.signal.aborted) {
+          abortController.abort(new Error(reason));
+        }
+      };
+      const onReqAborted = () => triggerAbort("Client aborted voice refine request");
+      const onReqClose = () => {
+        if (!req.complete || (!res.writableFinished && req.socket?.destroyed)) {
+          triggerAbort("Client closed voice refine request");
+        }
+      };
+      const onResClose = () => {
+        if (!res.writableFinished) {
+          triggerAbort("Client disconnected before voice refine completed");
+        }
+      };
+      req.on("aborted", onReqAborted);
+      req.on("close", onReqClose);
+      res.on("close", onResClose);
+
+      try {
+        const result = await voiceRefiner.refine(
+          {
+            rawText,
+            mode: body.mode,
+            chatId: typeof body.chatId === "string" ? body.chatId : "",
+            beforeText: typeof body.beforeText === "string" ? body.beforeText : "",
+            afterText: typeof body.afterText === "string" ? body.afterText : "",
+            cwd: typeof body.cwd === "string" ? body.cwd : "",
+            workspaceName: typeof body.workspaceName === "string" ? body.workspaceName : "",
+            workspaceId: typeof body.workspaceId === "string" ? body.workspaceId : "",
+            lang: typeof body.lang === "string" ? body.lang : "",
+            model: typeof body.model === "string" ? body.model : "",
+            force: body.force === true,
+          },
+          { signal: abortController.signal },
+        );
+        if (res.writableEnded || res.destroyed) return;
+        return sendJson(res, 200, result);
+      } finally {
+        req.off("aborted", onReqAborted);
+        req.off("close", onReqClose);
+        res.off("close", onResClose);
+      }
     }
 
     // Historical / live agy conversation thinking + tool trace reader
@@ -8522,6 +8617,7 @@ export function createAdminServer(options = {}) {
     collabChats,
     memoryStore,
     memoryDistiller,
+    voiceRefiner,
     workspaceStore,
     permissionGuard,
     checkpointManager,
