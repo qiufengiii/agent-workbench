@@ -1224,13 +1224,23 @@ describe("browser-watch end-to-end integration", () => {
     await waitUntil(() => runnerCalls.length >= 1, 5000);
     assert.match(runnerCalls[0], /Peerlist 登录完成后继续发布/);
 
-    // 4. Empty-tabId foreground command-result updating foregroundNavState clears stale activeForegroundTabId so subsequent watch never binds stale tab-1
+    // 4. Non-active tab-1 telemetry without makeActive does NOT clobber fg-1; explicit makeActive switches to tab-1, then empty-tabId foreground command-result clears stale activeForegroundTabId
     await reqJson(base, `/api/chats/${chat.id}/browser/telemetry`, {
       method: "POST",
       body: {
         source: "foreground",
         tabId: "tab-1",
         navState: { url: "https://meta.appinn.net/", title: "Appinn", loading: false },
+      },
+    });
+    assert.equal(admin.browserBridge.getSummary(chat.id).activeForegroundTabId, "fg-1");
+
+    await reqJson(base, `/api/chats/${chat.id}/browser/telemetry`, {
+      method: "POST",
+      body: {
+        source: "foreground",
+        tabId: "tab-1",
+        navState: { url: "https://meta.appinn.net/", title: "Appinn", loading: false, makeActive: true },
       },
     });
     assert.equal(admin.browserBridge.getSummary(chat.id).activeForegroundTabId, "tab-1");
@@ -1266,5 +1276,238 @@ describe("browser-watch end-to-end integration", () => {
     assert.equal(watchAfterOrphan.watch.tabId, "", "watch must NOT bind stale tab-1 after empty-tabId foreground nav update");
     assert.equal(watchAfterOrphan.watch.baselineUrl, "https://peerlist.io/verify");
     admin.browserWatcher.cancelWatch(watchAfterOrphan.watch.id);
+  });
+
+  it("multi-foreground-tab watch triggers accurately on inactive foreground tab telemetry without activeForegroundTabId crosstalk and cancels on DELETE ?target=foreground", async (t) => {
+    const tmpDir = makeTempDir("wb-watch-fg-multi-e2e-");
+    const cwdDir = path.join(tmpDir, "repo");
+    fs.mkdirSync(cwdDir, { recursive: true });
+
+    let admin;
+    let nativeSse;
+    let uiSse;
+    t.after(async () => {
+      nativeSse?.close?.();
+      uiSse?.close?.();
+      if (admin) await admin.stop();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    const runnerCalls = [];
+    admin = createAdminServer({
+      rootDir: tmpDir,
+      configPath: path.join(tmpDir, "config.json"),
+      port: 0,
+      autoStartBridge: false,
+      takeOverStandalone: false,
+      portlessEnabled: false,
+      notifyMacOs: false,
+      disableAutomationAutoStart: true,
+      chatSessionFactory: makeFakeSessionFactory(({ prompt }) => {
+        runnerCalls.push(prompt);
+        return "已续跑非活跃前景页登录完成回调";
+      }),
+      initialConfig: { allowAllSessions: true, agent: { cwd: cwdDir } },
+    });
+    const { host, port } = await admin.start();
+    const base = `http://${host}:${port}`;
+
+    const chat = admin.collabChats.createChat({ title: "Multi FG Watch E2E", defaultCwd: cwdDir });
+    const mod = chat.members[0];
+    const chatObj = admin.collabChats._requireChat(chat.id);
+
+    nativeSse = await openSseClient(base, "/api/native-browser/events");
+    uiSse = await openSseClient(base, "/api/events");
+    await nativeSse.waitFor((e) => e.event === "ready");
+    await uiSse.waitFor((e) => e.event === "status");
+
+    // 1. Open two foreground tabs: fg-1 (site-a/login) and fg-2 (site-b/dashboard, active)
+    const open1P = admin.collabChats._executeGroupAction(
+      chatObj,
+      mod,
+      { type: "browser_open", url: "https://site-a.example/login", title: "Site A Login", foreground: true, newTab: true },
+      null,
+    );
+    const nav1 = await nativeSse.waitFor((e) => e.event === "browser_cmd" && e.data?.tabId === "fg-1");
+    await reqJson(base, `/api/chats/${chat.id}/browser/command-result`, {
+      method: "POST",
+      body: {
+        cmdId: nav1.data.cmdId,
+        ok: true,
+        target: "foreground",
+        tabId: "fg-1",
+        result: { tabId: "fg-1", url: "https://site-a.example/login", title: "Site A Login", loading: false },
+      },
+    });
+    await open1P;
+
+    const open2P = admin.collabChats._executeGroupAction(
+      chatObj,
+      mod,
+      { type: "browser_open", url: "https://site-b.example/dashboard", title: "Site B Dashboard", foreground: true, newTab: true },
+      null,
+    );
+    const nav2 = await nativeSse.waitFor((e) => e.event === "browser_cmd" && e.data?.tabId === "fg-2");
+    await reqJson(base, `/api/chats/${chat.id}/browser/command-result`, {
+      method: "POST",
+      body: {
+        cmdId: nav2.data.cmdId,
+        ok: true,
+        target: "foreground",
+        tabId: "fg-2",
+        result: { tabId: "fg-2", url: "https://site-b.example/dashboard", title: "Site B Dashboard", loading: false },
+      },
+    });
+    await open2P;
+
+    assert.equal(admin.browserBridge.getSummary(chat.id).activeForegroundTabId, "fg-2");
+    assert.equal(admin.browserBridge.getSummary(chat.id).foregroundTabs.length, 2);
+
+    // 2. Watch inactive fg-1 explicitly -> baselineUrl must be fg-1's URL from foregroundTabs
+    const watchRes = await admin.collabChats._executeGroupAction(
+      chatObj,
+      mod,
+      {
+        type: "browser_watch",
+        target: "foreground",
+        tabId: "fg-1",
+        bringToFront: false,
+        reason: "等待 fg-1 回调完成",
+        until: { urlContains: ["/callback"] },
+        resumePrompt: "继续处理 fg-1 回调",
+        pollIntervalMs: 5000,
+      },
+      null,
+    );
+    assert.equal(watchRes.ok, true);
+    assert.equal(watchRes.tabId, "fg-1");
+    assert.equal(admin.browserWatcher.getWatch(watchRes.watchId)?.baselineUrl, "https://site-a.example/login");
+
+    // Respond to initial silent probe on fg-1 (still on /login)
+    const probe1 = await nativeSse.waitFor(
+      (e) => e.event === "browser_cmd" && e.data?.action === "eval" && e.data?.tabId === "fg-1",
+    );
+    await reqJson(base, `/api/chats/${chat.id}/browser/command-result`, {
+      method: "POST",
+      body: {
+        cmdId: probe1.data.cmdId,
+        ok: true,
+        target: "foreground",
+        tabId: "fg-1",
+        result: {
+          tabId: "fg-1",
+          value: {
+            url: "https://site-a.example/login",
+            title: "Site A Login",
+            readyState: "complete",
+            selectorVisibleMap: {},
+            textMatchMap: {},
+            jsResult: null,
+            jsError: "",
+            textPreview: "login",
+          },
+        },
+      },
+    });
+
+    // 3. Inactive fg-1 completes OAuth redirect in background (no makeActive) -> activeForegroundTabId stays fg-2, while fg-1 watch triggers accurately!
+    await reqJson(base, `/api/chats/${chat.id}/browser/telemetry`, {
+      method: "POST",
+      body: {
+        source: "foreground",
+        tabId: "fg-1",
+        navState: { url: "https://site-a.example/callback", title: "Site A Callback", loading: false },
+      },
+    });
+    assert.equal(admin.browserBridge.getSummary(chat.id).activeForegroundTabId, "fg-2", "inactive fg-1 telemetry must NOT steal activeForegroundTabId from fg-2");
+    assert.equal(admin.browserBridge.getSummary(chat.id).foregroundNavState.url, "https://site-b.example/dashboard");
+
+    const probe2 = await nativeSse.waitFor(
+      (e) =>
+        e.event === "browser_cmd" &&
+        e.data?.action === "eval" &&
+        e.data?.tabId === "fg-1" &&
+        e.data?.cmdId !== probe1.data.cmdId,
+    );
+    await reqJson(base, `/api/chats/${chat.id}/browser/command-result`, {
+      method: "POST",
+      body: {
+        cmdId: probe2.data.cmdId,
+        ok: true,
+        target: "foreground",
+        tabId: "fg-1",
+        result: {
+          tabId: "fg-1",
+          value: {
+            url: "https://site-a.example/callback",
+            title: "Site A Callback",
+            readyState: "complete",
+            selectorVisibleMap: {},
+            textMatchMap: {},
+            jsResult: null,
+            jsError: "",
+            textPreview: "ok",
+          },
+        },
+      },
+    });
+
+    const trigEv = await uiSse.waitFor(
+      (e) => e.event === "browser_watch_updated" && e.data?.phase === "triggered" && e.data?.watch?.id === watchRes.watchId,
+    );
+    assert.equal(trigEv.data.watch.tabId, "fg-1");
+    assert.equal(trigEv.data.matchInfo.url, "https://site-a.example/callback");
+    await waitUntil(() => runnerCalls.length >= 1, 5000);
+    assert.match(runnerCalls[0], /继续处理 fg-1 回调/);
+
+    // 4. Create watch on fg-2 then close fg-2 via DELETE /browser/tabs/fg-2?target=foreground -> cancels fg-2 watch and broadcasts cleanup telemetry
+    const { watch: wFg2 } = admin.browserWatcher.createWatch({
+      chatId: chat.id,
+      memberId: mod.id,
+      target: "foreground",
+      tabId: "fg-2",
+      until: { urlContains: ["/never"] },
+      pollIntervalMs: 10000,
+    });
+    assert.ok(admin.browserWatcher.getWatch(wFg2.id));
+
+    const delRes = await reqJson(base, `/api/chats/${chat.id}/browser/tabs/fg-2?target=foreground`, {
+      method: "DELETE",
+    });
+    assert.equal(delRes.status, 200);
+    assert.equal(delRes.json.closed, true);
+    assert.equal(delRes.json.activeForegroundTabId, "fg-1");
+    assert.deepEqual(
+      delRes.json.foregroundTabs.map((t) => t.tabId),
+      ["fg-1"],
+    );
+    assert.equal(admin.browserWatcher.getWatch(wFg2.id), null, "DELETE ?target=foreground must cancel watch on closed foreground tab");
+
+    const cleanTelEv = await uiSse.waitFor(
+      (e) => e.event === "browser_telemetry" && e.data?.source === "foreground" && e.data?.closedTabId === "fg-2",
+    );
+    assert.equal(cleanTelEv.data.activeForegroundTabId, "fg-1");
+    assert.deepEqual(
+      cleanTelEv.data.foregroundTabs.map((t) => t.tabId),
+      ["fg-1"],
+    );
+
+    // 5. P1-B2: Late passive telemetry for closed fg-2 must NOT resurrect zombie tab on server
+    await reqJson(base, `/api/chats/${chat.id}/browser/telemetry`, {
+      method: "POST",
+      body: {
+        source: "foreground",
+        tabId: "fg-2",
+        navState: { url: "https://site-b.example/dashboard", title: "Site B Dashboard", loading: false },
+      },
+    });
+    const tabsAfterLate = await reqJson(base, `/api/chats/${chat.id}/browser/tabs`);
+    assert.equal(tabsAfterLate.status, 200);
+    assert.equal(tabsAfterLate.json.activeForegroundTabId, "fg-1");
+    assert.deepEqual(
+      tabsAfterLate.json.foregroundTabs.map((t) => t.tabId),
+      ["fg-1"],
+      "late passive telemetry after DELETE ?target=foreground must NOT resurrect fg-2",
+    );
   });
 });

@@ -1730,4 +1730,122 @@ describe("BrowserWatcherManager", () => {
 
     mgr.close();
   });
+
+  it("reads exact target tab state from summary.foregroundTabs and payload.foregroundTabs even when another foreground tab is active, and cancels on foreground handleTabClosed", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+    const triggers = [];
+    const events = [];
+    let probeUrl = "https://fg2.example/oauth/start";
+    const bridge = createMockBridge({
+      summary: {
+        url: "https://fg4.example/home",
+        title: "FG4 Active",
+        loading: false,
+        activeForegroundTabId: "fg-4",
+        foregroundNavState: { url: "https://fg4.example/home", title: "FG4 Active", loading: false },
+        foregroundTabs: [
+          { tabId: "fg-2", url: "https://fg2.example/oauth/start", title: "FG2 OAuth", loading: false, active: false, updatedAt: 100 },
+          { tabId: "fg-4", url: "https://fg4.example/home", title: "FG4 Active", loading: false, active: true, updatedAt: 200 },
+        ],
+        backgroundNavState: { url: "", title: "", loading: false },
+        activeBackgroundTabId: "",
+        backgroundTabs: [],
+      },
+      dispatchImpl: async (_chatId, opts) => {
+        if (opts.tabId === "fg-2") {
+          return {
+            tabId: "fg-2",
+            value: {
+              url: probeUrl,
+              title: probeUrl.includes("/done") ? "FG2 Done" : "FG2 OAuth",
+              readyState: "complete",
+              selectorVisibleMap: {},
+              textMatchMap: {},
+              jsResult: null,
+              jsError: "",
+              textPreview: "oauth",
+            },
+          };
+        }
+        return {
+          tabId: "fg-4",
+          value: {
+            url: "https://fg4.example/home",
+            title: "FG4 Active",
+            readyState: "complete",
+            selectorVisibleMap: {},
+            textMatchMap: {},
+            jsResult: null,
+            jsError: "",
+            textPreview: "home",
+          },
+        };
+      },
+    });
+
+    const mgr = new BrowserWatcherManager({
+      browserBridge: bridge,
+      onTrigger: (watch, matchInfo) => triggers.push({ watch, matchInfo }),
+      onEvent: (type, payload) => events.push({ type, payload }),
+      logger: createSilentLogger(),
+    });
+
+    // 1. Watch on non-active fg-2 gets its exact baseline from summary.foregroundTabs (NOT active fg-4's foregroundNavState)
+    const { watch: wFg2 } = mgr.createWatch({
+      chatId: "chat_fg_exact",
+      memberId: "mem_1",
+      target: "foreground",
+      tabId: "fg-2",
+      until: { urlContains: ["/oauth/done"] },
+      pollIntervalMs: 5000,
+    });
+    const { watch: wFg4 } = mgr.createWatch({
+      chatId: "chat_fg_exact",
+      memberId: "mem_2",
+      target: "foreground",
+      tabId: "fg-4",
+      until: { urlContains: ["/oauth/done"] },
+      pollIntervalMs: 5000,
+    });
+    assert.equal(wFg2.baselineUrl, "https://fg2.example/oauth/start");
+    assert.equal(wFg2.baselineTitle, "FG2 OAuth");
+    assert.equal(wFg4.baselineUrl, "https://fg4.example/home");
+
+    // 2. Telemetry for inactive fg-2 arrives while fg-4 stays activeForegroundTabId & foregroundNavState remains fg-4
+    probeUrl = "https://fg2.example/oauth/done";
+    mgr.handleTelemetryEvent({
+      chatId: "chat_fg_exact",
+      source: "foreground",
+      tabId: "fg-2",
+      activeForegroundTabId: "fg-4",
+      foregroundTabs: [
+        { tabId: "fg-2", url: "https://fg2.example/oauth/done", title: "FG2 Done", loading: false, active: false, updatedAt: 300 },
+        { tabId: "fg-4", url: "https://fg4.example/home", title: "FG4 Active", loading: false, active: true, updatedAt: 200 },
+      ],
+      summary: {
+        url: "https://fg4.example/home",
+        title: "FG4 Active",
+        loading: false,
+        activeForegroundTabId: "fg-4",
+        foregroundNavState: { url: "https://fg4.example/home", title: "FG4 Active", loading: false },
+        foregroundTabs: [
+          { tabId: "fg-2", url: "https://fg2.example/oauth/done", title: "FG2 Done", loading: false, active: false, updatedAt: 300 },
+          { tabId: "fg-4", url: "https://fg4.example/home", title: "FG4 Active", loading: false, active: true, updatedAt: 200 },
+        ],
+      },
+    });
+
+    await advanceTime(t, 80);
+    assert.equal(triggers.length, 1);
+    assert.equal(triggers[0].watch.id, wFg2.id);
+    assert.equal(triggers[0].matchInfo.url, "https://fg2.example/oauth/done");
+    assert.ok(mgr.getWatch(wFg4.id), "fg-4 watch must remain untouched by fg-2 telemetry");
+
+    // 3. handleTabClosed with target="foreground" cancels fg-4 watch cleanly
+    assert.deepEqual(mgr.handleTabClosed("chat_fg_exact", "fg-4", "foreground"), [wFg4.id]);
+    assert.equal(mgr.getWatch(wFg4.id), null);
+    assert.ok(events.some((e) => e.payload?.watch?.id === wFg4.id && e.payload?.reason === "tab_closed"));
+
+    mgr.close();
+  });
 });
