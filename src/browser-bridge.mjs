@@ -3,6 +3,8 @@ const NETWORK_KINDS = new Set(["fetch", "xhr", "resource"]);
 const MAX_PREVIEW_CHARS = 4096;
 const RESOURCE_DEDUP_WINDOW_MS = 1500;
 export const MAX_BACKGROUND_TABS = 8;
+export const MAX_FOREGROUND_TABS = 12;
+export const CLOSED_FOREGROUND_TAB_TOMBSTONE_MS = 10000;
 const SENSITIVE_HINT_RE =
   /(?:bearer\s|basic\s|cookie|authorization|x-api-key|x-auth-token|access_?token|refresh_?token|id_?token|password|secret)/i;
 
@@ -168,6 +170,7 @@ export class BrowserBridge {
     maxConsole = 300,
     maxNetwork = 300,
     defaultTimeoutMs = 20000,
+    closedForegroundTabTtlMs = CLOSED_FOREGROUND_TAB_TOMBSTONE_MS,
   } = {}) {
     this.broadcastSse = typeof broadcastSse === "function" ? broadcastSse : null;
     this.getClientCount = typeof getClientCount === "function" ? getClientCount : null;
@@ -178,6 +181,10 @@ export class BrowserBridge {
     this.maxConsole = Math.max(10, Number(maxConsole) || 300);
     this.maxNetwork = Math.max(10, Number(maxNetwork) || 300);
     this.defaultTimeoutMs = Math.max(500, Number(defaultTimeoutMs) || 20000);
+    this.closedForegroundTabTtlMs =
+      closedForegroundTabTtlMs !== undefined
+        ? Math.max(0, Number(closedForegroundTabTtlMs) || 0)
+        : CLOSED_FOREGROUND_TAB_TOMBSTONE_MS;
 
     this._chats = new Map(); // chatId -> { navState, console, network, updatedAt }
     this._pending = new Map(); // cmdId -> { chatId, action, target, tabId, url, channel, resolve, reject, timer }
@@ -208,8 +215,10 @@ export class BrowserBridge {
         navState: { url: "", title: "", loading: false },
         foregroundNavState: { url: "", title: "", loading: false },
         backgroundNavState: { url: "", title: "", loading: false },
+        foregroundTabs: new Map(), // tabId -> { tabId, url, title, loading, canGoBack, canGoForward, error, createdAt, updatedAt, lastAccessedAt }
         activeForegroundTabId: "",
         knownForegroundTabIds: new Set(),
+        closedForegroundTabIds: new Map(), // tabId -> closedAtMs (short TTL tombstone against late passive telemetry)
         fgTabSeq: 0,
         backgroundTabs: new Map(), // tabId -> { tabId, url, title, loading, canGoBack, canGoForward, error, createdAt, updatedAt, lastAccessedAt }
         activeBackgroundTabId: "",
@@ -257,10 +266,337 @@ export class BrowserBridge {
       candidate = `fg-${bucket.fgTabSeq}`;
     } while (
       candidate === bucket.activeForegroundTabId ||
+      bucket.foregroundTabs?.has(candidate) ||
       bucket.knownForegroundTabIds?.has(candidate)
     );
     this._rememberForegroundTabId(bucket, candidate);
     return candidate;
+  }
+
+  _serializeForegroundTabs(bucket) {
+    if (!bucket || !bucket.foregroundTabs || bucket.foregroundTabs.size === 0) return [];
+    const activeId = bucket.activeForegroundTabId || "";
+    const out = [];
+    for (const rec of bucket.foregroundTabs.values()) {
+      out.push({
+        tabId: rec.tabId,
+        url: rec.url || "",
+        title: rec.title || "",
+        loading: Boolean(rec.loading),
+        canGoBack: Boolean(rec.canGoBack),
+        canGoForward: Boolean(rec.canGoForward),
+        error: rec.error || "",
+        active: rec.tabId === activeId,
+        createdAt: rec.createdAt || 0,
+        updatedAt: rec.updatedAt || 0,
+        lastAccessedAt: rec.lastAccessedAt || 0,
+      });
+    }
+    return out;
+  }
+
+  _serializeForegroundTabSummaries(bucket) {
+    if (!bucket || !bucket.foregroundTabs || bucket.foregroundTabs.size === 0) return [];
+    const activeId = bucket.activeForegroundTabId || "";
+    const out = [];
+    for (const rec of bucket.foregroundTabs.values()) {
+      out.push({
+        tabId: rec.tabId,
+        url: rec.url || "",
+        title: rec.title || "",
+        loading: Boolean(rec.loading),
+        active: rec.tabId === activeId,
+        updatedAt: rec.updatedAt || 0,
+      });
+    }
+    return out;
+  }
+
+  _syncForegroundNavMirror(bucket, { clearWhenInactive = false } = {}) {
+    if (!bucket) return false;
+    const activeRec = bucket.activeForegroundTabId ? bucket.foregroundTabs.get(bucket.activeForegroundTabId) : null;
+    if (!activeRec && !clearWhenInactive) {
+      return false;
+    }
+    const nextUrl = activeRec ? activeRec.url || "" : "";
+    const nextTitle = activeRec ? activeRec.title || "" : "";
+    const nextLoading = activeRec ? Boolean(activeRec.loading) : false;
+
+    let changed = false;
+    if (bucket.foregroundNavState.url !== nextUrl) {
+      bucket.foregroundNavState.url = nextUrl;
+      changed = true;
+    }
+    if (bucket.foregroundNavState.title !== nextTitle) {
+      bucket.foregroundNavState.title = nextTitle;
+      changed = true;
+    }
+    if (Boolean(bucket.foregroundNavState.loading) !== nextLoading) {
+      bucket.foregroundNavState.loading = nextLoading;
+      changed = true;
+    }
+
+    const hasFg = Boolean(
+      bucket.foregroundNavState.url || bucket.foregroundNavState.title || bucket.foregroundNavState.loading,
+    );
+    const hasBg = Boolean(
+      bucket.backgroundNavState.url || bucket.backgroundNavState.title || bucket.backgroundNavState.loading,
+    );
+    const effective = hasFg
+      ? bucket.foregroundNavState
+      : hasBg
+        ? bucket.backgroundNavState
+        : bucket.foregroundNavState;
+    if (effective.url !== bucket.navState.url) {
+      bucket.navState.url = effective.url;
+      changed = true;
+    }
+    if (effective.title !== bucket.navState.title) {
+      bucket.navState.title = effective.title;
+      changed = true;
+    }
+    if (Boolean(effective.loading) !== bucket.navState.loading) {
+      bucket.navState.loading = Boolean(effective.loading);
+      changed = true;
+    }
+    return changed;
+  }
+
+  _enforceForegroundTabLimit(bucket, protectedTabId = "", extraProtectedTabIds = null) {
+    const evictedTabIds = [];
+    if (!bucket || !bucket.foregroundTabs || bucket.foregroundTabs.size <= MAX_FOREGROUND_TABS) {
+      return evictedTabIds;
+    }
+    const protectedSet = new Set();
+    if (protectedTabId) protectedSet.add(String(protectedTabId).trim());
+    if (bucket.activeForegroundTabId) protectedSet.add(String(bucket.activeForegroundTabId).trim());
+    if (Array.isArray(extraProtectedTabIds)) {
+      for (const id of extraProtectedTabIds) {
+        const clean = String(id || "").trim();
+        if (clean) protectedSet.add(clean);
+      }
+    }
+    while (bucket.foregroundTabs.size > MAX_FOREGROUND_TABS) {
+      let victim = null;
+      for (const rec of bucket.foregroundTabs.values()) {
+        if (protectedSet.has(rec.tabId)) continue;
+        if (
+          !victim ||
+          (rec.lastAccessedAt || 0) < (victim.lastAccessedAt || 0) ||
+          ((rec.lastAccessedAt || 0) === (victim.lastAccessedAt || 0) && (rec.createdAt || 0) < (victim.createdAt || 0))
+        ) {
+          victim = rec;
+        }
+      }
+      if (!victim) {
+        for (const rec of bucket.foregroundTabs.values()) {
+          if (rec.tabId === bucket.activeForegroundTabId || rec.tabId === protectedTabId) continue;
+          if (!victim || (rec.lastAccessedAt || 0) < (victim.lastAccessedAt || 0)) {
+            victim = rec;
+          }
+        }
+      }
+      if (!victim) break;
+      bucket.foregroundTabs.delete(victim.tabId);
+      evictedTabIds.push(victim.tabId);
+    }
+    return evictedTabIds;
+  }
+
+  _upsertForegroundTab(
+    bucket,
+    tabId,
+    patch = null,
+    { makeActive = false, touch = true, extraProtectedTabIds = null } = {},
+  ) {
+    const tid = String(tabId || "").trim();
+    if (!bucket || !tid) {
+      return { tab: null, changed: false, created: false, evictedTabIds: [] };
+    }
+    this._rememberForegroundTabId(bucket, tid);
+    const now = Date.now();
+    let rec = bucket.foregroundTabs.get(tid);
+    let created = false;
+    let changed = false;
+    if (!rec) {
+      rec = {
+        tabId: tid,
+        url: "",
+        title: "",
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+        error: "",
+        createdAt: now,
+        updatedAt: now,
+        lastAccessedAt: now,
+      };
+      bucket.foregroundTabs.set(tid, rec);
+      created = true;
+      changed = true;
+    }
+    let urlChanged = false;
+    if (patch && typeof patch === "object") {
+      if (typeof patch.url === "string") {
+        const nextUrl = patch.url.trim().slice(0, 2048);
+        const incomingIsBlank = isBlankBackgroundUrl(nextUrl);
+        if (nextUrl !== rec.url && (!incomingIsBlank || !rec.url)) {
+          rec.url = nextUrl;
+          urlChanged = true;
+          changed = true;
+        }
+      }
+      if (typeof patch.title === "string") {
+        const nextTitle = patch.title.slice(0, 512);
+        if (nextTitle !== rec.title && (nextTitle.trim().length > 0 || urlChanged || !rec.title)) {
+          rec.title = nextTitle;
+          changed = true;
+        }
+      }
+      if (patch.loading !== undefined && Boolean(patch.loading) !== rec.loading) {
+        rec.loading = Boolean(patch.loading);
+        changed = true;
+      }
+      if (patch.canGoBack !== undefined && Boolean(patch.canGoBack) !== rec.canGoBack) {
+        rec.canGoBack = Boolean(patch.canGoBack);
+        changed = true;
+      }
+      if (patch.canGoForward !== undefined && Boolean(patch.canGoForward) !== rec.canGoForward) {
+        rec.canGoForward = Boolean(patch.canGoForward);
+        changed = true;
+      }
+      if (typeof patch.error === "string") {
+        const nextErr = patch.error.slice(0, 1024);
+        if (nextErr !== rec.error) {
+          rec.error = nextErr;
+          changed = true;
+        }
+      }
+    }
+    if (changed) rec.updatedAt = now;
+    if (touch) rec.lastAccessedAt = now;
+
+    if (makeActive) {
+      if (bucket.activeForegroundTabId !== tid) {
+        bucket.activeForegroundTabId = tid;
+        changed = true;
+      }
+    }
+    const evictedTabIds = this._enforceForegroundTabLimit(bucket, tid, extraProtectedTabIds);
+    if (evictedTabIds.length > 0) changed = true;
+    if (makeActive || bucket.activeForegroundTabId === tid) {
+      if (this._syncForegroundNavMirror(bucket)) changed = true;
+    }
+    return { tab: rec, changed, created, evictedTabIds };
+  }
+
+  getForegroundTabs(chatId) {
+    const bucket = this._getBucket(chatId, { create: false });
+    const foregroundTabs = this._serializeForegroundTabs(bucket);
+    return {
+      activeForegroundTabId: bucket?.activeForegroundTabId || "",
+      foregroundTabs,
+      tabs: foregroundTabs,
+    };
+  }
+
+  _pruneClosedForegroundTabTombstones(bucket, now = Date.now()) {
+    if (!bucket || !(bucket.closedForegroundTabIds instanceof Map) || bucket.closedForegroundTabIds.size === 0) return;
+    const ttl = this.closedForegroundTabTtlMs;
+    for (const [id, closedAt] of bucket.closedForegroundTabIds.entries()) {
+      if (ttl <= 0 || now - closedAt >= ttl) {
+        bucket.closedForegroundTabIds.delete(id);
+      }
+    }
+  }
+
+  _markForegroundTabClosed(bucket, tabId, now = Date.now()) {
+    const clean = String(tabId || "").trim();
+    if (!bucket || !clean || this.closedForegroundTabTtlMs <= 0) return;
+    if (!(bucket.closedForegroundTabIds instanceof Map)) {
+      bucket.closedForegroundTabIds = new Map();
+    }
+    this._pruneClosedForegroundTabTombstones(bucket, now);
+    bucket.closedForegroundTabIds.set(clean, now);
+  }
+
+  _clearForegroundTabClosedTombstone(bucket, tabId) {
+    const clean = String(tabId || "").trim();
+    if (!bucket || !clean || !(bucket.closedForegroundTabIds instanceof Map)) return;
+    bucket.closedForegroundTabIds.delete(clean);
+  }
+
+  _isForegroundTabClosedTombstoned(bucket, tabId, now = Date.now()) {
+    const clean = String(tabId || "").trim();
+    if (!bucket || !clean || !(bucket.closedForegroundTabIds instanceof Map)) return false;
+    const closedAt = bucket.closedForegroundTabIds.get(clean);
+    if (closedAt === undefined) return false;
+    if (this.closedForegroundTabTtlMs <= 0 || now - closedAt >= this.closedForegroundTabTtlMs) {
+      bucket.closedForegroundTabIds.delete(clean);
+      return false;
+    }
+    return true;
+  }
+
+  closeForegroundTabRecord(chatId, tabId = "") {
+    const cid = String(chatId || "").trim();
+    const explicitId = String(tabId || "").trim();
+    const bucket = this._getBucket(cid, { create: false });
+    if (!bucket || !bucket.foregroundTabs || bucket.foregroundTabs.size === 0) {
+      if (bucket && explicitId) {
+        this._markForegroundTabClosed(bucket, explicitId);
+      }
+      return {
+        closed: false,
+        closedTabId: "",
+        activeForegroundTabId: bucket?.activeForegroundTabId || "",
+        foregroundTabs: [],
+        tabs: [],
+        summary: this.getSummary(cid),
+      };
+    }
+    const targetId = String(explicitId || bucket.activeForegroundTabId || "").trim();
+    if (!targetId || !bucket.foregroundTabs.has(targetId)) {
+      if (targetId) {
+        this._markForegroundTabClosed(bucket, targetId);
+      }
+      const serialized = this._serializeForegroundTabs(bucket);
+      return {
+        closed: false,
+        closedTabId: "",
+        activeForegroundTabId: bucket.activeForegroundTabId || "",
+        foregroundTabs: serialized,
+        tabs: serialized,
+        summary: this.getSummary(cid),
+      };
+    }
+    bucket.foregroundTabs.delete(targetId);
+    this._markForegroundTabClosed(bucket, targetId);
+    if (bucket.activeForegroundTabId === targetId) {
+      let nextActive = null;
+      for (const rec of bucket.foregroundTabs.values()) {
+        if (
+          !nextActive ||
+          (rec.lastAccessedAt || 0) > (nextActive.lastAccessedAt || 0) ||
+          ((rec.lastAccessedAt || 0) === (nextActive.lastAccessedAt || 0) && (rec.createdAt || 0) > (nextActive.createdAt || 0))
+        ) {
+          nextActive = rec;
+        }
+      }
+      bucket.activeForegroundTabId = nextActive ? nextActive.tabId : "";
+    }
+    this._syncForegroundNavMirror(bucket, { clearWhenInactive: true });
+    bucket.updatedAt = Date.now();
+    this._emitEvent("browser_tab_closed", { chatId: cid, tabId: targetId, target: "foreground" });
+    const serialized = this._serializeForegroundTabs(bucket);
+    return {
+      closed: true,
+      closedTabId: targetId,
+      activeForegroundTabId: bucket.activeForegroundTabId || "",
+      foregroundTabs: serialized,
+      tabs: serialized,
+      summary: this.getSummary(cid),
+    };
   }
 
   _serializeBackgroundTabs(bucket) {
@@ -614,13 +950,16 @@ export class BrowserBridge {
     let updatedNetwork = false;
     let navChanged = false;
     let evictedTabIds = [];
+    let evictedFgTabIds = [];
     const batchResourceIds = new Set();
 
+    let fgTabTombstoned = false;
     if (batchSource === "foreground" && cleanTabId) {
       this._rememberForegroundTabId(bucket, cleanTabId);
-      if (bucket.activeForegroundTabId !== cleanTabId) {
-        bucket.activeForegroundTabId = cleanTabId;
-        navChanged = true;
+      if (navState && typeof navState === "object" && navState.makeActive === true) {
+        this._clearForegroundTabClosedTombstone(bucket, cleanTabId);
+      } else if (this._isForegroundTabClosedTombstoned(bucket, cleanTabId)) {
+        fgTabTombstoned = true;
       }
     }
 
@@ -634,6 +973,20 @@ export class BrowserBridge {
         });
         navChanged = up.changed || navChanged;
         evictedTabIds = up.evictedTabIds;
+      } else if (batchSource === "foreground" && cleanTabId) {
+        if (!fgTabTombstoned) {
+          const shouldActivateFg = Boolean(
+            navState.makeActive === true ||
+              !bucket.activeForegroundTabId ||
+              bucket.activeForegroundTabId === cleanTabId,
+          );
+          const up = this._upsertForegroundTab(bucket, cleanTabId, navState, {
+            makeActive: shouldActivateFg,
+            touch: shouldActivateFg,
+          });
+          navChanged = up.changed || navChanged;
+          evictedFgTabIds = up.evictedTabIds;
+        }
       } else {
         const prevFgUrl = bucket.foregroundNavState.url;
         const prevFgTitle = bucket.foregroundNavState.title;
@@ -664,6 +1017,14 @@ export class BrowserBridge {
       });
       if (up.changed) navChanged = true;
       evictedTabIds = up.evictedTabIds;
+    } else if (batchSource === "foreground" && cleanTabId && !fgTabTombstoned && !bucket.foregroundTabs.has(cleanTabId)) {
+      const shouldActivateFg = !bucket.activeForegroundTabId;
+      const up = this._upsertForegroundTab(bucket, cleanTabId, null, {
+        makeActive: shouldActivateFg,
+        touch: shouldActivateFg,
+      });
+      if (up.changed) navChanged = true;
+      evictedFgTabIds = up.evictedTabIds;
     }
 
     for (const rawEv of Array.isArray(events) ? events : []) {
@@ -672,7 +1033,10 @@ export class BrowserBridge {
 
       if (category === "console") {
         const evSlot = normalizeBrowserSlot(rawEv.telemetrySource || rawEv.slot || source, batchSource);
-        const slotUrl = evSlot === "background" ? bucket.backgroundNavState.url : bucket.foregroundNavState.url;
+        const slotUrl =
+          evSlot === "background"
+            ? (cleanTabId && bucket.backgroundTabs.get(cleanTabId)?.url) || bucket.backgroundNavState.url
+            : (cleanTabId && bucket.foregroundTabs.get(cleanTabId)?.url) || bucket.foregroundNavState.url;
         const level = normalizeConsoleLevel(rawEv.level);
         const ts = Number.isFinite(Number(rawEv.ts)) && Number(rawEv.ts) > 0 ? Number(rawEv.ts) : Date.now();
         const text = redactSensitiveText(rawEv.text ?? rawEv.argsPreview ?? "", MAX_PREVIEW_CHARS);
@@ -704,7 +1068,10 @@ export class BrowserBridge {
 
       if (category === "network") {
         const evSlot = normalizeBrowserSlot(rawEv.telemetrySource || rawEv.slot || rawEv.source || source, batchSource);
-        const slotUrl = evSlot === "background" ? bucket.backgroundNavState.url : bucket.foregroundNavState.url;
+        const slotUrl =
+          evSlot === "background"
+            ? (cleanTabId && bucket.backgroundTabs.get(cleanTabId)?.url) || bucket.backgroundNavState.url
+            : (cleanTabId && bucket.foregroundTabs.get(cleanTabId)?.url) || bucket.foregroundNavState.url;
         const kind = normalizeNetworkKind(rawEv.kind);
         const ts = Number.isFinite(Number(rawEv.ts)) && Number(rawEv.ts) > 0 ? Number(rawEv.ts) : Date.now();
         const url = String(rawEv.url || "").trim().slice(0, 2048);
@@ -830,15 +1197,17 @@ export class BrowserBridge {
     }
 
     const summary = this.getSummary(cid);
-    if (hasChange || evictedTabIds.length > 0) {
+    if (hasChange || evictedTabIds.length > 0 || evictedFgTabIds.length > 0) {
       this._emitEvent("browser_telemetry", {
         chatId: cid,
         source: batchSource,
         ...(cleanTabId ? { tabId: cleanTabId } : {}),
         activeForegroundTabId: bucket.activeForegroundTabId || "",
+        foregroundTabs: this._serializeForegroundTabSummaries(bucket),
         activeBackgroundTabId: bucket.activeBackgroundTabId || "",
         backgroundTabs: this._serializeBackgroundTabSummaries(bucket),
         ...(evictedTabIds.length ? { evictedTabIds } : {}),
+        ...(evictedFgTabIds.length ? { evictedForegroundTabIds: evictedFgTabIds } : {}),
         summary,
         addedConsole,
         addedNetwork,
@@ -946,6 +1315,7 @@ export class BrowserBridge {
     this._emitEvent("browser_telemetry", {
       chatId: cid,
       activeForegroundTabId: bucket?.activeForegroundTabId || "",
+      foregroundTabs: this._serializeForegroundTabSummaries(bucket),
       summary,
       addedConsole: 0,
       addedNetwork: 0,
@@ -964,6 +1334,7 @@ export class BrowserBridge {
         foregroundNavState: { url: "", title: "", loading: false },
         backgroundNavState: { url: "", title: "", loading: false },
         activeForegroundTabId: "",
+        foregroundTabs: [],
         activeBackgroundTabId: "",
         backgroundTabs: [],
         consoleTotal: 0,
@@ -982,6 +1353,7 @@ export class BrowserBridge {
       foregroundNavState: { ...bucket.foregroundNavState },
       backgroundNavState: { ...bucket.backgroundNavState },
       activeForegroundTabId: bucket.activeForegroundTabId || "",
+      foregroundTabs: this._serializeForegroundTabs(bucket),
       activeBackgroundTabId: bucket.activeBackgroundTabId || "",
       backgroundTabs: this._serializeBackgroundTabs(bucket),
       consoleTotal: bucket.console.length,
@@ -1165,12 +1537,19 @@ export class BrowserBridge {
 
     let resolvedTabId = explicitTabId;
     let evictedTabIds = [];
+    let evictedFgTabIds = [];
+    let allocatedFgTabId = "";
     const needsFgNewTabAlloc =
       resolvedTarget === "foreground" && !isSilent && resolvedNewTab && !explicitTabId;
+    const shouldUpsertFgOnDispatch =
+      resolvedTarget === "foreground" &&
+      !isSilent &&
+      (act === "navigate" || act === "new_tab" || act === "switch_tab" || resolvedBringToFront);
     let bucket = this._getBucket(cid, {
       create:
         (resolvedTarget === "background" && (!isSilent || act === "navigate" || act === "new_tab")) ||
-        needsFgNewTabAlloc,
+        needsFgNewTabAlloc ||
+        (shouldUpsertFgOnDispatch && Boolean(explicitTabId)),
     });
 
     if (resolvedTarget === "background") {
@@ -1189,21 +1568,62 @@ export class BrowserBridge {
       if (!isSilent && bucket && (evictedTabIds.length > 0 || act === "navigate" || act === "new_tab" || act === "switch_tab")) {
         bucket.updatedAt = Date.now();
       }
-    } else if (needsFgNewTabAlloc && bucket) {
-      resolvedTabId = this._allocForegroundTabId(bucket);
-      bucket.updatedAt = Date.now();
-    } else if (resolvedTarget === "foreground" && explicitTabId && bucket) {
-      this._rememberForegroundTabId(bucket, explicitTabId);
+    } else if (resolvedTarget === "foreground") {
+      if (act === "close_tab") {
+        resolvedTabId = explicitTabId || bucket?.activeForegroundTabId || "";
+        if (!resolvedTabId) {
+          return { closed: false, closedTabId: "", activeForegroundTabId: "", foregroundTabs: [] };
+        }
+      } else {
+        if (needsFgNewTabAlloc && bucket) {
+          resolvedTabId = this._allocForegroundTabId(bucket);
+          allocatedFgTabId = resolvedTabId;
+        }
+        if (!isSilent && resolvedTabId && bucket) {
+          this._clearForegroundTabClosedTombstone(bucket, resolvedTabId);
+          if (shouldUpsertFgOnDispatch) {
+            const rawUrl = typeof cleanParams.url === "string" ? cleanParams.url.trim() : "";
+            const fgDispatchPatch =
+              act === "navigate"
+                ? rawUrl
+                  ? { url: rawUrl, loading: true, error: "" }
+                  : { loading: true }
+                : act === "new_tab"
+                  ? rawUrl
+                    ? { url: rawUrl, loading: true, error: "" }
+                    : { loading: false }
+                  : rawUrl
+                    ? { url: rawUrl }
+                    : null;
+            const up = this._upsertForegroundTab(bucket, resolvedTabId, fgDispatchPatch, {
+              makeActive: true,
+              touch: true,
+            });
+            evictedFgTabIds = up.evictedTabIds;
+            bucket.updatedAt = Date.now();
+          } else {
+            this._rememberForegroundTabId(bucket, resolvedTabId);
+            const existingFg = bucket.foregroundTabs.get(resolvedTabId);
+            if (existingFg) {
+              existingFg.lastAccessedAt = Date.now();
+            }
+          }
+        } else if (explicitTabId && bucket) {
+          this._rememberForegroundTabId(bucket, explicitTabId);
+        }
+      }
     }
 
     const existingBgRec =
       resolvedTarget === "background" && resolvedTabId ? bucket?.backgroundTabs?.get(resolvedTabId) || null : null;
+    const existingFgRec =
+      resolvedTarget === "foreground" && resolvedTabId ? bucket?.foregroundTabs?.get(resolvedTabId) || null : null;
     const existingSlotNav =
       resolvedTarget === "background"
         ? existingBgRec || bucket?.backgroundNavState
         : needsFgNewTabAlloc
-          ? null
-          : bucket?.foregroundNavState;
+          ? existingFgRec
+          : existingFgRec || bucket?.foregroundNavState;
     const startUrl =
       typeof cleanParams.url === "string" && cleanParams.url.trim()
         ? cleanParams.url.trim().slice(0, 2048)
@@ -1220,14 +1640,20 @@ export class BrowserBridge {
           if (curBucket?.backgroundTabs?.has(pending.tabId)) {
             this._upsertBackgroundTab(curBucket, pending.tabId, { loading: false, error: timeoutMsg }, { makeActive: false, touch: false });
           }
+        } else if (!pending.silent && pending.target === "foreground" && pending.tabId) {
+          const curBucket = this._getBucket(cid, { create: false });
+          if (curBucket?.foregroundTabs?.has(pending.tabId)) {
+            this._upsertForegroundTab(curBucket, pending.tabId, { loading: false, error: timeoutMsg }, { makeActive: false, touch: false });
+          }
         }
         if (pending.channel === "native" && !pending.silent) {
           const curBucket = this._getBucket(cid, { create: false });
           const bgRec = pending.target === "background" && pending.tabId ? curBucket?.backgroundTabs?.get(pending.tabId) : null;
+          const fgRec = pending.target === "foreground" && pending.tabId ? curBucket?.foregroundTabs?.get(pending.tabId) : null;
           const slotNav =
             pending.target === "background"
               ? bgRec || curBucket?.backgroundNavState
-              : curBucket?.foregroundNavState;
+              : fgRec || curBucket?.foregroundNavState;
           this._emitNativeActivity({
             phase: "end",
             cmdId,
@@ -1244,6 +1670,7 @@ export class BrowserBridge {
             newTab: Boolean(pending.newTab),
             reuseTab: Boolean(pending.reuseTab),
             activeForegroundTabId: curBucket?.activeForegroundTabId || "",
+            foregroundTabs: this._serializeForegroundTabSummaries(curBucket),
             activeBackgroundTabId: curBucket?.activeBackgroundTabId || "",
             backgroundTabs: this._serializeBackgroundTabSummaries(curBucket),
           });
@@ -1256,12 +1683,14 @@ export class BrowserBridge {
         action: act,
         target: resolvedTarget,
         tabId: resolvedTabId,
+        allocatedFgTabId,
         url: startUrl,
         bringToFront: resolvedBringToFront,
         newTab: resolvedNewTab,
         reuseTab: resolvedReuseTab,
         sameTab: resolvedSameTab,
         evictedTabIds,
+        evictedForegroundTabIds: evictedFgTabIds,
         silent: isSilent,
         channel: useNativeChannel ? "native" : "web",
         resolve,
@@ -1303,9 +1732,11 @@ export class BrowserBridge {
               newTab: resolvedNewTab,
               reuseTab: resolvedReuseTab,
               activeForegroundTabId: bucket?.activeForegroundTabId || "",
+              foregroundTabs: this._serializeForegroundTabSummaries(bucket),
               activeBackgroundTabId: bucket?.activeBackgroundTabId || "",
               backgroundTabs: this._serializeBackgroundTabSummaries(bucket),
               ...(evictedTabIds.length ? { evictedTabIds } : {}),
+              ...(evictedFgTabIds.length ? { evictedForegroundTabIds: evictedFgTabIds } : {}),
             });
           }
         } else {
@@ -1346,6 +1777,7 @@ export class BrowserBridge {
       let navPatch = null;
       let closedTabId = "";
       let evictedTabIds = [];
+      let evictedFgTabIds = [];
       let finalResult = result;
 
       if (resolvedTarget === "background" && pending.action === "close_tab") {
@@ -1373,6 +1805,31 @@ export class BrowserBridge {
           activeBackgroundTabId: closedInfo.activeBackgroundTabId,
           tabs: closedInfo.tabs,
         };
+      } else if (resolvedTarget === "foreground" && pending.action === "close_tab") {
+        const targetCloseId = String(result?.closedTabId || pending.tabId || resolvedTabId || "").trim();
+        const closedInfo = this.closeForegroundTabRecord(pending.chatId, targetCloseId);
+        closedTabId = closedInfo.closedTabId || targetCloseId;
+        const reportedActive = String(result?.activeTabId || result?.activeForegroundTabId || "").trim();
+        const bucket = this._getBucket(pending.chatId, { create: false });
+        if (
+          bucket &&
+          reportedActive &&
+          reportedActive !== closedTabId &&
+          bucket.foregroundTabs.has(reportedActive) &&
+          bucket.activeForegroundTabId !== reportedActive
+        ) {
+          bucket.activeForegroundTabId = reportedActive;
+          this._syncForegroundNavMirror(bucket, { clearWhenInactive: true });
+          closedInfo.activeForegroundTabId = reportedActive;
+          closedInfo.foregroundTabs = this._serializeForegroundTabs(bucket);
+        }
+        finalResult = {
+          ...(result && typeof result === "object" ? result : {}),
+          closed: true,
+          closedTabId,
+          activeForegroundTabId: closedInfo.activeForegroundTabId,
+          foregroundTabs: closedInfo.foregroundTabs,
+        };
       } else if (resolvedTarget === "background" && pending.action === "switch_tab") {
         const bucket = this._getBucket(pending.chatId, { create: true });
         if (resolvedTabId && bucket.backgroundTabs.has(resolvedTabId)) {
@@ -1393,73 +1850,162 @@ export class BrowserBridge {
           activeBackgroundTabId: bucket.activeBackgroundTabId || "",
           tabs: this._serializeBackgroundTabs(bucket),
         };
-      } else if (result && typeof result === "object") {
-        const isScreenshot = pending.action === "screenshot";
-        navPatch = isScreenshot
-          ? {
-              ...(typeof result.pageUrl === "string" && result.pageUrl
-                ? { url: result.pageUrl }
-                : typeof result.url === "string" && !result.url.startsWith("/api/resource-files/")
-                  ? { url: result.url }
-                  : {}),
-              ...(typeof result.pageTitle === "string"
-                ? { title: result.pageTitle }
-                : typeof result.title === "string"
-                  ? { title: result.title }
-                  : {}),
-              ...(result.loading !== undefined ? { loading: result.loading } : {}),
-            }
-          : result;
-        const hasNavFields =
-          typeof navPatch.url === "string" ||
-          typeof navPatch.title === "string" ||
-          navPatch.loading !== undefined ||
-          navPatch.canGoBack !== undefined ||
-          navPatch.canGoForward !== undefined;
+      } else {
+        if (result && typeof result === "object") {
+          const isScreenshot = pending.action === "screenshot";
+          navPatch = isScreenshot
+            ? {
+                ...(typeof result.pageUrl === "string" && result.pageUrl
+                  ? { url: result.pageUrl }
+                  : typeof result.url === "string" && !result.url.startsWith("/api/resource-files/")
+                    ? { url: result.url }
+                    : {}),
+                ...(typeof result.pageTitle === "string"
+                  ? { title: result.pageTitle }
+                  : typeof result.title === "string"
+                    ? { title: result.title }
+                    : {}),
+                ...(result.loading !== undefined ? { loading: result.loading } : {}),
+              }
+            : result;
+        }
+        const hasNavFields = Boolean(
+          navPatch &&
+            (typeof navPatch.url === "string" ||
+              typeof navPatch.title === "string" ||
+              navPatch.loading !== undefined ||
+              navPatch.canGoBack !== undefined ||
+              navPatch.canGoForward !== undefined),
+        );
+        const isNavCmd =
+          pending.action === "navigate" ||
+          pending.action === "new_tab" ||
+          pending.action === "reload" ||
+          pending.action === "back" ||
+          pending.action === "forward";
+
         if (resolvedTarget === "background" && resolvedTabId) {
-          const bucket = this._getBucket(pending.chatId, { create: !isSilent });
-          const isNavCmd =
-            pending.action === "navigate" ||
-            pending.action === "new_tab" ||
-            pending.action === "reload" ||
-            pending.action === "back" ||
-            pending.action === "forward";
-          if (bucket && (hasNavFields || isNavCmd) && (!isSilent || bucket.backgroundTabs.has(resolvedTabId))) {
-            const patch = isSilent
-              ? {
-                  ...navPatch,
-                  ...(navPatch.loading !== undefined ? { loading: Boolean(navPatch.loading) } : {}),
-                }
-              : {
-                  ...navPatch,
-                  loading: navPatch.loading !== undefined ? Boolean(navPatch.loading) : false,
-                  error: "",
-                };
-            const up = this._upsertBackgroundTab(
-              bucket,
-              resolvedTabId,
-              patch,
-              {
+          if (result && typeof result === "object") {
+            const bucket = this._getBucket(pending.chatId, { create: !isSilent });
+            if (bucket && (hasNavFields || isNavCmd) && (!isSilent || bucket.backgroundTabs.has(resolvedTabId))) {
+              const patch = isSilent
+                ? {
+                    ...navPatch,
+                    ...(navPatch.loading !== undefined ? { loading: Boolean(navPatch.loading) } : {}),
+                  }
+                : {
+                    ...navPatch,
+                    loading: navPatch.loading !== undefined ? Boolean(navPatch.loading) : false,
+                    error: "",
+                  };
+              const up = this._upsertBackgroundTab(bucket, resolvedTabId, patch, {
                 makeActive: isSilent ? false : isNavCmd || !bucket.activeBackgroundTabId,
                 touch: !isSilent,
-              },
-            );
-            evictedTabIds = up.evictedTabIds;
+              });
+              evictedTabIds = up.evictedTabIds;
+              if (!isSilent) {
+                bucket.updatedAt = Date.now();
+              }
+            }
+            if (pending.action === "new_tab") {
+              const b = bucket || this._getBucket(pending.chatId, { create: false });
+              finalResult = {
+                ...(result && typeof result === "object" ? result : {}),
+                tabId: resolvedTabId,
+                activeBackgroundTabId: b?.activeBackgroundTabId || resolvedTabId,
+                tabs: this._serializeBackgroundTabs(b),
+                ...(pending.evictedTabIds?.length ? { evictedTabIds: pending.evictedTabIds } : {}),
+              };
+            }
+          } else if (!isSilent) {
+            const bucket = this._getBucket(pending.chatId, { create: false });
+            if (bucket?.backgroundTabs?.has(resolvedTabId)) {
+              this._upsertBackgroundTab(bucket, resolvedTabId, { loading: false, error: "" }, { makeActive: false, touch: true });
+            }
+          }
+        } else if (resolvedTarget === "foreground" && resolvedTabId) {
+          const fgBucket = this._getBucket(pending.chatId, { create: !isSilent });
+          const blockedByTombstone = Boolean(
+            fgBucket &&
+              this._isForegroundTabClosedTombstoned(fgBucket, resolvedTabId) &&
+              (isSilent || pending.tabId === resolvedTabId),
+          );
+          if (fgBucket && !blockedByTombstone) {
             if (!isSilent) {
-              bucket.updatedAt = Date.now();
+              this._clearForegroundTabClosedTombstone(fgBucket, resolvedTabId);
+            }
+            if (
+              pending.allocatedFgTabId &&
+              resolvedTabId !== pending.allocatedFgTabId &&
+              fgBucket.foregroundTabs.has(pending.allocatedFgTabId)
+            ) {
+              fgBucket.foregroundTabs.delete(pending.allocatedFgTabId);
+              if (fgBucket.activeForegroundTabId === pending.allocatedFgTabId) {
+                fgBucket.activeForegroundTabId = "";
+              }
+            }
+            const shouldMakeActive = !isSilent || !fgBucket.activeForegroundTabId;
+            const fgPatch = navPatch
+              ? isSilent
+                ? {
+                    ...(typeof navPatch.url === "string" ? { url: navPatch.url } : {}),
+                    ...(typeof navPatch.title === "string" ? { title: navPatch.title } : {}),
+                    ...(navPatch.loading !== undefined ? { loading: Boolean(navPatch.loading) } : {}),
+                    ...(navPatch.canGoBack !== undefined ? { canGoBack: Boolean(navPatch.canGoBack) } : {}),
+                    ...(navPatch.canGoForward !== undefined ? { canGoForward: Boolean(navPatch.canGoForward) } : {}),
+                  }
+                : {
+                    ...(typeof navPatch.url === "string" ? { url: navPatch.url } : {}),
+                    ...(typeof navPatch.title === "string" ? { title: navPatch.title } : {}),
+                    ...(navPatch.canGoBack !== undefined ? { canGoBack: Boolean(navPatch.canGoBack) } : {}),
+                    ...(navPatch.canGoForward !== undefined ? { canGoForward: Boolean(navPatch.canGoForward) } : {}),
+                    ...(navPatch.loading !== undefined
+                      ? { loading: Boolean(navPatch.loading) }
+                      : isNavCmd
+                        ? { loading: false }
+                        : {}),
+                    ...(isNavCmd ? { error: "" } : {}),
+                  }
+              : !isSilent && isNavCmd
+                ? { loading: false, error: "" }
+                : null;
+            if (!isSilent || fgBucket.foregroundTabs.has(resolvedTabId) || hasNavFields || shouldMakeActive) {
+              const up = this._upsertForegroundTab(fgBucket, resolvedTabId, fgPatch, {
+                makeActive: shouldMakeActive,
+                touch: !isSilent,
+              });
+              evictedFgTabIds = up.evictedTabIds;
+              if (!isSilent && (up.changed || isNavCmd)) {
+                fgBucket.updatedAt = Date.now();
+              }
+            } else {
+              this._rememberForegroundTabId(fgBucket, resolvedTabId);
             }
           }
           if (pending.action === "new_tab") {
-            const b = bucket || this._getBucket(pending.chatId, { create: false });
             finalResult = {
               ...(result && typeof result === "object" ? result : {}),
               tabId: resolvedTabId,
-              activeBackgroundTabId: b?.activeBackgroundTabId || resolvedTabId,
-              tabs: this._serializeBackgroundTabs(b),
-              ...(pending.evictedTabIds?.length ? { evictedTabIds: pending.evictedTabIds } : {}),
+              activeForegroundTabId: fgBucket?.activeForegroundTabId || resolvedTabId,
+              foregroundTabs: this._serializeForegroundTabs(fgBucket),
+              ...(pending.evictedForegroundTabIds?.length
+                ? { evictedForegroundTabIds: pending.evictedForegroundTabIds }
+                : {}),
+            };
+          } else if (pending.action === "switch_tab") {
+            const activeRec = fgBucket?.activeForegroundTabId
+              ? fgBucket.foregroundTabs.get(fgBucket.activeForegroundTabId)
+              : null;
+            finalResult = {
+              ...(result && typeof result === "object" ? result : {}),
+              tabId: fgBucket?.activeForegroundTabId || resolvedTabId,
+              url: activeRec?.url || (typeof result?.url === "string" ? result.url : ""),
+              title: activeRec?.title || (typeof result?.title === "string" ? result.title : ""),
+              activeForegroundTabId: fgBucket?.activeForegroundTabId || resolvedTabId,
+              foregroundTabs: this._serializeForegroundTabs(fgBucket),
             };
           }
-        } else if (typeof navPatch.url === "string" || typeof navPatch.title === "string") {
+        } else if (navPatch && (typeof navPatch.url === "string" || typeof navPatch.title === "string")) {
           const bucket = this._getBucket(pending.chatId, { create: !isSilent });
           if (bucket) {
             const prevFgUrl = bucket.foregroundNavState.url;
@@ -1478,33 +2024,6 @@ export class BrowserBridge {
             }
           }
         }
-      } else if (!isSilent && resolvedTarget === "background" && resolvedTabId) {
-        const bucket = this._getBucket(pending.chatId, { create: false });
-        if (bucket?.backgroundTabs?.has(resolvedTabId)) {
-          this._upsertBackgroundTab(bucket, resolvedTabId, { loading: false, error: "" }, { makeActive: false, touch: true });
-        }
-      }
-
-      if (resolvedTarget === "foreground" && resolvedTabId) {
-        const fgBucket = this._getBucket(pending.chatId, { create: !isSilent });
-        if (fgBucket) {
-          this._rememberForegroundTabId(fgBucket, resolvedTabId);
-          if (!isSilent || !fgBucket.activeForegroundTabId) {
-            if (fgBucket.activeForegroundTabId !== resolvedTabId) {
-              fgBucket.activeForegroundTabId = resolvedTabId;
-              if (!isSilent) {
-                fgBucket.updatedAt = Date.now();
-              }
-            }
-          }
-        }
-        if (pending.action === "new_tab") {
-          finalResult = {
-            ...(result && typeof result === "object" ? result : {}),
-            tabId: resolvedTabId,
-            activeForegroundTabId: fgBucket?.activeForegroundTabId || resolvedTabId,
-          };
-        }
       }
 
       if (pending.channel === "native" && !isSilent) {
@@ -1513,17 +2032,23 @@ export class BrowserBridge {
           resolvedTarget === "background" && !closedTabId && resolvedTabId
             ? bucket?.backgroundTabs?.get(resolvedTabId) || null
             : null;
+        const fgRec =
+          resolvedTarget === "foreground" && !closedTabId && resolvedTabId
+            ? bucket?.foregroundTabs?.get(resolvedTabId) || null
+            : null;
         const slotNav =
           resolvedTarget === "background"
             ? bgRec || bucket?.backgroundNavState
-            : bucket?.foregroundNavState;
+            : fgRec || bucket?.foregroundNavState;
+        const closedNavState =
+          resolvedTarget === "foreground" ? bucket?.foregroundNavState : bucket?.backgroundNavState;
         const endUrl = closedTabId
-          ? String(bucket?.backgroundNavState?.url || "")
+          ? String(closedNavState?.url || "")
           : typeof navPatch?.url === "string" && navPatch.url
             ? navPatch.url
             : String(slotNav?.url || pending.url || "");
         const endTitle = closedTabId
-          ? String(bucket?.backgroundNavState?.title || "")
+          ? String(closedNavState?.title || "")
           : typeof navPatch?.title === "string"
             ? navPatch.title
             : String(slotNav?.title || "");
@@ -1544,9 +2069,11 @@ export class BrowserBridge {
           newTab: Boolean(pending.newTab),
           reuseTab: Boolean(pending.reuseTab),
           activeForegroundTabId: bucket?.activeForegroundTabId || "",
+          foregroundTabs: this._serializeForegroundTabSummaries(bucket),
           activeBackgroundTabId: bucket?.activeBackgroundTabId || "",
           backgroundTabs: this._serializeBackgroundTabSummaries(bucket),
           ...(evictedTabIds.length ? { evictedTabIds } : {}),
+          ...(evictedFgTabIds.length ? { evictedForegroundTabIds: evictedFgTabIds } : {}),
           ...(closedTabId ? { closedTabId } : {}),
         });
       }
@@ -1558,14 +2085,20 @@ export class BrowserBridge {
         if (bucket?.backgroundTabs?.has(resolvedTabId)) {
           this._upsertBackgroundTab(bucket, resolvedTabId, { loading: false, error: errMsg }, { makeActive: false, touch: false });
         }
+      } else if (!isSilent && resolvedTarget === "foreground" && resolvedTabId) {
+        const bucket = this._getBucket(pending.chatId, { create: false });
+        if (bucket?.foregroundTabs?.has(resolvedTabId)) {
+          this._upsertForegroundTab(bucket, resolvedTabId, { loading: false, error: errMsg }, { makeActive: false, touch: false });
+        }
       }
       if (pending.channel === "native" && !isSilent) {
         const bucket = this._getBucket(pending.chatId, { create: false });
         const bgRec = resolvedTarget === "background" && resolvedTabId ? bucket?.backgroundTabs?.get(resolvedTabId) : null;
+        const fgRec = resolvedTarget === "foreground" && resolvedTabId ? bucket?.foregroundTabs?.get(resolvedTabId) : null;
         const slotNav =
           resolvedTarget === "background"
             ? bgRec || bucket?.backgroundNavState
-            : bucket?.foregroundNavState;
+            : fgRec || bucket?.foregroundNavState;
         this._emitNativeActivity({
           phase: "end",
           cmdId: id,
@@ -1582,6 +2115,7 @@ export class BrowserBridge {
           newTab: Boolean(pending.newTab),
           reuseTab: Boolean(pending.reuseTab),
           activeForegroundTabId: bucket?.activeForegroundTabId || "",
+          foregroundTabs: this._serializeForegroundTabSummaries(bucket),
           activeBackgroundTabId: bucket?.activeBackgroundTabId || "",
           backgroundTabs: this._serializeBackgroundTabSummaries(bucket),
         });
@@ -1617,6 +2151,7 @@ export class BrowserBridge {
             newTab: Boolean(pending.newTab),
             reuseTab: Boolean(pending.reuseTab),
             activeForegroundTabId: "",
+            foregroundTabs: [],
             activeBackgroundTabId: "",
             backgroundTabs: [],
           });
@@ -1648,6 +2183,7 @@ export class BrowserBridge {
           newTab: Boolean(pending.newTab),
           reuseTab: Boolean(pending.reuseTab),
           activeForegroundTabId: "",
+          foregroundTabs: [],
           activeBackgroundTabId: "",
           backgroundTabs: [],
         });

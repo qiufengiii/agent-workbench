@@ -1015,6 +1015,17 @@ export class BrowserWatcherManager {
       return { url: "", title: "", loading: false };
     }
     if (target === "foreground") {
+      const fgTabs = Array.isArray(summary.foregroundTabs) ? summary.foregroundTabs : [];
+      if (tabId) {
+        const hit = fgTabs.find((t) => t && t.tabId === tabId);
+        if (hit) {
+          return {
+            url: this._resolveUrl(hit.url || "", chatId),
+            title: String(hit.title || ""),
+            loading: Boolean(hit.loading),
+          };
+        }
+      }
       const activeFgId = cleanString(summary.activeForegroundTabId);
       if (tabId && activeFgId && activeFgId !== tabId) {
         return { url: "", title: "", loading: false };
@@ -1223,6 +1234,7 @@ export class BrowserWatcherManager {
     if (!chatId) return;
 
     const evicted = Array.isArray(payload.evictedTabIds) ? payload.evictedTabIds : [];
+    const evictedFg = Array.isArray(payload.evictedForegroundTabIds) ? payload.evictedForegroundTabIds : [];
     const activeForChat = [...this._watches.values()].filter(
       (w) => w.chatId === chatId && w.status === "watching",
     );
@@ -1237,16 +1249,27 @@ export class BrowserWatcherManager {
       }
     }
 
+    if (evictedFg.length > 0) {
+      const evictedFgSet = new Set(evictedFg.map((id) => cleanString(id)).filter(Boolean));
+      for (const rec of activeForChat) {
+        if (rec.target === "foreground" && rec.tabId && evictedFgSet.has(rec.tabId)) {
+          this.cancelWatch(rec.id, { reason: "tab_closed" });
+        }
+      }
+    }
+
     for (const rec of activeForChat) {
       if (this._watches.get(rec.id) !== rec || rec.status !== "watching") continue;
 
       if (rec.target === "foreground" && !rec.tabId) {
         const payloadSource = String(payload.source || "").trim().toLowerCase();
-        const candidateFgTabId =
-          (payloadSource === "foreground" ? cleanString(payload.tabId) : "") ||
-          cleanString(payload.activeForegroundTabId || payload.summary?.activeForegroundTabId);
-        if (candidateFgTabId) {
-          rec.tabId = candidateFgTabId;
+        if (payloadSource !== "background") {
+          const candidateFgTabId =
+            cleanString(payload.activeForegroundTabId || payload.summary?.activeForegroundTabId) ||
+            (payloadSource === "foreground" ? cleanString(payload.tabId) : "");
+          if (candidateFgTabId) {
+            rec.tabId = candidateFgTabId;
+          }
         }
       }
 
@@ -1327,6 +1350,14 @@ export class BrowserWatcherManager {
     const payloadTabId = cleanString(payload.tabId);
 
     if (rec.target === "foreground") {
+      if (payloadSource === "background") {
+        return null;
+      }
+      const fgList = Array.isArray(payload.foregroundTabs)
+        ? payload.foregroundTabs
+        : Array.isArray(payload.summary?.foregroundTabs)
+          ? payload.summary.foregroundTabs
+          : [];
       const activeFgId = cleanString(payload.activeForegroundTabId || payload.summary?.activeForegroundTabId);
       if (rec.tabId) {
         if (payloadSource === "foreground") {
@@ -1334,7 +1365,16 @@ export class BrowserWatcherManager {
           if (eventFgTabId && eventFgTabId !== rec.tabId) {
             return null;
           }
-        } else if (activeFgId && activeFgId !== rec.tabId) {
+        }
+        const hit = fgList.find((t) => t && t.tabId === rec.tabId);
+        if (hit) {
+          return {
+            url: this._resolveUrl(hit.url || "", rec.chatId),
+            title: String(hit.title || ""),
+            loading: Boolean(hit.loading),
+          };
+        }
+        if (activeFgId && activeFgId !== rec.tabId) {
           return null;
         }
       }
@@ -1765,18 +1805,19 @@ export class BrowserWatcherManager {
     return cancelledIds;
   }
 
-  handleTabClosed(chatId, tabId) {
+  handleTabClosed(chatId, tabId, target = "background") {
     if (this._closed) return [];
     const cid = cleanString(chatId);
     const tid = cleanString(tabId);
     if (!cid || !tid) return [];
+    const normTarget = normalizeTarget(target);
 
     const cancelledIds = [];
     for (const rec of [...this._watches.values()]) {
       if (
         rec.chatId === cid &&
         rec.status === "watching" &&
-        rec.target === "background" &&
+        rec.target === normTarget &&
         rec.tabId === tid
       ) {
         this.cancelWatch(rec.id, { reason: "tab_closed" });

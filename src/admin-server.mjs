@@ -2795,7 +2795,7 @@ export function createAdminServer(options = {}) {
         } else if (type === "browser_command") {
           browserWatcher?.notifyAgentBrowserMutation?.(payload.chatId, payload);
         } else if (type === "browser_tab_closed") {
-          browserWatcher?.handleTabClosed?.(payload.chatId, payload.tabId);
+          browserWatcher?.handleTabClosed?.(payload.chatId, payload.tabId, payload.target);
         }
       },
     });
@@ -6835,10 +6835,12 @@ export function createAdminServer(options = {}) {
       const chatId = decodeURIComponent(chatBrowserTabsMatch[1]);
       requireChat(chatId);
       const bg = browserBridge.getBackgroundTabs(chatId);
+      const fg = browserBridge.getForegroundTabs(chatId);
       const summary = browserBridge.getSummary(chatId);
       return sendJson(res, 200, {
         ok: true,
-        activeForegroundTabId: summary.activeForegroundTabId || "",
+        activeForegroundTabId: fg.activeForegroundTabId || summary.activeForegroundTabId || "",
+        foregroundTabs: fg.foregroundTabs,
         activeBackgroundTabId: bg.activeBackgroundTabId,
         tabs: bg.tabs,
         foregroundNavState: summary.foregroundNavState,
@@ -6853,8 +6855,66 @@ export function createAdminServer(options = {}) {
       const tabId = decodeURIComponent(chatBrowserTabItemMatch[2]).trim();
       requireChat(chatId);
       if (!tabId) return sendJson(res, 400, { ok: false, error: "缺少 tabId 参数" });
+      const rawTargetParam = String(urlObj.searchParams.get("target") || "").trim().toLowerCase();
       const skipDispatchParam = String(urlObj.searchParams.get("skipDispatch") || "").trim().toLowerCase();
       const skipDispatch = skipDispatchParam === "1" || skipDispatchParam === "true";
+
+      const bgBefore = browserBridge.getBackgroundTabs(chatId);
+      const fgBefore = browserBridge.getForegroundTabs(chatId);
+      const hasInBg = bgBefore.tabs.some((t) => t.tabId === tabId);
+      const hasInFg = fgBefore.foregroundTabs.some((t) => t.tabId === tabId);
+      const isForegroundTarget =
+        rawTargetParam === "foreground" ||
+        (rawTargetParam !== "background" && !hasInBg && hasInFg);
+
+      if (isForegroundTarget) {
+        const closedInfo = browserBridge.closeForegroundTabRecord(chatId, tabId);
+        const bgAfter = browserBridge.getBackgroundTabs(chatId);
+        if (closedInfo.closed || skipDispatch) {
+          const fgTabSummaries = closedInfo.foregroundTabs.map((t) => ({
+            tabId: t.tabId,
+            url: t.url,
+            title: t.title,
+            loading: t.loading,
+            active: t.active,
+            updatedAt: t.updatedAt,
+          }));
+          const bgTabSummaries = bgAfter.tabs.map((t) => ({
+            tabId: t.tabId,
+            url: t.url,
+            title: t.title,
+            loading: t.loading,
+            active: t.active,
+            updatedAt: t.updatedAt,
+          }));
+          broadcastSse("browser_telemetry", {
+            chatId,
+            source: "foreground",
+            tabId,
+            closedTabId: tabId,
+            activeForegroundTabId: closedInfo.activeForegroundTabId,
+            foregroundTabs: fgTabSummaries,
+            activeBackgroundTabId: bgAfter.activeBackgroundTabId,
+            backgroundTabs: bgTabSummaries,
+            summary: closedInfo.summary,
+            addedConsole: 0,
+            addedNetwork: 0,
+          });
+        }
+        chatsRev++;
+        return sendJson(res, 200, {
+          ok: true,
+          target: "foreground",
+          closed: closedInfo.closed,
+          closedTabId: tabId,
+          activeForegroundTabId: closedInfo.activeForegroundTabId,
+          foregroundTabs: closedInfo.foregroundTabs,
+          activeBackgroundTabId: bgAfter.activeBackgroundTabId,
+          tabs: bgAfter.tabs,
+          summary: closedInfo.summary,
+        });
+      }
+
       let dispatched = false;
       if (!skipDispatch && nativeBrowserClients.size > 0) {
         try {
@@ -6871,6 +6931,7 @@ export function createAdminServer(options = {}) {
         }
       }
       const closedInfo = browserBridge.closeBackgroundTabRecord(chatId, tabId);
+      const fgAfter = browserBridge.getForegroundTabs(chatId);
       if (!dispatched && (closedInfo.closed || skipDispatch)) {
         broadcastSse("browser_native_activity", {
           phase: "end",
@@ -6888,7 +6949,15 @@ export function createAdminServer(options = {}) {
           bringToFront: false,
           newTab: false,
           reuseTab: false,
-          activeForegroundTabId: closedInfo.summary.activeForegroundTabId || "",
+          activeForegroundTabId: fgAfter.activeForegroundTabId || closedInfo.summary.activeForegroundTabId || "",
+          foregroundTabs: fgAfter.foregroundTabs.map((t) => ({
+            tabId: t.tabId,
+            url: t.url,
+            title: t.title,
+            loading: t.loading,
+            active: t.active,
+            updatedAt: t.updatedAt,
+          })),
           activeBackgroundTabId: closedInfo.activeBackgroundTabId,
           backgroundTabs: closedInfo.tabs.map((t) => ({
             tabId: t.tabId,
@@ -6903,8 +6972,11 @@ export function createAdminServer(options = {}) {
       chatsRev++;
       return sendJson(res, 200, {
         ok: true,
+        target: "background",
         closed: dispatched || closedInfo.closed,
         closedTabId: tabId,
+        activeForegroundTabId: fgAfter.activeForegroundTabId || closedInfo.summary.activeForegroundTabId || "",
+        foregroundTabs: fgAfter.foregroundTabs,
         activeBackgroundTabId: closedInfo.activeBackgroundTabId,
         tabs: closedInfo.tabs,
         summary: closedInfo.summary,
@@ -6960,11 +7032,13 @@ export function createAdminServer(options = {}) {
 
       if (action === "tabs") {
         const bg = browserBridge.getBackgroundTabs(chatId);
+        const fg = browserBridge.getForegroundTabs(chatId);
         const summary = browserBridge.getSummary(chatId);
         return sendJson(res, 200, {
           ok: true,
           result: {
-            activeForegroundTabId: summary.activeForegroundTabId || "",
+            activeForegroundTabId: fg.activeForegroundTabId || summary.activeForegroundTabId || "",
+            foregroundTabs: fg.foregroundTabs,
             activeBackgroundTabId: bg.activeBackgroundTabId,
             tabs: bg.tabs,
             foregroundNavState: summary.foregroundNavState,

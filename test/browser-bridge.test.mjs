@@ -8,7 +8,15 @@ import vm from "node:vm";
 import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-import { BrowserBridge, MAX_BACKGROUND_TABS, isNetworkEntryFailed, normalizeComparableUrl, redactSensitiveText } from "../src/browser-bridge.mjs";
+import {
+  BrowserBridge,
+  CLOSED_FOREGROUND_TAB_TOMBSTONE_MS,
+  MAX_BACKGROUND_TABS,
+  MAX_FOREGROUND_TABS,
+  isNetworkEntryFailed,
+  normalizeComparableUrl,
+  redactSensitiveText,
+} from "../src/browser-bridge.mjs";
 import { parseBrowserCtlArgs, runBrowserCtl } from "../src/browser-ctl.mjs";
 import { createAdminServer } from "../src/admin-server.mjs";
 
@@ -8291,7 +8299,10 @@ test("BrowserBridge foreground activeForegroundTabId tracking and bringToFront/n
   assert.equal(navStartAct.payload.bringToFront, true);
   assert.equal(navStartAct.payload.newTab, true);
   assert.equal(navStartAct.payload.reuseTab, false);
-  assert.equal(navStartAct.payload.activeForegroundTabId, "tab-3");
+  assert.equal(navStartAct.payload.activeForegroundTabId, "fg-1");
+  assert.ok(Array.isArray(navStartAct.payload.foregroundTabs));
+  assert.ok(navStartAct.payload.foregroundTabs.some((t) => t.tabId === "fg-1" && t.active === true));
+  assert.ok(navStartAct.payload.foregroundTabs.some((t) => t.tabId === "tab-3" && t.active === false));
 
   bridge.resolveCommandResult(navNativeCmd.cmdId, {
     ok: true,
@@ -8516,7 +8527,9 @@ test("CollabChatManager browser_open(foreground:true) and AdminServer SSE passth
     assert.equal(fgStart.data.bringToFront, true);
     assert.equal(fgStart.data.newTab, true);
     assert.equal(fgStart.data.reuseTab, false);
-    assert.equal(fgStart.data.activeForegroundTabId, "");
+    assert.equal(fgStart.data.activeForegroundTabId, "fg-1");
+    assert.ok(Array.isArray(fgStart.data.foregroundTabs));
+    assert.ok(fgStart.data.foregroundTabs.some((t) => t.tabId === "fg-1" && t.active === true));
 
     await fetch(`${base}/api/chats/${chatId}/browser/command-result`, {
       method: "POST",
@@ -8685,11 +8698,18 @@ test("P0-1: BrowserBridge pre-allocates unique per-chat fg-N tabIds on foregroun
   bridge.resolveCommandResult(cmdSkip.cmdId, { ok: true, target: "foreground", result: { url: "https://auto-fg4.example/" } });
   await pSkip;
 
-  // 3. Empty-tabId foreground telemetry that updates foregroundNavState MUST clear stale activeForegroundTabId
+  // 3. Non-active foreground telemetry without makeActive must NOT overwrite activeForegroundTabId; explicit makeActive switches it, then empty-tabId foreground telemetry clears it
   bridge.ingestTelemetry("chat_p0", {
     source: "foreground",
     tabId: "tab-1",
     navState: { url: "https://meta.appinn.net/", title: "Appinn", loading: false },
+  });
+  assert.equal(bridge.getSummary("chat_p0").activeForegroundTabId, "fg-4");
+
+  bridge.ingestTelemetry("chat_p0", {
+    source: "foreground",
+    tabId: "tab-1",
+    navState: { url: "https://meta.appinn.net/", title: "Appinn", loading: false, makeActive: true },
   });
   assert.equal(bridge.getSummary("chat_p0").activeForegroundTabId, "tab-1");
 
@@ -8744,4 +8764,570 @@ test("P0-1: BrowserBridge pre-allocates unique per-chat fg-N tabIds on foregroun
     .find((e) => e.event === "browser_native_activity" && e.payload.phase === "end");
   assert.equal(orphanEnd?.payload?.tabId, "");
   assert.equal(orphanEnd?.payload?.activeForegroundTabId, "");
+});
+
+test("BrowserBridge foregroundTabs snapshot, anti-crosstalk telemetry, makeActive switch, MAX_FOREGROUND_TABS LRU eviction, and closeForegroundTabRecord", async () => {
+  assert.equal(MAX_FOREGROUND_TABS, 12);
+
+  const webEvents = [];
+  const nativeEvents = [];
+  const bridgeEvents = [];
+  const bridge = new BrowserBridge({
+    getClientCount: () => 1,
+    broadcastSse: (event, payload) => webEvents.push({ event, payload }),
+    getNativeClientCount: () => 1,
+    broadcastNativeSse: (event, payload) => nativeEvents.push({ event, payload }),
+    onEvent: (type, payload) => bridgeEvents.push({ type, payload }),
+    defaultTimeoutMs: 200,
+    logger: { log() {}, warn() {}, error() {} },
+  });
+
+  const cid = "chat_fg_snap";
+  assert.deepEqual(bridge.getSummary(cid).foregroundTabs, []);
+  assert.deepEqual(bridge.getForegroundTabs(cid).foregroundTabs, []);
+
+  // 1. Dispatch 4 foreground tabs; fg-4 becomes active immediately on dispatch
+  for (const [idx, url] of [
+    "https://fg1.example/a",
+    "https://fg2.example/b",
+    "https://fg3.example/c",
+    "https://fg4.example/d",
+  ].entries()) {
+    const n = idx + 1;
+    const p = bridge.dispatchCommand(cid, {
+      action: "navigate",
+      target: "foreground",
+      newTab: true,
+      params: { url },
+    });
+    const cmd = nativeEvents.at(-1).payload;
+    assert.equal(cmd.tabId, `fg-${n}`);
+    assert.equal(bridge.getSummary(cid).activeForegroundTabId, `fg-${n}`);
+    assert.equal(bridge.getSummary(cid).foregroundNavState.url, url);
+    assert.equal(bridge.getSummary(cid).foregroundNavState.loading, true);
+
+    bridge.resolveCommandResult(cmd.cmdId, {
+      ok: true,
+      target: "foreground",
+      tabId: `fg-${n}`,
+      result: { url, title: `FG ${n}`, loading: false },
+    });
+    await p;
+  }
+
+  const snap4 = bridge.getSummary(cid);
+  assert.equal(snap4.activeForegroundTabId, "fg-4");
+  assert.equal(snap4.foregroundNavState.url, "https://fg4.example/d");
+  assert.equal(snap4.foregroundTabs.length, 4);
+  assert.equal(snap4.foregroundTabs.find((t) => t.tabId === "fg-4")?.active, true);
+  assert.equal(snap4.foregroundTabs.find((t) => t.tabId === "fg-2")?.active, false);
+  assert.deepEqual(snap4.backgroundTabs, []);
+
+  // 2. Anti-crosstalk: non-active fg-2 & fg-3 telemetry updates their foregroundTabs records WITHOUT overwriting activeForegroundTabId or foregroundNavState
+  const telEvIdx = bridgeEvents.length;
+  bridge.ingestTelemetry(cid, {
+    source: "foreground",
+    tabId: "fg-2",
+    navState: { url: "https://fg2.example/background-redirect", title: "FG 2 Updated", loading: false },
+  });
+  bridge.ingestTelemetry(cid, {
+    source: "foreground",
+    tabId: "fg-3",
+    events: [{ category: "console", level: "log", text: "fg-3 tick", ts: Date.now() }],
+  });
+
+  const afterCrosstalk = bridge.getSummary(cid);
+  assert.equal(afterCrosstalk.activeForegroundTabId, "fg-4", "inactive fg-2/fg-3 telemetry must NEVER clobber activeForegroundTabId");
+  assert.equal(afterCrosstalk.foregroundNavState.url, "https://fg4.example/d", "inactive fg-2 telemetry must NEVER overwrite foregroundNavState.url");
+  assert.equal(afterCrosstalk.foregroundNavState.title, "FG 4");
+  assert.equal(afterCrosstalk.foregroundTabs.find((t) => t.tabId === "fg-2")?.url, "https://fg2.example/background-redirect");
+  assert.equal(afterCrosstalk.foregroundTabs.find((t) => t.tabId === "fg-2")?.title, "FG 2 Updated");
+  assert.equal(afterCrosstalk.foregroundTabs.find((t) => t.tabId === "fg-2")?.active, false);
+
+  const fg2TelEv = bridgeEvents.slice(telEvIdx).find((e) => e.type === "browser_telemetry" && e.payload.tabId === "fg-2");
+  assert.equal(fg2TelEv?.payload?.activeForegroundTabId, "fg-4");
+  assert.equal(fg2TelEv?.payload?.foregroundTabs?.find((t) => t.tabId === "fg-2")?.url, "https://fg2.example/background-redirect");
+  assert.equal(fg2TelEv?.payload?.foregroundTabs?.find((t) => t.tabId === "fg-4")?.active, true);
+
+  // 3. Explicit makeActive: true switches activeForegroundTabId and foregroundNavState cleanly
+  bridge.ingestTelemetry(cid, {
+    source: "foreground",
+    tabId: "fg-2",
+    navState: { url: "https://fg2.example/background-redirect", title: "FG 2 Updated", loading: false, makeActive: true },
+  });
+  const afterActivate = bridge.getSummary(cid);
+  assert.equal(afterActivate.activeForegroundTabId, "fg-2");
+  assert.equal(afterActivate.foregroundNavState.url, "https://fg2.example/background-redirect");
+  assert.equal(afterActivate.foregroundNavState.title, "FG 2 Updated");
+  assert.equal(afterActivate.foregroundTabs.find((t) => t.tabId === "fg-2")?.active, true);
+  assert.equal(afterActivate.foregroundTabs.find((t) => t.tabId === "fg-4")?.active, false);
+
+  // 4. Silent foreground resolveCommandResult updates fg-3 record without clobbering active fg-2
+  const pSilentFg3 = bridge.dispatchCommand(cid, {
+    action: "state",
+    target: "foreground",
+    tabId: "fg-3",
+    silent: true,
+    params: {},
+  });
+  const silentCmd = nativeEvents.at(-1).payload;
+  bridge.resolveCommandResult(silentCmd.cmdId, {
+    ok: true,
+    target: "foreground",
+    tabId: "fg-3",
+    result: { url: "https://fg3.example/silent-state", title: "FG 3 Silent", loading: false },
+  });
+  await pSilentFg3;
+  assert.equal(bridge.getSummary(cid).activeForegroundTabId, "fg-2");
+  assert.equal(bridge.getSummary(cid).foregroundNavState.url, "https://fg2.example/background-redirect");
+  assert.equal(bridge.getSummary(cid).foregroundTabs.find((t) => t.tabId === "fg-3")?.url, "https://fg3.example/silent-state");
+
+  // 5. close_tab on foreground removes tab via closeForegroundTabRecord and falls back to MRU remaining tab
+  const pCloseFg2 = bridge.dispatchCommand(cid, {
+    action: "close_tab",
+    target: "foreground",
+    tabId: "fg-2",
+    params: { tabId: "fg-2" },
+  });
+  const closeCmd = nativeEvents.at(-1).payload;
+  bridge.resolveCommandResult(closeCmd.cmdId, {
+    ok: true,
+    target: "foreground",
+    tabId: "fg-2",
+    result: { closedTabId: "fg-2" },
+  });
+  const closeRes = await pCloseFg2;
+  assert.equal(closeRes.closed, true);
+  assert.equal(closeRes.closedTabId, "fg-2");
+  assert.equal(closeRes.foregroundTabs.some((t) => t.tabId === "fg-2"), false);
+  assert.ok(closeRes.activeForegroundTabId && closeRes.activeForegroundTabId !== "fg-2");
+  assert.ok(
+    bridgeEvents.some((e) => e.type === "browser_tab_closed" && e.payload.tabId === "fg-2" && e.payload.target === "foreground"),
+  );
+
+  // 6. LRU eviction enforces MAX_FOREGROUND_TABS = 12 while ALWAYS protecting activeForegroundTabId
+  const cidLru = "chat_fg_lru";
+  bridge.ingestTelemetry(cidLru, {
+    source: "foreground",
+    tabId: "fg-keep-active",
+    navState: { url: "https://keep.example/", title: "Keep Active", loading: false, makeActive: true },
+  });
+  // Make fg-keep-active have the oldest lastAccessedAt to prove protection is explicit, not accidental
+  const lruBucket = bridge._getBucket(cidLru);
+  lruBucket.foregroundTabs.get("fg-keep-active").lastAccessedAt = 1;
+  lruBucket.foregroundTabs.get("fg-keep-active").createdAt = 1;
+  for (let i = 1; i <= MAX_FOREGROUND_TABS + 3; i++) {
+    bridge.ingestTelemetry(cidLru, {
+      source: "foreground",
+      tabId: `fg-extra-${i}`,
+      navState: { url: `https://extra.example/${i}`, title: `Extra ${i}`, loading: false },
+    });
+    const rec = lruBucket.foregroundTabs.get(`fg-extra-${i}`);
+    if (rec) {
+      rec.lastAccessedAt = 100 + i;
+      rec.createdAt = 100 + i;
+    }
+  }
+  const lruTabs = bridge.getForegroundTabs(cidLru);
+  assert.equal(lruTabs.foregroundTabs.length, MAX_FOREGROUND_TABS);
+  assert.equal(lruTabs.activeForegroundTabId, "fg-keep-active");
+  assert.ok(
+    lruTabs.foregroundTabs.some((t) => t.tabId === "fg-keep-active" && t.active === true),
+    "activeForegroundTabId must NEVER be evicted during foreground LRU cleanup",
+  );
+
+  // 7. Closing the last foreground tab clears foregroundNavState & activeForegroundTabId, falling back navState to backgroundNavState
+  const cidLast = "chat_fg_last_close";
+  bridge.ingestTelemetry(cidLast, {
+    source: "background",
+    tabId: "bg-1",
+    navState: { url: "https://bg-fallback.example/", title: "BG Fallback", loading: false },
+  });
+  bridge.ingestTelemetry(cidLast, {
+    source: "foreground",
+    tabId: "fg-only",
+    navState: { url: "https://fg-only.example/", title: "FG Only", loading: false },
+  });
+  assert.equal(bridge.getSummary(cidLast).url, "https://fg-only.example/");
+  const closedLast = bridge.closeForegroundTabRecord(cidLast, "fg-only");
+  assert.equal(closedLast.closed, true);
+  assert.equal(closedLast.activeForegroundTabId, "");
+  assert.deepEqual(closedLast.foregroundTabs, []);
+  assert.equal(closedLast.summary.foregroundNavState.url, "");
+  assert.equal(closedLast.summary.url, "https://bg-fallback.example/");
+
+  bridge.close();
+});
+
+test("AdminServer GET /browser/tabs, action=tabs, DELETE /browser/tabs/:tabId?target=foreground (and auto-detect), and Swift handleSyncBounds foreground makeActive contract", async () => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-fg-tabs-api-"));
+  const appDir = path.join(rootDir, "app");
+  fs.mkdirSync(appDir, { recursive: true });
+
+  const admin = createAdminServer({
+    rootDir,
+    configPath: path.join(rootDir, "config.json"),
+    port: 0,
+    autoStartBridge: false,
+    takeOverStandalone: false,
+    portlessEnabled: false,
+    initialConfig: { allowAllSessions: true, agent: { cwd: appDir } },
+  });
+
+  const { host, port } = await admin.start();
+  const base = `http://${host}:${port}`;
+
+  const openSseStream = (pathname) =>
+    new Promise((resolve, reject) => {
+      const events = [];
+      const req = http.get(`${base}${pathname}`, (res) => {
+        let buf = "";
+        res.on("data", (chunk) => {
+          buf += chunk.toString("utf8");
+          let sep;
+          while ((sep = buf.indexOf("\n\n")) !== -1) {
+            const rawBlock = buf.slice(0, sep);
+            buf = buf.slice(sep + 2);
+            let eventName = "message";
+            const dataLines = [];
+            for (const line of rawBlock.split("\n")) {
+              if (line.startsWith("event:")) eventName = line.slice(6).trim();
+              else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+            }
+            if (dataLines.length) {
+              try {
+                events.push({ event: eventName, data: JSON.parse(dataLines.join("\n")) });
+              } catch {}
+            }
+          }
+        });
+        resolve({ req, res, events });
+      });
+      req.on("error", reject);
+    });
+
+  let webStream = null;
+  try {
+    const createRes = await (
+      await fetch(`${base}/api/chats`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: "FG Tabs API", defaultCwd: appDir }),
+      })
+    ).json();
+    const chatId = createRes.chat.id;
+    webStream = await openSseStream("/api/events");
+    await waitForCondition(() => webStream.events.some((e) => e.event === "status"));
+
+    // Seed bg-1 and two foreground tabs fg-1, fg-2 (fg-2 active via makeActive: true)
+    await fetch(`${base}/api/chats/${chatId}/browser/telemetry`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        source: "background",
+        tabId: "bg-1",
+        navState: { url: "https://bg.example/1", title: "BG 1", loading: false },
+      }),
+    });
+    await fetch(`${base}/api/chats/${chatId}/browser/telemetry`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        source: "foreground",
+        tabId: "fg-1",
+        navState: { url: "https://fg.example/1", title: "FG 1", loading: false },
+      }),
+    });
+    await fetch(`${base}/api/chats/${chatId}/browser/telemetry`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        source: "foreground",
+        tabId: "fg-2",
+        navState: { url: "https://fg.example/2", title: "FG 2", loading: false, makeActive: true },
+      }),
+    });
+
+    // 1. GET /browser/tabs returns foregroundTabs + activeForegroundTabId while keeping tabs as backgroundTabs
+    const getTabs = await (await fetch(`${base}/api/chats/${chatId}/browser/tabs`)).json();
+    assert.equal(getTabs.ok, true);
+    assert.equal(getTabs.activeForegroundTabId, "fg-2");
+    assert.equal(getTabs.foregroundTabs.length, 2);
+    assert.equal(getTabs.foregroundTabs.find((t) => t.tabId === "fg-2")?.active, true);
+    assert.equal(getTabs.activeBackgroundTabId, "bg-1");
+    assert.equal(getTabs.tabs.length, 1);
+    assert.equal(getTabs.tabs[0].tabId, "bg-1");
+    assert.equal(getTabs.summary.foregroundTabs.length, 2);
+
+    // 2. POST /browser/command { action: "tabs" } returns foregroundTabs + activeForegroundTabId
+    const cmdTabs = await (
+      await fetch(`${base}/api/chats/${chatId}/browser/command`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "tabs" }),
+      })
+    ).json();
+    assert.equal(cmdTabs.ok, true);
+    assert.equal(cmdTabs.result.activeForegroundTabId, "fg-2");
+    assert.equal(cmdTabs.result.foregroundTabs.length, 2);
+    assert.equal(cmdTabs.result.tabs.length, 1);
+    assert.equal(cmdTabs.result.tabs[0].tabId, "bg-1");
+
+    // 3. DELETE /browser/tabs/fg-2?target=foreground closes fg-2, falls back to fg-1, keeps bg-1, and broadcasts cleanup browser_telemetry
+    const evStart1 = webStream.events.length;
+    const delFg2 = await (
+      await fetch(`${base}/api/chats/${chatId}/browser/tabs/fg-2?target=foreground`, { method: "DELETE" })
+    ).json();
+    assert.equal(delFg2.ok, true);
+    assert.equal(delFg2.closed, true);
+    assert.equal(delFg2.closedTabId, "fg-2");
+    assert.equal(delFg2.activeForegroundTabId, "fg-1");
+    assert.equal(delFg2.foregroundTabs.length, 1);
+    assert.equal(delFg2.foregroundTabs[0].tabId, "fg-1");
+    assert.equal(delFg2.foregroundTabs[0].active, true);
+    assert.equal(delFg2.tabs.length, 1);
+    assert.equal(delFg2.tabs[0].tabId, "bg-1");
+
+    await waitForCondition(() =>
+      webStream.events
+        .slice(evStart1)
+        .some((e) => e.event === "browser_telemetry" && e.data?.source === "foreground" && e.data?.closedTabId === "fg-2"),
+    );
+    const cleanEv1 = webStream.events
+      .slice(evStart1)
+      .find((e) => e.event === "browser_telemetry" && e.data?.source === "foreground" && e.data?.closedTabId === "fg-2");
+    assert.equal(cleanEv1?.data?.activeForegroundTabId, "fg-1");
+    assert.deepEqual(
+      cleanEv1?.data?.foregroundTabs?.map((t) => t.tabId),
+      ["fg-1"],
+    );
+
+    // 4. DELETE /browser/tabs/fg-1 WITHOUT ?target auto-detects foreground tab when absent from backgroundTabs
+    const evStart2 = webStream.events.length;
+    const delFg1 = await (await fetch(`${base}/api/chats/${chatId}/browser/tabs/fg-1`, { method: "DELETE" })).json();
+    assert.equal(delFg1.ok, true);
+    assert.equal(delFg1.closed, true);
+    assert.equal(delFg1.activeForegroundTabId, "");
+    assert.deepEqual(delFg1.foregroundTabs, []);
+    assert.equal(delFg1.tabs.length, 1, "background tabs must remain untouched when auto-deleting foreground tab");
+    assert.equal(delFg1.tabs[0].tabId, "bg-1");
+
+    await waitForCondition(() =>
+      webStream.events
+        .slice(evStart2)
+        .some((e) => e.event === "browser_telemetry" && e.data?.source === "foreground" && e.data?.closedTabId === "fg-1"),
+    );
+
+    // 5. Swift static contracts:
+    //    - P1-B1: handleSyncBounds resolves valid non-empty/non-about:blank URL (skips blank), uses forceDirectServerSync: true on context switch and forceDirectServerSync: false on reveal of same tab
+    //    - P1-B3: executeAgentCommand target == .foreground handles case "close_tab" via teardownBrowserSlot and returns closedTabId / activeTabId / activeForegroundTabId
+    const swiftSrc = fs.readFileSync(MAIN_SWIFT_PATH, "utf8");
+    assert.match(
+      swiftSrc,
+      /private func handleSyncBounds\(_ dict: \[String: Any\]\)[\s\S]*?let foregroundContextSwitched = tabId != prevBrowserTabId[\s\S]*?prevDisplayedSlotSource != \.foreground[\s\S]*?let revealedSameForegroundTab = !foregroundContextSwitched && !prevBrowserVisible[\s\S]*?raw\.lowercased\(\) != "about:blank"[\s\S]*?if foregroundContextSwitched \{\s*emitBrowserNavState\(for: fgSlot, urlOverride: urlOverride, force: true, makeActive: true, forceDirectServerSync: true\)\s*\} else \{\s*emitBrowserNavState\(for: fgSlot, urlOverride: urlOverride, force: true, makeActive: true, forceDirectServerSync: false\)\s*\}/,
+      "handleSyncBounds must skip blank/about:blank slots, force direct server sync on foreground context switch, and use signature dedup (forceDirectServerSync: false) when revealing the same tab",
+    );
+    assert.match(
+      swiftSrc,
+      /if target == \.foreground \{[\s\S]*?case "close_tab":[\s\S]*?teardownBrowserSlot\(chatId: normChat, tabId: targetTabId\)[\s\S]*?"closedTabId": targetTabId,[\s\S]*?"activeTabId": nextActive,[\s\S]*?"activeForegroundTabId": nextActive,[\s\S]*?"target": BrowserSlotSource\.foreground\.rawValue,[\s\S]*?injectResultTabId: false/,
+      "executeAgentCommand target == .foreground must handle close_tab via teardownBrowserSlot and return closedTabId / activeTabId / activeForegroundTabId",
+    );
+  } finally {
+    webStream?.req?.destroy?.();
+    await admin.stop();
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test("QA P1-B1/P1-B2/P1-B3 regressions: empty URL/title preservation, closed foreground tombstone against late passive telemetry & silent probes, explicit reopen clearing tombstone, and foreground close_tab roundtrip", async () => {
+  assert.ok(CLOSED_FOREGROUND_TAB_TOMBSTONE_MS >= 1000);
+
+  const webEvents = [];
+  const nativeEvents = [];
+  const bridgeEvents = [];
+  const bridge = new BrowserBridge({
+    getClientCount: () => 1,
+    broadcastSse: (event, payload) => webEvents.push({ event, payload }),
+    getNativeClientCount: () => 1,
+    broadcastNativeSse: (event, payload) => nativeEvents.push({ event, payload }),
+    onEvent: (type, payload) => bridgeEvents.push({ type, payload }),
+    defaultTimeoutMs: 200,
+    closedForegroundTabTtlMs: 80,
+    logger: { log() {}, warn() {}, error() {} },
+  });
+
+  const cid = "chat_p1_b";
+
+  // ---- P1-B1: _upsertForegroundTab never overwrites non-blank URL with "" / about:blank, and never overwrites non-empty title with "" when URL is unchanged ----
+  bridge.ingestTelemetry(cid, {
+    source: "foreground",
+    tabId: "fg-1",
+    navState: { url: "https://fg1.example/dashboard", title: "FG1 Dashboard", loading: false, makeActive: true },
+  });
+  bridge.ingestTelemetry(cid, {
+    source: "foreground",
+    tabId: "fg-1",
+    navState: { url: "", title: "", loading: false, makeActive: true },
+  });
+  assert.equal(bridge.getSummary(cid).foregroundTabs[0].url, "https://fg1.example/dashboard");
+  assert.equal(bridge.getSummary(cid).foregroundTabs[0].title, "FG1 Dashboard");
+  assert.equal(bridge.getSummary(cid).foregroundNavState.url, "https://fg1.example/dashboard");
+
+  bridge.ingestTelemetry(cid, {
+    source: "foreground",
+    tabId: "fg-1",
+    navState: { url: "about:blank", title: "", loading: false, makeActive: true },
+  });
+  assert.equal(bridge.getSummary(cid).foregroundTabs[0].url, "https://fg1.example/dashboard");
+  assert.equal(bridge.getSummary(cid).foregroundTabs[0].title, "FG1 Dashboard");
+
+  // Same URL with empty title must preserve existing title
+  bridge.ingestTelemetry(cid, {
+    source: "foreground",
+    tabId: "fg-1",
+    navState: { url: "https://fg1.example/dashboard", title: "", loading: true },
+  });
+  assert.equal(bridge.getSummary(cid).foregroundTabs[0].title, "FG1 Dashboard");
+
+  // Navigating to a genuinely different non-blank URL MAY clear stale title
+  bridge.ingestTelemetry(cid, {
+    source: "foreground",
+    tabId: "fg-1",
+    navState: { url: "https://fg1.example/settings", title: "", loading: true },
+  });
+  assert.equal(bridge.getSummary(cid).foregroundTabs[0].url, "https://fg1.example/settings");
+  assert.equal(bridge.getSummary(cid).foregroundTabs[0].title, "");
+
+  // ---- P1-B2: Closed foreground tab tombstone blocks late passive telemetry & silent probes, even when closing the last tab ----
+  bridge.ingestTelemetry(cid, {
+    source: "foreground",
+    tabId: "fg-2",
+    navState: { url: "https://fg2.example/page", title: "FG2", loading: false, makeActive: true },
+  });
+  assert.equal(bridge.getSummary(cid).activeForegroundTabId, "fg-2");
+
+  // Start a silent probe on fg-2, then close fg-2 before probe resolves
+  const pLateSilent = bridge.dispatchCommand(cid, {
+    action: "state",
+    target: "foreground",
+    tabId: "fg-2",
+    silent: true,
+    params: {},
+  });
+  const lateSilentCmd = nativeEvents.at(-1).payload;
+
+  const closedFg2 = bridge.closeForegroundTabRecord(cid, "fg-2");
+  assert.equal(closedFg2.closed, true);
+  assert.equal(closedFg2.activeForegroundTabId, "fg-1");
+
+  // Late passive telemetry with navState (no makeActive) must NOT resurrect fg-2 or emit telemetry
+  const evBeforeLate = bridgeEvents.length;
+  bridge.ingestTelemetry(cid, {
+    source: "foreground",
+    tabId: "fg-2",
+    navState: { url: "https://fg2.example/page", title: "FG2", loading: false },
+  });
+  assert.equal(bridge.getSummary(cid).foregroundTabs.some((t) => t.tabId === "fg-2"), false);
+  assert.equal(bridge.getSummary(cid).activeForegroundTabId, "fg-1");
+  assert.equal(
+    bridgeEvents.slice(evBeforeLate).filter((e) => e.type === "browser_telemetry").length,
+    0,
+    "tombstoned passive telemetry without events must not broadcast zombie update",
+  );
+
+  // Late events-only passive telemetry for fg-2 must NOT resurrect fg-2
+  bridge.ingestTelemetry(cid, {
+    source: "foreground",
+    tabId: "fg-2",
+    events: [{ category: "console", level: "log", text: "pagehide log", ts: Date.now() }],
+  });
+  assert.equal(bridge.getSummary(cid).foregroundTabs.some((t) => t.tabId === "fg-2"), false);
+
+  // Late silent probe resolving after close must NOT resurrect fg-2
+  bridge.resolveCommandResult(lateSilentCmd.cmdId, {
+    ok: true,
+    target: "foreground",
+    tabId: "fg-2",
+    result: { url: "https://fg2.example/page", title: "FG2", loading: false },
+  });
+  await pLateSilent;
+  assert.equal(bridge.getSummary(cid).foregroundTabs.some((t) => t.tabId === "fg-2"), false);
+
+  // Closing the LAST foreground tab (activeForegroundTabId === "") still blocks late passive telemetry for fg-1
+  const closedFg1 = bridge.closeForegroundTabRecord(cid, "fg-1");
+  assert.equal(closedFg1.closed, true);
+  assert.equal(closedFg1.activeForegroundTabId, "");
+  assert.deepEqual(closedFg1.foregroundTabs, []);
+  bridge.ingestTelemetry(cid, {
+    source: "foreground",
+    tabId: "fg-1",
+    navState: { url: "https://fg1.example/settings", title: "Late FG1", loading: false },
+  });
+  assert.deepEqual(bridge.getSummary(cid).foregroundTabs, []);
+  assert.equal(bridge.getSummary(cid).activeForegroundTabId, "");
+
+  // Explicit makeActive: true clears tombstone and restores fg-1
+  bridge.ingestTelemetry(cid, {
+    source: "foreground",
+    tabId: "fg-1",
+    navState: { url: "https://fg1.example/reopen", title: "Reopen FG1", loading: false, makeActive: true },
+  });
+  assert.equal(bridge.getSummary(cid).activeForegroundTabId, "fg-1");
+  assert.equal(bridge.getSummary(cid).foregroundTabs.length, 1);
+
+  // Explicit dispatchCommand clears tombstone for fg-2
+  const pReopenFg2 = bridge.dispatchCommand(cid, {
+    action: "navigate",
+    target: "foreground",
+    tabId: "fg-2",
+    params: { url: "https://fg2.example/reopen" },
+  });
+  const reopenCmd = nativeEvents.at(-1).payload;
+  assert.equal(bridge.getSummary(cid).activeForegroundTabId, "fg-2");
+  assert.equal(bridge.getSummary(cid).foregroundTabs.some((t) => t.tabId === "fg-2"), true);
+  bridge.resolveCommandResult(reopenCmd.cmdId, {
+    ok: true,
+    target: "foreground",
+    tabId: "fg-2",
+    result: { url: "https://fg2.example/reopen", title: "Reopen FG2", loading: false },
+  });
+  await pReopenFg2;
+
+  // ---- P1-B3: Foreground close_tab command roundtrip aligns activeForegroundTabId and tombstones closed tab ----
+  const pCloseCmd = bridge.dispatchCommand(cid, {
+    action: "close_tab",
+    target: "foreground",
+    tabId: "fg-2",
+    params: { tabId: "fg-2" },
+  });
+  const closeNativeCmd = nativeEvents.at(-1).payload;
+  assert.equal(closeNativeCmd.action, "close_tab");
+  assert.equal(closeNativeCmd.target, "foreground");
+  assert.equal(closeNativeCmd.tabId, "fg-2");
+  bridge.resolveCommandResult(closeNativeCmd.cmdId, {
+    ok: true,
+    target: "foreground",
+    tabId: "fg-2",
+    result: { closedTabId: "fg-2", activeTabId: "fg-1", activeForegroundTabId: "fg-1", target: "foreground" },
+  });
+  const closeOut = await pCloseCmd;
+  assert.equal(closeOut.closed, true);
+  assert.equal(closeOut.closedTabId, "fg-2");
+  assert.equal(closeOut.activeForegroundTabId, "fg-1");
+  assert.deepEqual(
+    closeOut.foregroundTabs.map((t) => t.tabId),
+    ["fg-1"],
+  );
+
+  // After TTL expires, tombstone clears automatically
+  await new Promise((r) => setTimeout(r, 95));
+  bridge.ingestTelemetry(cid, {
+    source: "foreground",
+    tabId: "fg-2",
+    navState: { url: "https://fg2.example/after-ttl", title: "After TTL", loading: false },
+  });
+  assert.equal(bridge.getSummary(cid).foregroundTabs.some((t) => t.tabId === "fg-2"), true);
+  assert.equal(bridge.getSummary(cid).activeForegroundTabId, "fg-1", "passive telemetry after TTL still obeys anti-crosstalk");
+
+  bridge.close();
 });

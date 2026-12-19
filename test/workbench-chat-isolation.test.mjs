@@ -2925,7 +2925,7 @@ test("onNativeBrowserActivityEvent foreground bringToFront & non-silent navigate
   assert.equal(csA.activeTabId, brandNewTabId);
   assert.equal(csA.browserTabs.get(brandNewTabId)?.url, "https://reused-target.example/v2");
 
-  // Foreign chat (chat_b while viewing chat_a): bringToFront updates chat_b state without expanding DOM for chat_b
+  // Foreign chat (chat_b while viewing chat_a): bringToFront marks chat_b cs.open = true without mounting/stealing DOM for chat_b
   h1.wb.onNativeBrowserActivityEvent({
     phase: "end",
     cmdId: "fg_foreign_btf",
@@ -2939,7 +2939,8 @@ test("onNativeBrowserActivityEvent foreground bringToFront & non-silent navigate
     title: "Foreign",
     loading: false,
   });
-  assert.equal(h1.wb.isOpen("chat_b"), false, "bringToFront on non-current chat must not open workbench");
+  assert.equal(h1.wb.isOpen("chat_b"), true, "bringToFront on non-current chat must record cs.open = true so switching back opens workbench");
+  assert.equal(h1.getSlotEl("chat_b"), null, "bringToFront on non-current chat must not mount DOM while viewing chat_a");
   assert.equal(h1.wb._automation.getChatState("chat_b")?.activeTabId, "fg-b-1");
 
   // ---- 3. Non-silent foreground navigate WITHOUT bringToFront: reveals explicit activeForegroundTabId when workbench is visible, and never mis-writes nativeCurrentUrlByChat when tabId is omitted ----
@@ -3522,4 +3523,741 @@ test("QA P1-1, P1-2 & Web handleBrowserCommand regressions: boundBgTabId start->
   assert.equal(ackFg3?.body?.ok, true);
   assert.equal(ackFg3?.body?.tabId, "fg-3");
   assert.equal(ackFg3?.body?.result?.tabId, "fg-3");
+});
+
+test("Foreground tabs hydration & telemetry sync: restores fg-1~fg-4 on chat entry/SSE reconnect, supports activeForegroundTabId+foregroundNavState fallback, syncs nativeCurrentUrlByChat without reload, and keeps collapsed workbench/focused input intact", async () => {
+  let tabsResp = {
+    ok: true,
+    tabs: [{ tabId: "bg-1", url: "https://bg.example/worker", title: "BG Worker", loading: false, active: true, updatedAt: 90 }],
+    activeBackgroundTabId: "bg-1",
+    foregroundTabs: [
+      { tabId: "fg-1", url: "https://one.example/home", title: "Page One", loading: false, active: false, updatedAt: 100 },
+      { tabId: "fg-2", url: "https://two.example/docs", title: "Page Two", loading: false, active: false, updatedAt: 101 },
+      { tabId: "fg-3", url: "https://three.example/login", title: "Page Three", loading: false, active: true, updatedAt: 102 },
+      { tabId: "fg-4", url: "https://four.example/app", title: "Page Four", loading: true, active: false, updatedAt: 103 },
+    ],
+    activeForegroundTabId: "fg-3",
+    foregroundNavState: { url: "https://three.example/login", title: "Page Three", loading: false },
+  };
+
+  // 1. Entering chat_a hydrates fg-1~fg-4 + bg-1 passively without expanding collapsed workbench
+  const h = createIsolationHarness({
+    native: true,
+    activeChatId: "chat_a",
+    onApi(rec) {
+      if (rec.method === "GET" && rec.url === "/api/chats/chat_a/browser/tabs") {
+        return tabsResp;
+      }
+      if (rec.method === "GET" && rec.url === "/api/chats/chat_b/browser/tabs") {
+        return {
+          ok: true,
+          tabs: [],
+          activeBackgroundTabId: "",
+          foregroundTabs: [],
+          activeForegroundTabId: "fg-legacy-1",
+          foregroundNavState: { url: "https://legacy.example/panel", title: "Legacy Panel", loading: false },
+        };
+      }
+    },
+  });
+
+  // Wait for initial onWorkspaceRendered -> hydrateBackgroundTabsIfNeeded("chat_a") to finish
+  await waitMs(20);
+
+  const csA = h.wb._automation.getChatState("chat_a");
+  assert.ok(csA, "hydration must initialize chat_a state when foregroundTabs are present");
+  assert.equal(h.wb.isOpen("chat_a"), false, "passive hydration must NEVER expand a collapsed workbench");
+  assert.equal(h.getSlotEl("chat_a"), null, "collapsed workbench must not mount DOM during passive hydration");
+
+  const fgTabIds = Array.from(
+    csA.tabs
+      .filter((t) => t.kind === "browser" && !csA.browserTabs.get(t.id)?.boundBgTabId)
+      .map((t) => t.id),
+  );
+  assert.deepEqual(fgTabIds, ["fg-1", "fg-2", "fg-3", "fg-4"], "all four foreground tabs must hydrate into tab bar without lone launcher residue");
+  assert.equal(csA.tabs.some((t) => t.kind === "launcher"), false, "lone launcher must be replaced by hydrated foreground tabs");
+  assert.equal(csA.activeTabId, "fg-3", "activeTabId must align to activeForegroundTabId when no content tab was active");
+  assert.equal(csA.activeBrowserTabId, "fg-3", "activeBrowserTabId must align to activeForegroundTabId");
+  assert.equal(csA.browserTabs.get("fg-4")?.loading, true);
+
+  // nativeCurrentUrlByChat must be seeded for all 4 hydrated foreground tabs
+  assert.equal(h.wb._automation.getNativeCurrentUrl("chat_a", "fg-1"), "https://one.example/home");
+  assert.equal(h.wb._automation.getNativeCurrentUrl("chat_a", "fg-2"), "https://two.example/docs");
+  assert.equal(h.wb._automation.getNativeCurrentUrl("chat_a", "fg-3"), "https://three.example/login");
+  assert.equal(h.wb._automation.getNativeCurrentUrl("chat_a", "fg-4"), "https://four.example/app");
+
+  // Background tab bg-1 also coexists without hijacking any foreground tab
+  const bgTab = csA.tabs.find((t) => csA.browserTabs.get(t.id)?.boundBgTabId === "bg-1");
+  assert.ok(bgTab, "background tab bg-1 must coexist alongside hydrated foreground tabs");
+
+  // 2. Expanding workbench reveals fg-3 and switching to fg-1 emits ZERO duplicate navigate commands
+  h.nativeMessages.length = 0;
+  h.wb.toggleForChat("chat_a");
+  await waitMs(25);
+  assert.equal(h.wb.isOpen("chat_a"), true);
+  assert.equal(csA.activeTabId, "fg-3");
+  assert.equal(
+    h.nativeMessages.some((m) => m.action === "navigate"),
+    false,
+    "expanding workbench onto hydrated fg-3 must NOT emit duplicate navigate that reloads existing page/modals",
+  );
+  assert.equal(
+    h.nativeMessages.some(
+      (m) =>
+        m.action === "syncBounds" &&
+        m.visible === true &&
+        m.displaySlot === "foreground" &&
+        m.tabId === "fg-3" &&
+        m.url === "https://three.example/login",
+    ),
+    true,
+    "expanding workbench must syncBounds onto hydrated fg-3 directly",
+  );
+
+  // Clicking hydrated fg-1 tab also avoids duplicate navigate
+  h.nativeMessages.length = 0;
+  const tabsElA = h.getTabsEl("chat_a");
+  tabsElA.querySelector('[data-wb-tab="fg-1"]').dispatchEvent({ type: "click", target: { closest: () => null } });
+  await waitMs(25);
+  assert.equal(csA.activeTabId, "fg-1");
+  assert.equal(
+    h.nativeMessages.some((m) => m.action === "navigate"),
+    false,
+    "switching to hydrated fg-1 must NOT emit duplicate navigate",
+  );
+  assert.equal(
+    h.nativeMessages.some((m) => m.action === "syncBounds" && m.visible === true && m.tabId === "fg-1"),
+    true,
+  );
+
+  // 3. SSE reconnect (force hydrate): gently updates existing tabs without stealing focus/user URL input, adds fg-5, and ignores boundBgTabId collision
+  const fg1Pane = h.wb._automation.getBrowserTabPane("chat_a", "fg-1").paneEl;
+  const fg1UrlInput = fg1Pane.querySelector("[data-wb-browser-url]");
+  fg1UrlInput.value = "https://user-typing.example/draft";
+  h.doc.activeElement = fg1UrlInput;
+
+  tabsResp = {
+    ok: true,
+    tabs: [{ tabId: "bg-1", url: "https://bg.example/worker", title: "BG Worker", loading: false, active: true, updatedAt: 120 }],
+    activeBackgroundTabId: "bg-1",
+    foregroundTabs: [
+      { tabId: "fg-1", url: "https://one.example/server-redirect", title: "Page One Updated", loading: false, active: false, updatedAt: 200 },
+      { tabId: "fg-2", url: "https://two.example/docs-v2", title: "Page Two V2", loading: false, active: false, updatedAt: 201 },
+      { tabId: "fg-5", url: "https://five.example/new", title: "Page Five", loading: false, active: true, updatedAt: 202 },
+      // Deliberate collision against bg-mapped tab id must be ignored
+      { tabId: bgTab.id, url: "https://clobber.example/nope", title: "Clobber", loading: false, active: false, updatedAt: 203 },
+    ],
+    activeForegroundTabId: "fg-5",
+    foregroundNavState: { url: "https://five.example/new", title: "Page Five", loading: false },
+  };
+
+  h.wb.reconcileNativeBrowserActivity({ reason: "sse_reconnect" });
+  await waitMs(25);
+
+  assert.equal(csA.activeTabId, "fg-1", "SSE reconnect hydrate must NOT steal active tab from user");
+  assert.equal(fg1UrlInput.value, "https://user-typing.example/draft", "focused URL input must NOT be reset during gentle update");
+  assert.equal(csA.browserTabs.get("fg-1")?.url, "https://one.example/home", "URL of tab whose input is focused must not be clobbered");
+  assert.equal(csA.browserTabs.get("fg-1")?.title, "Page One Updated", "title can still refresh gently");
+  assert.equal(csA.browserTabs.get("fg-2")?.url, "https://two.example/docs-v2");
+  assert.equal(csA.browserTabs.get("fg-2")?.title, "Page Two V2");
+  assert.equal(h.wb._automation.getNativeCurrentUrl("chat_a", "fg-2"), "https://two.example/docs-v2");
+  assert.equal(csA.browserTabs.get("fg-5")?.url, "https://five.example/new");
+  assert.equal(h.wb._automation.getNativeCurrentUrl("chat_a", "fg-5"), "https://five.example/new");
+  assert.equal(csA.browserTabs.get(bgTab.id)?.boundBgTabId, "bg-1", "boundBgTabId tab must never be clobbered by foregroundTabs snapshot");
+  assert.notEqual(csA.browserTabs.get(bgTab.id)?.url, "https://clobber.example/nope");
+  h.doc.activeElement = null;
+
+  // 4. onBrowserTelemetryEvent with foregroundTabs updates existing title/URL and adds fg-6 without stealing active tab or opening collapsed chat
+  h.wb.onBrowserTelemetryEvent({
+    chatId: "chat_a",
+    foregroundTabs: [
+      { tabId: "fg-1", url: "https://one.example/after-blur", title: "After Blur", loading: false, active: false, updatedAt: 300 },
+      { tabId: "fg-6", url: "https://six.example/telemetry", title: "Telemetry Tab", loading: false, active: true, updatedAt: 301 },
+    ],
+    activeForegroundTabId: "fg-6",
+  });
+  assert.equal(csA.activeTabId, "fg-1", "telemetry foregroundTabs sync must NEVER steal active tab");
+  assert.equal(csA.browserTabs.get("fg-1")?.url, "https://one.example/after-blur");
+  assert.equal(csA.browserTabs.get("fg-1")?.title, "After Blur");
+  assert.equal(fg1UrlInput.value, "https://one.example/after-blur");
+  assert.equal(csA.tabs.some((t) => t.id === "fg-6"), true);
+  assert.equal(h.wb._automation.getNativeCurrentUrl("chat_a", "fg-6"), "https://six.example/telemetry");
+
+  // Collapsed chat_c receiving telemetry foregroundTabs stays collapsed
+  h.wb.onBrowserTelemetryEvent({
+    chatId: "chat_c",
+    foregroundTabs: [{ tabId: "fg-c-1", url: "https://c.example/live", title: "C Live", loading: false, active: true, updatedAt: 305 }],
+    activeForegroundTabId: "fg-c-1",
+  });
+  assert.equal(h.wb.isOpen("chat_c"), false, "telemetry foregroundTabs must NEVER open a collapsed chat workbench");
+  assert.equal(h.wb._automation.getChatState("chat_c")?.tabs.some((t) => t.id === "fg-c-1"), true);
+  assert.equal(h.wb._automation.getNativeCurrentUrl("chat_c", "fg-c-1"), "https://c.example/live");
+
+  // 5. Fallback hydration when foregroundTabs is empty but activeForegroundTabId + foregroundNavState.url exist (chat_b)
+  await h.wb._automation.hydrateBackgroundTabsIfNeeded("chat_b", { force: true });
+  const csB = h.wb._automation.getChatState("chat_b");
+  assert.ok(csB);
+  assert.equal(h.wb.isOpen("chat_b"), false);
+  assert.equal(csB.activeTabId, "fg-legacy-1");
+  assert.equal(csB.activeBrowserTabId, "fg-legacy-1");
+  assert.equal(csB.browserTabs.get("fg-legacy-1")?.url, "https://legacy.example/panel");
+  assert.equal(csB.browserTabs.get("fg-legacy-1")?.title, "Legacy Panel");
+  assert.equal(h.wb._automation.getNativeCurrentUrl("chat_b", "fg-legacy-1"), "https://legacy.example/panel");
+});
+
+test("Non-current chat foreground bringToFront sets cs.open = true without disturbing current view and reveals target foreground tab immediately upon switching back", async () => {
+  const h = createIsolationHarness({ native: true, activeChatId: "chat_a" });
+
+  // Open chat_a on its own browser page first
+  h.wb.openTab("chat_a", { kind: "browser", url: "https://chat-a.example/work", title: "Chat A Work" });
+  await waitMs(25);
+  assert.equal(h.wb.isOpen("chat_a"), true);
+  assert.equal(h.wb.isOpen("chat_b"), false);
+  h.nativeMessages.length = 0;
+
+  // Non-current chat_b receives foreground bringToFront (start -> end) while user stays on chat_a
+  h.wb.onNativeBrowserActivityEvent({
+    phase: "start",
+    cmdId: "foreign_btf_1",
+    chatId: "chat_b",
+    action: "navigate",
+    target: "foreground",
+    bringToFront: true,
+    tabId: "fg-b-qr",
+    url: "https://sso.example/qr",
+    title: "SSO QR",
+  });
+  h.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "foreign_btf_1",
+    chatId: "chat_b",
+    action: "navigate",
+    target: "foreground",
+    bringToFront: true,
+    tabId: "fg-b-qr",
+    activeForegroundTabId: "fg-b-qr",
+    ok: true,
+    url: "https://sso.example/qr-ready",
+    title: "SSO 扫码确认",
+    loading: false,
+    foregroundTabs: [
+      { tabId: "fg-b-0", url: "https://sso.example/home", title: "SSO Home", loading: false, active: false, updatedAt: 100 },
+      { tabId: "fg-b-qr", url: "https://sso.example/qr-ready", title: "SSO 扫码确认", loading: false, active: true, updatedAt: 101 },
+    ],
+  });
+
+  // chat_b records cs.open = true and activeTabId = fg-b-qr, WITHOUT disturbing chat_a DOM or native browser
+  const csB = h.wb._automation.getChatState("chat_b");
+  assert.equal(csB?.open, true, "non-current chat bringToFront must persist cs.open = true");
+  assert.equal(h.wb.isOpen("chat_b"), true);
+  assert.equal(csB?.activeTabId, "fg-b-qr");
+  assert.equal(csB?.activeBrowserTabId, "fg-b-qr");
+  assert.equal(csB?.tabs.some((t) => t.id === "fg-b-0"), true, "companion foregroundTabs in end payload should also hydrate into tab bar");
+  assert.equal(h.wb._automation.getNativeCurrentUrl("chat_b", "fg-b-qr"), "https://sso.example/qr-ready");
+  assert.equal(h.getSlotEl("chat_b"), null, "must NOT mount DOM for non-current chat_b while viewing chat_a");
+  assert.equal(h.getSlotEl("chat_a")?.classList.contains("hidden"), false, "chat_a workbench slot must stay visible");
+  assert.equal(
+    h.nativeMessages.some((m) => m.chatId === "chat_b" && m.visible === true),
+    false,
+    "must NOT emit visible native syncBounds for foreign chat_b while viewing chat_a",
+  );
+
+  // Also verify bringToFront while viewing a non-chat page (e.g. inbox) sets cs.open = true on chat_c
+  h.bridge.state.activeView = { kind: "inbox", id: "" };
+  h.wb.onWorkspaceRendered();
+  h.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "inbox_btf_c",
+    chatId: "chat_c",
+    action: "navigate",
+    target: "foreground",
+    bringToFront: true,
+    tabId: "fg-c-auth",
+    activeForegroundTabId: "fg-c-auth",
+    ok: true,
+    url: "https://auth.c.example/verify",
+    title: "C Verify",
+    loading: false,
+  });
+  assert.equal(h.wb.isOpen("chat_c"), true, "bringToFront while on non-chat view must still record cs.open = true");
+  assert.equal(h.workbenchPane.classList.contains("hidden"), true, "workbenchPane must remain hidden on non-chat view");
+
+  // Switching into chat_b auto-expands workbench directly onto fg-b-qr with zero redundant navigate
+  h.nativeMessages.length = 0;
+  h.switchChat("chat_b");
+  await waitMs(25);
+
+  assert.equal(h.workbenchPane.classList.contains("hidden"), false, "switching back to chat_b must reveal workbench automatically");
+  assert.equal(h.getSlotEl("chat_b")?.classList.contains("hidden"), false);
+  assert.equal(csB.activeTabId, "fg-b-qr");
+  assert.equal(
+    h.nativeMessages.some((m) => m.chatId === "chat_b" && m.action === "navigate"),
+    false,
+    "switching back to chat_b must NOT emit redundant navigate over already-loaded fg-b-qr",
+  );
+  assert.equal(
+    h.nativeMessages.some(
+      (m) =>
+        m.chatId === "chat_b" &&
+        m.action === "syncBounds" &&
+        m.visible === true &&
+        m.displaySlot === "foreground" &&
+        m.tabId === "fg-b-qr" &&
+        m.url === "https://sso.example/qr-ready",
+    ),
+    true,
+    "switching back to chat_b must reveal fg-b-qr via syncBounds immediately",
+  );
+});
+
+test("Closing foreground browser tab sends DELETE ?target=foreground and blocks concurrent hydrate/telemetry resurrection while keeping bg-mapped/fromServer behavior isolated", async () => {
+  let resolveDeferredHydrate = null;
+  let deferNextTabsFetch = false;
+  let serverTabsPayload = {
+    ok: true,
+    tabs: [{ tabId: "bg-1", url: "https://bg.example/1", title: "BG 1", loading: false, active: true, updatedAt: 100 }],
+    activeBackgroundTabId: "bg-1",
+    foregroundTabs: [
+      { tabId: "fg-1", url: "https://fg.example/1", title: "FG 1", loading: false, active: false, updatedAt: 100 },
+      { tabId: "fg-2", url: "https://fg.example/2", title: "FG 2", loading: false, active: true, updatedAt: 101 },
+      { tabId: "fg-3", url: "https://fg.example/3", title: "FG 3", loading: false, active: false, updatedAt: 102 },
+    ],
+    activeForegroundTabId: "fg-2",
+    foregroundNavState: { url: "https://fg.example/2", title: "FG 2", loading: false },
+  };
+
+  const h = createIsolationHarness({
+    native: true,
+    activeChatId: "chat_a",
+    onApi(rec) {
+      if (rec.method === "GET" && rec.url === "/api/chats/chat_a/browser/tabs") {
+        if (deferNextTabsFetch) {
+          deferNextTabsFetch = false;
+          return new Promise((resolve) => {
+            resolveDeferredHydrate = () => resolve(serverTabsPayload);
+          });
+        }
+        return serverTabsPayload;
+      }
+      if (rec.method === "DELETE" && rec.url.includes("/api/chats/chat_a/browser/tabs/")) {
+        return { ok: true };
+      }
+    },
+  });
+
+  // Initial hydrate restores fg-1, fg-2, fg-3 + bg-1
+  await waitMs(20);
+  const cs = h.wb._automation.getChatState("chat_a");
+  assert.equal(cs.tabs.some((t) => t.id === "fg-2"), true);
+  const bgTab = cs.tabs.find((t) => cs.browserTabs.get(t.id)?.boundBgTabId === "bg-1");
+  assert.ok(bgTab);
+
+  // Start a concurrent force hydrate BEFORE closing fg-2
+  deferNextTabsFetch = true;
+  const inflightHydrateP = h.wb._automation.hydrateBackgroundTabsIfNeeded("chat_a", { force: true });
+  assert.ok(resolveDeferredHydrate, "concurrent hydrate request should be in flight");
+
+  // User closes foreground tab fg-2 -> must send DELETE ?target=foreground and record tombstone
+  h.apiCalls.length = 0;
+  h.wb._automation.closeTab("chat_a", "fg-2");
+
+  const delFg2 = h.apiCalls.find(
+    (c) => c.method === "DELETE" && c.url === "/api/chats/chat_a/browser/tabs/fg-2?target=foreground",
+  );
+  assert.ok(delFg2, "closing non-bg foreground browser tab must call DELETE .../browser/tabs/fg-2?target=foreground");
+  assert.equal(cs.tabs.some((t) => t.id === "fg-2"), false);
+  assert.equal(cs.browserShared.closedFgTabIds?.has("fg-2"), true);
+
+  // Resolve the stale concurrent hydrate that still contains fg-2 (even as activeForegroundTabId) -> fg-2 MUST NOT resurrect
+  resolveDeferredHydrate();
+  await inflightHydrateP;
+  assert.equal(cs.tabs.some((t) => t.id === "fg-2"), false, "in-flight concurrent hydrate must NOT resurrect just-closed fg-2");
+  assert.notEqual(cs.activeTabId, "fg-2");
+
+  // Immediate follow-up force hydrate & telemetry event still containing fg-2 must also NOT resurrect fg-2
+  await h.wb._automation.hydrateBackgroundTabsIfNeeded("chat_a", { force: true });
+  h.wb.onBrowserTelemetryEvent({
+    chatId: "chat_a",
+    foregroundTabs: serverTabsPayload.foregroundTabs,
+    activeForegroundTabId: "fg-2",
+  });
+  assert.equal(cs.tabs.some((t) => t.id === "fg-2"), false, "short-lived closedFgTabIds tombstone must block stale hydrate/telemetry resurrection");
+
+  // Closing with fromServer: true must NOT call DELETE
+  h.apiCalls.length = 0;
+  h.wb._automation.closeTab("chat_a", "fg-3", { fromServer: true });
+  assert.equal(
+    h.apiCalls.some((c) => c.method === "DELETE" && c.url.includes("fg-3")),
+    false,
+    "closeTab with fromServer:true must not echo DELETE back to server",
+  );
+
+  // Closing a boundBgTabId tab must continue sending ?skipDispatch=1 and NEVER ?target=foreground
+  h.apiCalls.length = 0;
+  h.wb._automation.closeTab("chat_a", bgTab.id);
+  assert.equal(
+    h.apiCalls.some((c) => c.method === "DELETE" && c.url === "/api/chats/chat_a/browser/tabs/bg-1?skipDispatch=1"),
+    true,
+    "closing bg-mapped tab must keep ?skipDispatch=1 endpoint",
+  );
+  assert.equal(
+    h.apiCalls.some((c) => c.method === "DELETE" && c.url.includes("target=foreground")),
+    false,
+    "closing bg-mapped tab must NOT send target=foreground",
+  );
+
+  // Explicit agent bringToFront reopening fg-2 clears tombstone and recreates fg-2 cleanly
+  h.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "reopen_fg2",
+    chatId: "chat_a",
+    action: "navigate",
+    target: "foreground",
+    bringToFront: true,
+    tabId: "fg-2",
+    activeForegroundTabId: "fg-2",
+    ok: true,
+    url: "https://fg.example/2-reopened",
+    title: "FG 2 Reopened",
+    loading: false,
+  });
+  assert.equal(cs.tabs.some((t) => t.id === "fg-2"), true, "explicit bringToFront reopen must clear tombstone and create fg-2");
+  assert.equal(cs.browserShared.closedFgTabIds.has("fg-2"), false);
+  assert.equal(cs.browserTabs.get("fg-2")?.url, "https://fg.example/2-reopened");
+});
+
+test("P1-F1: server-broadcast foreground closedTabId and evictedForegroundTabIds clean up zombie tabs across clients (including last tab with foregroundTabs:[]), emit closeBrowserTab without DELETE echo, and isolate background/boundBgTabId", async () => {
+  // ---- 1. Cross-client foreground close via browser_telemetry (non-last tab + last tab with foregroundTabs:[]) ----
+  let hydrateFgSnapshot = [
+    { tabId: "fg-1", url: "https://fg.example/1", title: "FG 1", loading: false, active: false, updatedAt: 100 },
+    { tabId: "fg-2", url: "https://fg.example/2", title: "FG 2", loading: false, active: true, updatedAt: 101 },
+  ];
+  const h = createIsolationHarness({
+    native: true,
+    activeChatId: "chat_a",
+    onApi(rec) {
+      if (rec.method === "GET" && rec.url === "/api/chats/chat_a/browser/tabs") {
+        return {
+          ok: true,
+          tabs: [],
+          activeBackgroundTabId: "",
+          foregroundTabs: hydrateFgSnapshot,
+          activeForegroundTabId: "fg-2",
+          foregroundNavState: { url: "https://fg.example/2", title: "FG 2", loading: false },
+        };
+      }
+      if (rec.method === "GET" && rec.url === "/api/chats/chat_b/browser/tabs") {
+        return {
+          ok: true,
+          tabs: [],
+          activeBackgroundTabId: "",
+          foregroundTabs: [{ tabId: "fg-solo", url: "https://solo.example/page", title: "Solo", loading: false, active: true, updatedAt: 100 }],
+          activeForegroundTabId: "fg-solo",
+          foregroundNavState: { url: "https://solo.example/page", title: "Solo", loading: false },
+        };
+      }
+    },
+  });
+
+  await waitMs(20);
+  h.wb.toggleForChat("chat_a");
+  await waitMs(20);
+  const csA = h.wb._automation.getChatState("chat_a");
+  assert.equal(csA.activeTabId, "fg-2");
+  assert.equal(csA.tabs.some((t) => t.id === "fg-2"), true);
+
+  // Client A closes fg-2 -> server broadcasts browser_telemetry(source:"foreground", closedTabId:"fg-2", foregroundTabs:[fg-1])
+  h.apiCalls.length = 0;
+  h.nativeMessages.length = 0;
+  h.wb.onBrowserTelemetryEvent({
+    chatId: "chat_a",
+    source: "foreground",
+    tabId: "fg-2",
+    closedTabId: "fg-2",
+    activeForegroundTabId: "fg-1",
+    foregroundTabs: [{ tabId: "fg-1", url: "https://fg.example/1", title: "FG 1 Updated", loading: false, active: true, updatedAt: 200 }],
+  });
+  await waitMs(20);
+
+  assert.equal(csA.tabs.some((t) => t.id === "fg-2"), false, "client B must remove fg-2 on foreground browser_telemetry closedTabId");
+  assert.equal(csA.browserTabs.has("fg-2"), false);
+  assert.equal(h.wb._automation.getNativeCurrentUrl("chat_a", "fg-2"), null);
+  assert.equal(csA.browserShared.closedFgTabIds?.has("fg-2"), true, "must mark closedFgTabIds before closing to block stale hydrate");
+  assert.equal(csA.activeTabId, "fg-1", "closing active fg-2 must switch cleanly to remaining fg-1");
+  assert.equal(csA.browserTabs.get("fg-1")?.title, "FG 1 Updated");
+  assert.equal(
+    h.nativeMessages.some((m) => m.action === "closeBrowserTab" && m.chatId === "chat_a" && m.tabId === "fg-2"),
+    true,
+    "native client B must emit closeBrowserTab to tear down fg-2 WKWebView",
+  );
+  assert.equal(
+    h.apiCalls.some((c) => c.method === "DELETE"),
+    false,
+    "server-originated foreground close must use fromServer:true and NEVER echo DELETE",
+  );
+
+  // Stale concurrent hydrate still carrying fg-2 must NOT resurrect fg-2
+  await h.wb._automation.hydrateBackgroundTabsIfNeeded("chat_a", { force: true });
+  assert.equal(csA.tabs.some((t) => t.id === "fg-2"), false, "stale hydrate must not resurrect server-closed fg-2");
+
+  // ---- 2. Closing the LAST foreground tab (foregroundTabs: []) must STILL clean up and collapse ----
+  h.switchChat("chat_b");
+  await waitMs(20);
+  h.wb.toggleForChat("chat_b");
+  await waitMs(20);
+  const csB = h.wb._automation.getChatState("chat_b");
+  assert.equal(h.wb.isOpen("chat_b"), true);
+  assert.equal(csB.tabs.length, 1);
+  assert.equal(csB.tabs[0].id, "fg-solo");
+
+  h.apiCalls.length = 0;
+  h.nativeMessages.length = 0;
+  h.wb.onBrowserTelemetryEvent({
+    chatId: "chat_b",
+    source: "foreground",
+    tabId: "fg-solo",
+    closedTabId: "fg-solo",
+    activeForegroundTabId: "",
+    foregroundTabs: [],
+  });
+  await waitMs(20);
+
+  assert.equal(csB.tabs.length, 0, "closing last foreground tab with foregroundTabs:[] must still remove zombie tab");
+  assert.equal(h.wb.isOpen("chat_b"), false, "closing last tab must collapse workbench cleanly");
+  assert.equal(csB.browserShared.closedFgTabIds?.has("fg-solo"), true);
+  assert.equal(
+    h.nativeMessages.some((m) => m.action === "closeBrowserTab" && m.chatId === "chat_b" && m.tabId === "fg-solo"),
+    true,
+    "closing last foreground tab must destroy native WKWebView via closeBrowserTab",
+  );
+  assert.equal(
+    h.apiCalls.some((c) => c.method === "DELETE"),
+    false,
+    "server-broadcast last-tab close must NOT echo DELETE",
+  );
+  // Stale hydrate must not resurrect fg-solo
+  await h.wb._automation.hydrateBackgroundTabsIfNeeded("chat_b", { force: true });
+  assert.equal(csB.tabs.some((t) => t.id === "fg-solo"), false);
+
+  // ---- 3. evictedForegroundTabIds (telemetry & native activity start/end) + browser_native_activity foreground close_tab ----
+  h.switchChat("chat_a");
+  await waitMs(20);
+  // Seed fg-ev1, fg-ev2, fg-act-close + a boundBgTabId mirror bg-1
+  h.wb.onBrowserTelemetryEvent({
+    chatId: "chat_a",
+    source: "foreground",
+    foregroundTabs: [
+      { tabId: "fg-ev1", url: "https://ev.example/1", title: "EV 1", loading: false, active: false, updatedAt: 210 },
+      { tabId: "fg-ev2", url: "https://ev.example/2", title: "EV 2", loading: false, active: false, updatedAt: 211 },
+      { tabId: "fg-act-close", url: "https://ev.example/close", title: "Act Close", loading: false, active: false, updatedAt: 212 },
+    ],
+    activeForegroundTabId: "fg-1",
+  });
+  h.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "p1f1_seed_bg",
+    chatId: "chat_a",
+    action: "navigate",
+    target: "background",
+    tabId: "bg-1",
+    ok: true,
+    url: "https://bg.example/protected",
+    title: "BG Protected",
+    activeBackgroundTabId: "bg-1",
+    backgroundTabs: [{ tabId: "bg-1", url: "https://bg.example/protected", title: "BG Protected", active: true, updatedAt: 215 }],
+  });
+  const bgTab = csA.tabs.find((t) => csA.browserTabs.get(t.id)?.boundBgTabId === "bg-1");
+  assert.ok(bgTab);
+  assert.equal(csA.tabs.some((t) => t.id === "fg-ev1"), true);
+  assert.equal(csA.tabs.some((t) => t.id === "fg-ev2"), true);
+  assert.equal(csA.tabs.some((t) => t.id === "fg-act-close"), true);
+
+  // 3a. browser_telemetry evictedForegroundTabIds removes fg-ev1, ignores boundBgTabId collision, never echoes DELETE
+  h.apiCalls.length = 0;
+  h.nativeMessages.length = 0;
+  h.wb.onBrowserTelemetryEvent({
+    chatId: "chat_a",
+    source: "foreground",
+    evictedForegroundTabIds: ["fg-ev1", bgTab.id],
+    foregroundTabs: [
+      { tabId: "fg-1", url: "https://fg.example/1", title: "FG 1 Updated", loading: false, active: true, updatedAt: 220 },
+      { tabId: "fg-ev2", url: "https://ev.example/2", title: "EV 2", loading: false, active: false, updatedAt: 211 },
+      { tabId: "fg-act-close", url: "https://ev.example/close", title: "Act Close", loading: false, active: false, updatedAt: 212 },
+    ],
+    activeForegroundTabId: "fg-1",
+  });
+  assert.equal(csA.tabs.some((t) => t.id === "fg-ev1"), false, "telemetry evictedForegroundTabIds must close fg-ev1");
+  assert.equal(csA.browserShared.closedFgTabIds?.has("fg-ev1"), true);
+  assert.equal(
+    h.nativeMessages.some((m) => m.action === "closeBrowserTab" && m.tabId === "fg-ev1"),
+    true,
+  );
+  assert.equal(csA.tabs.some((t) => t.id === bgTab.id), true, "evictedForegroundTabIds must NEVER close a boundBgTabId tab");
+  assert.equal(csA.browserShared.closedFgTabIds?.has(bgTab.id), false);
+  assert.equal(h.apiCalls.some((c) => c.method === "DELETE"), false);
+
+  // 3b. browser_native_activity start+end with evictedForegroundTabIds removes fg-ev2 once (idempotent on end)
+  h.nativeMessages.length = 0;
+  h.wb.onNativeBrowserActivityEvent({
+    phase: "start",
+    cmdId: "p1f1_evict_cmd",
+    chatId: "chat_a",
+    action: "new_tab",
+    target: "foreground",
+    tabId: "fg-new",
+    url: "https://ev.example/new",
+    evictedForegroundTabIds: ["fg-ev2"],
+  });
+  assert.equal(csA.tabs.some((t) => t.id === "fg-ev2"), false, "native activity start evictedForegroundTabIds must close fg-ev2");
+  assert.equal(
+    h.nativeMessages.filter((m) => m.action === "closeBrowserTab" && m.tabId === "fg-ev2").length,
+    1,
+  );
+  h.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "p1f1_evict_cmd",
+    chatId: "chat_a",
+    action: "new_tab",
+    target: "foreground",
+    tabId: "fg-new",
+    activeForegroundTabId: "fg-new",
+    ok: true,
+    url: "https://ev.example/new",
+    title: "New FG",
+    loading: false,
+    evictedForegroundTabIds: ["fg-ev2"],
+    foregroundTabs: [
+      { tabId: "fg-1", url: "https://fg.example/1", title: "FG 1 Updated", loading: false, active: false, updatedAt: 220 },
+      { tabId: "fg-act-close", url: "https://ev.example/close", title: "Act Close", loading: false, active: false, updatedAt: 212 },
+      { tabId: "fg-new", url: "https://ev.example/new", title: "New FG", loading: false, active: true, updatedAt: 230 },
+    ],
+  });
+  assert.equal(
+    h.nativeMessages.filter((m) => m.action === "closeBrowserTab" && m.tabId === "fg-ev2").length,
+    1,
+    "re-seeing already-removed fg-ev2 on end must be idempotent without duplicate closeBrowserTab",
+  );
+
+  // 3c. browser_native_activity target:"foreground" action:"close_tab" closes fg-act-close cleanly (even with remaining tab url in payload)
+  h.apiCalls.length = 0;
+  h.nativeMessages.length = 0;
+  h.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "p1f1_fg_close_tab",
+    chatId: "chat_a",
+    action: "close_tab",
+    target: "foreground",
+    tabId: "fg-act-close",
+    closedTabId: "fg-act-close",
+    ok: true,
+    url: "https://fg.example/1",
+    title: "FG 1 Updated",
+    activeForegroundTabId: "fg-1",
+    foregroundTabs: [
+      { tabId: "fg-1", url: "https://fg.example/1", title: "FG 1 Updated", loading: false, active: true, updatedAt: 240 },
+      { tabId: "fg-new", url: "https://ev.example/new", title: "New FG", loading: false, active: false, updatedAt: 230 },
+    ],
+  });
+  assert.equal(csA.tabs.some((t) => t.id === "fg-act-close"), false, "foreground activity action:close_tab must close fg-act-close");
+  assert.equal(csA.browserShared.closedFgTabIds?.has("fg-act-close"), true);
+  assert.equal(
+    h.nativeMessages.some((m) => m.action === "closeBrowserTab" && m.tabId === "fg-act-close"),
+    true,
+  );
+  assert.equal(h.apiCalls.some((c) => c.method === "DELETE"), false);
+
+  // Also verify action:"close_tab" with foregroundTabs:[] and omitted closedTabId falls back to tabId on chat_c
+  h.switchChat("chat_c");
+  h.wb.onBrowserTelemetryEvent({
+    chatId: "chat_c",
+    source: "foreground",
+    foregroundTabs: [{ tabId: "fg-c-only", url: "https://c-only.example/", title: "C Only", loading: false, active: true, updatedAt: 245 }],
+    activeForegroundTabId: "fg-c-only",
+  });
+  h.wb.toggleForChat("chat_c");
+  await waitMs(20);
+  const csC = h.wb._automation.getChatState("chat_c");
+  assert.equal(csC.tabs.some((t) => t.id === "fg-c-only"), true);
+  h.nativeMessages.length = 0;
+  h.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "p1f1_fg_close_last_c",
+    chatId: "chat_c",
+    action: "close_tab",
+    target: "foreground",
+    tabId: "fg-c-only",
+    ok: true,
+    url: "",
+    activeForegroundTabId: "",
+    foregroundTabs: [],
+  });
+  assert.equal(csC.tabs.length, 0, "foreground activity close_tab with foregroundTabs:[] must close last foreground tab");
+  assert.equal(h.wb.isOpen("chat_c"), false);
+  assert.equal(
+    h.nativeMessages.some((m) => m.action === "closeBrowserTab" && m.chatId === "chat_c" && m.tabId === "fg-c-only"),
+    true,
+  );
+
+  // ---- 4. Strict scope isolation: background closedTabId NEVER closes foreground tab, and foreground close NEVER closes boundBgTabId ----
+  h.switchChat("chat_a");
+  await waitMs(20);
+  assert.equal(csA.tabs.some((t) => t.id === "fg-1"), true);
+  assert.equal(csA.tabs.some((t) => t.id === bgTab.id), true);
+  h.nativeMessages.length = 0;
+
+  // 4a. browser_telemetry with source:"background" (and empty source) + closedTabId:"fg-1" must NEVER close foreground fg-1
+  h.wb.onBrowserTelemetryEvent({
+    chatId: "chat_a",
+    source: "background",
+    closedTabId: "fg-1",
+    backgroundTabs: [{ tabId: "bg-1", url: "https://bg.example/protected", title: "BG Protected", active: true, updatedAt: 250 }],
+  });
+  h.wb.onBrowserTelemetryEvent({
+    chatId: "chat_a",
+    closedTabId: "fg-1",
+  });
+  assert.equal(csA.tabs.some((t) => t.id === "fg-1"), true, "non-foreground telemetry closedTabId must NEVER close foreground tab fg-1");
+  assert.equal(csA.browserShared.closedFgTabIds?.has("fg-1"), false);
+
+  // 4b. browser_native_activity with target:"background" + action:"close_tab" + closedTabId:"fg-1" must NEVER close foreground fg-1
+  h.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "p1f1_bg_scope_guard",
+    chatId: "chat_a",
+    action: "close_tab",
+    target: "background",
+    tabId: "fg-1",
+    closedTabId: "fg-1",
+    ok: true,
+    activeBackgroundTabId: "bg-1",
+    backgroundTabs: [{ tabId: "bg-1", url: "https://bg.example/protected", title: "BG Protected", active: true, updatedAt: 255 }],
+  });
+  assert.equal(csA.tabs.some((t) => t.id === "fg-1"), true, "background native activity closedTabId must NEVER close foreground tab fg-1");
+  assert.equal(csA.browserShared.closedFgTabIds?.has("fg-1"), false);
+
+  // 4c. Foreground telemetry/activity closedTabId targeting a boundBgTabId tab must NEVER close it
+  h.wb.onBrowserTelemetryEvent({
+    chatId: "chat_a",
+    source: "foreground",
+    closedTabId: bgTab.id,
+    foregroundTabs: [],
+  });
+  h.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "p1f1_fg_vs_bg_guard",
+    chatId: "chat_a",
+    action: "close_tab",
+    target: "foreground",
+    tabId: bgTab.id,
+    closedTabId: bgTab.id,
+    ok: true,
+    foregroundTabs: [],
+  });
+  assert.equal(csA.tabs.some((t) => t.id === bgTab.id), true, "foreground close events must NEVER close a boundBgTabId tab");
+  assert.equal(csA.browserTabs.get(bgTab.id)?.boundBgTabId, "bg-1");
+  assert.equal(csA.browserShared.closedFgTabIds?.has(bgTab.id), false);
+  assert.equal(
+    h.nativeMessages.some((m) => m.action === "closeBrowserTab" && (m.tabId === "fg-1" || m.tabId === bgTab.id)),
+    false,
+  );
 });

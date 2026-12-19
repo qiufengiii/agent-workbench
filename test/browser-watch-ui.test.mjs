@@ -1456,3 +1456,124 @@ test("Foreground watch bringToFront matches watchUrl when watchTabId is empty an
     true,
   );
 });
+
+test("Foreground hydration + watch bringToFront reuses hydrated foreground slot without reload and persists cs.open across chat switch", async () => {
+  const chatA = {
+    id: "chat_watch_a",
+    title: "主对话 A",
+    activeBrowserWatches: [],
+    resources: [],
+    previewServers: [],
+    members: [],
+  };
+  const chatB = {
+    id: "chat_watch_b",
+    title: "后台对话 B",
+    activeBrowserWatches: [],
+    resources: [],
+    previewServers: [],
+    members: [],
+  };
+
+  const h = createWorkbenchWatchHarness({
+    chats: [chatA, chatB],
+    activeChatId: "chat_watch_a",
+    native: true,
+    onApi(url) {
+      if (url === "/api/chats/chat_watch_a/browser/tabs") {
+        return {
+          ok: true,
+          tabs: [],
+          activeBackgroundTabId: "",
+          foregroundTabs: [
+            { tabId: "fg-1", url: "https://docs.example/a", title: "Docs A", loading: false, active: false, updatedAt: 100 },
+            { tabId: "fg-2", url: "https://login.example/qr", title: "QR Login", loading: false, active: true, updatedAt: 101 },
+          ],
+          activeForegroundTabId: "fg-2",
+          foregroundNavState: { url: "https://login.example/qr", title: "QR Login", loading: false },
+        };
+      }
+      return { ok: true };
+    },
+  });
+
+  // Hydrate chat_watch_a foreground tabs passively while workbench is still collapsed
+  await h.wb._automation.hydrateBackgroundTabsIfNeeded("chat_watch_a", { force: true });
+  const csA = h.wb._automation.getChatState("chat_watch_a");
+  assert.equal(csA.open, false, "passive foreground hydration must keep workbench collapsed");
+  assert.deepEqual(
+    Array.from(csA.tabs.filter((t) => t.kind === "browser").map((t) => t.id)),
+    ["fg-1", "fg-2"],
+  );
+  assert.equal(h.wb._automation.getNativeCurrentUrl("chat_watch_a", "fg-2"), "https://login.example/qr");
+
+  // Watch triggers bringToFront on hydrated fg-2 -> expands workbench directly onto fg-2 without duplicate navigate
+  h.nativeMessages.length = 0;
+  const watchFg2 = {
+    id: "watch_hydrated_fg2",
+    chatId: "chat_watch_a",
+    target: "foreground",
+    tabId: "fg-2",
+    reason: "等待扫码完成",
+    status: "watching",
+    lastUrl: "https://login.example/qr",
+    lastTitle: "QR Login",
+    bringToFront: true,
+  };
+  h.wb.onBrowserWatchUpdatedEvent({
+    phase: "started",
+    chatId: "chat_watch_a",
+    watch: watchFg2,
+    activeWatches: [watchFg2],
+    bringToFront: true,
+  });
+  h.flushRaf();
+
+  assert.equal(csA.open, true);
+  assert.equal(csA.activeTabId, "fg-2");
+  assert.equal(csA.tabs.filter((t) => t.kind === "browser").length, 2, "must reuse hydrated fg-2 without creating duplicates");
+  assert.equal(h.nativeMessages.some((m) => m.action === "navigate"), false, "must NOT reload hydrated fg-2");
+  assert.equal(
+    h.nativeMessages.some(
+      (m) => m.action === "syncBounds" && m.visible === true && m.displaySlot === "foreground" && m.tabId === "fg-2",
+    ),
+    true,
+  );
+
+  // Non-current chat_watch_b receives foreground activity bringToFront -> persists cs.open = true and reveals on switch
+  h.nativeMessages.length = 0;
+  h.wb.onNativeBrowserActivityEvent({
+    phase: "end",
+    cmdId: "watch_foreign_btf",
+    chatId: "chat_watch_b",
+    action: "navigate",
+    target: "foreground",
+    bringToFront: true,
+    tabId: "fg-b-watch",
+    activeForegroundTabId: "fg-b-watch",
+    ok: true,
+    url: "https://verify.b.example/step",
+    title: "B Verify",
+    loading: false,
+  });
+  const csB = h.wb._automation.getChatState("chat_watch_b");
+  assert.equal(csB.open, true, "non-current chat foreground bringToFront must persist cs.open = true");
+  assert.equal(csB.activeTabId, "fg-b-watch");
+
+  h.state.activeView = { kind: "chat", id: "chat_watch_b" };
+  h.wb.onWorkspaceRendered();
+  h.flushRaf();
+  assert.equal(h.wbHost.classList.contains("hidden"), false);
+  assert.equal(h.nativeMessages.some((m) => m.chatId === "chat_watch_b" && m.action === "navigate"), false);
+  assert.equal(
+    h.nativeMessages.some(
+      (m) =>
+        m.chatId === "chat_watch_b" &&
+        m.action === "syncBounds" &&
+        m.visible === true &&
+        m.displaySlot === "foreground" &&
+        m.tabId === "fg-b-watch",
+    ),
+    true,
+  );
+});

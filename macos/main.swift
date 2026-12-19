@@ -4643,6 +4643,9 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
 
     private func handleSyncBounds(_ dict: [String: Any]) {
         let prevChatId = normalizedChatId(activeChatId)
+        let prevBrowserTabId = normalizedTabId(activeBrowserTabId)
+        let prevDisplayedSlotSource = lastDisplayedSlotSource
+        let prevBrowserVisible = lastBrowserVisible
         if let rawChatId = dict["chatId"] as? String {
             let trimmed = rawChatId.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
@@ -4651,6 +4654,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         }
         let normActiveChat = normalizedChatId(activeChatId)
         let chatChanged = (normActiveChat != prevChatId)
+        let prevRememberedFgTabId = lastActiveForegroundTabIdByChat[normActiveChat] ?? ""
         let hasTabIdField = dict["tabId"] != nil
         let tabId = resolvedTabId(from: dict)
         let hasExplicitBgTabField = (dict["bgTabId"] as? String)?
@@ -4722,6 +4726,35 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             slot.needsReloadAfterTermination = false
             slot.isRecoveringAfterTermination = false
             slot.webView.load(URLRequest(url: targetUrl))
+        }
+
+        let foregroundContextSwitched = tabId != prevBrowserTabId
+            || tabId != prevRememberedFgTabId
+            || prevDisplayedSlotSource != .foreground
+            || chatChanged
+        let revealedSameForegroundTab = !foregroundContextSwitched && !prevBrowserVisible
+        if (foregroundContextSwitched || revealedSameForegroundTab),
+           canRecordForegroundTab,
+           displaySlot == .foreground,
+           !tabId.isEmpty,
+           let fgSlot = existingSlot(chatId: activeChatId, tabId: tabId, source: .foreground) {
+            let liveUrl = (fgSlot.webView.url?.absoluteString ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let fallbackUrl = fgSlot.lastLoadedURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            let dictUrl = ((dict["url"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let isValidNavUrl: (String) -> Bool = { raw in
+                !raw.isEmpty && raw.lowercased() != "about:blank"
+            }
+            let effectiveFgUrl: String = isValidNavUrl(liveUrl)
+                ? liveUrl
+                : (isValidNavUrl(fallbackUrl) ? fallbackUrl : (isValidNavUrl(dictUrl) ? dictUrl : ""))
+            if !effectiveFgUrl.isEmpty {
+                let urlOverride: String? = isValidNavUrl(liveUrl) ? nil : effectiveFgUrl
+                if foregroundContextSwitched {
+                    emitBrowserNavState(for: fgSlot, urlOverride: urlOverride, force: true, makeActive: true, forceDirectServerSync: true)
+                } else {
+                    emitBrowserNavState(for: fgSlot, urlOverride: urlOverride, force: true, makeActive: true, forceDirectServerSync: false)
+                }
+            }
         }
     }
 
@@ -5976,7 +6009,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 ensureSlotMountedWithNonZeroFrame(slot)
                 touchForegroundSlot(slot)
                 recordActiveForegroundTab(chatId: normChat, tabId: slot.tabId)
-                emitBrowserNavState(for: slot, force: true)
+                emitBrowserNavState(for: slot, force: true, makeActive: true)
                 let bwv = slot.webView
                 dispatchCommandResult(
                     cmdId: cmdId,
@@ -6017,7 +6050,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 if rawUrl.isEmpty {
                     let curUrl = slot.webView.url?.absoluteString ?? ""
                     let curTitle = slot.webView.title ?? ""
-                    emitBrowserNavState(for: slot, loadingOverride: false, force: true)
+                    emitBrowserNavState(for: slot, loadingOverride: false, force: true, makeActive: true)
                     dispatchCommandResult(
                         cmdId: cmdId,
                         chatId: chatId,
@@ -6045,6 +6078,80 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                     target: .foreground,
                     directHttp: directHttp,
                     silent: silent
+                )
+                return
+
+            case "close_tab":
+                let explicitTab = normalizedTabId(tabId)
+                let targetTabId = !explicitTab.isEmpty
+                    ? explicitTab
+                    : (lastActiveForegroundTabIdByChat[normChat]
+                        ?? selectBestFallbackForegroundTabId(forChatId: normChat)
+                        ?? "")
+                let wasActiveChat = (normChat == normalizedChatId(activeChatId))
+                let wasVisibleForeground = wasActiveChat && lastDisplayedSlotSource == .foreground && lastBrowserVisible
+                if !targetTabId.isEmpty {
+                    let targetKey = foregroundSlotKey(chatId: normChat, tabId: targetTabId)
+                    if browserSlots[targetKey] != nil {
+                        teardownBrowserSlot(chatId: normChat, tabId: targetTabId)
+                    } else {
+                        if wasActiveChat && activeBrowserTabId == targetTabId {
+                            activeBrowserTabId = ""
+                        }
+                        if lastActiveForegroundTabIdByChat[normChat] == targetTabId {
+                            if let fallback = selectBestFallbackForegroundTabId(forChatId: normChat) {
+                                lastActiveForegroundTabIdByChat[normChat] = fallback
+                            } else {
+                                lastActiveForegroundTabIdByChat.removeValue(forKey: normChat)
+                            }
+                        }
+                    }
+                }
+                let nextActive: String = {
+                    if let remembered = lastActiveForegroundTabIdByChat[normChat],
+                       !remembered.isEmpty,
+                       remembered != targetTabId,
+                       existingSlot(chatId: normChat, tabId: remembered, source: .foreground) != nil {
+                        return remembered
+                    }
+                    return selectBestFallbackForegroundTabId(forChatId: normChat) ?? ""
+                }()
+                if !nextActive.isEmpty {
+                    lastActiveForegroundTabIdByChat[normChat] = nextActive
+                    if wasActiveChat && lastDisplayedSlotSource == .foreground {
+                        activeBrowserTabId = nextActive
+                        if wasVisibleForeground {
+                            lastBrowserVisible = true
+                            applyBrowserBounds()
+                        }
+                    }
+                    if let nextSlot = existingSlot(chatId: normChat, tabId: nextActive, source: .foreground) {
+                        let liveUrl = (nextSlot.webView.url?.absoluteString ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        let fallbackUrl = nextSlot.lastLoadedURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let isValidNavUrl: (String) -> Bool = { raw in
+                            !raw.isEmpty && raw.lowercased() != "about:blank"
+                        }
+                        if isValidNavUrl(liveUrl) {
+                            emitBrowserNavState(for: nextSlot, force: true, makeActive: true)
+                        } else if isValidNavUrl(fallbackUrl) {
+                            emitBrowserNavState(for: nextSlot, urlOverride: fallbackUrl, force: true, makeActive: true)
+                        }
+                    }
+                }
+                dispatchCommandResult(
+                    cmdId: cmdId,
+                    chatId: chatId,
+                    tabId: targetTabId,
+                    target: .foreground,
+                    ok: true,
+                    result: [
+                        "closedTabId": targetTabId,
+                        "activeTabId": nextActive,
+                        "activeForegroundTabId": nextActive,
+                        "target": BrowserSlotSource.foreground.rawValue,
+                    ],
+                    directHttp: directHttp,
+                    injectResultTabId: false
                 )
                 return
 
