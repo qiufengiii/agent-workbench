@@ -13290,7 +13290,7 @@ private final class LockedUseTicketBroker {
     }
 
     static let policyPlistPath = "/Library/Application Support/AgentWorkbench/locked-use/policy.plist"
-    static let applePeerRequirementString = "anchor apple and (identifier \"com.apple.SecurityAgent\" or identifier \"com.apple.authorizationhost\" or identifier \"com.apple.authd\")"
+    static let applePeerRequirementString = "anchor apple and (identifier \"com.apple.SecurityAgent\" or identifier \"com.apple.authorizationhost\" or identifier \"com.apple.authorizationhosthelper.arm64\" or identifier \"com.apple.authorizationhosthelper.x86_64\" or identifier \"com.apple.SecurityAgentHelper.arm64\" or identifier \"com.apple.SecurityAgentHelper.x86_64\" or identifier \"com.apple.authd\")"
     static let maxRequestBytes = 4096
     static let ioDeadlineSeconds: TimeInterval = 1.0
 
@@ -13729,17 +13729,46 @@ private final class LockedUseTicketBroker {
         )
     }
 
+    private static func copyPeerPid(_ clientFd: Int32) -> pid_t? {
+        var pid: pid_t = -1
+        var pidLen = socklen_t(MemoryLayout<pid_t>.size)
+        let rc = getsockopt(clientFd, SOL_LOCAL, LOCAL_PEERPID, &pid, &pidLen)
+        guard rc == 0, pidLen == socklen_t(MemoryLayout<pid_t>.size), pid >= 0 else {
+            return nil
+        }
+        return pid
+    }
+
+    private static func copySigningIdentifier(for code: SecCode) -> String? {
+        var staticCode: SecStaticCode?
+        guard SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess,
+              let resolvedStaticCode = staticCode else {
+            return nil
+        }
+        var infoRef: CFDictionary?
+        guard SecCodeCopySigningInformation(resolvedStaticCode, [], &infoRef) == errSecSuccess,
+              let info = infoRef as? [String: Any],
+              let identifier = info[kSecCodeInfoIdentifier as String] as? String,
+              !identifier.isEmpty else {
+            return nil
+        }
+        return identifier
+    }
+
     private func verifyPeerSignature(_ clientFd: Int32) -> Bool {
         var auditToken = audit_token_t()
         var tokenLen = socklen_t(MemoryLayout<audit_token_t>.size)
         let rc = getsockopt(clientFd, SOL_LOCAL, LOCAL_PEERTOKEN, &auditToken, &tokenLen)
         guard rc == 0, tokenLen == socklen_t(MemoryLayout<audit_token_t>.size) else {
-            log("locked-use broker rejected peer: LOCAL_PEERTOKEN failed (rc=\(rc), errno=\(errno))")
+            let err = errno
+            let pidLabel = Self.copyPeerPid(clientFd).map(String.init) ?? "unknown"
+            log("locked-use broker rejected peer: LOCAL_PEERTOKEN failed (pid=\(pidLabel), rc=\(rc), errno=\(err))")
             return false
         }
 
         guard let requirement = cachedRequirement else {
-            log("locked-use broker rejected peer: missing SecRequirement")
+            let pidLabel = Self.copyPeerPid(clientFd).map(String.init) ?? "unknown"
+            log("locked-use broker rejected peer: missing SecRequirement (pid=\(pidLabel))")
             return false
         }
 
@@ -13748,15 +13777,18 @@ private final class LockedUseTicketBroker {
         let attrs: [CFString: Any] = [kSecGuestAttributeAudit: tokenData as CFData]
         let copyStatus = SecCodeCopyGuestWithAttributes(nil, attrs as CFDictionary, [], &guestCode)
         guard copyStatus == errSecSuccess, let code = guestCode else {
-            log("locked-use broker rejected peer: SecCodeCopyGuestWithAttributes status=\(copyStatus)")
+            let pidLabel = Self.copyPeerPid(clientFd).map(String.init) ?? "unknown"
+            log("locked-use broker rejected peer: SecCodeCopyGuestWithAttributes failed (pid=\(pidLabel), status=\(copyStatus))")
             return false
         }
 
         var cfError: Unmanaged<CFError>?
         let validStatus = SecCodeCheckValidityWithErrors(code, [], requirement, &cfError)
         if validStatus != errSecSuccess {
+            let pidLabel = Self.copyPeerPid(clientFd).map(String.init) ?? "unknown"
+            let identifier = Self.copySigningIdentifier(for: code) ?? "unknown"
             let desc = cfError?.takeRetainedValue().localizedDescription ?? "invalid signature"
-            log("locked-use broker rejected peer: code validity failed status=\(validStatus) (\(desc))")
+            log("locked-use broker rejected peer: code validity failed (pid=\(pidLabel), id=\(identifier), status=\(validStatus), error=\(desc))")
             return false
         }
         return true
@@ -14335,6 +14367,10 @@ private final class LockScreenGuardian {
         }
 
         // 6. Trigger AuthorizationServices evaluation on background queue so main thread never blocks
+        invokeSystemScreensaverAuthorization(generation: gen)
+    }
+
+    private func invokeSystemScreensaverAuthorization(generation gen: UInt64) {
         authQueue.async { [weak self] in
             var authRef: AuthorizationRef?
             let createStatus = AuthorizationCreate(nil, nil, [], &authRef)
@@ -14361,14 +14397,16 @@ private final class LockScreenGuardian {
                 )
                 return withUnsafeMutablePointer(to: &item) { itemPtr in
                     var rights = AuthorizationRights(count: 1, items: itemPtr)
-                    let flags: AuthorizationFlags = [.interactionAllowed, .extendRights, .preAuthorize]
+                    let flags: AuthorizationFlags = [.extendRights, .preAuthorize]
                     return AuthorizationCopyRights(ref, &rights, nil, flags, nil)
                 }
             }
 
             DispatchQueue.main.async {
                 guard let self = self, self.unlockGeneration == gen, self.state == .unlocking else { return }
-                if !self.currentScreenLocked() {
+                let lockedNow = self.currentScreenLocked()
+                self.log("locked-use AuthorizationCopyRights(system.login.screensaver) returned status=\(copyStatus) (screenLocked=\(lockedNow))")
+                if !lockedNow {
                     self.completeUnlockSuccess(generation: gen)
                     return
                 }
@@ -14379,6 +14417,13 @@ private final class LockScreenGuardian {
                         code: "authorization_failed",
                         error: "AuthorizationCopyRights(system.login.screensaver) 未通过 (status=\(copyStatus))\(diag)"
                     )
+                    return
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                    guard let self = self, self.unlockGeneration == gen, self.state == .unlocking else { return }
+                    if self.currentScreenLocked() {
+                        self.log("locked-use authCopyRights=0 but session still locked after 500ms")
+                    }
                 }
             }
         }
