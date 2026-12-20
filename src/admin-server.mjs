@@ -43,6 +43,8 @@ import {
 import { WorkspaceStore, normalizeWorkspaceFolders } from "./workspace-store.mjs";
 import { TerminalManager } from "./terminal-manager.mjs";
 import { createTerminalWsServer } from "./terminal-ws.mjs";
+import { createBrowserStreamWsServer } from "./browser-stream-ws.mjs";
+import { ensureSocketErrorGuard, writeHttpRejection } from "./ws-codec.mjs";
 import {
   stageFile as gitStageFile,
   unstageFile as gitUnstageFile,
@@ -2168,6 +2170,7 @@ export function createAdminServer(options = {}) {
   const recentLogs = [];
   const sseClients = new Set();
   const nativeBrowserClients = new Set();
+  let browserStreamWsServer = null;
   const sessionTitleMap = new Map();
   let chatsRev = 0;
   let workspacesRev = 0;
@@ -3397,6 +3400,9 @@ export function createAdminServer(options = {}) {
         activeAgentRuns,
         pendingBrowserCommands,
         nativeBrowserClients: nativeBrowserClients.size,
+        nativeBrowserStreamConnected: Boolean(browserStreamWsServer?.isNativeConnected?.()),
+        activeRemoteBrowserSession: browserStreamWsServer?.getActiveSessionSummary?.() || null,
+        nativeDisplayState: browserStreamWsServer?.getNativeDisplayState?.() || null,
       },
       memory: {
         enabled: normalizeMemoryConfig(rawConfig.memory || {}).enabled,
@@ -4432,6 +4438,30 @@ export function createAdminServer(options = {}) {
       res.on("close", cleanup);
       res.on("error", cleanup);
       return;
+    }
+
+    if (method === "POST" && pathname === "/api/native-browser/soft-lock") {
+      const body = await readJsonBody(req);
+      const outcome = browserStreamWsServer
+        ? browserStreamWsServer.sendSoftLockCommand(body)
+        : {
+            ok: false,
+            statusCode: 503,
+            code: "NATIVE_STREAM_OFFLINE",
+            error: "Mac 原生客户端未连接，无法执行隐私遮罩操作",
+          };
+      if (!outcome.ok) {
+        return sendJson(res, outcome.statusCode || 503, {
+          ok: false,
+          code: outcome.code || "NATIVE_STREAM_OFFLINE",
+          error: outcome.error || "Mac 原生客户端未连接，无法执行隐私遮罩操作",
+        });
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        ...outcome.command,
+        nativeDisplayState: outcome.nativeDisplayState,
+      });
     }
 
     if (method === "POST" && pathname === "/api/bridge/start") {
@@ -7460,6 +7490,7 @@ export function createAdminServer(options = {}) {
     if (method === "DELETE" && pathname === "/api/remote/sessions") {
       const revokedCount = remoteAuth.revokeAllSessions();
       closeRevokedSseClients(null);
+      browserStreamWsServer?.closeRevokedSessions?.(null);
       return sendJson(res, 200, { ok: true, revokedCount });
     }
 
@@ -7469,6 +7500,7 @@ export function createAdminServer(options = {}) {
       const revokedCount = remoteAuth.revokeSessionById(targetId);
       if (revokedCount > 0) {
         closeRevokedSseClients(targetId);
+        browserStreamWsServer?.closeRevokedSessions?.(targetId);
       }
       return sendJson(res, 200, { ok: true, revokedCount });
     }
@@ -7912,6 +7944,8 @@ export function createAdminServer(options = {}) {
     { name: "workbench.js", attr: "src", re: /src="\/workbench\.js(?:\?[^"]*)?"/ },
     { name: "browser-watch-ui.css", attr: "href", re: /href="\/browser-watch-ui\.css(?:\?[^"]*)?"/ },
     { name: "browser-watch-ui.js", attr: "src", re: /src="\/browser-watch-ui\.js(?:\?[^"]*)?"/ },
+    { name: "remote-browser-stage.css", attr: "href", re: /href="\/remote-browser-stage\.css(?:\?[^"]*)?"/ },
+    { name: "remote-browser-stage.js", attr: "src", re: /src="\/remote-browser-stage\.js(?:\?[^"]*)?"/ },
     { name: "global-search.css", attr: "href", re: /href="\/global-search\.css(?:\?[^"]*)?"/ },
     { name: "global-search.js", attr: "src", re: /src="\/global-search\.js(?:\?[^"]*)?"/ },
     { name: "chat-ref-picker.css", attr: "href", re: /href="\/chat-ref-picker\.css(?:\?[^"]*)?"/ },
@@ -8218,6 +8252,7 @@ export function createAdminServer(options = {}) {
       const revoked = remoteAuth.revokeRequestSession(req);
       if (revoked.revoked && revoked.sessionId) {
         closeRevokedSseClients(revoked.sessionId);
+        browserStreamWsServer?.closeRevokedSessions?.(revoked.sessionId);
       }
       const clearCookie = buildClearSessionCookie({ secure });
       sendJson(res, 200, { ok: true }, { "Set-Cookie": clearCookie });
@@ -8327,42 +8362,96 @@ export function createAdminServer(options = {}) {
     }
   };
 
+  const authenticateWsUpgrade = (req, _urlObj, reqOpts = {}) => {
+    const forceAuth = Boolean(reqOpts.forceAuth);
+    const trustProxyClientIp = Boolean(reqOpts.trustProxyClientIp);
+    const auth = remoteAuth.authenticateRequest(req, { forceAuth });
+    if (remoteAuth.isAuthRequired({ forceAuth })) {
+      if (!auth.authenticated) {
+        return { ok: false, statusCode: 401, error: "Unauthorized" };
+      }
+      if (auth.method === "cookie" && !auth.isLoopback) {
+        const csrf = validateCsrf(
+          { method: "POST", headers: req.headers, socket: req.socket },
+          { trustProxyClientIp },
+        );
+        if (!csrf.ok) {
+          return { ok: false, statusCode: 403, error: "CSRF validation failed" };
+        }
+      }
+    }
+    return { ok: true, auth };
+  };
+
+  const validateWsChat = (chatId) => {
+    const chat = collabChats.getRawChat(chatId);
+    if (!chat) {
+      const err = new Error(`Chat not found: ${chatId}`);
+      err.statusCode = 404;
+      throw err;
+    }
+    return chat;
+  };
+
   const terminalWsServer = createTerminalWsServer({
     terminalManager,
     logger,
-    authenticateUpgrade: (req, _urlObj, reqOpts = {}) => {
-      const forceAuth = Boolean(reqOpts.forceAuth);
-      const trustProxyClientIp = Boolean(reqOpts.trustProxyClientIp);
-      const auth = remoteAuth.authenticateRequest(req, { forceAuth });
-      if (remoteAuth.isAuthRequired({ forceAuth })) {
-        if (!auth.authenticated) {
-          return { ok: false, statusCode: 401, error: "Unauthorized" };
-        }
-        if (auth.method === "cookie" && !auth.isLoopback) {
-          const csrf = validateCsrf(
-            { method: "POST", headers: req.headers, socket: req.socket },
-            { trustProxyClientIp },
-          );
-          if (!csrf.ok) {
-            return { ok: false, statusCode: 403, error: "CSRF validation failed" };
-          }
-        }
-      }
-      return { ok: true, auth };
-    },
-    validateChat: (chatId) => {
-      const chat = collabChats.getRawChat(chatId);
-      if (!chat) {
-        const err = new Error(`Chat not found: ${chatId}`);
-        err.statusCode = 404;
-        throw err;
-      }
-      return chat;
-    },
+    authenticateUpgrade: authenticateWsUpgrade,
+    validateChat: validateWsChat,
   });
 
+  browserStreamWsServer = createBrowserStreamWsServer({
+    logger,
+    authenticateNativeUpgrade: (req, _urlObj, reqOpts = {}) => {
+      const forceAuth = Boolean(reqOpts.forceAuth);
+      if (forceAuth || !isTrustedLocalRequest(req, { allowLoopbackBypass: true, forceAuth })) {
+        return {
+          ok: false,
+          statusCode: 403,
+          error: "Forbidden: native browser stream requires trusted local loopback connection",
+        };
+      }
+      return { ok: true };
+    },
+    authenticateViewerUpgrade: authenticateWsUpgrade,
+    validateChat: validateWsChat,
+    onStateChange: () => {
+      emitStatusNow();
+    },
+    ...(options.browserStreamOptions || {}),
+  });
+
+  const attachWsServers = (httpServer, reqOpts = {}) => {
+    if (!httpServer || typeof httpServer.on !== "function") return () => {};
+    const onUpgrade = (req, socket, head) => {
+      ensureSocketErrorGuard(socket);
+      Promise.resolve()
+        .then(async () => {
+          if (await terminalWsServer.handleUpgrade(req, socket, head, reqOpts)) return true;
+          if (await browserStreamWsServer.handleNativeUpgrade(req, socket, head, reqOpts)) return true;
+          if (await browserStreamWsServer.handleViewerUpgrade(req, socket, head, reqOpts)) return true;
+          return false;
+        })
+        .then((handled) => {
+          if (!handled && !socket.destroyed) {
+            writeHttpRejection(socket, 404, "Not Found", {}, "WebSocket endpoint not found");
+          }
+        })
+        .catch((err) => {
+          logger?.error?.(`[ws] upgrade error: ${err?.message || err}`);
+          if (!socket.destroyed) {
+            writeHttpRejection(socket, 500, "Internal Server Error");
+          }
+        });
+    };
+    httpServer.on("upgrade", onUpgrade);
+    return () => {
+      httpServer.removeListener("upgrade", onUpgrade);
+    };
+  };
+
   const server = http.createServer((req, res) => handleHttpRequest(req, res));
-  terminalWsServer.attachServer(server);
+  attachWsServers(server);
 
   // Periodically push fresh pool/status snapshot (e.g. standby readiness) to connected UIs only when changed
   const statusHeartbeat = setInterval(() => {
@@ -8442,7 +8531,7 @@ export function createAdminServer(options = {}) {
         const candidateTunnel = http.createServer((req, res) =>
           handleHttpRequest(req, res, { forceAuth: true, trustProxyClientIp: true }),
         );
-        terminalWsServer.attachServer(candidateTunnel, { forceAuth: true, trustProxyClientIp: true });
+        attachWsServers(candidateTunnel, { forceAuth: true, trustProxyClientIp: true });
         await new Promise((resolve, reject) => {
           candidateTunnel.once("error", reject);
           candidateTunnel.listen(bindPort, "127.0.0.1", () => {
@@ -8479,7 +8568,7 @@ export function createAdminServer(options = {}) {
           const cert = fs.readFileSync(resolvedCert);
           const key = fs.readFileSync(resolvedKey);
           const candidateTls = https.createServer({ cert, key }, (req, res) => handleHttpRequest(req, res));
-          terminalWsServer.attachServer(candidateTls);
+          attachWsServers(candidateTls);
           await new Promise((resolve, reject) => {
             candidateTls.once("error", reject);
             candidateTls.listen(tlsCfg.port, host, () => {
@@ -8554,6 +8643,7 @@ export function createAdminServer(options = {}) {
       automationRunner.stop?.();
     }
     terminalWsServer.closeAll?.();
+    browserStreamWsServer?.closeAll?.();
     unsubTerminalEvents?.();
     terminalManager.closeAll?.();
     permissionGuard.dispose?.();
@@ -8627,6 +8717,7 @@ export function createAdminServer(options = {}) {
     sessionPoolManager,
     terminalManager,
     terminalWsServer,
+    browserStreamWsServer,
     automationStore,
     automationRunner,
     extensionsManager,

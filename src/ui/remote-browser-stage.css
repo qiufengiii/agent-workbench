@@ -1,0 +1,842 @@
+/* ==========================================================================
+   Agent Workbench — Remote Native Browser Stage & Soft-Lock UI Styles
+   Strict Calm Monochrome (Light & html.dark) — Zero dashed boxes, zero colored
+   borders/rails, zero spinning loaders or pulse/glow animations.
+   ========================================================================== */
+
+/* Ensure URL input text never clips beneath the trailing dropdown chevron */
+.wb-browser-url,
+.wb-url-input {
+  padding-right: 34px;
+}
+
+/* ==================== Workbench Toolbar Remote Mode Switch ==================== */
+
+.wb-remote-mode-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--surface-subtle);
+  flex-shrink: 0;
+}
+
+.wb-remote-mode-seg.hidden {
+  display: none !important;
+}
+
+.wb-remote-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.wb-remote-mode-btn:hover {
+  color: var(--text);
+}
+
+.wb-remote-mode-btn.active {
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 560;
+  box-shadow: var(--shadow-sm);
+}
+
+html.dark .wb-remote-mode-seg {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+html.dark .wb-remote-mode-btn.active {
+  background: #272930;
+  color: var(--text);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
+}
+
+/* ==================== Mac Desktop Soft-Lock Entry & Popover ==================== */
+
+.wb-softlock-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.wb-softlock-btn {
+  width: 26px;
+  height: 26px;
+  padding: 0 !important;
+  justify-content: center;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-muted);
+}
+
+.wb-softlock-btn:hover:not(:disabled) {
+  background: var(--topbar-hover);
+  color: var(--text);
+}
+
+.wb-softlock-btn.active {
+  background: var(--topbar-active);
+  color: var(--text);
+}
+
+.wb-browser-dropdown.wb-softlock-menu {
+  left: auto;
+  right: 0;
+  width: 268px;
+  padding: 6px;
+  border-radius: 12px;
+  border: 1px solid rgba(24, 24, 27, 0.085);
+  background: var(--surface);
+  box-shadow: 0 6px 20px -6px rgba(15, 23, 42, 0.10), 0 1px 3px rgba(15, 23, 42, 0.04);
+  z-index: 62;
+}
+
+html.dark .wb-browser-dropdown.wb-softlock-menu {
+  border-color: rgba(255, 255, 255, 0.085);
+  background: #17171c;
+  box-shadow: 0 8px 26px -6px rgba(0, 0, 0, 0.45);
+}
+
+.wb-softlock-menu-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px 2px;
+}
+
+.wb-softlock-menu-title {
+  font-size: 12.2px;
+  font-weight: 560;
+  color: var(--text);
+}
+
+.wb-softlock-menu-state {
+  font-size: 10.8px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.wb-softlock-menu-state.hidden {
+  display: none !important;
+}
+
+.wb-softlock-menu-desc {
+  padding: 0 8px 6px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+
+/* ==================== Remote Browser Stage Root ==================== */
+
+.rbs-host {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
+.rbs-root {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  background: var(--canvas);
+  color: var(--text);
+  overflow: hidden;
+}
+
+/* ==================== Slim Top Status & Action Strip ==================== */
+
+.rbs-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  min-height: 32px;
+  padding: 4px 10px;
+  background: var(--surface-raised);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+html.dark .rbs-topbar {
+  background: #17181c;
+}
+
+.rbs-topbar-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  overflow: hidden;
+  flex: 1 1 180px;
+}
+
+.rbs-conn-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--text-muted);
+  opacity: 0.55;
+  flex-shrink: 0;
+}
+
+.rbs-conn-dot.is-live {
+  background: var(--text-secondary);
+  opacity: 0.92;
+}
+
+.rbs-conn-dot.is-error {
+  background: var(--red-fg);
+  opacity: 0.88;
+}
+
+.rbs-status-label {
+  flex: 0 1 auto;
+  min-width: 0;
+  font-size: 11.4px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rbs-softlock-note {
+  flex: 0 1 auto;
+  min-width: 0;
+  font-size: 11px;
+  font-weight: 450;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rbs-softlock-note::before {
+  content: "·";
+  margin-right: 6px;
+  opacity: 0.6;
+}
+
+.rbs-softlock-note.hidden {
+  display: none !important;
+}
+
+.rbs-topbar-right {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.rbs-mode-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--surface-subtle);
+}
+
+.rbs-mode-seg.hidden {
+  display: none !important;
+}
+
+.rbs-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 20px;
+  padding: 0 7px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 10.8px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.rbs-seg-btn:hover {
+  color: var(--text);
+}
+
+.rbs-seg-btn.active {
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow-sm);
+}
+
+html.dark .rbs-mode-seg {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+html.dark .rbs-seg-btn.active {
+  background: #272930;
+  color: var(--text);
+}
+
+.rbs-lock-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.rbs-lock-wrap.hidden {
+  display: none !important;
+}
+
+.rbs-lock-confirm {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.rbs-lock-confirm.hidden {
+  display: none !important;
+}
+
+.rbs-lock-confirm-text {
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.rbs-chip-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 24px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 11.2px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.rbs-chip-btn:hover {
+  background: var(--topbar-hover);
+  color: var(--text);
+}
+
+.rbs-chip-btn.hidden {
+  display: none !important;
+}
+
+.rbs-chip-btn.rbs-chip-confirm {
+  background: var(--ink);
+  color: var(--ink-inverse);
+}
+
+.rbs-chip-btn.rbs-chip-confirm:hover {
+  opacity: 0.88;
+  background: var(--ink);
+  color: var(--ink-inverse);
+}
+
+.rbs-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.rbs-icon-btn:hover {
+  background: var(--topbar-hover);
+  color: var(--text);
+}
+
+.rbs-icon-btn.active {
+  background: var(--topbar-active);
+  color: var(--text);
+}
+
+/* ==================== Non-Blocking Inline Notice Bar ==================== */
+
+.rbs-notice-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+  font-size: 11.4px;
+  line-height: 1.4;
+  flex-shrink: 0;
+}
+
+html.dark .rbs-notice-bar {
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text-secondary);
+}
+
+.rbs-notice-bar.is-error {
+  background: var(--red-soft);
+  color: var(--red-fg);
+}
+
+html.dark .rbs-notice-bar.is-error {
+  background: var(--red-soft);
+  color: var(--red-fg);
+}
+
+.rbs-notice-bar.hidden {
+  display: none !important;
+}
+
+.rbs-notice-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.rbs-notice-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  opacity: 0.7;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: opacity 0.12s ease, background 0.12s ease;
+}
+
+.rbs-notice-close:hover {
+  opacity: 1;
+  background: rgba(128, 128, 128, 0.14);
+}
+
+/* ==================== Canvas Viewport Stage ==================== */
+
+.rbs-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  background: var(--surface-subtle);
+  touch-action: none;
+  overscroll-behavior: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+html.dark .rbs-stage {
+  background: #0e0f12;
+}
+
+.rbs-canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: contain;
+  transform-origin: center center;
+  will-change: transform;
+  pointer-events: none;
+}
+
+.rbs-ripple-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 4;
+}
+
+@keyframes rbsTapRipple {
+  0% {
+    opacity: 0.85;
+    transform: scale(0.45);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.45);
+  }
+}
+
+.rbs-tap-ripple {
+  position: absolute;
+  width: 22px;
+  height: 22px;
+  margin-left: -11px;
+  margin-top: -11px;
+  border-radius: 999px;
+  background: rgba(24, 24, 27, 0.14);
+  border: 1px solid rgba(24, 24, 27, 0.34);
+  pointer-events: none;
+  animation: rbsTapRipple 240ms ease-out forwards;
+}
+
+html.dark .rbs-tap-ripple {
+  background: rgba(255, 255, 255, 0.16);
+  border-color: rgba(255, 255, 255, 0.42);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rbs-tap-ripple {
+    animation: none;
+    opacity: 0.4;
+  }
+}
+
+.rbs-zoom-reset {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: rgba(255, 255, 255, 0.90);
+  color: var(--text);
+  font: inherit;
+  font-size: 11.2px;
+  font-weight: 520;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  box-shadow: var(--shadow-sm);
+  transition: background 0.12s ease;
+}
+
+.rbs-zoom-reset:hover {
+  background: var(--surface);
+}
+
+html.dark .rbs-zoom-reset {
+  background: rgba(26, 27, 31, 0.90);
+  border-color: rgba(255, 255, 255, 0.12);
+  color: var(--text);
+}
+
+html.dark .rbs-zoom-reset:hover {
+  background: #23252c;
+}
+
+.rbs-zoom-reset.hidden {
+  display: none !important;
+}
+
+/* ==================== Honest Calm Monochrome Status Overlay ==================== */
+
+.rbs-status-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 8;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(255, 255, 255, 0.92);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
+
+html.dark .rbs-status-overlay {
+  background: rgba(16, 17, 20, 0.92);
+}
+
+.rbs-status-overlay.hidden {
+  display: none !important;
+}
+
+.rbs-status-panel {
+  width: 100%;
+  max-width: 340px;
+  padding: 18px 20px;
+  border-radius: 12px;
+  border: 1px solid rgba(24, 24, 27, 0.085);
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  text-align: left;
+}
+
+html.dark .rbs-status-panel {
+  border-color: rgba(255, 255, 255, 0.085);
+  background: #17171c;
+  box-shadow: 0 4px 16px -4px rgba(0, 0, 0, 0.36);
+}
+
+.rbs-status-title {
+  font-size: 13.5px;
+  font-weight: 560;
+  line-height: 1.4;
+  color: var(--text);
+}
+
+.rbs-status-detail {
+  font-size: 12.2px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  word-break: break-word;
+}
+
+.rbs-status-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 6px;
+}
+
+.rbs-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  padding: 0 11px;
+  border: none;
+  border-radius: 8px;
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, opacity 0.12s ease;
+}
+
+.rbs-action-btn:hover {
+  background: var(--topbar-active);
+  color: var(--text);
+}
+
+.rbs-action-btn.is-primary {
+  background: var(--ink);
+  color: var(--ink-inverse);
+  font-weight: 560;
+}
+
+.rbs-action-btn.is-primary:hover {
+  opacity: 0.88;
+  background: var(--ink);
+  color: var(--ink-inverse);
+}
+
+/* ==================== Mobile-Friendly IME Input Bar ==================== */
+
+.rbs-ime-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+html.dark .rbs-ime-bar {
+  background: #17181c;
+}
+
+.rbs-ime-bar.is-collapsed {
+  display: none !important;
+}
+
+.rbs-ime-input-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
+.rbs-ime-input {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 8px;
+  background: var(--surface-subtle);
+  color: var(--text);
+  font: inherit;
+  font-size: 12.6px;
+  outline: none;
+  transition: background 0.12s ease, box-shadow 0.12s ease;
+}
+
+.rbs-ime-input::placeholder {
+  color: var(--text-muted);
+}
+
+.rbs-ime-input:focus {
+  background: var(--canvas);
+  box-shadow: 0 0 0 1px var(--border-strong);
+}
+
+html.dark .rbs-ime-input {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+html.dark .rbs-ime-input:focus {
+  background: rgba(255, 255, 255, 0.09);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.14);
+}
+
+.rbs-ime-send {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 30px;
+  padding: 0 11px;
+  border: none;
+  border-radius: 8px;
+  background: var(--ink);
+  color: var(--ink-inverse);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 540;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: opacity 0.12s ease;
+}
+
+.rbs-ime-send:hover {
+  opacity: 0.88;
+}
+
+.rbs-ime-keys {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.rbs-key-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 28px;
+  padding: 0 7px;
+  border: none;
+  border-radius: 7px;
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 11.2px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.rbs-key-btn:hover {
+  background: var(--topbar-active);
+  color: var(--text);
+}
+
+html.dark .rbs-key-btn {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+html.dark .rbs-key-btn:hover {
+  background: rgba(255, 255, 255, 0.11);
+}
+
+/* Narrow Workbench Container Adaptation (covers 440px desktop side panel & narrow viewports) */
+@container (max-width: 520px) {
+  .rbs-topbar {
+    flex-wrap: wrap;
+    row-gap: 5px;
+    padding: 5px 8px;
+  }
+
+  .rbs-topbar-left {
+    flex: 1 1 100%;
+  }
+
+  .rbs-topbar-right {
+    flex: 1 1 100%;
+    justify-content: flex-end;
+  }
+}
+
+@container (max-width: 480px) {
+  .wb-browser-url,
+  .wb-url-input {
+    padding-right: 34px;
+  }
+
+  .rbs-ime-bar {
+    flex-wrap: wrap;
+    gap: 5px;
+    padding: 6px;
+  }
+
+  .rbs-ime-input-row {
+    flex: 1 1 100%;
+  }
+
+  .rbs-ime-keys {
+    width: 100%;
+    justify-content: flex-start;
+  }
+}

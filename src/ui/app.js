@@ -4416,6 +4416,7 @@ function renderStatus() {
   const s = state.status;
   if (!s) return;
   window.WorkbenchMemoryPanel?.onStatusUpdate?.(s);
+  window.AgentWorkbench?.onStatusUpdate?.(s);
   if (s.inbox && typeof s.inbox === "object") {
     const inboxBadge = resolveInboxBadgeCount(s.inbox);
     if (inboxBadge !== null) syncSidebarInboxBadge(inboxBadge);
@@ -21686,6 +21687,7 @@ function connectSse() {
         status: state.status,
         reason: "status_event",
       });
+      window.AgentWorkbench?.onStatusUpdate?.(state.status);
       scheduleUiFlush({ status: true });
     } catch {}
   });
