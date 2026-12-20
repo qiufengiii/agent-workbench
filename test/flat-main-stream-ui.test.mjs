@@ -290,3 +290,46 @@ test("all 4 main-chat render paths opt into flatMainStream and CSS obeys Calm Mo
   assert.match(flatCss, /\.gc-main-flat \.gc-flat-meta-bar\s*\{[^}]*background:\s*var\(--canvas\);/s);
   assert.match(mobileCss, /Flat Main Chat Stream/);
 });
+
+test("mobile flat main chat enforces text-size-adjust, unified type scale, flex containment, and wrapping", () => {
+  assert.match(stylesCss, /html,\s*body\s*\{[^}]*-webkit-text-size-adjust:\s*100%;[^}]*text-size-adjust:\s*100%;/s);
+  const mobileStart = mobileCss.indexOf("/* Flat Main Chat Stream — Mobile Typography, Wrapping & Flex Bounds */");
+  assert.ok(mobileStart >= 0, "mobile flat typography block present");
+  const mobileFlat = mobileCss.slice(mobileStart);
+
+  // Unified type scale: 15px/1.62 body, 17/16/15/14 headings, 13px inline code, 12.5px code blocks, 13px process rows
+  assert.match(mobileFlat, /\.gc-main-flat \.gc-owner-text\s*\{[^}]*font-size:\s*15px;[^}]*line-height:\s*1\.62;/s);
+  assert.match(mobileFlat, /\.gc-main-flat \.prose \.md-h1\s*\{\s*font-size:\s*17px;\s*\}/);
+  assert.match(mobileFlat, /\.gc-main-flat \.prose \.md-h2\s*\{\s*font-size:\s*16px;\s*\}/);
+  assert.match(mobileFlat, /\.gc-main-flat \.prose \.md-h3\s*\{\s*font-size:\s*15px;\s*\}/);
+  assert.match(mobileFlat, /\.gc-main-flat \.prose \.md-h4\s*\{\s*font-size:\s*14px;\s*\}/);
+  assert.match(mobileFlat, /\.gc-main-flat \.prose code\s*\{[^}]*font-size:\s*13px;/s);
+  assert.match(mobileFlat, /\.gc-main-flat \.prose pre,\s*\.gc-main-flat \.tool-panel pre\s*\{[^}]*font-size:\s*12\.5px;[^}]*overflow-x:\s*auto;/s);
+  assert.match(mobileFlat, /\.gc-main-flat \.prose pre code\s*\{[^}]*white-space:\s*pre;/s);
+
+  // Flex containment and overflow-wrap on process / allocation / action strips (no nowrap squeeze)
+  assert.match(mobileFlat, /min-width:\s*0;\s*max-width:\s*100%;/);
+  assert.match(mobileFlat, /\.gc-main-flat \.worklog-summary-btn\.is-flat \.worklog-summary-text\s*\{[^}]*white-space:\s*normal;[^}]*overflow-wrap:\s*anywhere;/s);
+  assert.match(mobileFlat, /\.gc-main-flat \.wl-label\s*\{[^}]*flex-wrap:\s*wrap;[^}]*white-space:\s*normal;[^}]*overflow-wrap:\s*anywhere;/s);
+  assert.match(mobileFlat, /\.gc-main-flat \.gc-alloc-flat-desc\s*\{[^}]*flex:\s*1 1 100%;[^}]*white-space:\s*normal;[^}]*overflow-wrap:\s*anywhere;/s);
+  assert.match(mobileFlat, /\.gc-main-flat \.action-strip-flat-summary\s*\{[^}]*white-space:\s*normal;[^}]*overflow-wrap:\s*anywhere;/s);
+  assert.match(mobileFlat, /\.gc-main-flat \.gc-typing-line\.is-flat \.shimmer-text\s*\{[^}]*white-space:\s*normal;[^}]*overflow-wrap:\s*anywhere;/s);
+
+  // No regressions against Calm Monochrome or composer 16px zoom protection
+  assert.ok(!/border-left\s*:\s*[2-9]px\s+solid/i.test(mobileFlat), "no thick colored border-left");
+  assert.ok(!/dashed/i.test(mobileFlat), "no dashed border");
+  assert.ok(!/animation\s*:/i.test(mobileFlat), "no added animation");
+  assert.match(mobileCss, /\.composer-textarea[\s\S]*?font-size:\s*16px\s*!important|font-size:\s*16px\s*!important/);
+  // Scope isolation: mobile flat rules stay under .gc-main-flat (except root text-size-adjust & AUQ)
+  assert.ok(!/\.wb-role-msg-view\s*\{/.test(mobileFlat), "role drawer untouched");
+  assert.ok(!/\.ar-bubble-peer\s*\{/.test(mobileFlat), "auto-reply untouched");
+
+  // P1 table horizontal scroll & P2 alloc head / worklog chevron polish
+  assert.match(mobileFlat, /\.gc-main-flat \.prose table\s*\{[^}]*width:\s*max-content;[^}]*min-width:\s*100%;/s);
+  assert.match(mobileFlat, /\.gc-main-flat \.prose thead th,\s*\.gc-main-flat \.prose tbody td,\s*\.gc-main-flat \.prose tbody td code\s*\{[^}]*white-space:\s*nowrap;[^}]*overflow-wrap:\s*normal;/s);
+  assert.match(mobileFlat, /\.gc-main-flat \.gc-alloc-flat-head\s*\{[^}]*flex-wrap:\s*nowrap;/s);
+  assert.match(mobileFlat, /\.gc-main-flat \.gc-alloc-flat-title\s*\{[^}]*flex:\s*1 1 0;[^}]*min-width:\s*0;/s);
+  assert.match(mobileFlat, /\.gc-main-flat \.worklog-summary-btn\.is-flat[^}]*width:\s*auto;/s);
+  assert.match(mobileCss, /\.wb-role-target-select\s*\{[^}]*padding-right:\s*24px;[^}]*text-overflow:\s*ellipsis;/s);
+  assert.match(mobileCss, /\.wb-role-input::placeholder\s*\{[^}]*white-space:\s*nowrap;[^}]*text-overflow:\s*ellipsis;/s);
+});

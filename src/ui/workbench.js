@@ -11623,10 +11623,13 @@
     }
     if (inputEl) {
       inputEl.disabled = !subMembers.length;
+      const rawTargetLabel = String(targetMember?.label || "").trim();
+      const shortTargetLabel =
+        rawTargetLabel.length > 10 ? `${rawTargetLabel.slice(0, 10)}…` : rawTargetLabel;
       const nextPlaceholder = !subMembers.length
         ? "暂无可发送的子角色"
-        : targetMember
-          ? `发给 @${targetMember.label}...`
+        : shortTargetLabel
+          ? `发给 @${shortTargetLabel}...`
           : "发消息给角色...";
       if (inputEl.getAttribute("placeholder") !== nextPlaceholder) {
         inputEl.setAttribute("placeholder", nextPlaceholder);
