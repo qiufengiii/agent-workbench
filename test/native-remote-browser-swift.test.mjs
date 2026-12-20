@@ -518,6 +518,85 @@ print("SWIFT_REMOTE_BROWSER_POLICIES_OK")
   },
 );
 
+test("macos/main.swift LockedUseTicketBroker allows official Apple XPC helpers under anchor apple and disables interactive prompt on screensaver auth", () => {
+  const swiftSrc = fs.readFileSync(MAIN_SWIFT_PATH, "utf8");
+
+  const brokerBlock = extractBalancedBlock(swiftSrc, "private final class LockedUseTicketBroker");
+  const reqMatch = brokerBlock.match(/static let applePeerRequirementString = "((?:[^"\\]|\\.)*)"/);
+  assert.ok(reqMatch, "applePeerRequirementString literal not found in LockedUseTicketBroker");
+
+  const reqString = reqMatch[1].replace(/\\"/g, '"');
+  assert.match(reqString, /^anchor apple and \(.+\)$/, "requirement must be wrapped in anchor apple and (...)");
+
+  const innerClause = reqString.slice("anchor apple and (".length, -1);
+  const allowedIdentifiers = innerClause.split(/\s+or\s+/).map((part) => {
+    const idMatch = part.trim().match(/^identifier "([^"]+)"$/);
+    assert.ok(idMatch, `Unexpected peer requirement clause: ${part}`);
+    return idMatch[1];
+  });
+
+  for (const requiredId of [
+    "com.apple.SecurityAgent",
+    "com.apple.authorizationhost",
+    "com.apple.authorizationhosthelper.arm64",
+    "com.apple.authorizationhosthelper.x86_64",
+    "com.apple.SecurityAgentHelper.arm64",
+    "com.apple.SecurityAgentHelper.x86_64",
+    "com.apple.authd",
+  ]) {
+    assert.ok(
+      allowedIdentifiers.includes(requiredId),
+      `applePeerRequirementString missing official Apple identifier: ${requiredId}`,
+    );
+  }
+
+  // Diagnostic logging on peer verification failure (pid + read-only kSecCodeInfoIdentifier)
+  assert.match(brokerBlock, /LOCAL_PEERPID/);
+  assert.match(brokerBlock, /kSecCodeInfoIdentifier/);
+  assert.match(brokerBlock, /pid=\\\(pidLabel\), id=\\\(identifier\)/);
+
+  // Non-interactive AuthorizationCopyRights and status / still-locked diagnostic logging
+  const guardianBlock = extractBalancedBlock(swiftSrc, "private final class LockScreenGuardian");
+  const invokeAuthBlock = extractBalancedBlock(
+    guardianBlock,
+    "private func invokeSystemScreensaverAuthorization(",
+  );
+  assert.match(invokeAuthBlock, /let rightName = "system\.login\.screensaver"/);
+  assert.match(invokeAuthBlock, /let flags: AuthorizationFlags = \[\.extendRights, \.preAuthorize\]/);
+  assert.doesNotMatch(invokeAuthBlock, /\.interactionAllowed/);
+  assert.match(invokeAuthBlock, /AuthorizationCopyRights\(system\.login\.screensaver\) returned status=\\\(copyStatus\)/);
+  assert.match(invokeAuthBlock, /authCopyRights=0 but session still locked after 500ms/);
+
+  if (process.platform === "darwin") {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-swift-locked-use-req-"));
+    const harnessPath = path.join(tmpDir, "req_check.swift");
+    const swiftLiteral = JSON.stringify(reqString);
+    fs.writeFileSync(
+      harnessPath,
+      `
+import Foundation
+import Security
+
+let reqString = ${swiftLiteral}
+var req: SecRequirement?
+let status = SecRequirementCreateWithString(reqString as CFString, [], &req)
+guard status == errSecSuccess, req != nil else {
+    fputs("FAIL [SecRequirementCreateWithString] status=\\(status)\\n", stderr)
+    exit(1)
+}
+print("SWIFT_LOCKED_USE_REQ_OK")
+`,
+      "utf8",
+    );
+    try {
+      const out = execFileSync("swift", [harnessPath], { encoding: "utf8", timeout: 30000 });
+      assert.match(out, /SWIFT_LOCKED_USE_REQ_OK/);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+});
+
 test(
   "xcrun swiftc -typecheck passes with 0 errors using exact macos/build.sh compiler flags",
   { skip: process.platform !== "darwin" },
