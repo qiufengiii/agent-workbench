@@ -71,6 +71,7 @@
   <link rel="stylesheet" href="/selection-comment.css" />
   <link rel="stylesheet" href="/modules/stream-bubble.css" />
   <link rel="stylesheet" href="/remote-browser-stage.css" />
+  <link rel="stylesheet" href="/locked-use-panel.css" />
   <link rel="stylesheet" href="/mobile.css" />
   <script type="module" src="/modules/bootstrap.js"></script>
 </head>
@@ -81,6 +82,9 @@
     <span id="sseReconnectText">实时连接已断开，正在重连...</span>
     <button type="button" class="sse-reconnect-btn" id="btnSseReconnectNow">立即重连</button>
   </div>
+
+  <!-- Slim Locked Use Active Banner (Completely hidden when idle) -->
+  <div class="lu-active-banner hidden" id="lockedUseActiveBanner" role="status" aria-live="polite"></div>
 
   <div class="app-shell">
     <!-- Left Sidebar (T3 Code Pitch-Black Dark / Paper Light) -->
@@ -892,6 +896,9 @@
                 <div class="empty-state">暂无活跃远程会话</div>
               </div>
             </div>
+
+            <!-- Locked Use Settings (mounted by locked-use-panel.js) -->
+            <div id="lockedUseSettingsMount"></div>
           </section>
 
           <!-- Settings Sub-Tab 2: Monitoring & Logs -->
@@ -1388,6 +1395,7 @@
   <script src="/terminal-tab.js"></script>
   <script src="/browser-watch-ui.js"></script>
   <script src="/remote-browser-stage.js"></script>
+  <script src="/locked-use-panel.js"></script>
   <script src="/workbench.js"></script>
   <script src="/automations-panel.js"></script>
   <script src="/extensions-panel.js"></script>

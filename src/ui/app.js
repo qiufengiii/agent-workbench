@@ -19770,6 +19770,7 @@ function switchSettingsTab(tab) {
   if (tab === "remote") {
     void loadAuthStatus();
     void loadRemoteInfo();
+    window.WorkbenchLockedUse?.onOpenTab?.();
   }
 }
 
@@ -20574,6 +20575,10 @@ async function refreshStateAfterReconnect({ force = false } = {}) {
     const [st, ch, ar, activeChatRes, secChatRes] = await Promise.all(reqs);
     if (st?.status) {
       state.status = st.status;
+      window.WorkbenchLockedUse?.applySummary?.(
+        st.status?.lockedUse,
+        st.status?.workbenchActivity?.nativeDisplayState,
+      );
       window.AgentWorkbench?.reconcileNativeBrowserActivity?.({
         status: st.status,
         reason: "reconnect_status",
@@ -21688,6 +21693,10 @@ function connectSse() {
         reason: "status_event",
       });
       window.AgentWorkbench?.onStatusUpdate?.(state.status);
+      window.WorkbenchLockedUse?.applySummary?.(
+        state.status?.lockedUse,
+        state.status?.workbenchActivity?.nativeDisplayState,
+      );
       scheduleUiFlush({ status: true });
     } catch {}
   });
@@ -22081,6 +22090,13 @@ function connectSse() {
   ]) {
     es.addEventListener(permEvType, handlePermissionSse(permEvType));
   }
+
+  es.addEventListener("locked_use_updated", (ev) => {
+    try {
+      const payload = JSON.parse(ev.data);
+      window.WorkbenchLockedUse?.applyStatus?.(payload);
+    } catch {}
+  });
 }
 
 document.addEventListener("visibilitychange", () => {

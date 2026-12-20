@@ -44,6 +44,11 @@ import { WorkspaceStore, normalizeWorkspaceFolders } from "./workspace-store.mjs
 import { TerminalManager } from "./terminal-manager.mjs";
 import { createTerminalWsServer } from "./terminal-ws.mjs";
 import { createBrowserStreamWsServer } from "./browser-stream-ws.mjs";
+import {
+  LockedUseManager,
+  normalizeLockedUseConfig,
+  validateLockedUseConfigPatch,
+} from "./locked-use-manager.mjs";
 import { ensureSocketErrorGuard, writeHttpRejection } from "./ws-codec.mjs";
 import {
   stageFile as gitStageFile,
@@ -2358,6 +2363,7 @@ export function createAdminServer(options = {}) {
       ...normalized,
       collab: normalizeCollabCfg(normalized.collab || normalized.orchestrator || {}),
       voice: normalizeVoiceConfig(normalized.voice || {}),
+      lockedUse: normalizeLockedUseConfig(normalized.lockedUse || {}),
     };
     if (cfg.remoteAccess && typeof cfg.remoteAccess === "object" && !Array.isArray(cfg.remoteAccess)) {
       out.remoteAccess = {
@@ -2733,27 +2739,133 @@ export function createAdminServer(options = {}) {
       logger,
     });
 
-  const executeAutomationTask = async (task, ctx = {}) => {
-    if (typeof options.executeAutomationTask === "function") {
-      return options.executeAutomationTask(task, ctx);
-    }
-    if (typeof collabChats.runAutomationTask === "function") {
-      return collabChats.runAutomationTask(task, ctx);
-    }
-    const created = collabChats.createChat({
-      title: `[定时] ${task?.name || "自动化任务"}`,
-      workspaceId: task?.workspaceId || "",
-      defaultCwd: task?.cwd || "",
-      initialPrompt: task?.prompt || "",
-      moderatorModel: task?.model || "",
-      moderatorEffort: task?.effort || "",
-      permissionMode: task?.permissionMode || "",
+  const lockedUseManager =
+    options.lockedUseManager ||
+    new LockedUseManager({
+      config: rawConfig.lockedUse || {},
+      repoRoot: codeDir,
+      runPreflightFn: options.runLockedUsePreflight || null,
+      platform: options.lockedUsePlatform || process.platform,
+      now: options.now,
+      logger,
+      commandTimeoutMs: options.lockedUseCommandTimeoutMs,
+      onStatusChange: (status) => {
+        broadcastSse("locked_use_updated", status);
+        scheduleStatusBroadcastRef();
+      },
     });
-    return {
-      ok: true,
-      chatId: created?.id || "",
-      summary: `已创建自动化执行对话: ${created?.title || created?.id || ""}`,
-    };
+
+  const REMOTE_BROWSER_CMD_LEASE_ID = "remote_browser_cmd";
+  const REMOTE_BROWSER_STREAM_LEASE_ID = "remote_browser_stream";
+  const remoteBrowserCmdIdleMs = Math.max(
+    50,
+    Number(options.remoteBrowserLockedUseIdleMs) || 30_000,
+  );
+  let remoteBrowserCmdIdleTimer = null;
+
+  const clearRemoteBrowserCmdIdleTimer = () => {
+    if (remoteBrowserCmdIdleTimer) {
+      clearTimeout(remoteBrowserCmdIdleTimer);
+      remoteBrowserCmdIdleTimer = null;
+    }
+  };
+
+  const scheduleRemoteBrowserCmdLeaseRelease = () => {
+    clearRemoteBrowserCmdIdleTimer();
+    remoteBrowserCmdIdleTimer = setTimeout(() => {
+      remoteBrowserCmdIdleTimer = null;
+      lockedUseManager
+        .releaseLease(REMOTE_BROWSER_CMD_LEASE_ID, { reason: "remote_browser_idle" })
+        .catch(() => {});
+    }, remoteBrowserCmdIdleMs);
+    remoteBrowserCmdIdleTimer.unref?.();
+  };
+
+  const ensureRemoteBrowserLockedUseLease = async (reason = "remote_browser_command") => {
+    const luCfg = lockedUseManager.getConfig();
+    if (!luCfg.enabled || !luCfg.autoUnlockForRemoteBrowser) return null;
+    const ds = browserStreamWsServer?.getNativeDisplayState?.();
+    const hasExisting = lockedUseManager
+      .getStatus()
+      .activeLeases.some((l) => l.leaseId === REMOTE_BROWSER_CMD_LEASE_ID);
+    if (!hasExisting && ds?.screenLocked !== true) return null;
+    const acq = await lockedUseManager.acquireLease({
+      leaseId: REMOTE_BROWSER_CMD_LEASE_ID,
+      source: "remote_browser",
+      reason,
+      ttlMinutes: luCfg.idleRelockMinutes,
+    });
+    if (acq.ok) {
+      scheduleRemoteBrowserCmdLeaseRelease();
+    }
+    return acq;
+  };
+
+  const syncRemoteBrowserStreamLease = async ({ active, chatId = "", reason = "" } = {}) => {
+    if (!active) {
+      await lockedUseManager
+        .releaseLease(REMOTE_BROWSER_STREAM_LEASE_ID, {
+          reason: reason || "remote_browser_stream_closed",
+        })
+        .catch(() => {});
+      return;
+    }
+    const luCfg = lockedUseManager.getConfig();
+    if (!luCfg.enabled || !luCfg.autoUnlockForRemoteBrowser) return;
+    const ds = browserStreamWsServer?.getNativeDisplayState?.();
+    if (ds?.screenLocked !== true) return;
+    await lockedUseManager
+      .acquireLease({
+        leaseId: REMOTE_BROWSER_STREAM_LEASE_ID,
+        source: "remote_browser",
+        reason: `远程画面流: ${chatId || "browser"}`,
+      })
+      .catch(() => {});
+  };
+
+  const executeAutomationTask = async (task, ctx = {}) => {
+    let automationLeaseId = "";
+    const luCfg = lockedUseManager.getConfig();
+    const ds = browserStreamWsServer?.getNativeDisplayState?.();
+    if (luCfg.enabled && luCfg.autoUnlockForAutomations && ds?.screenLocked === true) {
+      const acq = await lockedUseManager
+        .acquireLease({
+          source: "automation",
+          reason: `定时任务: ${task?.name || task?.id || "自动化任务"}`,
+        })
+        .catch(() => ({ ok: false }));
+      if (acq?.ok && acq.leaseId) {
+        automationLeaseId = acq.leaseId;
+      }
+    }
+    try {
+      if (typeof options.executeAutomationTask === "function") {
+        return await options.executeAutomationTask(task, ctx);
+      }
+      if (typeof collabChats.runAutomationTask === "function") {
+        return await collabChats.runAutomationTask(task, ctx);
+      }
+      const created = collabChats.createChat({
+        title: `[定时] ${task?.name || "自动化任务"}`,
+        workspaceId: task?.workspaceId || "",
+        defaultCwd: task?.cwd || "",
+        initialPrompt: task?.prompt || "",
+        moderatorModel: task?.model || "",
+        moderatorEffort: task?.effort || "",
+        permissionMode: task?.permissionMode || "",
+      });
+      return {
+        ok: true,
+        chatId: created?.id || "",
+        summary: `已创建自动化执行对话: ${created?.title || created?.id || ""}`,
+      };
+    } finally {
+      if (automationLeaseId) {
+        await lockedUseManager
+          .releaseLease(automationLeaseId, { reason: "automation_finished" })
+          .catch(() => {});
+      }
+    }
   };
 
   const automationRunner =
@@ -3404,6 +3516,7 @@ export function createAdminServer(options = {}) {
         activeRemoteBrowserSession: browserStreamWsServer?.getActiveSessionSummary?.() || null,
         nativeDisplayState: browserStreamWsServer?.getNativeDisplayState?.() || null,
       },
+      lockedUse: lockedUseManager.getStatusSummary(),
       memory: {
         enabled: normalizeMemoryConfig(rawConfig.memory || {}).enabled,
         stats: memoryStore.getStats(),
@@ -3502,6 +3615,11 @@ export function createAdminServer(options = {}) {
         normalizedNext.voice !== undefined ? normalizedNext.voice : rawConfig?.voice,
       );
     }
+    if (normalizedNext.lockedUse !== undefined || rawConfig?.lockedUse !== undefined) {
+      normalizedNext.lockedUse = normalizeLockedUseConfig(
+        normalizedNext.lockedUse !== undefined ? normalizedNext.lockedUse : rawConfig?.lockedUse,
+      );
+    }
     const prevProvidersJson = JSON.stringify(rawConfig?.providers || null);
     const nextProvidersJson = JSON.stringify(normalizedNext?.providers || null);
     rawConfig = normalizedNext;
@@ -3514,6 +3632,7 @@ export function createAdminServer(options = {}) {
     }
     persistRawConfigAtomic(rawConfig);
     remoteAuth.applyConfig(rawConfig.remoteAccess || {});
+    lockedUseManager.applyConfig(rawConfig.lockedUse || {});
     if (serverStarted && typeof syncTunnelListenerRef === "function") {
       await syncTunnelListenerRef();
     }
@@ -5838,13 +5957,54 @@ export function createAdminServer(options = {}) {
           chatRefs,
           mode: body.mode || "",
         };
+        const isAuthenticatedRemoteChat = Boolean(
+          req._remoteAuth &&
+            req._remoteAuth.authenticated &&
+            (!req._remoteAuth.isLoopback ||
+              req._remoteAuth.method === "cookie" ||
+              req._remoteAuth.method === "bearer"),
+        );
+        let remoteChatLeaseId = "";
+        if (isAuthenticatedRemoteChat) {
+          const luCfg = lockedUseManager.getConfig();
+          const ds = browserStreamWsServer?.getNativeDisplayState?.();
+          if (luCfg.enabled && luCfg.autoUnlockForRemoteChat && ds?.screenLocked === true) {
+            const acq = await lockedUseManager
+              .acquireLease({
+                source: "remote_chat",
+                reason: `远程对话: ${chatId}`,
+              })
+              .catch(() => ({ ok: false }));
+            if (acq?.ok && acq.leaseId) {
+              remoteChatLeaseId = acq.leaseId;
+            }
+          }
+        }
         if (body.async) {
-          collabChats.sendOwnerMessage(chatId, text, msgOpts).catch((err) => {
-            logger.error(`[admin] collab chat turn failed (${chatId}): ${err.message}`);
-          });
+          collabChats
+            .sendOwnerMessage(chatId, text, msgOpts)
+            .catch((err) => {
+              logger.error(`[admin] collab chat turn failed (${chatId}): ${err.message}`);
+            })
+            .finally(() => {
+              if (remoteChatLeaseId) {
+                lockedUseManager
+                  .releaseLease(remoteChatLeaseId, { reason: "remote_chat_finished" })
+                  .catch(() => {});
+              }
+            });
           return sendJson(res, 202, { ok: true, queued: true, chat: collabChats.getChat(chatId) });
         }
-        const result = await collabChats.sendOwnerMessage(chatId, text, msgOpts);
+        let result;
+        try {
+          result = await collabChats.sendOwnerMessage(chatId, text, msgOpts);
+        } finally {
+          if (remoteChatLeaseId) {
+            await lockedUseManager
+              .releaseLease(remoteChatLeaseId, { reason: "remote_chat_finished" })
+              .catch(() => {});
+          }
+        }
         return sendJson(res, 200, { ok: true, ...result });
       }
     }
@@ -7059,6 +7219,7 @@ export function createAdminServer(options = {}) {
       const target = rawTarget === "foreground" ? "foreground" : "background";
       const tabId = String(urlObj.searchParams.get("tabId") || "").trim();
       if (isLive) {
+        await ensureRemoteBrowserLockedUseLease(`远程浏览器状态探测: ${chatId}`);
         const live = await browserBridge.dispatchCommand(chatId, {
           action: "state",
           params: {},
@@ -7169,6 +7330,7 @@ export function createAdminServer(options = {}) {
         return sendJson(res, 400, { ok: false, error: `不支持的浏览器操作: ${action}` });
       }
 
+      await ensureRemoteBrowserLockedUseLease(`远程浏览器指令: ${action}`);
       const result = await browserBridge.dispatchCommand(chatId, {
         action,
         params,
@@ -7358,6 +7520,89 @@ export function createAdminServer(options = {}) {
         const deleted = await collabChats.deleteChat(chatId, { cleanupWorktree: cleanup });
         return sendJson(res, 200, { ok: true, deleted });
       }
+    }
+
+    if (method === "GET" && pathname === "/api/locked-use/status") {
+      return sendJson(res, 200, {
+        ok: true,
+        status: lockedUseManager.getStatus(),
+      });
+    }
+
+    if (method === "PUT" && pathname === "/api/locked-use/config") {
+      const body = await readJsonBody(req);
+      const validated = validateLockedUseConfigPatch(body, rawConfig.lockedUse || {});
+      if (!validated.ok) {
+        return sendJson(res, 400, { ok: false, error: validated.error });
+      }
+      await saveAndReloadConfig({ ...rawConfig, lockedUse: validated.config });
+      return sendJson(res, 200, {
+        ok: true,
+        config: validated.config,
+        status: lockedUseManager.getStatus(),
+      });
+    }
+
+    if (method === "POST" && pathname === "/api/locked-use/preflight") {
+      const preflight = await lockedUseManager.runPreflight();
+      return sendJson(res, 200, {
+        ok: true,
+        preflight,
+        status: lockedUseManager.getStatus(),
+      });
+    }
+
+    if (method === "POST" && pathname === "/api/locked-use/unlock") {
+      const body = await readJsonBody(req);
+      const luCfg = lockedUseManager.getConfig();
+      if (!luCfg.enabled) {
+        return sendJson(res, 403, {
+          ok: false,
+          code: "LOCKED_USE_DISABLED",
+          error: "Locked Use 未开启，请先在设置中显式启用",
+        });
+      }
+      const outcome = await lockedUseManager.acquireLease({
+        leaseId: typeof body?.leaseId === "string" ? body.leaseId : "",
+        source: typeof body?.source === "string" && body.source.trim() ? body.source.trim() : "manual",
+        reason: typeof body?.reason === "string" ? body.reason : "手动受控解锁",
+        ttlMinutes: body?.ttlMinutes,
+      });
+      if (!outcome.ok) {
+        return sendJson(res, outcome.statusCode || 503, {
+          ok: false,
+          code: outcome.code || "LOCKED_USE_FAILED",
+          error: outcome.error || "受控解锁失败",
+          status: lockedUseManager.getStatus(),
+        });
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        leaseId: outcome.leaseId,
+        reused: Boolean(outcome.reused),
+        activeLeaseCount: outcome.activeLeaseCount,
+        status: outcome.status || lockedUseManager.getStatus(),
+      });
+    }
+
+    if (method === "POST" && pathname === "/api/locked-use/release") {
+      const body = await readJsonBody(req);
+      const outcome = await lockedUseManager.releaseLease(
+        typeof body?.leaseId === "string" ? body.leaseId : "",
+        {
+          relockNow: Boolean(body?.relockNow),
+          reason: typeof body?.reason === "string" ? body.reason : "manual_release",
+        },
+      );
+      return sendJson(res, outcome.ok ? 200 : outcome.statusCode || 500, outcome);
+    }
+
+    if (method === "POST" && pathname === "/api/locked-use/relock") {
+      const body = await readJsonBody(req);
+      const outcome = await lockedUseManager.forceRelock(
+        typeof body?.reason === "string" && body.reason.trim() ? body.reason.trim() : "manual_relock",
+      );
+      return sendJson(res, outcome.ok ? 200 : outcome.statusCode || 503, outcome);
     }
 
     if (method === "GET" && pathname === "/api/remote/info") {
@@ -7758,6 +8003,11 @@ export function createAdminServer(options = {}) {
       } else if (nextCfg.voice !== undefined) {
         nextCfg.voice = normalizeVoiceConfig(nextCfg.voice);
       }
+      if (nextCfg.lockedUse === undefined && rawConfig?.lockedUse !== undefined) {
+        nextCfg.lockedUse = normalizeLockedUseConfig(rawConfig.lockedUse);
+      } else if (nextCfg.lockedUse !== undefined) {
+        nextCfg.lockedUse = normalizeLockedUseConfig(nextCfg.lockedUse);
+      }
       const existingHash = String(rawConfig?.remoteAccess?.passwordHash || "").trim();
       if (nextCfg.remoteAccess && typeof nextCfg.remoteAccess === "object" && !Array.isArray(nextCfg.remoteAccess)) {
         const nextRemote = { ...nextCfg.remoteAccess };
@@ -7946,6 +8196,8 @@ export function createAdminServer(options = {}) {
     { name: "browser-watch-ui.js", attr: "src", re: /src="\/browser-watch-ui\.js(?:\?[^"]*)?"/ },
     { name: "remote-browser-stage.css", attr: "href", re: /href="\/remote-browser-stage\.css(?:\?[^"]*)?"/ },
     { name: "remote-browser-stage.js", attr: "src", re: /src="\/remote-browser-stage\.js(?:\?[^"]*)?"/ },
+    { name: "locked-use-panel.css", attr: "href", re: /href="\/locked-use-panel\.css(?:\?[^"]*)?"/ },
+    { name: "locked-use-panel.js", attr: "src", re: /src="\/locked-use-panel\.js(?:\?[^"]*)?"/ },
     { name: "global-search.css", attr: "href", re: /href="\/global-search\.css(?:\?[^"]*)?"/ },
     { name: "global-search.js", attr: "src", re: /src="\/global-search\.js(?:\?[^"]*)?"/ },
     { name: "chat-ref-picker.css", attr: "href", re: /href="\/chat-ref-picker\.css(?:\?[^"]*)?"/ },
@@ -8416,10 +8668,18 @@ export function createAdminServer(options = {}) {
     authenticateViewerUpgrade: authenticateWsUpgrade,
     validateChat: validateWsChat,
     onStateChange: () => {
+      lockedUseManager.handleNativeConnectionChange();
       emitStatusNow();
+    },
+    onLockedUseStateChange: () => {
+      lockedUseManager.handleNativeStateUpdate();
+    },
+    onViewerChange: (ev) => {
+      syncRemoteBrowserStreamLease(ev).catch(() => {});
     },
     ...(options.browserStreamOptions || {}),
   });
+  lockedUseManager.setWsServer(browserStreamWsServer);
 
   const attachWsServers = (httpServer, reqOpts = {}) => {
     if (!httpServer || typeof httpServer.on !== "function") return () => {};
@@ -8642,6 +8902,8 @@ export function createAdminServer(options = {}) {
     } else {
       automationRunner.stop?.();
     }
+    clearRemoteBrowserCmdIdleTimer();
+    lockedUseManager.dispose();
     terminalWsServer.closeAll?.();
     browserStreamWsServer?.closeAll?.();
     unsubTerminalEvents?.();
@@ -8718,6 +8980,7 @@ export function createAdminServer(options = {}) {
     terminalManager,
     terminalWsServer,
     browserStreamWsServer,
+    lockedUseManager,
     automationStore,
     automationRunner,
     extensionsManager,

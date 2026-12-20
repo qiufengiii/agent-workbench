@@ -4,7 +4,9 @@ import Carbon
 import Cocoa
 import Darwin
 import ImageIO
+import IOKit
 import IOKit.pwr_mgt
+import ObjectiveC
 import Security
 import Speech
 import UserNotifications
@@ -2127,9 +2129,10 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     private var consecutiveZeroNativeSSEPolls: Int = 0
     private var mainWebViewNeedsReload: Bool = false
 
-    // Remote viewport JPEG stream, host control banner & Soft-Lock multi-screen privacy curtain
+    // Remote viewport JPEG stream, host control banner, Soft-Lock curtain & Locked Use Guardian
     private var remoteViewportController: RemoteViewportStreamController?
     private var softLockCurtainController: SoftLockCurtainController?
+    private var lockScreenGuardian: LockScreenGuardian?
     private var remoteControlBannerView: RemoteControlBannerView?
     private var lastActiveForegroundTabIdByChat: [String: String] = [:]
     private var foregroundSlotActiveSeq: UInt64 = 0
@@ -2238,6 +2241,8 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         pollTimer = nil
         stopNativeBrowserSSE()
         stopRemoteViewportStream()
+        lockScreenGuardian?.shutdown()
+        lockScreenGuardian = nil
         softLockCurtainController?.exit(notify: false)
         softLockCurtainController = nil
         teardownScreenAndPowerObservers()
@@ -3070,6 +3075,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             ) { [weak self] _ in
                 guard let self = self else { return }
                 self.isScreenLocked = true
+                self.lockScreenGuardian?.handleScreenLocked()
                 self.logNativeBrowser("screen locked (isDisplayAsleep=\(self.isDisplayAsleep), sseConnected=\(self.isNativeBrowserSSEConnected))")
                 self.ensureBackgroundAutomationWebViewsHealthy()
                 self.notifyRemoteDisplayStateChanged()
@@ -3083,6 +3089,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             ) { [weak self] _ in
                 guard let self = self else { return }
                 self.isScreenLocked = false
+                self.lockScreenGuardian?.handleScreenUnlocked()
                 self.logNativeBrowser("screen unlocked (isDisplayAsleep=\(self.isDisplayAsleep), sseConnected=\(self.isNativeBrowserSSEConnected))")
                 self.nativeBrowserSSEClient?.reconnectIfNeeded(force: false, reason: "screen-unlocked")
                 self.remoteViewportController?.reconnectIfNeeded(force: false, reason: "screen-unlocked")
@@ -3103,6 +3110,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             ) { [weak self] _ in
                 guard let self = self else { return }
                 self.isDisplayAsleep = true
+                self.lockScreenGuardian?.handleDisplayStateChanged()
                 self.logNativeBrowser("display did sleep (isScreenLocked=\(self.isScreenLocked), sseConnected=\(self.isNativeBrowserSSEConnected))")
                 self.ensureBackgroundAutomationWebViewsHealthy()
                 self.notifyRemoteDisplayStateChanged()
@@ -3116,6 +3124,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             ) { [weak self] _ in
                 guard let self = self else { return }
                 self.isDisplayAsleep = false
+                self.lockScreenGuardian?.handleDisplayStateChanged()
                 self.logNativeBrowser("display did wake (isScreenLocked=\(self.isScreenLocked), sseConnected=\(self.isNativeBrowserSSEConnected))")
                 self.nativeBrowserSSEClient?.reconnectIfNeeded(force: false, reason: "display-did-wake")
                 self.remoteViewportController?.reconnectIfNeeded(force: false, reason: "display-did-wake")
@@ -3131,6 +3140,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             ) { [weak self] _ in
                 guard let self = self else { return }
                 self.isDisplayAsleep = true
+                self.lockScreenGuardian?.handleDisplayStateChanged()
                 self.logNativeBrowser("system will sleep (isScreenLocked=\(self.isScreenLocked))")
                 self.notifyRemoteDisplayStateChanged()
             }
@@ -3144,6 +3154,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 guard let self = self else { return }
                 self.isDisplayAsleep = false
                 self.consecutiveZeroNativeSSEPolls = 0
+                self.lockScreenGuardian?.handleDisplayStateChanged()
                 self.logNativeBrowser("system did wake (isScreenLocked=\(self.isScreenLocked))")
                 if let client = self.nativeBrowserSSEClient {
                     client.reconnectIfNeeded(force: true, reason: "system-did-wake")
@@ -12213,6 +12224,14 @@ internal enum SoftLockTriggerPolicy {
         userData == remoteCGEventUserDataMagic
     }
 
+    static func isPhysicalLockedUseEvent(sourcePid: Int64, userData: Int64) -> Bool {
+        sourcePid == 0 && userData != remoteCGEventUserDataMagic
+    }
+
+    static func shouldIgnoreLockedUseEvent(sourcePid: Int64, userData: Int64) -> Bool {
+        !isPhysicalLockedUseEvent(sourcePid: sourcePid, userData: userData)
+    }
+
     static func shouldTriggerOnMouseMove(
         initial: NSPoint,
         current: NSPoint,
@@ -12224,6 +12243,32 @@ internal enum SoftLockTriggerPolicy {
     }
 }
 
+private enum SystemScreenLock {
+    static func isSessionScreenLocked() -> Bool? {
+        guard let sessionDict = CGSessionCopyCurrentDictionary() as? [String: Any],
+              let locked = sessionDict["CGSSessionScreenIsLocked"] as? Bool else {
+            return nil
+        }
+        return locked
+    }
+
+    static func lockImmediately() {
+        typealias SACLockScreenImmediateFn = @convention(c) () -> Int32
+        let frameworkPath = "/System/Library/PrivateFrameworks/login.framework/Versions/Current/login"
+        if let handle = dlopen(frameworkPath, RTLD_LAZY),
+           let sym = dlsym(handle, "SACLockScreenImmediate") {
+            let fn = unsafeBitCast(sym, to: SACLockScreenImmediateFn.self)
+            _ = fn()
+            return
+        }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
+        proc.arguments = ["displaysleepnow"]
+        try? proc.run()
+    }
+}
+
 private struct RemoteDisplayState: Equatable {
     let screenLocked: Bool
     let displayAsleep: Bool
@@ -12231,9 +12276,11 @@ private struct RemoteDisplayState: Equatable {
     let softLockStyle: String
     let accessibilityGranted: Bool
     let windowMinimized: Bool
+    let lockedUseActive: Bool
+    let keychainLocked: Bool?
 
     func toPayload(type: String) -> [String: Any] {
-        [
+        var payload: [String: Any] = [
             "type": type,
             "screenLocked": screenLocked,
             "displayAsleep": displayAsleep,
@@ -12241,7 +12288,12 @@ private struct RemoteDisplayState: Equatable {
             "softLockStyle": softLockStyle,
             "accessibilityGranted": accessibilityGranted,
             "windowMinimized": windowMinimized,
+            "lockedUseActive": lockedUseActive,
         ]
+        if let keychainLocked = keychainLocked {
+            payload["keychainLocked"] = keychainLocked
+        }
+        return payload
     }
 }
 
@@ -12388,6 +12440,7 @@ private final class SoftLockCurtainPanel: NSPanel {
         hasShadow = false
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
+        sharingType = .none
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         acceptsMouseMovedEvents = true
         ignoresMouseEvents = false
@@ -12395,13 +12448,17 @@ private final class SoftLockCurtainPanel: NSPanel {
 }
 
 private final class SoftLockCurtainContentView: NSView {
+    static let softLockHintText = "远程托管遮罩已开启 · 轻触键鼠立即锁定 Mac"
+    static let lockedUseHintText = "Agent Workbench 正在执行受控任务 · 轻触键鼠立即锁定 Mac"
+
     var onMouseMoved: ((NSEvent) -> Void)?
     private var styleName: String = "black"
     private var wallpaperImage: NSImage?
+    private var hintText: String = SoftLockCurtainContentView.softLockHintText
     private var mouseTrackingArea: NSTrackingArea?
     private let clockLabel = NSTextField(labelWithString: "")
     private let dateLabel = NSTextField(labelWithString: "")
-    private let hintLabel = NSTextField(labelWithString: "远程托管遮罩已开启 · 轻触键鼠立即锁定 Mac")
+    private let hintLabel = NSTextField(labelWithString: SoftLockCurtainContentView.softLockHintText)
 
     private static let timeFormatter: DateFormatter = {
         let df = DateFormatter()
@@ -12416,9 +12473,10 @@ private final class SoftLockCurtainContentView: NSView {
         return df
     }()
 
-    init(frame: NSRect, style: String, wallpaperImage: NSImage?) {
+    init(frame: NSRect, style: String, wallpaperImage: NSImage?, hintText: String = SoftLockCurtainContentView.softLockHintText) {
         self.styleName = SoftLockTriggerPolicy.normalizeStyle(style)
         self.wallpaperImage = wallpaperImage
+        self.hintText = hintText
         super.init(frame: frame)
         setupView()
     }
@@ -12451,6 +12509,7 @@ private final class SoftLockCurtainContentView: NSView {
         dateLabel.font = NSFont.systemFont(ofSize: 16, weight: .regular)
         addSubview(dateLabel)
 
+        hintLabel.stringValue = hintText
         hintLabel.alignment = .center
         hintLabel.isBezeled = false
         hintLabel.drawsBackground = false
@@ -12484,9 +12543,11 @@ private final class SoftLockCurtainContentView: NSView {
         onMouseMoved?(event)
     }
 
-    func update(style: String, wallpaperImage: NSImage?) {
+    func update(style: String, wallpaperImage: NSImage?, hintText: String) {
         self.styleName = SoftLockTriggerPolicy.normalizeStyle(style)
         self.wallpaperImage = wallpaperImage
+        self.hintText = hintText
+        hintLabel.stringValue = hintText
         applyAppearanceForStyle()
         needsDisplay = true
     }
@@ -12551,7 +12612,13 @@ private final class SoftLockCurtainContentView: NSView {
 }
 
 private final class SoftLockCurtainController {
+    enum Mode: String {
+        case softLock = "soft_lock"
+        case lockedUse = "locked_use"
+    }
+
     private(set) var isActive: Bool = false
+    private(set) var mode: Mode = .softLock
     private(set) var style: String = "black"
     private(set) var autoLockMinutes: Int = SoftLockTriggerPolicy.defaultAutoLockMinutes
 
@@ -12561,29 +12628,63 @@ private final class SoftLockCurtainController {
     private var panels: [SoftLockCurtainPanel] = []
     private var contentViews: [SoftLockCurtainContentView] = []
     private var localEventMonitor: Any?
+    private var globalEventMonitor: Any?
+    private var eventTap: CFMachPort?
+    private var eventTapRunLoopSource: CFRunLoopSource?
     private var appObservers: [NSObjectProtocol] = []
     private var clockTimer: Timer?
     private var autoLockWorkItem: DispatchWorkItem?
     private var powerActivityToken: NSObjectProtocol?
     private var initialMouseLocation: NSPoint = .zero
+    private var initialTapMouseLocation: CGPoint?
     private var armedAtUptime: TimeInterval = 0
     private var isLockingOut: Bool = false
     private var passThroughRefCount: Int = 0
+    private var isPhysicalInputArmed: Bool = false
+    private var lockedUseRelockDispatched: Bool = false
+    private var lockedUsePhysicalInputHandler: ((String) -> Void)?
 
     init(onStateChanged: @escaping () -> Void, log: @escaping (String) -> Void) {
         self.onStateChanged = onStateChanged
         self.log = log
     }
 
+    deinit {
+        teardownCurtainInfrastructure()
+    }
+
+    private var currentHintText: String {
+        mode == .lockedUse
+            ? SoftLockCurtainContentView.lockedUseHintText
+            : SoftLockCurtainContentView.softLockHintText
+    }
+
+    private var shouldIgnoreMouseEventsForPanels: Bool {
+        mode == .lockedUse || passThroughRefCount > 0
+    }
+
     func enter(style rawStyle: String, autoLockMinutes rawMinutes: Int?) {
         let nextStyle = SoftLockTriggerPolicy.normalizeStyle(rawStyle)
         let nextMinutes = SoftLockTriggerPolicy.clampAutoLockMinutes(rawMinutes)
+        let switchingFromLockedUse = isActive && mode != .softLock
 
+        self.mode = .softLock
         self.style = nextStyle
         self.autoLockMinutes = nextMinutes
+        self.lockedUsePhysicalInputHandler = nil
+        self.lockedUseRelockDispatched = false
+        self.isPhysicalInputArmed = true
 
         if isActive {
+            applyPresentationOptionsForCurrentMode()
             refreshPanelsStyle()
+            applyPanelsMouseIgnoreState()
+            if switchingFromLockedUse {
+                initialMouseLocation = NSEvent.mouseLocation
+                initialTapMouseLocation = nil
+                armedAtUptime = ProcessInfo.processInfo.systemUptime + 0.5
+                installMonitorsAndObservers()
+            }
             scheduleAutoLockTimer()
             onStateChanged()
             log("soft-lock updated (style=\(nextStyle), autoLockMinutes=\(nextMinutes))")
@@ -12593,14 +12694,7 @@ private final class SoftLockCurtainController {
         isLockingOut = false
         isActive = true
 
-        NSApp.activate(ignoringOtherApps: true)
-        NSApp.presentationOptions = [
-            .hideDock,
-            .hideMenuBar,
-            .disableProcessSwitching,
-            .disableForceQuit,
-            .disableHideApplication,
-        ]
+        applyPresentationOptionsForCurrentMode()
 
         if powerActivityToken == nil {
             powerActivityToken = ProcessInfo.processInfo.beginActivity(
@@ -12611,6 +12705,7 @@ private final class SoftLockCurtainController {
 
         buildPanelsForAllScreens()
         initialMouseLocation = NSEvent.mouseLocation
+        initialTapMouseLocation = nil
         armedAtUptime = ProcessInfo.processInfo.systemUptime + 0.5
 
         installMonitorsAndObservers()
@@ -12621,8 +12716,81 @@ private final class SoftLockCurtainController {
         onStateChanged()
     }
 
+    func enterLockedUse(style rawStyle: String, onPhysicalInput: @escaping (String) -> Void) {
+        let nextStyle = SoftLockTriggerPolicy.normalizeStyle(rawStyle)
+        let switchingFromSoftLock = isActive && mode != .lockedUse
+
+        self.mode = .lockedUse
+        self.style = nextStyle
+        self.lockedUsePhysicalInputHandler = onPhysicalInput
+        self.lockedUseRelockDispatched = false
+        self.isPhysicalInputArmed = false
+
+        autoLockWorkItem?.cancel()
+        autoLockWorkItem = nil
+
+        if isActive {
+            applyPresentationOptionsForCurrentMode()
+            refreshPanelsStyle()
+            applyPanelsMouseIgnoreState()
+            if switchingFromSoftLock {
+                initialMouseLocation = NSEvent.mouseLocation
+                initialTapMouseLocation = CGEvent(source: nil)?.location
+                installMonitorsAndObservers()
+            }
+            onStateChanged()
+            log("locked-use curtain updated (style=\(nextStyle), screens=\(panels.count))")
+            return
+        }
+
+        isLockingOut = false
+        isActive = true
+
+        applyPresentationOptionsForCurrentMode()
+
+        if powerActivityToken == nil {
+            powerActivityToken = ProcessInfo.processInfo.beginActivity(
+                options: [.idleDisplaySleepDisabled, .idleSystemSleepDisabled, .userInitiated, .latencyCritical],
+                reason: "AgentWorkbench Locked Use Curtain"
+            )
+        }
+
+        buildPanelsForAllScreens()
+        initialMouseLocation = NSEvent.mouseLocation
+        initialTapMouseLocation = CGEvent(source: nil)?.location
+        armedAtUptime = ProcessInfo.processInfo.systemUptime + 0.5
+
+        installMonitorsAndObservers()
+        startClockTimer()
+
+        log("locked-use curtain entered (style=\(nextStyle), screens=\(panels.count), sharingType=none)")
+        onStateChanged()
+    }
+
+    func armPhysicalInput() {
+        guard isActive, mode == .lockedUse else { return }
+        initialMouseLocation = NSEvent.mouseLocation
+        initialTapMouseLocation = CGEvent(source: nil)?.location
+        armedAtUptime = ProcessInfo.processInfo.systemUptime + 0.35
+        lockedUseRelockDispatched = false
+        isPhysicalInputArmed = true
+        if let tap = eventTap {
+            CGEvent.tapEnable(tap: tap, enable: true)
+        }
+        log("locked-use physical HID monitor armed")
+    }
+
+    func updateStyle(_ rawStyle: String) {
+        let nextStyle = SoftLockTriggerPolicy.normalizeStyle(rawStyle)
+        self.style = nextStyle
+        if isActive {
+            refreshPanelsStyle()
+            onStateChanged()
+        }
+    }
+
     func touchRemoteActivity() {
-        guard isActive else { return }
+        guard isActive, mode == .softLock else { return }
         scheduleAutoLockTimer()
     }
 
@@ -12630,18 +12798,14 @@ private final class SoftLockCurtainController {
         if ignore {
             passThroughRefCount += 1
             if passThroughRefCount == 1 {
-                for panel in panels {
-                    panel.ignoresMouseEvents = true
-                }
+                applyPanelsMouseIgnoreState()
             }
         } else {
             guard passThroughRefCount > 0 else { return }
             passThroughRefCount -= 1
             if passThroughRefCount == 0 {
-                for panel in panels {
-                    panel.ignoresMouseEvents = false
-                }
-                if isActive {
+                applyPanelsMouseIgnoreState()
+                if isActive && mode == .softLock {
                     initialMouseLocation = NSEvent.mouseLocation
                 }
             }
@@ -12650,21 +12814,20 @@ private final class SoftLockCurtainController {
 
     func resetCurtainsIgnoreMouseEvents() {
         passThroughRefCount = 0
-        for panel in panels {
-            panel.ignoresMouseEvents = false
-        }
-        if isActive {
+        applyPanelsMouseIgnoreState()
+        if isActive && mode == .softLock {
             initialMouseLocation = NSEvent.mouseLocation
         }
     }
 
     func exit(notify: Bool = true) {
         let wasActive = isActive
+        let previousMode = mode
         teardownCurtainInfrastructure()
         isActive = false
         isLockingOut = false
         if wasActive {
-            log("soft-lock exited without locking Mac")
+            log("\(previousMode == .lockedUse ? "locked-use curtain" : "soft-lock") exited without locking Mac")
             if notify {
                 onStateChanged()
             }
@@ -12673,16 +12836,45 @@ private final class SoftLockCurtainController {
 
     func triggerImmediateSystemLock(reason: String) {
         guard !isLockingOut else { return }
-        isLockingOut = true
+        if mode == .lockedUse, let handler = lockedUsePhysicalInputHandler {
+            dispatchLockedUsePhysicalRelock(reason: reason, handler: handler)
+            return
+        }
 
+        isLockingOut = true
         let wasActive = isActive
         teardownCurtainInfrastructure()
         isActive = false
 
         log("soft-lock triggering immediate Mac system lock (reason=\(reason), wasActive=\(wasActive))")
         onStateChanged()
-        performImmediateSystemLock()
+        SystemScreenLock.lockImmediately()
         isLockingOut = false
+    }
+
+    private func applyPresentationOptionsForCurrentMode() {
+        if mode == .lockedUse {
+            NSApp.presentationOptions = [
+                .hideDock,
+                .hideMenuBar,
+            ]
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+            NSApp.presentationOptions = [
+                .hideDock,
+                .hideMenuBar,
+                .disableProcessSwitching,
+                .disableForceQuit,
+                .disableHideApplication,
+            ]
+        }
+    }
+
+    private func applyPanelsMouseIgnoreState() {
+        let ignore = shouldIgnoreMouseEventsForPanels
+        for panel in panels {
+            panel.ignoresMouseEvents = ignore
+        }
     }
 
     private func loadWallpaperImage(for screen: NSScreen) -> NSImage? {
@@ -12693,20 +12885,23 @@ private final class SoftLockCurtainController {
 
     private func buildPanelsForAllScreens() {
         teardownPanelsOnly()
+        let ignoreMouse = shouldIgnoreMouseEventsForPanels
+        let hint = currentHintText
         for screen in NSScreen.screens {
             let panel = SoftLockCurtainPanel(screenFrame: screen.frame)
             let wallpaper = loadWallpaperImage(for: screen)
             let view = SoftLockCurtainContentView(
                 frame: NSRect(origin: .zero, size: screen.frame.size),
                 style: style,
-                wallpaperImage: wallpaper
+                wallpaperImage: wallpaper,
+                hintText: hint
             )
             view.autoresizingMask = [.width, .height]
             view.onMouseMoved = { [weak self] event in
                 _ = self?.handleMouseMovedEvent(event)
             }
             panel.contentView = view
-            panel.ignoresMouseEvents = (passThroughRefCount > 0)
+            panel.ignoresMouseEvents = ignoreMouse
             panel.setFrame(screen.frame, display: true)
             panel.orderFrontRegardless()
             panels.append(panel)
@@ -12720,9 +12915,10 @@ private final class SoftLockCurtainController {
             buildPanelsForAllScreens()
             return
         }
+        let hint = currentHintText
         for (idx, screen) in screens.enumerated() {
             let wallpaper = loadWallpaperImage(for: screen)
-            contentViews[idx].update(style: style, wallpaperImage: wallpaper)
+            contentViews[idx].update(style: style, wallpaperImage: wallpaper, hintText: hint)
             panels[idx].setFrame(screen.frame, display: true)
             panels[idx].orderFrontRegardless()
         }
@@ -12737,8 +12933,131 @@ private final class SoftLockCurtainController {
         contentViews.removeAll()
     }
 
+    private func dispatchLockedUsePhysicalRelock(reason: String, handler: @escaping (String) -> Void) {
+        guard !lockedUseRelockDispatched else { return }
+        lockedUseRelockDispatched = true
+        if let tap = eventTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.isActive, self.mode == .lockedUse else { return }
+            handler(reason)
+        }
+    }
+
+    private func handleLockedUseCGEvent(type: CGEventType, event: CGEvent) {
+        guard isActive, mode == .lockedUse, isPhysicalInputArmed, !isLockingOut, !lockedUseRelockDispatched else {
+            return
+        }
+        let pid = event.getIntegerValueField(.eventSourceUnixProcessID)
+        let userData = event.getIntegerValueField(.eventSourceUserData)
+        if SoftLockTriggerPolicy.shouldIgnoreLockedUseEvent(sourcePid: pid, userData: userData) {
+            switch type {
+            case .mouseMoved, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel:
+                initialTapMouseLocation = event.location
+                if Thread.isMainThread {
+                    initialMouseLocation = NSEvent.mouseLocation
+                }
+            default:
+                break
+            }
+            return
+        }
+
+        guard ProcessInfo.processInfo.systemUptime >= armedAtUptime else {
+            if type == .mouseMoved {
+                initialTapMouseLocation = event.location
+            }
+            return
+        }
+
+        if type == .mouseMoved {
+            guard let initial = initialTapMouseLocation else {
+                initialTapMouseLocation = event.location
+                return
+            }
+            let current = event.location
+            if SoftLockTriggerPolicy.shouldTriggerOnMouseMove(initial: initial, current: current) {
+                if let handler = lockedUsePhysicalInputHandler {
+                    dispatchLockedUsePhysicalRelock(reason: "physical_mouse_moved", handler: handler)
+                }
+            }
+            return
+        }
+
+        if let handler = lockedUsePhysicalInputHandler {
+            dispatchLockedUsePhysicalRelock(reason: "physical_input_\(type.rawValue)", handler: handler)
+        }
+    }
+
+    private func handleNSEventMonitor(_ event: NSEvent) -> Bool {
+        guard isActive else { return false }
+
+        if mode == .lockedUse {
+            guard isPhysicalInputArmed, !isLockingOut, !lockedUseRelockDispatched else { return false }
+            if let cgEvent = event.cgEvent {
+                let pid = cgEvent.getIntegerValueField(.eventSourceUnixProcessID)
+                let userData = cgEvent.getIntegerValueField(.eventSourceUserData)
+                if SoftLockTriggerPolicy.shouldIgnoreLockedUseEvent(sourcePid: pid, userData: userData) {
+                    switch event.type {
+                    case .mouseMoved, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel:
+                        initialMouseLocation = NSEvent.mouseLocation
+                    default:
+                        break
+                    }
+                    return false
+                }
+            }
+            guard ProcessInfo.processInfo.systemUptime >= armedAtUptime else {
+                if event.type == .mouseMoved {
+                    initialMouseLocation = NSEvent.mouseLocation
+                }
+                return false
+            }
+            if event.type == .mouseMoved {
+                if SoftLockTriggerPolicy.shouldTriggerOnMouseMove(
+                    initial: initialMouseLocation,
+                    current: NSEvent.mouseLocation
+                ) {
+                    if let handler = lockedUsePhysicalInputHandler {
+                        dispatchLockedUsePhysicalRelock(reason: "physical_mouse_moved", handler: handler)
+                    }
+                    return true
+                }
+                return false
+            }
+            if let handler = lockedUsePhysicalInputHandler {
+                dispatchLockedUsePhysicalRelock(reason: "physical_input_\(event.type.rawValue)", handler: handler)
+            }
+            return true
+        }
+
+        if let cgEvent = event.cgEvent {
+            let userData = cgEvent.getIntegerValueField(.eventSourceUserData)
+            if SoftLockTriggerPolicy.shouldIgnoreSyntheticEvent(userData: userData) {
+                switch event.type {
+                case .mouseMoved, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel:
+                    initialMouseLocation = NSEvent.mouseLocation
+                default:
+                    break
+                }
+                return false
+            }
+        }
+
+        if event.type == .mouseMoved {
+            return handleMouseMovedEvent(event)
+        }
+
+        triggerImmediateSystemLock(reason: "physical_input_\(event.type.rawValue)")
+        return true
+    }
+
     private func handleMouseMovedEvent(_ event: NSEvent) -> Bool {
         guard isActive else { return false }
+        if mode == .lockedUse {
+            return handleNSEventMonitor(event)
+        }
         if let cgEvent = event.cgEvent {
             let userData = cgEvent.getIntegerValueField(.eventSourceUserData)
             if SoftLockTriggerPolicy.shouldIgnoreSyntheticEvent(userData: userData) {
@@ -12760,6 +13079,58 @@ private final class SoftLockCurtainController {
         return false
     }
 
+    private func installLockedUseCGEventTap() -> Bool {
+        let eventTypes: [CGEventType] = [
+            .keyDown,
+            .leftMouseDown,
+            .rightMouseDown,
+            .otherMouseDown,
+            .scrollWheel,
+            .mouseMoved,
+        ]
+        var mask: CGEventMask = 0
+        for t in eventTypes {
+            mask |= (CGEventMask(1) << t.rawValue)
+        }
+
+        let callback: CGEventTapCallBack = { _, type, event, refcon in
+            guard let refcon = refcon else {
+                return Unmanaged.passUnretained(event)
+            }
+            let controller = Unmanaged<SoftLockCurtainController>.fromOpaque(refcon).takeUnretainedValue()
+            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                if controller.isActive && controller.mode == .lockedUse && !controller.lockedUseRelockDispatched,
+                   let tap = controller.eventTap {
+                    CGEvent.tapEnable(tap: tap, enable: true)
+                }
+                return Unmanaged.passUnretained(event)
+            }
+            controller.handleLockedUseCGEvent(type: type, event: event)
+            return Unmanaged.passUnretained(event)
+        }
+
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .listenOnly,
+            eventsOfInterest: mask,
+            callback: callback,
+            userInfo: refcon
+        ) else {
+            return false
+        }
+        guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else {
+            CFMachPortInvalidate(tap)
+            return false
+        }
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        self.eventTap = tap
+        self.eventTapRunLoopSource = source
+        return true
+    }
+
     private func installMonitorsAndObservers() {
         removeMonitorsAndObservers()
 
@@ -12771,42 +13142,43 @@ private final class SoftLockCurtainController {
             .scrollWheel,
             .mouseMoved,
         ]
-        localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
-            guard let self = self, self.isActive else { return event }
 
-            if let cgEvent = event.cgEvent {
-                let userData = cgEvent.getIntegerValueField(.eventSourceUserData)
-                if SoftLockTriggerPolicy.shouldIgnoreSyntheticEvent(userData: userData) {
-                    switch event.type {
-                    case .mouseMoved, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel:
-                        self.initialMouseLocation = NSEvent.mouseLocation
-                    default:
-                        break
-                    }
-                    return event
+        if mode == .lockedUse {
+            let tapInstalled = installLockedUseCGEventTap()
+            if tapInstalled {
+                log("locked-use physical HID monitoring via CGEventTap (listenOnly)")
+            } else {
+                globalEventMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in
+                    _ = self?.handleNSEventMonitor(event)
                 }
+                log("locked-use CGEventTap unavailable; degraded to NSEvent global+local monitors")
             }
-
-            if event.type == .mouseMoved {
-                return self.handleMouseMovedEvent(event) ? nil : event
+            localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+                guard let self = self else { return event }
+                _ = self.handleNSEventMonitor(event)
+                return event
             }
-
-            self.triggerImmediateSystemLock(reason: "physical_input_\(event.type.rawValue)")
-            return nil
+        } else {
+            localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+                guard let self = self, self.isActive else { return event }
+                return self.handleNSEventMonitor(event) ? nil : event
+            }
         }
 
         let nc = NotificationCenter.default
-        appObservers.append(
-            nc.addObserver(
-                forName: NSApplication.didResignActiveNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                guard let self = self, self.isActive else { return }
-                guard ProcessInfo.processInfo.systemUptime >= self.armedAtUptime else { return }
-                self.triggerImmediateSystemLock(reason: "app_resigned_active")
-            }
-        )
+        if mode == .softLock {
+            appObservers.append(
+                nc.addObserver(
+                    forName: NSApplication.didResignActiveNotification,
+                    object: nil,
+                    queue: .main
+                ) { [weak self] _ in
+                    guard let self = self, self.isActive, self.mode == .softLock else { return }
+                    guard ProcessInfo.processInfo.systemUptime >= self.armedAtUptime else { return }
+                    self.triggerImmediateSystemLock(reason: "app_resigned_active")
+                }
+            )
+        }
         appObservers.append(
             nc.addObserver(
                 forName: NSApplication.didChangeScreenParametersNotification,
@@ -12814,6 +13186,12 @@ private final class SoftLockCurtainController {
                 queue: .main
             ) { [weak self] _ in
                 guard let self = self, self.isActive else { return }
+                if self.mode == .lockedUse {
+                    if !NSScreen.screens.isEmpty {
+                        self.buildPanelsForAllScreens()
+                    }
+                    return
+                }
                 guard ProcessInfo.processInfo.systemUptime >= self.armedAtUptime else { return }
                 self.triggerImmediateSystemLock(reason: "screen_parameters_changed")
             }
@@ -12830,6 +13208,20 @@ private final class SoftLockCurtainController {
     }
 
     private func removeMonitorsAndObservers() {
+        if let tap = eventTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            if let source = eventTapRunLoopSource {
+                CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            }
+            CFMachPortInvalidate(tap)
+        }
+        eventTapRunLoopSource = nil
+        eventTap = nil
+
+        if let globalMonitor = globalEventMonitor {
+            NSEvent.removeMonitor(globalMonitor)
+            globalEventMonitor = nil
+        }
         if let monitor = localEventMonitor {
             NSEvent.removeMonitor(monitor)
             localEventMonitor = nil
@@ -12854,10 +13246,10 @@ private final class SoftLockCurtainController {
     private func scheduleAutoLockTimer() {
         autoLockWorkItem?.cancel()
         autoLockWorkItem = nil
-        guard isActive else { return }
+        guard isActive, mode == .softLock else { return }
         let seconds = TimeInterval(autoLockMinutes) * 60.0
         let item = DispatchWorkItem { [weak self] in
-            guard let self = self, self.isActive else { return }
+            guard let self = self, self.isActive, self.mode == .softLock else { return }
             self.triggerImmediateSystemLock(reason: "inactivity_timeout_\(self.autoLockMinutes)m")
         }
         autoLockWorkItem = item
@@ -12871,6 +13263,10 @@ private final class SoftLockCurtainController {
         autoLockWorkItem = nil
         removeMonitorsAndObservers()
         passThroughRefCount = 0
+        isPhysicalInputArmed = false
+        lockedUseRelockDispatched = false
+        lockedUsePhysicalInputHandler = nil
+        mode = .softLock
         teardownPanelsOnly()
         NSApp.presentationOptions = []
         if let token = powerActivityToken {
@@ -12878,21 +13274,1433 @@ private final class SoftLockCurtainController {
             powerActivityToken = nil
         }
     }
+}
 
-    private func performImmediateSystemLock() {
-        typealias SACLockScreenImmediateFn = @convention(c) () -> Int32
-        let frameworkPath = "/System/Library/PrivateFrameworks/login.framework/Versions/Current/login"
-        if let handle = dlopen(frameworkPath, RTLD_LAZY),
-           let sym = dlsym(handle, "SACLockScreenImmediate") {
-            let fn = unsafeBitCast(sym, to: SACLockScreenImmediateFn.self)
-            _ = fn()
+// MARK: - Locked Use Ticket Broker & LockScreenGuardian
+
+private final class LockedUseTicketBroker {
+    struct UnlockTicket {
+        let ticketId: String
+        let sessionUid: uid_t
+        let createdAtMs: Int64
+        let expiresAtMs: Int64
+        var consumed: Bool = false
+        var consumedAtMs: Int64?
+        var consumedNonce: String?
+    }
+
+    static let policyPlistPath = "/Library/Application Support/AgentWorkbench/locked-use/policy.plist"
+    static let applePeerRequirementString = "anchor apple and (identifier \"com.apple.SecurityAgent\" or identifier \"com.apple.authorizationhost\" or identifier \"com.apple.authd\")"
+    static let maxRequestBytes = 4096
+    static let ioDeadlineSeconds: TimeInterval = 1.0
+
+    private let isDevMode: Bool
+    private let log: (String) -> Void
+    private let acceptQueue = DispatchQueue(label: "local.agent.workbench.lockedUseBrokerAccept", qos: .userInitiated)
+    private let clientQueue = DispatchQueue(label: "local.agent.workbench.lockedUseBrokerClient", qos: .userInitiated, attributes: .concurrent)
+
+    private let stateLock = NSLock()
+    private var enabled: Bool = false
+    private var activeTicket: UnlockTicket?
+    private var listenFd: Int32 = -1
+    private var acceptSource: DispatchSourceRead?
+    private var boundSocketPath: String = ""
+    private var cachedRequirement: SecRequirement?
+    private var isStarted: Bool = false
+
+    init(isDevMode: Bool, log: @escaping (String) -> Void) {
+        self.isDevMode = isDevMode
+        self.log = log
+        var req: SecRequirement?
+        if SecRequirementCreateWithString(Self.applePeerRequirementString as CFString, [], &req) == errSecSuccess {
+            self.cachedRequirement = req
+        }
+    }
+
+    deinit {
+        stop()
+    }
+
+    var brokerReady: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return listenFd >= 0 && acceptSource != nil
+    }
+
+    var socketPath: String {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if !boundSocketPath.isEmpty {
+            return boundSocketPath
+        }
+        return fallbackSocketPath()
+    }
+
+    func setEnabled(_ value: Bool) {
+        stateLock.lock()
+        enabled = value
+        if !value {
+            activeTicket = nil
+        }
+        stateLock.unlock()
+    }
+
+    func start() {
+        stateLock.lock()
+        if isStarted {
+            stateLock.unlock()
+            return
+        }
+        isStarted = true
+        stateLock.unlock()
+
+        let resolved = resolveSocketPath()
+        let path = resolved.path
+        let isPolicyPath = resolved.isPolicyPath
+
+        guard prepareDirectory(for: path, isPolicyPath: isPolicyPath) else {
+            stateLock.lock()
+            boundSocketPath = path
+            isStarted = false
+            stateLock.unlock()
+            log("locked-use broker failed to prepare socket directory for \(path)")
             return
         }
 
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
-        proc.arguments = ["displaysleepnow"]
-        try? proc.run()
+        // Remove stale Unix domain socket only if it is actually a socket.
+        var st = stat()
+        if lstat(path, &st) == 0 {
+            if (st.st_mode & S_IFMT) == S_IFSOCK {
+                unlink(path)
+            } else {
+                stateLock.lock()
+                boundSocketPath = path
+                isStarted = false
+                stateLock.unlock()
+                log("locked-use broker refused to replace non-socket path \(path)")
+                return
+            }
+        }
+
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            stateLock.lock()
+            boundSocketPath = path
+            isStarted = false
+            stateLock.unlock()
+            log("locked-use broker socket() failed errno=\(errno)")
+            return
+        }
+        setCloExec(fd)
+        setNonBlocking(fd)
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let pathBytes = Array(path.utf8)
+        let maxSunPath = MemoryLayout.size(ofValue: addr.sun_path)
+        guard pathBytes.count < maxSunPath else {
+            Darwin.close(fd)
+            stateLock.lock()
+            boundSocketPath = path
+            isStarted = false
+            stateLock.unlock()
+            log("locked-use broker socket path exceeds sun_path limit (\(pathBytes.count))")
+            return
+        }
+        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: maxSunPath) { cBuf in
+                for i in 0..<pathBytes.count {
+                    cBuf[i] = CChar(bitPattern: pathBytes[i])
+                }
+                cBuf[pathBytes.count] = 0
+            }
+        }
+        addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+
+        let bindRc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard bindRc == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            stateLock.lock()
+            boundSocketPath = path
+            isStarted = false
+            stateLock.unlock()
+            log("locked-use broker bind(\(path)) failed errno=\(err)")
+            return
+        }
+
+        // Keep socket mode 0600 (install.sh creates run/ as 0700 owned by console user and uses
+        // :unlock,privileged running as root; fallback dir is also 0700 owned by current user).
+        // Peer identity is additionally verified via LOCAL_PEERTOKEN + Apple code signature requirement.
+        chmod(path, 0o600)
+
+        guard Darwin.listen(fd, 8) == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            unlink(path)
+            stateLock.lock()
+            boundSocketPath = path
+            isStarted = false
+            stateLock.unlock()
+            log("locked-use broker listen() failed errno=\(err)")
+            return
+        }
+
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: acceptQueue)
+        source.setEventHandler { [weak self] in
+            self?.drainAccepts()
+        }
+        source.setCancelHandler {
+            Darwin.close(fd)
+        }
+
+        stateLock.lock()
+        self.listenFd = fd
+        self.acceptSource = source
+        self.boundSocketPath = path
+        stateLock.unlock()
+
+        source.resume()
+        log("locked-use broker listening at \(path) (policy=\(isPolicyPath))")
+    }
+
+    func stop() {
+        stateLock.lock()
+        let source = acceptSource
+        let path = boundSocketPath
+        let fd = listenFd
+        acceptSource = nil
+        listenFd = -1
+        boundSocketPath = ""
+        activeTicket = nil
+        isStarted = false
+        stateLock.unlock()
+
+        if let source = source {
+            source.cancel()
+        } else if fd >= 0 {
+            Darwin.close(fd)
+        }
+        if !path.isEmpty {
+            var st = stat()
+            if lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFSOCK {
+                unlink(path)
+            }
+        }
+    }
+
+    @discardableResult
+    func issueTicket(ttlSeconds: Int, sessionUid: uid_t = getuid()) -> UnlockTicket {
+        let clampedTtl = min(max(ttlSeconds, 1), 15)
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+        let ticket = UnlockTicket(
+            ticketId: generateTicketId(),
+            sessionUid: sessionUid,
+            createdAtMs: nowMs,
+            expiresAtMs: nowMs + Int64(clampedTtl) * 1000
+        )
+        stateLock.lock()
+        activeTicket = ticket
+        stateLock.unlock()
+        log("locked-use broker issued single-use ticket (id=\(ticket.ticketId.prefix(8))..., ttl=\(clampedTtl)s)")
+        return ticket
+    }
+
+    func revokeAllTickets(reason: String) {
+        stateLock.lock()
+        let hadTicket = (activeTicket != nil)
+        activeTicket = nil
+        stateLock.unlock()
+        if hadTicket {
+            log("locked-use broker revoked tickets (reason=\(reason))")
+        }
+    }
+
+    private func fallbackSocketPath() -> String {
+        let mode = isDevMode ? "dev" : "release"
+        return "/tmp/agent-workbench-locked-use-\(mode)-\(getuid())/broker.sock"
+    }
+
+    private func resolveSocketPath() -> (path: String, isPolicyPath: Bool) {
+        if !isDevMode,
+           let data = FileManager.default.contents(atPath: Self.policyPlistPath),
+           let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+           let rawPath = plist["socketPath"] as? String {
+            let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("/"),
+               !trimmed.contains("/../"),
+               !trimmed.hasSuffix("/.."),
+               trimmed.utf8.count < MemoryLayout.size(ofValue: sockaddr_un().sun_path) {
+                let parentDir = (trimmed as NSString).deletingLastPathComponent
+                var st = stat()
+                if lstat(parentDir, &st) == 0,
+                   (st.st_mode & S_IFMT) == S_IFDIR,
+                   access(parentDir, W_OK | X_OK) == 0 {
+                    return (trimmed, true)
+                }
+            }
+        }
+        return (fallbackSocketPath(), false)
+    }
+
+    private func prepareDirectory(for socketPath: String, isPolicyPath: Bool) -> Bool {
+        let parentDir = (socketPath as NSString).deletingLastPathComponent
+        var st = stat()
+        if isPolicyPath {
+            return lstat(parentDir, &st) == 0
+                && (st.st_mode & S_IFMT) == S_IFDIR
+                && access(parentDir, W_OK | X_OK) == 0
+        }
+
+        if lstat(parentDir, &st) != 0 {
+            if mkdir(parentDir, 0o700) != 0 && errno != EEXIST {
+                return false
+            }
+            guard lstat(parentDir, &st) == 0 else { return false }
+        }
+        guard (st.st_mode & S_IFMT) == S_IFDIR, st.st_uid == getuid() else {
+            return false
+        }
+        chmod(parentDir, 0o700)
+        return true
+    }
+
+    private func drainAccepts() {
+        while true {
+            stateLock.lock()
+            let fd = listenFd
+            stateLock.unlock()
+            guard fd >= 0 else { return }
+
+            var peerAddr = sockaddr_un()
+            var peerLen = socklen_t(MemoryLayout<sockaddr_un>.size)
+            let clientFd = withUnsafeMutablePointer(to: &peerAddr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                    Darwin.accept(fd, sockPtr, &peerLen)
+                }
+            }
+            if clientFd < 0 {
+                if errno == EAGAIN || errno == EWOULDBLOCK {
+                    return
+                }
+                if errno == EINTR {
+                    continue
+                }
+                log("locked-use broker accept() error errno=\(errno)")
+                return
+            }
+
+            setCloExec(clientFd)
+            setNonBlocking(clientFd)
+            var noSigPipe: Int32 = 1
+            setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+            clientQueue.async { [weak self] in
+                self?.handleClient(clientFd)
+            }
+        }
+    }
+
+    private func handleClient(_ clientFd: Int32) {
+        defer { Darwin.close(clientFd) }
+
+        guard verifyPeerSignature(clientFd) else {
+            writeResponse(clientFd, allow: false, ticketId: "", nonce: "", expiresAtMs: 0, reason: "peer_verification_failed")
+            return
+        }
+
+        let deadline = ProcessInfo.processInfo.systemUptime + Self.ioDeadlineSeconds
+        guard let lineData = readLineWithDeadline(clientFd, maxBytes: Self.maxRequestBytes, deadline: deadline) else {
+            return
+        }
+
+        guard let obj = try? JSONSerialization.jsonObject(with: lineData, options: []) as? [String: Any] else {
+            writeResponse(clientFd, allow: false, ticketId: "", nonce: "", expiresAtMs: 0, reason: "invalid_json")
+            return
+        }
+
+        let version = (obj["v"] as? Int) ?? (obj["v"] as? NSNumber)?.intValue ?? -1
+        let action = ((obj["action"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let nonce = (obj["nonce"] as? String) ?? ""
+        let mechanism = ((obj["mechanism"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        let rawUid: Int64?
+        if let i = obj["sessionUid"] as? Int {
+            rawUid = Int64(i)
+        } else if let n = obj["sessionUid"] as? NSNumber {
+            rawUid = n.int64Value
+        } else {
+            rawUid = nil
+        }
+
+        guard version == 1 else {
+            writeResponse(clientFd, allow: false, ticketId: "", nonce: nonce, expiresAtMs: 0, reason: "unsupported_version", deadline: deadline)
+            return
+        }
+        guard action == "consume_unlock_ticket" else {
+            writeResponse(clientFd, allow: false, ticketId: "", nonce: nonce, expiresAtMs: 0, reason: "unsupported_action", deadline: deadline)
+            return
+        }
+        guard let uidVal = rawUid, uidVal >= 0, uidVal <= Int64(UInt32.max) else {
+            writeResponse(clientFd, allow: false, ticketId: "", nonce: nonce, expiresAtMs: 0, reason: "invalid_session_uid", deadline: deadline)
+            return
+        }
+
+        let decision = consumeTicket(nonce: nonce, mechanism: mechanism, sessionUid: uid_t(uidVal))
+        writeResponse(
+            clientFd,
+            allow: decision.allow,
+            ticketId: decision.ticketId,
+            nonce: nonce,
+            expiresAtMs: decision.expiresAtMs,
+            reason: decision.reason,
+            deadline: deadline
+        )
+    }
+
+    private func verifyPeerSignature(_ clientFd: Int32) -> Bool {
+        var auditToken = audit_token_t()
+        var tokenLen = socklen_t(MemoryLayout<audit_token_t>.size)
+        let rc = getsockopt(clientFd, SOL_LOCAL, LOCAL_PEERTOKEN, &auditToken, &tokenLen)
+        guard rc == 0, tokenLen == socklen_t(MemoryLayout<audit_token_t>.size) else {
+            log("locked-use broker rejected peer: LOCAL_PEERTOKEN failed (rc=\(rc), errno=\(errno))")
+            return false
+        }
+
+        guard let requirement = cachedRequirement else {
+            log("locked-use broker rejected peer: missing SecRequirement")
+            return false
+        }
+
+        let tokenData = withUnsafeBytes(of: &auditToken) { Data($0) }
+        var guestCode: SecCode?
+        let attrs: [CFString: Any] = [kSecGuestAttributeAudit: tokenData as CFData]
+        let copyStatus = SecCodeCopyGuestWithAttributes(nil, attrs as CFDictionary, [], &guestCode)
+        guard copyStatus == errSecSuccess, let code = guestCode else {
+            log("locked-use broker rejected peer: SecCodeCopyGuestWithAttributes status=\(copyStatus)")
+            return false
+        }
+
+        var cfError: Unmanaged<CFError>?
+        let validStatus = SecCodeCheckValidityWithErrors(code, [], requirement, &cfError)
+        if validStatus != errSecSuccess {
+            let desc = cfError?.takeRetainedValue().localizedDescription ?? "invalid signature"
+            log("locked-use broker rejected peer: code validity failed status=\(validStatus) (\(desc))")
+            return false
+        }
+        return true
+    }
+
+    private func consumeTicket(
+        nonce: String,
+        mechanism: String,
+        sessionUid: uid_t
+    ) -> (allow: Bool, ticketId: String, expiresAtMs: Int64, reason: String) {
+        guard isValidNonce(nonce) else {
+            return (false, "", 0, "invalid_nonce")
+        }
+        guard mechanism == "unlock" else {
+            return (false, "", 0, "invalid_mechanism")
+        }
+        let localUid = getuid()
+        guard sessionUid == localUid else {
+            return (false, "", 0, "session_uid_mismatch")
+        }
+
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+        stateLock.lock()
+        defer { stateLock.unlock() }
+
+        guard enabled else {
+            return (false, "", 0, "locked_use_disabled")
+        }
+        guard var ticket = activeTicket else {
+            return (false, "", 0, "no_ticket")
+        }
+        if ticket.consumed {
+            return (false, "", 0, "ticket_already_consumed")
+        }
+        if nowMs > ticket.expiresAtMs {
+            activeTicket = nil
+            return (false, "", 0, "ticket_expired")
+        }
+        if ticket.sessionUid != sessionUid {
+            return (false, "", 0, "session_uid_mismatch")
+        }
+
+        ticket.consumed = true
+        ticket.consumedAtMs = nowMs
+        ticket.consumedNonce = nonce
+        activeTicket = ticket
+
+        log("locked-use broker consumed ticket (id=\(ticket.ticketId.prefix(8))...)")
+        return (true, ticket.ticketId, ticket.expiresAtMs, "ok")
+    }
+
+    private func writeResponse(
+        _ clientFd: Int32,
+        allow: Bool,
+        ticketId: String,
+        nonce: String,
+        expiresAtMs: Int64,
+        reason: String,
+        deadline: TimeInterval = ProcessInfo.processInfo.systemUptime + LockedUseTicketBroker.ioDeadlineSeconds
+    ) {
+        let payload: [String: Any] = [
+            "v": 1,
+            "allow": allow,
+            "ticketId": ticketId,
+            "nonce": nonce,
+            "expiresAtMs": expiresAtMs,
+            "reason": reason,
+        ]
+        guard JSONSerialization.isValidJSONObject(payload),
+              var data = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
+            return
+        }
+        data.append(0x0A)
+        writeAllWithDeadline(clientFd, data: data, deadline: deadline)
+    }
+
+    private func readLineWithDeadline(_ fd: Int32, maxBytes: Int, deadline: TimeInterval) -> Data? {
+        var buffer = Data()
+        buffer.reserveCapacity(256)
+        var chunk = [UInt8](repeating: 0, count: 512)
+
+        while buffer.count < maxBytes {
+            let remainingMs = Int32(max(0, (deadline - ProcessInfo.processInfo.systemUptime) * 1000.0))
+            if remainingMs <= 0 { return nil }
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let prc = Darwin.poll(&pfd, 1, remainingMs)
+            if prc <= 0 {
+                if prc < 0 && errno == EINTR { continue }
+                return nil
+            }
+            let n = Darwin.read(fd, &chunk, min(chunk.count, maxBytes - buffer.count))
+            if n > 0 {
+                if let nlIdx = chunk[0..<n].firstIndex(of: 0x0A) {
+                    buffer.append(contentsOf: chunk[0..<nlIdx])
+                    return buffer
+                }
+                buffer.append(contentsOf: chunk[0..<n])
+            } else if n == 0 {
+                return nil
+            } else if errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR {
+                continue
+            } else {
+                return nil
+            }
+        }
+        return nil
+    }
+
+    private func writeAllWithDeadline(_ fd: Int32, data: Data, deadline: TimeInterval) {
+        data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
+            var sent = 0
+            let total = rawBuf.count
+            while sent < total {
+                let remainingMs = Int32(max(0, (deadline - ProcessInfo.processInfo.systemUptime) * 1000.0))
+                if remainingMs <= 0 { return }
+                var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                let prc = Darwin.poll(&pfd, 1, remainingMs)
+                if prc <= 0 {
+                    if prc < 0 && errno == EINTR { continue }
+                    return
+                }
+                let n = Darwin.write(fd, base.advanced(by: sent), total - sent)
+                if n > 0 {
+                    sent += n
+                } else if errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR {
+                    continue
+                } else {
+                    return
+                }
+            }
+        }
+    }
+
+    private func isValidNonce(_ nonce: String) -> Bool {
+        guard nonce.utf8.count == 32 else { return false }
+        return nonce.utf8.allSatisfy { b in
+            (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x46) || (b >= 0x61 && b <= 0x66)
+        }
+    }
+
+    private func generateTicketId() -> String {
+        var bytes = [UInt8](repeating: 0, count: 16)
+        let rc = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        if rc == errSecSuccess {
+            return bytes.map { String(format: "%02x", $0) }.joined()
+        }
+        return UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+    }
+
+    private func setNonBlocking(_ fd: Int32) {
+        let flags = fcntl(fd, F_GETFL, 0)
+        if flags >= 0 {
+            _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        }
+    }
+
+    private func setCloExec(_ fd: Int32) {
+        let flags = fcntl(fd, F_GETFD, 0)
+        if flags >= 0 {
+            _ = fcntl(fd, F_SETFD, flags | FD_CLOEXEC)
+        }
+    }
+}
+
+private final class LockScreenGuardian {
+    enum State: String {
+        case idle = "idle"
+        case unlocking = "unlocking"
+        case active = "active"
+        case relocking = "relocking"
+        case error = "error"
+    }
+
+    struct Config {
+        var enabled: Bool = false
+        var maxSessionMinutes: Int = 30
+        var idleRelockMinutes: Int = 5
+        var curtainStyle: String = "black"
+        var ticketTtlSeconds: Int = 10
+        var virtualDisplayFallback: Bool = false
+    }
+
+    private static let unlockWaitTimeoutSeconds: TimeInterval = 5.0
+    private static let unlockPollIntervalSeconds: TimeInterval = 0.1
+    private static let defaultTicketTtlSeconds: Int = 10
+    private static let maxTicketTtlSeconds: Int = 15
+
+    private let isDevMode: Bool
+    private let curtainController: SoftLockCurtainController
+    private let broker: LockedUseTicketBroker
+    private let readDisplayAsleep: () -> Bool
+    private let readCachedScreenLocked: () -> Bool
+    private let emitLockedUseMessage: ([String: Any]) -> Void
+    private let onDisplayStateChanged: () -> Void
+    private let log: (String) -> Void
+
+    private let authQueue = DispatchQueue(label: "local.agent.workbench.lockedUseAuth", qos: .userInitiated)
+    private let virtualDisplayQueue = DispatchQueue(label: "local.agent.workbench.lockedUseVirtualDisplay", qos: .userInitiated)
+
+    private(set) var config = Config()
+    private(set) var state: State = .idle
+    private var activeLeaseId: String?
+    private var pendingRequestId: String?
+    private var pendingLeaseId: String?
+    private var activeMaxSessionMinutes: Int = 30
+    private var activeIdleRelockMinutes: Int = 5
+    private var unlockedAtMs: Int64?
+    private var expiresAtMs: Int64?
+    private var lastError: String?
+    private var lastRelockReason: String?
+    private var virtualDisplayObject: AnyObject?
+    private var unlockGeneration: UInt64 = 0
+    private var unlockTimeoutWorkItem: DispatchWorkItem?
+    private var unlockPollTimer: Timer?
+    private var maxSessionWorkItem: DispatchWorkItem?
+    private var idleRelockWorkItem: DispatchWorkItem?
+    private var powerActivityToken: NSObjectProtocol?
+    private var ioUserActivityAssertionID: IOPMAssertionID = 0
+    private var cachedKeychainLocked: Bool?
+    private var lastKeychainQueryUptime: TimeInterval = -1000
+    private var lastVirtualDisplayDiagnostic: String?
+    private static let keychainCacheTTLSeconds: TimeInterval = 5.0
+
+    init(
+        isDevMode: Bool,
+        curtainController: SoftLockCurtainController,
+        readDisplayAsleep: @escaping () -> Bool,
+        readCachedScreenLocked: @escaping () -> Bool,
+        emitLockedUseMessage: @escaping ([String: Any]) -> Void,
+        onDisplayStateChanged: @escaping () -> Void,
+        log: @escaping (String) -> Void
+    ) {
+        self.isDevMode = isDevMode
+        self.curtainController = curtainController
+        self.broker = LockedUseTicketBroker(isDevMode: isDevMode, log: log)
+        self.readDisplayAsleep = readDisplayAsleep
+        self.readCachedScreenLocked = readCachedScreenLocked
+        self.emitLockedUseMessage = emitLockedUseMessage
+        self.onDisplayStateChanged = onDisplayStateChanged
+        self.log = log
+    }
+
+    var isLockedUseActive: Bool {
+        state == .active || (curtainController.isActive && curtainController.mode == .lockedUse)
+    }
+
+    var keychainLockedStatus: Bool? {
+        refreshKeychainStatus(force: false)
+    }
+
+    private func refreshKeychainStatus(force: Bool) -> Bool? {
+        let now = ProcessInfo.processInfo.systemUptime
+        if !force && (now - lastKeychainQueryUptime) < Self.keychainCacheTTLSeconds {
+            return cachedKeychainLocked
+        }
+        lastKeychainQueryUptime = now
+        if let fresh = Self.queryLoginKeychainLocked() {
+            cachedKeychainLocked = fresh
+        }
+        return cachedKeychainLocked
+    }
+
+    func start() {
+        broker.setEnabled(config.enabled)
+        broker.start()
+        _ = refreshKeychainStatus(force: true)
+    }
+
+    func shutdown() {
+        cancelAllTimers()
+        unlockGeneration &+= 1
+        broker.setEnabled(false)
+        broker.revokeAllTickets(reason: "shutdown")
+        broker.stop()
+        if curtainController.isActive && curtainController.mode == .lockedUse {
+            curtainController.exit(notify: false)
+        }
+        releaseVirtualDisplay()
+        releasePowerAssertions()
+        state = .idle
+        activeLeaseId = nil
+        pendingRequestId = nil
+        pendingLeaseId = nil
+        unlockedAtMs = nil
+        expiresAtMs = nil
+    }
+
+    func statePayload(forceKeychainRefresh: Bool = false) -> [String: Any] {
+        let screenLocked = currentScreenLocked()
+        let displayAsleep = readDisplayAsleep()
+        let clamshellClosed = Self.readClamshellClosed()
+        let keychainLocked = refreshKeychainStatus(force: forceKeychainRefresh)
+        let curtainActive = curtainController.isActive
+        return [
+            "type": "locked_use_state",
+            "state": state.rawValue,
+            "screenLocked": screenLocked,
+            "displayAsleep": displayAsleep,
+            "curtainActive": curtainActive,
+            "lockedUseActive": isLockedUseActive,
+            "activeLeaseId": activeLeaseId ?? NSNull(),
+            "unlockedAt": unlockedAtMs ?? NSNull(),
+            "expiresAt": expiresAtMs ?? NSNull(),
+            "lastError": lastError ?? NSNull(),
+            "lastRelockReason": lastRelockReason ?? NSNull(),
+            "keychainLocked": keychainLocked ?? NSNull(),
+            "clamshellClosed": clamshellClosed,
+            "brokerReady": broker.brokerReady,
+            "socketPath": broker.socketPath,
+        ]
+    }
+
+    func emitState(forceKeychainRefresh: Bool = false) {
+        emitLockedUseMessage(statePayload(forceKeychainRefresh: forceKeychainRefresh))
+    }
+
+    func handleCommand(type: String, dict: [String: Any]) {
+        switch type {
+        case "locked_use_config":
+            applyConfig(dict)
+        case "locked_use_unlock":
+            let requestId = Self.stringField(dict["requestId"])
+            let leaseId = Self.stringField(dict["leaseId"])
+            let reason = Self.stringField(dict["reason"])
+            let source = Self.stringField(dict["source"])
+            requestUnlock(
+                requestId: requestId,
+                leaseId: leaseId,
+                reason: reason,
+                source: source,
+                ttlMinutes: Self.intField(dict["ttlMinutes"]),
+                maxSessionMinutes: Self.intField(dict["maxSessionMinutes"]),
+                idleRelockMinutes: Self.intField(dict["idleRelockMinutes"]),
+                ticketTtlSeconds: Self.intField(dict["ticketTtlSeconds"]),
+                curtainStyle: dict["curtainStyle"] as? String
+            )
+        case "locked_use_release":
+            let requestId = Self.stringField(dict["requestId"])
+            let leaseId = Self.stringField(dict["leaseId"])
+            let reason = Self.stringField(dict["reason"])
+            let relockNow = (dict["relockNow"] == nil) ? true : Self.boolField(dict["relockNow"])
+            handleRelease(requestId: requestId, leaseId: leaseId, relockNow: relockNow, reason: reason)
+        case "locked_use_relock":
+            let requestId = Self.stringField(dict["requestId"])
+            let reason = Self.stringField(dict["reason"])
+            relock(reason: reason.isEmpty ? "remote_locked_use_relock" : reason, requestId: requestId.isEmpty ? nil : requestId)
+        case "locked_use_ping":
+            emitState(forceKeychainRefresh: true)
+        default:
+            break
+        }
+    }
+
+    func touchActivity() {
+        guard state == .active else { return }
+        scheduleIdleRelockTimer()
+    }
+
+    func handleScreenLocked() {
+        let wasEngaged = (state == .active || state == .unlocking)
+        if state == .relocking {
+            return
+        }
+        if wasEngaged {
+            cancelAllTimers()
+            unlockGeneration &+= 1
+            broker.revokeAllTickets(reason: "screen_locked")
+            if curtainController.isActive && curtainController.mode == .lockedUse {
+                curtainController.exit(notify: false)
+            }
+            releaseVirtualDisplay()
+            releasePowerAssertions()
+            if let reqId = pendingRequestId, state == .unlocking {
+                emitResult(requestId: reqId, ok: false, code: "screen_locked", error: "解锁期间屏幕重新锁定")
+            }
+            state = .idle
+            activeLeaseId = nil
+            pendingRequestId = nil
+            pendingLeaseId = nil
+            unlockedAtMs = nil
+            expiresAtMs = nil
+            lastRelockReason = "external_screen_lock"
+            onDisplayStateChanged()
+        }
+        emitState()
+    }
+
+    func handleScreenUnlocked() {
+        _ = refreshKeychainStatus(force: true)
+        if state == .unlocking {
+            completeUnlockSuccess(generation: unlockGeneration)
+            return
+        }
+        emitState()
+    }
+
+    func handleDisplayStateChanged() {
+        emitState()
+    }
+
+    private func applyConfig(_ dict: [String: Any]) {
+        let payload = (dict["config"] as? [String: Any]) ?? dict
+        if payload["enabled"] != nil {
+            config.enabled = Self.boolField(payload["enabled"])
+        }
+        if let maxMin = Self.intField(payload["maxSessionMinutes"]) {
+            config.maxSessionMinutes = min(max(maxMin, 1), SoftLockTriggerPolicy.maxAutoLockMinutes)
+        }
+        if let idleMin = Self.intField(payload["idleRelockMinutes"]) {
+            config.idleRelockMinutes = min(max(idleMin, 1), SoftLockTriggerPolicy.maxAutoLockMinutes)
+        }
+        if let style = payload["curtainStyle"] as? String {
+            config.curtainStyle = SoftLockTriggerPolicy.normalizeStyle(style)
+        }
+        if let ttl = Self.intField(payload["ticketTtlSeconds"]) {
+            config.ticketTtlSeconds = min(max(ttl, 1), Self.maxTicketTtlSeconds)
+        }
+        if payload["virtualDisplayFallback"] != nil {
+            config.virtualDisplayFallback = Self.boolField(payload["virtualDisplayFallback"])
+        }
+
+        broker.setEnabled(config.enabled)
+        if !broker.brokerReady {
+            broker.start()
+        }
+
+        if curtainController.isActive && curtainController.mode == .lockedUse {
+            curtainController.updateStyle(config.curtainStyle)
+        }
+
+        if !config.enabled && (state == .active || state == .unlocking) {
+            log("locked-use disabled via config; immediately relocking")
+            relock(reason: "config_disabled", requestId: nil)
+            return
+        }
+
+        emitState()
+        onDisplayStateChanged()
+    }
+
+    private func requestUnlock(
+        requestId: String,
+        leaseId: String,
+        reason: String,
+        source: String,
+        ttlMinutes: Int?,
+        maxSessionMinutes: Int?,
+        idleRelockMinutes: Int?,
+        ticketTtlSeconds: Int?,
+        curtainStyle: String?
+    ) {
+        if state == .unlocking {
+            emitResult(requestId: requestId, ok: false, code: "unlock_in_progress", error: "已有解锁流程正在进行中")
+            return
+        }
+        if state == .relocking {
+            emitResult(requestId: requestId, ok: false, code: "relock_in_progress", error: "正在回锁中，请稍后重试")
+            return
+        }
+        guard config.enabled else {
+            emitResult(requestId: requestId, ok: false, code: "locked_use_disabled", error: "Locked Use 未启用")
+            return
+        }
+
+        if !broker.brokerReady {
+            broker.start()
+        }
+
+        let locked = currentScreenLocked()
+        if !locked {
+            if state == .active {
+                if !leaseId.isEmpty {
+                    activeLeaseId = leaseId
+                }
+                scheduleIdleRelockTimer()
+                emitState()
+                emitResult(requestId: requestId, ok: true, code: "already_active", error: nil)
+            } else {
+                lastError = nil
+                emitState()
+                emitResult(requestId: requestId, ok: true, code: "already_unlocked", error: nil)
+            }
+            return
+        }
+
+        let configuredMaxMin = min(max(maxSessionMinutes ?? config.maxSessionMinutes, 1), SoftLockTriggerPolicy.maxAutoLockMinutes)
+        let effectiveMaxMin: Int
+        if let ttl = ttlMinutes, ttl > 0 {
+            effectiveMaxMin = min(ttl, configuredMaxMin)
+        } else {
+            effectiveMaxMin = configuredMaxMin
+        }
+        let effectiveIdleMin = min(max(min(idleRelockMinutes ?? config.idleRelockMinutes, effectiveMaxMin), 1), SoftLockTriggerPolicy.maxAutoLockMinutes)
+        let effectiveTtlSec = min(max(ticketTtlSeconds ?? config.ticketTtlSeconds, 1), Self.maxTicketTtlSeconds)
+        let effectiveStyle = SoftLockTriggerPolicy.normalizeStyle(curtainStyle ?? config.curtainStyle)
+
+        unlockGeneration &+= 1
+        let gen = unlockGeneration
+        state = .unlocking
+        pendingRequestId = requestId
+        pendingLeaseId = leaseId.isEmpty ? nil : leaseId
+        activeMaxSessionMinutes = effectiveMaxMin
+        activeIdleRelockMinutes = effectiveIdleMin
+        lastError = nil
+        lastRelockReason = nil
+        lastVirtualDisplayDiagnostic = nil
+
+        log("locked-use unlock requested (source=\(source), reason=\(reason), leaseId=\(leaseId), maxMin=\(effectiveMaxMin), idleMin=\(effectiveIdleMin), ttl=\(effectiveTtlSec)s)")
+        emitState()
+        onDisplayStateChanged()
+
+        // 1. Wake display & hold sleep assertions during unlock + session
+        acquirePowerAssertions()
+
+        // 2. Clamshell & active display check (optional runtime-safe CGVirtualDisplay fallback)
+        let clamshellClosed = Self.readClamshellClosed()
+        let activeDisplays = Self.activeDisplayCount()
+        if config.virtualDisplayFallback && clamshellClosed && activeDisplays == 0 {
+            let diag = attemptCreateVirtualDisplayFallback()
+            if let diag = diag {
+                lastVirtualDisplayDiagnostic = diag
+                log("locked-use virtual display fallback unavailable/failed: \(diag)")
+            } else {
+                log("locked-use virtual display fallback created (clamshellClosed=true, activeDisplays=0)")
+            }
+        }
+
+        // 3. Pre-raise NSWindowSharingNone locked-use privacy curtain before triggering authentication
+        curtainController.enterLockedUse(style: effectiveStyle) { [weak self] inputReason in
+            self?.relock(reason: inputReason, requestId: nil)
+        }
+
+        // 4. Issue single-use short-TTL ticket
+        broker.setEnabled(true)
+        guard broker.brokerReady else {
+            let diag = lastVirtualDisplayDiagnostic.map { " (\($0))" } ?? ""
+            failUnlock(
+                generation: gen,
+                code: "broker_unavailable",
+                error: "票据 Broker Socket 未就绪\(diag)"
+            )
+            return
+        }
+        _ = broker.issueTicket(ttlSeconds: effectiveTtlSec, sessionUid: getuid())
+
+        // 5. Start 5s unlock observation timeout + poll
+        let timeoutItem = DispatchWorkItem { [weak self] in
+            guard let self = self, self.unlockGeneration == gen, self.state == .unlocking else { return }
+            if !self.currentScreenLocked() {
+                self.completeUnlockSuccess(generation: gen)
+                return
+            }
+            let diag = self.lastVirtualDisplayDiagnostic.map { " (\($0))" } ?? ""
+            self.failUnlock(
+                generation: gen,
+                code: "unlock_timeout",
+                error: "等待系统解锁超时（5s），请确认 AuthorizationPlugin 已正确安装并核验策略\(diag)"
+            )
+        }
+        unlockTimeoutWorkItem = timeoutItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.unlockWaitTimeoutSeconds, execute: timeoutItem)
+
+        unlockPollTimer?.invalidate()
+        unlockPollTimer = Timer.scheduledTimer(withTimeInterval: Self.unlockPollIntervalSeconds, repeats: true) { [weak self] _ in
+            guard let self = self, self.unlockGeneration == gen, self.state == .unlocking else { return }
+            if !self.currentScreenLocked() {
+                self.completeUnlockSuccess(generation: gen)
+            }
+        }
+
+        // 6. Trigger AuthorizationServices evaluation on background queue so main thread never blocks
+        authQueue.async { [weak self] in
+            var authRef: AuthorizationRef?
+            let createStatus = AuthorizationCreate(nil, nil, [], &authRef)
+            guard createStatus == errAuthorizationSuccess, let ref = authRef else {
+                DispatchQueue.main.async {
+                    guard let self = self, self.unlockGeneration == gen, self.state == .unlocking else { return }
+                    self.failUnlock(
+                        generation: gen,
+                        code: "authorization_create_failed",
+                        error: "AuthorizationCreate 失败 (status=\(createStatus))"
+                    )
+                }
+                return
+            }
+            defer { AuthorizationFree(ref, []) }
+
+            let rightName = "system.login.screensaver"
+            let copyStatus: OSStatus = rightName.withCString { cName in
+                var item = AuthorizationItem(
+                    name: cName,
+                    valueLength: 0,
+                    value: nil,
+                    flags: 0
+                )
+                return withUnsafeMutablePointer(to: &item) { itemPtr in
+                    var rights = AuthorizationRights(count: 1, items: itemPtr)
+                    let flags: AuthorizationFlags = [.interactionAllowed, .extendRights, .preAuthorize]
+                    return AuthorizationCopyRights(ref, &rights, nil, flags, nil)
+                }
+            }
+
+            DispatchQueue.main.async {
+                guard let self = self, self.unlockGeneration == gen, self.state == .unlocking else { return }
+                if !self.currentScreenLocked() {
+                    self.completeUnlockSuccess(generation: gen)
+                    return
+                }
+                if copyStatus != errAuthorizationSuccess {
+                    let diag = self.lastVirtualDisplayDiagnostic.map { " (\($0))" } ?? ""
+                    self.failUnlock(
+                        generation: gen,
+                        code: "authorization_failed",
+                        error: "AuthorizationCopyRights(system.login.screensaver) 未通过 (status=\(copyStatus))\(diag)"
+                    )
+                }
+            }
+        }
+    }
+
+    private func completeUnlockSuccess(generation: UInt64) {
+        guard unlockGeneration == generation, state == .unlocking else { return }
+        cancelUnlockWaiters()
+        broker.revokeAllTickets(reason: "unlock_completed")
+
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+        let reqId = pendingRequestId ?? ""
+        activeLeaseId = pendingLeaseId
+        pendingRequestId = nil
+        pendingLeaseId = nil
+        unlockedAtMs = nowMs
+        expiresAtMs = nowMs + Int64(activeMaxSessionMinutes) * 60_000
+        lastError = nil
+        state = .active
+        _ = refreshKeychainStatus(force: true)
+
+        curtainController.armPhysicalInput()
+        scheduleMaxSessionTimer()
+        scheduleIdleRelockTimer()
+
+        log("locked-use active (leaseId=\(activeLeaseId ?? ""), maxMin=\(activeMaxSessionMinutes), idleMin=\(activeIdleRelockMinutes), keychainLocked=\(String(describing: cachedKeychainLocked)))")
+        emitState()
+        if !reqId.isEmpty {
+            emitResult(requestId: reqId, ok: true, code: "unlocked", error: nil)
+        }
+        onDisplayStateChanged()
+    }
+
+    private func failUnlock(generation: UInt64, code: String, error: String) {
+        guard unlockGeneration == generation, state == .unlocking else { return }
+        cancelUnlockWaiters()
+        broker.revokeAllTickets(reason: "unlock_failed_\(code)")
+        if curtainController.isActive && curtainController.mode == .lockedUse {
+            curtainController.exit(notify: false)
+        }
+        releaseVirtualDisplay()
+        releasePowerAssertions()
+
+        let reqId = pendingRequestId ?? ""
+        pendingRequestId = nil
+        pendingLeaseId = nil
+        activeLeaseId = nil
+        unlockedAtMs = nil
+        expiresAtMs = nil
+        lastError = error
+        state = .error
+
+        log("locked-use unlock failed (code=\(code), error=\(error))")
+        emitState()
+        if !reqId.isEmpty {
+            emitResult(requestId: reqId, ok: false, code: code, error: error)
+        }
+        onDisplayStateChanged()
+    }
+
+    private func handleRelease(requestId: String, leaseId: String, relockNow: Bool, reason: String) {
+        let effectiveReason = reason.isEmpty ? "lease_released" : reason
+        if !relockNow {
+            if !leaseId.isEmpty, let current = activeLeaseId, current != leaseId {
+                emitState()
+                if !requestId.isEmpty {
+                    emitResult(requestId: requestId, ok: true, code: "lease_mismatch_ignored", error: nil)
+                }
+                return
+            }
+            activeLeaseId = nil
+            emitState()
+            if !requestId.isEmpty {
+                emitResult(requestId: requestId, ok: true, code: "lease_released", error: nil)
+            }
+            onDisplayStateChanged()
+            return
+        }
+
+        if !leaseId.isEmpty, let current = activeLeaseId, current != leaseId, state == .active {
+            log("locked-use release forcing relock (requestedLease=\(leaseId), activeLease=\(current), reason=\(effectiveReason))")
+        }
+        relock(reason: effectiveReason, requestId: requestId.isEmpty ? nil : requestId)
+    }
+
+    func relock(reason: String, requestId: String?) {
+        guard state != .relocking else {
+            if let reqId = requestId, !reqId.isEmpty {
+                emitResult(requestId: reqId, ok: false, code: "relock_in_progress", error: "正在回锁中")
+            }
+            return
+        }
+
+        cancelAllTimers()
+        unlockGeneration &+= 1
+        let pendingUnlockReq = (state == .unlocking) ? pendingRequestId : nil
+        pendingRequestId = nil
+        pendingLeaseId = nil
+
+        state = .relocking
+        lastRelockReason = reason
+        emitState()
+
+        broker.revokeAllTickets(reason: reason)
+        if curtainController.isActive {
+            curtainController.exit(notify: false)
+        }
+        releaseVirtualDisplay()
+        releasePowerAssertions()
+
+        activeLeaseId = nil
+        unlockedAtMs = nil
+        expiresAtMs = nil
+
+        log("locked-use relocking Mac immediately (reason=\(reason))")
+        SystemScreenLock.lockImmediately()
+
+        state = .idle
+        _ = refreshKeychainStatus(force: true)
+        emitState()
+
+        if let pendingReq = pendingUnlockReq, !pendingReq.isEmpty {
+            emitResult(requestId: pendingReq, ok: false, code: "relocked", error: "解锁过程被回锁中断 (\(reason))")
+        }
+        if let reqId = requestId, !reqId.isEmpty {
+            emitResult(requestId: reqId, ok: true, code: "relocked", error: nil)
+        }
+        onDisplayStateChanged()
+    }
+
+    private func emitResult(requestId: String, ok: Bool, code: String, error: String?) {
+        let payload: [String: Any] = [
+            "type": "locked_use_result",
+            "requestId": requestId,
+            "ok": ok,
+            "code": code,
+            "error": error ?? NSNull(),
+            "state": state.rawValue,
+            "screenLocked": currentScreenLocked(),
+            "curtainActive": curtainController.isActive,
+            "unlockedAt": unlockedAtMs ?? NSNull(),
+        ]
+        emitLockedUseMessage(payload)
+    }
+
+    private func currentScreenLocked() -> Bool {
+        if let queried = SystemScreenLock.isSessionScreenLocked() {
+            return queried
+        }
+        return readCachedScreenLocked()
+    }
+
+    private func acquirePowerAssertions() {
+        if powerActivityToken == nil {
+            powerActivityToken = ProcessInfo.processInfo.beginActivity(
+                options: [.idleDisplaySleepDisabled, .idleSystemSleepDisabled, .userInitiated, .latencyCritical],
+                reason: "AgentWorkbench Locked Use"
+            )
+        }
+        var assertionID = ioUserActivityAssertionID
+        let rc = IOPMAssertionDeclareUserActivity(
+            "AgentWorkbench Locked Use" as CFString,
+            kIOPMUserActiveLocal,
+            &assertionID
+        )
+        if rc == kIOReturnSuccess {
+            ioUserActivityAssertionID = assertionID
+        }
+    }
+
+    private func releasePowerAssertions() {
+        if let token = powerActivityToken {
+            ProcessInfo.processInfo.endActivity(token)
+            powerActivityToken = nil
+        }
+        if ioUserActivityAssertionID != 0 {
+            IOPMAssertionRelease(ioUserActivityAssertionID)
+            ioUserActivityAssertionID = 0
+        }
+    }
+
+    private func cancelUnlockWaiters() {
+        unlockTimeoutWorkItem?.cancel()
+        unlockTimeoutWorkItem = nil
+        unlockPollTimer?.invalidate()
+        unlockPollTimer = nil
+    }
+
+    private func cancelAllTimers() {
+        cancelUnlockWaiters()
+        maxSessionWorkItem?.cancel()
+        maxSessionWorkItem = nil
+        idleRelockWorkItem?.cancel()
+        idleRelockWorkItem = nil
+    }
+
+    private func scheduleMaxSessionTimer() {
+        maxSessionWorkItem?.cancel()
+        maxSessionWorkItem = nil
+        let seconds = TimeInterval(activeMaxSessionMinutes) * 60.0
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self, self.state == .active else { return }
+            self.relock(reason: "max_session_timeout_\(self.activeMaxSessionMinutes)m", requestId: nil)
+        }
+        maxSessionWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
+    }
+
+    private func scheduleIdleRelockTimer() {
+        idleRelockWorkItem?.cancel()
+        idleRelockWorkItem = nil
+        guard state == .active else { return }
+        let seconds = TimeInterval(activeIdleRelockMinutes) * 60.0
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self, self.state == .active else { return }
+            self.relock(reason: "idle_relock_timeout_\(self.activeIdleRelockMinutes)m", requestId: nil)
+        }
+        idleRelockWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
+    }
+
+    // MARK: - Clamshell, Keychain & Runtime-Safe CGVirtualDisplay Fallback
+
+    static func readClamshellClosed() -> Bool {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        guard service != 0 else { return false }
+        defer { IOObjectRelease(service) }
+        guard let prop = IORegistryEntryCreateCFProperty(
+            service,
+            "AppleClamshellState" as CFString,
+            kCFAllocatorDefault,
+            0
+        )?.takeRetainedValue() else {
+            return false
+        }
+        return (prop as? Bool) ?? false
+    }
+
+    static func activeDisplayCount() -> Int {
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success else { return 0 }
+        return Int(count)
+    }
+
+    static func queryLoginKeychainLocked() -> Bool? {
+        typealias SecKeychainOpenFn = @convention(c) (UnsafePointer<CChar>, UnsafeMutablePointer<Unmanaged<SecKeychain>?>) -> OSStatus
+        typealias SecKeychainGetStatusFn = @convention(c) (SecKeychain?, UnsafeMutablePointer<SecKeychainStatus>) -> OSStatus
+
+        let home = NSHomeDirectory() as NSString
+        let candidates = [
+            home.appendingPathComponent("Library/Keychains/login.keychain-db"),
+            home.appendingPathComponent("Library/Keychains/login.keychain"),
+        ]
+        guard let kcPath = candidates.first(where: { FileManager.default.fileExists(atPath: $0) }) else {
+            return nil
+        }
+        guard let handle = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY),
+              let openSym = dlsym(handle, "SecKeychainOpen"),
+              let statusSym = dlsym(handle, "SecKeychainGetStatus") else {
+            return nil
+        }
+        let openFn = unsafeBitCast(openSym, to: SecKeychainOpenFn.self)
+        let statusFn = unsafeBitCast(statusSym, to: SecKeychainGetStatusFn.self)
+
+        var kcUnmanaged: Unmanaged<SecKeychain>?
+        let openStatus = kcPath.withCString { openFn($0, &kcUnmanaged) }
+        guard openStatus == errSecSuccess, let kc = kcUnmanaged?.takeRetainedValue() else {
+            return nil
+        }
+        var kcStatus: SecKeychainStatus = 0
+        let getStatus = statusFn(kc, &kcStatus)
+        guard getStatus == errSecSuccess else {
+            return nil
+        }
+        return (kcStatus & kSecUnlockStateStatus) == 0
+    }
+
+    private func attemptCreateVirtualDisplayFallback() -> String? {
+        releaseVirtualDisplay()
+
+        guard let displayCls = NSClassFromString("CGVirtualDisplay") as? NSObject.Type,
+              let descCls = NSClassFromString("CGVirtualDisplayDescriptor") as? NSObject.Type,
+              let settingsCls = NSClassFromString("CGVirtualDisplaySettings") as? NSObject.Type,
+              let modeCls = NSClassFromString("CGVirtualDisplayMode") as? NSObject.Type else {
+            return "virtual_display_unavailable"
+        }
+
+        let selSetName = sel_registerName("setName:")
+        let selSetVendor = sel_registerName("setVendorID:")
+        let selSetProduct = sel_registerName("setProductID:")
+        let selSetSerial = sel_registerName("setSerialNum:")
+        let selSetMaxW = sel_registerName("setMaxPixelsWide:")
+        let selSetMaxH = sel_registerName("setMaxPixelsHigh:")
+        let selSetSizeMM = sel_registerName("setSizeInMillimeters:")
+        let selSetDispatchQueue = sel_registerName("setDispatchQueue:")
+        let selInitMode = sel_registerName("initWithWidth:height:refreshRate:")
+        let selSetHiDPI = sel_registerName("setHiDPI:")
+        let selSetModes = sel_registerName("setModes:")
+        let selInitDesc = sel_registerName("initWithDescriptor:")
+        let selApplySettings = sel_registerName("applySettings:")
+        let selAlloc = sel_registerName("alloc")
+
+        func hasMethod(_ cls: AnyClass, _ sel: Selector, expectedPrefix: String) -> Method? {
+            guard let m = class_getInstanceMethod(cls, sel),
+                  let encPtr = method_getTypeEncoding(m) else {
+                return nil
+            }
+            let enc = String(cString: encPtr)
+            return enc.hasPrefix(expectedPrefix) ? m : nil
+        }
+
+        guard let mSetName = hasMethod(descCls, selSetName, expectedPrefix: "v"),
+              let mSetVendor = hasMethod(descCls, selSetVendor, expectedPrefix: "v"),
+              let mSetProduct = hasMethod(descCls, selSetProduct, expectedPrefix: "v"),
+              let mSetSerial = hasMethod(descCls, selSetSerial, expectedPrefix: "v"),
+              let mSetMaxW = hasMethod(descCls, selSetMaxW, expectedPrefix: "v"),
+              let mSetMaxH = hasMethod(descCls, selSetMaxH, expectedPrefix: "v"),
+              let mSetSizeMM = hasMethod(descCls, selSetSizeMM, expectedPrefix: "v"),
+              let mSetQueue = hasMethod(descCls, selSetDispatchQueue, expectedPrefix: "v"),
+              let mInitMode = hasMethod(modeCls, selInitMode, expectedPrefix: "@"),
+              let mSetHiDPI = hasMethod(settingsCls, selSetHiDPI, expectedPrefix: "v"),
+              let mSetModes = hasMethod(settingsCls, selSetModes, expectedPrefix: "v"),
+              let mInitDesc = hasMethod(displayCls, selInitDesc, expectedPrefix: "@"),
+              let mApplySettings = hasMethod(displayCls, selApplySettings, expectedPrefix: "B"),
+              let mModeAlloc = class_getClassMethod(modeCls, selAlloc),
+              let mDisplayAlloc = class_getClassMethod(displayCls, selAlloc) else {
+            return "virtual_display_selector_mismatch"
+        }
+
+        typealias SetObjFn = @convention(c) (AnyObject, Selector, AnyObject) -> Void
+        typealias SetUInt32Fn = @convention(c) (AnyObject, Selector, UInt32) -> Void
+        typealias SetCGSizeFn = @convention(c) (AnyObject, Selector, CGSize) -> Void
+        typealias AllocFn = @convention(c) (AnyClass, Selector) -> Unmanaged<AnyObject>
+        typealias InitModeFn = @convention(c) (Unmanaged<AnyObject>, Selector, UInt32, UInt32, Double) -> Unmanaged<AnyObject>?
+        typealias InitDisplayFn = @convention(c) (Unmanaged<AnyObject>, Selector, AnyObject) -> Unmanaged<AnyObject>?
+        typealias ApplySettingsFn = @convention(c) (AnyObject, Selector, AnyObject) -> Bool
+
+        let desc = descCls.init()
+        unsafeBitCast(method_getImplementation(mSetName), to: SetObjFn.self)(desc, selSetName, "Agent Workbench Virtual Display" as NSString)
+        unsafeBitCast(method_getImplementation(mSetVendor), to: SetUInt32Fn.self)(desc, selSetVendor, 0x5742)
+        unsafeBitCast(method_getImplementation(mSetProduct), to: SetUInt32Fn.self)(desc, selSetProduct, 0x4C55)
+        unsafeBitCast(method_getImplementation(mSetSerial), to: SetUInt32Fn.self)(desc, selSetSerial, 1)
+        unsafeBitCast(method_getImplementation(mSetMaxW), to: SetUInt32Fn.self)(desc, selSetMaxW, 1920)
+        unsafeBitCast(method_getImplementation(mSetMaxH), to: SetUInt32Fn.self)(desc, selSetMaxH, 1080)
+        unsafeBitCast(method_getImplementation(mSetSizeMM), to: SetCGSizeFn.self)(desc, selSetSizeMM, CGSize(width: 597, height: 336))
+        unsafeBitCast(method_getImplementation(mSetQueue), to: SetObjFn.self)(desc, selSetDispatchQueue, virtualDisplayQueue)
+
+        let modeAlloc = unsafeBitCast(method_getImplementation(mModeAlloc), to: AllocFn.self)(modeCls, selAlloc)
+        guard let mode = unsafeBitCast(method_getImplementation(mInitMode), to: InitModeFn.self)(modeAlloc, selInitMode, 1920, 1080, 60.0)?.takeRetainedValue() else {
+            return "virtual_display_mode_failed"
+        }
+
+        let settings = settingsCls.init()
+        unsafeBitCast(method_getImplementation(mSetHiDPI), to: SetUInt32Fn.self)(settings, selSetHiDPI, 0)
+        unsafeBitCast(method_getImplementation(mSetModes), to: SetObjFn.self)(settings, selSetModes, [mode] as NSArray)
+
+        let displayAlloc = unsafeBitCast(method_getImplementation(mDisplayAlloc), to: AllocFn.self)(displayCls, selAlloc)
+        guard let display = unsafeBitCast(method_getImplementation(mInitDesc), to: InitDisplayFn.self)(displayAlloc, selInitDesc, desc)?.takeRetainedValue() else {
+            return "virtual_display_init_failed"
+        }
+
+        let applied = unsafeBitCast(method_getImplementation(mApplySettings), to: ApplySettingsFn.self)(display, selApplySettings, settings)
+        guard applied else {
+            return "virtual_display_apply_failed"
+        }
+        virtualDisplayObject = display
+        return nil
+    }
+
+    private func releaseVirtualDisplay() {
+        virtualDisplayObject = nil
+    }
+
+    // MARK: - Field Helpers
+
+    private static func stringField(_ any: Any?) -> String {
+        ((any as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func intField(_ any: Any?) -> Int? {
+        if let i = any as? Int { return i }
+        if let d = any as? Double, d.isFinite { return Int(d) }
+        if let n = any as? NSNumber { return n.intValue }
+        if let s = any as? String { return Int(s.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        return nil
+    }
+
+    private static func boolField(_ any: Any?) -> Bool {
+        if let b = any as? Bool { return b }
+        if let n = any as? NSNumber { return n.boolValue }
+        if let s = any as? String {
+            let low = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return low == "true" || low == "1"
+        }
+        return false
     }
 }
 
@@ -12938,6 +14746,8 @@ private final class RemoteViewportStreamController: NSObject, URLSessionWebSocke
     private let normalizeRemoteURL: (_ raw: String) -> URL?
     private let onStreamingActiveChanged: (_ active: Bool) -> Void
     private let onSoftLockCommand: (_ action: String, _ style: String, _ autoLockMinutes: Int?) -> Void
+    private let onLockedUseCommand: (_ type: String, _ payload: [String: Any]) -> Void
+    private let readLockedUseState: () -> [String: Any]?
     private let onRemoteActivity: () -> Void
     private let setSoftLockCurtainsPassThrough: (_ ignore: Bool) -> Void
     private let resetSoftLockCurtainsPassThrough: () -> Void
@@ -12982,6 +14792,8 @@ private final class RemoteViewportStreamController: NSObject, URLSessionWebSocke
         normalizeRemoteURL: @escaping (_ raw: String) -> URL?,
         onStreamingActiveChanged: @escaping (_ active: Bool) -> Void,
         onSoftLockCommand: @escaping (_ action: String, _ style: String, _ autoLockMinutes: Int?) -> Void,
+        onLockedUseCommand: @escaping (_ type: String, _ payload: [String: Any]) -> Void,
+        readLockedUseState: @escaping () -> [String: Any]?,
         onRemoteActivity: @escaping () -> Void,
         setSoftLockCurtainsPassThrough: @escaping (_ ignore: Bool) -> Void,
         resetSoftLockCurtainsPassThrough: @escaping () -> Void,
@@ -12995,6 +14807,8 @@ private final class RemoteViewportStreamController: NSObject, URLSessionWebSocke
         self.normalizeRemoteURL = normalizeRemoteURL
         self.onStreamingActiveChanged = onStreamingActiveChanged
         self.onSoftLockCommand = onSoftLockCommand
+        self.onLockedUseCommand = onLockedUseCommand
+        self.readLockedUseState = readLockedUseState
         self.onRemoteActivity = onRemoteActivity
         self.setSoftLockCurtainsPassThrough = setSoftLockCurtainsPassThrough
         self.resetSoftLockCurtainsPassThrough = resetSoftLockCurtainsPassThrough
@@ -13083,6 +14897,14 @@ private final class RemoteViewportStreamController: NSObject, URLSessionWebSocke
                 }
                 self.activeStream = stream
                 self.scheduleNextCapture(delay: 0.05)
+            }
+        }
+    }
+
+    func sendLockedUseMessage(_ payload: [String: Any]) {
+        runOnMain {
+            if self.isConnected {
+                self.sendJSON(payload)
             }
         }
     }
@@ -13238,6 +15060,9 @@ private final class RemoteViewportStreamController: NSObject, URLSessionWebSocke
         let state = readDisplayState()
         lastSentDisplayState = state
         sendJSON(state.toPayload(type: "hello"))
+        if let lockedUseState = readLockedUseState() {
+            sendJSON(lockedUseState)
+        }
 
         startPingTimer()
         receiveNextMessage(for: webSocketTask)
@@ -13370,6 +15195,8 @@ private final class RemoteViewportStreamController: NSObject, URLSessionWebSocke
             handleNavCommand(dict)
         case "soft_lock":
             handleSoftLockCommand(dict)
+        case "locked_use_config", "locked_use_unlock", "locked_use_release", "locked_use_relock", "locked_use_ping":
+            onLockedUseCommand(type, dict)
         default:
             break
         }
@@ -14830,8 +16657,39 @@ extension BridgeAdminAppDelegate {
             softLockActive: softLockCurtainController?.isActive ?? false,
             softLockStyle: softLockCurtainController?.style ?? "black",
             accessibilityGranted: AXIsProcessTrusted(),
-            windowMinimized: window?.isMiniaturized ?? false
+            windowMinimized: window?.isMiniaturized ?? false,
+            lockedUseActive: lockScreenGuardian?.isLockedUseActive ?? false,
+            keychainLocked: lockScreenGuardian?.keychainLockedStatus
         )
+    }
+
+    private func ensureLockScreenGuardian() -> LockScreenGuardian {
+        if let existing = lockScreenGuardian {
+            return existing
+        }
+        let curtain = ensureSoftLockCurtainController()
+        let guardian = LockScreenGuardian(
+            isDevMode: isDevMode,
+            curtainController: curtain,
+            readDisplayAsleep: { [weak self] in
+                self?.isDisplayAsleep ?? false
+            },
+            readCachedScreenLocked: { [weak self] in
+                self?.isScreenLocked ?? false
+            },
+            emitLockedUseMessage: { [weak self] payload in
+                self?.remoteViewportController?.sendLockedUseMessage(payload)
+            },
+            onDisplayStateChanged: { [weak self] in
+                self?.notifyRemoteDisplayStateChanged(force: true)
+            },
+            log: { [weak self] msg in
+                self?.logNativeBrowser(msg)
+            }
+        )
+        lockScreenGuardian = guardian
+        guardian.start()
+        return guardian
     }
 
     private func ensureSoftLockCurtainController() -> SoftLockCurtainController {
@@ -14863,6 +16721,7 @@ extension BridgeAdminAppDelegate {
         }
         guard let wsURL = URL(string: "ws://127.0.0.1:\(adminPort)/ws/native-browser/stream") else { return }
         _ = ensureSoftLockCurtainController()
+        _ = ensureLockScreenGuardian()
 
         let ctrl = RemoteViewportStreamController(
             wsURL: wsURL,
@@ -14873,7 +16732,9 @@ extension BridgeAdminAppDelegate {
                     softLockActive: false,
                     softLockStyle: "black",
                     accessibilityGranted: false,
-                    windowMinimized: false
+                    windowMinimized: false,
+                    lockedUseActive: false,
+                    keychainLocked: nil
                 )
             },
             resolveSlot: { [weak self] chatId, target, tabId in
@@ -14908,8 +16769,16 @@ extension BridgeAdminAppDelegate {
                     break
                 }
             },
+            onLockedUseCommand: { [weak self] type, payload in
+                guard let self = self else { return }
+                self.ensureLockScreenGuardian().handleCommand(type: type, dict: payload)
+            },
+            readLockedUseState: { [weak self] in
+                self?.ensureLockScreenGuardian().statePayload()
+            },
             onRemoteActivity: { [weak self] in
                 self?.softLockCurtainController?.touchRemoteActivity()
+                self?.lockScreenGuardian?.touchActivity()
             },
             setSoftLockCurtainsPassThrough: { [weak self] ignore in
                 self?.softLockCurtainController?.setCurtainsIgnoreMouseEvents(ignore)
