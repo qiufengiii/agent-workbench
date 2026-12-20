@@ -541,6 +541,11 @@ function createLivePatchSandbox() {
     "function renderLiveMemberBubbleHtml(",
     "// ==================== Multi-Role Collaboration Chat Helpers ====================",
   );
+  const streamChunk = sliceBetween(
+    appSrc,
+    "const _flatStreamFlushTimers = new Map();",
+    "function handleSseMemberProgressEvent(",
+  );
   const dom = createMiniDomEnv();
   const sandbox = {
     window: {},
@@ -564,10 +569,11 @@ function createLivePatchSandbox() {
     _WL_GROUP_LAZY_MAX: 200,
     _WL_ROW_LAZY_MAX: 200,
     _wlStoreSet() {},
-    SVG: new Proxy({}, { get: (_t, k) => `<svg data-icon="${String(k)}"></svg>` }),
+    SVG: new Proxy({}, { get: (_t, k) => `<svg class="wl-chevron" data-icon="${String(k)}"></svg>` }),
     esc: (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"),
     fmtDuration: (ms) => `${Math.round(ms / 1000)}s`,
     renderDiffStatHtml: (d) => (d && (d.added || d.removed) ? `<span class="diff-stat">+${d.added || 0}/-${d.removed || 0}</span>` : ""),
+    renderSafeMarkdown: (text) => `<p>${sandbox.esc(text)}</p>`,
     getMemberInstanceBadge: () => "",
     getMemberTooltip: (m) => m?.label || "",
     shouldShowRoleBadge: (s) => Boolean(s?.roleTag && s.roleTag !== s.label),
@@ -576,13 +582,19 @@ function createLivePatchSandbox() {
     computePendingJobsSig: (rt) => `${rt?.pendingCount || 0}`,
     getSortedBusyMembers: (chat, opts = {}) =>
       (chat?.members || []).filter((m) => (m.runtime?.busy || m.runtime?.inTurn) && (!opts.onlyModerator || !m.role || m.role === "moderator")),
+    getVisibleChatPanes: (cid) => (sandbox._visiblePanes?.[cid] || []),
     shouldSuppressTimelineAutoScroll: () => true,
     syncAttachedBarVisibility() {},
     syncQueuePopoverForContainer() {},
     syncPermissionDockForContainer() { return false; },
     syncContextMeterForContainer() {},
     syncFailedMessageRetryButtons() {},
-    bindWorkLogInteractions() {},
+    bindWorkLogInteractions(root) {
+      root.querySelectorAll?.("[data-toggle-flat-think]")?.forEach((btn) => {
+        if (btn.dataset.boundFlatThink) return;
+        btn.dataset.boundFlatThink = "1";
+      });
+    },
     bindMemberInterruptButtons() {},
     bindLiveProgressInteractions() {},
     bindQueuePopoverTriggers() {},
@@ -593,6 +605,8 @@ function createLivePatchSandbox() {
     hasWorkRowDetails: (e) => Boolean(e.outputPreview || e.text),
     renderWorkRowDetails: (e) => `<pre>${e.outputPreview || e.text || ""}</pre>`,
     toolIconSvg: () => "<svg/>",
+    setTimeout,
+    clearTimeout,
     Date,
     Math,
     RegExp,
@@ -605,32 +619,36 @@ function createLivePatchSandbox() {
     Set,
   };
   vm.createContext(sandbox);
-  vm.runInContext(`${wlChunk}\n${liveChunk}`, sandbox, { filename: "live-patch.vm.js" });
+  vm.runInContext(`${wlChunk}\n${liveChunk}\n${streamChunk}`, sandbox, { filename: "live-patch.vm.js" });
   return { sb: sandbox, dom };
 }
 
-test("flat main chat decouples elapsed separator, removes shimmer-text, and renders thinking directly in chronological order", () => {
+test("flat main chat decouples elapsed separator, removes shimmer-text, and renders single-layer collapsible thinking in chronological order", () => {
   const sb = createFlatRenderSandbox();
   const chat = makeChat();
   const mod = chat.members[0];
   mod.runtime.liveWorkLog = [
-    { id: "th_live_1", kind: "thinking", state: "running", text: "第一段实时思考" },
+    { id: "th_live_1", kind: "thinking", state: "running", text: "第一段分析\n正在定位" },
     { id: "tl_1", kind: "tool", state: "done", toolName: "read_file", verb: "Read", target: "src/ui/app.js" },
-    { id: "th_live_2", kind: "thinking", state: "running", text: "第二段实时思考" },
+    { id: "th_live_2", kind: "thinking", state: "running", text: "第二段分析\n最新流式尾巴" },
     { id: "tl_2", kind: "tool", state: "running", toolName: "grep_search", verb: "Search", target: "gc-live-flat" },
   ];
 
-  // Live flat stream: · separator outside [data-elapsed-member], zero shimmer-text, direct thinking blocks interleaved with tools
+  // Live flat stream: · separator outside [data-elapsed-member], zero shimmer-text, single-layer collapsible thinking blocks (collapsed by default) interleaved with tools
   const liveHtml = sb.renderLiveMemberBubbleHtml(chat, mod, { flatMainStream: true });
   assert.match(liveHtml, /<span class="gc-live-flat-status">思考中<\/span>/);
   assert.match(liveHtml, /<span class="gc-live-flat-sep" data-elapsed-sep aria-hidden="true">·<\/span>/);
   assert.match(liveHtml, /<span class="gc-live-flat-elapsed mono" data-elapsed-chat="c1" data-elapsed-member="m_mod">\d+s<\/span>/);
   assert.ok(!liveHtml.includes("shimmer-text"), "flat live stream must not contain shimmer-text animation class");
-  assert.ok(!liveHtml.includes(">实时思考<") && !liveHtml.includes("wl-verb"), "thinking must not be wrapped in collapsible 实时思考 row");
-  assert.ok(!liveHtml.includes(">思考过程<"), "thinking must not be wrapped in 思考过程 row");
-  const idxTh1 = liveHtml.indexOf("第一段实时思考");
+  assert.ok(!liveHtml.includes(">实时思考<") && !liveHtml.includes("wl-verb"), "thinking must not be wrapped in legacy 实时思考 row");
+  assert.ok(!liveHtml.includes(">思考过程<"), "thinking must not be wrapped in legacy 思考过程 row");
+  assert.match(liveHtml, /class="gc-flat-think-group is-live collapsed" data-wl-seg-key="think:th_live_1"/);
+  assert.match(liveHtml, /class="gc-flat-think-head" data-toggle-flat-think="fthink:live:chat:c1:m_mod:th_live_1" aria-expanded="false"/);
+  assert.match(liveHtml, /<span class="gc-flat-think-label">思考<\/span>/);
+  assert.match(liveHtml, /最新流式尾巴/, "live collapsed preview displays latest line");
+  const idxTh1 = liveHtml.indexOf("第一段分析");
   const idxTl1 = liveHtml.indexOf('data-wl-group="live:chat:c1:m_mod:t0"');
-  const idxTh2 = liveHtml.indexOf("第二段实时思考");
+  const idxTh2 = liveHtml.indexOf("第二段分析");
   const idxTl2 = liveHtml.indexOf('data-wl-group="live:chat:c1:m_mod:t1"');
   assert.ok(idxTh1 > 0 && idxTl1 > idxTh1 && idxTh2 > idxTl1 && idxTl2 > idxTh2, "live thinking and tool segments must stay chronologically interleaved");
   assert.match(liveHtml, /调用工具 1 次/, "completed earlier tool batch settles cleanly as 调用工具 1 次");
@@ -640,7 +658,7 @@ test("flat main chat decouples elapsed separator, removes shimmer-text, and rend
   assert.ok(!typingHtml.includes("shimmer-text"), "flat typing line must not use shimmer-text");
   assert.match(typingHtml, /gc-typing-flat-text/);
 
-  // Settled flat main chat message: interleaved thinking & consecutive tool groups (no 思考 X 次)
+  // Settled flat main chat message: default collapsed single-layer thinking blocks interleaved with consecutive tool groups (no 思考 X 次 or 思考过程 nesting)
   const settledItem = {
     id: "m_settled",
     kind: "member",
@@ -648,7 +666,7 @@ test("flat main chat decouples elapsed separator, removes shimmer-text, and rend
     sender: { memberId: "m_mod", role: "moderator", label: "主管理", roleTag: "主管理" },
     text: "最终回复",
     workLog: [
-      { id: "th_1", kind: "thinking", state: "done", text: "思考A\n第二行" },
+      { id: "th_1", kind: "thinking", state: "done", durationMs: 6000, text: "思考A\n第二行" },
       { id: "t_1", kind: "tool", state: "done", toolName: "read_file", verb: "Read", target: "a.js" },
       { id: "t_2", kind: "tool", state: "done", toolName: "read_file", verb: "Read", target: "b.js" },
       { id: "th_2", kind: "thinking", state: "done", text: "思考B" },
@@ -665,6 +683,9 @@ test("flat main chat decouples elapsed separator, removes shimmer-text, and rend
   }).html;
   assert.ok(!settledHtml.includes("思考过程"), "settled flat message must not nest thinking under 思考过程");
   assert.doesNotMatch(settledHtml, /思考\s+\d+\s+次/, "settled flat tool summary must not repeat 思考 X 次");
+  assert.match(settledHtml, /class="gc-flat-think-group collapsed" data-wl-seg-key="think:th_1"/);
+  assert.match(settledHtml, /<span class="gc-flat-think-label">已思考 6s<\/span>/);
+  assert.match(settledHtml, /<span class="gc-flat-think-label">已思考<\/span>/);
   const sA = settledHtml.indexOf("思考A");
   const sG0 = settledHtml.indexOf("调用工具 2 次");
   const sB = settledHtml.indexOf("思考B");
@@ -673,28 +694,114 @@ test("flat main chat decouples elapsed separator, removes shimmer-text, and rend
   assert.match(settledHtml, /data-wl-group="chat:c1:m_settled:t0"/);
   assert.match(settledHtml, /data-wl-group="chat:c1:m_settled:t1"/);
 
+  // Global expandTraces=true expands settled flat thinking blocks
+  sb.state.expandTraces = true;
+  const expandedHtml = sb.renderCollabTimelineItemsHtml({
+    chat,
+    items: [settledItem],
+    members: chat.members,
+    memberById: new Map(chat.members.map((m) => [m.id, m])),
+    activeBusyMembers: [],
+    flatMainStream: true,
+  }).html;
+  assert.match(expandedHtml, /class="gc-flat-think-group" data-wl-seg-key="think:th_1"/);
+  assert.match(expandedHtml, /aria-expanded="true"/);
+  sb.state.expandTraces = false;
+
   // Non-flat drawer path keeps 思考过程 & 思考 X 次 · 工具 Y 次 & shimmer-text
   const nonFlatWl = sb.renderWorkLogGroup(settledItem.workLog, { groupId: "chat:c1:drawer", flat: false });
   assert.match(nonFlatWl, /思考 2 次 · 工具 3 次/);
-  assert.ok(!nonFlatWl.includes("gc-flat-thinking"));
+  assert.ok(!nonFlatWl.includes("gc-flat-think-group"));
   const nonFlatLive = sb.renderLiveMemberBubbleHtml(chat, mod, { idPrefix: "wb-role-live-", flatMainStream: false });
   assert.ok(nonFlatLive.includes("shimmer-text"), "role drawer live keeps existing shimmer-text");
 });
 
-test("updateLiveAreaForSlot patches flat live head and thinking nodes in-place across SSE deltas", () => {
+test("reconcileFlatLiveThinking deduplicates workLog and liveThinkingText across interleaving cases", () => {
+  const { sb } = createLivePatchSandbox();
+
+  // Case A: empty workLog + streaming thinking -> appended streamTail
+  const resA = sb.reconcileFlatLiveThinking([], "正在分析需求");
+  assert.equal(resA.segments.length, 0);
+  assert.equal(resA.streamTail, "正在分析需求");
+
+  // Case B: workLog prefix extended by stream -> merged into same segment (no duplicate)
+  const segB = sb.buildFlatWorkLogSegments([{ id: "th_1", kind: "thinking", text: "正在分析" }], "live:c1:m");
+  const resB = sb.reconcileFlatLiveThinking(segB, "正在分析用户需求并定位文件");
+  assert.equal(resB.segments.length, 1);
+  assert.equal(resB.segments[0].text, "正在分析用户需求并定位文件");
+  assert.equal(resB.streamTail, "");
+
+  // Case C: stream lags behind workLog -> keep fuller workLog text
+  const segC = sb.buildFlatWorkLogSegments([{ id: "th_1", kind: "thinking", text: "正在分析用户需求并定位文件" }], "live:c1:m");
+  const resC = sb.reconcileFlatLiveThinking(segC, "正在分析");
+  assert.equal(resC.segments[0].text, "正在分析用户需求并定位文件");
+  assert.equal(resC.streamTail, "");
+
+  // Case D: multi-segment [think_1, tool_1, think_2] fully covered -> zero duplication
+  const segD = sb.buildFlatWorkLogSegments([
+    { id: "th_1", kind: "thinking", text: "第一段" },
+    { id: "tl_1", kind: "tool", toolName: "read_file", target: "a.js" },
+    { id: "th_2", kind: "thinking", text: "第二段" },
+  ], "live:c1:m");
+  const resD = sb.reconcileFlatLiveThinking(segD, "第一段\n第二段");
+  assert.equal(resD.streamTail, "");
+
+  // Case E: [think_1, tool_1] + new streaming tail -> think_1, tool_1, streamTail after tool
+  const segE = sb.buildFlatWorkLogSegments([
+    { id: "th_1", kind: "thinking", text: "第一段" },
+    { id: "tl_1", kind: "tool", toolName: "read_file", target: "a.js" },
+  ], "live:c1:m");
+  const resE = sb.reconcileFlatLiveThinking(segE, "第一段\n第二段流式输出中");
+  assert.equal(resE.segments.length, 2);
+  assert.equal(resE.streamTail, "第二段流式输出中");
+});
+
+test("turn_stream hides group-actions protocol blocks, isolates sub-roles, preserves manual expand state, and patches in-place", () => {
   const { sb, dom } = createLivePatchSandbox();
+
+  // Backend snapshot emits liveThinkingText
+  const managerSrc = fs.readFileSync(path.join(ROOT, "src/collab-chat-manager.mjs"), "utf8");
+  assert.match(managerSrc, /liveThinkingText:\s*String\(rt\.liveThinkingText \|\| ""\),/);
+
+  // Protocol tail stripping (complete, unclosed, partial opening fence, preserves normal code fences)
+  assert.equal(
+    sb.stripMainStreamProtocolTail("正文结论\n```group-actions\n[{\"type\":\"handoff\"}]\n```"),
+    "正文结论",
+  );
+  assert.equal(
+    sb.stripMainStreamProtocolTail("正文结论\n```group-actions\n[{\"type\":\"han"),
+    "正文结论",
+  );
+  assert.equal(
+    sb.stripMainStreamProtocolTail("正文结论\n```group"),
+    "正文结论",
+  );
+  assert.equal(
+    sb.stripMainStreamProtocolTail("正文结论\n```master-actions\n[]"),
+    "正文结论",
+  );
+  assert.equal(
+    sb.stripMainStreamProtocolTail("示例：\n```js\nconst a = 1;\n```"),
+    "示例：\n```js\nconst a = 1;\n```",
+  );
+
+  // Live DOM patching & SSE turn_stream flow
   const mod = {
     id: "m_mod",
     role: "moderator",
     label: "主管理",
     roleTag: "主管理",
-    currentTask: "修复闪烁",
+    currentTask: "流式输出",
     runtime: {
       busy: true,
+      inTurn: true,
       startedAt: Date.now() - 5000,
       pendingCount: 0,
       lastActivity: "正在思考",
-      liveWorkLog: [{ id: "th_1", kind: "thinking", state: "running", text: "先分析" }],
+      liveWorkLog: [],
+      liveThinkingText: "",
+      liveStreamingText: "",
+      liveStreamSeq: 0,
     },
   };
   const dev = {
@@ -702,7 +809,7 @@ test("updateLiveAreaForSlot patches flat live head and thinking nodes in-place a
     role: "dev",
     label: "研发·前端",
     roleTag: "研发",
-    runtime: { busy: true, progress: { percent: 20 } },
+    runtime: { busy: true, inTurn: true, progress: { percent: 20 } },
   };
   const chat = { id: "c1", members: [mod, dev], timeline: [] };
   sb.state.chats = [chat];
@@ -722,66 +829,115 @@ test("updateLiveAreaForSlot patches flat live head and thinking nodes in-place a
     return { root, slotEl, liveStream };
   };
 
-  // Inline slot path
   const inline = makeContainer(true);
+  sb._visiblePanes = { c1: [{ slotName: "primary", container: inline.root }] };
   sb.updateLiveAreaForSlot("primary", inline.root, { kind: "chat", id: "c1" });
   const head1 = inline.slotEl.querySelector(".gc-live-flat-head");
   const status1 = inline.slotEl.querySelector(".gc-live-flat-status");
   const sep1 = inline.slotEl.querySelector("[data-elapsed-sep]");
   const elapsed1 = inline.slotEl.querySelector("[data-elapsed-member]");
-  const think1 = inline.slotEl.querySelector(".gc-flat-thinking");
-  assert.ok(head1 && status1 && sep1 && elapsed1 && think1);
+  assert.ok(head1 && status1 && sep1 && elapsed1);
   assert.equal(sep1.textContent, "·");
-  assert.equal(think1.textContent, "先分析");
+  assert.ok(inline.slotEl.querySelector(".gc-typing-line.is-flat"), "typing placeholder visible before streaming starts");
+
+  // Non-moderator sub-role turn_stream MUST be ignored completely
+  assert.equal(sb.handleSseTurnStreamEvent({ chatId: "c1", memberId: "m_dev", seq: 1, reset: true, textDelta: "子角色泄漏" }), false);
+  assert.equal(dev.runtime.liveStreamingText || "", "");
 
   // Simulate 1s elapsed timer overwrite: separator stays untouched
   elapsed1.textContent = "6s";
   assert.equal(sep1.textContent, "·");
 
-  // Streaming thinking delta + pending queue pill update
-  mod.runtime.liveWorkLog = [
-    { id: "th_1", kind: "thinking", state: "running", text: "先分析根因，再原地 patch" },
-  ];
-  mod.runtime.pendingCount = 2;
-  sb.updateLiveAreaForSlot("primary", inline.root, { kind: "chat", id: "c1" });
-  assert.equal(inline.slotEl.querySelector(".gc-live-flat-head"), head1, "head DOM instance must not rebuild");
-  assert.equal(inline.slotEl.querySelector(".gc-live-flat-status"), status1, "status DOM instance must not rebuild");
-  assert.equal(inline.slotEl.querySelector("[data-elapsed-sep]"), sep1, "separator DOM instance must not rebuild");
-  assert.equal(inline.slotEl.querySelector("[data-elapsed-member]"), elapsed1, "elapsed DOM instance must not rebuild");
-  assert.equal(inline.slotEl.querySelector(".gc-flat-thinking"), think1, "thinking DOM instance must be reused in place");
-  assert.equal(think1.textContent, "先分析根因，再原地 patch");
-  assert.equal(head1.querySelector("[data-open-queue-popover]")?.textContent, "排队 2 ▾");
+  // Moderator turn_stream thinking delta (seq 1, reset true)
+  assert.equal(sb.handleSseTurnStreamEvent({ chatId: "c1", memberId: "m_mod", seq: 1, reset: true, thinkingDelta: "先分析" }), true);
+  sb.cancelFlatStreamFlush("c1", "m_mod");
+  sb.flushFlatMainStreamForChat("c1", "m_mod");
 
-  // Unrelated sub-role progress update must NOT invalidate moderator live key
+  const thinkGrp = inline.slotEl.querySelector(".gc-flat-think-group");
+  const thinkBody = inline.slotEl.querySelector("[data-flat-think-body]");
+  const thinkPreview = inline.slotEl.querySelector(".gc-flat-think-preview");
+  assert.ok(thinkGrp && thinkBody && thinkPreview);
+  assert.ok(thinkGrp.classList.contains("collapsed"), "live thinking group defaults collapsed");
+  assert.equal(thinkPreview.textContent, "先分析");
+  assert.equal(thinkBody.textContent, "先分析");
+  assert.equal(inline.slotEl.querySelector(".gc-typing-line.is-flat"), null, "typing placeholder hidden once thinking streams");
+
+  // Duplicate / out-of-order seq ignored
+  assert.equal(sb.handleSseTurnStreamEvent({ chatId: "c1", memberId: "m_mod", seq: 1, thinkingDelta: "重复" }), false);
+  assert.equal(mod.runtime.liveThinkingText, "先分析");
+
+  // User manually expands live __stream__ thinking block -> stays open across deltas and when liveWorkLog catches up!
+  sb.state.workGroupState.set("fthink:live:chat:c1:m_mod:__stream__", true);
+  assert.equal(sb.handleSseTurnStreamEvent({ chatId: "c1", memberId: "m_mod", seq: 2, thinkingDelta: "根因\n再原地 patch" }), true);
+  sb.cancelFlatStreamFlush("c1", "m_mod");
+  sb.flushFlatMainStreamForChat("c1", "m_mod");
+  assert.equal(inline.slotEl.querySelector(".gc-flat-think-group"), thinkGrp, "thinking group DOM instance reused");
+  assert.equal(inline.slotEl.querySelector("[data-flat-think-body]"), thinkBody, "thinking body DOM instance reused");
+  assert.equal(thinkGrp.classList.contains("collapsed"), false, "manual open state preserved across SSE deltas");
+  assert.equal(thinkPreview.textContent, "再原地 patch", "preview updates to latest streaming line");
+  assert.equal(thinkBody.textContent, "先分析根因\n再原地 patch");
+
+  // liveWorkLog catches up with think_0: manual open state transfers from __stream__ -> think_0!
+  mod.runtime.liveWorkLog = [{ id: "think_0", kind: "thinking", state: "running", text: "先分析根因\n再原地 patch" }];
+  sb.updateLiveAreaForSlot("primary", inline.root, { kind: "chat", id: "c1" });
+  const caughtUpGrp = inline.slotEl.querySelector(".gc-flat-think-group");
+  assert.equal(caughtUpGrp?.classList?.contains("collapsed"), false, "manual open persists when workLog catches up to think_0");
+  assert.equal(sb.state.workGroupState.get("fthink:live:chat:c1:m_mod:think_0"), true);
+
+  // Result prose streaming with hidden group-actions tail & zero head teardown
+  assert.equal(sb.handleSseTurnStreamEvent({ chatId: "c1", memberId: "m_mod", seq: 3, textDelta: "已完成修复。\n\n```group" }), true);
+  sb.cancelFlatStreamFlush("c1", "m_mod");
+  sb.flushFlatMainStreamForChat("c1", "m_mod");
+  const proseSlot = inline.slotEl.querySelector("[data-live-prose-slot]");
+  assert.ok(proseSlot);
+  assert.match(proseSlot.innerHTML, /已完成修复。/);
+  assert.ok(!proseSlot.innerHTML.includes("group"), "partial ```group fence must be hidden");
+  const writesBeforeProtocolJson = proseSlot.innerHTML;
+  assert.equal(sb.handleSseTurnStreamEvent({ chatId: "c1", memberId: "m_mod", seq: 4, textDelta: "-actions\n[{\"type\":\"handoff\"}]\n```" }), true);
+  sb.cancelFlatStreamFlush("c1", "m_mod");
+  sb.flushFlatMainStreamForChat("c1", "m_mod");
+  assert.equal(proseSlot.innerHTML, writesBeforeProtocolJson, "hidden protocol JSON must not trigger visible prose change");
+
+  // Sync liveKey after turn_stream fast path, then unrelated sub-role progress update must NOT invalidate moderator live key
+  sb.updateLiveAreaForSlot("primary", inline.root, { kind: "chat", id: "c1" });
   const prevKey = sb.state.liveRenderKeys.primary;
   dev.runtime.progress.percent = 80;
   sb.updateLiveAreaForSlot("primary", inline.root, { kind: "chat", id: "c1" });
   assert.equal(sb.state.liveRenderKeys.primary, prevKey, "sub-role progress must not bust moderator liveKey");
 
-  // Interleaved tool arrives after thinking: head & thinking node still preserved
-  mod.runtime.liveWorkLog = [
-    { id: "th_1", kind: "thinking", state: "done", text: "先分析根因，再原地 patch" },
-    { id: "tl_1", kind: "tool", state: "running", toolName: "read_file", verb: "Read", target: "src/ui/app.js" },
-  ];
-  sb.updateLiveAreaForSlot("primary", inline.root, { kind: "chat", id: "c1" });
+  // Exact same head/status/sep/elapsed DOM instances throughout entire turn
   assert.equal(inline.slotEl.querySelector(".gc-live-flat-head"), head1);
-  assert.equal(inline.slotEl.querySelector(".gc-flat-thinking"), think1);
-  assert.ok(inline.slotEl.querySelector(".worklog-group"), "tool group appended after thinking");
+  assert.equal(inline.slotEl.querySelector(".gc-live-flat-status"), status1);
+  assert.equal(inline.slotEl.querySelector("[data-elapsed-sep]"), sep1);
+  assert.equal(inline.slotEl.querySelector("[data-elapsed-member]"), elapsed1);
+
+  // Hand off manual open state to settled message & clear stream buffers
+  const persisted = {
+    id: "msg_final",
+    kind: "member",
+    workLog: [{ id: "think_0", kind: "thinking", state: "done", text: "先分析根因\n再原地 patch" }],
+  };
+  sb.transferLiveFlatThinkState(chat, "m_mod", persisted);
+  assert.equal(sb.state.workGroupState.get("fthink:chat:c1:msg_final:think_0"), true);
+  sb.clearFlatStreamBuffer(chat, "m_mod");
+  assert.equal(mod.runtime.liveStreamingText, "");
+  assert.equal(mod.runtime.liveThinkingText, "");
+  assert.equal(mod.runtime.liveStreamSeq, 0);
 
   // Trailing liveStream fallback path also patches in place
+  mod.runtime.busy = true;
+  mod.runtime.liveThinkingText = "兜底思考";
+  mod.runtime.liveWorkLog = [];
   const fallback = makeContainer(false);
   sb.state.liveRenderKeys.fallback = "";
   sb.updateLiveAreaForSlot("fallback", fallback.root, { kind: "chat", id: "c1" });
   const fbHead = fallback.liveStream.querySelector(".gc-live-flat-head");
-  const fbThink = fallback.liveStream.querySelector(".gc-flat-thinking");
-  mod.runtime.liveWorkLog = [
-    { id: "th_1", kind: "thinking", state: "done", text: "先分析根因，再原地 patch（已补充）" },
-    { id: "tl_1", kind: "tool", state: "done", toolName: "read_file", verb: "Read", target: "src/ui/app.js" },
-  ];
+  const fbBody = fallback.liveStream.querySelector("[data-flat-think-body]");
+  mod.runtime.liveThinkingText = "兜底思考（继续）";
   sb.updateLiveAreaForSlot("fallback", fallback.root, { kind: "chat", id: "c1" });
   assert.equal(fallback.liveStream.querySelector(".gc-live-flat-head"), fbHead, "fallback liveStream head must not rebuild");
-  assert.equal(fallback.liveStream.querySelector(".gc-flat-thinking"), fbThink, "fallback thinking node reused");
-  assert.equal(fbThink.textContent, "先分析根因，再原地 patch（已补充）");
+  assert.equal(fallback.liveStream.querySelector("[data-flat-think-body]"), fbBody, "fallback thinking body reused");
+  assert.equal(fbBody.textContent, "兜底思考（继续）");
 
   // Segmented lazy fallback resolves exact tool segment for :t0 / :t1
   chat.timeline = [
@@ -801,8 +957,123 @@ test("updateLiveAreaForSlot patches flat live head and thinking nodes in-place a
   assert.equal(seg0?.entries?.[0]?.target, "first.js");
   assert.equal(seg1?.entries?.[0]?.target, "second.js");
 
-  // Desktop CSS contract checks for .gc-flat-thinking & .gc-live-flat-sep
+  // Desktop & mobile CSS contracts for .gc-flat-think-group, .gc-live-flat-prose, and .gc-live-flat-sep
   assert.match(stylesCss, /\.gc-main-flat \.gc-live-flat-sep\s*\{/);
-  assert.match(stylesCss, /\.gc-main-flat \.gc-flat-thinking\s*\{[^}]*font-size:\s*13px;[^}]*line-height:\s*1\.62;[^}]*white-space:\s*pre-wrap;[^}]*overflow-wrap:\s*anywhere;/s);
+  assert.match(stylesCss, /\.gc-main-flat \.gc-flat-think-preview\s*\{[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/s);
+  assert.match(stylesCss, /\.gc-main-flat \.gc-flat-think-group\.collapsed \.gc-flat-thinking\s*\{\s*display:\s*none;\s*\}/);
+  assert.match(stylesCss, /\.gc-main-flat \.gc-flat-thinking\s*\{[^}]*border-left:\s*1px solid var\(--border\);[^}]*font-size:\s*13px;[^}]*line-height:\s*1\.62;[^}]*white-space:\s*pre-wrap;[^}]*overflow-wrap:\s*anywhere;/s);
+  assert.match(stylesCss, /\.gc-main-flat \.gc-live-flat-prose:empty\s*\{\s*display:\s*none;\s*\}/);
   assert.match(stylesCss, /\.gc-main-flat \.gc-live-flat-elapsed\s*\{[^}]*font-variant-numeric:\s*tabular-nums;/s);
+  assert.match(mobileCss, /\.gc-main-flat \.gc-flat-think-head\s*\{[^}]*font-size:\s*13px;/s);
+  assert.match(mobileCss, /\.gc-main-flat \.gc-live-flat-prose\s*\{[^}]*min-width:\s*0;[^}]*max-width:\s*100%;/s);
+});
+
+test("manual expand state survives busy:false before message_appended race, repeated idle ticks, and expires cleanly across turns", () => {
+  const { sb, dom } = createLivePatchSandbox();
+  const mod = {
+    id: "m_mod",
+    role: "moderator",
+    label: "主管理",
+    roleTag: "主管理",
+    runtime: {
+      busy: true,
+      inTurn: true,
+      startedAt: Date.now() - 4000,
+      pendingCount: 0,
+      lastActivity: "正在思考",
+      liveWorkLog: [{ id: "think_0", kind: "thinking", state: "running", text: "分析竞态问题" }],
+      liveThinkingText: "分析竞态问题",
+      liveStreamingText: "结论",
+      liveStreamSeq: 2,
+    },
+  };
+  const chat = { id: "c1", members: [mod], timeline: [] };
+  sb.state.chats = [chat];
+
+  const root = dom.document.createElement("div");
+  const pane = dom.document.createElement("div");
+  pane.className = "gc-pane";
+  pane.setAttribute("data-chat-pane-id", "c1");
+  root.appendChild(pane);
+  const slotEl = dom.document.createElement("div");
+  slotEl.setAttribute("data-live-member-slot", "m_mod");
+  pane.appendChild(slotEl);
+  const liveStream = dom.document.createElement("div");
+  liveStream.setAttribute("data-live-stream", "");
+  pane.appendChild(liveStream);
+  sb._visiblePanes = { c1: [{ slotName: "primary", container: root }] };
+
+  // 1. User manually expands live think_0
+  sb.state.workGroupState.set("fthink:live:chat:c1:m_mod:think_0", true);
+  sb.updateLiveAreaForSlot("primary", root, { kind: "chat", id: "c1" });
+  assert.equal(slotEl.querySelector(".gc-flat-think-group")?.classList?.contains("collapsed"), false);
+
+  // 2. member_progress({ busy: false }) arrives FIRST (before message_appended)
+  mod.runtime.busy = false;
+  mod.runtime.inTurn = false;
+  sb.updateLiveAreaForSlot("primary", root, { kind: "chat", id: "c1" });
+  assert.equal(sb.state.workGroupState.has("fthink:live:chat:c1:m_mod:think_0"), false, "live key cleaned on idle");
+
+  // Repeated idle updateLiveAreaForSlot must NOT clobber stashed open IDs
+  sb.state.liveRenderKeys.primary = "";
+  sb.updateLiveAreaForSlot("primary", root, { kind: "chat", id: "c1" });
+
+  // 3. ~120ms later message_appended arrives -> transfers stashed open state to settled message!
+  const settledMsg = {
+    id: "msg_race",
+    kind: "member",
+    workLog: [{ id: "think_0", kind: "thinking", state: "done", text: "分析竞态问题" }],
+  };
+  sb.transferLiveFlatThinkState(chat, "m_mod", settledMsg);
+  assert.equal(sb.state.workGroupState.get("fthink:chat:c1:msg_race:think_0"), true, "settled think_0 must stay expanded after busy:false -> message_appended");
+  const settledHtml = sb.renderWorkLogGroup(settledMsg.workLog, { groupId: "chat:c1:msg_race", flat: true });
+  assert.match(settledHtml, /class="gc-flat-think-group" data-wl-seg-key="think:think_0"/);
+  assert.match(settledHtml, /aria-expanded="true"/);
+
+  // Single-use: a second message_appended must NOT inherit the prior turn's stash
+  const secondMsg = {
+    id: "msg_next",
+    kind: "member",
+    workLog: [{ id: "think_0", kind: "thinking", state: "done", text: "下一轮思考" }],
+  };
+  sb.transferLiveFlatThinkState(chat, "m_mod", secondMsg);
+  assert.equal(sb.state.workGroupState.has("fthink:chat:c1:msg_next:think_0"), false, "stash must not leak to later messages");
+
+  // 4. Cross-turn safety: new turn turn_stream(reset:true) clears any unconsumed stash
+  sb.state.workGroupState.set("fthink:live:chat:c1:m_mod:think_0", true);
+  mod.runtime.busy = true;
+  mod.runtime.inTurn = true;
+  sb.updateLiveAreaForSlot("primary", root, { kind: "chat", id: "c1" });
+  mod.runtime.busy = false;
+  mod.runtime.inTurn = false;
+  sb.updateLiveAreaForSlot("primary", root, { kind: "chat", id: "c1" });
+  mod.runtime.busy = true;
+  mod.runtime.inTurn = true;
+  sb.handleSseTurnStreamEvent({ chatId: "c1", memberId: "m_mod", seq: 1, reset: true, thinkingDelta: "新一轮" });
+  sb.cancelFlatStreamFlush("c1", "m_mod");
+  sb.transferLiveFlatThinkState(chat, "m_mod", {
+    id: "msg_after_reset",
+    kind: "member",
+    workLog: [{ id: "think_0", kind: "thinking", state: "done", text: "新一轮" }],
+  });
+  assert.equal(sb.state.workGroupState.has("fthink:chat:c1:msg_after_reset:think_0"), false, "reset:true must clear unconsumed stash");
+
+  // 5. TTL guard: expired stash (>30s) is ignored
+  sb.state.workGroupState.set("fthink:live:chat:c1:m_mod:think_0", true);
+  mod.runtime.busy = false;
+  mod.runtime.inTurn = false;
+  sb.state.liveRenderKeys.primary = "";
+  sb.updateLiveAreaForSlot("primary", root, { kind: "chat", id: "c1" });
+  const realNow = Date.now;
+  try {
+    sb.Date.now = () => realNow() + 60_000;
+    sb.transferLiveFlatThinkState(chat, "m_mod", {
+      id: "msg_expired",
+      kind: "member",
+      workLog: [{ id: "think_0", kind: "thinking", state: "done", text: "过期思考" }],
+    });
+    assert.equal(sb.state.workGroupState.has("fthink:chat:c1:msg_expired:think_0"), false, "expired stash must not transfer");
+  } finally {
+    sb.Date.now = realNow;
+  }
 });

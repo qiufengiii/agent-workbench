@@ -10874,14 +10874,73 @@ html.dark .rewind-cp-card.is-highlighted {
 .gc-main-flat .gc-flat-wl-flow {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
   min-width: 0;
   max-width: 100%;
 }
-.gc-main-flat .gc-flat-thinking {
-  margin: 0;
-  padding: 0;
+.gc-main-flat .gc-flat-think-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  max-width: 100%;
+}
+.gc-main-flat .gc-flat-think-head {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  max-width: 100%;
+  min-width: 0;
+  gap: 5px;
+  padding: 2px 4px 2px 0;
   border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  opacity: 0.9;
+  font-size: 12.6px;
+  line-height: 1.45;
+  text-align: left;
+  cursor: pointer;
+}
+.gc-main-flat .gc-flat-think-head:hover {
+  color: var(--text);
+  opacity: 1;
+}
+.gc-main-flat .gc-flat-think-label {
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-weight: 500;
+}
+.gc-main-flat .gc-flat-think-sep {
+  flex-shrink: 0;
+  opacity: 0.55;
+  user-select: none;
+}
+.gc-main-flat .gc-flat-think-preview {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0.84;
+}
+.gc-main-flat .gc-flat-think-head .wl-chevron {
+  flex-shrink: 0;
+  opacity: 0.52;
+  transition: transform 0.14s ease, opacity 0.14s ease;
+}
+.gc-main-flat .gc-flat-think-group:not(.collapsed) .gc-flat-think-head .wl-chevron {
+  transform: rotate(90deg);
+}
+.gc-main-flat .gc-flat-think-group.collapsed .gc-flat-thinking {
+  display: none;
+}
+.gc-main-flat .gc-flat-thinking {
+  margin: 2px 0 3px 6px;
+  padding: 1px 0 2px 12px;
+  border: none;
+  border-left: 1px solid var(--border);
   background: transparent;
   color: var(--text-secondary);
   font-size: 13px;
@@ -10891,6 +10950,16 @@ html.dark .rewind-cp-card.is-highlighted {
   word-break: break-word;
   min-width: 0;
   max-width: 100%;
+}
+.gc-main-flat .gc-live-flat-prose:empty {
+  display: none;
+}
+.gc-main-flat .gc-live-flat-prose {
+  min-width: 0;
+  max-width: 100%;
+  background: transparent;
+  border: none;
+  padding: 0;
 }
 .gc-main-flat .gc-typing-line.is-flat {
   padding: 2px 0;
