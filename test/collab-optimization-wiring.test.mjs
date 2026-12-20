@@ -146,11 +146,62 @@ test("1 & 2. Layered prompt compilation, on-demand incremental L1 packs, hash-di
     config: { legacyFullPrompt: true },
   });
   assert.ok(compactStr.length < legacyStr.length * 0.35);
+  assert.match(compactStr, /防幻觉/);
+  assert.match(legacyStr, /反偷懒与防幻觉铁律/);
   assert.match(legacyStr, /WORKBENCH_BROWSER_CTL/);
 
   // Delete chat resets tracker cache for chat
   await mgr.deleteChat(chat.id);
   assert.equal(mgr.getContextDeltaStats().trackedKeys, 0);
+});
+
+test("11. CollabChatManager passes effective permissionMode to inspectTurnCompletion so readonly chats skip lazy-deferral retries", async (t) => {
+  const tmpDir = makeTempDir();
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  let devTurns = 0;
+  const sessionFactory = createFakeSessionFactory(() => {
+    devTurns += 1;
+    return {
+      conversation_id: "conv_ro_dev",
+      response: "当前方案供参考，其余文件请自行修改。",
+      workLog: [],
+    };
+  });
+
+  const mgr = new CollabChatManager({
+    rootDir: tmpDir,
+    sessionFactory,
+    logger: makeSilentLogger(),
+    config: { zombieSweepIntervalMs: 0, verifyMaxAttempts: 2 },
+  });
+  t.after(() => mgr.stop());
+
+  const chat = mgr.createChat({
+    title: "只读模式防误拦测试",
+    defaultCwd: tmpDir,
+    permissionMode: "readonly",
+    initialRoles: ["dev"],
+  });
+  await mgr.sendOwnerMessage(chat.id, "@研发 分析一下修改建议");
+  assert.equal(devTurns, 1, "readonly chat must NOT trigger lazy-deferral auto-retry");
+  const dev = mgr.getChat(chat.id).members.find((m) => m.role === "dev");
+  assert.equal(dev.runtime.verification.status, "passed");
+  assert.equal(dev.runtime.verification.attempts, 0);
+
+  // Plan mode on a full_auto chat must also skip lazy-deferral retries
+  const planChat = mgr.createChat({
+    title: "Plan模式防误拦测试",
+    defaultCwd: tmpDir,
+    permissionMode: "full_auto",
+    initialRoles: ["dev"],
+  });
+  devTurns = 0;
+  await mgr.sendOwnerMessage(planChat.id, "@研发 输出改造方案", { mode: "plan" });
+  assert.equal(devTurns, 1, "plan mode turn must NOT trigger lazy-deferral auto-retry");
+  const planDev = mgr.getChat(planChat.id).members.find((m) => m.role === "dev");
+  assert.equal(planDev.runtime.verification.status, "passed");
+  assert.equal(planDev.runtime.verification.attempts, 0);
 });
 
 test("3. Fast routing model tiering honors autoModelTiering, never overrides locked member.model, and skips single-worker wrapup", async (t) => {
