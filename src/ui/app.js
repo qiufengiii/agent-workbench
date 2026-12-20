@@ -2148,7 +2148,7 @@ function purgeWorkLogLazyCachesForPrefix(prefix) {
   }
 }
 
-function renderWorkLogRow(entry, rowKey, isOpen, { lazyDetails = false } = {}) {
+function renderWorkLogRow(entry, rowKey, isOpen, { lazyDetails = false, flat = false } = {}) {
   const isRunning = entry.state === "running";
   const isError = entry.state === "error";
   const hasDetails = hasWorkRowDetails(entry);
@@ -2164,9 +2164,11 @@ function renderWorkLogRow(entry, rowKey, isOpen, { lazyDetails = false } = {}) {
   if (entry.kind === "thinking") {
     const firstLine = String(entry.text || "").replace(/\s+/g, " ").trim().slice(0, 92);
     const iconHtml = `<span class="wl-icon">${SVG.brain}</span>`;
-    const verbHtml = isRunning
+    const verbHtml = isRunning && !flat
       ? '<span class="wl-verb shimmer-text">实时思考</span>'
-      : '<span class="wl-verb">思考过程</span>';
+      : isRunning
+        ? '<span class="wl-verb">实时思考</span>'
+        : '<span class="wl-verb">思考过程</span>';
     const trailingParts = [];
     if (entry.thinkingTokens > 0) trailingParts.push(`<span>${entry.thinkingTokens} tok</span>`);
     if (entry.durationMs > 0) trailingParts.push(`<span>${fmtDuration(entry.durationMs)}</span>`);
@@ -2194,7 +2196,7 @@ function renderWorkLogRow(entry, rowKey, isOpen, { lazyDetails = false } = {}) {
       : "wl-icon";
   const iconHtml = `<span class="${isRunning ? "wl-icon" : iconCls}">${toolIconSvg(entry)}</span>`;
 
-  const verbHtml = isRunning
+  const verbHtml = isRunning && !flat
     ? `<span class="wl-verb shimmer-text">${esc(entry.verb || "Running")}</span>`
     : `<span class="wl-verb">${esc(entry.verb || "Called")}</span>`;
 
@@ -2665,7 +2667,7 @@ function computeLiveWorkLogSig(workLog, fallbackActivity = "") {
   return `${entries.length}|${summary}|${entriesSig}`;
 }
 
-function renderWorkLogRowsHtml(entries, groupId, { lazyDetails = true } = {}) {
+function renderWorkLogRowsHtml(entries, groupId, { lazyDetails = true, flat = false } = {}) {
   // Smart default expansion per row so both short live turns & 30-step MR histories look sharp
   let autoOpenedThink = 0;
   let autoOpenedTool = 0;
@@ -2705,9 +2707,95 @@ function renderWorkLogRowsHtml(entries, groupId, { lazyDetails = true } = {}) {
           isOpen = false;
         }
       }
-      return renderWorkLogRow(entry, rowKey, isOpen, { lazyDetails });
+      return renderWorkLogRow(entry, rowKey, isOpen, { lazyDetails, flat });
     })
     .join("");
+}
+
+function buildFlatWorkLogSegments(entries, groupId = "wl") {
+  const list = Array.isArray(entries) ? entries.filter(Boolean) : [];
+  const segments = [];
+  const seenThinkIds = new Set();
+  for (let i = 0; i < list.length; i++) {
+    const e = list[i];
+    if (e.kind === "thinking") {
+      const text = String(e.text || "").trim();
+      if (!text) continue;
+      let id = e.id != null && String(e.id) !== "" ? String(e.id) : `think_${i}`;
+      if (seenThinkIds.has(id)) id = `${id}_${i}`;
+      seenThinkIds.add(id);
+      segments.push({ kind: "thinking", key: `think:${id}`, id, text, entry: e });
+    } else {
+      const prev = segments[segments.length - 1];
+      if (prev && prev.kind === "tools") {
+        prev.entries.push(e);
+      } else {
+        segments.push({ kind: "tools", entries: [e] });
+      }
+    }
+  }
+  const toolSegCount = segments.filter((s) => s.kind === "tools").length;
+  let toolIdx = 0;
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    if (seg.kind === "tools") {
+      seg.groupId = toolSegCount === 1 ? groupId : `${groupId}:t${toolIdx}`;
+      seg.key = `tools:${seg.groupId}`;
+      seg.isLastToolSeg = toolIdx === toolSegCount - 1;
+      seg.toolSegCount = toolSegCount;
+      toolIdx++;
+    }
+  }
+  return segments;
+}
+
+function computeFlatToolSegSig(seg, { isLive = false, diffStats = null, fallbackActivity = "" } = {}) {
+  const isOpen = state.workGroupState.get(seg.groupId) ? 1 : 0;
+  const diffSig = diffStats ? `${diffStats.added || 0}/${diffStats.removed || 0}` : "";
+  return `${isLive ? 1 : 0}|${isOpen}|${diffSig}|${computeLiveWorkLogSig(seg.entries, isLive ? fallbackActivity : "")}`;
+}
+
+function renderFlatWorkLogSegmentsHtml(
+  entries,
+  {
+    groupId = "wl",
+    isLive = false,
+    titlePrefix = "",
+    diffStats = null,
+    totalDurationMs = 0,
+    hideDuration = false,
+    compactDefault = isLive,
+    fallbackActivity = "",
+  } = {},
+) {
+  const segments = buildFlatWorkLogSegments(entries, groupId);
+  if (!segments.length) return "";
+  const parts = segments.map((seg) => {
+    if (seg.kind === "thinking") {
+      return `<div class="gc-flat-thinking" data-wl-seg-key="${esc(seg.key)}" data-thinking-id="${esc(seg.id)}">${esc(seg.text)}</div>`;
+    }
+    const segHasRunning = seg.entries.some((e) => e.state === "running");
+    const segIsLive = Boolean(isLive && (segHasRunning || seg.isLastToolSeg));
+    const useWholeStats = seg.toolSegCount === 1;
+    const segDiff = useWholeStats ? diffStats : null;
+    const segFallback = segIsLive ? fallbackActivity : "";
+    const segSig = computeFlatToolSegSig(seg, { isLive: segIsLive, diffStats: segDiff, fallbackActivity: segFallback });
+    return renderWorkLogGroup(seg.entries, {
+      groupId: seg.groupId,
+      isLive: segIsLive,
+      titlePrefix: segIsLive ? titlePrefix : "",
+      diffStats: segDiff,
+      totalDurationMs: useWholeStats ? totalDurationMs : 0,
+      hideDuration: useWholeStats ? hideDuration : false,
+      compactDefault,
+      fallbackActivity: segFallback,
+      flat: true,
+      _isFlatToolSegment: true,
+      _flatSegKey: seg.key,
+      _flatSegSig: segSig,
+    });
+  });
+  return `<div class="gc-flat-wl-flow">${parts.join("")}</div>`;
 }
 
 function renderWorkLogGroup(
@@ -2722,10 +2810,26 @@ function renderWorkLogGroup(
     compactDefault = isLive,
     fallbackActivity = "",
     flat = false,
+    _isFlatToolSegment = false,
+    _flatSegKey = "",
+    _flatSegSig = "",
   } = {},
 ) {
   const entries = Array.isArray(workLog) ? workLog.filter(Boolean) : [];
   if (!entries.length) return "";
+
+  if (flat && !_isFlatToolSegment) {
+    return renderFlatWorkLogSegmentsHtml(entries, {
+      groupId,
+      isLive,
+      titlePrefix,
+      diffStats,
+      totalDurationMs,
+      hideDuration,
+      compactDefault,
+      fallbackActivity,
+    });
+  }
 
   let thinkCount = 0;
   let toolCount = 0;
@@ -2755,7 +2859,7 @@ function renderWorkLogGroup(
     _wlStoreSet(_wlGroupLazyStore, groupId, { entries, isLive }, _WL_GROUP_LAZY_MAX);
     entriesSlotHtml = `<div class="worklog-entries" data-wl-group-lazy="${esc(groupId)}"></div>`;
   } else {
-    const rowsHtml = renderWorkLogRowsHtml(entries, groupId, { lazyDetails: !isLive });
+    const rowsHtml = renderWorkLogRowsHtml(entries, groupId, { lazyDetails: !isLive, flat });
     entriesSlotHtml = `<div class="worklog-entries">${rowsHtml}</div>`;
   }
 
@@ -2766,7 +2870,9 @@ function renderWorkLogGroup(
       fallbackActivity,
       defaultText: titlePrefix || "正在思考与执行...",
     });
-    summaryText = `<span class="worklog-summary-text shimmer-text">${esc(summaryPlain)}</span>`;
+    summaryText = flat
+      ? `<span class="worklog-summary-text">${esc(summaryPlain)}</span>`
+      : `<span class="worklog-summary-text shimmer-text">${esc(summaryPlain)}</span>`;
   } else {
     const parts = [];
     if (titlePrefix) parts.push(titlePrefix);
@@ -2786,8 +2892,12 @@ function renderWorkLogGroup(
         : `<span class="wl-flat-lead-icon" aria-hidden="true">${SVG.fileText}</span>`
     : "";
 
+  const flatSegAttrs = _isFlatToolSegment
+    ? `${_flatSegKey ? ` data-wl-seg-key="${esc(_flatSegKey)}"` : ""}${_flatSegSig ? ` data-wl-seg-sig="${esc(_flatSegSig)}"` : ""}`
+    : "";
+
   return `
-    <div class="worklog-group ${isLive ? "is-live " : ""}${groupOpen ? "" : "collapsed"}" data-wl-group="${esc(groupId)}"${flat ? ' data-wl-flat="1"' : ""}>
+    <div class="worklog-group ${isLive ? "is-live " : ""}${groupOpen ? "" : "collapsed"}" data-wl-group="${esc(groupId)}"${flat ? ' data-wl-flat="1"' : ""}${flatSegAttrs}>
       <button type="button" class="worklog-summary-btn${isLive ? " is-live" : ""}${flat ? " is-flat" : ""}" data-toggle-workgroup="${esc(groupId)}" aria-expanded="${groupOpen ? "true" : "false"}" title="${esc(summaryPlain)}">
         ${flat ? flatLeadIcon : SVG.chevronDown}
         ${summaryText}
@@ -2801,24 +2911,48 @@ function renderWorkLogGroup(
 function resolveWorkLogEntriesFallback(gid) {
   if (!gid || typeof state === "undefined") return null;
   if (gid.startsWith("chat:")) {
-    const rest = gid.slice(5);
+    let rest = gid.slice(5);
+    let toolSegIdx = -1;
+    const segMatch = rest.match(/:t(\d+)$/);
+    if (segMatch) {
+      toolSegIdx = Number(segMatch[1]);
+      rest = rest.slice(0, -segMatch[0].length);
+    }
     const sep = rest.indexOf(":");
     if (sep > 0) {
       const cid = rest.slice(0, sep);
       const msgId = rest.slice(sep + 1);
       const chat = (state.chats || []).find((c) => c.id === cid);
       const item = (chat?.timeline || []).find((ev) => ev.id === msgId);
-      if (Array.isArray(item?.workLog)) return { entries: item.workLog, isLive: false };
+      if (Array.isArray(item?.workLog)) {
+        if (toolSegIdx >= 0) {
+          const toolSegs = buildFlatWorkLogSegments(item.workLog, `chat:${cid}:${msgId}`).filter((s) => s.kind === "tools");
+          if (toolSegs[toolSegIdx]) return { entries: toolSegs[toolSegIdx].entries, isLive: false };
+        }
+        return { entries: item.workLog, isLive: false };
+      }
     }
   } else if (gid.startsWith("live:chat:")) {
-    const rest = gid.slice(10);
+    let rest = gid.slice(10);
+    let toolSegIdx = -1;
+    const segMatch = rest.match(/:t(\d+)$/);
+    if (segMatch) {
+      toolSegIdx = Number(segMatch[1]);
+      rest = rest.slice(0, -segMatch[0].length);
+    }
     const sep = rest.indexOf(":");
     if (sep > 0) {
       const cid = rest.slice(0, sep);
       const mid = rest.slice(sep + 1);
       const chat = (state.chats || []).find((c) => c.id === cid);
       const member = (chat?.members || []).find((m) => m.id === mid);
-      if (Array.isArray(member?.runtime?.liveWorkLog)) return { entries: member.runtime.liveWorkLog, isLive: true };
+      if (Array.isArray(member?.runtime?.liveWorkLog)) {
+        if (toolSegIdx >= 0) {
+          const toolSegs = buildFlatWorkLogSegments(member.runtime.liveWorkLog, `live:chat:${cid}:${mid}`).filter((s) => s.kind === "tools");
+          if (toolSegs[toolSegIdx]) return { entries: toolSegs[toolSegIdx].entries, isLive: true };
+        }
+        return { entries: member.runtime.liveWorkLog, isLive: true };
+      }
     }
   } else if (gid.startsWith("live:ar:") || gid.startsWith("ar:") || gid.startsWith("ar-err:") || gid.startsWith("audit:") || gid.startsWith("ar-hist:")) {
     const isLive = gid.startsWith("live:ar:");
@@ -2863,7 +2997,8 @@ function hydrateWorkLogGroupElement(groupEl, gid) {
   const payload = _wlGroupLazyStore?.get(gid) || resolveWorkLogEntriesFallback(gid);
   entriesEl.removeAttribute("data-wl-group-lazy");
   if (!payload || !Array.isArray(payload.entries)) return;
-  entriesEl.innerHTML = renderWorkLogRowsHtml(payload.entries, gid, { lazyDetails: !payload.isLive });
+  const isFlatGroup = groupEl.getAttribute?.("data-wl-flat") === "1";
+  entriesEl.innerHTML = renderWorkLogRowsHtml(payload.entries, gid, { lazyDetails: !payload.isLive, flat: isFlatGroup });
   bindWorkLogInteractions(entriesEl);
   if (typeof bindWorkbenchChatLinks === "function") {
     const paneChatId =
@@ -9027,7 +9162,7 @@ function renderLiveMemberBubbleHtml(chat, m, { isParallel = false, idPrefix = "g
     ? `<div class="gc-live-task-strip"><span class="gc-live-task-text" title="${esc(m.currentTask)}">${esc(m.currentTask)}</span></div>`
     : "";
   const fallbackTypingText = normalizeLiveActivityText(rt.lastActivity) || "正在思考与执行...";
-  const wlHtml = wl.length
+  const renderedWl = wl.length
     ? renderWorkLogGroup(wl, {
         groupId: `live:chat:${chat.id}:${m.id}`,
         isLive: true,
@@ -9037,17 +9172,22 @@ function renderLiveMemberBubbleHtml(chat, m, { isParallel = false, idPrefix = "g
         compactDefault: true,
         flat: flatMainStream,
       })
+    : "";
+  const wlHtml = renderedWl
+    ? renderedWl
     : flatMainStream
-      ? `<div class="gc-typing-line is-flat">
-           <span class="wl-flat-lead-icon" aria-hidden="true">${SVG.terminal}</span>
-           <span class="shimmer-text" title="${esc(fallbackTypingText)}">${esc(fallbackTypingText)}</span>
-         </div>`
+      ? renderFlatLiveTypingLineHtml(fallbackTypingText)
       : `<div class="gc-typing-line">
            <span class="gc-typing-dots"><span></span><span></span><span></span></span>
            <span class="shimmer-text" title="${esc(fallbackTypingText)}">${esc(fallbackTypingText)}</span>
          </div>`;
   const showRoleBadge = shouldShowRoleBadge({ label: m.label, roleTag: m.roleTag || m.role });
   const progressHtml = renderLiveProgressBlockHtml(chat, m);
+  const progStepsOpen = !state.liveStepsCollapsed?.has?.(`${chat.id}:${m.id}`) ? 1 : 0;
+  const progSig =
+    typeof computeMemberProgressSig === "function"
+      ? `${computeMemberProgressSig(m)}|${progStepsOpen}`
+      : `${progressHtml.length}|${progStepsOpen}`;
   const isQueuePopOpen = Boolean(
     state.openQueuePopover &&
       state.openQueuePopover.chatId === chat.id &&
@@ -9058,8 +9198,9 @@ function renderLiveMemberBubbleHtml(chat, m, { isParallel = false, idPrefix = "g
   <div class="gc-row gc-row-member gc-row-live gc-row-live-flat" id="${esc(idPrefix)}${esc(m.id)}" data-role="${esc(m.role || "moderator")}">
     <div class="gc-msg-col gc-msg-col-flat">
       <div class="gc-live-flat-head">
-        <span class="gc-live-flat-status"><span class="shimmer-text">思考中</span></span>
-        ${elapsed ? `<span class="gc-live-flat-elapsed mono" data-elapsed-chat="${esc(chat.id)}" data-elapsed-member="${esc(m.id)}">· ${esc(elapsed)}</span>` : ""}
+        <span class="gc-live-flat-status">思考中</span>
+        <span class="gc-live-flat-sep${elapsed ? "" : " hidden"}" data-elapsed-sep aria-hidden="true">·</span>
+        <span class="gc-live-flat-elapsed mono${elapsed ? "" : " hidden"}" data-elapsed-chat="${esc(chat.id)}" data-elapsed-member="${esc(m.id)}">${esc(elapsed)}</span>
         ${pendingCount > 0 ? `<button type="button" class="gc-queue-pill${isQueuePopOpen ? " is-open" : ""}" data-open-queue-popover="${esc(m.id)}" data-queue-chat-id="${esc(chat.id)}" title="点击查看并管理排队消息" aria-expanded="${isQueuePopOpen ? "true" : "false"}">排队 ${pendingCount} ▾</button>` : ""}
         ${
           isParallel
@@ -9069,10 +9210,10 @@ function renderLiveMemberBubbleHtml(chat, m, { isParallel = false, idPrefix = "g
             : ""
         }
       </div>
-      ${progressHtml}
+      <div class="gc-live-prog-slot" data-live-prog-slot data-prog-sig="${esc(progSig)}">${progressHtml}</div>
       <div class="gc-live-flat-body">
-        ${taskStripHtml}
-        ${wlHtml}
+        <div class="gc-live-task-slot" data-live-task-slot data-task-text="${esc(m.currentTask || "")}">${taskStripHtml}</div>
+        <div class="gc-live-wl-slot" data-live-wl-slot>${wlHtml}</div>
       </div>
     </div>
   </div>`;
@@ -9104,6 +9245,245 @@ function renderLiveMemberBubbleHtml(chat, m, { isParallel = false, idPrefix = "g
       </div>
     </div>
   </div>`;
+}
+
+function renderFlatLiveTypingLineHtml(fallbackTypingText) {
+  return `<div class="gc-typing-line is-flat">
+           <span class="wl-flat-lead-icon" aria-hidden="true">${SVG.terminal}</span>
+           <span class="gc-typing-flat-text" title="${esc(fallbackTypingText)}">${esc(fallbackTypingText)}</span>
+         </div>`;
+}
+
+function parseFirstHtmlElement(html) {
+  if (typeof document === "undefined" || typeof document.createElement !== "function") return null;
+  const tmp = document.createElement("div");
+  tmp.innerHTML = String(html || "").trim();
+  return tmp.firstElementChild || null;
+}
+
+function patchFlatLiveMemberElement(existingEl, container, chat, m, { isParallel = false } = {}) {
+  if (!existingEl || typeof existingEl.querySelector !== "function") return { patched: false, dirty: false };
+  const headEl = existingEl.querySelector(".gc-live-flat-head");
+  const wlSlot = existingEl.querySelector("[data-live-wl-slot]");
+  if (!headEl || !wlSlot) return { patched: false, dirty: false };
+
+  const rt = m.runtime || {};
+  const elapsed = rt.startedAt ? fmtDuration(Math.max(0, Date.now() - rt.startedAt)) : "";
+  const pendingCount = rt.pendingCount || 0;
+  const isQueuePopOpen = Boolean(
+    state.openQueuePopover &&
+      state.openQueuePopover.chatId === chat.id &&
+      state.openQueuePopover.memberId === m.id,
+  );
+  let dirty = false;
+
+  // Update elapsed text and static separator visibility without touching .gc-live-flat-head or .gc-live-flat-status
+  const sepEl = headEl.querySelector("[data-elapsed-sep]");
+  if (sepEl) sepEl.classList?.toggle?.("hidden", !elapsed);
+  const elapsedEl = headEl.querySelector("[data-elapsed-member]");
+  if (elapsedEl) {
+    elapsedEl.classList?.toggle?.("hidden", !elapsed);
+    if (elapsedEl.textContent !== elapsed) elapsedEl.textContent = elapsed;
+  }
+
+  // Queue pill in head (in-place update/insert/remove)
+  const existingQ = headEl.querySelector("[data-open-queue-popover]");
+  if (pendingCount > 0) {
+    const qLabel = `排队 ${pendingCount} ▾`;
+    if (existingQ) {
+      existingQ.classList?.toggle?.("is-open", isQueuePopOpen);
+      existingQ.setAttribute?.("aria-expanded", isQueuePopOpen ? "true" : "false");
+      if (existingQ.textContent !== qLabel) existingQ.textContent = qLabel;
+    } else {
+      const qNode = parseFirstHtmlElement(
+        `<button type="button" class="gc-queue-pill${isQueuePopOpen ? " is-open" : ""}" data-open-queue-popover="${esc(m.id)}" data-queue-chat-id="${esc(chat.id)}" title="点击查看并管理排队消息" aria-expanded="${isQueuePopOpen ? "true" : "false"}">${esc(qLabel)}</button>`,
+      );
+      if (qNode) {
+        const beforeEl = headEl.querySelector(".gc-live-head-actions");
+        if (beforeEl && typeof headEl.insertBefore === "function") headEl.insertBefore(qNode, beforeEl);
+        else headEl.appendChild?.(qNode);
+        bindQueuePopoverTriggers(headEl, container, chat);
+      }
+    }
+  } else if (existingQ) {
+    existingQ.remove?.();
+  }
+
+  // Parallel abort button in head (in-place update/insert/remove)
+  const existingAct = headEl.querySelector(".gc-live-head-actions");
+  if (isParallel) {
+    const abortTitle = `定向打断 ${m.label}${pendingCount > 0 ? " 并清空排队" : ""}`;
+    const abortLabel = `定向打断 ${m.label}`;
+    if (existingAct) {
+      const btn = existingAct.querySelector("[data-abort-member]");
+      if (btn) {
+        if (btn.getAttribute?.("title") !== abortTitle) btn.setAttribute?.("title", abortTitle);
+        if (btn.getAttribute?.("aria-label") !== abortLabel) btn.setAttribute?.("aria-label", abortLabel);
+      }
+    } else {
+      const actNode = parseFirstHtmlElement(
+        `<div class="gc-live-head-actions"><button type="button" class="gc-live-abort-x" data-abort-member="${esc(m.id)}" data-clear-queue="1" title="${esc(abortTitle)}" aria-label="${esc(abortLabel)}">${SVG.close}</button></div>`,
+      );
+      if (actNode) {
+        headEl.appendChild?.(actNode);
+        bindMemberInterruptButtons(actNode, chat);
+      }
+    }
+  } else if (existingAct) {
+    existingAct.remove?.();
+  }
+
+  // Progress slot (sig-gated so unchanged progress never re-renders)
+  const progSlot = existingEl.querySelector("[data-live-prog-slot]");
+  if (progSlot) {
+    const progStepsOpen = !state.liveStepsCollapsed?.has?.(`${chat.id}:${m.id}`) ? 1 : 0;
+    const progSig =
+      typeof computeMemberProgressSig === "function"
+        ? `${computeMemberProgressSig(m)}|${progStepsOpen}`
+        : "";
+    if (!progSig || progSlot.dataset?.progSig !== progSig) {
+      if (progSlot.dataset) progSlot.dataset.progSig = progSig;
+      progSlot.innerHTML = renderLiveProgressBlockHtml(chat, m);
+      bindLiveProgressInteractions(progSlot);
+      dirty = true;
+    }
+  }
+
+  // Task strip slot (only update when task text changes)
+  const taskSlot = existingEl.querySelector("[data-live-task-slot]");
+  if (taskSlot) {
+    const nextTask = m.currentTask || "";
+    if (taskSlot.dataset?.taskText !== nextTask) {
+      if (taskSlot.dataset) taskSlot.dataset.taskText = nextTask;
+      taskSlot.innerHTML = nextTask
+        ? `<div class="gc-live-task-strip"><span class="gc-live-task-text" title="${esc(nextTask)}">${esc(nextTask)}</span></div>`
+        : "";
+      dirty = true;
+    }
+  }
+
+  // WorkLog & thinking slot (in-place segment reconciliation keeps thinking text nodes alive)
+  const wl = Array.isArray(rt.liveWorkLog) ? rt.liveWorkLog : [];
+  const liveGroupId = `live:chat:${chat.id}:${m.id}`;
+  const segments = buildFlatWorkLogSegments(wl, liveGroupId);
+  if (!segments.length) {
+    const fallbackTypingText = normalizeLiveActivityText(rt.lastActivity) || "正在思考与执行...";
+    const typingEl = wlSlot.querySelector(".gc-typing-line.is-flat");
+    const textEl = typingEl?.querySelector(".gc-typing-flat-text");
+    if (typingEl && textEl && !wlSlot.querySelector(".gc-flat-wl-flow")) {
+      if (textEl.textContent !== fallbackTypingText) {
+        textEl.textContent = fallbackTypingText;
+        textEl.setAttribute?.("title", fallbackTypingText);
+        dirty = true;
+      }
+    } else {
+      wlSlot.innerHTML = renderFlatLiveTypingLineHtml(fallbackTypingText);
+      dirty = true;
+    }
+    return { patched: true, dirty };
+  }
+
+  let flowEl = wlSlot.querySelector(".gc-flat-wl-flow");
+  if (!flowEl || typeof document === "undefined" || typeof document.createElement !== "function") {
+    if (!flowEl && typeof document !== "undefined" && typeof document.createElement === "function") {
+      flowEl = document.createElement("div");
+      flowEl.className = "gc-flat-wl-flow";
+      wlSlot.innerHTML = "";
+      wlSlot.appendChild(flowEl);
+      dirty = true;
+    } else {
+      wlSlot.innerHTML = renderFlatWorkLogSegmentsHtml(wl, {
+        groupId: liveGroupId,
+        isLive: true,
+        titlePrefix: "正在思考与执行...",
+        fallbackActivity: rt.lastActivity || "",
+        diffStats: rt.diffStats,
+        compactDefault: true,
+      });
+      bindWorkLogInteractions(wlSlot);
+      return { patched: true, dirty: true };
+    }
+  }
+
+  const existingByKey = new Map();
+  const curChildren = Array.from(flowEl.children || []);
+  for (const child of curChildren) {
+    const key = child.getAttribute?.("data-wl-seg-key");
+    if (key) existingByKey.set(key, child);
+  }
+
+  const desiredNodes = [];
+  for (const seg of segments) {
+    const existingNode = existingByKey.get(seg.key) || null;
+    if (seg.kind === "thinking") {
+      if (existingNode && existingNode.classList?.contains?.("gc-flat-thinking")) {
+        if (existingNode.textContent !== seg.text) {
+          existingNode.textContent = seg.text;
+          dirty = true;
+        }
+        desiredNodes.push(existingNode);
+      } else {
+        const node = document.createElement("div");
+        node.className = "gc-flat-thinking";
+        node.setAttribute("data-wl-seg-key", seg.key);
+        node.setAttribute("data-thinking-id", seg.id);
+        node.textContent = seg.text;
+        desiredNodes.push(node);
+        dirty = true;
+      }
+    } else {
+      const segHasRunning = seg.entries.some((e) => e.state === "running");
+      const segIsLive = Boolean(segHasRunning || seg.isLastToolSeg);
+      const useWholeStats = seg.toolSegCount === 1;
+      const segDiff = useWholeStats ? rt.diffStats : null;
+      const segFallback = segIsLive ? rt.lastActivity || "" : "";
+      const segSig = computeFlatToolSegSig(seg, { isLive: segIsLive, diffStats: segDiff, fallbackActivity: segFallback });
+      if (
+        existingNode &&
+        existingNode.classList?.contains?.("worklog-group") &&
+        existingNode.getAttribute?.("data-wl-seg-sig") === segSig
+      ) {
+        desiredNodes.push(existingNode);
+      } else {
+        const node = parseFirstHtmlElement(
+          renderWorkLogGroup(seg.entries, {
+            groupId: seg.groupId,
+            isLive: segIsLive,
+            titlePrefix: segIsLive ? "正在思考与执行..." : "",
+            diffStats: segDiff,
+            totalDurationMs: 0,
+            hideDuration: false,
+            compactDefault: true,
+            fallbackActivity: segFallback,
+            flat: true,
+            _isFlatToolSegment: true,
+            _flatSegKey: seg.key,
+            _flatSegSig: segSig,
+          }),
+        );
+        if (node) {
+          bindWorkLogInteractions(node);
+          desiredNodes.push(node);
+          dirty = true;
+        }
+      }
+    }
+  }
+
+  for (let i = 0; i < desiredNodes.length; i++) {
+    const targetNode = desiredNodes[i];
+    const atIndex = flowEl.children[i];
+    if (atIndex !== targetNode) {
+      flowEl.insertBefore(targetNode, atIndex || null);
+      dirty = true;
+    }
+  }
+  while (flowEl.children.length > desiredNodes.length) {
+    flowEl.children[flowEl.children.length - 1].remove();
+    dirty = true;
+  }
+
+  return { patched: true, dirty };
 }
 
 function hasAttachedBarContent(bar) {
@@ -9232,11 +9612,6 @@ function updateLiveAreaForSlot(slotName, container, view, { skipAutoScroll = fal
       const diffSig = rt.diffStats ? `${rt.diffStats.added || 0}/${rt.diffStats.removed || 0}` : "";
       return `${m.id}:${m.specialty || ""}:${m.currentTask || ""}:${rt.busy ? 1 : 0}:${rt.inTurn ? 1 : 0}:${rt.startedAt || 0}:${rt.depsWarming ? 1 : 0}:${computePendingJobsSig(rt)}:${rt.lastActivity || ""}:${diffSig}:${computeLiveWorkLogSig(wl, rt.lastActivity)}:${stepsOpen}:${computeMemberProgressSig(m)}`;
     }),
-    ...allMembers.map((m) => {
-      const p = m.runtime?.progress;
-      const v = m.runtime?.verification;
-      return `${m.id}:${m.status || ""}:${m.runtime?.busy ? 1 : 0}:${m.runtime?.compacting ? 1 : 0}:${m.runtime?.compactingMode || ""}:${p?.source || ""}:${p?.percent ?? ""}:${p?.status || ""}:${p?.currentStepIndex || 0}:${p?.currentDetail || ""}:${v?.status || ""}:${v?.attempts || 0}:${v?.checkedAt || 0}`;
-    }),
   ].join("||");
   if (typeof syncFailedMessageRetryButtons === "function") {
     syncFailedMessageRetryButtons(container, chat);
@@ -9356,7 +9731,7 @@ function updateLiveAreaForSlot(slotName, container, view, { skipAutoScroll = fal
   });
 
   const updatedLiveRoots = [];
-  const fallbackHtmlParts = [];
+  const fallbackMembers = [];
   for (const m of activeBusy) {
     const slotEl = slotEls.get(m.id);
     if (slotEl) {
@@ -9376,6 +9751,17 @@ function updateLiveAreaForSlot(slotName, container, view, { skipAutoScroll = fal
       slotEl.classList.remove("hidden");
       if (!slotEl.dataset || slotEl.dataset.liveMemberSig !== memberLiveSig || !slotEl.innerHTML) {
         if (slotEl.dataset) slotEl.dataset.liveMemberSig = memberLiveSig;
+        const existingFlat =
+          typeof slotEl.querySelector === "function"
+            ? slotEl.querySelector(`#gc-live-${CSS.escape(m.id)}.gc-row-live-flat`)
+            : null;
+        if (existingFlat) {
+          const patchRes = patchFlatLiveMemberElement(existingFlat, container, chat, m, { isParallel: isParallelRun });
+          if (patchRes.patched) {
+            if (patchRes.dirty) updatedLiveRoots.push(existingFlat);
+            continue;
+          }
+        }
         slotEl.innerHTML = renderLiveMemberBubbleHtml(chat, m, { isParallel: isParallelRun, flatMainStream: true });
         bindWorkLogInteractions(slotEl);
         bindMemberInterruptButtons(slotEl, chat);
@@ -9384,21 +9770,61 @@ function updateLiveAreaForSlot(slotName, container, view, { skipAutoScroll = fal
         updatedLiveRoots.push(slotEl);
       }
     } else {
-      fallbackHtmlParts.push(renderLiveMemberBubbleHtml(chat, m, { isParallel: isParallelRun, flatMainStream: true }));
+      fallbackMembers.push(m);
     }
   }
 
   if (liveStream) {
-    const fallbackHtml = fallbackHtmlParts.join("");
-    liveStream.classList.toggle("hidden", !fallbackHtml);
-    if (liveStream.innerHTML !== fallbackHtml) {
-      liveStream.innerHTML = fallbackHtml;
-      if (fallbackHtml) {
-        bindWorkLogInteractions(liveStream);
-        bindMemberInterruptButtons(liveStream, chat);
-        bindLiveProgressInteractions(liveStream);
-        bindQueuePopoverTriggers(liveStream, container, chat);
-        updatedLiveRoots.push(liveStream);
+    const hasFallback = fallbackMembers.length > 0;
+    liveStream.classList.toggle("hidden", !hasFallback);
+    const canPatchStream =
+      typeof liveStream.querySelector === "function" &&
+      typeof liveStream.appendChild === "function" &&
+      liveStream.children != null;
+    if (!hasFallback) {
+      if (liveStream.innerHTML) liveStream.innerHTML = "";
+    } else if (canPatchStream) {
+      const keepIds = new Set(fallbackMembers.map((m) => `gc-live-${m.id}`));
+      for (const child of Array.from(liveStream.children)) {
+        if (!keepIds.has(child.id) || !child.classList?.contains?.("gc-row-live-flat")) {
+          child.remove?.();
+        }
+      }
+      for (const m of fallbackMembers) {
+        const existingFlat = liveStream.querySelector(`#gc-live-${CSS.escape(m.id)}.gc-row-live-flat`);
+        if (existingFlat) {
+          const patchRes = patchFlatLiveMemberElement(existingFlat, container, chat, m, { isParallel: isParallelRun });
+          if (patchRes.patched) {
+            if (patchRes.dirty) updatedLiveRoots.push(existingFlat);
+            continue;
+          }
+          existingFlat.remove?.();
+        }
+        const node = parseFirstHtmlElement(
+          renderLiveMemberBubbleHtml(chat, m, { isParallel: isParallelRun, flatMainStream: true }),
+        );
+        if (node) {
+          liveStream.appendChild(node);
+          bindWorkLogInteractions(node);
+          bindMemberInterruptButtons(node, chat);
+          bindLiveProgressInteractions(node);
+          bindQueuePopoverTriggers(node, container, chat);
+          updatedLiveRoots.push(node);
+        }
+      }
+    } else {
+      const fallbackHtml = fallbackMembers
+        .map((m) => renderLiveMemberBubbleHtml(chat, m, { isParallel: isParallelRun, flatMainStream: true }))
+        .join("");
+      if (liveStream.innerHTML !== fallbackHtml) {
+        liveStream.innerHTML = fallbackHtml;
+        if (fallbackHtml) {
+          bindWorkLogInteractions(liveStream);
+          bindMemberInterruptButtons(liveStream, chat);
+          bindLiveProgressInteractions(liveStream);
+          bindQueuePopoverTriggers(liveStream, container, chat);
+          updatedLiveRoots.push(liveStream);
+        }
       }
     }
   }

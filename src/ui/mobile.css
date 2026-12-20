@@ -2092,6 +2092,11 @@ html.dark .remote-lan-row.is-selected {
   .gc-main-flat .wl-row,
   .gc-main-flat .wl-line,
   .gc-main-flat .gc-live-flat-body,
+  .gc-main-flat .gc-live-prog-slot,
+  .gc-main-flat .gc-live-task-slot,
+  .gc-main-flat .gc-live-wl-slot,
+  .gc-main-flat .gc-flat-wl-flow,
+  .gc-main-flat .gc-flat-thinking,
   .gc-main-flat .gc-alloc-flat,
   .gc-main-flat .gc-alloc-flat-list,
   .gc-main-flat .action-strip-list.is-flat,
@@ -2315,11 +2320,24 @@ html.dark .remote-lan-row.is-selected {
     word-break: break-word;
   }
 
+  .gc-main-flat .gc-flat-thinking {
+    font-size: 14px;
+    line-height: 1.6;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    min-width: 0;
+    max-width: 100%;
+  }
+
   /* Flat Live Stream */
   .gc-main-flat .gc-live-flat-head {
     font-size: 13px;
     line-height: 1.45;
     gap: 5px;
+  }
+  .gc-main-flat .gc-live-flat-sep {
+    font-size: 12px;
   }
   .gc-main-flat .gc-live-flat-elapsed {
     font-size: 12px;
@@ -2333,7 +2351,7 @@ html.dark .remote-lan-row.is-selected {
     margin-top: 3px;
     flex-shrink: 0;
   }
-  .gc-main-flat .gc-typing-line.is-flat .shimmer-text {
+  .gc-main-flat .gc-typing-line.is-flat .gc-typing-flat-text {
     flex: 1 1 0;
     min-width: 0;
     white-space: normal;
