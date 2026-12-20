@@ -13306,8 +13306,22 @@ private final class LockedUseTicketBroker {
     private var listenFd: Int32 = -1
     private var acceptSource: DispatchSourceRead?
     private var boundSocketPath: String = ""
+    private var _onBeforeTicketAllow: (() -> Void)?
     private var cachedRequirement: SecRequirement?
     private var isStarted: Bool = false
+
+    var onBeforeTicketAllow: (() -> Void)? {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return _onBeforeTicketAllow
+        }
+        set {
+            stateLock.lock()
+            _onBeforeTicketAllow = newValue
+            stateLock.unlock()
+        }
+    }
 
     init(isDevMode: Bool, log: @escaping (String) -> Void) {
         self.isDevMode = isDevMode
@@ -13568,6 +13582,23 @@ private final class LockedUseTicketBroker {
         return ticket
     }
 
+    func hasActiveUnconsumedTicket() -> Bool {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard enabled, let ticket = activeTicket else {
+            return false
+        }
+        if ticket.consumed {
+            return false
+        }
+        if nowMs > ticket.expiresAtMs {
+            activeTicket = nil
+            return false
+        }
+        return true
+    }
+
     func revokeAllTickets(reason: String) {
         stateLock.lock()
         let hadTicket = (activeTicket != nil)
@@ -13718,6 +13749,10 @@ private final class LockedUseTicketBroker {
         }
 
         let decision = consumeTicket(nonce: nonce, mechanism: mechanism, sessionUid: uid_t(uidVal))
+        if decision.allow {
+            let hook = onBeforeTicketAllow
+            hook?()
+        }
         writeResponse(
             clientFd,
             allow: decision.allow,
@@ -13986,8 +14021,9 @@ private final class LockScreenGuardian {
     private let onDisplayStateChanged: () -> Void
     private let log: (String) -> Void
 
-    private let authQueue = DispatchQueue(label: "local.agent.workbench.lockedUseAuth", qos: .userInitiated)
     private let virtualDisplayQueue = DispatchQueue(label: "local.agent.workbench.lockedUseVirtualDisplay", qos: .userInitiated)
+    private let brokerHookLock = NSLock()
+    private var brokerHookGeneration: UInt64 = 0
 
     private(set) var config = Config()
     private(set) var state: State = .idle
@@ -13996,6 +14032,7 @@ private final class LockScreenGuardian {
     private var pendingLeaseId: String?
     private var activeMaxSessionMinutes: Int = 30
     private var activeIdleRelockMinutes: Int = 5
+    private var activeCurtainStyle: String = "black"
     private var unlockedAtMs: Int64?
     private var expiresAtMs: Int64?
     private var lastError: String?
@@ -14003,6 +14040,7 @@ private final class LockScreenGuardian {
     private var virtualDisplayObject: AnyObject?
     private var unlockGeneration: UInt64 = 0
     private var unlockTimeoutWorkItem: DispatchWorkItem?
+    private var triggerWorkItems: [DispatchWorkItem] = []
     private var unlockPollTimer: Timer?
     private var maxSessionWorkItem: DispatchWorkItem?
     private var idleRelockWorkItem: DispatchWorkItem?
@@ -14030,6 +14068,9 @@ private final class LockScreenGuardian {
         self.emitLockedUseMessage = emitLockedUseMessage
         self.onDisplayStateChanged = onDisplayStateChanged
         self.log = log
+        self.broker.onBeforeTicketAllow = { [weak self] in
+            self?.raiseCurtainBeforeTicketAllow()
+        }
     }
 
     var isLockedUseActive: Bool {
@@ -14294,11 +14335,13 @@ private final class LockScreenGuardian {
 
         unlockGeneration &+= 1
         let gen = unlockGeneration
+        setBrokerHookGeneration(gen)
         state = .unlocking
         pendingRequestId = requestId
         pendingLeaseId = leaseId.isEmpty ? nil : leaseId
         activeMaxSessionMinutes = effectiveMaxMin
         activeIdleRelockMinutes = effectiveIdleMin
+        activeCurtainStyle = effectiveStyle
         lastError = nil
         lastRelockReason = nil
         lastVirtualDisplayDiagnostic = nil
@@ -14311,24 +14354,9 @@ private final class LockScreenGuardian {
         acquirePowerAssertions()
 
         // 2. Clamshell & active display check (optional runtime-safe CGVirtualDisplay fallback)
-        let clamshellClosed = Self.readClamshellClosed()
-        let activeDisplays = Self.activeDisplayCount()
-        if config.virtualDisplayFallback && clamshellClosed && activeDisplays == 0 {
-            let diag = attemptCreateVirtualDisplayFallback()
-            if let diag = diag {
-                lastVirtualDisplayDiagnostic = diag
-                log("locked-use virtual display fallback unavailable/failed: \(diag)")
-            } else {
-                log("locked-use virtual display fallback created (clamshellClosed=true, activeDisplays=0)")
-            }
-        }
+        ensureVirtualDisplayIfNeeded()
 
-        // 3. Pre-raise NSWindowSharingNone locked-use privacy curtain before triggering authentication
-        curtainController.enterLockedUse(style: effectiveStyle) { [weak self] inputReason in
-            self?.relock(reason: inputReason, requestId: nil)
-        }
-
-        // 4. Issue single-use short-TTL ticket
+        // 3. Issue single-use short-TTL ticket (do not pre-raise curtain before loginwindow consumes the ticket)
         broker.setEnabled(true)
         guard broker.brokerReady else {
             let diag = lastVirtualDisplayDiagnostic.map { " (\($0))" } ?? ""
@@ -14341,7 +14369,7 @@ private final class LockScreenGuardian {
         }
         _ = broker.issueTicket(ttlSeconds: effectiveTtlSec, sessionUid: getuid())
 
-        // 5. Start 5s unlock observation timeout + poll
+        // 4. Start 5s unlock observation timeout + poll
         let timeoutItem = DispatchWorkItem { [weak self] in
             guard let self = self, self.unlockGeneration == gen, self.state == .unlocking else { return }
             if !self.currentScreenLocked() {
@@ -14366,65 +14394,139 @@ private final class LockScreenGuardian {
             }
         }
 
-        // 6. Trigger AuthorizationServices evaluation on background queue so main thread never blocks
-        invokeSystemScreensaverAuthorization(generation: gen)
+        // 5. Trigger loginwindow via public CoreGraphics CGEventPost sequence
+        scheduleLoginWindowUnlockTriggerSequence(generation: gen)
     }
 
-    private func invokeSystemScreensaverAuthorization(generation gen: UInt64) {
-        authQueue.async { [weak self] in
-            var authRef: AuthorizationRef?
-            let createStatus = AuthorizationCreate(nil, nil, [], &authRef)
-            guard createStatus == errAuthorizationSuccess, let ref = authRef else {
-                DispatchQueue.main.async {
-                    guard let self = self, self.unlockGeneration == gen, self.state == .unlocking else { return }
-                    self.failUnlock(
-                        generation: gen,
-                        code: "authorization_create_failed",
-                        error: "AuthorizationCreate 失败 (status=\(createStatus))"
-                    )
-                }
+    private func ensureVirtualDisplayIfNeeded() {
+        let clamshellClosed = Self.readClamshellClosed()
+        let activeDisplays = Self.activeDisplayCount()
+        guard config.virtualDisplayFallback && clamshellClosed && activeDisplays == 0 else {
+            return
+        }
+        let diag = attemptCreateVirtualDisplayFallback()
+        if let diag = diag {
+            lastVirtualDisplayDiagnostic = diag
+            log("locked-use virtual display fallback unavailable/failed: \(diag)")
+        } else {
+            log("locked-use virtual display fallback created (clamshellClosed=true, activeDisplays=0)")
+        }
+    }
+
+    private func setBrokerHookGeneration(_ gen: UInt64) {
+        brokerHookLock.lock()
+        brokerHookGeneration = gen
+        brokerHookLock.unlock()
+    }
+
+    private func currentBrokerHookGeneration() -> UInt64 {
+        brokerHookLock.lock()
+        defer { brokerHookLock.unlock() }
+        return brokerHookGeneration
+    }
+
+    private func ensureLockedUseCurtainEntered(style: String) {
+        if curtainController.isActive && curtainController.mode == .lockedUse {
+            return
+        }
+        curtainController.enterLockedUse(style: style) { [weak self] inputReason in
+            self?.relock(reason: inputReason, requestId: nil)
+        }
+    }
+
+    private func raiseCurtainBeforeTicketAllow() {
+        let capturedGen = currentBrokerHookGeneration()
+        let work = { [weak self] in
+            guard let self = self,
+                  self.unlockGeneration == capturedGen,
+                  (self.state == .unlocking || self.state == .active) else {
                 return
             }
-            defer { AuthorizationFree(ref, []) }
+            self.ensureLockedUseCurtainEntered(style: self.activeCurtainStyle)
+        }
+        if Thread.isMainThread {
+            work()
+            return
+        }
+        let start = ProcessInfo.processInfo.systemUptime
+        let semaphore = DispatchSemaphore(value: 0)
+        DispatchQueue.main.async {
+            work()
+            semaphore.signal()
+        }
+        let waitResult = semaphore.wait(timeout: .now() + .milliseconds(40))
+        let elapsedMs = Int((ProcessInfo.processInfo.systemUptime - start) * 1000.0)
+        if waitResult == .timedOut {
+            log("locked-use onBeforeTicketAllow curtain wait timed out after \(elapsedMs)ms (limit=40ms); replying allow=true")
+        } else {
+            log("locked-use onBeforeTicketAllow curtain raised in \(elapsedMs)ms before ticket allow")
+        }
+    }
 
-            let rightName = "system.login.screensaver"
-            let copyStatus: OSStatus = rightName.withCString { cName in
-                var item = AuthorizationItem(
-                    name: cName,
-                    valueLength: 0,
-                    value: nil,
-                    flags: 0
-                )
-                return withUnsafeMutablePointer(to: &item) { itemPtr in
-                    var rights = AuthorizationRights(count: 1, items: itemPtr)
-                    let flags: AuthorizationFlags = [.extendRights, .preAuthorize]
-                    return AuthorizationCopyRights(ref, &rights, nil, flags, nil)
-                }
-            }
+    private func appendTriggerWorkItem(delay: TimeInterval, block: @escaping () -> Void) {
+        let item = DispatchWorkItem(block: block)
+        triggerWorkItems.append(item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
 
-            DispatchQueue.main.async {
-                guard let self = self, self.unlockGeneration == gen, self.state == .unlocking else { return }
-                let lockedNow = self.currentScreenLocked()
-                self.log("locked-use AuthorizationCopyRights(system.login.screensaver) returned status=\(copyStatus) (screenLocked=\(lockedNow))")
-                if !lockedNow {
-                    self.completeUnlockSuccess(generation: gen)
-                    return
-                }
-                if copyStatus != errAuthorizationSuccess {
-                    let diag = self.lastVirtualDisplayDiagnostic.map { " (\($0))" } ?? ""
-                    self.failUnlock(
-                        generation: gen,
-                        code: "authorization_failed",
-                        error: "AuthorizationCopyRights(system.login.screensaver) 未通过 (status=\(copyStatus))\(diag)"
-                    )
-                    return
-                }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                    guard let self = self, self.unlockGeneration == gen, self.state == .unlocking else { return }
-                    if self.currentScreenLocked() {
-                        self.log("locked-use authCopyRights=0 but session still locked after 500ms")
-                    }
-                }
+    private func canRunUnlockTriggerStep(generation gen: UInt64, step: String) -> Bool {
+        guard unlockGeneration == gen, state == .unlocking else { return false }
+        let axTrusted = AXIsProcessTrusted()
+        let lockedNow = currentScreenLocked()
+        let hasPendingTicket = broker.hasActiveUnconsumedTicket()
+        if !lockedNow {
+            log("locked-use trigger step=\(step) skipped (screenLocked=false, axTrusted=\(axTrusted), hasPendingTicket=\(hasPendingTicket))")
+            completeUnlockSuccess(generation: gen)
+            return false
+        }
+        if !hasPendingTicket {
+            log("locked-use trigger step=\(step) skipped (screenLocked=true, axTrusted=\(axTrusted), hasPendingTicket=false)")
+            return false
+        }
+        log("locked-use trigger step=\(step) sending CGEventPost (screenLocked=true, axTrusted=\(axTrusted), hasPendingTicket=true)")
+        return true
+    }
+
+    private func postSyntheticUnlockKeyTap(keyCode: CGKeyCode, step: String) -> Bool {
+        guard let source = CGEventSource(stateID: .hidSystemState) else {
+            log("locked-use trigger step=\(step) failed: CGEventSource(.hidSystemState) unavailable")
+            return false
+        }
+        guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
+              let keyUp = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) else {
+            log("locked-use trigger step=\(step) failed: CGEvent(keyCode=\(keyCode)) creation failed")
+            return false
+        }
+        keyDown.flags = []
+        keyUp.flags = []
+        keyDown.setIntegerValueField(.eventSourceUserData, value: SoftLockTriggerPolicy.remoteCGEventUserDataMagic)
+        keyUp.setIntegerValueField(.eventSourceUserData, value: SoftLockTriggerPolicy.remoteCGEventUserDataMagic)
+        keyDown.post(tap: .cghidEventTap)
+        keyUp.post(tap: .cghidEventTap)
+        return true
+    }
+
+    private func scheduleLoginWindowUnlockTriggerSequence(generation gen: UInt64) {
+        let axTrusted = AXIsProcessTrusted()
+        let hasPendingTicket = broker.hasActiveUnconsumedTicket()
+        log("locked-use CGEventPost trigger sequence scheduled (accessibilityGranted=\(axTrusted), hasPendingTicket=\(hasPendingTicket))")
+
+        appendTriggerWorkItem(delay: 0.15) { [weak self] in
+            guard let self = self, self.canRunUnlockTriggerStep(generation: gen, step: "1_return_150ms") else { return }
+            _ = self.postSyntheticUnlockKeyTap(keyCode: CGKeyCode(kVK_Return), step: "1_return_150ms")
+        }
+
+        appendTriggerWorkItem(delay: 0.55) { [weak self] in
+            guard let self = self, self.canRunUnlockTriggerStep(generation: gen, step: "2_return_550ms") else { return }
+            _ = self.postSyntheticUnlockKeyTap(keyCode: CGKeyCode(kVK_Return), step: "2_return_550ms")
+        }
+
+        appendTriggerWorkItem(delay: 1.10) { [weak self] in
+            guard let self = self, self.canRunUnlockTriggerStep(generation: gen, step: "3a_space_1100ms") else { return }
+            guard self.postSyntheticUnlockKeyTap(keyCode: CGKeyCode(kVK_Space), step: "3a_space_1100ms") else { return }
+            self.appendTriggerWorkItem(delay: 0.10) { [weak self] in
+                guard let self = self, self.canRunUnlockTriggerStep(generation: gen, step: "3b_return_1200ms") else { return }
+                _ = self.postSyntheticUnlockKeyTap(keyCode: CGKeyCode(kVK_Return), step: "3b_return_1200ms")
             }
         }
     }
@@ -14445,6 +14547,7 @@ private final class LockScreenGuardian {
         state = .active
         _ = refreshKeychainStatus(force: true)
 
+        ensureLockedUseCurtainEntered(style: activeCurtainStyle)
         curtainController.armPhysicalInput()
         scheduleMaxSessionTimer()
         scheduleIdleRelockTimer()
@@ -14608,6 +14711,10 @@ private final class LockScreenGuardian {
     private func cancelUnlockWaiters() {
         unlockTimeoutWorkItem?.cancel()
         unlockTimeoutWorkItem = nil
+        for item in triggerWorkItems {
+            item.cancel()
+        }
+        triggerWorkItems.removeAll()
         unlockPollTimer?.invalidate()
         unlockPollTimer = nil
     }

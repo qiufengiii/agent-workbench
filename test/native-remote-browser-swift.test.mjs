@@ -518,7 +518,7 @@ print("SWIFT_REMOTE_BROWSER_POLICIES_OK")
   },
 );
 
-test("macos/main.swift LockedUseTicketBroker allows official Apple XPC helpers under anchor apple and disables interactive prompt on screensaver auth", () => {
+test("macos/main.swift LockedUseTicketBroker allows official Apple XPC helpers, raises curtain before allow, and triggers loginwindow via CGEventPost", () => {
   const swiftSrc = fs.readFileSync(MAIN_SWIFT_PATH, "utf8");
 
   const brokerBlock = extractBalancedBlock(swiftSrc, "private final class LockedUseTicketBroker");
@@ -555,17 +555,80 @@ test("macos/main.swift LockedUseTicketBroker allows official Apple XPC helpers u
   assert.match(brokerBlock, /kSecCodeInfoIdentifier/);
   assert.match(brokerBlock, /pid=\\\(pidLabel\), id=\\\(identifier\)/);
 
-  // Non-interactive AuthorizationCopyRights and status / still-locked diagnostic logging
+  // Ticket pre-allow hook and thread-safe unconsumed ticket query
+  assert.match(brokerBlock, /var onBeforeTicketAllow: \(\(\) -> Void\)\?/);
+  assert.match(brokerBlock, /func hasActiveUnconsumedTicket\(\) -> Bool/);
+  const handleClientBlock = extractBalancedBlock(brokerBlock, "private func handleClient(_ clientFd: Int32)");
+  const consumeIdx = handleClientBlock.indexOf("consumeTicket(");
+  const hookGuardIdx = handleClientBlock.indexOf("if decision.allow");
+  const hookCallIdx = handleClientBlock.indexOf("onBeforeTicketAllow");
+  const writeRespIdx = handleClientBlock.indexOf("writeResponse(", consumeIdx);
+  assert.ok(consumeIdx >= 0, "handleClient should call consumeTicket");
+  assert.ok(hookGuardIdx > consumeIdx, "onBeforeTicketAllow must run after consumeTicket");
+  assert.ok(hookCallIdx > hookGuardIdx, "onBeforeTicketAllow must be guarded by decision.allow");
+  assert.ok(writeRespIdx > hookCallIdx, "onBeforeTicketAllow must run before writeResponse");
+
+  // LockScreenGuardian must NOT self-call AuthorizationCopyRights / consume its own ticket
   const guardianBlock = extractBalancedBlock(swiftSrc, "private final class LockScreenGuardian");
-  const invokeAuthBlock = extractBalancedBlock(
+  assert.doesNotMatch(guardianBlock, /invokeSystemScreensaverAuthorization/);
+  assert.doesNotMatch(guardianBlock, /AuthorizationCopyRights/);
+  assert.doesNotMatch(guardianBlock, /AuthorizationCreate/);
+  assert.doesNotMatch(guardianBlock, /AuthorizationFree/);
+
+  // Curtain must be raised in onBeforeTicketAllow (<=40ms semaphore) and completeUnlockSuccess fallback, not before ticket consumption
+  assert.match(guardianBlock, /broker\.onBeforeTicketAllow = \{/);
+  const requestUnlockBlock = extractBalancedBlock(guardianBlock, "private func requestUnlock(");
+  assert.doesNotMatch(requestUnlockBlock, /curtainController\.enterLockedUse/);
+  assert.match(requestUnlockBlock, /acquirePowerAssertions\(\)/);
+  assert.match(requestUnlockBlock, /ensureVirtualDisplayIfNeeded\(\)/);
+  assert.match(requestUnlockBlock, /broker\.issueTicket\(/);
+  assert.match(requestUnlockBlock, /scheduleLoginWindowUnlockTriggerSequence\(generation: gen\)/);
+
+  const preAllowBlock = extractBalancedBlock(guardianBlock, "private func raiseCurtainBeforeTicketAllow()");
+  assert.match(preAllowBlock, /DispatchSemaphore\(value: 0\)/);
+  assert.match(preAllowBlock, /DispatchQueue\.main\.async/);
+  assert.match(preAllowBlock, /\.milliseconds\(40\)/);
+  assert.match(preAllowBlock, /ensureLockedUseCurtainEntered\(style: self\.activeCurtainStyle\)/);
+
+  const completeUnlockBlock = extractBalancedBlock(guardianBlock, "private func completeUnlockSuccess(generation: UInt64)");
+  assert.match(completeUnlockBlock, /ensureLockedUseCurtainEntered\(style: activeCurtainStyle\)/);
+  assert.match(completeUnlockBlock, /curtainController\.armPhysicalInput\(\)/);
+
+  // Public CGEventPost trigger sequence tagged with remoteCGEventUserDataMagic
+  const postKeyBlock = extractBalancedBlock(
     guardianBlock,
-    "private func invokeSystemScreensaverAuthorization(",
+    "private func postSyntheticUnlockKeyTap(keyCode: CGKeyCode, step: String) -> Bool",
   );
-  assert.match(invokeAuthBlock, /let rightName = "system\.login\.screensaver"/);
-  assert.match(invokeAuthBlock, /let flags: AuthorizationFlags = \[\.extendRights, \.preAuthorize\]/);
-  assert.doesNotMatch(invokeAuthBlock, /\.interactionAllowed/);
-  assert.match(invokeAuthBlock, /AuthorizationCopyRights\(system\.login\.screensaver\) returned status=\\\(copyStatus\)/);
-  assert.match(invokeAuthBlock, /authCopyRights=0 but session still locked after 500ms/);
+  assert.match(postKeyBlock, /CGEvent\(keyboardEventSource: source, virtualKey: keyCode, keyDown: true\)/);
+  assert.match(postKeyBlock, /CGEvent\(keyboardEventSource: source, virtualKey: keyCode, keyDown: false\)/);
+  assert.match(postKeyBlock, /SoftLockTriggerPolicy\.remoteCGEventUserDataMagic/);
+  assert.match(postKeyBlock, /keyDown\.post\(tap: \.cghidEventTap\)/);
+  assert.match(postKeyBlock, /keyUp\.post\(tap: \.cghidEventTap\)/);
+
+  const canRunStepBlock = extractBalancedBlock(
+    guardianBlock,
+    "private func canRunUnlockTriggerStep(generation gen: UInt64, step: String) -> Bool",
+  );
+  assert.match(canRunStepBlock, /AXIsProcessTrusted\(\)/);
+  assert.match(canRunStepBlock, /broker\.hasActiveUnconsumedTicket\(\)/);
+  assert.match(canRunStepBlock, /step=\\\(step\)/);
+  assert.match(canRunStepBlock, /axTrusted=\\\(axTrusted\)/);
+  assert.match(canRunStepBlock, /hasPendingTicket=/);
+
+  const scheduleBlock = extractBalancedBlock(
+    guardianBlock,
+    "private func scheduleLoginWindowUnlockTriggerSequence(generation gen: UInt64)",
+  );
+  assert.match(scheduleBlock, /accessibilityGranted=\\\(axTrusted\)/);
+  assert.match(scheduleBlock, /delay: 0\.15/);
+  assert.match(scheduleBlock, /delay: 0\.55/);
+  assert.match(scheduleBlock, /delay: 1\.10/);
+  assert.match(scheduleBlock, /delay: 0\.10/);
+  assert.match(scheduleBlock, /CGKeyCode\(kVK_Return\)/);
+  assert.match(scheduleBlock, /CGKeyCode\(kVK_Space\)/);
+
+  const cancelWaitersBlock = extractBalancedBlock(guardianBlock, "private func cancelUnlockWaiters()");
+  assert.match(cancelWaitersBlock, /triggerWorkItems/);
 
   if (process.platform === "darwin") {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-swift-locked-use-req-"));
