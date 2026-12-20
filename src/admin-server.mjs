@@ -2744,6 +2744,7 @@ export function createAdminServer(options = {}) {
     new LockedUseManager({
       config: rawConfig.lockedUse || {},
       repoRoot: codeDir,
+      dataDir: rootDir,
       runPreflightFn: options.runLockedUsePreflight || null,
       platform: options.lockedUsePlatform || process.platform,
       now: options.now,
