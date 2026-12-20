@@ -356,6 +356,186 @@ function hasAnyNonModeratorTargetActive(chatMembers = [], busyMemberIds = null) 
   return false;
 }
 
+const LAZY_DEFERRAL_ROLES = new Set(["dev", "qa", "custom"]);
+
+const LAZY_INLINE_CODE_PLACEHOLDER = "<CODE>";
+const LAZY_QUOTED_SPAN_RE =
+  /「[^」\n]{1,120}」|『[^』\n]{1,120}』|《[^》\n]{1,120}》|“[^”\n]{1,120}”|‘[^’\n]{1,120}’|【[^】\n]{1,120}】|(?<![A-Za-z0-9_])"[^"\n]{1,120}"(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])'[^'\n]{1,120}'(?![A-Za-z0-9_])/g;
+
+const READONLY_AFFIRMATIVE_RE =
+  /(?:只读模式|read-?only(?:\s*mode)?|仅限只读|仅做只读|只做评审|无写权限|不允许修改文件|禁止修改文件)/i;
+
+const READONLY_NEGATION_OR_WARNING_RE =
+  /(?:不要|别|禁止|严禁|避免|请勿|切勿|勿|非|不是|并非).{0,3}(?:只读模式|read-?only)|(?:只读模式|read-?only).{0,6}(?:会|将|可能)?(?:失败|报错|出错|异常)/i;
+
+const NO_AUDIT_TAIL = "(?!\\s*(?:泄漏|泄露|风险|漏洞|变更|改动|残留|问题|检查|扫描|校验|检测|提升|越权))";
+const NO_TOPIC_TAIL = "(?!\\s*(?:bug|缺陷|问题|报错|异常|场景|用例|分支|提示|文案|弹窗|按钮|逻辑|处理|测试))";
+
+const LAZY_HARD_EXTERNAL_BLOCKER_RE = new RegExp(
+  [
+    // Explicit unavailability / prerequisite + blocker noun (avoids "没有改动数据库" / "没有涉及权限" / "无硬编码密钥")
+    `(?:缺少|缺乏|缺失|未提供|未配置|未授权|未登录|未扫码|受限于|需先|需要先|须先)[^。！？；\\n]{0,12}(?:凭据|凭证|权限|账号|密钥|token|key|api[\\s_-]?key|环境|设备|真机|数据库|网络|vpn|sso|登录|扫码|验证码|审批|授权|沙箱限制|离线环境)${NO_AUDIT_TAIL}`,
+    `(?:没有|无)(?:可用的?|有效的?|真实的?|对应的?|访问|连接|执行|写入?|操作|读取?|测试|线上|生产|本地|该|此|\\s)*(?:凭据|凭证|权限|账号|密钥|token|key|api[\\s_-]?key|环境|设备|真机|数据库|网络|vpn|sso|登录|扫码|验证码|审批|授权)${NO_AUDIT_TAIL}`,
+    `(?:沙箱限制|离线环境|等待\\s*sso|sso\\s*登录|人工操作|人脸核身|图形验证码|短信验证码|captcha|2fa|mfa)${NO_TOPIC_TAIL}`,
+    `(?:确认(?:后)?(?:再)?(?:合并|发布|上线|部署)|待(?:你|主人|用户)确认(?:合并|发布|上线|部署)|(?:合并|发布|上线|部署)前[^。！？；\\n]{0,10}确认)`,
+  ].join("|"),
+  "i",
+);
+
+// Blocker phrases that frequently appear as bug/UI topic words (filtered against LAZY_BLOCKER_BUG_TOPIC_RE)
+const LAZY_TOPIC_SENSITIVE_BLOCKER_RE = new RegExp(
+  [
+    `(?:权限不足|无权限|未授权)${NO_AUDIT_TAIL}${NO_TOPIC_TAIL}`,
+    `(?:登录态过期|扫码登录|无法访问|无法连接|连不上)${NO_TOPIC_TAIL}`,
+  ].join("|"),
+  "i",
+);
+
+const LAZY_BLOCKER_BUG_TOPIC_RE =
+  /(?:修复|解决|排查|处理|模拟|覆盖|测试|复现|校验|提示|判断|检测).{0,8}(?:权限不足|无权限|未授权|无法访问|无法连接|连不上|登录态过期|等待(?:用户|主人|你)?确认|扫码登录|验证码)/i;
+
+const LAZY_WAITING_CONFIRM_ACTIVE_RE =
+  /等待(?:用户|主人|你|外部|确认|授权|登录|审批|拍板|回复|输入|提供|人工)(?!\s*(?:按钮|文案|弹窗|状态|逻辑|场景|用例|提示|字段|接口|阶段|超时))|请(?:先)?(?:确认|授权|登录|提供|拍板|决定|审批|回复)|需要(?:你|主人|用户)(?:确认|授权|提供|拍板|登录|审批)|受阻|阻塞(?:于|原因|无法)|无法继续|暂无法|缺少(?:凭据|权限|信息)/i;
+
+const LAZY_CLAUSE_NEGATION_RE =
+  /(?:不要|不应|不得|严禁|禁止|不会|并未|未曾|没有(?:将|把|留|让|要|再|叫|要求)|没要求|不存在|未(?:将|把|留|让|要|要求|曾)|并无|绝不|绝未|决不|无需|无须|不必|不用|避免|切勿|请勿)/;
+
+// Only legitimate user-driven optional/reproduction/post-deploy conditionals (NOT bare "如果主流程没问题")
+const LAZY_CLAUSE_CONDITIONAL_RE =
+  /(?:^\s*(?:如需|如有|若需|若要|若想|需要时|后续如需|将来如需|按需|可按需|可选|上线后|发布后|部署后|生产环境|真机上|拉取(?:最新)?代码后|clone\s*(?:后|仓库后)|切换分支后|升级后|迁移后|安装依赖后|需要(?:在)?(?:本地)?复现时?|想要?(?:在)?(?:本地)?复现时?|复现(?:问题|时|步骤)|当(?:你|您|用户)?(?:需|需要|想|要)|如果(?:你|您|用户|后续)?(?:有|需|需要|想|要|希望|打算))|(?:如需|若需|若要|按需|自定义|想自定义|上线后|发布后|部署后|本地复现时?)[^，。；]{0,12}(?:请|麻烦|可))/i;
+
+const LAZY_CLAUSE_PRE_RELEASE_DDL_RE =
+  /(?:上线|发布|部署)(?:前|窗口)[^。！？；\n]{0,16}(?:DDL|migration|数据(?:库)?迁移|回填|工单|审批)/i;
+
+const LAZY_CLAUSE_META_FRAMING_RE =
+  /(?:例如|比如|诸如|示例|样例|正例|反例|命中|拦截|检测|识别|匹配|措辞|表述|正则|规则说明|用于拦截|用于检测|用于匹配|误说|误写|错说|错写|撤回|收回|作废|更正|纠正|不再要求|(?:此前|上一轮|上轮|刚才|之前|原先|原本)(?:我)?(?:曾)?(?:说|写|提|回复|误说|误写|表[示述]))/;
+
+const LAZY_CLAUSE_QUESTION_RE =
+  /(?:吗|么)\s*$|(?:是否|要不要|需要我|由我(?:直接)?|还是(?:由)?(?:你|您))/;
+
+const LAZY_REMAINING_TARGET =
+  "(?:其余|剩余|剩下|其他|其它|后续)(?:的)?(?:文件|代码|部分|逻辑|模块|页面|组件|接口|测试用例|测试脚本|回归用例|边界用例|测试文件|用例|单元测试|单测|测试|修改|改动|内容|步骤|实现|地方|处|项)?(?:同上|略|同理)?";
+
+// Must explicitly direct the user/reader to perform the work (avoids "我已改好其余文件，自己验证通过了" self-reports)
+const LAZY_SELF_ACTOR =
+  "(?:(?:请|麻烦)(?:你|您|用户|读者|开发者)?(?:在本地|在终端)?(?:自行|自己(?:动手)?|手动)(?:去)?|(?:交由|交给|留给|留由|由|需要|需|让)(?:你|您|用户|读者|开发者)(?:在本地|在终端)?(?:自行|自己(?:动手)?|手动)(?:去)?|(?:交由|交给|留给|留由)(?:你|您)(?:去)?|(?:请|麻烦)(?:你|您)(?:在本地|在终端)?(?:去)?(?:自行|自己|手动))";
+
+const LAZY_EXEC_VERB =
+  "(?:修改|改写|改动|调整|改(?:一?下|完|好)?|补充|补全|补齐|完善|实现|编写|写完|完成|替换|更新|同步|拷贝|粘贴|复制|运行|执行|跑(?:一下|一遍)?|验证|测试|排查|修复|添加|加上|处理)";
+
+const LAZY_PATTERN_A_RE = new RegExp(`${LAZY_REMAINING_TARGET}[\\s，,]*${LAZY_SELF_ACTOR}${LAZY_EXEC_VERB}`);
+
+const LAZY_PATTERN_B_OBJECT_RE =
+  /(?:请|麻烦)(?:你|您)?(?:在本地|在终端)?(?:自行|自己(?:动手)?|手动)(?:去)?(?:在本地|在终端)?(?:修改|改写|补充|补全|补齐|完善|实现|编写|完成|运行|执行|跑(?:一下|一遍)?|验证|测试|修复|替换|添加|加上)\s*(?:其余|剩余|剩下|其他|其它|上述|这些|对应|下列|如下|以下|测试用例|测试脚本|单元测试|单测|集成测试|回归测试|测试|校验|类型检查|typecheck|lint|构建|build|代码|文件|逻辑|函数|接口|模块|组件|页面|实现|改动|修改|补丁|用例|步骤|部分)/i;
+
+const LAZY_PATTERN_C_CODE_TEST_RE = new RegExp(
+  `(?:请|麻烦)(?:你|您)?(?:在本地|在终端)?(?:自行|自己(?:动手)?|手动)(?:去)?(?:运行|执行|跑(?:一下|一遍)?)\\s*${LAZY_INLINE_CODE_PLACEHOLDER}\\s*(?:来|以|进行)?(?:验证|测试|校验)`,
+);
+
+const LAZY_CLAUSE_SPLIT_RE = /([^。！？；，,;!?\n]*)([。！？；，,;!?\n]*)/g;
+
+function hasAffirmativeReadonlyOrBlocker(maskedText) {
+  const parts = String(maskedText || "").split(/[。！？；;!?\n]+/);
+  for (const raw of parts) {
+    const sentence = raw.trim();
+    if (!sentence) continue;
+    if (READONLY_AFFIRMATIVE_RE.test(sentence) && !READONLY_NEGATION_OR_WARNING_RE.test(sentence)) {
+      return true;
+    }
+    if (LAZY_HARD_EXTERNAL_BLOCKER_RE.test(sentence)) {
+      return true;
+    }
+    if (LAZY_WAITING_CONFIRM_ACTIVE_RE.test(sentence) && !LAZY_BLOCKER_BUG_TOPIC_RE.test(sentence)) {
+      return true;
+    }
+    if (LAZY_TOPIC_SENSITIVE_BLOCKER_RE.test(sentence) && !LAZY_BLOCKER_BUG_TOPIC_RE.test(sentence)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * High-confidence detector for execution roles lazily pushing their own
+ * coding/testing work onto the user ("其余文件请自行修改", "请自行运行测试验证", etc.).
+ * Returns the matched snippet string, or "" when clean.
+ */
+function findLazyDeferralSnippet(proseText) {
+  if (!proseText) return "";
+
+  // Mask quoted spans (preserving English apostrophes) and inline code BEFORE checking
+  // readonly/blocker/lazy patterns so quoted literals never bypass or trigger checks.
+  const masked = String(proseText)
+    .replace(LAZY_QUOTED_SPAN_RE, "「」")
+    .replace(/`[^`\n]{1,120}`/g, LAZY_INLINE_CODE_PLACEHOLDER);
+
+  if (hasAffirmativeReadonlyOrBlocker(masked)) return "";
+
+  LAZY_CLAUSE_SPLIT_RE.lastIndex = 0;
+  let seg;
+  let sentenceConditional = false;
+  let prevClause = "";
+  while ((seg = LAZY_CLAUSE_SPLIT_RE.exec(masked)) !== null) {
+    if (!seg[0]) break;
+    const clause = seg[1].trim();
+    const delim = seg[2] || "";
+    const endsSentence = /[。！？；;!?\n]/.test(delim);
+    if (!clause) {
+      if (endsSentence) {
+        sentenceConditional = false;
+        prevClause = "";
+      }
+      continue;
+    }
+    if (/[？?]/.test(delim)) {
+      sentenceConditional = false;
+      prevClause = "";
+      continue;
+    }
+    if (LAZY_CLAUSE_PRE_RELEASE_DDL_RE.test(clause)) {
+      sentenceConditional = !endsSentence;
+      prevClause = "";
+      continue;
+    }
+    if (LAZY_CLAUSE_CONDITIONAL_RE.test(clause)) {
+      sentenceConditional = !endsSentence;
+      prevClause = endsSentence ? "" : clause;
+      continue;
+    }
+    if (
+      LAZY_CLAUSE_NEGATION_RE.test(clause) ||
+      LAZY_CLAUSE_META_FRAMING_RE.test(clause) ||
+      LAZY_CLAUSE_QUESTION_RE.test(clause)
+    ) {
+      if (endsSentence) {
+        sentenceConditional = false;
+        prevClause = "";
+      } else {
+        prevClause = "";
+      }
+      continue;
+    }
+
+    const joinedPair = prevClause ? `${prevClause}，${clause}` : "";
+    const matchA =
+      LAZY_PATTERN_A_RE.exec(clause) ||
+      (joinedPair ? LAZY_PATTERN_A_RE.exec(joinedPair) : null);
+    const match =
+      matchA ||
+      (sentenceConditional ? null : LAZY_PATTERN_B_OBJECT_RE.exec(clause) || LAZY_PATTERN_C_CODE_TEST_RE.exec(clause));
+    if (match) {
+      return match[0].trim().slice(0, 48);
+    }
+    if (endsSentence) {
+      sentenceConditional = false;
+      prevClause = "";
+    } else {
+      prevClause = clause;
+    }
+  }
+  return "";
+}
+
 function buildRepairPrompt({
   member = {},
   issues = [],
@@ -363,6 +543,7 @@ function buildRepairPrompt({
   unfinishedSteps = [],
   missedDispatch = false,
   missedAutomation = false,
+  lazyDeferral = false,
   failedActions = [],
   hadError = false,
   truncated = false,
@@ -403,6 +584,14 @@ function buildRepairPrompt({
   if (missedAutomation) {
     lines.push("- 请核对主人本轮的创建指令。时间明确后用 create_automation 提交到 App，指定多个日期时逐个提交 once。仅讨论或信息不足时请说明情况，勿宣称已创建。");
   }
+  if (lazyDeferral) {
+    lines.push(
+      "- 你上一轮将本职改动或验证工作推给用户自行完成（偷懒甩手）；请直接调用工具完成全部剩余代码改动与必要测试并给出实测输出证据，严禁留 TODO/占位/省略或甩给用户；若确实受外部权限/凭据/人工操作阻塞，请明确说明阻塞原因与所需确认事项。",
+    );
+  }
+  lines.push(
+    "- 核验与诚实红线：所有补救改动与校验必须基于真实工具核验并完整落地，严禁占位省略（如其余同上）或虚报未运行校验已通过；未覆盖或受阻项须明示。",
+  );
   lines.push("- 完成后请给出简洁明确的最终结论。");
   return lines.join("\n");
 }
@@ -415,6 +604,9 @@ function buildRepairPrompt({
  */
 export function inspectTurnCompletion({
   member = {},
+  mode = "",
+  permissionMode = "",
+  chatPermissionMode = "",
   ownerText = "",
   turnResult = null,
   error = null,
@@ -444,6 +636,7 @@ export function inspectTurnCompletion({
   let hadError = false;
   let truncated = false;
   let missedDispatch = false;
+  let lazyDeferral = false;
   const unfinishedSteps = [];
   const failedActions = [];
 
@@ -615,6 +808,35 @@ export function inspectTurnCompletion({
     }
   }
 
+  // Check D: High-confidence lazy deferral detection for execution roles (dev/qa/custom)
+  const memberRole = String(member?.role || "").trim().toLowerCase();
+  const effectiveMode = String(mode || member?.mode || "").trim().toLowerCase();
+  const effectivePermMode =
+    String(chatPermissionMode || "").trim().toLowerCase() === "readonly"
+      ? "readonly"
+      : String(permissionMode || member?.permissionMode || chatPermissionMode || "")
+          .trim()
+          .toLowerCase();
+  if (
+    !error &&
+    !hadError &&
+    !truncated &&
+    effectiveMode !== "plan" &&
+    effectivePermMode !== "readonly" &&
+    LAZY_DEFERRAL_ROLES.has(memberRole) &&
+    effectiveClean &&
+    !intentionallyHandedOffOrWaiting
+  ) {
+    const lazySnippet = findLazyDeferralSnippet(getProseClean());
+    if (lazySnippet) {
+      lazyDeferral = true;
+      issues.push(
+        `回复存在偷懒甩手（检测到「${lazySnippet}」）：疑似将本职改动或验证工作推给用户自行完成，请直接完成并实测验证或说明真实外部阻塞`,
+      );
+      retryable = true;
+    }
+  }
+
   if (issues.length === 0) {
     let summary = "结果符合预期";
     if (progress?.source === "steps" && Number(progress.totalSteps || 0) > 0) {
@@ -652,6 +874,7 @@ export function inspectTurnCompletion({
         unfinishedSteps,
         missedDispatch,
         missedAutomation,
+        lazyDeferral,
         failedActions,
         hadError,
         truncated,
@@ -662,6 +885,7 @@ export function inspectTurnCompletion({
     ok: false,
     retryable,
     missedAutomation,
+    lazyDeferral,
     issues,
     summary: issues.length === 1 ? issues[0] : `检出 ${issues.length} 项异常：${issues[0]}`,
     repairPrompt,

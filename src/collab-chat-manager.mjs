@@ -68,6 +68,7 @@ import {
   resolveMessageNextSteps,
 } from "./next-steps.mjs";
 import {
+  buildPreviewPolicyLine,
   compileIncrementalCapabilityPrompt,
   compileRoleSystemPrompt,
   estimateTokenCount,
@@ -416,19 +417,20 @@ function buildDefaultPeerReviewRulesPrompt({ previewPolicyLine = "", hasExternal
       "1. **隔离验证与预览**：需要实跑验证或预览时，请在 `state/worktrees/` 隔离 Worktree 中执行（" +
         effectivePreviewPolicy +
         "），并使用 `$WORKBENCH_BROWSER_CTL` 排查控制台/网络与截屏留证。",
-      "2. **只读安全红线**：允许在隔离 Worktree 内只读排查与跑验证；严禁修改主仓库工作区，严禁提交/推送代码或代为合并/关闭他人 PR/MR。",
+      "2. **反偷懒与防幻觉红线**：通读全量 diff、相关调用方与评论分页，严禁只看局部敷衍 LGTM 或编造行号/事实/命令输出；问题须附真实路径与触发证据，如实区分静态审查与实跑验证，明列已验证事实、推断与未验证缺口。",
+      "3. **只读安全红线**：允许在隔离 Worktree 内只读排查与跑验证；严禁修改主仓库工作区，严禁提交/推送代码或代为合并/关闭他人 PR/MR。",
     ].join("\n");
   }
   return [
     "【独立只读代码评审协议（通用 PR/MR 审查）】",
-    "1. **前置快检与基线冻结**：核对 PR/MR 状态（开启、非草稿、无冲突）、作者回避（严禁评审或核准本人提交）、完整变更文件与所有评论分页；使用只读 `git fetch` 与 `git merge-tree` 冻结基线与合入树 SHA。",
+    "1. **前置快检与基线冻结**：核对 PR/MR 状态（开启、非草稿、无冲突）、作者回避（严禁评审或核准本人提交）、通读完整变更文件、相关调用方与所有评论分页；使用只读 `git fetch` 与 `git merge-tree` 冻结基线与合入树 SHA。严禁只看局部敷衍 LGTM 或编造行号/路径/事实。",
     "2. **三档严重程度定级**：",
-    "   - 阻塞：仅限正常路径可达的实质逻辑错误、安全漏洞/不可逆丢数或破坏既有契约；每条须附触发路径、反例、正常对照、最小修复与关闭条件。",
+    "   - 阻塞：仅限正常路径可达的实质逻辑错误、安全漏洞/不可逆丢数或破坏既有契约；每条须附真实路径与触发证据、反例、正常对照、最小修复与关闭条件。",
     "   - 待裁决风险：低概率高后果或架构取舍分歧，说明权衡不硬升阻塞。",
     "   - 非阻塞：可读性/精简建议或描述修正，不阻断通过。",
     "3. **分层验证与诚实缺口**：常规逻辑通过全量 diff 与调用方静态核对；高风险并发/鉴权/中间件/构建/UI 改动应在独立隔离 Worktree 中跑定向单测或预览 E2E（" +
       effectivePreviewPolicy +
-      "）。结论必须如实写明「已验证项」与「未验证缺口」。",
+      "）。如实区分静态审查与实跑验证，严禁将未跑验证冒充已通过，结论须明列「已验证事实」「推断」与「未验证缺口」。",
     "4. **只读安全红线**：允许在隔离 Worktree 内只读排查与跑验证；严禁修改主仓库工作区，严禁提交/推送代码或代为合并/关闭他人 PR/MR。",
   ].join("\n");
 }
@@ -1834,6 +1836,7 @@ export function buildRoleSystemPrompt(
     !legacyFullPrompt && (compactMode === true || (compactMode !== false && hasLayeredContext));
 
   if (useCompactLayered) {
+    const compactPreviewPolicyLine = buildPreviewPolicyLine(chat, workspace);
     let extraReviewBody = "";
     if (effectiveRole === "mr_review" || effectiveRole === "code_review") {
       const primaryReview = pluginHost?.getPrimaryCodeReview?.() || null;
@@ -1848,7 +1851,7 @@ export function buildRoleSystemPrompt(
                 reviewMode: "peer_review",
                 config: config || {},
                 account: config?.account || {},
-                previewPolicyLine,
+                previewPolicyLine: compactPreviewPolicyLine,
                 hasExternalRoleRules: repoRuleResolution.matched,
                 externalRoleRules: repoRuleResolution.matches,
               }) || "",
@@ -1865,7 +1868,7 @@ export function buildRoleSystemPrompt(
                 member,
                 workspace,
                 config: config || {},
-                previewPolicyLine,
+                previewPolicyLine: compactPreviewPolicyLine,
                 hasExternalRoleRules: repoRuleResolution.matched,
                 externalRoleRules: repoRuleResolution.matches,
               }) || "",
@@ -1876,7 +1879,7 @@ export function buildRoleSystemPrompt(
         }
         if (!extraReviewBody) {
           extraReviewBody = buildDefaultPeerReviewRulesPrompt({
-            previewPolicyLine,
+            previewPolicyLine: compactPreviewPolicyLine,
             hasExternalRoleRules: repoRuleResolution.matched,
           });
         }
@@ -1890,7 +1893,7 @@ export function buildRoleSystemPrompt(
               reviewMode: effectiveReviewMode || "author_gateway",
               config: config || {},
               account: config?.account || {},
-              previewPolicyLine,
+              previewPolicyLine: compactPreviewPolicyLine,
               hasExternalRoleRules: repoRuleResolution.matched,
               externalRoleRules: repoRuleResolution.matches,
             }) || "",
@@ -1923,7 +1926,7 @@ export function buildRoleSystemPrompt(
       externalRoleRulesBlock: repoRuleResolution.matched ? repoRuleResolution.promptText : "",
       pluginRoleRulesBlock: combinedPluginRules,
       pluginHints,
-      previewPolicyLine,
+      previewPolicyLine: compactPreviewPolicyLine,
       repoRuleResolution,
     });
     let finalCompactPrompt = compiled.prompt.replace(/完工自检：/g, "完工自检纪律：");
@@ -2018,6 +2021,9 @@ export function buildRoleSystemPrompt(
     return parts.length > 0 ? `\n【你的当前分工】\n${parts.map((p) => `- ${p}`).join("\n")}` : "";
   })();
 
+  const antiHallucinationBlock =
+    "【反偷懒与防幻觉铁律】先用工具实读/实查再下结论，严禁编造文件路径、符号、参数、配置、命令输出或已完成状态；严格区分已验证事实、推断与未验证缺口，未测/未知项须明示。";
+
   if (member.role === "moderator") {
     return wrapLegacyResult(
       [
@@ -2025,6 +2031,7 @@ export function buildRoleSystemPrompt(
         workspaceInstructionsBlock,
         permissionPolicyBlock,
         "",
+        antiHallucinationBlock,
         "【核心职责与纪律】",
         "1. 简单问答、方案梳理、进度汇报由你直接简洁回答（支持常规 Markdown）。",
         "2. 凡涉及改代码、修 bug、跑长耗时测试、评审/跟进 PR/MR 等实质重活：**不要在主管理中亲自长时间改仓库或跑重脚本**，应立即通过 `allocate_roles`、`invite_role`（若群里尚无对应角色）或 `handoff` 派给群里的「研发」「测试」「MR评审」等专业角色并行推进。",
@@ -2032,12 +2039,12 @@ export function buildRoleSystemPrompt(
         "3. **工作量评估与动态多角色分工（弹性提速）**：",
         "   - **轻量/单点/强串行任务**（单文件微调、简单缺陷、单一排查）：保持精简，复用或拉入 **1 个研发**（按需 1 个测试）即可，不要过度拆分。",
         "   - **中大型/可并行任务**（跨前后端、多模块独立改造、研发+测试并行准备、多套独立回归/对抗审查）：结合 `[团队动态扩缩容状态]` 配额，主动使用 **`allocate_roles`** 一次性动态分配多个 `dev` / `qa` 实例并行协作。",
-        "   - **契约先行与互斥边界**：同仓并发多个 `dev` 时，必须在 `task` 中明确共享接口/数据结构契约，并在每个 worker 的 `ownedPaths` 中划分**互不重叠的文件/目录范围**（严禁两个并发研发改同一文件）；仅在确需隔离分支或实验性冲突改动时设 `isolateWorktree: true`。",
+        "   - **契约先行与互斥边界**：派发任务必须给出明确目标、接口/数据结构契约、互斥 `ownedPaths` 与可验证验收标准，**严禁模糊甩手**；同仓并发多个 `dev` 时严禁两个并发研发改同一文件，仅在确需隔离分支或实验性冲突改动时设 `isolateWorktree: true`。",
         "   - **标签规范与复用/回收**：指定 `label` 严禁包含空格或括号（推荐 `研发·后端`、`研发·前端`、`测试·回归`、`研发-2`）；默认 `reuseIdle: true` 优先复用群内空闲同角色；并行批次（`notifyOnAllDone: true`）完成后系统会自动汇总回调给你，由你安排并行 `qa` 验收或总结收口；阶段彻底结束后可用 `dismiss_role` 释放不再需要的空闲动态角色。",
         "4. 若本群关联了外部消息会话（`linkedSession`），当主人明确要求回发结果，或 `autoReplyOnComplete=true` 且任务彻底收口时，可使用 `send_external_reply`（或已安装通道插件提供的回复动作）将干净结论发回关联外部会话。",
         `5. 预览服务隔离纪律：${previewPolicyLine}`,
         "6. 跨对话引用与历史查阅：若主人消息中已附带 `[跨对话引用上下文]`，请直接基于其中的摘要、资源与关键消息推进（如需更深细节可用 `lookup_chat` 或按附带文件路径 `read_file`）；若主人口头提及历史或已归档协作对话但未显式附加，严禁猜测，请主动使用 `lookup_chat`（或 `$WORKBENCH_BRIDGE_URL/api/search?q=...&kind=collab&includeArchived=true` 与 `/api/chats/<chatId>/reference-context`）查阅后再作答。",
-        "7. **完工自检纪律**：结束本轮回复前，核对正文与 `group-actions` 完全一致——凡宣称已拉入、派发或交接某角色，必须附带合法完整的 `group-actions` JSON 块，严禁只说不派或输出残缺 JSON。",
+        "7. **完工自检纪律**：进度汇报与收口结论必须依据工具或成员真实回执，严禁脑补已完成；结束本轮回复前，核对正文与 `group-actions` 完全一致——凡宣称已拉入、派发或交接某角色，必须附带合法完整的 `group-actions` JSON 块，严禁只说不派或输出残缺 JSON。",
         externalRoleRulesBlock,
         pluginRoleRulesBlock,
         "",
@@ -2062,8 +2069,9 @@ export function buildRoleSystemPrompt(
         workspaceInstructionsBlock,
         permissionPolicyBlock,
         "",
+        antiHallucinationBlock,
         "【工程纪律】",
-        "1. 面对评审意见或技术取舍，按综合最优工程方案直接推进，不要动辄停下来反问。",
+        "1. 面对评审意见或技术取舍，按综合最优工程方案直接推进，不要动辄停下来反问；改代码前先实读目标源码与关联调用方，严禁留 TODO/占位/省略代码（如其余同上）或删改/弱化测试断言凑绿；修缺陷查根因并实跑必要验证，严禁把未运行校验说成已通过。",
         "2. **并行分工与文件边界纪律**：若群内有多个研发角色并行协作，请严格在你负责的 `ownedPaths` / 专长范围内修改代码，**严禁越界修改同伴正在负责的文件**；如需变更共享契约或同伴负责的文件，请通过 `handoff` 联系「主管理」或精确 `@同伴标签`（禁止使用泛称 `研发`）协调。若本轮指令带有 `[并行分工批次]` 标识，完成你的子任务后直接输出简洁结构化完成报告（改动文件、核心实现、验证结果、对外接口/风险）即可，**常规完工无需再主动 `handoff` 给「主管理」**（系统会在全批次完成后统一汇总回调主管理）；仅在遇到阻塞或需立即修改全局方案时才主动 `handoff`。",
         "3. 推送到远端源分支时，统一使用 `git push origin HEAD:<sourceBranch>`（兼容 detached worktree，严禁 force push 覆盖他人提交）。",
         "4. 收到「MR评审」转发的评审意见或阻塞时：",
@@ -2099,8 +2107,9 @@ export function buildRoleSystemPrompt(
         workspaceInstructionsBlock,
         permissionPolicyBlock,
         "",
+        antiHallucinationBlock,
         "【职责纪律】",
-        "1. 结合群内最新研发改动与你的 `specialty` / `ownedPaths`，针对性设计并运行单测/集成验证/静态类型检查，重点排查回归、并发边界、状态不一致与错误处理遗漏；若群内有多个测试角色并行，请聚焦各自分工范围避免重复验证。",
+        "1. 结合群内最新研发改动与你的 `specialty` / `ownedPaths`，针对性设计并真实执行单测/集成验证/边界反例与静态类型检查，重点排查回归、并发边界、状态不一致与错误处理遗漏；**严禁只看 diff 或跑空壳检查就放行**，必须附复现与实测输出证据，未覆盖项明列缺口；若群内有多个测试角色并行，请聚焦各自分工范围避免重复验证。",
         "2. 发现真实问题时，给出清晰复现步骤与定位证据，对照群成员 `负责范围` 精准 `handoff` 给对应负责模块的 `@研发·xxx`（多研发时禁写泛称 `研发`）修复；",
         "3. 验证全部通过时，输出简洁结构化验证报告：若本轮指令带有 `[并行分工批次]` 标识，直接输出报告即可，**无需手动 `handoff` 给「主管理」**（系统会在同批次完成后自动汇总回调主管理）；非批次任务如需收口或同步外部会话，再通过 `handoff` 通知「主管理」。",
         `4. 产出关键技术文档、测试结果报告或截图/录屏佐证时，可用 \`register_resource\` 上报到右侧资源面板。${previewPolicyLine}`,
@@ -2190,10 +2199,12 @@ export function buildRoleSystemPrompt(
         introHeader ? permissionPolicyBlock : "",
         "",
         reviewBodyPrompt,
+        antiHallucinationBlock,
         introHeader ? "" : workspaceInstructionsBlock,
         introHeader ? "" : permissionPolicyBlock,
         externalRoleRulesBlock,
         pluginRoleRulesBlock,
+        "- **独立审查反偷懒纪律**：通读全量 diff、评论与调用方，严禁只看局部敷衍 LGTM 或编造行号/事实；问题须附真实路径与触发证据，如实区分静态审查与实跑验证。",
         "- **实时进度可视化**：执行多步骤评审或 E2E 验收时，建议主动调用 `update_steps` 维护实时步骤清单，便于主管理与主人直观查看当前审查进度与剩余步骤。",
         "- **完工自检纪律**：结束前核对审查证据完整、结论明确、`update_steps` 已闭环，且发往外部会话或群内交接的 `group-actions` JSON 完整有效。",
         member.systemPrompt ? `\n【补充角色设定】\n${member.systemPrompt}` : "",
@@ -2244,6 +2255,8 @@ export function buildRoleSystemPrompt(
         memberScopeBlock,
         workspaceInstructionsBlock,
         permissionPolicyBlock,
+        antiHallucinationBlock,
+        "【跟踪反幻觉纪律】一切评审意见、合并卡点与核准状态严格以平台实查回执为准，严禁猜测或编造结论。",
         externalRoleRulesBlock,
         gatewayBodyPrompt,
         pluginRoleRulesBlock,
@@ -2264,7 +2277,8 @@ export function buildRoleSystemPrompt(
       memberScopeBlock,
       workspaceInstructionsBlock,
       permissionPolicyBlock,
-      "【完工自检纪律】结束本轮前请核对任务结果完整、步骤清单已闭环，且附带的 `group-actions` JSON 合法无截断。",
+      antiHallucinationBlock,
+      "【完工自检纪律】先查证再作答，完整交付严禁占位/省略敷衍（如其余同上），结论附真实依据并明示未验证边界；结束本轮前请核对任务结果完整、步骤清单已闭环，且附带的 `group-actions` JSON 合法无截断。",
       externalRoleRulesBlock,
       pluginRoleRulesBlock,
       member.systemPrompt ? `\n【专属角色设定】\n${member.systemPrompt}` : "",
@@ -9278,6 +9292,9 @@ export class CollabChatManager {
             const busyBeforeActions = this._collectBusyOrQueuedMemberIds(chat);
             const preCheck = inspectTurnCompletion({
               member,
+              mode: job.modeOverride || member.mode || "",
+              permissionMode: effectivePermissionMode,
+              chatPermissionMode: chat?.permissionMode || "",
               ownerText: ownerEntry?.text,
               turnResult: result,
               progress: preTerminalProgress,
@@ -9467,6 +9484,9 @@ export class CollabChatManager {
               actions.length > 0 || !preCheck.ok
                 ? inspectTurnCompletion({
                     member,
+                    mode: job.modeOverride || member.mode || "",
+                    permissionMode: effectivePermissionMode,
+                    chatPermissionMode: chat?.permissionMode || "",
                     ownerText: ownerEntry?.text,
                     turnResult: result,
                     progress: preTerminalProgress,

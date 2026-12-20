@@ -207,7 +207,10 @@ test("compileRoleSystemPrompt achieves major first-turn token savings against le
   };
 
   for (const member of BASE_CHAT.members) {
-    const legacyPrompt = buildRoleSystemPrompt(BASE_CHAT, member, { workspace, config: {} });
+    const legacyPrompt = buildRoleSystemPrompt(BASE_CHAT, member, {
+      workspace,
+      config: { legacyFullPrompt: true },
+    });
     const legacyTokensReal = estimateTokenCount(legacyPrompt);
 
     const compiled = compileRoleSystemPrompt({
@@ -223,8 +226,12 @@ test("compileRoleSystemPrompt achieves major first-turn token savings against le
     assert.deepEqual(compiled.newlyInjectedPacks, []);
     assert.equal(compiled.legacyBaselineTokens, legacyTokensReal);
     assert.ok(
-      compiled.savedPct >= 70,
-      `Expected >=70% first-turn token reduction for ${member.role}, got ${compiled.savedPct}% (${compiled.estimatedTokens} vs ${legacyTokensReal})`,
+      compiled.savedPct >= 75,
+      `Expected >=75% first-turn token reduction for ${member.role}, got ${compiled.savedPct}% (${compiled.estimatedTokens} vs ${legacyTokensReal})`,
+    );
+    assert.ok(
+      compiled.prompt.length < legacyPrompt.length * 0.35,
+      `Expected compact prompt <35% of legacy length for ${member.role}, got ${compiled.prompt.length}/${legacyPrompt.length}`,
     );
     assert.match(compiled.prompt, /遵循 ESM 规范/);
 
@@ -236,7 +243,7 @@ test("compileRoleSystemPrompt achieves major first-turn token savings against le
       triggerPrompt: "请给 src/math.mjs 实现加法函数并补充单测",
       compactMode: true,
     });
-    assert.ok(compiledAutoBaseline.savedPct >= 70);
+    assert.ok(compiledAutoBaseline.savedPct >= 75);
   }
 });
 
@@ -364,4 +371,132 @@ test("compileIncrementalCapabilityPrompt injects newly triggered L1 packs once o
   });
   assert.deepEqual(t7.newlyInjectedPacks, [CAPABILITY_PACKS.MR_REVIEW]);
   assert.match(t7.prompt, /mr_control/);
+});
+
+test("All 6 role variants enforce anti-laziness and anti-hallucination rules across L0, L1 packs, and legacy prompts within strict budgets", () => {
+  const workspace = {
+    name: "demo-workspace",
+    folders: ["/workspace/demo-repo"],
+    instructions: "遵循 ESM 规范。",
+  };
+  const maxLenChat = {
+    ...BASE_CHAT,
+    title: "超长协作群标题用于极限压力测试验证六类角色内核绝不突破七百字符红线".repeat(2),
+  };
+
+  const roleSpecs = [
+    {
+      member: { id: "r1", role: "moderator", label: "主管理" },
+      l0MustMatch: [/明确目标\/契约\/路径\/验收标准/, /禁模糊甩手/, /真实回执/, /脑补已完成/, /2\. 轻量用1研发/],
+      legacyMustMatch: [/反偷懒与防幻觉铁律/, /严禁模糊甩手/, /严禁脑补已完成/],
+    },
+    {
+      member: { id: "r2", role: "dev", label: "研发·核心" },
+      l0MustMatch: [/先读目标源码与调用方/, /TODO\/占位\/省略代码/, /弱化测试凑绿/, /未跑校验说成已通过/],
+      legacyMustMatch: [/反偷懒与防幻觉铁律/, /TODO\/占位\/省略代码/, /未运行校验说成已通过/],
+    },
+    {
+      member: { id: "r3", role: "qa", label: "测试·回归" },
+      l0MustMatch: [/严禁只看diff或跑空壳检查/, /边界反例/, /复现与实测输出证据/, /未覆盖项明列缺口/],
+      legacyMustMatch: [/反偷懒与防幻觉铁律/, /严禁只看 diff 或跑空壳检查/, /未覆盖项明列缺口/],
+    },
+    {
+      member: { id: "r4", role: "mr_review", engine: "agy", mrReviewMode: "peer_review", label: "MR评审" },
+      l0MustMatch: [/全量diff/, /严禁只看局部敷衍LGTM/, /编造行号\/事实/, /静态审查与实跑验证/],
+      legacyMustMatch: [/反偷懒与防幻觉铁律/, /严禁只看局部敷衍 LGTM/, /静态审查与实跑验证/, /已验证事实/],
+    },
+    {
+      member: { id: "r5", role: "mr_review", engine: "mr_gateway", mrReviewMode: "author_gateway", label: "MR网关" },
+      l0MustMatch: [/平台实查回执为准/, /严禁猜测或编造结论/],
+      legacyMustMatch: [/反偷懒与防幻觉铁律/, /跟踪反幻觉纪律/, /平台实查回执为准/],
+    },
+    {
+      member: { id: "r6", role: "custom", label: "架构顾问", roleTag: "架构师" },
+      l0MustMatch: [/先查证再作答/, /TODO\/占位\/省略敷衍/, /真实依据/, /未验证边界/],
+      legacyMustMatch: [/反偷懒与防幻觉铁律/, /占位\/省略敷衍/, /未验证边界/],
+    },
+  ];
+
+  for (const spec of roleSpecs) {
+    const l0 = buildRoleL0Kernel(BASE_CHAT, spec.member);
+    const l0Max = buildRoleL0Kernel(maxLenChat, {
+      ...spec.member,
+      label: `${spec.member.label}·极长边界测试标签名验证`.repeat(3),
+      roleTag: `${spec.member.roleTag || spec.member.role}·超长角色标签`.repeat(3),
+    });
+
+    assert.ok(l0.length <= 700, `${spec.member.role}/${spec.member.engine || "default"} L0=${l0.length}`);
+    assert.ok(l0Max.length <= 700, `${spec.member.role}/${spec.member.engine || "default"} worst-case L0=${l0Max.length}`);
+    assert.match(l0, /防幻觉/);
+    assert.match(l0, /编造/);
+    assert.match(l0, /已验证事实/);
+    assert.match(l0, /未验证缺口/);
+    for (const re of spec.l0MustMatch) {
+      assert.match(l0, re, `${spec.member.role}/${spec.member.engine || "default"} missing ${re}`);
+    }
+
+    const legacy = buildRoleSystemPrompt(BASE_CHAT, spec.member, {
+      workspace,
+      config: { legacyFullPrompt: true },
+    });
+    for (const re of spec.legacyMustMatch) {
+      assert.match(legacy, re, `legacy ${spec.member.role}/${spec.member.engine || "default"} missing ${re}`);
+    }
+
+    const compactMeta = buildRoleSystemPrompt(BASE_CHAT, spec.member, {
+      workspace,
+      triggerPrompt: "处理常规工程任务",
+      compactMode: true,
+      returnMeta: true,
+    });
+    assert.ok(
+      compactMeta.prompt.length < legacy.length * 0.35,
+      `${spec.member.role}/${spec.member.engine || "default"} ratio=${(compactMeta.prompt.length / legacy.length).toFixed(3)}`,
+    );
+    const realSavedPct = Number(
+      (((estimateTokenCount(legacy) - estimateTokenCount(compactMeta.prompt)) / estimateTokenCount(legacy)) * 100).toFixed(1),
+    );
+    assert.ok(
+      realSavedPct >= 75,
+      `${spec.member.role}/${spec.member.engine || "default"} real savedPct=${realSavedPct}%`,
+    );
+    assert.ok(
+      compactMeta.savedPct >= 75,
+      `${spec.member.role}/${spec.member.engine || "default"} auto savedPct=${compactMeta.savedPct}%`,
+    );
+  }
+
+  // Verify L1 capability packs carry anti-hallucination & evidence rules
+  const allPacksPrompt = compileRoleSystemPrompt({
+    chat: BASE_CHAT,
+    member: BASE_CHAT.members[0],
+    triggerPrompt: "全面测试",
+    compactMode: false,
+  }).prompt;
+  assert.match(allPacksPrompt, /真实 `console`\/`network`\/`screenshot` 实查结果为准/);
+  assert.match(allPacksPrompt, /人工操作卡点实时监测纪律/);
+  assert.match(allPacksPrompt, /汇报可用前须实查端口监听与响应/);
+  assert.match(allPacksPrompt, /评论、CI 检查项、合并卡点与核准状态严格以平台实查回执为准/);
+  assert.match(allPacksPrompt, /禁把静态阅读冒充实跑验证/);
+  assert.match(allPacksPrompt, /禁虚报未执行操作/);
+  assert.match(allPacksPrompt, /以当前代码事实为准并立即提交 `flag_memory`/);
+
+  // Verify peer_review with external rules also keeps anti-laziness/anti-hallucination clause
+  const extPeerLegacy = buildRoleSystemPrompt(
+    BASE_CHAT,
+    { id: "r_ext", role: "mr_review", engine: "agy", mrReviewMode: "peer_review", label: "MR评审" },
+    {
+      workspace: {
+        name: "ext-ws",
+        folders: ["/workspace/demo-repo"],
+      },
+      config: { legacyFullPrompt: true },
+      pluginHost: {
+        getPrimaryCodeReview: () => null,
+        getCollabExtensions: () => [],
+      },
+    },
+  );
+  assert.match(extPeerLegacy, /严禁只看局部敷衍 LGTM/);
+  assert.match(extPeerLegacy, /严禁将未跑验证冒充已通过/);
 });

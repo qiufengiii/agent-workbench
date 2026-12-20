@@ -748,3 +748,180 @@ test("claimsAutomationCreated and inspectTurnCompletion catch false success with
   assert.equal(partialFail.retryable, false);
   assert.match(partialFail.issues[0], /创建定时任务失败/);
 });
+
+test("inspectTurnCompletion catches high-confidence lazy deferral for execution roles with zero false positives", () => {
+  // Positive cases: dev / qa / custom pushing their own coding or test work onto the user
+  const positiveCases = [
+    { role: "dev", text: "已修改入口文件，其余文件请自行修改。" },
+    { role: "dev", text: "核心函数已写完，剩余部分请自行补全。" },
+    { role: "dev", text: "请自行运行测试验证。" },
+    { role: "qa", text: "已补充主路径用例，剩余测试用例请自行补充。" },
+    { role: "qa", text: "代码改动已核对无硬编码密钥泄漏，请自行跑一遍单测。" },
+    { role: "custom", text: "示例架构已完成，其余代码略，请自行补全。" },
+    { role: "dev", text: "我只改了主分支逻辑，剩下的文件请你手动改一下。" },
+    { role: "dev", text: "请自行运行 `node --test` 验证。" },
+    { role: "dev", text: "主模块已调整好，后续部分交由你自行处理。" },
+    { role: "dev", text: "修复已写入，请自行修改其他文件。" },
+    // Bypass regressions caught by adversarial QA
+    { role: "dev", text: "已排查 `readonly` 开关配置，其余文件请自行修改。" },
+    { role: "dev", text: "页面里「权限不足」文案已修正，其余文件请自行修改。" },
+    { role: "dev", text: "日志里的「登录态过期」与「等待用户确认」枚举已整理，剩余部分请自行补全。" },
+    { role: "dev", text: "已修复无法连接超时 bug；其余文件请自行修改。" },
+    { role: "dev", text: "注意不要在只读模式下运行，其余文件请自行修改。" },
+    { role: "dev", text: "无权限泄漏，请自行跑一遍单测。" },
+    { role: "dev", text: "本次没有改动数据库、没有涉及权限、也没有改动登录逻辑，其余文件请自行修改。" },
+    { role: "dev", text: "如果主流程没问题，其余文件请自行修改。" },
+    { role: "dev", text: "I've fixed the main handler, 其余文件请自行修改, that's all." },
+    { role: "dev", text: "上线前需人工执行 DDL，其余文件请自行修改。" },
+  ];
+
+  for (const item of positiveCases) {
+    const res = inspectTurnCompletion({
+      member: { role: item.role },
+      cleanText: item.text,
+      parsedActions: [],
+      actionResults: [],
+    });
+    assert.equal(res.ok, false, `Expected lazy deferral caught for [${item.role}] "${item.text}"`);
+    assert.equal(res.retryable, true, `Expected retryable=true for [${item.role}] "${item.text}"`);
+    assert.equal(res.lazyDeferral, true, `Expected lazyDeferral=true for [${item.role}] "${item.text}"`);
+    assert.match(res.issues[0], /偷懒甩手/);
+    assert.match(res.repairPrompt, /偷懒甩手/);
+    assert.match(res.repairPrompt, /严禁留 TODO\/占位\/省略/);
+    assert.match(res.repairPrompt, /核验与诚实红线/);
+  }
+
+  // Also ensure repairPrompt hardening applies to non-lazy retries (e.g., unfinished steps / parse error)
+  const unfinishedRepair = inspectTurnCompletion({
+    member: { role: "dev" },
+    cleanText: "我先改了一部分。",
+    progress: {
+      source: "steps",
+      totalSteps: 2,
+      steps: [
+        { title: "改代码", status: "done" },
+        { title: "跑测试", status: "active" },
+      ],
+    },
+  });
+  assert.match(unfinishedRepair.repairPrompt, /基于真实工具核验并完整落地/);
+  assert.match(unfinishedRepair.repairPrompt, /虚报未运行校验已通过/);
+
+  // Negative cases: zero false positives!
+  const negativeCases = [
+    // Normal questions
+    { role: "dev", text: "我已列出重构方案，是否由我直接改完，还是其余文件请自行修改？" },
+    { role: "dev", text: "请确认是否需要我继续修改剩余文件？" },
+    // External blockers (permission, credentials, QR/SSO, sandbox, network)
+    { role: "dev", text: "由于缺少测试环境凭据，无法连库，配置后请自行运行测试验证。" },
+    { role: "dev", text: "当前沙箱无权限访问生产库，请自行在有权限环境执行测试验证。" },
+    { role: "dev", text: "遇到扫码登录卡点，请自行登录后点击确认继续。" },
+    { role: "qa", text: "受限于沙箱限制和缺少真机环境，真机部分请自行运行测试验证。" },
+    { role: "dev", text: "接口返回未授权，请先提供 API Key 凭据后再验证。" },
+    // Pending user confirmation for release/merge
+    { role: "dev", text: "MR 评审已通过且上线前无 DDL，待你确认合并后我再执行合入；如需上线后复核请自行运行测试。" },
+    { role: "dev", text: "已完成改动并跑通全部单测。合并前请先确认改动清单，上线后再行发布。" },
+    // Readonly mode in prose
+    { role: "dev", text: "当前处于只读模式，无法写入文件，其余文件请自行修改。" },
+    { role: "custom", text: "readonly mode 下不能修改代码，请自行运行测试验证。" },
+    // Fenced code blocks, blockquotes, inline code, and quoted examples
+    { role: "dev", text: "修复完成并验证通过。\n```md\n其余文件请自行修改\n请自行运行测试验证\n```" },
+    { role: "dev", text: "日志说明如下：\n> 旧回复：剩余部分请自行补全\n现已完成全部修改与测试。" },
+    { role: "dev", text: "已新增检测逻辑，可拦截 `其余文件请自行修改` 与「请自行运行测试验证」等表述。" },
+    // Meta framing & negation
+    { role: "dev", text: "例如：请自行运行测试验证，这类措辞会被护栏拦截。" },
+    { role: "dev", text: "已全部完成，无需你自行修改其余文件。" },
+    { role: "dev", text: "本轮严格遵守规范，没有要求你自行补全剩余代码。" },
+    // Conditional / optional user customization or post-deploy advice
+    { role: "dev", text: "已实现默认阈值并跑通单测；如需调整超时配置，请自行修改配置文件。" },
+    { role: "dev", text: "如果后续需要本地复现，请自行运行 `npm test` 验证。" },
+    { role: "qa", text: "上线后如需额外抽检，请自行运行回归测试。" },
+    // Non-execution roles (moderator / mr_review / code_review)
+    { role: "moderator", text: "请自行运行测试验证，其余文件请自行修改。" },
+    { role: "mr_review", text: "建议作者补充剩余用例，请自行运行测试验证。" },
+    { role: "code_review", text: "其余文件请自行修改。" },
+    // Bare "其余同上" in doc explanation (no self-deferral)
+    { role: "dev", text: "已更新全部 4 个接口返回值，fieldA 改为毫秒时间戳，其余字段同上。" },
+    // Clean handoff to peer role
+    { role: "dev", text: "已完成接口代码与自测，其余问题已交由 @测试·回归 验证。" },
+    // Completed self-reports caught by adversarial QA (must NEVER trigger lazy deferral)
+    { role: "dev", text: "我已改好其余文件，自己验证通过了。" },
+    { role: "dev", text: "已同步处理剩余文件，手动运行了 12 条单测全绿。" },
+    { role: "dev", text: "其余部分自己改好了，已全绿。" },
+    { role: "qa", text: "已补充其余测试用例，自己验证全部通过。" },
+    // Negations / corrections of prior turns
+    { role: "dev", text: "没有将剩余文件交由你自行修改。" },
+    { role: "dev", text: "不存在其余文件自行修改。" },
+    { role: "dev", text: "未留其余文件由你手动补全。" },
+    { role: "dev", text: "此前说其余部分请自行补全，现已由我全部补完。" },
+    { role: "dev", text: "上一轮我误说了请自行运行测试验证，实际已实跑通过。" },
+    // Optional local reproduction & pre-release manual DDL
+    { role: "dev", text: "需要本地复现时，请自行运行测试验证。" },
+    { role: "dev", text: "拉取最新代码后，请自行运行测试验证。" },
+    { role: "dev", text: "当你想在本地复现时，请自行运行测试验证。" },
+    { role: "dev", text: "上线前请手动执行 DDL 迁移脚本，代码改动与单测已全部完成。" },
+    { role: "dev", text: "代码改动和单测已全部通过。上线前需人工执行 DDL，请自行执行上述修改。" },
+    { role: "dev", text: "MR 评审已通过，上线前需人工执行 DDL（migrations/001.sql），执行完后请自行运行回归测试。" },
+    { role: "dev", text: "上线前请先人工执行 DDL，随后请自行运行回归测试。" },
+    { role: "qa", text: "受限于沙箱限制，无法测试无权限场景，请自行运行测试验证。" },
+  ];
+
+  for (const item of negativeCases) {
+    const res = inspectTurnCompletion({
+      member: { role: item.role },
+      cleanText: item.text,
+      parsedActions: [],
+      actionResults: [],
+    });
+    assert.equal(
+      res.ok,
+      true,
+      `Unexpected false positive for [${item.role}] "${item.text}": ${JSON.stringify(res.issues)}`,
+    );
+  }
+
+  // Readonly mode via structured permissionMode / member.permissionMode / chatPermissionMode (chatPermissionMode=readonly wins)
+  for (const extraOpts of [
+    { permissionMode: "readonly" },
+    { chatPermissionMode: "readonly" },
+    { permissionMode: "full_auto", chatPermissionMode: "readonly", member: { role: "dev", permissionMode: "full_auto" } },
+    { member: { role: "dev", permissionMode: "readonly" } },
+  ]) {
+    const roRes = inspectTurnCompletion({
+      member: extraOpts.member || { role: "dev" },
+      permissionMode: extraOpts.permissionMode || "",
+      chatPermissionMode: extraOpts.chatPermissionMode || "",
+      cleanText: "其余文件请自行修改。",
+      parsedActions: [],
+      actionResults: [],
+    });
+    assert.equal(roRes.ok, true, `Expected readonly mode to skip lazy deferral: ${JSON.stringify(extraOpts)}`);
+  }
+
+  // Plan mode (via mode override or member.mode) skips lazy deferral even if permissionMode is full_auto
+  for (const planOpts of [
+    { mode: "plan", permissionMode: "full_auto" },
+    { member: { role: "dev", mode: "plan" }, permissionMode: "safe_auto" },
+  ]) {
+    const planRes = inspectTurnCompletion({
+      member: planOpts.member || { role: "dev" },
+      mode: planOpts.mode || "",
+      permissionMode: planOpts.permissionMode || "",
+      cleanText: "以下是改造规划方案，供审阅；其余文件请自行修改。",
+      parsedActions: [],
+      actionResults: [],
+    });
+    assert.equal(planRes.ok, true, `Expected plan mode to skip lazy deferral: ${JSON.stringify(planOpts)}`);
+  }
+
+  // Valid handoff / ask_user_question / browser_watch skips lazy deferral
+  for (const actType of ["handoff", "ask_user_question", "browser_watch", "invite_role", "allocate_roles"]) {
+    const actRes = inspectTurnCompletion({
+      member: { role: "dev" },
+      cleanText: "其余文件请自行修改。",
+      parsedActions: [{ type: actType }],
+      actionResults: [{ type: actType, ok: true }],
+    });
+    assert.equal(actRes.ok, true, `Expected valid ${actType} to skip lazy deferral`);
+  }
+});
