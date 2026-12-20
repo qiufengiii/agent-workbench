@@ -4136,6 +4136,28 @@ html.dark .new-chat-ws-pill.is-selected.is-open {
 }
 .gc-member-count-text { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .gc-topbar-busy-dot { width: 6px; height: 6px; background: var(--text-muted); }
+.gc-topbar-running-count {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.gc-topbar-unread-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent, var(--text-secondary));
+  flex-shrink: 0;
+}
+.gc-topbar-busy-dot.hidden,
+.gc-topbar-running-count.hidden,
+.gc-topbar-unread-dot.hidden {
+  display: none !important;
+}
+.gc-topbar-members-pill.has-sub-running {
+  color: var(--text);
+}
 
 /* Role Avatars */
 .gc-avatar {
@@ -6818,163 +6840,6 @@ html.dark .gc-role-custom {
 }
 html.dark .role-pick-btn.active {
   color: var(--blue);
-}
-
-.gc-member-filter-bar {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 2px 16px 6px;
-  border-top: none;
-  border-bottom: none;
-  background: var(--canvas);
-  flex-shrink: 0;
-  min-height: 32px;
-  overflow: hidden;
-}
-
-.gc-view-switch {
-  display: inline-flex;
-  align-items: center;
-  height: 26px;
-  padding: 2px;
-  border-radius: 7px;
-  border: none;
-  background: rgba(24, 24, 27, 0.036);
-  flex-shrink: 0;
-}
-html.dark .gc-view-switch {
-  background: rgba(255, 255, 255, 0.042);
-}
-
-.gc-view-seg {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  height: 22px;
-  border: none;
-  background: transparent;
-  color: var(--text-muted);
-  font: inherit;
-  font-size: 11.2px;
-  font-weight: 500;
-  line-height: 1;
-  padding: 0 8px;
-  border-radius: 5px;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background 0.12s ease, color 0.12s ease;
-}
-
-.gc-view-seg:hover {
-  color: var(--text);
-}
-
-.gc-view-seg.active {
-  background: var(--surface);
-  color: var(--text);
-  font-weight: 560;
-  box-shadow: none;
-}
-
-html.dark .gc-view-seg.active {
-  background: rgba(255, 255, 255, 0.10);
-  box-shadow: none;
-}
-
-.gc-bar-divider {
-  display: block;
-  width: 1px;
-  height: 12px;
-  background: var(--border);
-  flex-shrink: 0;
-}
-
-.gc-filter-chips-scroll {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  flex: 1 1 0;
-  min-width: 0;
-  overflow-x: auto;
-  scroll-behavior: smooth;
-  scrollbar-width: none;
-  padding: 0;
-}
-.gc-filter-chips-scroll::-webkit-scrollbar {
-  display: none;
-}
-.gc-filter-chips-scroll.is-overflow-right {
-  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent 100%);
-  mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent 100%);
-}
-.gc-filter-chips-scroll.is-overflow-left {
-  -webkit-mask-image: linear-gradient(to right, transparent 0%, #000 18px, #000 100%);
-  mask-image: linear-gradient(to right, transparent 0%, #000 18px, #000 100%);
-}
-.gc-filter-chips-scroll.is-overflow-left.is-overflow-right {
-  -webkit-mask-image: linear-gradient(to right, transparent 0%, #000 18px, #000 calc(100% - 22px), transparent 100%);
-  mask-image: linear-gradient(to right, transparent 0%, #000 18px, #000 calc(100% - 22px), transparent 100%);
-}
-
-.gc-filter-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 26px;
-  padding: 0 8px;
-  border-radius: 7px;
-  border: none;
-  background: transparent;
-  color: var(--text-muted);
-  font: inherit;
-  font-size: 11.2px;
-  line-height: 1;
-  white-space: nowrap;
-  flex-shrink: 0;
-  cursor: pointer;
-  transition: background 0.12s ease, color 0.12s ease;
-}
-
-.gc-filter-chip:hover {
-  color: var(--text);
-  background: var(--topbar-hover);
-}
-
-.gc-filter-chip.active {
-  background: var(--topbar-hover);
-  color: var(--text);
-  font-weight: 540;
-}
-html.dark .gc-filter-chip.active {
-  background: var(--topbar-hover);
-  color: var(--text);
-}
-
-.gc-chip-count {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 10px;
-  font-variant-numeric: tabular-nums;
-  height: auto;
-  min-width: auto;
-  padding: 0 2px;
-  border-radius: 4px;
-  background: transparent;
-  color: var(--text-muted);
-  opacity: 0.68;
-  line-height: 1;
-}
-.gc-filter-chip.active .gc-chip-count {
-  background: transparent;
-  color: var(--text-secondary);
-  opacity: 0.9;
-}
-html.dark .gc-filter-chip.active .gc-chip-count {
-  background: transparent;
-  color: var(--text-secondary);
-  opacity: 0.9;
 }
 
 .gc-control-bar-right {
