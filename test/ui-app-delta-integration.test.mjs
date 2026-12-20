@@ -1445,17 +1445,18 @@ test("Restored 8e03cf6 live-card UI: updateLiveAreaForSlot renders original .gc-
 
   // 1. Main chat live area isolates sub-role workers (dev_be/dev_fe stay in right role drawer) and converges status to topbar pill
   sandbox.updateLiveAreaForSlot("primary", primaryPane, { kind: "chat", id: "chat_live_orig" });
-  assert.equal(primaryPane.querySelectorAll(".gc-live-card-body").length, 0, "sub-role live cards must NOT render in main chat");
+  assert.equal(primaryPane.querySelectorAll(".gc-live-flat-body").length, 0, "sub-role live rows must NOT render in main chat");
+  assert.equal(primaryPane.querySelectorAll(".gc-live-card-body").length, 0, "legacy live card shell must NOT render in main chat");
   assert.equal(primaryPane.querySelectorAll(".sb-parallel-bar").length, 0, "must NEVER render .sb-parallel-bar");
   assert.equal(primaryPane.querySelectorAll("[data-stream-bubble]").length, 0, "must NEVER render [data-stream-bubble]");
   assert.equal(primaryPane.querySelectorAll(".gc-live-bar-row").length, 0, "main attached bar must not list sub-role workers");
 
   // 2. turn_stream does NOT inject custom stream bubbles
   es.emit("turn_stream", { chatId: "chat_live_orig", memberId: "dev_be", seq: 1, textDelta: "服务端改动中..." });
-  assert.equal(primaryPane.querySelectorAll(".gc-live-card-body").length, 0);
+  assert.equal(primaryPane.querySelectorAll(".gc-live-flat-body").length, 0);
   assert.equal(primaryPane.querySelector("[data-stream-bubbles-host]"), null);
 
-  // 3. member_progress renders newly busy moderator into trailing [data-live-stream] and attached bar
+  // 3. member_progress renders newly busy moderator into trailing [data-live-stream] as a flat borderless live row
   es.emit("member_progress", {
     chatId: "chat_live_orig",
     memberId: "mod_1",
@@ -1463,11 +1464,12 @@ test("Restored 8e03cf6 live-card UI: updateLiveAreaForSlot renders original .gc-
     inTurn: true,
     activity: "正在汇总结果",
   });
-  assert.equal(primaryPane.querySelectorAll(".gc-live-card-body").length, 1, "busy moderator renders via original trailing live stream");
-  assert.ok(primaryPane.querySelector("#gc-live-mod_1"), "moderator live card id #gc-live-mod_1 must exist");
+  assert.equal(primaryPane.querySelectorAll(".gc-live-flat-body").length, 1, "busy moderator renders as flat live row in trailing live stream");
+  assert.equal(primaryPane.querySelectorAll(".gc-bubble-live").length, 0, "main chat live moderator must not use .gc-bubble-live card shell");
+  assert.ok(primaryPane.querySelector("#gc-live-mod_1"), "moderator live row id #gc-live-mod_1 must exist");
   assert.equal(primaryPane.querySelectorAll(".gc-live-bar-row").length, 1);
 
-  // 4. sub-role message_appended + busy=false keeps worker message out of main chat while moderator live card stays intact
+  // 4. sub-role message_appended + busy=false keeps worker message out of main chat while moderator live row stays intact
   es.emit("member_progress", { chatId: "chat_live_orig", memberId: "dev_be", busy: false, inTurn: false });
   es.emit("message_appended", {
     chatId: "chat_live_orig",
@@ -1481,6 +1483,6 @@ test("Restored 8e03cf6 live-card UI: updateLiveAreaForSlot renders original .gc-
     updatedAt: 2000,
   });
   assert.equal(primaryPane.querySelector('[data-msg-id="msg_be_done"]'), null, "sub-role message must not leak into main chat");
-  assert.equal(primaryPane.querySelector("#gc-live-dev_be"), null, "worker live card must not exist in main chat");
-  assert.equal(primaryPane.querySelectorAll(".gc-live-card-body").length, 1, "moderator live card stays intact");
+  assert.equal(primaryPane.querySelector("#gc-live-dev_be"), null, "worker live row must not exist in main chat");
+  assert.equal(primaryPane.querySelectorAll(".gc-live-flat-body").length, 1, "moderator flat live row stays intact");
 });
