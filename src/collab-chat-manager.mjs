@@ -4363,6 +4363,7 @@ export class CollabChatManager {
         lastActivity: String(rt.lastActivity || ""),
         liveWorkLog,
         liveStreamingText: String(rt.liveStreamingText || ""),
+        liveThinkingText: String(rt.liveThinkingText || ""),
         liveStreamSeq: Number(rt.liveStreamSeq || 0),
         depsWarming: Boolean(rt.depsWarming),
         activeBatchId: rt.activeBatchId || null,

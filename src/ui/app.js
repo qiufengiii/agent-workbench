@@ -2755,6 +2755,117 @@ function computeFlatToolSegSig(seg, { isLive = false, diffStats = null, fallback
   return `${isLive ? 1 : 0}|${isOpen}|${diffSig}|${computeLiveWorkLogSig(seg.entries, isLive ? fallbackActivity : "")}`;
 }
 
+function formatFlatThinkingPreview(text, { isLive = false } = {}) {
+  const lines = String(text || "")
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (!lines.length) return "";
+  if (!isLive) {
+    return lines[0].length > 120 ? `${lines[0].slice(0, 120)}…` : lines[0];
+  }
+  const latest = lines[lines.length - 1];
+  return latest.length > 72 ? `…${latest.slice(-72)}` : latest;
+}
+
+function formatFlatThinkingLabel(entry, { isLive = false } = {}) {
+  if (isLive) return "思考";
+  const durMs = Number(entry?.durationMs || 0);
+  return durMs > 0 ? `已思考 ${fmtDuration(durMs)}` : "已思考";
+}
+
+function reconcileFlatLiveThinking(segments, liveThinkingText) {
+  const baseSegs = Array.isArray(segments) ? segments.map((s) => ({ ...s })) : [];
+  const rawStream = String(liveThinkingText || "").replace(/\r/g, "").trim();
+  if (!rawStream) return { segments: baseSegs, streamTail: "" };
+
+  const thinkIdxs = [];
+  for (let i = 0; i < baseSegs.length; i++) {
+    if (baseSegs[i].kind === "thinking") thinkIdxs.push(i);
+  }
+  if (!thinkIdxs.length) {
+    return { segments: baseSegs, streamTail: rawStream };
+  }
+
+  let rem = rawStream;
+  for (let k = 0; k < thinkIdxs.length; k++) {
+    const seg = baseSegs[thinkIdxs[k]];
+    const sText = String(seg.text || "").replace(/\r/g, "").trim();
+    if (!rem) break;
+    if (!sText) continue;
+    if (rem.startsWith(sText)) {
+      const after = rem.slice(sText.length);
+      const wsMatch = after.match(/^\s*/);
+      const gap = wsMatch ? wsMatch[0] : "";
+      const rest = after.slice(gap.length);
+      if (k === thinkIdxs.length - 1 && rest) {
+        if (thinkIdxs[k] === baseSegs.length - 1) {
+          seg.text = `${sText}${gap}${rest}`;
+          rem = "";
+        } else {
+          rem = rest;
+        }
+      } else {
+        rem = rest;
+      }
+    } else if (sText.startsWith(rem)) {
+      rem = "";
+      break;
+    } else if (k === thinkIdxs.length - 1) {
+      if (sText.includes(rem)) {
+        rem = "";
+      } else {
+        const hitIdx = rem.indexOf(sText);
+        if (hitIdx >= 0) {
+          const after = rem.slice(hitIdx + sText.length);
+          const wsMatch = after.match(/^\s*/);
+          const gap = wsMatch ? wsMatch[0] : "";
+          const rest = after.slice(gap.length);
+          if (rest && thinkIdxs[k] === baseSegs.length - 1) {
+            seg.text = `${sText}${gap}${rest}`;
+            rem = "";
+          } else {
+            rem = rest;
+          }
+        } else if (thinkIdxs[k] === baseSegs.length - 1) {
+          // Divergent live stream tail on the active thinking block: keep fuller stream text
+          rem = "";
+          if (rawStream.length > sText.length && rem === "" && thinkIdxs.length === 1) {
+            seg.text = rawStream;
+          }
+        }
+      }
+    }
+  }
+
+  return { segments: baseSegs, streamTail: rem };
+}
+
+function renderFlatThinkingGroupHtml(seg, { groupId = "wl", isLive = false, segIsLive = false, isLastSeg = false } = {}) {
+  const thinkKey = `fthink:${groupId}:${seg.id}`;
+  if (isLive && isLastSeg && seg.id !== "__stream__" && !state.workGroupState.has(thinkKey)) {
+    const streamKey = `fthink:${groupId}:__stream__`;
+    if (state.workGroupState.get(streamKey) === true) {
+      state.workGroupState.set(thinkKey, true);
+    }
+  }
+  const isOpen = state.workGroupState.has(thinkKey)
+    ? Boolean(state.workGroupState.get(thinkKey))
+    : !isLive && Boolean(state.expandTraces);
+  const label = formatFlatThinkingLabel(seg.entry, { isLive: segIsLive });
+  const preview = formatFlatThinkingPreview(seg.text, { isLive: segIsLive });
+  const titleText = preview ? `${label} · ${preview}` : label;
+  return `<div class="gc-flat-think-group${segIsLive ? " is-live" : ""}${isOpen ? "" : " collapsed"}" data-wl-seg-key="${esc(seg.key)}" data-think-toggle-key="${esc(thinkKey)}" data-thinking-id="${esc(seg.id)}">
+      <button type="button" class="gc-flat-think-head" data-toggle-flat-think="${esc(thinkKey)}" aria-expanded="${isOpen ? "true" : "false"}" title="${esc(titleText)}">
+        <span class="wl-flat-lead-icon" aria-hidden="true">${SVG.brain}</span>
+        <span class="gc-flat-think-label">${esc(label)}</span>
+        ${preview ? `<span class="gc-flat-think-sep" aria-hidden="true">·</span><span class="gc-flat-think-preview">${esc(preview)}</span>` : `<span class="gc-flat-think-sep hidden" aria-hidden="true">·</span><span class="gc-flat-think-preview hidden"></span>`}
+        ${SVG.chevronRight}
+      </button>
+      <div class="gc-flat-thinking" data-flat-think-body>${esc(seg.text)}</div>
+    </div>`;
+}
+
 function renderFlatWorkLogSegmentsHtml(
   entries,
   {
@@ -2766,13 +2877,33 @@ function renderFlatWorkLogSegmentsHtml(
     hideDuration = false,
     compactDefault = isLive,
     fallbackActivity = "",
+    liveThinkingText = "",
   } = {},
 ) {
-  const segments = buildFlatWorkLogSegments(entries, groupId);
-  if (!segments.length) return "";
-  const parts = segments.map((seg) => {
+  const rawSegments = buildFlatWorkLogSegments(entries, groupId);
+  const { segments, streamTail } = isLive
+    ? reconcileFlatLiveThinking(rawSegments, liveThinkingText)
+    : { segments: rawSegments, streamTail: "" };
+  const allSegments = streamTail
+    ? [
+        ...segments,
+        {
+          kind: "thinking",
+          key: "think:__stream__",
+          id: "__stream__",
+          text: streamTail,
+          entry: { id: "__stream__", kind: "thinking", state: "running", text: streamTail },
+          isStreamTail: true,
+        },
+      ]
+    : segments;
+  if (!allSegments.length) return "";
+  const parts = allSegments.map((seg, idx) => {
     if (seg.kind === "thinking") {
-      return `<div class="gc-flat-thinking" data-wl-seg-key="${esc(seg.key)}" data-thinking-id="${esc(seg.id)}">${esc(seg.text)}</div>`;
+      const segIsLive = Boolean(
+        isLive && (seg.isStreamTail || seg.entry?.state === "running" || idx === allSegments.length - 1),
+      );
+      return renderFlatThinkingGroupHtml(seg, { groupId, isLive, segIsLive, isLastSeg: idx === allSegments.length - 1 });
     }
     const segHasRunning = seg.entries.some((e) => e.state === "running");
     const segIsLive = Boolean(isLive && (segHasRunning || seg.isLastToolSeg));
@@ -2810,13 +2941,15 @@ function renderWorkLogGroup(
     compactDefault = isLive,
     fallbackActivity = "",
     flat = false,
+    liveThinkingText = "",
     _isFlatToolSegment = false,
     _flatSegKey = "",
     _flatSegSig = "",
   } = {},
 ) {
   const entries = Array.isArray(workLog) ? workLog.filter(Boolean) : [];
-  if (!entries.length) return "";
+  const hasStreamThink = Boolean(flat && isLive && String(liveThinkingText || "").trim());
+  if (!entries.length && !hasStreamThink) return "";
 
   if (flat && !_isFlatToolSegment) {
     return renderFlatWorkLogSegmentsHtml(entries, {
@@ -2828,6 +2961,7 @@ function renderWorkLogGroup(
       hideDuration,
       compactDefault,
       fallbackActivity,
+      liveThinkingText,
     });
   }
 
@@ -3034,6 +3168,19 @@ function hydrateWorkLogRowElement(rowEl, rkey) {
 
 function bindWorkLogInteractions(root) {
   if (!root) return;
+  root.querySelectorAll("[data-toggle-flat-think]").forEach((btn) => {
+    if (btn.dataset.boundFlatThink) return;
+    btn.dataset.boundFlatThink = "1";
+    btn.addEventListener("click", () => {
+      const tkey = btn.getAttribute("data-toggle-flat-think");
+      const grp = btn.closest(".gc-flat-think-group");
+      if (!grp || !tkey) return;
+      const collapsed = grp.classList.toggle("collapsed");
+      btn.setAttribute("aria-expanded", collapsed ? "false" : "true");
+      state.workGroupState.set(tkey, !collapsed);
+    });
+  });
+
   root.querySelectorAll("[data-toggle-workgroup]").forEach((btn) => {
     if (btn.dataset.boundWl) return;
     btn.dataset.boundWl = "1";
@@ -9161,26 +9308,38 @@ function renderLiveMemberBubbleHtml(chat, m, { isParallel = false, idPrefix = "g
   const taskStripHtml = m.currentTask
     ? `<div class="gc-live-task-strip"><span class="gc-live-task-text" title="${esc(m.currentTask)}">${esc(m.currentTask)}</span></div>`
     : "";
-  const fallbackTypingText = normalizeLiveActivityText(rt.lastActivity) || "正在思考与执行...";
-  const renderedWl = wl.length
-    ? renderWorkLogGroup(wl, {
-        groupId: `live:chat:${chat.id}:${m.id}`,
-        isLive: true,
-        titlePrefix: "正在思考与执行...",
-        fallbackActivity: rt.lastActivity || "",
-        diffStats: rt.diffStats,
-        compactDefault: true,
-        flat: flatMainStream,
-      })
+  const liveThinkingText = flatMainStream ? String(rt.liveThinkingText || "") : "";
+  const displayStreamText = flatMainStream
+    ? stripMainStreamProtocolTail(String(rt.liveStreamingText || ""))
     : "";
+  const fallbackTypingText = normalizeLiveActivityText(rt.lastActivity) || "正在思考与执行...";
+  const renderedWl =
+    wl.length || (flatMainStream && liveThinkingText.trim())
+      ? renderWorkLogGroup(wl, {
+          groupId: `live:chat:${chat.id}:${m.id}`,
+          isLive: true,
+          titlePrefix: "正在思考与执行...",
+          fallbackActivity: rt.lastActivity || "",
+          diffStats: rt.diffStats,
+          compactDefault: true,
+          flat: flatMainStream,
+          liveThinkingText,
+        })
+      : "";
   const wlHtml = renderedWl
     ? renderedWl
     : flatMainStream
-      ? renderFlatLiveTypingLineHtml(fallbackTypingText)
+      ? displayStreamText
+        ? ""
+        : renderFlatLiveTypingLineHtml(fallbackTypingText)
       : `<div class="gc-typing-line">
            <span class="gc-typing-dots"><span></span><span></span><span></span></span>
            <span class="shimmer-text" title="${esc(fallbackTypingText)}">${esc(fallbackTypingText)}</span>
          </div>`;
+  const proseSig = displayStreamText ? `${displayStreamText.length}:${displayStreamText.slice(-24)}` : "";
+  const streamProseHtml = displayStreamText
+    ? `<div class="prose">${renderMainStreamMarkdownSafe(displayStreamText)}</div>`
+    : "";
   const showRoleBadge = shouldShowRoleBadge({ label: m.label, roleTag: m.roleTag || m.role });
   const progressHtml = renderLiveProgressBlockHtml(chat, m);
   const progStepsOpen = !state.liveStepsCollapsed?.has?.(`${chat.id}:${m.id}`) ? 1 : 0;
@@ -9214,6 +9373,7 @@ function renderLiveMemberBubbleHtml(chat, m, { isParallel = false, idPrefix = "g
       <div class="gc-live-flat-body">
         <div class="gc-live-task-slot" data-live-task-slot data-task-text="${esc(m.currentTask || "")}">${taskStripHtml}</div>
         <div class="gc-live-wl-slot" data-live-wl-slot>${wlHtml}</div>
+        <div class="gc-live-flat-prose" data-live-prose-slot data-prose-sig="${esc(proseSig)}">${streamProseHtml}</div>
       </div>
     </div>
   </div>`;
@@ -9247,12 +9407,100 @@ function renderLiveMemberBubbleHtml(chat, m, { isParallel = false, idPrefix = "g
   </div>`;
 }
 
+function stripStreamingProtocolTailFallback(text) {
+  if (typeof text !== "string" || !text.length) return "";
+  const fenceRe = /^[ \t]*(`{3,}|~{3,})[ \t]*([^\r\n]*)$/;
+  const exactTags = new Set(["group-actions", "master-actions"]);
+  const isPartialTag = (tok) =>
+    Boolean(tok) &&
+    ["group-actions", "master-actions"].some((tag) => tag.startsWith(tok));
+  const lines = [];
+  let pos = 0;
+  while (pos <= text.length) {
+    const nlIdx = text.indexOf("\n", pos);
+    if (nlIdx < 0) {
+      lines.push({ start: pos, end: text.length, raw: text.slice(pos).replace(/\r$/, "") });
+      break;
+    }
+    lines.push({ start: pos, end: nlIdx + 1, raw: text.slice(pos, nlIdx).replace(/\r$/, "") });
+    pos = nlIdx + 1;
+    if (pos === text.length) break;
+  }
+  let lastNonEmptyIdx = -1;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (lines[i].raw.trim().length > 0) {
+      lastNonEmptyIdx = i;
+      break;
+    }
+  }
+  if (lastNonEmptyIdx < 0) return text;
+  let openFence = null;
+  const completedBlocks = [];
+  for (let i = 0; i < lines.length; i++) {
+    const match = fenceRe.exec(lines[i].raw);
+    if (!match) continue;
+    const fenceStr = match[1];
+    const info = String(match[2] || "").trim().toLowerCase();
+    if (openFence) {
+      if (fenceStr[0] === openFence.char && fenceStr.length >= openFence.len && info === "") {
+        if (openFence.isProtocol) completedBlocks.push({ startOffset: openFence.startOffset, endOffset: lines[i].end });
+        openFence = null;
+      }
+      continue;
+    }
+    const firstToken = info.split(/\s+/)[0] || "";
+    const isSingleToken = info.length > 0 && !/\s/.test(info);
+    openFence = {
+      char: fenceStr[0],
+      len: fenceStr.length,
+      isProtocol: exactTags.has(firstToken) || (i === lastNonEmptyIdx && isSingleToken && isPartialTag(firstToken)),
+      startOffset: lines[i].start,
+    };
+  }
+  let cutOffset = -1;
+  if (openFence && openFence.isProtocol) {
+    cutOffset = openFence.startOffset;
+  } else if (!openFence && completedBlocks.length > 0) {
+    let tailEnd = text.length;
+    for (let i = completedBlocks.length - 1; i >= 0; i--) {
+      const blk = completedBlocks[i];
+      if (/^[ \t\r\n]*$/.test(text.slice(blk.endOffset, tailEnd))) {
+        cutOffset = blk.startOffset;
+        tailEnd = blk.startOffset;
+      } else {
+        break;
+      }
+    }
+  }
+  if (cutOffset < 0) return text;
+  return text.slice(0, cutOffset).replace(/[ \t\r\n]+$/, "");
+}
+
+function stripMainStreamProtocolTail(text) {
+  if (typeof text !== "string" || !text.length) return "";
+  const modFn =
+    typeof window !== "undefined" &&
+    typeof window.WorkbenchModules?.streamBubble?.stripStreamingProtocolTail === "function"
+      ? window.WorkbenchModules.streamBubble.stripStreamingProtocolTail
+      : null;
+  if (modFn) return modFn(text);
+  return stripStreamingProtocolTailFallback(text);
+}
+
+function renderMainStreamMarkdownSafe(text) {
+  if (typeof renderSafeMarkdown === "function") return renderSafeMarkdown(text);
+  return `<p>${esc(text).replace(/\n/g, "<br>")}</p>`;
+}
+
 function renderFlatLiveTypingLineHtml(fallbackTypingText) {
   return `<div class="gc-typing-line is-flat">
            <span class="wl-flat-lead-icon" aria-hidden="true">${SVG.terminal}</span>
            <span class="gc-typing-flat-text" title="${esc(fallbackTypingText)}">${esc(fallbackTypingText)}</span>
          </div>`;
 }
+
+const _pendingLiveFlatThinkOpen = new Map();
+const PENDING_LIVE_FLAT_THINK_TTL_MS = 30_000;
 
 function parseFirstHtmlElement(html) {
   if (typeof document === "undefined" || typeof document.createElement !== "function") return null;
@@ -9261,7 +9509,7 @@ function parseFirstHtmlElement(html) {
   return tmp.firstElementChild || null;
 }
 
-function patchFlatLiveMemberElement(existingEl, container, chat, m, { isParallel = false } = {}) {
+function patchFlatLiveMemberElement(existingEl, container, chat, m, { isParallel = false, patchProse = true } = {}) {
   if (!existingEl || typeof existingEl.querySelector !== "function") return { patched: false, dirty: false };
   const headEl = existingEl.querySelector(".gc-live-flat-head");
   const wlSlot = existingEl.querySelector("[data-live-wl-slot]");
@@ -9362,23 +9610,81 @@ function patchFlatLiveMemberElement(existingEl, container, chat, m, { isParallel
     }
   }
 
-  // WorkLog & thinking slot (in-place segment reconciliation keeps thinking text nodes alive)
+  // Streaming result prose slot (protocol tail stripped, only re-rendered when visible text changes)
+  const displayStreamText = stripMainStreamProtocolTail(String(rt.liveStreamingText || ""));
+  const hasVisibleProse = Boolean(displayStreamText);
+  if (patchProse) {
+    let proseSlot = existingEl.querySelector("[data-live-prose-slot]");
+    if (!proseSlot && hasVisibleProse && typeof document !== "undefined" && typeof document.createElement === "function") {
+      const bodyEl = existingEl.querySelector(".gc-live-flat-body");
+      if (bodyEl) {
+        proseSlot = document.createElement("div");
+        proseSlot.className = "gc-live-flat-prose";
+        proseSlot.setAttribute("data-live-prose-slot", "");
+        bodyEl.appendChild(proseSlot);
+      }
+    }
+    if (proseSlot) {
+      const nextProseSig = displayStreamText ? `${displayStreamText.length}:${displayStreamText.slice(-24)}` : "";
+      const prevCached = proseSlot._lastRenderedDisplayText;
+      const sigMatched = prevCached === undefined && (proseSlot.getAttribute?.("data-prose-sig") || "") === nextProseSig;
+      if (prevCached !== displayStreamText && !sigMatched) {
+        proseSlot._lastRenderedDisplayText = displayStreamText;
+        proseSlot.setAttribute?.("data-prose-sig", nextProseSig);
+        proseSlot.innerHTML = displayStreamText
+          ? `<div class="prose">${renderMainStreamMarkdownSafe(displayStreamText)}</div>`
+          : "";
+        dirty = true;
+      } else if (prevCached === undefined) {
+        proseSlot._lastRenderedDisplayText = displayStreamText;
+      }
+    }
+  }
+
+  // WorkLog & single-layer collapsible thinking slot (zero teardown, in-place preview & body text updates)
   const wl = Array.isArray(rt.liveWorkLog) ? rt.liveWorkLog : [];
+  const liveThinkText = String(rt.liveThinkingText || "");
   const liveGroupId = `live:chat:${chat.id}:${m.id}`;
-  const segments = buildFlatWorkLogSegments(wl, liveGroupId);
-  if (!segments.length) {
-    const fallbackTypingText = normalizeLiveActivityText(rt.lastActivity) || "正在思考与执行...";
-    const typingEl = wlSlot.querySelector(".gc-typing-line.is-flat");
-    const textEl = typingEl?.querySelector(".gc-typing-flat-text");
-    if (typingEl && textEl && !wlSlot.querySelector(".gc-flat-wl-flow")) {
-      if (textEl.textContent !== fallbackTypingText) {
-        textEl.textContent = fallbackTypingText;
-        textEl.setAttribute?.("title", fallbackTypingText);
+  const rawSegments =
+    wl.length && typeof buildFlatWorkLogSegments === "function" ? buildFlatWorkLogSegments(wl, liveGroupId) : [];
+  const { segments, streamTail } =
+    typeof reconcileFlatLiveThinking === "function"
+      ? reconcileFlatLiveThinking(rawSegments, liveThinkText)
+      : { segments: rawSegments, streamTail: liveThinkText.trim() };
+  const allSegments = streamTail
+    ? [
+        ...segments,
+        {
+          kind: "thinking",
+          key: "think:__stream__",
+          id: "__stream__",
+          text: streamTail,
+          entry: { id: "__stream__", kind: "thinking", state: "running", text: streamTail },
+          isStreamTail: true,
+        },
+      ]
+    : segments;
+
+  if (!allSegments.length) {
+    if (hasVisibleProse) {
+      if (wlSlot.innerHTML) {
+        wlSlot.innerHTML = "";
         dirty = true;
       }
     } else {
-      wlSlot.innerHTML = renderFlatLiveTypingLineHtml(fallbackTypingText);
-      dirty = true;
+      const fallbackTypingText = normalizeLiveActivityText(rt.lastActivity) || "正在思考与执行...";
+      const typingEl = wlSlot.querySelector(".gc-typing-line.is-flat");
+      const textEl = typingEl?.querySelector(".gc-typing-flat-text");
+      if (typingEl && textEl && !wlSlot.querySelector(".gc-flat-wl-flow")) {
+        if (textEl.textContent !== fallbackTypingText) {
+          textEl.textContent = fallbackTypingText;
+          textEl.setAttribute?.("title", fallbackTypingText);
+          dirty = true;
+        }
+      } else {
+        wlSlot.innerHTML = renderFlatLiveTypingLineHtml(fallbackTypingText);
+        dirty = true;
+      }
     }
     return { patched: true, dirty };
   }
@@ -9399,6 +9705,7 @@ function patchFlatLiveMemberElement(existingEl, container, chat, m, { isParallel
         fallbackActivity: rt.lastActivity || "",
         diffStats: rt.diffStats,
         compactDefault: true,
+        liveThinkingText: liveThinkText,
       });
       bindWorkLogInteractions(wlSlot);
       return { patched: true, dirty: true };
@@ -9413,23 +9720,56 @@ function patchFlatLiveMemberElement(existingEl, container, chat, m, { isParallel
   }
 
   const desiredNodes = [];
-  for (const seg of segments) {
+  for (let sIdx = 0; sIdx < allSegments.length; sIdx++) {
+    const seg = allSegments[sIdx];
     const existingNode = existingByKey.get(seg.key) || null;
     if (seg.kind === "thinking") {
-      if (existingNode && existingNode.classList?.contains?.("gc-flat-thinking")) {
-        if (existingNode.textContent !== seg.text) {
-          existingNode.textContent = seg.text;
+      const segIsLive = Boolean(seg.isStreamTail || seg.entry?.state === "running" || sIdx === allSegments.length - 1);
+      const thinkKey = `fthink:${liveGroupId}:${seg.id}`;
+      if (sIdx === allSegments.length - 1 && seg.id !== "__stream__" && !state.workGroupState.has(thinkKey)) {
+        if (state.workGroupState.get(`fthink:${liveGroupId}:__stream__`) === true) {
+          state.workGroupState.set(thinkKey, true);
+        }
+      }
+      const isOpen = Boolean(state.workGroupState.get(thinkKey));
+      const nextLabel = formatFlatThinkingLabel(seg.entry, { isLive: segIsLive });
+      const nextPreview = formatFlatThinkingPreview(seg.text, { isLive: segIsLive });
+      const nextTitle = nextPreview ? `${nextLabel} · ${nextPreview}` : nextLabel;
+      if (existingNode && existingNode.classList?.contains?.("gc-flat-think-group")) {
+        existingNode.classList?.toggle?.("is-live", segIsLive);
+        existingNode.classList?.toggle?.("collapsed", !isOpen);
+        const headBtn = existingNode.querySelector(".gc-flat-think-head");
+        if (headBtn) {
+          headBtn.setAttribute?.("aria-expanded", isOpen ? "true" : "false");
+          if (headBtn.getAttribute?.("title") !== nextTitle) headBtn.setAttribute?.("title", nextTitle);
+          const lblEl = headBtn.querySelector(".gc-flat-think-label");
+          if (lblEl && lblEl.textContent !== nextLabel) lblEl.textContent = nextLabel;
+          const sepEl2 = headBtn.querySelector(".gc-flat-think-sep");
+          const prevEl = headBtn.querySelector(".gc-flat-think-preview");
+          if (sepEl2) sepEl2.classList?.toggle?.("hidden", !nextPreview);
+          if (prevEl) {
+            prevEl.classList?.toggle?.("hidden", !nextPreview);
+            if (prevEl.textContent !== nextPreview) {
+              prevEl.textContent = nextPreview;
+              dirty = true;
+            }
+          }
+        }
+        const bodyEl = existingNode.querySelector("[data-flat-think-body]");
+        if (bodyEl && bodyEl.textContent !== seg.text) {
+          bodyEl.textContent = seg.text;
           dirty = true;
         }
         desiredNodes.push(existingNode);
       } else {
-        const node = document.createElement("div");
-        node.className = "gc-flat-thinking";
-        node.setAttribute("data-wl-seg-key", seg.key);
-        node.setAttribute("data-thinking-id", seg.id);
-        node.textContent = seg.text;
-        desiredNodes.push(node);
-        dirty = true;
+        const node = parseFirstHtmlElement(
+          renderFlatThinkingGroupHtml(seg, { groupId: liveGroupId, isLive: true, segIsLive, isLastSeg: sIdx === allSegments.length - 1 }),
+        );
+        if (node) {
+          bindWorkLogInteractions(node);
+          desiredNodes.push(node);
+          dirty = true;
+        }
       }
     } else {
       const segHasRunning = seg.entries.some((e) => e.state === "running");
@@ -9610,7 +9950,8 @@ function updateLiveAreaForSlot(slotName, container, view, { skipAutoScroll = fal
       const wl = Array.isArray(rt.liveWorkLog) ? rt.liveWorkLog : [];
       const stepsOpen = !state.liveStepsCollapsed?.has(`${chat.id}:${m.id}`) ? 1 : 0;
       const diffSig = rt.diffStats ? `${rt.diffStats.added || 0}/${rt.diffStats.removed || 0}` : "";
-      return `${m.id}:${m.specialty || ""}:${m.currentTask || ""}:${rt.busy ? 1 : 0}:${rt.inTurn ? 1 : 0}:${rt.startedAt || 0}:${rt.depsWarming ? 1 : 0}:${computePendingJobsSig(rt)}:${rt.lastActivity || ""}:${diffSig}:${computeLiveWorkLogSig(wl, rt.lastActivity)}:${stepsOpen}:${computeMemberProgressSig(m)}`;
+      const streamSig = `${rt.liveStreamSeq || 0}:${String(rt.liveStreamingText || "").length}:${String(rt.liveThinkingText || "").length}`;
+      return `${m.id}:${m.specialty || ""}:${m.currentTask || ""}:${rt.busy ? 1 : 0}:${rt.inTurn ? 1 : 0}:${rt.startedAt || 0}:${rt.depsWarming ? 1 : 0}:${computePendingJobsSig(rt)}:${rt.lastActivity || ""}:${diffSig}:${streamSig}:${computeLiveWorkLogSig(wl, rt.lastActivity)}:${stepsOpen}:${computeMemberProgressSig(m)}`;
     }),
   ].join("||");
   if (typeof syncFailedMessageRetryButtons === "function") {
@@ -9747,7 +10088,8 @@ function updateLiveAreaForSlot(slotName, container, view, { skipAutoScroll = fal
           ? 1
           : 0;
       const diffSig = rt.diffStats ? `${rt.diffStats.added || 0}/${rt.diffStats.removed || 0}` : "";
-      const memberLiveSig = `${isParallelRun ? 1 : 0}|${m.label}|${m.currentTask || ""}|${rt.startedAt || 0}|${rt.pendingCount || 0}|${qPopOpen}|${rt.lastActivity || ""}|${diffSig}|${isGroupOpen}|${stepsOpen}|${computeMemberProgressSig(m)}|${computeLiveWorkLogSig(wl, rt.lastActivity)}`;
+      const streamSig = `${rt.liveStreamSeq || 0}:${String(rt.liveStreamingText || "").length}:${String(rt.liveThinkingText || "").length}`;
+      const memberLiveSig = `${isParallelRun ? 1 : 0}|${m.label}|${m.currentTask || ""}|${rt.startedAt || 0}|${rt.pendingCount || 0}|${qPopOpen}|${rt.lastActivity || ""}|${diffSig}|${streamSig}|${isGroupOpen}|${stepsOpen}|${computeMemberProgressSig(m)}|${computeLiveWorkLogSig(wl, rt.lastActivity)}`;
       slotEl.classList.remove("hidden");
       if (!slotEl.dataset || slotEl.dataset.liveMemberSig !== memberLiveSig || !slotEl.innerHTML) {
         if (slotEl.dataset) slotEl.dataset.liveMemberSig = memberLiveSig;
@@ -9836,6 +10178,20 @@ function updateLiveAreaForSlot(slotName, container, view, { skipAutoScroll = fal
       state.liveStepsCollapsed?.delete?.(`${chat.id}:${m.id}`);
       const liveGroupId = `live:chat:${chat.id}:${m.id}`;
       state.workGroupState.delete(liveGroupId);
+      const thinkPrefix = `fthink:${liveGroupId}:`;
+      const stashedOpenIds = new Set();
+      for (const gk of [...state.workGroupState.keys()]) {
+        const gks = String(gk);
+        if (gks.startsWith(thinkPrefix)) {
+          if (state.workGroupState.get(gk) === true) {
+            stashedOpenIds.add(gks.slice(thinkPrefix.length));
+          }
+          state.workGroupState.delete(gk);
+        }
+      }
+      if (stashedOpenIds.size > 0 && typeof _pendingLiveFlatThinkOpen !== "undefined") {
+        _pendingLiveFlatThinkOpen.set(`${chat.id}:${m.id}`, { ids: stashedOpenIds, savedAt: Date.now() });
+      }
       const rowPrefix = `${liveGroupId}:`;
       for (const rk of state.workRowState.keys()) {
         if (String(rk).startsWith(rowPrefix)) state.workRowState.delete(rk);
@@ -22120,12 +22476,231 @@ function renderSingleCollabTimelineNodes(timeline, idx, ctx) {
   return { nodes, sliceRes };
 }
 
+const _flatStreamFlushTimers = new Map();
+const FLAT_STREAM_PROSE_THROTTLE_MS = 96;
+
+function cancelFlatStreamFlush(chatId, memberId) {
+  const key = `${chatId}:${memberId}`;
+  const entry = _flatStreamFlushTimers.get(key);
+  if (!entry) return;
+  if (entry.proseTimer) clearTimeout(entry.proseTimer);
+  if (entry.thinkTimer) clearTimeout(entry.thinkTimer);
+  if (entry.rafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(entry.rafId);
+  _flatStreamFlushTimers.delete(key);
+}
+
+function clearFlatStreamBuffer(chat, memberId) {
+  if (!chat || !memberId) return;
+  cancelFlatStreamFlush(chat.id, memberId);
+  const member = (chat.members || []).find((m) => m && m.id === memberId);
+  if (member?.runtime) {
+    member.runtime.liveStreamingText = "";
+    member.runtime.liveThinkingText = "";
+    member.runtime.liveStreamSeq = 0;
+  }
+}
+
+function transferLiveFlatThinkState(chat, memberId, persistedMsg) {
+  if (!chat || !memberId) return;
+  const stashKey = `${chat.id}:${memberId}`;
+  const stashed = typeof _pendingLiveFlatThinkOpen !== "undefined" ? _pendingLiveFlatThinkOpen.get(stashKey) : null;
+  if (typeof _pendingLiveFlatThinkOpen !== "undefined") _pendingLiveFlatThinkOpen.delete(stashKey);
+  if (!persistedMsg || !Array.isArray(persistedMsg.workLog)) return;
+
+  const livePrefix = `fthink:live:chat:${chat.id}:${memberId}:`;
+  const settledGroupId = `chat:${chat.id}:${persistedMsg.id}`;
+  const manualMap = new Map();
+  for (const [k, v] of state.workGroupState.entries()) {
+    const ks = String(k);
+    if (ks.startsWith(livePrefix) && v === true) {
+      manualMap.set(ks.slice(livePrefix.length), true);
+    }
+  }
+  const ttlMs = typeof PENDING_LIVE_FLAT_THINK_TTL_MS === "number" ? PENDING_LIVE_FLAT_THINK_TTL_MS : 30_000;
+  if (stashed && stashed.ids && Date.now() - Number(stashed.savedAt || 0) <= ttlMs) {
+    for (const id of stashed.ids) {
+      manualMap.set(id, true);
+    }
+  }
+  if (!manualMap.size) return;
+  const thinkEntries = persistedMsg.workLog.filter((e) => e && e.kind === "thinking" && String(e.text || "").trim());
+  for (let i = 0; i < thinkEntries.length; i++) {
+    const tid = thinkEntries[i].id != null && String(thinkEntries[i].id) !== "" ? String(thinkEntries[i].id) : `think_${i}`;
+    if (manualMap.has(tid) || (manualMap.has("__stream__") && i === thinkEntries.length - 1)) {
+      state.workGroupState.set(`fthink:${settledGroupId}:${tid}`, true);
+    }
+  }
+}
+
+function flushFlatMainStreamForChat(chatId, memberId, { patchProse = true } = {}) {
+  const cid = String(chatId || "").trim();
+  const mid = String(memberId || "").trim();
+  if (!cid || !mid) return false;
+  const localChat = state.chats.find((c) => c.id === cid);
+  const member = localChat?.members?.find((m) => m && m.id === mid);
+  if (!localChat || !member) return false;
+  if (member.role && member.role !== "moderator") return false;
+  const rt = member.runtime || {};
+  if (!rt.busy && !rt.inTurn) return false;
+
+  const busyMods =
+    typeof getSortedBusyMembers === "function"
+      ? getSortedBusyMembers(localChat, { onlyModerator: true }).filter((m) => m && (!m.role || m.role === "moderator"))
+      : (localChat.members || []).filter((m) => m && (!m.role || m.role === "moderator") && (m.runtime?.busy || m.runtime?.inTurn));
+  const isParallelRun = busyMods.length >= 2;
+  const escMid = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(mid) : mid.replace(/["\\]/g, "\\$&");
+
+  let touched = false;
+  for (const { slotName, container } of getVisibleChatPanes(cid)) {
+    const scroller = container.querySelector("[data-timeline-scroll]");
+    const canAutoScroll =
+      Boolean(scroller) &&
+      scroller.getAttribute?.("data-timeline-restored") !== "0" &&
+      !shouldSuppressTimelineAutoScroll(container, "chat", cid);
+    const wasAtBottom = !scroller || scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
+    const existingFlat = container.querySelector(`#gc-live-${escMid}.gc-row-live-flat`);
+    if (existingFlat && typeof patchFlatLiveMemberElement === "function") {
+      const res = patchFlatLiveMemberElement(existingFlat, container, localChat, member, {
+        isParallel: isParallelRun,
+        patchProse,
+      });
+      if (res.patched) {
+        touched = touched || res.dirty;
+        if (res.dirty && canAutoScroll && wasAtBottom) {
+          if (typeof setTimelineScrollTopProgrammatic === "function") {
+            setTimelineScrollTopProgrammatic(scroller, scroller.scrollHeight, { toBottom: true });
+          } else {
+            scroller.scrollTop = scroller.scrollHeight;
+          }
+        }
+        continue;
+      }
+    }
+    updateLiveAreaForSlot(slotName, container, { kind: "chat", id: cid });
+    touched = true;
+  }
+  return touched;
+}
+
+function scheduleFlatStreamFlush(chatId, memberId, { hasThinking = false, hasText = false } = {}) {
+  const key = `${chatId}:${memberId}`;
+  let entry = _flatStreamFlushTimers.get(key);
+  if (!entry) {
+    entry = { proseTimer: null, thinkTimer: null, rafId: 0, needProse: false, needThinking: false };
+    _flatStreamFlushTimers.set(key, entry);
+  }
+  if (hasThinking) entry.needThinking = true;
+  if (hasText) entry.needProse = true;
+
+  if (entry.needThinking && !entry.rafId && !entry.thinkTimer) {
+    const runThink = () => {
+      entry.rafId = 0;
+      entry.thinkTimer = null;
+      const shouldPatchProse = !entry.proseTimer && entry.needProse;
+      entry.needThinking = false;
+      if (shouldPatchProse) entry.needProse = false;
+      if (!entry.needProse && !entry.proseTimer) _flatStreamFlushTimers.delete(key);
+      flushFlatMainStreamForChat(chatId, memberId, { patchProse: shouldPatchProse });
+    };
+    if (typeof requestAnimationFrame === "function") {
+      entry.rafId = requestAnimationFrame(runThink);
+    } else {
+      entry.thinkTimer = setTimeout(runThink, 0);
+    }
+  }
+
+  if (entry.needProse && !entry.proseTimer) {
+    entry.proseTimer = setTimeout(() => {
+      entry.proseTimer = null;
+      if (entry.rafId && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(entry.rafId);
+        entry.rafId = 0;
+      }
+      if (entry.thinkTimer) {
+        clearTimeout(entry.thinkTimer);
+        entry.thinkTimer = null;
+      }
+      const flushProse = () => {
+        entry.rafId = 0;
+        entry.needProse = false;
+        entry.needThinking = false;
+        _flatStreamFlushTimers.delete(key);
+        flushFlatMainStreamForChat(chatId, memberId, { patchProse: true });
+      };
+      if (typeof requestAnimationFrame === "function") {
+        entry.rafId = requestAnimationFrame(flushProse);
+      } else {
+        flushProse();
+      }
+    }, FLAT_STREAM_PROSE_THROTTLE_MS);
+  }
+}
+
+function handleSseTurnStreamEvent(payload) {
+  if (!payload || typeof payload !== "object") return false;
+  const cid = String(payload.chatId || "").trim();
+  const mid = String(payload.memberId || "").trim();
+  if (!cid || !mid) return false;
+  const localChat = state.chats.find((c) => c.id === cid);
+  if (!localChat) return false;
+  const member = (localChat.members || []).find((m) => m && m.id === mid);
+  if (!member) return false;
+  // Strictly isolate sub-role streams out of main chat
+  if (member.role && member.role !== "moderator") return false;
+
+  if (!member.runtime) member.runtime = { liveWorkLog: [] };
+  const rt = member.runtime;
+  if (!rt.busy && !rt.inTurn) return false;
+
+  const seq = Number(payload.seq || 0);
+  const prevSeq = Number(rt.liveStreamSeq || 0);
+  const isReset = payload.reset === true;
+  if (isReset) {
+    cancelFlatStreamFlush(cid, mid);
+    if (typeof _pendingLiveFlatThinkOpen !== "undefined") _pendingLiveFlatThinkOpen.delete(`${cid}:${mid}`);
+    rt.liveStreamingText = "";
+    rt.liveThinkingText = "";
+    rt.liveStreamSeq = 0;
+  } else if (seq > 0 && prevSeq > 0 && seq <= prevSeq) {
+    return false;
+  }
+  if (seq > 0) rt.liveStreamSeq = seq;
+
+  const textDelta = typeof payload.textDelta === "string" ? payload.textDelta : "";
+  const thinkingDelta = typeof payload.thinkingDelta === "string" ? payload.thinkingDelta : "";
+  const hasAccumText = typeof payload.accumulatedText === "string";
+  if (hasAccumText) {
+    rt.liveStreamingText = payload.accumulatedText;
+  } else if (textDelta) {
+    rt.liveStreamingText = `${rt.liveStreamingText || ""}${textDelta}`;
+  }
+  if (thinkingDelta) {
+    rt.liveThinkingText = `${rt.liveThinkingText || ""}${thinkingDelta}`;
+  }
+  if (typeof payload.activity === "string" && payload.activity) {
+    rt.lastActivity = payload.activity;
+  }
+
+  if (textDelta || hasAccumText || thinkingDelta || isReset) {
+    scheduleFlatStreamFlush(cid, mid, {
+      hasThinking: Boolean(thinkingDelta || isReset),
+      hasText: Boolean(textDelta || hasAccumText || isReset),
+    });
+  }
+  return true;
+}
+
 function handleSseMemberProgressEvent(payload) {
   if (!payload || typeof payload !== "object") return false;
   const cid = String(payload.chatId || "").trim();
   if (!cid) return false;
   const localChat = state.chats.find((c) => c.id === cid);
   if (!localChat) return false;
+  const prevBusy = Boolean(
+    payload.memberId
+      ? localChat.members?.find((m) => m && m.id === payload.memberId)?.runtime?.busy
+      : false,
+  );
 
   const mods = getWorkbenchModules();
   let changed = false;
@@ -22146,6 +22721,15 @@ function handleSseMemberProgressEvent(payload) {
     }
   }
   if (!changed) return false;
+
+  const becameIdle = payload.busy === false || payload.runtime?.busy === false;
+  const becameBusy = !prevBusy && (payload.busy === true || payload.runtime?.busy === true);
+  if (becameBusy && payload.memberId && typeof _pendingLiveFlatThinkOpen !== "undefined") {
+    _pendingLiveFlatThinkOpen.delete(`${cid}:${payload.memberId}`);
+  }
+  if (becameIdle && payload.memberId && typeof clearFlatStreamBuffer === "function") {
+    clearFlatStreamBuffer(localChat, payload.memberId);
+  }
 
   for (const { slotName, container } of getVisibleChatPanes(cid)) {
     const isModPayload = !payload.memberId || (() => {
@@ -22204,6 +22788,14 @@ function handleSseMessageAppendedEvent(payload) {
   }
 
   const msg = payload.message;
+  if (msg.kind === "member" && msg.sender?.memberId) {
+    if (typeof transferLiveFlatThinkState === "function") {
+      transferLiveFlatThinkState(localChat, msg.sender.memberId, msg);
+    }
+    if (typeof clearFlatStreamBuffer === "function") {
+      clearFlatStreamBuffer(localChat, msg.sender.memberId);
+    }
+  }
   const mainFilterFn =
     typeof shouldShowInMainTimeline === "function"
       ? (ev) => shouldShowInMainTimeline(localChat, ev)
@@ -22558,6 +23150,12 @@ function connectSse() {
         getFocusReporter()?.reset?.();
         reportActiveFocusToServer({ immediate: true });
       }
+    } catch {}
+  });
+
+  es.addEventListener("turn_stream", (ev) => {
+    try {
+      handleSseTurnStreamEvent(JSON.parse(ev.data));
     } catch {}
   });
 
