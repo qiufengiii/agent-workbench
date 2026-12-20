@@ -280,20 +280,30 @@ test("macos/main.swift implements remote viewport WS protocol, adaptive JPEG cap
   assert.match(panelBlock, /isOpaque = false/);
   assert.match(panelBlock, /backgroundColor = \.clear/);
   assert.match(panelBlock, /collectionBehavior = \[\.canJoinAllSpaces, \.fullScreenAuxiliary, \.stationary\]/);
+  assert.match(panelBlock, /sharingType = \.none/);
   assert.match(panelBlock, /acceptsMouseMovedEvents = true/);
 
   const contentViewBlock = extractBalancedBlock(swiftSrc, "private final class SoftLockCurtainContentView: NSView");
   assert.match(contentViewBlock, /alphaValue = SoftLockTriggerPolicy\.curtainContainerAlpha/);
   assert.match(contentViewBlock, /远程托管遮罩已开启 · 轻触键鼠立即锁定 Mac/);
+  assert.match(contentViewBlock, /Agent Workbench 正在执行受控任务 · 轻触键鼠立即锁定 Mac/);
   assert.match(contentViewBlock, /NSTrackingArea\([\s\S]*?\.activeAlways[\s\S]*?\.mouseMoved/);
   assert.match(contentViewBlock, /override func mouseMoved\(with event: NSEvent\)/);
+
+  const systemLockBlock = extractBalancedBlock(swiftSrc, "private enum SystemScreenLock");
+  assert.match(systemLockBlock, /\/System\/Library\/PrivateFrameworks\/login\.framework\/Versions\/Current\/login/);
+  assert.match(systemLockBlock, /dlsym\(handle, "SACLockScreenImmediate"\)/);
+  assert.match(systemLockBlock, /"\/usr\/bin\/pmset"/);
+  assert.match(systemLockBlock, /"displaysleepnow"/);
 
   const softLockBlock = extractBalancedBlock(swiftSrc, "private final class SoftLockCurtainController");
   assert.match(softLockBlock, /NSWorkspace\.shared\.desktopImageURL\(for: screen\)/);
   assert.match(softLockBlock, /for screen in NSScreen\.screens/);
   assert.match(softLockBlock, /private var passThroughRefCount: Int = 0/);
-  assert.match(softLockBlock, /if passThroughRefCount == 1\s*\{\s*for panel in panels\s*\{\s*panel\.ignoresMouseEvents = true/);
-  assert.match(softLockBlock, /if passThroughRefCount == 0\s*\{\s*for panel in panels\s*\{\s*panel\.ignoresMouseEvents = false/);
+  assert.match(softLockBlock, /private var shouldIgnoreMouseEventsForPanels: Bool\s*\{\s*mode == \.lockedUse \|\| passThroughRefCount > 0\s*\}/);
+  assert.match(softLockBlock, /private func applyPanelsMouseIgnoreState\(\)\s*\{\s*let ignore = shouldIgnoreMouseEventsForPanels\s*for panel in panels\s*\{\s*panel\.ignoresMouseEvents = ignore/);
+  assert.match(softLockBlock, /if passThroughRefCount == 1\s*\{\s*applyPanelsMouseIgnoreState\(\)/);
+  assert.match(softLockBlock, /if passThroughRefCount == 0\s*\{\s*applyPanelsMouseIgnoreState\(\)/);
   assert.match(softLockBlock, /func resetCurtainsIgnoreMouseEvents\(\)/);
   const teardownCurtainBlock = extractBalancedBlock(softLockBlock, "private func teardownCurtainInfrastructure()");
   assert.match(teardownCurtainBlock, /passThroughRefCount = 0/);
@@ -310,16 +320,17 @@ test("macos/main.swift implements remote viewport WS protocol, adaptive JPEG cap
     /if SoftLockTriggerPolicy\.shouldIgnoreSyntheticEvent\(userData: userData\)\s*\{[\s\S]*?initialMouseLocation = NSEvent\.mouseLocation/,
   );
   assert.match(softLockBlock, /SoftLockTriggerPolicy\.shouldTriggerOnMouseMove/);
-  assert.match(softLockBlock, /NSApplication\.didResignActiveNotification/);
+  // lockedUse mode must NOT register didResignActiveNotification (cua-driver activates other apps)
+  assert.match(
+    softLockBlock,
+    /if mode == \.softLock\s*\{\s*appObservers\.append\([\s\S]*?NSApplication\.didResignActiveNotification[\s\S]*?self\.mode == \.softLock/,
+  );
   assert.match(softLockBlock, /NSApplication\.didChangeScreenParametersNotification/);
   assert.match(softLockBlock, /NSApplication\.willTerminateNotification/);
-  assert.match(softLockBlock, /\/System\/Library\/PrivateFrameworks\/login\.framework\/Versions\/Current\/login/);
-  assert.match(softLockBlock, /dlsym\(handle, "SACLockScreenImmediate"\)/);
-  assert.match(softLockBlock, /"\/usr\/bin\/pmset"/);
-  assert.match(softLockBlock, /"displaysleepnow"/);
-  // Explicit exit tears down curtain without calling performImmediateSystemLock
+  assert.match(softLockBlock, /SystemScreenLock\.lockImmediately\(\)/);
+  // Explicit exit tears down curtain without calling SystemScreenLock.lockImmediately()
   const exitMethod = extractBalancedBlock(softLockBlock, "func exit(notify: Bool = true)");
-  assert.doesNotMatch(exitMethod, /performImmediateSystemLock/);
+  assert.doesNotMatch(exitMethod, /SystemScreenLock\.lockImmediately|performImmediateSystemLock/);
 
   // 6. Menu bar entries & nativeBrowser JS bridge actions
   assert.match(swiftSrc, /进入远程托管遮罩（纯黑）/);

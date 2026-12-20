@@ -180,5 +180,17 @@
       "certPath": "",
       "keyPath": ""
     }
+  },
+  "lockedUse": {
+    "enabled": false,
+    "autoUnlockForAutomations": true,
+    "autoUnlockForRemoteBrowser": true,
+    "autoUnlockForRemoteChat": false,
+    "curtainStyle": "black",
+    "maxSessionMinutes": 30,
+    "idleRelockMinutes": 5,
+    "ticketTtlSeconds": 10,
+    "relockOnTaskFinish": true,
+    "virtualDisplayFallback": false
   }
 }

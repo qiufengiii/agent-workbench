@@ -44,6 +44,9 @@ const MAX_TAB_ID_LENGTH = 256;
 const MAX_NAV_URL_LENGTH = 8192;
 const MAX_SCROLL_DELTA = 4000;
 const MAX_AUTO_LOCK_MINUTES = 1440;
+const DEFAULT_LOCKED_USE_TIMEOUT_MS = 15_000;
+const MIN_LOCKED_USE_TIMEOUT_MS = 100;
+const MAX_LOCKED_USE_TIMEOUT_MS = 120_000;
 
 const ALLOWED_TARGETS = new Set(["foreground", "background"]);
 const ALLOWED_INPUT_MODES = new Set(["appkit", "cgevent"]);
@@ -124,8 +127,182 @@ function createDefaultNativeDisplayState(now = Date.now()) {
     softLockStyle: "black",
     accessibilityGranted: false,
     windowMinimized: false,
+    lockedUseActive: false,
+    keychainLocked: null,
     updatedAt: now,
   };
+}
+
+function createDefaultLockedUseState(now = Date.now()) {
+  return {
+    active: false,
+    lockedUseActive: false,
+    state: "idle",
+    keychainLocked: null,
+    curtainActive: false,
+    curtainStyle: "black",
+    pluginInstalled: null,
+    pluginVersion: "",
+    helperReady: null,
+    credentialStored: null,
+    lastError: "",
+    lastUnlockAt: null,
+    lastRelockAt: null,
+    sessionExpiresAt: null,
+    updatedAt: now,
+  };
+}
+
+function mergeNativeLockedUseState(current, incoming, now = Date.now()) {
+  const base = current ? { ...current } : createDefaultLockedUseState(now);
+  if (!incoming || typeof incoming !== "object") return { state: base, changed: !current };
+  const src =
+    incoming.lockedUseState && typeof incoming.lockedUseState === "object" && !Array.isArray(incoming.lockedUseState)
+      ? { ...incoming, ...incoming.lockedUseState }
+      : incoming;
+
+  let changed = !current;
+  const next = { ...base };
+
+  const activeInput =
+    src.lockedUseActive !== undefined
+      ? src.lockedUseActive
+      : src.active !== undefined
+        ? src.active
+        : undefined;
+  if (activeInput !== undefined) {
+    const nextActive = Boolean(activeInput);
+    if (next.active !== nextActive || next.lockedUseActive !== nextActive) changed = true;
+    next.active = nextActive;
+    next.lockedUseActive = nextActive;
+  }
+
+  for (const boolField of ["keychainLocked", "pluginInstalled", "helperReady", "credentialStored", "clamshellClosed"]) {
+    if (src[boolField] === true || src[boolField] === false) {
+      if (next[boolField] !== src[boolField]) changed = true;
+      next[boolField] = src[boolField];
+    } else if (src[boolField] === null && next[boolField] !== null) {
+      next[boolField] = null;
+      changed = true;
+    }
+  }
+
+  if (src.brokerReady === true || src.brokerReady === false) {
+    if (next.helperReady !== src.brokerReady) changed = true;
+    next.helperReady = src.brokerReady;
+  }
+
+  if (typeof src.activeLeaseId === "string" || src.activeLeaseId === null) {
+    const val = src.activeLeaseId ? String(src.activeLeaseId) : null;
+    if (next.activeLeaseId !== val) {
+      next.activeLeaseId = val;
+      changed = true;
+    }
+  }
+
+  if (typeof src.lastRelockReason === "string" || src.lastRelockReason === null) {
+    const val = src.lastRelockReason ? String(src.lastRelockReason) : "";
+    if (next.lastRelockReason !== val) {
+      next.lastRelockReason = val;
+      changed = true;
+    }
+  }
+
+  if (typeof src.socketPath === "string" && next.socketPath !== src.socketPath) {
+    next.socketPath = src.socketPath;
+    changed = true;
+  }
+
+  if (src.curtainActive !== undefined) {
+    const nextCurtain = Boolean(src.curtainActive);
+    if (next.curtainActive !== nextCurtain) changed = true;
+    next.curtainActive = nextCurtain;
+  }
+
+  if (typeof src.curtainStyle === "string" && src.curtainStyle.trim()) {
+    const style = src.curtainStyle.trim().toLowerCase();
+    if (ALLOWED_SOFT_LOCK_STYLES.has(style) && next.curtainStyle !== style) {
+      next.curtainStyle = style;
+      changed = true;
+    }
+  }
+
+  const rawPhase = src.phase !== undefined ? src.phase : src.state;
+  if (typeof rawPhase === "string" && rawPhase.trim()) {
+    const cleanPhase = rawPhase.trim().toLowerCase();
+    if (next.state !== cleanPhase) {
+      next.state = cleanPhase;
+      changed = true;
+    }
+  }
+
+  if (typeof src.pluginVersion === "string" && next.pluginVersion !== src.pluginVersion) {
+    next.pluginVersion = src.pluginVersion;
+    changed = true;
+  }
+
+  const errText =
+    src.lastError !== undefined
+      ? src.lastError === null
+        ? ""
+        : String(src.lastError)
+      : src.error !== undefined && src.ok === false
+        ? src.error === null
+          ? ""
+          : String(src.error)
+        : undefined;
+  if (errText !== undefined && next.lastError !== errText) {
+    next.lastError = errText;
+    changed = true;
+  }
+
+  const tsAliases = [
+    ["lastUnlockAt", src.lastUnlockAt !== undefined ? src.lastUnlockAt : src.unlockedAt],
+    ["lastRelockAt", src.lastRelockAt],
+    ["sessionExpiresAt", src.sessionExpiresAt !== undefined ? src.sessionExpiresAt : src.expiresAt],
+  ];
+  for (const [tsField, rawTs] of tsAliases) {
+    if (rawTs !== undefined) {
+      const n = Number(rawTs);
+      const normalized = Number.isFinite(n) && n > 0 ? n : null;
+      if (next[tsField] !== normalized) {
+        next[tsField] = normalized;
+        changed = true;
+      }
+    }
+  }
+
+  const incomingTs = Number(src.updatedAt);
+  next.updatedAt = Number.isFinite(incomingTs) && incomingTs > 0 ? incomingTs : now;
+  return { state: next, changed };
+}
+
+function hasAnyLockedUseStateField(msg) {
+  if (!msg || typeof msg !== "object") return false;
+  if (msg.lockedUseState && typeof msg.lockedUseState === "object") return true;
+  return (
+    msg.lockedUseActive !== undefined ||
+    msg.active !== undefined ||
+    msg.keychainLocked !== undefined ||
+    msg.curtainActive !== undefined ||
+    msg.curtainStyle !== undefined ||
+    msg.pluginInstalled !== undefined ||
+    msg.pluginVersion !== undefined ||
+    msg.helperReady !== undefined ||
+    msg.credentialStored !== undefined ||
+    msg.phase !== undefined ||
+    msg.sessionExpiresAt !== undefined ||
+    msg.expiresAt !== undefined ||
+    msg.lastUnlockAt !== undefined ||
+    msg.unlockedAt !== undefined ||
+    msg.lastRelockAt !== undefined ||
+    msg.lastRelockReason !== undefined ||
+    msg.brokerReady !== undefined ||
+    msg.clamshellClosed !== undefined ||
+    msg.socketPath !== undefined ||
+    msg.activeLeaseId !== undefined ||
+    msg.lastError !== undefined
+  );
 }
 
 function mergeNativeDisplayState(current, incoming, now = Date.now()) {
@@ -145,12 +322,21 @@ function mergeNativeDisplayState(current, incoming, now = Date.now()) {
     "softLockActive",
     "accessibilityGranted",
     "windowMinimized",
+    "lockedUseActive",
   ]) {
     if (src[field] !== undefined) {
       const nextVal = Boolean(src[field]);
       if (next[field] !== nextVal) changed = true;
       next[field] = nextVal;
     }
+  }
+
+  if (src.keychainLocked === true || src.keychainLocked === false) {
+    if (next.keychainLocked !== src.keychainLocked) changed = true;
+    next.keychainLocked = src.keychainLocked;
+  } else if (src.keychainLocked === null && next.keychainLocked !== null) {
+    next.keychainLocked = null;
+    changed = true;
   }
 
   if (src.softLockStyle !== undefined && src.softLockStyle !== null && src.softLockStyle !== "") {
@@ -175,7 +361,9 @@ function hasAnyDisplayStateField(msg) {
     msg.softLockActive !== undefined ||
     msg.softLockStyle !== undefined ||
     msg.accessibilityGranted !== undefined ||
-    msg.windowMinimized !== undefined
+    msg.windowMinimized !== undefined ||
+    msg.lockedUseActive !== undefined ||
+    msg.keychainLocked !== undefined
   );
 }
 
@@ -307,6 +495,8 @@ export function createBrowserStreamWsServer({
   authenticateViewerUpgrade = null,
   validateChat = null,
   onStateChange = null,
+  onLockedUseStateChange = null,
+  onViewerChange = null,
   maxPayloadBytes = BROWSER_STREAM_MAX_PAYLOAD_BYTES,
   maxMessageBytes = BROWSER_STREAM_MAX_MESSAGE_BYTES,
   maxViewerBacklogBytes = BROWSER_STREAM_MAX_VIEWER_BACKLOG_BYTES,
@@ -319,6 +509,9 @@ export function createBrowserStreamWsServer({
   let nativeConn = null;
   let activeViewer = null;
   let nativeDisplayState = null;
+  let nativeLockedUseState = null;
+  let lastLockedUseConfig = null;
+  const pendingLockedUseRequests = new Map(); // requestId -> { resolve, timer }
   let droppedFrames = 0;
   let forwardedFrames = 0;
 
@@ -327,6 +520,41 @@ export function createBrowserStreamWsServer({
       onStateChange?.();
     } catch (err) {
       logger?.warn?.(`[browser-stream-ws] onStateChange error: ${err?.message || err}`);
+    }
+  };
+
+  const notifyLockedUseStateChange = () => {
+    try {
+      onLockedUseStateChange?.(nativeLockedUseState ? { ...nativeLockedUseState } : null);
+    } catch (err) {
+      logger?.warn?.(`[browser-stream-ws] onLockedUseStateChange error: ${err?.message || err}`);
+    }
+  };
+
+  const notifyViewerChange = (event) => {
+    try {
+      onViewerChange?.(event);
+    } catch (err) {
+      logger?.warn?.(`[browser-stream-ws] onViewerChange error: ${err?.message || err}`);
+    }
+  };
+
+  const settleAllPendingLockedUseRequests = (code, error) => {
+    if (pendingLockedUseRequests.size === 0) return;
+    for (const [requestId, entry] of pendingLockedUseRequests.entries()) {
+      clearTimeout(entry.timer);
+      pendingLockedUseRequests.delete(requestId);
+      try {
+        entry.resolve({
+          ok: false,
+          statusCode: 503,
+          code,
+          error,
+          requestId,
+        });
+      } catch {
+        // Ignore settlement errors
+      }
     }
   };
 
@@ -364,6 +592,7 @@ export function createBrowserStreamWsServer({
     }
     activeViewer = null;
     viewer.ws.close(BROWSER_STREAM_CLOSE_CODES.IDLE_TIMEOUT, "Idle timeout");
+    notifyViewerChange({ active: false, reason: "idle_timeout", streamId: viewer.streamId, chatId: viewer.chatId });
     notifyStateChange();
   };
 
@@ -480,12 +709,80 @@ export function createBrowserStreamWsServer({
     if (type === "hello" || type === "display_state") {
       const merged = mergeNativeDisplayState(nativeDisplayState, msg);
       nativeDisplayState = merged.state;
+      let luChanged = false;
+      if (msg.lockedUseActive !== undefined || msg.keychainLocked !== undefined || hasAnyLockedUseStateField(msg)) {
+        const mergedLu = mergeNativeLockedUseState(nativeLockedUseState, msg);
+        nativeLockedUseState = mergedLu.state;
+        luChanged = mergedLu.changed;
+      }
+      if (type === "hello" && lastLockedUseConfig) {
+        sendToNative({ type: "locked_use_config", ...lastLockedUseConfig });
+      }
+      if (luChanged) {
+        notifyLockedUseStateChange();
+      }
       notifyStateChange();
       if (activeViewer && !activeViewer.ws.closed) {
         activeViewer.ws.sendJson({
           type: "display_state",
           streamId: activeViewer.streamId,
           ...nativeDisplayState,
+        });
+      }
+      return;
+    }
+
+    if (type === "locked_use_state") {
+      const mergedLu = mergeNativeLockedUseState(nativeLockedUseState, msg);
+      nativeLockedUseState = mergedLu.state;
+      const dsPatch = {
+        lockedUseActive: nativeLockedUseState.lockedUseActive,
+        ...(nativeLockedUseState.keychainLocked !== null ? { keychainLocked: nativeLockedUseState.keychainLocked } : {}),
+        ...(msg.screenLocked !== undefined ? { screenLocked: msg.screenLocked } : {}),
+        ...(msg.displayAsleep !== undefined ? { displayAsleep: msg.displayAsleep } : {}),
+      };
+      const mergedDs = mergeNativeDisplayState(nativeDisplayState, dsPatch);
+      nativeDisplayState = mergedDs.state;
+      notifyLockedUseStateChange();
+      notifyStateChange();
+      if (activeViewer && !activeViewer.ws.closed) {
+        activeViewer.ws.sendJson({
+          type: "display_state",
+          streamId: activeViewer.streamId,
+          ...nativeDisplayState,
+        });
+      }
+      return;
+    }
+
+    if (type === "locked_use_result") {
+      if (hasAnyLockedUseStateField(msg)) {
+        const mergedLu = mergeNativeLockedUseState(nativeLockedUseState, msg);
+        nativeLockedUseState = mergedLu.state;
+        const dsPatch = {
+          ...(msg.lockedUseActive !== undefined || msg.active !== undefined
+            ? { lockedUseActive: nativeLockedUseState.lockedUseActive }
+            : {}),
+          ...(nativeLockedUseState.keychainLocked !== null
+            ? { keychainLocked: nativeLockedUseState.keychainLocked }
+            : {}),
+          ...(msg.screenLocked !== undefined ? { screenLocked: msg.screenLocked } : {}),
+        };
+        if (Object.keys(dsPatch).length > 0) {
+          nativeDisplayState = mergeNativeDisplayState(nativeDisplayState, dsPatch).state;
+        }
+        notifyLockedUseStateChange();
+        notifyStateChange();
+      }
+      const requestId = typeof msg.requestId === "string" ? msg.requestId.trim() : "";
+      if (requestId && pendingLockedUseRequests.has(requestId)) {
+        const entry = pendingLockedUseRequests.get(requestId);
+        pendingLockedUseRequests.delete(requestId);
+        clearTimeout(entry.timer);
+        entry.resolve({
+          ...msg,
+          ok: Boolean(msg.ok),
+          requestId,
         });
       }
       return;
@@ -515,6 +812,8 @@ export function createBrowserStreamWsServer({
         outgoing.softLockStyle = String(msg.softLockStyle).toLowerCase();
       }
       if (msg.windowMinimized !== undefined) outgoing.windowMinimized = Boolean(msg.windowMinimized);
+      if (msg.lockedUseActive !== undefined) outgoing.lockedUseActive = Boolean(msg.lockedUseActive);
+      if (msg.keychainLocked === true || msg.keychainLocked === false) outgoing.keychainLocked = msg.keychainLocked;
       if (typeof msg.message === "string" && msg.message.length > 0) outgoing.message = msg.message;
       if (typeof msg.code === "string" && msg.code.length > 0) outgoing.code = msg.code;
 
@@ -526,6 +825,12 @@ export function createBrowserStreamWsServer({
         closingViewer._stopSent = true;
         activeViewer = null;
         closingViewer.ws.close(BROWSER_STREAM_CLOSE_CODES.DISCONNECTED_BY_HOST, "Disconnected by host");
+        notifyViewerChange({
+          active: false,
+          reason: "disconnected_by_host",
+          streamId: closingViewer.streamId,
+          chatId: closingViewer.chatId,
+        });
         notifyStateChange();
       }
     }
@@ -854,11 +1159,17 @@ export function createBrowserStreamWsServer({
         if (conn !== nativeConn || conn._superseded) return;
         nativeConn = null;
         nativeDisplayState = null;
+        nativeLockedUseState = null;
+        settleAllPendingLockedUseRequests(
+          "NATIVE_STREAM_OFFLINE",
+          "Mac 原生客户端已断开，受控解锁操作已中止",
+        );
         if (activeViewer && !activeViewer.ws.closed) {
           activeViewer.started = false;
           activeViewer.paused = false;
           activeViewer.activeStartParams = null;
         }
+        notifyLockedUseStateChange();
         notifyStateChange();
         if (activeViewer && !activeViewer.ws.closed) {
           activeViewer.ws.sendJson({
@@ -873,12 +1184,14 @@ export function createBrowserStreamWsServer({
 
     nativeConn = conn;
     nativeDisplayState = createDefaultNativeDisplayState();
+    nativeLockedUseState = createDefaultLockedUseState();
     if (activeViewer && !activeViewer.ws.closed) {
       activeViewer.started = false;
       activeViewer.paused = false;
       activeViewer.activeStartParams = null;
     }
     conn.ws.attach();
+    notifyLockedUseStateChange();
     notifyStateChange();
 
     if (activeViewer && !activeViewer.ws.closed) {
@@ -1034,12 +1347,14 @@ export function createBrowserStreamWsServer({
           viewer._stopSent = true;
           sendToNative({ type: "stop", streamId: viewer.streamId });
         }
+        notifyViewerChange({ active: false, reason: "viewer_closed", streamId: viewer.streamId, chatId: viewer.chatId });
         notifyStateChange();
       },
     });
 
     activeViewer = viewer;
     viewer.ws.attach();
+    notifyViewerChange({ active: true, reason: "viewer_connected", streamId: viewer.streamId, chatId: viewer.chatId });
 
     if (!isNativeConnected()) {
       viewer.ws.sendJson({
@@ -1125,6 +1440,7 @@ export function createBrowserStreamWsServer({
     }
     activeViewer = null;
     viewer.ws.close(BROWSER_STREAM_CLOSE_CODES.SESSION_REVOKED, "Session revoked");
+    notifyViewerChange({ active: false, reason: "session_revoked", streamId: viewer.streamId, chatId: viewer.chatId });
     notifyStateChange();
     return 1;
   };
@@ -1170,6 +1486,96 @@ export function createBrowserStreamWsServer({
     };
   };
 
+  const pushLockedUseConfig = (config) => {
+    if (!config || typeof config !== "object" || Array.isArray(config)) return false;
+    lastLockedUseConfig = { ...config };
+    if (!isNativeConnected()) return false;
+    return sendToNative({
+      type: "locked_use_config",
+      ...lastLockedUseConfig,
+    });
+  };
+
+  const sendLockedUseCommand = (payload, { timeoutMs = DEFAULT_LOCKED_USE_TIMEOUT_MS } = {}) => {
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      return Promise.resolve({
+        ok: false,
+        statusCode: 400,
+        code: "INVALID_LOCKED_USE_PAYLOAD",
+        error: "Invalid locked-use payload",
+      });
+    }
+    const type = String(payload.type || "").trim();
+    if (!type) {
+      return Promise.resolve({
+        ok: false,
+        statusCode: 400,
+        code: "INVALID_LOCKED_USE_PAYLOAD",
+        error: "Missing locked-use command type",
+      });
+    }
+    if (!isNativeConnected()) {
+      return Promise.resolve({
+        ok: false,
+        statusCode: 503,
+        code: "NATIVE_STREAM_OFFLINE",
+        error: "Mac 原生客户端未连接，无法执行受控解锁操作",
+      });
+    }
+
+    const requestId =
+      typeof payload.requestId === "string" && payload.requestId.trim()
+        ? payload.requestId.trim()
+        : `lu_${Date.now()}_${crypto.randomBytes(6).toString("hex")}`;
+    const boundedTimeoutMs = Math.round(
+      clampNumber(timeoutMs, MIN_LOCKED_USE_TIMEOUT_MS, MAX_LOCKED_USE_TIMEOUT_MS, DEFAULT_LOCKED_USE_TIMEOUT_MS),
+    );
+
+    if (pendingLockedUseRequests.has(requestId)) {
+      return Promise.resolve({
+        ok: false,
+        statusCode: 409,
+        code: "DUPLICATE_REQUEST_ID",
+        error: "Duplicate locked-use requestId",
+        requestId,
+      });
+    }
+
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (!pendingLockedUseRequests.has(requestId)) return;
+        pendingLockedUseRequests.delete(requestId);
+        resolve({
+          ok: false,
+          statusCode: 504,
+          code: "LOCKED_USE_TIMEOUT",
+          error: "等待 Mac 原生客户端响应超时",
+          requestId,
+        });
+      }, boundedTimeoutMs);
+      timer.unref?.();
+
+      pendingLockedUseRequests.set(requestId, { resolve, timer });
+      const sent = sendToNative({ ...payload, type, requestId });
+      if (!sent) {
+        clearTimeout(timer);
+        pendingLockedUseRequests.delete(requestId);
+        resolve({
+          ok: false,
+          statusCode: 503,
+          code: "NATIVE_STREAM_OFFLINE",
+          error: "Mac 原生客户端连接已中断，无法执行受控解锁操作",
+          requestId,
+        });
+      }
+    });
+  };
+
+  const getLockedUseState = () => {
+    if (!isNativeConnected() || !nativeLockedUseState) return null;
+    return { ...nativeLockedUseState };
+  };
+
   const getActiveSessionSummary = () => {
     if (!activeViewer || activeViewer.ws.closed) return null;
     return {
@@ -1212,6 +1618,11 @@ export function createBrowserStreamWsServer({
       native._superseded = true;
       nativeConn = null;
       nativeDisplayState = null;
+      nativeLockedUseState = null;
+      settleAllPendingLockedUseRequests(
+        "NATIVE_STREAM_OFFLINE",
+        "服务正在关闭，受控解锁操作已中止",
+      );
       try {
         native.ws.close(code, reason);
       } catch {
@@ -1228,7 +1639,10 @@ export function createBrowserStreamWsServer({
     isNativeConnected,
     getActiveSessionSummary,
     getNativeDisplayState,
+    getLockedUseState,
     sendSoftLockCommand,
+    sendLockedUseCommand,
+    pushLockedUseConfig,
     closeRevokedSessions,
     getStats,
     closeAll,

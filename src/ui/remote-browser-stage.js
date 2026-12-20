@@ -427,6 +427,12 @@
       lockConfirmOpen: false,
       streamConnected: opts.streamConnected !== false,
       displayState: normalizeDisplayState(opts.displayState),
+      lockedUse:
+        opts.lockedUse && typeof opts.lockedUse === "object"
+          ? { ...opts.lockedUse }
+          : win?.WorkbenchLockedUse?.getStatus?.() || null,
+      lockedUseUnlocking: false,
+      lockedUseFetchedForLock: false,
       destroyed: false,
       manualClose: false,
       reconnectAttempt: 0,
@@ -646,6 +652,93 @@
       return Boolean(state.displayState.screenLocked || state.status === "screen_locked");
     }
 
+    function isLockedUseUnlockAvailable() {
+      const lu = state.lockedUse;
+      if (!lu || lu.enabled !== true) return false;
+      if (lu.ready === true) return true;
+      return Boolean(lu.nativeConnected === true && lu.pluginInstalled !== false);
+    }
+
+    function maybeFetchLockedUseStatus() {
+      if (state.destroyed || state.lockedUse || state.lockedUseFetchedForLock) return;
+      if (win?.WorkbenchLockedUse?.getStatus?.()) {
+        state.lockedUse = win.WorkbenchLockedUse.getStatus();
+        renderStatusUi();
+        return;
+      }
+      if (typeof fetch !== "function") return;
+      state.lockedUseFetchedForLock = true;
+      fetch("/api/locked-use/status", {
+        headers: { "X-Requested-With": "fetch" },
+        credentials: "same-origin",
+      })
+        .then((resp) => (resp?.ok ? resp.json() : null))
+        .then((data) => {
+          if (state.destroyed || !data?.status) return;
+          state.lockedUse = { ...data.status };
+          if (state.status === "screen_locked") {
+            renderStatusUi();
+          }
+        })
+        .catch(() => {});
+    }
+
+    async function triggerLockedUseUnlock() {
+      if (state.destroyed || state.lockedUseUnlocking) return { ok: false };
+      state.lockedUseUnlocking = true;
+      renderStatusUi();
+      try {
+        let data;
+        if (typeof win?.WorkbenchLockedUse?.requestUnlock === "function") {
+          data = await win.WorkbenchLockedUse.requestUnlock({
+            source: "remote_browser",
+            reason: "远程画面解锁并连接",
+          });
+        } else if (typeof fetch === "function") {
+          const resp = await fetch("/api/locked-use/unlock", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Requested-With": "fetch" },
+            credentials: "same-origin",
+            body: JSON.stringify({
+              source: "remote_browser",
+              reason: "远程画面解锁并连接",
+            }),
+          });
+          data = await resp.json().catch(() => ({}));
+          if (!resp.ok || data?.ok === false) {
+            data = {
+              ok: false,
+              error: String(data?.error || `HTTP ${resp.status}`),
+              status: data?.status || null,
+            };
+          }
+        } else {
+          data = { ok: false, error: "当前环境不支持受控解锁请求" };
+        }
+
+        if (state.destroyed) return data;
+        if (data?.status && typeof data.status === "object") {
+          state.lockedUse = { ...data.status };
+        }
+        if (!data || data.ok === false) {
+          showInlineNotice(`受控解锁失败：${String(data?.error || "请检查插件状态")}`, { tone: "error" });
+          return data || { ok: false };
+        }
+        state.displayState.screenLocked = false;
+        showInlineNotice("已触发受控解锁，正在重新连接画面", { tone: "muted" });
+        connect();
+        return data;
+      } catch (err) {
+        if (!state.destroyed) {
+          showInlineNotice(`受控解锁失败：${String(err?.message || err || "网络异常")}`, { tone: "error" });
+        }
+        return { ok: false, error: String(err?.message || err) };
+      } finally {
+        state.lockedUseUnlocking = false;
+        if (!state.destroyed) renderStatusUi();
+      }
+    }
+
     function renderDisplayStateUi() {
       const locked = isScreenLockedNow();
       if (softLockNoteEl) {
@@ -719,9 +812,15 @@
       if (overlayDetailEl) overlayDetailEl.textContent = desc.detail;
       if (overlayActionsEl) {
         const btns = [];
+        const showLockedUseBtn = desc.key === "screen_locked" && isLockedUseUnlockAvailable();
+        if (showLockedUseBtn) {
+          btns.push(
+            `<button type="button" class="rbs-action-btn is-primary" data-rbs-action="locked_use_unlock"${state.lockedUseUnlocking ? " disabled" : ""}>${state.lockedUseUnlocking ? "解锁中..." : "受控解锁并连接"}</button>`,
+          );
+        }
         for (const act of desc.actions) {
           if (act === "switch_proxy") {
-            const isPrimary = desc.key === "screen_locked";
+            const isPrimary = desc.key === "screen_locked" && !showLockedUseBtn;
             btns.push(
               `<button type="button" class="rbs-action-btn${isPrimary ? " is-primary" : ""}" data-rbs-action="switch_proxy">切换网页代理</button>`,
             );
@@ -754,6 +853,11 @@
       const changed = state.status !== norm || state.statusMessage !== msg;
       state.status = norm;
       state.statusMessage = msg;
+      if (norm === "screen_locked") {
+        maybeFetchLockedUseStatus();
+      } else {
+        state.lockedUseFetchedForLock = false;
+      }
       renderDisplayStateUi();
       renderStatusUi();
       if (changed && typeof opts.onStatusChange === "function") {
@@ -1353,6 +1457,18 @@
       listeners.push({ target, type, handler, listenerOpts });
     }
 
+    // Subscribe to Locked Use status updates when panel singleton is mounted
+    let unsubLockedUse = null;
+    if (typeof win?.WorkbenchLockedUse?.onStatusChange === "function") {
+      unsubLockedUse = win.WorkbenchLockedUse.onStatusChange((nextLu) => {
+        if (state.destroyed) return;
+        state.lockedUse = nextLu && typeof nextLu === "object" ? { ...nextLu } : null;
+        if (state.status === "screen_locked") {
+          renderStatusUi();
+        }
+      });
+    }
+
     // Visibility auto pause / resume
     if (doc) {
       listen(doc, "visibilitychange", () => {
@@ -1429,7 +1545,9 @@
         const btn = ev?.target?.closest?.("[data-rbs-action]");
         if (!btn) return;
         const act = btn.getAttribute("data-rbs-action");
-        if (act === "switch_proxy") {
+        if (act === "locked_use_unlock") {
+          void triggerLockedUseUnlock();
+        } else if (act === "switch_proxy") {
           opts.onSwitchToProxy?.();
         } else if (act === "retry") {
           connect();
@@ -1765,6 +1883,12 @@
         } catch {}
       }
       listeners.length = 0;
+      if (typeof unsubLockedUse === "function") {
+        try {
+          unsubLockedUse();
+        } catch {}
+        unsubLockedUse = null;
+      }
       try {
         if (rootEl?.parentNode === containerEl) {
           containerEl.removeChild(rootEl);
@@ -1783,6 +1907,14 @@
       connect();
     }
 
+    function updateLockedUseStatus(nextLockedUse) {
+      if (state.destroyed) return;
+      state.lockedUse = nextLockedUse && typeof nextLockedUse === "object" ? { ...nextLockedUse } : null;
+      if (state.status === "screen_locked") {
+        renderStatusUi();
+      }
+    }
+
     return {
       connect,
       pause,
@@ -1795,6 +1927,7 @@
       sendSoftLock,
       updateTarget,
       updateDisplayState,
+      updateLockedUseStatus,
       setStatus,
       getState: () => ({
         chatId: state.chatId,
