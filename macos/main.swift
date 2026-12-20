@@ -13300,6 +13300,7 @@ private final class LockedUseTicketBroker {
     private let clientQueue = DispatchQueue(label: "local.agent.workbench.lockedUseBrokerClient", qos: .userInitiated, attributes: .concurrent)
 
     private let stateLock = NSLock()
+    private let lifecycleLock = NSLock()
     private var enabled: Bool = false
     private var activeTicket: UnlockTicket?
     private var listenFd: Int32 = -1
@@ -13346,9 +13347,11 @@ private final class LockedUseTicketBroker {
     }
 
     func start() {
+        lifecycleLock.lock()
         stateLock.lock()
         if isStarted {
             stateLock.unlock()
+            lifecycleLock.unlock()
             return
         }
         isStarted = true
@@ -13358,13 +13361,121 @@ private final class LockedUseTicketBroker {
         let path = resolved.path
         let isPolicyPath = resolved.isPolicyPath
 
-        guard prepareDirectory(for: path, isPolicyPath: isPolicyPath) else {
+        guard let listener = openListener(at: path, isPolicyPath: isPolicyPath) else {
             stateLock.lock()
             boundSocketPath = path
             isStarted = false
             stateLock.unlock()
-            log("locked-use broker failed to prepare socket directory for \(path)")
+            lifecycleLock.unlock()
             return
+        }
+
+        stateLock.lock()
+        self.listenFd = listener.fd
+        self.acceptSource = listener.source
+        self.boundSocketPath = path
+        stateLock.unlock()
+        lifecycleLock.unlock()
+
+        listener.source.resume()
+        log("locked-use broker listening at \(path) (policy=\(isPolicyPath))")
+    }
+
+    @discardableResult
+    func rebindIfPolicyChanged() -> Bool {
+        guard !isDevMode else { return false }
+        guard let targetPath = resolvePolicySocketPath() else { return false }
+
+        lifecycleLock.lock()
+        stateLock.lock()
+        let currentSource = acceptSource
+        let currentFd = listenFd
+        let currentPath = boundSocketPath
+        let currentlyReady = (currentFd >= 0 && currentSource != nil)
+        stateLock.unlock()
+
+        if currentlyReady && currentPath == targetPath {
+            lifecycleLock.unlock()
+            return false
+        }
+
+        guard let newListener = openListener(at: targetPath, isPolicyPath: true) else {
+            lifecycleLock.unlock()
+            if currentlyReady {
+                log("locked-use broker failed to rebind to \(targetPath); keeping current listener at \(currentPath)")
+            } else {
+                log("locked-use broker failed to bind policy socket at \(targetPath)")
+            }
+            return false
+        }
+
+        stateLock.lock()
+        let hadTicket = (activeTicket != nil)
+        let oldSource = acceptSource
+        let oldFd = listenFd
+        let oldPath = boundSocketPath
+        self.listenFd = newListener.fd
+        self.acceptSource = newListener.source
+        self.boundSocketPath = targetPath
+        self.isStarted = true
+        self.activeTicket = nil
+        stateLock.unlock()
+
+        if let src = oldSource {
+            src.cancel()
+        } else if oldFd >= 0 {
+            Darwin.close(oldFd)
+        }
+        if oldSource != nil && !oldPath.isEmpty && oldPath != targetPath {
+            var st = stat()
+            if lstat(oldPath, &st) == 0, (st.st_mode & S_IFMT) == S_IFSOCK {
+                unlink(oldPath)
+            }
+        }
+        lifecycleLock.unlock()
+
+        newListener.source.resume()
+
+        if oldSource == nil || oldPath.isEmpty || oldPath == targetPath {
+            log("locked-use broker listening at \(targetPath) (policy=true, rebound=true)")
+        } else {
+            let ticketNote = hadTicket ? ", revokedStaleTicket=true" : ""
+            log("locked-use broker rebound from \(oldPath) to \(targetPath) (policy=true\(ticketNote))")
+        }
+        return true
+    }
+
+    func stop() {
+        lifecycleLock.lock()
+        stateLock.lock()
+        let source = acceptSource
+        let path = boundSocketPath
+        let fd = listenFd
+        acceptSource = nil
+        listenFd = -1
+        boundSocketPath = ""
+        activeTicket = nil
+        isStarted = false
+        stateLock.unlock()
+
+        if let source = source {
+            source.cancel()
+        } else if fd >= 0 {
+            Darwin.close(fd)
+        }
+        if source != nil && !path.isEmpty {
+            var st = stat()
+            if lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFSOCK {
+                unlink(path)
+            }
+        }
+        lifecycleLock.unlock()
+    }
+
+    private func openListener(at path: String, isPolicyPath: Bool) -> (fd: Int32, source: DispatchSourceRead)? {
+        guard prepareDirectory(for: path, isPolicyPath: isPolicyPath) else {
+            log("locked-use broker failed to prepare socket directory for \(path)")
+            return nil
         }
 
         // Remove stale Unix domain socket only if it is actually a socket.
@@ -13373,23 +13484,15 @@ private final class LockedUseTicketBroker {
             if (st.st_mode & S_IFMT) == S_IFSOCK {
                 unlink(path)
             } else {
-                stateLock.lock()
-                boundSocketPath = path
-                isStarted = false
-                stateLock.unlock()
                 log("locked-use broker refused to replace non-socket path \(path)")
-                return
+                return nil
             }
         }
 
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
-            stateLock.lock()
-            boundSocketPath = path
-            isStarted = false
-            stateLock.unlock()
             log("locked-use broker socket() failed errno=\(errno)")
-            return
+            return nil
         }
         setCloExec(fd)
         setNonBlocking(fd)
@@ -13400,12 +13503,8 @@ private final class LockedUseTicketBroker {
         let maxSunPath = MemoryLayout.size(ofValue: addr.sun_path)
         guard pathBytes.count < maxSunPath else {
             Darwin.close(fd)
-            stateLock.lock()
-            boundSocketPath = path
-            isStarted = false
-            stateLock.unlock()
             log("locked-use broker socket path exceeds sun_path limit (\(pathBytes.count))")
-            return
+            return nil
         }
         withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
             ptr.withMemoryRebound(to: CChar.self, capacity: maxSunPath) { cBuf in
@@ -13425,12 +13524,8 @@ private final class LockedUseTicketBroker {
         guard bindRc == 0 else {
             let err = errno
             Darwin.close(fd)
-            stateLock.lock()
-            boundSocketPath = path
-            isStarted = false
-            stateLock.unlock()
             log("locked-use broker bind(\(path)) failed errno=\(err)")
-            return
+            return nil
         }
 
         // Keep socket mode 0600 (install.sh creates run/ as 0700 owned by console user and uses
@@ -13442,12 +13537,8 @@ private final class LockedUseTicketBroker {
             let err = errno
             Darwin.close(fd)
             unlink(path)
-            stateLock.lock()
-            boundSocketPath = path
-            isStarted = false
-            stateLock.unlock()
             log("locked-use broker listen() failed errno=\(err)")
-            return
+            return nil
         }
 
         let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: acceptQueue)
@@ -13457,40 +13548,7 @@ private final class LockedUseTicketBroker {
         source.setCancelHandler {
             Darwin.close(fd)
         }
-
-        stateLock.lock()
-        self.listenFd = fd
-        self.acceptSource = source
-        self.boundSocketPath = path
-        stateLock.unlock()
-
-        source.resume()
-        log("locked-use broker listening at \(path) (policy=\(isPolicyPath))")
-    }
-
-    func stop() {
-        stateLock.lock()
-        let source = acceptSource
-        let path = boundSocketPath
-        let fd = listenFd
-        acceptSource = nil
-        listenFd = -1
-        boundSocketPath = ""
-        activeTicket = nil
-        isStarted = false
-        stateLock.unlock()
-
-        if let source = source {
-            source.cancel()
-        } else if fd >= 0 {
-            Darwin.close(fd)
-        }
-        if !path.isEmpty {
-            var st = stat()
-            if lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFSOCK {
-                unlink(path)
-            }
-        }
+        return (fd, source)
     }
 
     @discardableResult
@@ -13525,24 +13583,33 @@ private final class LockedUseTicketBroker {
         return "/tmp/agent-workbench-locked-use-\(mode)-\(getuid())/broker.sock"
     }
 
+    private func resolvePolicySocketPath() -> String? {
+        guard !isDevMode,
+              let data = FileManager.default.contents(atPath: Self.policyPlistPath),
+              let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+              let rawPath = plist["socketPath"] as? String else {
+            return nil
+        }
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("/"),
+              !trimmed.contains("/../"),
+              !trimmed.hasSuffix("/.."),
+              trimmed.utf8.count < MemoryLayout.size(ofValue: sockaddr_un().sun_path) else {
+            return nil
+        }
+        let parentDir = (trimmed as NSString).deletingLastPathComponent
+        var st = stat()
+        guard lstat(parentDir, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFDIR,
+              access(parentDir, W_OK | X_OK) == 0 else {
+            return nil
+        }
+        return trimmed
+    }
+
     private func resolveSocketPath() -> (path: String, isPolicyPath: Bool) {
-        if !isDevMode,
-           let data = FileManager.default.contents(atPath: Self.policyPlistPath),
-           let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
-           let rawPath = plist["socketPath"] as? String {
-            let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.hasPrefix("/"),
-               !trimmed.contains("/../"),
-               !trimmed.hasSuffix("/.."),
-               trimmed.utf8.count < MemoryLayout.size(ofValue: sockaddr_un().sun_path) {
-                let parentDir = (trimmed as NSString).deletingLastPathComponent
-                var st = stat()
-                if lstat(parentDir, &st) == 0,
-                   (st.st_mode & S_IFMT) == S_IFDIR,
-                   access(parentDir, W_OK | X_OK) == 0 {
-                    return (trimmed, true)
-                }
-            }
+        if let policyPath = resolvePolicySocketPath() {
+            return (policyPath, true)
         }
         return (fallbackSocketPath(), false)
     }
@@ -14038,6 +14105,10 @@ private final class LockScreenGuardian {
             let reason = Self.stringField(dict["reason"])
             relock(reason: reason.isEmpty ? "remote_locked_use_relock" : reason, requestId: requestId.isEmpty ? nil : requestId)
         case "locked_use_ping":
+            broker.rebindIfPolicyChanged()
+            if !broker.brokerReady {
+                broker.start()
+            }
             emitState(forceKeychainRefresh: true)
         default:
             break
@@ -14113,6 +14184,7 @@ private final class LockScreenGuardian {
         }
 
         broker.setEnabled(config.enabled)
+        broker.rebindIfPolicyChanged()
         if !broker.brokerReady {
             broker.start()
         }
@@ -14155,6 +14227,7 @@ private final class LockScreenGuardian {
             return
         }
 
+        broker.rebindIfPolicyChanged()
         if !broker.brokerReady {
             broker.start()
         }

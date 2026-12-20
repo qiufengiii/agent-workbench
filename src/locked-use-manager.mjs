@@ -402,7 +402,23 @@ function normalizePreflightPayload(raw, { platform, nowTs }) {
   };
 }
 
-function defaultExecPreflightScript({ repoRoot, platform, nowTs, timeoutMs = DEFAULT_PREFLIGHT_TIMEOUT_MS }) {
+function resolvePreflightScript(roots) {
+  const seen = new Set();
+  for (const raw of roots) {
+    const trimmed = typeof raw === "string" ? raw.trim() : "";
+    if (!trimmed) continue;
+    const resolved = path.resolve(trimmed);
+    if (seen.has(resolved)) continue;
+    seen.add(resolved);
+    const scriptPath = path.join(resolved, "macos", "locked-use-plugin", "preflight.sh");
+    if (fs.existsSync(scriptPath)) {
+      return { cwd: resolved, scriptPath };
+    }
+  }
+  return null;
+}
+
+function defaultExecPreflightScript({ dataDir = "", repoRoot, platform, nowTs, timeoutMs = DEFAULT_PREFLIGHT_TIMEOUT_MS }) {
   return new Promise((resolve) => {
     if (platform !== "darwin") {
       resolve({
@@ -418,8 +434,8 @@ function defaultExecPreflightScript({ repoRoot, platform, nowTs, timeoutMs = DEF
       });
       return;
     }
-    const scriptPath = path.join(repoRoot, "macos", "locked-use-plugin", "preflight.sh");
-    if (!fs.existsSync(scriptPath)) {
+    const resolved = resolvePreflightScript([dataDir, repoRoot]);
+    if (!resolved) {
       resolve({
         ok: false,
         supported: true,
@@ -440,9 +456,9 @@ function defaultExecPreflightScript({ repoRoot, platform, nowTs, timeoutMs = DEF
 
     execFile(
       "bash",
-      [scriptPath, "--json"],
+      [resolved.scriptPath, "--json"],
       {
-        cwd: repoRoot,
+        cwd: resolved.cwd,
         timeout: timeoutMs,
         maxBuffer: 512 * 1024,
       },
@@ -478,6 +494,7 @@ export class LockedUseManager extends EventEmitter {
   constructor({
     config = {},
     repoRoot = DEFAULT_REPO_ROOT,
+    dataDir = "",
     wsServer = null,
     runPreflightFn = null,
     platform = process.platform,
@@ -490,6 +507,7 @@ export class LockedUseManager extends EventEmitter {
     super();
     this._config = normalizeLockedUseConfig(config);
     this._repoRoot = repoRoot;
+    this._dataDir = typeof dataDir === "string" ? dataDir : "";
     this._wsServer = wsServer;
     this._runPreflightFn = typeof runPreflightFn === "function" ? runPreflightFn : null;
     this._platform = platform;
@@ -646,6 +664,7 @@ export class LockedUseManager extends EventEmitter {
       pluginInstalled,
       pluginVersion: nativeLu?.pluginVersion ? String(nativeLu.pluginVersion) : "",
       helperReady: typeof nativeLu?.helperReady === "boolean" ? nativeLu.helperReady : null,
+      socketPath: typeof nativeLu?.socketPath === "string" ? nativeLu.socketPath : "",
       credentialStored: typeof nativeLu?.credentialStored === "boolean" ? nativeLu.credentialStored : null,
       activeLeaseCount: activeLeases.length,
       activeLeases,
@@ -1068,6 +1087,7 @@ export class LockedUseManager extends EventEmitter {
       }
     } else {
       result = await defaultExecPreflightScript({
+        dataDir: this._dataDir,
         repoRoot: this._repoRoot,
         platform: this._platform,
         nowTs,

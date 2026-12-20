@@ -280,6 +280,11 @@ if [[ "$MODE" == "release" ]]; then
   else
     mkdir -p "$APP_RES_DIR/scripts"
   fi
+  if [[ -f "$ROOT_DIR/macos/locked-use-plugin/preflight.sh" ]]; then
+    mkdir -p "$APP_RES_DIR/macos/locked-use-plugin"
+    cp "$ROOT_DIR/macos/locked-use-plugin/preflight.sh" "$APP_RES_DIR/macos/locked-use-plugin/preflight.sh"
+    chmod +x "$APP_RES_DIR/macos/locked-use-plugin/preflight.sh"
+  fi
   cp "$ROOT_DIR/package.json" "$APP_RES_DIR/package.json"
   if [[ -f "$ROOT_DIR/config.example.json" ]]; then
     cp "$ROOT_DIR/config.example.json" "$APP_RES_DIR/config.example.json"

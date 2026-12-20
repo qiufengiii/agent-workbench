@@ -1139,3 +1139,72 @@ test("locked-use-panel surfaces backend lastError in .lu-error-bar and bounds ti
   });
   assert.match(mountEl.innerHTML, /class="lu-error-bar hidden"/);
 });
+
+test("LockedUseManager resolves preflight.sh across [dataDir, repoRoot] (deduped) and exposes native socketPath", async () => {
+  const rootA = fs.mkdtempSync(path.join(os.tmpdir(), "wb-lu-root-a-"));
+  const rootB = fs.mkdtempSync(path.join(os.tmpdir(), "wb-lu-root-b-"));
+  const writeStubPreflight = (baseDir, tag) => {
+    const dir = path.join(baseDir, "macos", "locked-use-plugin");
+    fs.mkdirSync(dir, { recursive: true });
+    const script = path.join(dir, "preflight.sh");
+    fs.writeFileSync(
+      script,
+      `#!/usr/bin/env bash\nprintf '{"ok":true,"platform":"darwin","summary":"from:${tag}","cwd":"%s"}\\n' "$PWD"\n`,
+      "utf8",
+    );
+    fs.chmodSync(script, 0o755);
+  };
+
+  try {
+    // 1. Prefers dataDir over repoRoot when both exist (and runs with cwd=dataDir)
+    writeStubPreflight(rootA, "dataDir");
+    writeStubPreflight(rootB, "repoRoot");
+    const preferData = new LockedUseManager({ platform: "darwin", dataDir: rootA, repoRoot: rootB });
+    const rPrefer = await preferData.runPreflight();
+    assert.equal(rPrefer.ok, true);
+    assert.equal(rPrefer.summary, "from:dataDir");
+    assert.equal(fs.realpathSync(rPrefer.cwd), fs.realpathSync(rootA));
+    preferData.dispose();
+
+    // 2. Falls back to repoRoot when dataDir lacks preflight.sh
+    const emptyData = fs.mkdtempSync(path.join(os.tmpdir(), "wb-lu-empty-"));
+    try {
+      const fallback = new LockedUseManager({ platform: "darwin", dataDir: emptyData, repoRoot: rootB });
+      const rFallback = await fallback.runPreflight();
+      assert.equal(rFallback.ok, true);
+      assert.equal(rFallback.summary, "from:repoRoot");
+      assert.equal(fs.realpathSync(rFallback.cwd), fs.realpathSync(rootB));
+      fallback.dispose();
+
+      // 3. Deduplicates identical dataDir/repoRoot cleanly
+      const sameDir = new LockedUseManager({ platform: "darwin", dataDir: emptyData, repoRoot: emptyData });
+      const rMissing = await sameDir.runPreflight();
+      assert.equal(rMissing.ok, false);
+      assert.equal(rMissing.scriptMissing, true);
+      sameDir.dispose();
+    } finally {
+      fs.rmSync(emptyData, { recursive: true, force: true });
+    }
+
+    // 4. getStatus() exposes native-reported socketPath (and clears it when disconnected)
+    let connected = true;
+    const expectedSocket = "/Library/Application Support/AgentWorkbench/locked-use/run/broker.sock";
+    const statusMgr = new LockedUseManager({
+      config: { enabled: true },
+      wsServer: {
+        isNativeConnected: () => connected,
+        getNativeDisplayState: () => (connected ? { screenLocked: true } : null),
+        getLockedUseState: () =>
+          connected ? { active: false, helperReady: true, socketPath: expectedSocket } : null,
+        pushLockedUseConfig: () => connected,
+      },
+    });
+    assert.equal(statusMgr.getStatus().socketPath, expectedSocket);
+    connected = false;
+    assert.equal(statusMgr.getStatus().socketPath, "");
+    statusMgr.dispose();
+  } finally {
+    fs.rmSync(rootA, { recursive: true, force: true });
+    fs.rmSync(rootB, { recursive: true, force: true });
+  }
+});

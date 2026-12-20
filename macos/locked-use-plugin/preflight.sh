@@ -401,10 +401,31 @@ keychain_locked = inspect_keychain_locked() if plat == "darwin" else None
 clamshell_closed = inspect_clamshell_closed() if plat == "darwin" else None
 cs_identity, cs_trusted = inspect_codesign_identity() if plat == "darwin" else (None, False)
 
+installed_valid = (
+    installed_bundle["exists"]
+    and installed_bundle["ownerRoot"]
+    and installed_bundle["universal"]
+    and installed_bundle["codesignValid"]
+)
+policy_valid = (
+    policy["exists"]
+    and policy["ownerRoot"]
+    and bool(policy["socketPath"])
+)
+built_valid = (
+    built_bundle["exists"]
+    and built_bundle["universal"]
+    and built_bundle["symbolExported"]
+    and built_bundle["codesignValid"]
+)
+
 if plat != "darwin":
     warnings.append("Locked Use AuthorizationPlugin requires macOS (Darwin).")
 if not built_bundle["exists"]:
-    warnings.append(f"Built plugin bundle not found at {built_bundle_path}; run build-plugin.sh first.")
+    if installed_valid and policy_valid:
+        warnings.append(f"Built plugin bundle not found at {built_bundle_path}; validating installed system plugin instead.")
+    else:
+        warnings.append(f"Built plugin bundle not found at {built_bundle_path}; run build-plugin.sh first.")
 elif not built_bundle["universal"]:
     warnings.append("Built plugin bundle is not Universal (arm64 + x86_64).")
 if built_bundle["exists"] and not built_bundle["symbolExported"]:
@@ -415,8 +436,12 @@ if not screensaver_has_fallback:
     warnings.append(f"{SCREENSAVER_RIGHT} is missing native fallback '{NATIVE_FALLBACK}'.")
 if installed_bundle["exists"] and not installed_bundle["ownerRoot"]:
     warnings.append("Installed plugin bundle is not root-owned or has group/other write bits.")
+if installed_bundle["exists"] and not installed_bundle["universal"]:
+    warnings.append("Installed plugin bundle is not Universal (arm64 + x86_64).")
 if installed_bundle["exists"] and not installed_bundle["codesignValid"]:
     warnings.append("Installed plugin bundle failed strict codesign verification.")
+if installed_bundle["exists"] and not built_bundle["exists"] and not policy_valid:
+    warnings.append("Policy plist is missing, not root-owned, or missing socketPath.")
 if not installed_bundle["exists"]:
     warnings.append("System plugin is not installed yet (read-only preflight passed).")
 if not cs_identity:
@@ -428,14 +453,16 @@ if keychain_locked is True:
 if clamshell_closed is True:
     warnings.append("Mac lid (clamshell) is closed; attach an external display or virtual display to keep GUI rendering active.")
 
+installed_ok = (not installed_bundle["exists"]) or (
+    installed_bundle["ownerRoot"] and installed_bundle["codesignValid"]
+)
+bundle_ok = built_valid if built_bundle["exists"] else (installed_valid and policy_valid)
+
 ok = (
     plat == "darwin"
-    and built_bundle["exists"]
-    and built_bundle["universal"]
-    and built_bundle["symbolExported"]
-    and built_bundle["codesignValid"]
+    and bundle_ok
     and screensaver_has_fallback
-    and (not installed_bundle["exists"] or (installed_bundle["ownerRoot"] and installed_bundle["codesignValid"]))
+    and installed_ok
 )
 
 payload = {
