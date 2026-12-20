@@ -313,7 +313,8 @@ test("mobile flat main chat enforces text-size-adjust, unified type scale, flex 
   assert.match(mobileFlat, /\.gc-main-flat \.wl-label\s*\{[^}]*flex-wrap:\s*wrap;[^}]*white-space:\s*normal;[^}]*overflow-wrap:\s*anywhere;/s);
   assert.match(mobileFlat, /\.gc-main-flat \.gc-alloc-flat-desc\s*\{[^}]*flex:\s*1 1 100%;[^}]*white-space:\s*normal;[^}]*overflow-wrap:\s*anywhere;/s);
   assert.match(mobileFlat, /\.gc-main-flat \.action-strip-flat-summary\s*\{[^}]*white-space:\s*normal;[^}]*overflow-wrap:\s*anywhere;/s);
-  assert.match(mobileFlat, /\.gc-main-flat \.gc-typing-line\.is-flat \.shimmer-text\s*\{[^}]*white-space:\s*normal;[^}]*overflow-wrap:\s*anywhere;/s);
+  assert.match(mobileFlat, /\.gc-main-flat \.gc-typing-line\.is-flat \.gc-typing-flat-text\s*\{[^}]*white-space:\s*normal;[^}]*overflow-wrap:\s*anywhere;/s);
+  assert.match(mobileFlat, /\.gc-main-flat \.gc-flat-thinking\s*\{[^}]*font-size:\s*14px;[^}]*line-height:\s*1\.6;[^}]*overflow-wrap:\s*anywhere;/s);
 
   // No regressions against Calm Monochrome or composer 16px zoom protection
   assert.ok(!/border-left\s*:\s*[2-9]px\s+solid/i.test(mobileFlat), "no thick colored border-left");
@@ -332,4 +333,476 @@ test("mobile flat main chat enforces text-size-adjust, unified type scale, flex 
   assert.match(mobileFlat, /\.gc-main-flat \.worklog-summary-btn\.is-flat[^}]*width:\s*auto;/s);
   assert.match(mobileCss, /\.wb-role-target-select\s*\{[^}]*padding-right:\s*24px;[^}]*text-overflow:\s*ellipsis;/s);
   assert.match(mobileCss, /\.wb-role-input::placeholder\s*\{[^}]*white-space:\s*nowrap;[^}]*text-overflow:\s*ellipsis;/s);
+});
+
+function createMiniDomEnv() {
+  const VOID_TAGS = new Set(["br", "hr", "img", "input", "meta", "link"]);
+  const decodeAttr = (s) =>
+    String(s || "")
+      .replace(/&quot;/g, '"')
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&amp;/g, "&");
+  const parseAttrs = (raw) => {
+    const attrs = {};
+    const re = /([a-zA-Z0-9_:-]+)(?:="([^"]*)")?/g;
+    let m;
+    while ((m = re.exec(raw || ""))) attrs[m[1]] = m[2] !== undefined ? decodeAttr(m[2]) : "";
+    return attrs;
+  };
+  const matchesSimple = (el, sel) => {
+    if (!el || el.nodeType !== 1) return false;
+    const s = sel.trim();
+    if (!s) return false;
+    // Split compound selector tokens: #id, .cls, [attr], [attr="val"], tag
+    let rest = s;
+    const tagMatch = rest.match(/^([a-zA-Z][a-zA-Z0-9-]*)/);
+    if (tagMatch) {
+      if (el.tagName.toLowerCase() !== tagMatch[1].toLowerCase()) return false;
+      rest = rest.slice(tagMatch[1].length);
+    }
+    const idRe = /#([a-zA-Z0-9_-]+)/g;
+    let m;
+    while ((m = idRe.exec(rest))) {
+      if (el.id !== m[1]) return false;
+    }
+    const clsRe = /\.([a-zA-Z0-9_-]+)/g;
+    while ((m = clsRe.exec(rest))) {
+      if (!el.classList.contains(m[1])) return false;
+    }
+    const attrRe = /\[([a-zA-Z0-9_:-]+)(?:="([^"]*)")?\]/g;
+    while ((m = attrRe.exec(rest))) {
+      if (!(m[1] in el._attrs)) return false;
+      if (m[2] !== undefined && el._attrs[m[1]] !== m[2]) return false;
+    }
+    return true;
+  };
+  class MiniEl {
+    constructor(tagName) {
+      this.nodeType = 1;
+      this.tagName = String(tagName || "div").toUpperCase();
+      this._attrs = {};
+      this.children = [];
+      this.parentNode = null;
+      this._text = "";
+      const self = this;
+      this.dataset = new Proxy(
+        {},
+        {
+          get(_t, k) {
+            const attr = "data-" + String(k).replace(/[A-Z]/g, (c) => "-" + c.toLowerCase());
+            return self._attrs[attr];
+          },
+          set(_t, k, v) {
+            const attr = "data-" + String(k).replace(/[A-Z]/g, (c) => "-" + c.toLowerCase());
+            self._attrs[attr] = String(v);
+            return true;
+          },
+        },
+      );
+      this.classList = {
+        _list: () => (self._attrs.class || "").split(/\s+/).filter(Boolean),
+        contains: (c) => self.classList._list().includes(c),
+        add: (...cs) => {
+          const set = new Set(self.classList._list());
+          for (const c of cs) if (c) set.add(c);
+          self._attrs.class = [...set].join(" ");
+        },
+        remove: (...cs) => {
+          const rm = new Set(cs);
+          self._attrs.class = self.classList._list().filter((c) => !rm.has(c)).join(" ");
+        },
+        toggle: (c, force) => {
+          const has = self.classList.contains(c);
+          const next = force === undefined ? !has : Boolean(force);
+          if (next) self.classList.add(c);
+          else self.classList.remove(c);
+          return next;
+        },
+      };
+    }
+    get id() { return this._attrs.id || ""; }
+    set id(v) { this._attrs.id = String(v || ""); }
+    get className() { return this._attrs.class || ""; }
+    set className(v) { this._attrs.class = String(v || ""); }
+    get firstElementChild() { return this.children[0] || null; }
+    getAttribute(k) { return k in this._attrs ? this._attrs[k] : null; }
+    setAttribute(k, v) { this._attrs[k] = String(v); }
+    removeAttribute(k) { delete this._attrs[k]; }
+    addEventListener() {}
+    appendChild(child) {
+      if (child.parentNode) child.remove();
+      child.parentNode = this;
+      this.children.push(child);
+      return child;
+    }
+    insertBefore(child, ref) {
+      if (child.parentNode) child.remove();
+      child.parentNode = this;
+      const idx = ref ? this.children.indexOf(ref) : -1;
+      if (idx >= 0) this.children.splice(idx, 0, child);
+      else this.children.push(child);
+      return child;
+    }
+    remove() {
+      if (!this.parentNode) return;
+      const i = this.parentNode.children.indexOf(this);
+      if (i >= 0) this.parentNode.children.splice(i, 1);
+      this.parentNode = null;
+    }
+    get textContent() {
+      if (!this.children.length) return this._text;
+      return this.children.map((c) => c.textContent).join("");
+    }
+    set textContent(v) {
+      this.children = [];
+      this._text = String(v ?? "");
+    }
+    get innerHTML() {
+      if (!this.children.length) return this._text;
+      return this.children.map((c) => c.outerHTML).join("");
+    }
+    get outerHTML() {
+      const tag = this.tagName.toLowerCase();
+      const attrs = Object.entries(this._attrs)
+        .map(([k, v]) => ` ${k}="${String(v).replace(/&/g, "&amp;").replace(/"/g, "&quot;")}"`)
+        .join("");
+      if (VOID_TAGS.has(tag)) return `<${tag}${attrs}>`;
+      return `<${tag}${attrs}>${this.innerHTML}</${tag}>`;
+    }
+    set innerHTML(html) {
+      this.children = [];
+      this._text = "";
+      const src = String(html || "");
+      const stack = [this];
+      const tokRe = /<!--[\s\S]*?-->|<\/([a-zA-Z][a-zA-Z0-9-]*)\s*>|<([a-zA-Z][a-zA-Z0-9-]*)([^>]*?)(\/?)>/g;
+      let last = 0;
+      let m;
+      while ((m = tokRe.exec(src))) {
+        const text = src.slice(last, m.index);
+        if (text) {
+          const cur = stack[stack.length - 1];
+          const dec = decodeAttr(text);
+          if (cur.children.length === 0) cur._text += dec;
+        }
+        last = tokRe.lastIndex;
+        if (m[0].startsWith("<!--")) continue;
+        if (m[1]) {
+          for (let i = stack.length - 1; i > 0; i--) {
+            if (stack[i].tagName.toLowerCase() === m[1].toLowerCase()) {
+              stack.length = i;
+              break;
+            }
+          }
+        } else if (m[2]) {
+          const el = new MiniEl(m[2]);
+          el._attrs = parseAttrs(m[3]);
+          stack[stack.length - 1].appendChild(el);
+          if (!m[4] && !VOID_TAGS.has(m[2].toLowerCase())) stack.push(el);
+        }
+      }
+      const tail = src.slice(last);
+      if (tail) {
+        const cur = stack[stack.length - 1];
+        if (cur.children.length === 0) cur._text += decodeAttr(tail);
+      }
+    }
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = (node) => {
+        for (const ch of node.children) {
+          if (matchesSimple(ch, sel)) out.push(ch);
+          walk(ch);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(sel) {
+      return this.querySelectorAll(sel)[0] || null;
+    }
+  }
+  return {
+    MiniEl,
+    document: {
+      createElement: (tag) => new MiniEl(tag),
+    },
+  };
+}
+
+function createLivePatchSandbox() {
+  const wlChunk = sliceBetween(
+    appSrc,
+    "// ==================== T3 Code Signature WorkLog Renderer ====================",
+    "function hydrateWorkLogGroupElement(",
+  );
+  const liveChunk = sliceBetween(
+    appSrc,
+    "function renderLiveMemberBubbleHtml(",
+    "// ==================== Multi-Role Collaboration Chat Helpers ====================",
+  );
+  const dom = createMiniDomEnv();
+  const sandbox = {
+    window: {},
+    document: dom.document,
+    CSS: { escape: (s) => String(s ?? "") },
+    state: {
+      chats: [],
+      expandTraces: false,
+      forceExpandAllRows: false,
+      workGroupState: new Map(),
+      workRowState: new Map(),
+      liveRenderKeys: {},
+      liveBarExpanded: new Set(),
+      liveLastPercent: new Map(),
+      liveStepsCollapsed: new Set(),
+      openQueuePopover: null,
+      activeView: { kind: "chat", id: "c1" },
+    },
+    _wlGroupLazyStore: null,
+    _wlRowLazyStore: null,
+    _WL_GROUP_LAZY_MAX: 200,
+    _WL_ROW_LAZY_MAX: 200,
+    _wlStoreSet() {},
+    SVG: new Proxy({}, { get: (_t, k) => `<svg data-icon="${String(k)}"></svg>` }),
+    esc: (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"),
+    fmtDuration: (ms) => `${Math.round(ms / 1000)}s`,
+    renderDiffStatHtml: (d) => (d && (d.added || d.removed) ? `<span class="diff-stat">+${d.added || 0}/-${d.removed || 0}</span>` : ""),
+    getMemberInstanceBadge: () => "",
+    getMemberTooltip: (m) => m?.label || "",
+    shouldShowRoleBadge: (s) => Boolean(s?.roleTag && s.roleTag !== s.label),
+    renderLiveProgressBlockHtml: () => "",
+    computeMemberProgressSig: (m) => `${m?.runtime?.progress?.percent ?? ""}`,
+    computePendingJobsSig: (rt) => `${rt?.pendingCount || 0}`,
+    getSortedBusyMembers: (chat, opts = {}) =>
+      (chat?.members || []).filter((m) => (m.runtime?.busy || m.runtime?.inTurn) && (!opts.onlyModerator || !m.role || m.role === "moderator")),
+    shouldSuppressTimelineAutoScroll: () => true,
+    syncAttachedBarVisibility() {},
+    syncQueuePopoverForContainer() {},
+    syncPermissionDockForContainer() { return false; },
+    syncContextMeterForContainer() {},
+    syncFailedMessageRetryButtons() {},
+    bindWorkLogInteractions() {},
+    bindMemberInterruptButtons() {},
+    bindLiveProgressInteractions() {},
+    bindQueuePopoverTriggers() {},
+    bindWorkbenchChatLinks() {},
+    api: () => {},
+    showToast() {},
+    upsertChatInState() {},
+    hasWorkRowDetails: (e) => Boolean(e.outputPreview || e.text),
+    renderWorkRowDetails: (e) => `<pre>${e.outputPreview || e.text || ""}</pre>`,
+    toolIconSvg: () => "<svg/>",
+    Date,
+    Math,
+    RegExp,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    Map,
+    Set,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(`${wlChunk}\n${liveChunk}`, sandbox, { filename: "live-patch.vm.js" });
+  return { sb: sandbox, dom };
+}
+
+test("flat main chat decouples elapsed separator, removes shimmer-text, and renders thinking directly in chronological order", () => {
+  const sb = createFlatRenderSandbox();
+  const chat = makeChat();
+  const mod = chat.members[0];
+  mod.runtime.liveWorkLog = [
+    { id: "th_live_1", kind: "thinking", state: "running", text: "第一段实时思考" },
+    { id: "tl_1", kind: "tool", state: "done", toolName: "read_file", verb: "Read", target: "src/ui/app.js" },
+    { id: "th_live_2", kind: "thinking", state: "running", text: "第二段实时思考" },
+    { id: "tl_2", kind: "tool", state: "running", toolName: "grep_search", verb: "Search", target: "gc-live-flat" },
+  ];
+
+  // Live flat stream: · separator outside [data-elapsed-member], zero shimmer-text, direct thinking blocks interleaved with tools
+  const liveHtml = sb.renderLiveMemberBubbleHtml(chat, mod, { flatMainStream: true });
+  assert.match(liveHtml, /<span class="gc-live-flat-status">思考中<\/span>/);
+  assert.match(liveHtml, /<span class="gc-live-flat-sep" data-elapsed-sep aria-hidden="true">·<\/span>/);
+  assert.match(liveHtml, /<span class="gc-live-flat-elapsed mono" data-elapsed-chat="c1" data-elapsed-member="m_mod">\d+s<\/span>/);
+  assert.ok(!liveHtml.includes("shimmer-text"), "flat live stream must not contain shimmer-text animation class");
+  assert.ok(!liveHtml.includes(">实时思考<") && !liveHtml.includes("wl-verb"), "thinking must not be wrapped in collapsible 实时思考 row");
+  assert.ok(!liveHtml.includes(">思考过程<"), "thinking must not be wrapped in 思考过程 row");
+  const idxTh1 = liveHtml.indexOf("第一段实时思考");
+  const idxTl1 = liveHtml.indexOf('data-wl-group="live:chat:c1:m_mod:t0"');
+  const idxTh2 = liveHtml.indexOf("第二段实时思考");
+  const idxTl2 = liveHtml.indexOf('data-wl-group="live:chat:c1:m_mod:t1"');
+  assert.ok(idxTh1 > 0 && idxTl1 > idxTh1 && idxTh2 > idxTl1 && idxTl2 > idxTh2, "live thinking and tool segments must stay chronologically interleaved");
+  assert.match(liveHtml, /调用工具 1 次/, "completed earlier tool batch settles cleanly as 调用工具 1 次");
+
+  // Empty liveWorkLog typing line also has zero shimmer-text
+  const typingHtml = sb.renderLiveMemberBubbleHtml(chat, { ...mod, runtime: { busy: true, startedAt: Date.now() - 3000, lastActivity: "正在定位代码", liveWorkLog: [] } }, { flatMainStream: true });
+  assert.ok(!typingHtml.includes("shimmer-text"), "flat typing line must not use shimmer-text");
+  assert.match(typingHtml, /gc-typing-flat-text/);
+
+  // Settled flat main chat message: interleaved thinking & consecutive tool groups (no 思考 X 次)
+  const settledItem = {
+    id: "m_settled",
+    kind: "member",
+    ts: 4000,
+    sender: { memberId: "m_mod", role: "moderator", label: "主管理", roleTag: "主管理" },
+    text: "最终回复",
+    workLog: [
+      { id: "th_1", kind: "thinking", state: "done", text: "思考A\n第二行" },
+      { id: "t_1", kind: "tool", state: "done", toolName: "read_file", verb: "Read", target: "a.js" },
+      { id: "t_2", kind: "tool", state: "done", toolName: "read_file", verb: "Read", target: "b.js" },
+      { id: "th_2", kind: "thinking", state: "done", text: "思考B" },
+      { id: "t_3", kind: "tool", state: "done", toolName: "edit_file", verb: "Edited", target: "c.js" },
+    ],
+  };
+  const settledHtml = sb.renderCollabTimelineItemsHtml({
+    chat,
+    items: [settledItem],
+    members: chat.members,
+    memberById: new Map(chat.members.map((m) => [m.id, m])),
+    activeBusyMembers: [],
+    flatMainStream: true,
+  }).html;
+  assert.ok(!settledHtml.includes("思考过程"), "settled flat message must not nest thinking under 思考过程");
+  assert.doesNotMatch(settledHtml, /思考\s+\d+\s+次/, "settled flat tool summary must not repeat 思考 X 次");
+  const sA = settledHtml.indexOf("思考A");
+  const sG0 = settledHtml.indexOf("调用工具 2 次");
+  const sB = settledHtml.indexOf("思考B");
+  const sG1 = settledHtml.indexOf("调用工具 1 次");
+  assert.ok(sA > 0 && sG0 > sA && sB > sG0 && sG1 > sB, "settled flat thinking & tool runs stay interleaved in exact order");
+  assert.match(settledHtml, /data-wl-group="chat:c1:m_settled:t0"/);
+  assert.match(settledHtml, /data-wl-group="chat:c1:m_settled:t1"/);
+
+  // Non-flat drawer path keeps 思考过程 & 思考 X 次 · 工具 Y 次 & shimmer-text
+  const nonFlatWl = sb.renderWorkLogGroup(settledItem.workLog, { groupId: "chat:c1:drawer", flat: false });
+  assert.match(nonFlatWl, /思考 2 次 · 工具 3 次/);
+  assert.ok(!nonFlatWl.includes("gc-flat-thinking"));
+  const nonFlatLive = sb.renderLiveMemberBubbleHtml(chat, mod, { idPrefix: "wb-role-live-", flatMainStream: false });
+  assert.ok(nonFlatLive.includes("shimmer-text"), "role drawer live keeps existing shimmer-text");
+});
+
+test("updateLiveAreaForSlot patches flat live head and thinking nodes in-place across SSE deltas", () => {
+  const { sb, dom } = createLivePatchSandbox();
+  const mod = {
+    id: "m_mod",
+    role: "moderator",
+    label: "主管理",
+    roleTag: "主管理",
+    currentTask: "修复闪烁",
+    runtime: {
+      busy: true,
+      startedAt: Date.now() - 5000,
+      pendingCount: 0,
+      lastActivity: "正在思考",
+      liveWorkLog: [{ id: "th_1", kind: "thinking", state: "running", text: "先分析" }],
+    },
+  };
+  const dev = {
+    id: "m_dev",
+    role: "dev",
+    label: "研发·前端",
+    roleTag: "研发",
+    runtime: { busy: true, progress: { percent: 20 } },
+  };
+  const chat = { id: "c1", members: [mod, dev], timeline: [] };
+  sb.state.chats = [chat];
+
+  const makeContainer = (useInlineSlot) => {
+    const root = dom.document.createElement("div");
+    const pane = dom.document.createElement("div");
+    pane.className = "gc-pane";
+    pane.setAttribute("data-chat-pane-id", "c1");
+    root.appendChild(pane);
+    const slotEl = dom.document.createElement("div");
+    slotEl.setAttribute("data-live-member-slot", "m_mod");
+    if (useInlineSlot) pane.appendChild(slotEl);
+    const liveStream = dom.document.createElement("div");
+    liveStream.setAttribute("data-live-stream", "");
+    pane.appendChild(liveStream);
+    return { root, slotEl, liveStream };
+  };
+
+  // Inline slot path
+  const inline = makeContainer(true);
+  sb.updateLiveAreaForSlot("primary", inline.root, { kind: "chat", id: "c1" });
+  const head1 = inline.slotEl.querySelector(".gc-live-flat-head");
+  const status1 = inline.slotEl.querySelector(".gc-live-flat-status");
+  const sep1 = inline.slotEl.querySelector("[data-elapsed-sep]");
+  const elapsed1 = inline.slotEl.querySelector("[data-elapsed-member]");
+  const think1 = inline.slotEl.querySelector(".gc-flat-thinking");
+  assert.ok(head1 && status1 && sep1 && elapsed1 && think1);
+  assert.equal(sep1.textContent, "·");
+  assert.equal(think1.textContent, "先分析");
+
+  // Simulate 1s elapsed timer overwrite: separator stays untouched
+  elapsed1.textContent = "6s";
+  assert.equal(sep1.textContent, "·");
+
+  // Streaming thinking delta + pending queue pill update
+  mod.runtime.liveWorkLog = [
+    { id: "th_1", kind: "thinking", state: "running", text: "先分析根因，再原地 patch" },
+  ];
+  mod.runtime.pendingCount = 2;
+  sb.updateLiveAreaForSlot("primary", inline.root, { kind: "chat", id: "c1" });
+  assert.equal(inline.slotEl.querySelector(".gc-live-flat-head"), head1, "head DOM instance must not rebuild");
+  assert.equal(inline.slotEl.querySelector(".gc-live-flat-status"), status1, "status DOM instance must not rebuild");
+  assert.equal(inline.slotEl.querySelector("[data-elapsed-sep]"), sep1, "separator DOM instance must not rebuild");
+  assert.equal(inline.slotEl.querySelector("[data-elapsed-member]"), elapsed1, "elapsed DOM instance must not rebuild");
+  assert.equal(inline.slotEl.querySelector(".gc-flat-thinking"), think1, "thinking DOM instance must be reused in place");
+  assert.equal(think1.textContent, "先分析根因，再原地 patch");
+  assert.equal(head1.querySelector("[data-open-queue-popover]")?.textContent, "排队 2 ▾");
+
+  // Unrelated sub-role progress update must NOT invalidate moderator live key
+  const prevKey = sb.state.liveRenderKeys.primary;
+  dev.runtime.progress.percent = 80;
+  sb.updateLiveAreaForSlot("primary", inline.root, { kind: "chat", id: "c1" });
+  assert.equal(sb.state.liveRenderKeys.primary, prevKey, "sub-role progress must not bust moderator liveKey");
+
+  // Interleaved tool arrives after thinking: head & thinking node still preserved
+  mod.runtime.liveWorkLog = [
+    { id: "th_1", kind: "thinking", state: "done", text: "先分析根因，再原地 patch" },
+    { id: "tl_1", kind: "tool", state: "running", toolName: "read_file", verb: "Read", target: "src/ui/app.js" },
+  ];
+  sb.updateLiveAreaForSlot("primary", inline.root, { kind: "chat", id: "c1" });
+  assert.equal(inline.slotEl.querySelector(".gc-live-flat-head"), head1);
+  assert.equal(inline.slotEl.querySelector(".gc-flat-thinking"), think1);
+  assert.ok(inline.slotEl.querySelector(".worklog-group"), "tool group appended after thinking");
+
+  // Trailing liveStream fallback path also patches in place
+  const fallback = makeContainer(false);
+  sb.state.liveRenderKeys.fallback = "";
+  sb.updateLiveAreaForSlot("fallback", fallback.root, { kind: "chat", id: "c1" });
+  const fbHead = fallback.liveStream.querySelector(".gc-live-flat-head");
+  const fbThink = fallback.liveStream.querySelector(".gc-flat-thinking");
+  mod.runtime.liveWorkLog = [
+    { id: "th_1", kind: "thinking", state: "done", text: "先分析根因，再原地 patch（已补充）" },
+    { id: "tl_1", kind: "tool", state: "done", toolName: "read_file", verb: "Read", target: "src/ui/app.js" },
+  ];
+  sb.updateLiveAreaForSlot("fallback", fallback.root, { kind: "chat", id: "c1" });
+  assert.equal(fallback.liveStream.querySelector(".gc-live-flat-head"), fbHead, "fallback liveStream head must not rebuild");
+  assert.equal(fallback.liveStream.querySelector(".gc-flat-thinking"), fbThink, "fallback thinking node reused");
+  assert.equal(fbThink.textContent, "先分析根因，再原地 patch（已补充）");
+
+  // Segmented lazy fallback resolves exact tool segment for :t0 / :t1
+  chat.timeline = [
+    {
+      id: "msg_seg",
+      kind: "member",
+      workLog: [
+        { id: "a", kind: "thinking", text: "t1" },
+        { id: "b", kind: "tool", toolName: "read_file", target: "first.js" },
+        { id: "c", kind: "thinking", text: "t2" },
+        { id: "d", kind: "tool", toolName: "edit_file", target: "second.js" },
+      ],
+    },
+  ];
+  const seg0 = sb.resolveWorkLogEntriesFallback("chat:c1:msg_seg:t0");
+  const seg1 = sb.resolveWorkLogEntriesFallback("chat:c1:msg_seg:t1");
+  assert.equal(seg0?.entries?.[0]?.target, "first.js");
+  assert.equal(seg1?.entries?.[0]?.target, "second.js");
+
+  // Desktop CSS contract checks for .gc-flat-thinking & .gc-live-flat-sep
+  assert.match(stylesCss, /\.gc-main-flat \.gc-live-flat-sep\s*\{/);
+  assert.match(stylesCss, /\.gc-main-flat \.gc-flat-thinking\s*\{[^}]*font-size:\s*13px;[^}]*line-height:\s*1\.62;[^}]*white-space:\s*pre-wrap;[^}]*overflow-wrap:\s*anywhere;/s);
+  assert.match(stylesCss, /\.gc-main-flat \.gc-live-flat-elapsed\s*\{[^}]*font-variant-numeric:\s*tabular-nums;/s);
 });

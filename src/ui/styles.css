@@ -10848,23 +10848,63 @@ html.dark .rewind-cp-card.is-highlighted {
 }
 .gc-main-flat .gc-live-flat-status {
   font-weight: 500;
+  color: var(--text-secondary);
+}
+.gc-main-flat .gc-live-flat-sep {
+  color: var(--text-muted);
+  user-select: none;
 }
 .gc-main-flat .gc-live-flat-elapsed {
   font-size: 11.4px;
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
 }
+.gc-main-flat .gc-live-prog-slot:empty,
+.gc-main-flat .gc-live-task-slot:empty,
+.gc-main-flat .gc-live-wl-slot:empty {
+  display: none;
+}
 .gc-main-flat .gc-live-flat-body {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
   min-width: 0;
+  max-width: 100%;
+}
+.gc-main-flat .gc-flat-wl-flow {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+.gc-main-flat .gc-flat-thinking {
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.62;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  min-width: 0;
+  max-width: 100%;
 }
 .gc-main-flat .gc-typing-line.is-flat {
   padding: 2px 0;
   gap: 6px;
   font-size: 12.6px;
   color: var(--text-muted);
+  min-width: 0;
+  max-width: 100%;
+}
+.gc-main-flat .gc-typing-line.is-flat .gc-typing-flat-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .gc-main-flat .gc-live-progress {
   padding: 2px 0 4px;
