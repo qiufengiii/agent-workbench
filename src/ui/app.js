@@ -16719,7 +16719,7 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
   const composerHtml = renderT3ComposerHtml({
     draftKey,
     containerClass: "gc-composer-container",
-    placeholder: "发消息给主管理，输入 @ 点名/文件或 / 快捷命令",
+    placeholder: "发消息给主管理，@ 点名或 / 命令",
     provider: initialComposerTarget.provider,
     model: initialComposerTarget.model,
     effort: initialComposerTarget.effort,

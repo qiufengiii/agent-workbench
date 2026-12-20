@@ -1178,11 +1178,29 @@ html.dark .remote-lan-row.is-selected {
     flex-wrap: wrap;
     gap: 6px;
   }
+  .wb-role-composer-target {
+    min-width: 0;
+    max-width: 100%;
+  }
+  .wb-role-target-select {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: calc(100% - 36px);
+    padding-right: 24px;
+    text-overflow: ellipsis;
+    overflow: hidden;
+    white-space: nowrap;
+  }
   .wb-role-input {
     font-size: 16px;
     min-height: 38px;
     padding: 7px 10px;
     line-height: 1.4;
+  }
+  .wb-role-input::placeholder {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .wb-role-send-btn {
     min-height: 38px;
@@ -2049,25 +2067,491 @@ html.dark .remote-lan-row.is-selected {
   }
 }
 
-/* Flat Main Chat Stream — Mobile / Touch ergonomics */
-@media (max-width: 768px), (hover: none) and (pointer: coarse) {
+/* Flat Main Chat Stream — Mobile Typography, Wrapping & Flex Bounds */
+@media (max-width: 768px) {
+  html,
+  body {
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+  }
+
+  /* Flex containment chain prevents wide tokens from busting mobile column width */
+  .chat-pane,
+  .gc-body,
+  .gc-chat-main,
+  .chat-scroll,
+  .chat-column.gc-main-flat,
+  .gc-main-flat .gc-row-flat,
+  .gc-main-flat .gc-row-live-flat,
+  .gc-main-flat .gc-msg-col-flat,
+  .gc-main-flat .gc-bubble-moderator.is-flat,
+  .gc-main-flat .gc-bubble-owner,
+  .gc-main-flat .prose,
+  .gc-main-flat .worklog-group,
+  .gc-main-flat .worklog-entries,
+  .gc-main-flat .wl-row,
+  .gc-main-flat .wl-line,
+  .gc-main-flat .gc-live-flat-body,
+  .gc-main-flat .gc-alloc-flat,
+  .gc-main-flat .gc-alloc-flat-list,
+  .gc-main-flat .action-strip-list.is-flat,
+  .gc-main-flat .action-strip-flat {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .chat-scroll {
+    padding: 12px 14px 16px;
+    overflow-x: hidden;
+  }
+
   .gc-column.gc-main-flat {
-    gap: 12px;
-    padding-bottom: 40px;
+    gap: 16px;
+    padding-bottom: 24px;
+  }
+
+  .gc-main-flat .gc-row:not(.gc-row-owner) + .gc-row-owner,
+  .gc-main-flat .gc-system-row + .gc-row-owner,
+  .gc-main-flat .gc-sys-group + .gc-row-owner {
+    margin-top: 12px;
+  }
+
+  /* Unified mobile body scale (15px / 1.62) */
+  .gc-main-flat .prose,
+  .gc-main-flat .prose p,
+  .gc-main-flat .prose li,
+  .gc-main-flat .gc-owner-text {
+    font-size: 15px;
+    line-height: 1.62;
+    letter-spacing: 0;
+    font-weight: 400;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  .gc-main-flat .prose p {
+    margin: 0 0 10px;
+  }
+
+  .gc-main-flat .prose p:last-child {
+    margin-bottom: 0;
+  }
+
+  /* Smooth mobile heading scale */
+  .gc-main-flat .prose .md-h {
+    line-height: 1.4;
+    margin: 14px 0 6px;
+  }
+  .gc-main-flat .prose .md-h:first-child {
+    margin-top: 0;
+  }
+  .gc-main-flat .prose .md-h1 { font-size: 17px; }
+  .gc-main-flat .prose .md-h2 { font-size: 16px; }
+  .gc-main-flat .prose .md-h3 { font-size: 15px; }
+  .gc-main-flat .prose .md-h4 { font-size: 14px; }
+
+  /* Tighter list indents keep narrow-screen columns readable */
+  .gc-main-flat .prose ul,
+  .gc-main-flat .prose ol {
+    margin: 6px 0 10px 16px;
+    padding: 0;
+  }
+  .gc-main-flat .prose ul ul,
+  .gc-main-flat .prose ul ol,
+  .gc-main-flat .prose ol ul,
+  .gc-main-flat .prose ol ol {
+    margin: 4px 0 4px 14px;
+  }
+  .gc-main-flat .prose li {
+    margin: 3px 0;
+  }
+
+  .gc-main-flat .prose .md-quote {
+    font-size: 14.5px;
+    line-height: 1.58;
+    padding-left: 11px;
+  }
+
+  /* Inline code & links wrap safely; code blocks & tables scroll independently */
+  .gc-main-flat .prose a,
+  .gc-main-flat .prose code {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+  .gc-main-flat .prose code {
+    font-size: 13px;
+    line-height: 1.45;
+    padding: 1px 5px;
+  }
+  .gc-main-flat .prose pre,
+  .gc-main-flat .tool-panel pre {
+    font-size: 12.5px;
+    line-height: 1.52;
+    padding: 10px 12px;
+    max-width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    white-space: pre;
+  }
+  .gc-main-flat .prose pre code {
+    font-size: 12.5px;
+    padding: 0;
+    overflow-wrap: normal;
+    word-break: normal;
+    white-space: pre;
+  }
+  .gc-main-flat .prose .md-table-wrap {
+    max-width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+  .gc-main-flat .prose table {
+    width: max-content;
+    min-width: 100%;
+    font-size: 13px;
+    line-height: 1.5;
+    overflow-wrap: normal;
+    word-break: normal;
+  }
+  .gc-main-flat .prose thead th,
+  .gc-main-flat .prose tbody td,
+  .gc-main-flat .prose tbody td code {
+    white-space: nowrap;
+    overflow-wrap: normal;
+    word-break: normal;
   }
 
   .gc-main-flat .gc-bubble-owner {
     max-width: 88%;
+    padding: 10px 14px;
+    border-radius: 16px;
   }
 
+  /* Flat WorkLog: unified 13px/1.48 with natural multi-line wrapping (no nowrap squeeze) */
+  .gc-main-flat .worklog-summary-btn.is-flat,
+  .gc-main-flat .worklog-group.is-live:not(.collapsed) .worklog-summary-btn.is-flat,
+  .gc-main-flat .worklog-group:not(.collapsed) .worklog-summary-btn.is-flat {
+    display: inline-flex;
+    width: auto;
+    max-width: 100%;
+    align-items: flex-start;
+    font-size: 13px;
+    line-height: 1.48;
+    min-height: 28px;
+    gap: 6px;
+    padding: 3px 0;
+  }
+  .gc-main-flat .worklog-summary-btn.is-flat .wl-flat-lead-icon,
+  .gc-main-flat .worklog-summary-btn.is-flat .wl-chevron {
+    margin-top: 3px;
+    flex-shrink: 0;
+  }
+  .gc-main-flat .worklog-summary-btn.is-flat .worklog-summary-text {
+    flex: 0 1 auto;
+    min-width: 0;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+  .gc-main-flat .worklog-group.is-live:not(.collapsed) .worklog-entries,
+  .gc-main-flat .worklog-group:not(.collapsed) .worklog-entries {
+    margin-left: 5px;
+    padding-left: 10px;
+  }
+  .gc-main-flat .wl-line {
+    align-items: flex-start;
+    font-size: 13px;
+    line-height: 1.48;
+    padding: 3px 2px 3px 0;
+    gap: 6px;
+  }
+  .gc-main-flat .wl-icon {
+    width: 16px;
+    height: 18px;
+    margin-top: 1px;
+    flex-shrink: 0;
+  }
+  .gc-main-flat .wl-label {
+    flex: 1 1 0;
+    min-width: 0;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 2px 6px;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+  .gc-main-flat .wl-verb {
+    flex-shrink: 1;
+    font-size: 13px;
+  }
+  .gc-main-flat .wl-target {
+    font-size: 12.5px;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+  .gc-main-flat .wl-trailing {
+    font-size: 11.5px;
+    line-height: 1.4;
+    margin-top: 1px;
+    flex-shrink: 0;
+    align-self: flex-start;
+  }
+  .gc-main-flat .wl-details {
+    margin: 2px 0 6px 20px;
+  }
+  .gc-main-flat .thinking-body {
+    font-size: 13px;
+    line-height: 1.54;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  /* Flat Live Stream */
+  .gc-main-flat .gc-live-flat-head {
+    font-size: 13px;
+    line-height: 1.45;
+    gap: 5px;
+  }
+  .gc-main-flat .gc-live-flat-elapsed {
+    font-size: 12px;
+  }
+  .gc-main-flat .gc-typing-line.is-flat {
+    align-items: flex-start;
+    font-size: 13px;
+    line-height: 1.48;
+  }
+  .gc-main-flat .gc-typing-line.is-flat .wl-flat-lead-icon {
+    margin-top: 3px;
+    flex-shrink: 0;
+  }
+  .gc-main-flat .gc-typing-line.is-flat .shimmer-text {
+    flex: 1 1 0;
+    min-width: 0;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  /* Flat Allocation Tree & Action Strips: wrap cleanly without squeezing into single-char columns */
+  .gc-main-flat .gc-alloc-flat-head {
+    display: flex;
+    width: 100%;
+    align-items: flex-start;
+    flex-wrap: nowrap;
+    font-size: 13.5px;
+    line-height: 1.48;
+    gap: 6px;
+  }
+  .gc-main-flat .gc-alloc-flat-head .wl-flat-lead-icon {
+    margin-top: 3px;
+    flex-shrink: 0;
+  }
+  .gc-main-flat .gc-alloc-flat-title {
+    flex: 1 1 0;
+    min-width: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+  .gc-main-flat .gc-alloc-flat-meta {
+    font-size: 12px;
+    white-space: nowrap;
+    flex-shrink: 0;
+    margin-top: 1px;
+  }
+  .gc-main-flat .gc-alloc-flat-reason {
+    font-size: 12.5px;
+    line-height: 1.48;
+    overflow-wrap: anywhere;
+  }
+  .gc-main-flat .gc-alloc-flat-list {
+    margin-left: 5px;
+    padding-left: 11px;
+  }
+  .gc-main-flat .gc-alloc-flat-row {
+    flex-wrap: wrap;
+    align-items: flex-start;
+    font-size: 13px;
+    line-height: 1.48;
+    padding: 4px 2px 4px 0;
+    min-height: 28px;
+    gap: 2px 6px;
+  }
+  .gc-main-flat .gc-alloc-flat-row .status-dot {
+    margin-top: 6px;
+    flex-shrink: 0;
+  }
+  .gc-main-flat .gc-alloc-flat-name {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    flex-shrink: 1;
+    min-width: 0;
+  }
+  .gc-main-flat .gc-alloc-flat-desc {
+    order: 10;
+    flex: 1 1 100%;
+    min-width: 0;
+    padding-left: 12px;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    font-size: 12.5px;
+  }
+  .gc-main-flat .gc-alloc-flat-state {
+    margin-left: auto;
+    font-size: 11.5px;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .gc-main-flat .gc-alloc-flat-row .wl-chevron {
+    margin-top: 3px;
+    flex-shrink: 0;
+  }
+
+  .gc-main-flat .action-strip-flat {
+    display: flex;
+    width: 100%;
+    align-items: flex-start;
+    flex-wrap: wrap;
+    font-size: 13px;
+    line-height: 1.48;
+    gap: 2px 6px;
+    padding: 3px 0;
+  }
+  .gc-main-flat .action-strip-flat .wl-flat-lead-icon,
+  .gc-main-flat .action-strip-flat .wl-chevron {
+    margin-top: 3px;
+    flex-shrink: 0;
+  }
+  .gc-main-flat .action-strip-flat-label {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    flex-shrink: 1;
+    min-width: 0;
+  }
+  .gc-main-flat .action-strip-flat-summary {
+    flex: 1 1 auto;
+    min-width: 0;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    font-size: 12.5px;
+  }
+
+  /* Meta bar, quote, dividers, system pills, next-steps & AUQ */
   .gc-main-flat .gc-flat-meta-bar {
     position: static;
-    opacity: 0.72;
+    background: transparent;
+    padding: 0;
+    opacity: 0.78;
+    pointer-events: auto;
+    height: auto;
+    min-height: 22px;
+    margin-top: 3px;
+    gap: 6px;
+    font-size: 11.5px;
+    line-height: 1.4;
+    flex-wrap: wrap;
+  }
+  .gc-main-flat .gc-msg-time,
+  .gc-main-flat .gc-msg-meta-item {
+    font-size: 11.5px;
+  }
+  .gc-main-flat .gc-flat-meta-bar .gc-hover-actions {
+    display: none;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .gc-main-flat .gc-row-flat.actions-open .gc-flat-meta-bar {
+    opacity: 1;
+  }
+  .gc-main-flat .gc-row-flat.actions-open .gc-flat-meta-bar .gc-hover-actions {
+    display: inline-flex;
+  }
+  .gc-main-flat .gc-flat-meta-bar .gc-act-btn {
+    font-size: 12px;
+    min-height: 26px;
+    padding: 2px 7px;
+  }
+  .gc-main-flat .gc-flat-more-btn {
+    display: inline-flex;
+    width: 24px;
+    height: 24px;
+  }
+
+  .gc-main-flat .gc-quote-block {
+    flex-wrap: wrap;
+    align-items: flex-start;
+    font-size: 12.5px;
+    line-height: 1.45;
+    gap: 2px 6px;
+  }
+  .gc-main-flat .gc-quote-snippet {
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  .gc-main-flat .gc-time-divider span {
+    font-size: 11.5px;
+    line-height: 1.4;
+  }
+  .gc-main-flat .gc-system-pill {
+    max-width: 100%;
+    font-size: 12px;
+    line-height: 1.45;
+  }
+  .gc-main-flat .gc-next-steps {
+    gap: 6px;
+  }
+  .gc-main-flat .gc-next-step-btn {
+    font-size: 13px;
+    line-height: 1.42;
+    min-height: 32px;
+    padding: 5px 10px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .auq-question-text {
+    font-size: 14.5px;
+    line-height: 1.5;
+  }
+  .auq-inline-hint {
+    white-space: normal;
+    font-size: 12px;
+  }
+}
+
+/* Touch tablets wider than 768px: keep action bar tappable without hovering */
+@media (min-width: 769px) and (hover: none) and (pointer: coarse) {
+  .gc-main-flat .gc-flat-meta-bar {
+    position: static;
+    background: transparent;
+    padding: 0;
+    opacity: 0.78;
     pointer-events: auto;
     height: auto;
     min-height: 22px;
     margin-top: 2px;
-    flex-wrap: wrap;
   }
   .gc-main-flat .gc-flat-meta-bar .gc-hover-actions {
     display: none;
@@ -2082,13 +2566,6 @@ html.dark .remote-lan-row.is-selected {
     display: inline-flex;
     width: 24px;
     height: 24px;
-  }
-  .gc-main-flat .gc-alloc-flat-row {
-    min-height: 28px;
-  }
-  .gc-main-flat .worklog-summary-btn.is-flat {
-    font-size: 12.2px;
-    min-height: 28px;
   }
 }
 
