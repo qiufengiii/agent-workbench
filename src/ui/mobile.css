@@ -543,7 +543,8 @@ html.dark .remote-lan-row.is-selected {
   .input,
   .textarea,
   .gs-input,
-  .cref-input {
+  .cref-input,
+  .rbs-ime-input {
     font-size: 16px !important;
   }
 
@@ -1908,6 +1909,150 @@ html.dark .remote-lan-row.is-selected {
   .rewind-cp-actions {
     display: flex;
     justify-content: flex-end;
+  }
+}
+
+/* ==========================================================================
+   Remote Native Browser Stage — Mobile Portrait, Safe Area & Touch Ergonomics
+   ========================================================================== */
+@media (any-pointer: coarse), (pointer: coarse) {
+  .wb-browser-viewport[data-wb-viewport-mode="remote-native"] {
+    min-height: 0;
+    flex: 1 1 auto;
+    overflow: hidden;
+  }
+
+  .rbs-stage {
+    touch-action: none;
+    overscroll-behavior: none;
+  }
+
+  .rbs-ime-bar {
+    padding-bottom: max(6px, env(safe-area-inset-bottom, 0px));
+  }
+
+  html.keyboard-open .rbs-ime-bar {
+    padding-bottom: 6px;
+  }
+}
+
+@media (max-width: 900px) {
+  .wb-shell:has([data-wb-viewport-mode="remote-native"]),
+  html.keyboard-open .wb-shell {
+    padding-bottom: 0;
+  }
+
+  .wb-browser-wrap {
+    height: 100%;
+    min-height: 0;
+  }
+
+  .wb-browser-viewport[data-wb-viewport-mode="remote-native"] {
+    flex: 1 1 auto;
+    min-height: 0;
+    height: 100%;
+    overflow: hidden;
+  }
+
+  .wb-browser-bar {
+    flex-wrap: wrap;
+    row-gap: 4px;
+    padding: 5px 8px 6px;
+  }
+
+  .wb-browser-url-wrap {
+    flex: 1 1 140px;
+    min-width: 110px;
+  }
+
+  .wb-browser-url,
+  .wb-url-input {
+    padding-right: 34px;
+  }
+
+  .wb-remote-mode-seg {
+    padding: 2px;
+  }
+
+  .wb-remote-mode-btn {
+    min-height: 28px;
+    padding: 0 9px;
+    font-size: 11.5px;
+  }
+
+  .rbs-topbar {
+    flex-wrap: wrap;
+    row-gap: 5px;
+    padding: 5px 8px;
+  }
+
+  .rbs-topbar-left {
+    flex: 1 1 100%;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .rbs-topbar-right {
+    flex: 1 1 100%;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+  }
+
+  .rbs-chip-btn {
+    min-height: 28px;
+    padding: 0 9px;
+  }
+
+  .rbs-icon-btn {
+    min-width: 30px;
+    min-height: 30px;
+  }
+
+  .rbs-ime-bar {
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 6px 8px max(6px, env(safe-area-inset-bottom, 0px));
+  }
+
+  html.keyboard-open .rbs-ime-bar {
+    padding-bottom: 6px;
+  }
+
+  .rbs-ime-input-row {
+    flex: 1 1 100%;
+  }
+
+  .rbs-ime-input {
+    height: 36px;
+  }
+
+  .rbs-ime-send {
+    height: 36px;
+    padding: 0 14px;
+    font-size: 13px;
+  }
+
+  .rbs-ime-keys {
+    width: 100%;
+    gap: 6px;
+  }
+
+  .rbs-key-btn {
+    flex: 1 1 0;
+    min-height: 32px;
+    height: 32px;
+    font-size: 12px;
+  }
+
+  .rbs-zoom-reset {
+    height: 30px;
+    padding: 0 12px;
+    font-size: 12px;
+  }
+
+  .rbs-action-btn {
+    min-height: 32px;
+    padding: 0 13px;
   }
 }
 

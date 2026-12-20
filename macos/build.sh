@@ -260,6 +260,7 @@ swiftc -O -swift-version 5 \
   -framework Security \
   -framework AVFoundation \
   -framework Speech \
+  -framework IOKit \
   "$SCRIPT_DIR/main.swift" \
   -o "$MACOS_DIR/$APP_NAME"
 

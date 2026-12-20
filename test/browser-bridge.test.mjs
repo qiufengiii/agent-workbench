@@ -2912,10 +2912,11 @@ test("macos/main.swift background automation script, Swift focus/dialog/scheme/t
   // 2. Verify Swift native isolation & live mirror contracts in macos/main.swift
   assert.match(swiftSrc, /private final class BackgroundAutomationWebView:\s*WKWebView\s*\{[\s\S]*?var isInteractiveVisible:\s*Bool\s*=\s*false/);
   assert.match(swiftSrc, /private final class BackgroundAutomationWebView:\s*WKWebView\s*\{[\s\S]*?var passThroughMouseEvents:\s*Bool\s*=\s*false/);
+  assert.match(swiftSrc, /private final class BackgroundAutomationWebView:\s*WKWebView\s*\{[\s\S]*?var isRemoteControlling:\s*Bool\s*=\s*false/);
   assert.match(swiftSrc, /private final class BackgroundAutomationWebView:\s*WKWebView\s*\{[\s\S]*?override var acceptsFirstResponder:\s*Bool\s*\{\s*canAcceptUserInitiatedFocus\(\)\s*\}/);
   assert.match(swiftSrc, /private final class BackgroundAutomationWebView:\s*WKWebView\s*\{[\s\S]*?override var canBecomeKeyView:\s*Bool\s*\{\s*false\s*\}/);
   assert.match(swiftSrc, /private final class BackgroundAutomationWebView:\s*WKWebView\s*\{[\s\S]*?override func becomeFirstResponder\(\)\s*->\s*Bool\s*\{\s*guard canAcceptUserInitiatedFocus\(\) else \{\s*return false\s*\}/);
-  assert.match(swiftSrc, /private final class BackgroundAutomationWebView:\s*WKWebView\s*\{[\s\S]*?override func hitTest\(_ point: NSPoint\)\s*->\s*NSView\?\s*\{\s*guard isInteractiveVisible,\s*!isHidden,\s*!passThroughMouseEvents else \{\s*return nil\s*\}/);
+  assert.match(swiftSrc, /private final class BackgroundAutomationWebView:\s*WKWebView\s*\{[\s\S]*?override func hitTest\(_ point: NSPoint\)\s*->\s*NSView\?\s*\{\s*(?:if isRemoteControlling\s*\{\s*return super\.hitTest\(point\)\s*\}\s*)?guard isInteractiveVisible,\s*!isHidden,\s*!passThroughMouseEvents else \{\s*return nil\s*\}/);
 
   assert.match(
     swiftSrc,

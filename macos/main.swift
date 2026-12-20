@@ -1,6 +1,10 @@
+import ApplicationServices
 import AVFoundation
 import Carbon
 import Cocoa
+import Darwin
+import ImageIO
+import IOKit.pwr_mgt
 import Security
 import Speech
 import UserNotifications
@@ -45,6 +49,7 @@ private enum BrowserSlotSource: String {
 private final class BackgroundAutomationWebView: WKWebView {
     var isInteractiveVisible: Bool = false
     var passThroughMouseEvents: Bool = false
+    var isRemoteControlling: Bool = false
     private(set) var lastUserInteractionUptime: TimeInterval = 0
 
     func recordUserInteraction(at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
@@ -59,6 +64,9 @@ private final class BackgroundAutomationWebView: WKWebView {
     }
 
     func canAcceptUserInitiatedFocus(in targetWindow: NSWindow? = nil) -> Bool {
+        if isRemoteControlling {
+            return (targetWindow ?? self.window) != nil
+        }
         guard isInteractiveVisible, !isHidden, !passThroughMouseEvents else {
             return false
         }
@@ -111,6 +119,9 @@ private final class BackgroundAutomationWebView: WKWebView {
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        if isRemoteControlling {
+            return true
+        }
         guard isInteractiveVisible, !isHidden, !passThroughMouseEvents else {
             return false
         }
@@ -118,6 +129,9 @@ private final class BackgroundAutomationWebView: WKWebView {
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
+        if isRemoteControlling {
+            return super.hitTest(point)
+        }
         guard isInteractiveVisible, !isHidden, !passThroughMouseEvents else {
             return nil
         }
@@ -2112,6 +2126,11 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     private var isNativeBrowserSSEConnected: Bool = false
     private var consecutiveZeroNativeSSEPolls: Int = 0
     private var mainWebViewNeedsReload: Bool = false
+
+    // Remote viewport JPEG stream, host control banner & Soft-Lock multi-screen privacy curtain
+    private var remoteViewportController: RemoteViewportStreamController?
+    private var softLockCurtainController: SoftLockCurtainController?
+    private var remoteControlBannerView: RemoteControlBannerView?
     private var lastActiveForegroundTabIdByChat: [String: String] = [:]
     private var foregroundSlotActiveSeq: UInt64 = 0
     private var recentNativeCommandIds: [String: TimeInterval] = [:]
@@ -2218,6 +2237,9 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         pollTimer?.invalidate()
         pollTimer = nil
         stopNativeBrowserSSE()
+        stopRemoteViewportStream()
+        softLockCurtainController?.exit(notify: false)
+        softLockCurtainController = nil
         teardownScreenAndPowerObservers()
         releasePowerAssertions()
         directApiSession?.invalidateAndCancel()
@@ -2273,6 +2295,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         if lastBrowserVisible {
             applyBrowserBounds()
         }
+        layoutRemoteControlBanner()
     }
 
     func windowDidEndLiveResize(_ notification: Notification) {
@@ -2282,6 +2305,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         if lastBrowserVisible {
             applyBrowserBounds()
         }
+        layoutRemoteControlBanner()
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
@@ -2298,6 +2322,11 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         scheduleTrafficLightsReposition()
     }
 
+    func windowDidMiniaturize(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === self.window else { return }
+        notifyRemoteDisplayStateChanged()
+    }
+
     func windowDidDeminiaturize(_ notification: Notification) {
         guard (notification.object as? NSWindow) === self.window else { return }
         repositionTrafficLights()
@@ -2305,6 +2334,8 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         if lastBrowserVisible {
             applyBrowserBounds()
         }
+        layoutRemoteControlBanner()
+        notifyRemoteDisplayStateChanged()
     }
 
     func windowDidChangeBackingProperties(_ notification: Notification) {
@@ -2338,6 +2369,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         if lastBrowserVisible {
             applyBrowserBounds()
         }
+        layoutRemoteControlBanner()
     }
 
     func windowDidFailToEnterFullScreen(_ window: NSWindow) {
@@ -2363,6 +2395,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         if lastBrowserVisible {
             applyBrowserBounds()
         }
+        layoutRemoteControlBanner()
     }
 
     func windowDidFailToExitFullScreen(_ window: NSWindow) {
@@ -2403,6 +2436,9 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             keyEquivalent: "R"
         )
         restartServerItem.keyEquivalentModifierMask = [.command, .shift]
+        appMenu.addItem(NSMenuItem.separator())
+        appMenu.addItem(withTitle: "进入远程托管遮罩（纯黑）", action: #selector(enterSoftLockBlackFromMenu), keyEquivalent: "")
+        appMenu.addItem(withTitle: "进入远程托管遮罩（壁纸）", action: #selector(enterSoftLockWallpaperFromMenu), keyEquivalent: "")
         appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(withTitle: "隐藏窗口", action: #selector(hideMainWindow), keyEquivalent: "w")
         appMenu.addItem(NSMenuItem.separator())
@@ -2521,6 +2557,24 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         )
         restartAdminItem.target = self
         menu.addItem(restartAdminItem)
+
+        menu.addItem(NSMenuItem.separator())
+
+        let softLockBlackItem = NSMenuItem(
+            title: "进入远程托管遮罩（纯黑）",
+            action: #selector(enterSoftLockBlackFromMenu),
+            keyEquivalent: ""
+        )
+        softLockBlackItem.target = self
+        menu.addItem(softLockBlackItem)
+
+        let softLockWallpaperItem = NSMenuItem(
+            title: "进入远程托管遮罩（壁纸）",
+            action: #selector(enterSoftLockWallpaperFromMenu),
+            keyEquivalent: ""
+        )
+        softLockWallpaperItem.target = self
+        menu.addItem(softLockWallpaperItem)
 
         menu.addItem(NSMenuItem.separator())
 
@@ -2676,6 +2730,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         self.containerView = container
         self.webView = wv
 
+        setupRemoteControlBannerIfNeeded()
         applyWindowTheme(currentWindowTheme, persist: false)
         showMainWindow()
     }
@@ -2825,6 +2880,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         window?.backgroundColor = bgColor
         containerView?.layer?.backgroundColor = bgColor.cgColor
         webView?.underPageBackgroundColor = bgColor
+        remoteControlBannerView?.applyTheme(normalized)
         quickEntryController?.applyTheme(normalized)
         for popup in popupWindows.values {
             popup.window.appearance = appearance
@@ -3016,6 +3072,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 self.isScreenLocked = true
                 self.logNativeBrowser("screen locked (isDisplayAsleep=\(self.isDisplayAsleep), sseConnected=\(self.isNativeBrowserSSEConnected))")
                 self.ensureBackgroundAutomationWebViewsHealthy()
+                self.notifyRemoteDisplayStateChanged()
             }
         )
         distributedObservers.append(
@@ -3028,6 +3085,8 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 self.isScreenLocked = false
                 self.logNativeBrowser("screen unlocked (isDisplayAsleep=\(self.isDisplayAsleep), sseConnected=\(self.isNativeBrowserSSEConnected))")
                 self.nativeBrowserSSEClient?.reconnectIfNeeded(force: false, reason: "screen-unlocked")
+                self.remoteViewportController?.reconnectIfNeeded(force: false, reason: "screen-unlocked")
+                self.notifyRemoteDisplayStateChanged()
                 self.reloadMainWebViewIfNeeded(reason: "screen-unlocked")
                 if self.lastBrowserVisible {
                     self.applyBrowserBounds()
@@ -3046,6 +3105,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 self.isDisplayAsleep = true
                 self.logNativeBrowser("display did sleep (isScreenLocked=\(self.isScreenLocked), sseConnected=\(self.isNativeBrowserSSEConnected))")
                 self.ensureBackgroundAutomationWebViewsHealthy()
+                self.notifyRemoteDisplayStateChanged()
             }
         )
         workspaceObservers.append(
@@ -3058,6 +3118,8 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 self.isDisplayAsleep = false
                 self.logNativeBrowser("display did wake (isScreenLocked=\(self.isScreenLocked), sseConnected=\(self.isNativeBrowserSSEConnected))")
                 self.nativeBrowserSSEClient?.reconnectIfNeeded(force: false, reason: "display-did-wake")
+                self.remoteViewportController?.reconnectIfNeeded(force: false, reason: "display-did-wake")
+                self.notifyRemoteDisplayStateChanged()
                 self.reloadMainWebViewIfNeeded(reason: "display-did-wake")
             }
         )
@@ -3070,6 +3132,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 guard let self = self else { return }
                 self.isDisplayAsleep = true
                 self.logNativeBrowser("system will sleep (isScreenLocked=\(self.isScreenLocked))")
+                self.notifyRemoteDisplayStateChanged()
             }
         )
         workspaceObservers.append(
@@ -3087,6 +3150,12 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 } else {
                     self.startNativeBrowserSSE()
                 }
+                if let remote = self.remoteViewportController {
+                    remote.reconnectIfNeeded(force: true, reason: "system-did-wake")
+                } else {
+                    self.startRemoteViewportStream()
+                }
+                self.notifyRemoteDisplayStateChanged()
                 self.reloadMainWebViewIfNeeded(reason: "system-did-wake")
                 self.refreshStatus()
             }
@@ -3412,6 +3481,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 }
                 self.loadDashboard()
                 self.startNativeBrowserSSE()
+                self.startRemoteViewportStream()
                 self.refreshStatus()
             } else {
                 self.spawnAdminServer()
@@ -3508,6 +3578,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             if probe.alive {
                 self.loadDashboard()
                 self.startNativeBrowserSSE()
+                self.startRemoteViewportStream()
                 self.refreshStatus()
             } else if attempts > 0 {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
@@ -3563,6 +3634,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
 
     @objc private func restartAdminServerFromMenu() {
         stopNativeBrowserSSE()
+        stopRemoteViewportStream()
         stopAdminServerProcess()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
             guard let self = self else { return }
@@ -3640,6 +3712,9 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                     } else {
                         self.consecutiveZeroNativeSSEPolls = 0
                     }
+                }
+                if self.remoteViewportController == nil {
+                    self.startRemoteViewportStream()
                 }
 
                 if self.isDevMode {
@@ -4636,6 +4711,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         }
         bwv.frame = clamped
         bwv.isHidden = false
+        bringRemoteControlBannerToFront()
         if wasHidden && bwv.url != nil {
             emitBrowserNavState(for: slot, force: true, forceDirectServerSync: false)
         }
@@ -5053,6 +5129,20 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 silent: silent,
                 wantsNewTab: wantsNewTab
             )
+
+        case "enterSoftLock":
+            let style = (dict["style"] as? String) ?? "black"
+            let autoLockMinutes = intValue(dict["autoLockMinutes"])
+            enterSoftLock(style: style, autoLockMinutes: autoLockMinutes)
+
+        case "exitSoftLock":
+            exitSoftLock()
+
+        case "lockMacNow":
+            lockMacNow(reason: "bridge_request")
+
+        case "disconnectRemoteStream":
+            disconnectRemoteViewportStreamByHost()
 
         default:
             break
@@ -12007,6 +12097,2994 @@ private final class NativeVoiceDictationController {
             recognitionTask = nil
         }
         speechRecognizer = nil
+    }
+}
+
+// MARK: - Remote Viewport JPEG Stream, Input Injection, Host Banner & Soft-Lock Privacy Curtain
+
+internal let REMOTE_CGEVENT_USER_DATA_MAGIC: Int64 = 0x5742524D43474556
+
+internal enum RemoteViewportFrameCodec {
+    static let minMaxWidth: Int = 360
+    static let maxMaxWidth: Int = 1280
+    static let defaultMaxWidth: Int = 960
+    static let minJpegQuality: Double = 0.25
+    static let maxJpegQuality: Double = 0.95
+    static let defaultJpegQuality: Double = 0.68
+    static let maxInFlightFrames: Int = 2
+    static let ackWatchdogSeconds: TimeInterval = 2.5
+    static let burstFpsInterval: TimeInterval = 0.2
+    static let idleFpsInterval: TimeInterval = 1.0
+    static let burstDurationSeconds: TimeInterval = 1.8
+
+    static func clampMaxWidth(_ raw: Int?) -> Int {
+        guard let v = raw, v > 0 else { return defaultMaxWidth }
+        return min(max(v, minMaxWidth), maxMaxWidth)
+    }
+
+    static func clampQuality(_ raw: Double?) -> Double {
+        guard let raw = raw, raw.isFinite, raw > 0 else { return defaultJpegQuality }
+        let normalized = raw > 1.0 ? (raw / 100.0) : raw
+        return min(max(normalized, minJpegQuality), maxJpegQuality)
+    }
+
+    static func fnv1a64(_ data: Data) -> UInt64 {
+        var hash: UInt64 = 0xcbf29ce484222325
+        let prime: UInt64 = 0x100000001b3
+        data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
+            let count = rawBuf.count
+            for i in 0..<count {
+                hash ^= UInt64(base[i])
+                hash = hash &* prime
+            }
+        }
+        return hash
+    }
+
+    static func encodeBinaryFrame(metaJSON: Data, jpegData: Data) -> Data {
+        var metaLenBE = UInt32(metaJSON.count).bigEndian
+        var packet = Data(capacity: 4 + metaJSON.count + jpegData.count)
+        withUnsafeBytes(of: &metaLenBE) { bytes in
+            packet.append(contentsOf: bytes)
+        }
+        packet.append(metaJSON)
+        packet.append(jpegData)
+        return packet
+    }
+
+    static func decodeBinaryFrame(_ packet: Data) -> (metaJSON: Data, jpegData: Data)? {
+        guard packet.count >= 4 else { return nil }
+        let s = packet.startIndex
+        let len = (UInt32(packet[s]) << 24)
+            | (UInt32(packet[s + 1]) << 16)
+            | (UInt32(packet[s + 2]) << 8)
+            | UInt32(packet[s + 3])
+        let metaLen = Int(len)
+        guard metaLen >= 0, packet.count >= 4 + metaLen else { return nil }
+        let metaStart = packet.index(s, offsetBy: 4)
+        let metaEnd = packet.index(metaStart, offsetBy: metaLen)
+        return (packet.subdata(in: metaStart..<metaEnd), packet.subdata(in: metaEnd..<packet.endIndex))
+    }
+
+    static func encodeJPEG(from cgImage: CGImage, quality: Double) -> (data: Data, width: Int, height: Int)? {
+        guard let mutableData = CFDataCreateMutable(kCFAllocatorDefault, 0) else {
+            return nil
+        }
+        guard let destination = CGImageDestinationCreateWithData(
+            mutableData,
+            "public.jpeg" as CFString,
+            1,
+            nil
+        ) else {
+            return nil
+        }
+        let q = clampQuality(quality)
+        let options: [CFString: Any] = [
+            kCGImageDestinationLossyCompressionQuality: q,
+        ]
+        CGImageDestinationAddImage(destination, cgImage, options as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else {
+            return nil
+        }
+        return (data: mutableData as Data, width: cgImage.width, height: cgImage.height)
+    }
+}
+
+internal enum SoftLockTriggerPolicy {
+    static let remoteCGEventUserDataMagic: Int64 = REMOTE_CGEVENT_USER_DATA_MAGIC
+    static let mouseMoveTriggerThresholdPt: CGFloat = 12.0
+    static let defaultAutoLockMinutes: Int = 120
+    static let minAutoLockMinutes: Int = 1
+    static let maxAutoLockMinutes: Int = 1440
+    static let curtainContainerAlpha: CGFloat = 0.995
+
+    static func normalizeStyle(_ raw: String?) -> String {
+        let trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return trimmed == "wallpaper" ? "wallpaper" : "black"
+    }
+
+    static func clampAutoLockMinutes(_ raw: Int?) -> Int {
+        guard let v = raw, v > 0 else { return defaultAutoLockMinutes }
+        return min(max(v, minAutoLockMinutes), maxAutoLockMinutes)
+    }
+
+    static func shouldIgnoreSyntheticEvent(userData: Int64) -> Bool {
+        userData == remoteCGEventUserDataMagic
+    }
+
+    static func shouldTriggerOnMouseMove(
+        initial: NSPoint,
+        current: NSPoint,
+        threshold: CGFloat = mouseMoveTriggerThresholdPt
+    ) -> Bool {
+        let dx = current.x - initial.x
+        let dy = current.y - initial.y
+        return hypot(dx, dy) > threshold
+    }
+}
+
+private struct RemoteDisplayState: Equatable {
+    let screenLocked: Bool
+    let displayAsleep: Bool
+    let softLockActive: Bool
+    let softLockStyle: String
+    let accessibilityGranted: Bool
+    let windowMinimized: Bool
+
+    func toPayload(type: String) -> [String: Any] {
+        [
+            "type": type,
+            "screenLocked": screenLocked,
+            "displayAsleep": displayAsleep,
+            "softLockActive": softLockActive,
+            "softLockStyle": softLockStyle,
+            "accessibilityGranted": accessibilityGranted,
+            "windowMinimized": windowMinimized,
+        ]
+    }
+}
+
+private final class RemoteControlBannerView: NSView {
+    var onDisconnect: (() -> Void)?
+
+    private let dotView = NSView()
+    private let label = NSTextField(labelWithString: "手机远程查看/操控中")
+    private let disconnectButton = NSButton(title: "断开", target: nil, action: nil)
+    private var themeName: String = "dark"
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setupUI()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        setupUI()
+    }
+
+    private func setupUI() {
+        wantsLayer = true
+        layer?.cornerRadius = 8
+        layer?.borderWidth = 1
+
+        dotView.wantsLayer = true
+        dotView.layer?.cornerRadius = 3
+        addSubview(dotView)
+
+        label.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        label.lineBreakMode = .byTruncatingTail
+        label.alignment = .left
+        addSubview(label)
+
+        disconnectButton.isBordered = false
+        disconnectButton.wantsLayer = true
+        disconnectButton.layer?.cornerRadius = 5
+        disconnectButton.layer?.borderWidth = 1
+        disconnectButton.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        disconnectButton.target = self
+        disconnectButton.action = #selector(handleDisconnectTap)
+        addSubview(disconnectButton)
+
+        applyColors()
+    }
+
+    override func layout() {
+        super.layout()
+        let h = bounds.height
+        let dotSize: CGFloat = 6
+        dotView.frame = NSRect(x: 11, y: round((h - dotSize) / 2.0), width: dotSize, height: dotSize)
+
+        let btnW: CGFloat = 44
+        let btnH: CGFloat = 22
+        let btnX = bounds.width - btnW - 6
+        disconnectButton.frame = NSRect(x: btnX, y: round((h - btnH) / 2.0), width: btnW, height: btnH)
+
+        let labelX: CGFloat = 24
+        let labelW = max(20, btnX - labelX - 8)
+        let labelH: CGFloat = 16
+        label.frame = NSRect(x: labelX, y: round((h - labelH) / 2.0) - 0.5, width: labelW, height: labelH)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyColors()
+    }
+
+    func applyTheme(_ theme: String) {
+        let norm = theme.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if norm == "light" || norm == "dark" {
+            themeName = norm
+        }
+        applyColors()
+    }
+
+    private func isDarkEffective() -> Bool {
+        if let match = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) {
+            return match == .darkAqua
+        }
+        return themeName != "light"
+    }
+
+    private func applyColors() {
+        let isDark = isDarkEffective()
+        let bg = isDark
+            ? NSColor(srgbRed: 24.0 / 255.0, green: 24.0 / 255.0, blue: 27.0 / 255.0, alpha: 0.94)
+            : NSColor(srgbRed: 248.0 / 255.0, green: 248.0 / 255.0, blue: 249.0 / 255.0, alpha: 0.96)
+        let border = isDark
+            ? NSColor(white: 1.0, alpha: 0.14)
+            : NSColor(white: 0.0, alpha: 0.12)
+        let fg = isDark
+            ? NSColor(srgbRed: 228.0 / 255.0, green: 228.0 / 255.0, blue: 231.0 / 255.0, alpha: 1.0)
+            : NSColor(srgbRed: 39.0 / 255.0, green: 39.0 / 255.0, blue: 42.0 / 255.0, alpha: 1.0)
+        let dot = isDark
+            ? NSColor(srgbRed: 161.0 / 255.0, green: 161.0 / 255.0, blue: 170.0 / 255.0, alpha: 0.9)
+            : NSColor(srgbRed: 113.0 / 255.0, green: 113.0 / 255.0, blue: 122.0 / 255.0, alpha: 0.9)
+        let btnBg = isDark
+            ? NSColor(white: 1.0, alpha: 0.08)
+            : NSColor(white: 0.0, alpha: 0.05)
+        let btnBorder = isDark
+            ? NSColor(white: 1.0, alpha: 0.16)
+            : NSColor(white: 0.0, alpha: 0.14)
+
+        layer?.backgroundColor = bg.cgColor
+        layer?.borderColor = border.cgColor
+        dotView.layer?.backgroundColor = dot.cgColor
+        label.textColor = fg
+
+        disconnectButton.layer?.backgroundColor = btnBg.cgColor
+        disconnectButton.layer?.borderColor = btnBorder.cgColor
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .center
+        disconnectButton.attributedTitle = NSAttributedString(
+            string: "断开",
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 11.5, weight: .medium),
+                .foregroundColor: fg,
+                .paragraphStyle: paragraph,
+            ]
+        )
+    }
+
+    @objc private func handleDisconnectTap() {
+        onDisconnect?()
+    }
+}
+
+private final class SoftLockCurtainPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+
+    init(screenFrame: NSRect) {
+        super.init(
+            contentRect: screenFrame,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        level = .screenSaver
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = false
+        hidesOnDeactivate = false
+        isReleasedWhenClosed = false
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        acceptsMouseMovedEvents = true
+        ignoresMouseEvents = false
+    }
+}
+
+private final class SoftLockCurtainContentView: NSView {
+    var onMouseMoved: ((NSEvent) -> Void)?
+    private var styleName: String = "black"
+    private var wallpaperImage: NSImage?
+    private var mouseTrackingArea: NSTrackingArea?
+    private let clockLabel = NSTextField(labelWithString: "")
+    private let dateLabel = NSTextField(labelWithString: "")
+    private let hintLabel = NSTextField(labelWithString: "远程托管遮罩已开启 · 轻触键鼠立即锁定 Mac")
+
+    private static let timeFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "HH:mm"
+        return df
+    }()
+
+    private static let dateFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "zh_CN")
+        df.dateFormat = "M月d日 EEEE"
+        return df
+    }()
+
+    init(frame: NSRect, style: String, wallpaperImage: NSImage?) {
+        self.styleName = SoftLockTriggerPolicy.normalizeStyle(style)
+        self.wallpaperImage = wallpaperImage
+        super.init(frame: frame)
+        setupView()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        setupView()
+    }
+
+    private func setupView() {
+        wantsLayer = true
+        // Keep alphaValue = 0.995 so macOS WindowServer does NOT classify the underlying
+        // AgentWorkbench window as occluded, keeping WKWebView visibilityState === 'visible'
+        // and allowing takeSnapshot to continue rendering frames cleanly.
+        alphaValue = SoftLockTriggerPolicy.curtainContainerAlpha
+
+        clockLabel.alignment = .center
+        clockLabel.isBezeled = false
+        clockLabel.drawsBackground = false
+        clockLabel.isEditable = false
+        clockLabel.isSelectable = false
+        clockLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 78, weight: .ultraLight)
+        addSubview(clockLabel)
+
+        dateLabel.alignment = .center
+        dateLabel.isBezeled = false
+        dateLabel.drawsBackground = false
+        dateLabel.isEditable = false
+        dateLabel.isSelectable = false
+        dateLabel.font = NSFont.systemFont(ofSize: 16, weight: .regular)
+        addSubview(dateLabel)
+
+        hintLabel.alignment = .center
+        hintLabel.isBezeled = false
+        hintLabel.drawsBackground = false
+        hintLabel.isEditable = false
+        hintLabel.isSelectable = false
+        hintLabel.font = NSFont.systemFont(ofSize: 13, weight: .regular)
+        addSubview(hintLabel)
+
+        applyAppearanceForStyle()
+        updateClock()
+        updateTrackingAreas()
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = mouseTrackingArea {
+            removeTrackingArea(existing)
+            mouseTrackingArea = nil
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.activeAlways, .mouseMoved, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        mouseTrackingArea = area
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        onMouseMoved?(event)
+    }
+
+    func update(style: String, wallpaperImage: NSImage?) {
+        self.styleName = SoftLockTriggerPolicy.normalizeStyle(style)
+        self.wallpaperImage = wallpaperImage
+        applyAppearanceForStyle()
+        needsDisplay = true
+    }
+
+    func updateClock() {
+        let now = Date()
+        clockLabel.stringValue = Self.timeFormatter.string(from: now)
+        dateLabel.stringValue = Self.dateFormatter.string(from: now)
+    }
+
+    private func applyAppearanceForStyle() {
+        let isWallpaper = (styleName == "wallpaper")
+        clockLabel.textColor = isWallpaper
+            ? NSColor(white: 1.0, alpha: 0.88)
+            : NSColor(white: 1.0, alpha: 0.24)
+        dateLabel.textColor = isWallpaper
+            ? NSColor(white: 1.0, alpha: 0.68)
+            : NSColor(white: 1.0, alpha: 0.18)
+        hintLabel.textColor = isWallpaper
+            ? NSColor(white: 1.0, alpha: 0.56)
+            : NSColor(white: 1.0, alpha: 0.16)
+    }
+
+    override func layout() {
+        super.layout()
+        let w = bounds.width
+        let h = bounds.height
+        let centerY = round(h * 0.54)
+        clockLabel.frame = NSRect(x: 40, y: centerY - 24, width: max(200, w - 80), height: 96)
+        dateLabel.frame = NSRect(x: 40, y: centerY - 54, width: max(200, w - 80), height: 24)
+        hintLabel.frame = NSRect(x: 40, y: 42, width: max(200, w - 80), height: 22)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.black.setFill()
+        bounds.fill()
+
+        if styleName == "wallpaper", let img = wallpaperImage, img.size.width > 0, img.size.height > 0 {
+            let scale = max(bounds.width / img.size.width, bounds.height / img.size.height)
+            let drawW = img.size.width * scale
+            let drawH = img.size.height * scale
+            let drawRect = NSRect(
+                x: (bounds.width - drawW) / 2.0,
+                y: (bounds.height - drawH) / 2.0,
+                width: drawW,
+                height: drawH
+            )
+            img.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+
+            // Subtle dark scrim + soft edge vignette for calm readability
+            NSColor(white: 0.0, alpha: 0.32).setFill()
+            bounds.fill()
+
+            if let gradient = NSGradient(
+                starting: NSColor(white: 0.0, alpha: 0.06),
+                ending: NSColor(white: 0.0, alpha: 0.52)
+            ) {
+                gradient.draw(in: bounds, relativeCenterPosition: .zero)
+            }
+        }
+    }
+}
+
+private final class SoftLockCurtainController {
+    private(set) var isActive: Bool = false
+    private(set) var style: String = "black"
+    private(set) var autoLockMinutes: Int = SoftLockTriggerPolicy.defaultAutoLockMinutes
+
+    private let onStateChanged: () -> Void
+    private let log: (String) -> Void
+
+    private var panels: [SoftLockCurtainPanel] = []
+    private var contentViews: [SoftLockCurtainContentView] = []
+    private var localEventMonitor: Any?
+    private var appObservers: [NSObjectProtocol] = []
+    private var clockTimer: Timer?
+    private var autoLockWorkItem: DispatchWorkItem?
+    private var powerActivityToken: NSObjectProtocol?
+    private var initialMouseLocation: NSPoint = .zero
+    private var armedAtUptime: TimeInterval = 0
+    private var isLockingOut: Bool = false
+    private var passThroughRefCount: Int = 0
+
+    init(onStateChanged: @escaping () -> Void, log: @escaping (String) -> Void) {
+        self.onStateChanged = onStateChanged
+        self.log = log
+    }
+
+    func enter(style rawStyle: String, autoLockMinutes rawMinutes: Int?) {
+        let nextStyle = SoftLockTriggerPolicy.normalizeStyle(rawStyle)
+        let nextMinutes = SoftLockTriggerPolicy.clampAutoLockMinutes(rawMinutes)
+
+        self.style = nextStyle
+        self.autoLockMinutes = nextMinutes
+
+        if isActive {
+            refreshPanelsStyle()
+            scheduleAutoLockTimer()
+            onStateChanged()
+            log("soft-lock updated (style=\(nextStyle), autoLockMinutes=\(nextMinutes))")
+            return
+        }
+
+        isLockingOut = false
+        isActive = true
+
+        NSApp.activate(ignoringOtherApps: true)
+        NSApp.presentationOptions = [
+            .hideDock,
+            .hideMenuBar,
+            .disableProcessSwitching,
+            .disableForceQuit,
+            .disableHideApplication,
+        ]
+
+        if powerActivityToken == nil {
+            powerActivityToken = ProcessInfo.processInfo.beginActivity(
+                options: [.idleDisplaySleepDisabled, .idleSystemSleepDisabled, .userInitiated, .latencyCritical],
+                reason: "AgentWorkbench Soft-Lock Curtain"
+            )
+        }
+
+        buildPanelsForAllScreens()
+        initialMouseLocation = NSEvent.mouseLocation
+        armedAtUptime = ProcessInfo.processInfo.systemUptime + 0.5
+
+        installMonitorsAndObservers()
+        startClockTimer()
+        scheduleAutoLockTimer()
+
+        log("soft-lock entered (style=\(nextStyle), screens=\(panels.count), autoLockMinutes=\(nextMinutes))")
+        onStateChanged()
+    }
+
+    func touchRemoteActivity() {
+        guard isActive else { return }
+        scheduleAutoLockTimer()
+    }
+
+    func setCurtainsIgnoreMouseEvents(_ ignore: Bool) {
+        if ignore {
+            passThroughRefCount += 1
+            if passThroughRefCount == 1 {
+                for panel in panels {
+                    panel.ignoresMouseEvents = true
+                }
+            }
+        } else {
+            guard passThroughRefCount > 0 else { return }
+            passThroughRefCount -= 1
+            if passThroughRefCount == 0 {
+                for panel in panels {
+                    panel.ignoresMouseEvents = false
+                }
+                if isActive {
+                    initialMouseLocation = NSEvent.mouseLocation
+                }
+            }
+        }
+    }
+
+    func resetCurtainsIgnoreMouseEvents() {
+        passThroughRefCount = 0
+        for panel in panels {
+            panel.ignoresMouseEvents = false
+        }
+        if isActive {
+            initialMouseLocation = NSEvent.mouseLocation
+        }
+    }
+
+    func exit(notify: Bool = true) {
+        let wasActive = isActive
+        teardownCurtainInfrastructure()
+        isActive = false
+        isLockingOut = false
+        if wasActive {
+            log("soft-lock exited without locking Mac")
+            if notify {
+                onStateChanged()
+            }
+        }
+    }
+
+    func triggerImmediateSystemLock(reason: String) {
+        guard !isLockingOut else { return }
+        isLockingOut = true
+
+        let wasActive = isActive
+        teardownCurtainInfrastructure()
+        isActive = false
+
+        log("soft-lock triggering immediate Mac system lock (reason=\(reason), wasActive=\(wasActive))")
+        onStateChanged()
+        performImmediateSystemLock()
+        isLockingOut = false
+    }
+
+    private func loadWallpaperImage(for screen: NSScreen) -> NSImage? {
+        guard style == "wallpaper" else { return nil }
+        guard let url = NSWorkspace.shared.desktopImageURL(for: screen) else { return nil }
+        return NSImage(contentsOf: url)
+    }
+
+    private func buildPanelsForAllScreens() {
+        teardownPanelsOnly()
+        for screen in NSScreen.screens {
+            let panel = SoftLockCurtainPanel(screenFrame: screen.frame)
+            let wallpaper = loadWallpaperImage(for: screen)
+            let view = SoftLockCurtainContentView(
+                frame: NSRect(origin: .zero, size: screen.frame.size),
+                style: style,
+                wallpaperImage: wallpaper
+            )
+            view.autoresizingMask = [.width, .height]
+            view.onMouseMoved = { [weak self] event in
+                _ = self?.handleMouseMovedEvent(event)
+            }
+            panel.contentView = view
+            panel.ignoresMouseEvents = (passThroughRefCount > 0)
+            panel.setFrame(screen.frame, display: true)
+            panel.orderFrontRegardless()
+            panels.append(panel)
+            contentViews.append(view)
+        }
+    }
+
+    private func refreshPanelsStyle() {
+        let screens = NSScreen.screens
+        guard panels.count == screens.count else {
+            buildPanelsForAllScreens()
+            return
+        }
+        for (idx, screen) in screens.enumerated() {
+            let wallpaper = loadWallpaperImage(for: screen)
+            contentViews[idx].update(style: style, wallpaperImage: wallpaper)
+            panels[idx].setFrame(screen.frame, display: true)
+            panels[idx].orderFrontRegardless()
+        }
+    }
+
+    private func teardownPanelsOnly() {
+        for panel in panels {
+            panel.orderOut(nil)
+            panel.close()
+        }
+        panels.removeAll()
+        contentViews.removeAll()
+    }
+
+    private func handleMouseMovedEvent(_ event: NSEvent) -> Bool {
+        guard isActive else { return false }
+        if let cgEvent = event.cgEvent {
+            let userData = cgEvent.getIntegerValueField(.eventSourceUserData)
+            if SoftLockTriggerPolicy.shouldIgnoreSyntheticEvent(userData: userData) {
+                initialMouseLocation = NSEvent.mouseLocation
+                return false
+            }
+        }
+        guard ProcessInfo.processInfo.systemUptime >= armedAtUptime else {
+            initialMouseLocation = NSEvent.mouseLocation
+            return false
+        }
+        if SoftLockTriggerPolicy.shouldTriggerOnMouseMove(
+            initial: initialMouseLocation,
+            current: NSEvent.mouseLocation
+        ) {
+            triggerImmediateSystemLock(reason: "physical_mouse_moved")
+            return true
+        }
+        return false
+    }
+
+    private func installMonitorsAndObservers() {
+        removeMonitorsAndObservers()
+
+        let mask: NSEvent.EventTypeMask = [
+            .keyDown,
+            .leftMouseDown,
+            .rightMouseDown,
+            .otherMouseDown,
+            .scrollWheel,
+            .mouseMoved,
+        ]
+        localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+            guard let self = self, self.isActive else { return event }
+
+            if let cgEvent = event.cgEvent {
+                let userData = cgEvent.getIntegerValueField(.eventSourceUserData)
+                if SoftLockTriggerPolicy.shouldIgnoreSyntheticEvent(userData: userData) {
+                    switch event.type {
+                    case .mouseMoved, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel:
+                        self.initialMouseLocation = NSEvent.mouseLocation
+                    default:
+                        break
+                    }
+                    return event
+                }
+            }
+
+            if event.type == .mouseMoved {
+                return self.handleMouseMovedEvent(event) ? nil : event
+            }
+
+            self.triggerImmediateSystemLock(reason: "physical_input_\(event.type.rawValue)")
+            return nil
+        }
+
+        let nc = NotificationCenter.default
+        appObservers.append(
+            nc.addObserver(
+                forName: NSApplication.didResignActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                guard let self = self, self.isActive else { return }
+                guard ProcessInfo.processInfo.systemUptime >= self.armedAtUptime else { return }
+                self.triggerImmediateSystemLock(reason: "app_resigned_active")
+            }
+        )
+        appObservers.append(
+            nc.addObserver(
+                forName: NSApplication.didChangeScreenParametersNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                guard let self = self, self.isActive else { return }
+                guard ProcessInfo.processInfo.systemUptime >= self.armedAtUptime else { return }
+                self.triggerImmediateSystemLock(reason: "screen_parameters_changed")
+            }
+        )
+        appObservers.append(
+            nc.addObserver(
+                forName: NSApplication.willTerminateNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                self?.exit(notify: false)
+            }
+        )
+    }
+
+    private func removeMonitorsAndObservers() {
+        if let monitor = localEventMonitor {
+            NSEvent.removeMonitor(monitor)
+            localEventMonitor = nil
+        }
+        let nc = NotificationCenter.default
+        for obs in appObservers {
+            nc.removeObserver(obs)
+        }
+        appObservers.removeAll()
+    }
+
+    private func startClockTimer() {
+        clockTimer?.invalidate()
+        clockTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
+            guard let self = self, self.isActive else { return }
+            for view in self.contentViews {
+                view.updateClock()
+            }
+        }
+    }
+
+    private func scheduleAutoLockTimer() {
+        autoLockWorkItem?.cancel()
+        autoLockWorkItem = nil
+        guard isActive else { return }
+        let seconds = TimeInterval(autoLockMinutes) * 60.0
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self, self.isActive else { return }
+            self.triggerImmediateSystemLock(reason: "inactivity_timeout_\(self.autoLockMinutes)m")
+        }
+        autoLockWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
+    }
+
+    private func teardownCurtainInfrastructure() {
+        clockTimer?.invalidate()
+        clockTimer = nil
+        autoLockWorkItem?.cancel()
+        autoLockWorkItem = nil
+        removeMonitorsAndObservers()
+        passThroughRefCount = 0
+        teardownPanelsOnly()
+        NSApp.presentationOptions = []
+        if let token = powerActivityToken {
+            ProcessInfo.processInfo.endActivity(token)
+            powerActivityToken = nil
+        }
+    }
+
+    private func performImmediateSystemLock() {
+        typealias SACLockScreenImmediateFn = @convention(c) () -> Int32
+        let frameworkPath = "/System/Library/PrivateFrameworks/login.framework/Versions/Current/login"
+        if let handle = dlopen(frameworkPath, RTLD_LAZY),
+           let sym = dlsym(handle, "SACLockScreenImmediate") {
+            let fn = unsafeBitCast(sym, to: SACLockScreenImmediateFn.self)
+            _ = fn()
+            return
+        }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
+        proc.arguments = ["displaysleepnow"]
+        try? proc.run()
+    }
+}
+
+private final class RemoteViewportStreamController: NSObject, URLSessionWebSocketDelegate {
+    private final class WeakBackgroundWebViewBox {
+        weak var webView: BackgroundAutomationWebView?
+        var count: Int
+
+        init(_ webView: BackgroundAutomationWebView, count: Int = 1) {
+            self.webView = webView
+            self.count = count
+        }
+    }
+
+    private struct ActiveStreamSession {
+        var streamId: String
+        var captureGeneration: UInt64
+        var chatId: String
+        var target: BrowserSlotSource
+        var tabId: String
+        var maxWidth: Int
+        var quality: Double
+        var defaultInputMode: String
+        var isPaused: Bool = false
+        var seq: UInt64 = 0
+        var lastFrameHash: UInt64?
+        var lastMetaSignature: String = ""
+        var forceNextFrame: Bool = true
+        var lastStatusState: String = ""
+        var didAttemptDeminiaturize: Bool = false
+    }
+
+    private struct InFlightFrame {
+        let seq: UInt64
+        let sentAt: TimeInterval
+    }
+
+    private let wsURL: URL
+    private let readDisplayState: () -> RemoteDisplayState
+    private let resolveSlot: (_ chatId: String, _ target: BrowserSlotSource, _ tabId: String) -> BrowserChatSlot?
+    private let prepareSlotForRemoteControl: (_ slot: BrowserChatSlot, _ makeVisibleForCGEvent: Bool) -> NSWindow?
+    private let deminiaturizeMainWindowIfNeeded: () -> Bool
+    private let normalizeRemoteURL: (_ raw: String) -> URL?
+    private let onStreamingActiveChanged: (_ active: Bool) -> Void
+    private let onSoftLockCommand: (_ action: String, _ style: String, _ autoLockMinutes: Int?) -> Void
+    private let onRemoteActivity: () -> Void
+    private let setSoftLockCurtainsPassThrough: (_ ignore: Bool) -> Void
+    private let resetSoftLockCurtainsPassThrough: () -> Void
+    private let log: (String) -> Void
+
+    private let encodeQueue = DispatchQueue(label: "local.agent.workbench.remoteViewportEncode", qos: .userInitiated)
+    private let backoffDelays: [TimeInterval] = [1.0, 2.0, 4.0, 8.0, 15.0]
+
+    private var urlSession: URLSession?
+    private var webSocketTask: URLSessionWebSocketTask?
+    private var isStopped: Bool = false
+    private var isConnected: Bool = false
+    private var reconnectAttempt: Int = 0
+    private var reconnectWorkItem: DispatchWorkItem?
+    private var pingTimer: Timer?
+    private var lastPongUptime: TimeInterval = 0
+    private var lastSentDisplayState: RemoteDisplayState?
+
+    private var activeStream: ActiveStreamSession?
+    private var nextCaptureGeneration: UInt64 = 0
+    private var captureWorkItem: DispatchWorkItem?
+    private var isCapturingFrame: Bool = false
+    private var inFlightFrames: [InFlightFrame] = []
+    private var burstUntilUptime: TimeInterval = 0
+
+    private var streamDisplaySleepToken: NSObjectProtocol?
+    private var ioUserActivityAssertionID: IOPMAssertionID = 0
+    private var lastDisplayWakeUptime: TimeInterval = 0
+
+    private var remoteControlBoxes: [ObjectIdentifier: WeakBackgroundWebViewBox] = [:]
+    private var remoteControlEpoch: UInt64 = 0
+    private var passThroughEpoch: UInt64 = 0
+    private var syntheticEventNumber: Int = 1000
+    private var lastRemoteWinPt: NSPoint?
+
+    init(
+        wsURL: URL,
+        readDisplayState: @escaping () -> RemoteDisplayState,
+        resolveSlot: @escaping (_ chatId: String, _ target: BrowserSlotSource, _ tabId: String) -> BrowserChatSlot?,
+        prepareSlotForRemoteControl: @escaping (_ slot: BrowserChatSlot, _ makeVisibleForCGEvent: Bool) -> NSWindow?,
+        deminiaturizeMainWindowIfNeeded: @escaping () -> Bool,
+        normalizeRemoteURL: @escaping (_ raw: String) -> URL?,
+        onStreamingActiveChanged: @escaping (_ active: Bool) -> Void,
+        onSoftLockCommand: @escaping (_ action: String, _ style: String, _ autoLockMinutes: Int?) -> Void,
+        onRemoteActivity: @escaping () -> Void,
+        setSoftLockCurtainsPassThrough: @escaping (_ ignore: Bool) -> Void,
+        resetSoftLockCurtainsPassThrough: @escaping () -> Void,
+        log: @escaping (String) -> Void
+    ) {
+        self.wsURL = wsURL
+        self.readDisplayState = readDisplayState
+        self.resolveSlot = resolveSlot
+        self.prepareSlotForRemoteControl = prepareSlotForRemoteControl
+        self.deminiaturizeMainWindowIfNeeded = deminiaturizeMainWindowIfNeeded
+        self.normalizeRemoteURL = normalizeRemoteURL
+        self.onStreamingActiveChanged = onStreamingActiveChanged
+        self.onSoftLockCommand = onSoftLockCommand
+        self.onRemoteActivity = onRemoteActivity
+        self.setSoftLockCurtainsPassThrough = setSoftLockCurtainsPassThrough
+        self.resetSoftLockCurtainsPassThrough = resetSoftLockCurtainsPassThrough
+        self.log = log
+        super.init()
+    }
+
+    deinit {
+        let trackedWebViews = remoteControlBoxes.values.compactMap { $0.webView }
+        let resetCurtains = resetSoftLockCurtainsPassThrough
+        let cleanup = {
+            for bgWV in trackedWebViews {
+                bgWV.isRemoteControlling = false
+            }
+            resetCurtains()
+        }
+        if Thread.isMainThread {
+            cleanup()
+        } else {
+            DispatchQueue.main.async(execute: cleanup)
+        }
+    }
+
+    func start() {
+        runOnMain {
+            self.isStopped = false
+            self.openConnection()
+        }
+    }
+
+    func stop() {
+        runOnMain {
+            self.isStopped = true
+            self.reconnectWorkItem?.cancel()
+            self.reconnectWorkItem = nil
+            self.stopPingTimer()
+            self.stopActiveStreamInternal(notifyHostBanner: true)
+            self.resetAllRemoteControlStates()
+            self.passThroughEpoch &+= 1
+            self.resetSoftLockCurtainsPassThrough()
+            self.isConnected = false
+            let task = self.webSocketTask
+            self.webSocketTask = nil
+            task?.cancel(with: .goingAway, reason: nil)
+            self.urlSession?.invalidateAndCancel()
+            self.urlSession = nil
+            self.lastSentDisplayState = nil
+        }
+    }
+
+    func reconnectIfNeeded(force: Bool = false, reason: String = "health-check") {
+        runOnMain {
+            guard !self.isStopped else { return }
+            if !force && self.isConnected && self.webSocketTask != nil {
+                return
+            }
+            self.reconnectWorkItem?.cancel()
+            self.reconnectWorkItem = nil
+            self.stopPingTimer()
+            self.isConnected = false
+            self.reconnectAttempt = 0
+            let old = self.webSocketTask
+            self.webSocketTask = nil
+            old?.cancel(with: .goingAway, reason: nil)
+            self.log("remote viewport WS reconnecting (\(reason))")
+            self.openConnection()
+        }
+    }
+
+    func notifyDisplayStateChanged(force: Bool = false) {
+        runOnMain {
+            let state = self.readDisplayState()
+            if !force && self.lastSentDisplayState == state {
+                return
+            }
+            self.lastSentDisplayState = state
+            if self.isConnected {
+                self.sendJSON(state.toPayload(type: "display_state"))
+            }
+            if var stream = self.activeStream, !stream.isPaused {
+                if !state.windowMinimized {
+                    stream.didAttemptDeminiaturize = false
+                }
+                if !state.screenLocked && !state.windowMinimized && stream.lastStatusState != "streaming" {
+                    stream.forceNextFrame = true
+                }
+                self.activeStream = stream
+                self.scheduleNextCapture(delay: 0.05)
+            }
+        }
+    }
+
+    func disconnectByHost() {
+        runOnMain {
+            guard let stream = self.activeStream else {
+                self.onStreamingActiveChanged(false)
+                return
+            }
+            let streamId = stream.streamId
+            self.stopActiveStreamInternal(notifyHostBanner: true)
+            self.sendStatus(
+                streamId: streamId,
+                state: "disconnected_by_host",
+                message: "Mac 本地已主动断开远程操控"
+            )
+            self.log("remote viewport stream disconnected by host (streamId=\(streamId))")
+        }
+    }
+
+    // MARK: - WebSocket Transport
+
+    private func runOnMain(_ work: @escaping () -> Void) {
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async(execute: work)
+        }
+    }
+
+    private func ensureSession() -> URLSession {
+        if let existing = urlSession {
+            return existing
+        }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.urlCache = nil
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = 0
+        let created = URLSession(configuration: cfg, delegate: self, delegateQueue: .main)
+        urlSession = created
+        return created
+    }
+
+    private func openConnection() {
+        guard !isStopped else { return }
+        if webSocketTask != nil { return }
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+
+        var req = URLRequest(url: wsURL)
+        req.setValue("macos-native", forHTTPHeaderField: "X-Workbench-Client")
+        let task = ensureSession().webSocketTask(with: req)
+        task.maximumMessageSize = 4 * 1024 * 1024
+        webSocketTask = task
+        task.resume()
+    }
+
+    private func scheduleReconnect(reason: String) {
+        guard !isStopped else { return }
+        stopPingTimer()
+        isConnected = false
+        webSocketTask = nil
+        stopActiveStreamInternal(notifyHostBanner: true)
+
+        let idx = min(reconnectAttempt, backoffDelays.count - 1)
+        let delay = backoffDelays[idx]
+        reconnectAttempt += 1
+
+        log("remote viewport WS disconnected (\(reason)); reconnecting in \(Int(delay))s (attempt=\(reconnectAttempt))")
+        reconnectWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self, !self.isStopped else { return }
+            self.reconnectWorkItem = nil
+            self.openConnection()
+        }
+        reconnectWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    private func startPingTimer() {
+        stopPingTimer()
+        lastPongUptime = ProcessInfo.processInfo.systemUptime
+        pingTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
+            guard let self = self, self.isConnected, let task = self.webSocketTask else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            if self.lastPongUptime > 0 && (now - self.lastPongUptime) > 35.0 {
+                task.cancel(with: .goingAway, reason: nil)
+                self.scheduleReconnect(reason: "ping-timeout")
+                return
+            }
+            task.sendPing { [weak self] error in
+                DispatchQueue.main.async {
+                    guard let self = self, self.webSocketTask === task else { return }
+                    if let error = error {
+                        task.cancel(with: .goingAway, reason: nil)
+                        self.scheduleReconnect(reason: "ping-error: \(error.localizedDescription)")
+                    } else {
+                        self.lastPongUptime = ProcessInfo.processInfo.systemUptime
+                    }
+                }
+            }
+        }
+    }
+
+    private func stopPingTimer() {
+        pingTimer?.invalidate()
+        pingTimer = nil
+    }
+
+    private func receiveNextMessage(for task: URLSessionWebSocketTask) {
+        task.receive { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self = self, !self.isStopped, self.webSocketTask === task else { return }
+                switch result {
+                case .success(let message):
+                    self.lastPongUptime = ProcessInfo.processInfo.systemUptime
+                    switch message {
+                    case .string(let text):
+                        self.handleIncomingTextMessage(text)
+                    case .data(let data):
+                        if let text = String(data: data, encoding: .utf8) {
+                            self.handleIncomingTextMessage(text)
+                        }
+                    @unknown default:
+                        break
+                    }
+                    self.receiveNextMessage(for: task)
+
+                case .failure(let error):
+                    let nsErr = error as NSError
+                    if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+                        return
+                    }
+                    self.scheduleReconnect(reason: error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        webSocketTask: URLSessionWebSocketTask,
+        didOpenWithProtocol protocolName: String?
+    ) {
+        guard !isStopped, self.webSocketTask === webSocketTask else { return }
+        isConnected = true
+        reconnectAttempt = 0
+        lastPongUptime = ProcessInfo.processInfo.systemUptime
+        log("remote viewport WS connected -> \(wsURL.absoluteString)")
+
+        let state = readDisplayState()
+        lastSentDisplayState = state
+        sendJSON(state.toPayload(type: "hello"))
+
+        startPingTimer()
+        receiveNextMessage(for: webSocketTask)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        webSocketTask: URLSessionWebSocketTask,
+        didCloseWith closeCode: URLSessionWebSocketTask.CloseCode,
+        reason: Data?
+    ) {
+        guard !isStopped, self.webSocketTask === webSocketTask else { return }
+        scheduleReconnect(reason: "closed(\(closeCode.rawValue))")
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard !isStopped, self.webSocketTask === task else { return }
+        if let error = error {
+            let nsErr = error as NSError
+            if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+                return
+            }
+            scheduleReconnect(reason: error.localizedDescription)
+        } else {
+            scheduleReconnect(reason: "completed")
+        }
+    }
+
+    private func sendJSON(_ payload: [String: Any]) {
+        guard isConnected, let task = webSocketTask else { return }
+        guard JSONSerialization.isValidJSONObject(payload),
+              let data = try? JSONSerialization.data(withJSONObject: payload, options: []),
+              let text = String(data: data, encoding: .utf8) else {
+            return
+        }
+        task.send(.string(text)) { [weak self] error in
+            if let error = error {
+                DispatchQueue.main.async {
+                    guard let self = self, self.webSocketTask === task else { return }
+                    self.log("remote viewport WS sendJSON error: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    private func sendStatus(streamId: String, state: String, message: String, extra: [String: Any] = [:]) {
+        var payload: [String: Any] = [
+            "type": "status",
+            "state": state,
+            "message": message,
+        ]
+        if !streamId.isEmpty {
+            payload["streamId"] = streamId
+        }
+        for (k, v) in extra {
+            payload[k] = v
+        }
+        sendJSON(payload)
+    }
+
+    // MARK: - Command Dispatch
+
+    private func parseInt(_ any: Any?) -> Int? {
+        if let i = any as? Int { return i }
+        if let d = any as? Double, d.isFinite { return Int(d) }
+        if let n = any as? NSNumber { return n.intValue }
+        if let s = any as? String { return Int(s.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        return nil
+    }
+
+    private func parseUInt64(_ any: Any?) -> UInt64? {
+        if let u = any as? UInt64 { return u }
+        if let i = any as? Int, i >= 0 { return UInt64(i) }
+        if let n = any as? NSNumber, n.int64Value >= 0 { return UInt64(n.int64Value) }
+        if let s = any as? String { return UInt64(s.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        return nil
+    }
+
+    private func parseDouble(_ any: Any?) -> Double? {
+        if let d = any as? Double, d.isFinite { return d }
+        if let i = any as? Int { return Double(i) }
+        if let n = any as? NSNumber {
+            let v = n.doubleValue
+            return v.isFinite ? v : nil
+        }
+        if let s = any as? String, let v = Double(s.trimmingCharacters(in: .whitespacesAndNewlines)), v.isFinite {
+            return v
+        }
+        return nil
+    }
+
+    private func parseBool(_ any: Any?) -> Bool {
+        if let b = any as? Bool { return b }
+        if let n = any as? NSNumber { return n.boolValue }
+        if let s = any as? String {
+            let low = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return low == "true" || low == "1"
+        }
+        return false
+    }
+
+    private func handleIncomingTextMessage(_ text: String) {
+        guard let data = text.data(using: .utf8),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rawType = dict["type"] as? String else {
+            return
+        }
+        let type = rawType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        switch type {
+        case "start":
+            handleStartCommand(dict)
+        case "stop":
+            handleStopCommand(dict)
+        case "pause":
+            handlePauseCommand(dict)
+        case "resume":
+            handleResumeCommand(dict)
+        case "ack":
+            handleAckCommand(dict)
+        case "tap":
+            handleTapCommand(dict)
+        case "scroll":
+            handleScrollCommand(dict)
+        case "insert_text":
+            handleInsertTextCommand(dict)
+        case "key":
+            handleKeyCommand(dict)
+        case "nav":
+            handleNavCommand(dict)
+        case "soft_lock":
+            handleSoftLockCommand(dict)
+        default:
+            break
+        }
+    }
+
+    private func handleStartCommand(_ dict: [String: Any]) {
+        let rawStreamId = ((dict["streamId"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedStreamId = rawStreamId.isEmpty ? UUID().uuidString : rawStreamId
+        let chatId = ((dict["chatId"] as? String) ?? "default")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawTarget = ((dict["target"] as? String) ?? (dict["slot"] as? String) ?? "foreground")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let target: BrowserSlotSource = (rawTarget == "background") ? .background : .foreground
+        let rawTabId = ((dict["tabId"] as? String) ?? (dict["bgTabId"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let maxWidth = RemoteViewportFrameCodec.clampMaxWidth(parseInt(dict["maxWidth"]))
+        let quality = RemoteViewportFrameCodec.clampQuality(parseDouble(dict["quality"]))
+        let rawMode = ((dict["inputMode"] as? String) ?? "appkit")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let inputMode = (rawMode == "cgevent") ? "cgevent" : "appkit"
+
+        let preservedSeq: UInt64 = (activeStream?.streamId == resolvedStreamId) ? (activeStream?.seq ?? 0) : 0
+        nextCaptureGeneration &+= 1
+        let generation = nextCaptureGeneration
+
+        captureWorkItem?.cancel()
+        captureWorkItem = nil
+        inFlightFrames.removeAll()
+        isCapturingFrame = false
+        lastRemoteWinPt = nil
+
+        activeStream = ActiveStreamSession(
+            streamId: resolvedStreamId,
+            captureGeneration: generation,
+            chatId: chatId.isEmpty ? "default" : chatId,
+            target: target,
+            tabId: rawTabId,
+            maxWidth: maxWidth,
+            quality: quality,
+            defaultInputMode: inputMode,
+            seq: preservedSeq
+        )
+
+        acquireStreamDisplayAssertion()
+        onStreamingActiveChanged(true)
+        onRemoteActivity()
+        triggerBurst()
+
+        log("remote viewport stream started (streamId=\(resolvedStreamId), gen=\(generation), seq=\(preservedSeq), chatId=\(chatId), target=\(target.rawValue), tabId=\(rawTabId), maxWidth=\(maxWidth))")
+        scheduleNextCapture(delay: 0.02)
+    }
+
+    private func handleStopCommand(_ dict: [String: Any]) {
+        let reqStreamId = ((dict["streamId"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !reqStreamId.isEmpty, let cur = activeStream, cur.streamId != reqStreamId {
+            return
+        }
+        let stoppedId = activeStream?.streamId ?? reqStreamId
+        stopActiveStreamInternal(notifyHostBanner: true)
+        if !stoppedId.isEmpty {
+            log("remote viewport stream stopped (streamId=\(stoppedId))")
+        }
+    }
+
+    private func handlePauseCommand(_ dict: [String: Any]) {
+        guard var stream = activeStream else { return }
+        let reqStreamId = ((dict["streamId"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !reqStreamId.isEmpty && stream.streamId != reqStreamId {
+            return
+        }
+        stream.isPaused = true
+        stream.lastStatusState = "paused"
+        activeStream = stream
+        captureWorkItem?.cancel()
+        captureWorkItem = nil
+        releaseStreamDisplayAssertion()
+        sendStatus(streamId: stream.streamId, state: "paused", message: "远程视口推流已暂停")
+    }
+
+    private func handleResumeCommand(_ dict: [String: Any]) {
+        guard var stream = activeStream else { return }
+        let reqStreamId = ((dict["streamId"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !reqStreamId.isEmpty && stream.streamId != reqStreamId {
+            return
+        }
+        if let mw = parseInt(dict["maxWidth"]) {
+            stream.maxWidth = RemoteViewportFrameCodec.clampMaxWidth(mw)
+        }
+        if let q = parseDouble(dict["quality"]) {
+            stream.quality = RemoteViewportFrameCodec.clampQuality(q)
+        }
+        stream.isPaused = false
+        stream.forceNextFrame = true
+        stream.didAttemptDeminiaturize = false
+        activeStream = stream
+        acquireStreamDisplayAssertion()
+        onRemoteActivity()
+        triggerBurst()
+        scheduleNextCapture(delay: 0.02)
+    }
+
+    private func handleAckCommand(_ dict: [String: Any]) {
+        guard let stream = activeStream else { return }
+        let reqStreamId = ((dict["streamId"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !reqStreamId.isEmpty && stream.streamId != reqStreamId {
+            return
+        }
+        guard let ackSeq = parseUInt64(dict["seq"]) else { return }
+        let beforeCount = inFlightFrames.count
+        inFlightFrames.removeAll { $0.seq <= ackSeq }
+        if beforeCount >= RemoteViewportFrameCodec.maxInFlightFrames
+            && inFlightFrames.count < RemoteViewportFrameCodec.maxInFlightFrames
+            && !stream.isPaused
+            && !isCapturingFrame {
+            scheduleNextCapture(delay: 0.02)
+        }
+    }
+
+    private func handleSoftLockCommand(_ dict: [String: Any]) {
+        let action = ((dict["action"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let style = SoftLockTriggerPolicy.normalizeStyle(dict["style"] as? String)
+        let autoLockMinutes = parseInt(dict["autoLockMinutes"])
+        onRemoteActivity()
+        if action == "status" {
+            notifyDisplayStateChanged(force: true)
+            return
+        }
+        onSoftLockCommand(action, style, autoLockMinutes)
+    }
+
+    private func stopActiveStreamInternal(notifyHostBanner: Bool) {
+        captureWorkItem?.cancel()
+        captureWorkItem = nil
+        activeStream = nil
+        isCapturingFrame = false
+        inFlightFrames.removeAll()
+        burstUntilUptime = 0
+        lastRemoteWinPt = nil
+        resetAllRemoteControlStates()
+        passThroughEpoch &+= 1
+        resetSoftLockCurtainsPassThrough()
+        releaseStreamDisplayAssertion()
+        if notifyHostBanner {
+            onStreamingActiveChanged(false)
+        }
+    }
+
+    // MARK: - Power Assertions & Display Wake
+
+    private func acquireStreamDisplayAssertion() {
+        if streamDisplaySleepToken == nil {
+            streamDisplaySleepToken = ProcessInfo.processInfo.beginActivity(
+                options: [.idleDisplaySleepDisabled, .userInitiated, .latencyCritical],
+                reason: "AgentWorkbench Remote Viewport Stream"
+            )
+        }
+    }
+
+    private func releaseStreamDisplayAssertion() {
+        if let token = streamDisplaySleepToken {
+            ProcessInfo.processInfo.endActivity(token)
+            streamDisplaySleepToken = nil
+        }
+        if ioUserActivityAssertionID != 0 {
+            IOPMAssertionRelease(ioUserActivityAssertionID)
+            ioUserActivityAssertionID = 0
+        }
+    }
+
+    private func wakeDisplayTemporarilyIfAsleep() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastDisplayWakeUptime >= 3.0 else { return }
+        lastDisplayWakeUptime = now
+
+        var assertionID = ioUserActivityAssertionID
+        let result = IOPMAssertionDeclareUserActivity(
+            "AgentWorkbench Remote Viewport Stream" as CFString,
+            kIOPMUserActiveLocal,
+            &assertionID
+        )
+        if result == kIOReturnSuccess {
+            ioUserActivityAssertionID = assertionID
+            log("remote viewport woke sleeping display via IOPMAssertionDeclareUserActivity")
+        }
+    }
+
+    // MARK: - On-Demand Adaptive JPEG Capture Engine
+
+    private func triggerBurst() {
+        burstUntilUptime = ProcessInfo.processInfo.systemUptime + RemoteViewportFrameCodec.burstDurationSeconds
+        if let stream = activeStream, !stream.isPaused, !isCapturingFrame {
+            scheduleNextCapture(delay: 0.04)
+        }
+    }
+
+    private func currentCaptureInterval(webView: WKWebView?) -> TimeInterval {
+        let now = ProcessInfo.processInfo.systemUptime
+        if (webView?.isLoading == true) || now < burstUntilUptime {
+            return RemoteViewportFrameCodec.burstFpsInterval
+        }
+        return RemoteViewportFrameCodec.idleFpsInterval
+    }
+
+    private func pruneExpiredInFlightFrames(now: TimeInterval) {
+        let cutoff = now - RemoteViewportFrameCodec.ackWatchdogSeconds
+        inFlightFrames.removeAll { $0.sentAt < cutoff }
+    }
+
+    private func scheduleNextCapture(delay: TimeInterval) {
+        captureWorkItem?.cancel()
+        captureWorkItem = nil
+        guard isConnected, let stream = activeStream, !stream.isPaused else { return }
+
+        let safeDelay = max(0.01, delay)
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.captureWorkItem = nil
+            self.captureTick()
+        }
+        captureWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + safeDelay, execute: item)
+    }
+
+    private func emitStreamStatusIfChanged(_ state: String, message: String) {
+        guard var stream = activeStream else { return }
+        if stream.lastStatusState == state {
+            return
+        }
+        stream.lastStatusState = state
+        activeStream = stream
+        sendStatus(streamId: stream.streamId, state: state, message: message)
+    }
+
+    private func captureTick() {
+        guard isConnected, var stream = activeStream, !stream.isPaused else { return }
+        guard !isCapturingFrame else { return }
+
+        let displayState = readDisplayState()
+
+        // 1. Pre-check: system lock screen -> do NOT spin takeSnapshot
+        if displayState.screenLocked {
+            emitStreamStatusIfChanged(
+                "screen_locked",
+                message: "Mac 当前处于系统锁屏态，无法实时截屏或点击跨源验证；请先解锁 Mac 或改用远程托管遮罩。"
+            )
+            scheduleNextCapture(delay: 1.5)
+            return
+        }
+
+        // 2. Pre-check: display asleep while unlocked -> wake display temporarily & keep display awake during stream
+        if displayState.displayAsleep {
+            acquireStreamDisplayAssertion()
+            wakeDisplayTemporarilyIfAsleep()
+            scheduleNextCapture(delay: 0.5)
+            return
+        }
+
+        // 3. Pre-check: main window minimized -> report & attempt deminiaturize once when unlocked
+        if displayState.windowMinimized {
+            emitStreamStatusIfChanged(
+                "window_minimized",
+                message: "Mac 主窗口已最小化，正在尝试恢复窗口画面合成。"
+            )
+            if !stream.didAttemptDeminiaturize {
+                stream.didAttemptDeminiaturize = true
+                activeStream = stream
+                _ = deminiaturizeMainWindowIfNeeded()
+                scheduleNextCapture(delay: 0.4)
+                return
+            }
+            scheduleNextCapture(delay: 1.5)
+            return
+        }
+
+        // 4. Resolve target WKWebView slot without creating blank slots
+        guard let slot = resolveSlot(stream.chatId, stream.target, stream.tabId) else {
+            emitStreamStatusIfChanged(
+                "slot_missing",
+                message: "当前标签尚未在 Mac 原生浏览器中打开"
+            )
+            scheduleNextCapture(delay: 1.0)
+            return
+        }
+
+        // 5. Credit/ACK backpressure check with 2.5s watchdog
+        let now = ProcessInfo.processInfo.systemUptime
+        pruneExpiredInFlightFrames(now: now)
+        if inFlightFrames.count >= RemoteViewportFrameCodec.maxInFlightFrames {
+            let earliestSent = inFlightFrames.first?.sentAt ?? now
+            let waitRemaining = max(0.15, (earliestSent + RemoteViewportFrameCodec.ackWatchdogSeconds) - now)
+            scheduleNextCapture(delay: min(waitRemaining, 0.5))
+            return
+        }
+
+        let wv = slot.webView
+        _ = prepareSlotForRemoteControl(slot, false)
+        guard wv.bounds.width >= 2, wv.bounds.height >= 2 else {
+            scheduleNextCapture(delay: 0.5)
+            return
+        }
+
+        let snapshotCfg = WKSnapshotConfiguration()
+        snapshotCfg.snapshotWidth = NSNumber(value: stream.maxWidth)
+        snapshotCfg.afterScreenUpdates = false
+
+        let capturedStreamId = stream.streamId
+        let capturedGeneration = stream.captureGeneration
+        let quality = stream.quality
+        let targetRaw = slot.source.rawValue
+        let resolvedTabId = slot.tabId
+        let viewportW = Double(wv.bounds.width)
+        let viewportH = Double(wv.bounds.height)
+        let currentUrl = wv.url?.absoluteString ?? slot.lastLoadedURL
+        let currentTitle = wv.title ?? ""
+        let isLoading = wv.isLoading
+        let canGoBack = wv.canGoBack
+        let canGoForward = wv.canGoForward
+        let metaSignature = "\(resolvedTabId)|\(currentUrl)|\(currentTitle)|\(isLoading)|\(canGoBack)|\(canGoForward)|\(Int(viewportW))x\(Int(viewportH))"
+
+        isCapturingFrame = true
+        var callbackDone = false
+        var timeoutItem: DispatchWorkItem?
+
+        let isSameGeneration: () -> Bool = { [weak self] in
+            guard let self = self, let current = self.activeStream else { return false }
+            return current.streamId == capturedStreamId && current.captureGeneration == capturedGeneration
+        }
+
+        let guardWork = DispatchWorkItem { [weak self] in
+            guard let self = self, !callbackDone else { return }
+            callbackDone = true
+            timeoutItem?.cancel()
+            timeoutItem = nil
+            guard isSameGeneration() else { return }
+            self.isCapturingFrame = false
+            self.scheduleNextCapture(delay: self.currentCaptureInterval(webView: wv))
+        }
+        timeoutItem = guardWork
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: guardWork)
+
+        wv.takeSnapshot(with: snapshotCfg) { [weak self, weak wv] image, _ in
+            DispatchQueue.main.async {
+                guard let self = self, !callbackDone else { return }
+                callbackDone = true
+                timeoutItem?.cancel()
+                timeoutItem = nil
+
+                guard self.isConnected,
+                      let currentStream = self.activeStream,
+                      currentStream.streamId == capturedStreamId,
+                      currentStream.captureGeneration == capturedGeneration,
+                      !currentStream.isPaused else {
+                    if isSameGeneration() {
+                        self.isCapturingFrame = false
+                    }
+                    return
+                }
+
+                guard let image = image else {
+                    self.isCapturingFrame = false
+                    self.scheduleNextCapture(delay: self.currentCaptureInterval(webView: wv))
+                    return
+                }
+
+                var proposedRect = CGRect(origin: .zero, size: image.size)
+                guard let cgImage = image.cgImage(forProposedRect: &proposedRect, context: nil, hints: nil) else {
+                    self.isCapturingFrame = false
+                    self.scheduleNextCapture(delay: self.currentCaptureInterval(webView: wv))
+                    return
+                }
+
+                let forceFrame = currentStream.forceNextFrame || (currentStream.lastMetaSignature != metaSignature)
+                let prevHash = currentStream.lastFrameHash
+
+                self.encodeQueue.async { [weak self, weak wv] in
+                    guard let self = self else { return }
+                    guard let encoded = RemoteViewportFrameCodec.encodeJPEG(from: cgImage, quality: quality) else {
+                        DispatchQueue.main.async {
+                            guard isSameGeneration() else { return }
+                            self.isCapturingFrame = false
+                            self.scheduleNextCapture(delay: self.currentCaptureInterval(webView: wv))
+                        }
+                        return
+                    }
+
+                    let frameHash = RemoteViewportFrameCodec.fnv1a64(encoded.data)
+                    if !forceFrame, let prev = prevHash, prev == frameHash {
+                        DispatchQueue.main.async {
+                            guard isSameGeneration() else { return }
+                            self.isCapturingFrame = false
+                            self.scheduleNextCapture(delay: self.currentCaptureInterval(webView: wv))
+                        }
+                        return
+                    }
+
+                    DispatchQueue.main.async {
+                        guard isSameGeneration() else { return }
+                        self.isCapturingFrame = false
+                        guard self.isConnected,
+                              var liveStream = self.activeStream,
+                              liveStream.streamId == capturedStreamId,
+                              liveStream.captureGeneration == capturedGeneration,
+                              !liveStream.isPaused,
+                              let task = self.webSocketTask else {
+                            return
+                        }
+
+                        if liveStream.lastStatusState != "streaming" {
+                            liveStream.lastStatusState = "streaming"
+                            self.sendStatus(
+                                streamId: capturedStreamId,
+                                state: "streaming",
+                                message: "远程视口实时流已就绪",
+                                extra: [
+                                    "inputMode": liveStream.defaultInputMode,
+                                    "accessibilityGranted": AXIsProcessTrusted(),
+                                ]
+                            )
+                        }
+
+                        liveStream.seq &+= 1
+                        let seq = liveStream.seq
+                        liveStream.lastFrameHash = frameHash
+                        liveStream.lastMetaSignature = metaSignature
+                        liveStream.forceNextFrame = false
+                        self.activeStream = liveStream
+
+                        let tsMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+                        let meta: [String: Any] = [
+                            "streamId": capturedStreamId,
+                            "seq": seq,
+                            "width": encoded.width,
+                            "height": encoded.height,
+                            "viewportWidth": viewportW,
+                            "viewportHeight": viewportH,
+                            "target": targetRaw,
+                            "tabId": resolvedTabId,
+                            "url": currentUrl,
+                            "title": currentTitle,
+                            "loading": isLoading,
+                            "canGoBack": canGoBack,
+                            "canGoForward": canGoForward,
+                            "ts": tsMs,
+                        ]
+
+                        if let metaJSON = try? JSONSerialization.data(withJSONObject: meta, options: []) {
+                            let packet = RemoteViewportFrameCodec.encodeBinaryFrame(
+                                metaJSON: metaJSON,
+                                jpegData: encoded.data
+                            )
+                            self.inFlightFrames.append(
+                                InFlightFrame(seq: seq, sentAt: ProcessInfo.processInfo.systemUptime)
+                            )
+                            task.send(.data(packet)) { [weak self] error in
+                                if let error = error {
+                                    DispatchQueue.main.async {
+                                        guard let self = self else { return }
+                                        self.inFlightFrames.removeAll { $0.seq == seq }
+                                        self.log("remote viewport WS send frame seq=\(seq) error: \(error.localizedDescription)")
+                                    }
+                                }
+                            }
+                        }
+
+                        self.scheduleNextCapture(delay: self.currentCaptureInterval(webView: wv))
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Focus Gate Helpers & Coordinate Conversion
+
+    @discardableResult
+    private func beginRemoteControl(on webView: WKWebView) -> () -> Void {
+        guard let bgWV = webView as? BackgroundAutomationWebView else {
+            return {}
+        }
+        let oid = ObjectIdentifier(bgWV)
+        let capturedEpoch = remoteControlEpoch
+        if let box = remoteControlBoxes[oid], box.webView != nil {
+            box.count += 1
+        } else {
+            remoteControlBoxes[oid] = WeakBackgroundWebViewBox(bgWV, count: 1)
+        }
+        bgWV.isRemoteControlling = true
+
+        var released = false
+        return { [weak self, weak bgWV] in
+            guard !released else { return }
+            released = true
+            let performRelease = {
+                guard let bgWV = bgWV else {
+                    if let self = self, self.remoteControlEpoch == capturedEpoch {
+                        self.remoteControlBoxes.removeValue(forKey: oid)
+                    }
+                    return
+                }
+                if let self = self {
+                    guard self.remoteControlEpoch == capturedEpoch else { return }
+                    self.endRemoteControl(on: bgWV)
+                } else {
+                    bgWV.isRemoteControlling = false
+                }
+            }
+            if Thread.isMainThread {
+                performRelease()
+            } else {
+                DispatchQueue.main.async(execute: performRelease)
+            }
+        }
+    }
+
+    private func endRemoteControl(on webView: WKWebView) {
+        guard let bgWV = webView as? BackgroundAutomationWebView else { return }
+        let oid = ObjectIdentifier(bgWV)
+        guard let box = remoteControlBoxes[oid] else {
+            bgWV.isRemoteControlling = false
+            return
+        }
+        box.count = max(0, box.count - 1)
+        if box.count == 0 {
+            remoteControlBoxes.removeValue(forKey: oid)
+            bgWV.isRemoteControlling = false
+        }
+    }
+
+    private func resetAllRemoteControlStates() {
+        remoteControlEpoch &+= 1
+        for box in remoteControlBoxes.values {
+            box.webView?.isRemoteControlling = false
+        }
+        remoteControlBoxes.removeAll()
+    }
+
+    private func acquireCurtainPassThrough() -> () -> Void {
+        let capturedEpoch = passThroughEpoch
+        setSoftLockCurtainsPassThrough(true)
+        var released = false
+        let releaseHandler = setSoftLockCurtainsPassThrough
+        return { [weak self] in
+            guard !released else { return }
+            released = true
+            let perform = {
+                if let self = self, self.passThroughEpoch == capturedEpoch {
+                    releaseHandler(false)
+                }
+            }
+            if Thread.isMainThread {
+                perform()
+            } else {
+                DispatchQueue.main.async(execute: perform)
+            }
+        }
+    }
+
+    private func nextEventNum() -> Int {
+        syntheticEventNumber += 1
+        return syntheticEventNumber
+    }
+
+    private func resolvedInputMode(from dict: [String: Any], stream: ActiveStreamSession) -> String {
+        let requested = ((dict["inputMode"] as? String) ?? stream.defaultInputMode)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard requested == "cgevent" else { return "appkit" }
+        if AXIsProcessTrusted() {
+            return "cgevent"
+        }
+        sendStatus(
+            streamId: stream.streamId,
+            state: "accessibility_required",
+            message: "未授予 macOS 辅助功能权限，已自动回退 AppKit 输入模式",
+            extra: [
+                "inputMode": "appkit",
+                "accessibilityGranted": false,
+            ]
+        )
+        return "appkit"
+    }
+
+    private func resolveActiveInputTarget(
+        dict: [String: Any],
+        makeVisibleForCGEvent: Bool
+    ) -> (stream: ActiveStreamSession, slot: BrowserChatSlot, webView: WKWebView, window: NSWindow)? {
+        guard let stream = activeStream else { return nil }
+        let reqStreamId = ((dict["streamId"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !reqStreamId.isEmpty && stream.streamId != reqStreamId {
+            return nil
+        }
+
+        let displayState = readDisplayState()
+        if displayState.screenLocked {
+            emitStreamStatusIfChanged(
+                "screen_locked",
+                message: "Mac 当前处于系统锁屏态，无法执行远程交互，请先解锁 Mac。"
+            )
+            return nil
+        }
+        if displayState.displayAsleep {
+            wakeDisplayTemporarilyIfAsleep()
+        }
+
+        guard let slot = resolveSlot(stream.chatId, stream.target, stream.tabId) else {
+            emitStreamStatusIfChanged(
+                "slot_missing",
+                message: "当前标签尚未在 Mac 原生浏览器中打开"
+            )
+            return nil
+        }
+        guard let win = prepareSlotForRemoteControl(slot, makeVisibleForCGEvent) else {
+            return nil
+        }
+        onRemoteActivity()
+        triggerBurst()
+        return (stream, slot, slot.webView, win)
+    }
+
+    private func windowPoint(forNormalizedNX nx: Double, ny: Double, in webView: WKWebView) -> (local: NSPoint, win: NSPoint) {
+        let clampedNX = min(max(nx, 0.0), 1.0)
+        let clampedNY = min(max(ny, 0.0), 1.0)
+        let localPt = NSPoint(x: clampedNX * webView.bounds.width, y: clampedNY * webView.bounds.height)
+        let winPt = webView.convert(localPt, to: nil)
+        return (localPt, winPt)
+    }
+
+    private func cgScreenPoint(from winPt: NSPoint, in window: NSWindow) -> CGPoint {
+        let screenPt = window.convertPoint(toScreen: winPt)
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? (window.screen?.frame.height ?? 0)
+        return CGPoint(x: screenPt.x, y: primaryHeight - screenPt.y)
+    }
+
+    // MARK: - Input Injection: Tap
+
+    private func handleTapCommand(_ dict: [String: Any]) {
+        guard let stream = activeStream else { return }
+        let mode = resolvedInputMode(from: dict, stream: stream)
+        guard let ctx = resolveActiveInputTarget(dict: dict, makeVisibleForCGEvent: mode == "cgevent") else { return }
+
+        let nx = parseDouble(dict["nx"]) ?? parseDouble(dict["x"]) ?? 0.5
+        let ny = parseDouble(dict["ny"]) ?? parseDouble(dict["y"]) ?? 0.5
+        let buttonRaw = ((dict["button"] as? String) ?? "left").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isRight = (buttonRaw == "right")
+        let clickCount: Int = {
+            if let cc = parseInt(dict["clicks"]) ?? parseInt(dict["clickCount"]), cc >= 2 { return 2 }
+            if parseBool(dict["doubleClick"]) { return 2 }
+            return 1
+        }()
+
+        let pts = windowPoint(forNormalizedNX: nx, ny: ny, in: ctx.webView)
+        if mode == "cgevent" {
+            injectCGEventTap(
+                winPt: pts.win,
+                window: ctx.window,
+                isRight: isRight,
+                clickCount: clickCount
+            )
+            return
+        }
+
+        injectAppKitTap(
+            winPt: pts.win,
+            webView: ctx.webView,
+            window: ctx.window,
+            isRight: isRight,
+            clickCount: clickCount
+        )
+    }
+
+    private func injectAppKitTap(
+        winPt: NSPoint,
+        webView wv: WKWebView,
+        window win: NSWindow,
+        isRight: Bool,
+        clickCount: Int
+    ) {
+        let releaseRemoteControl = beginRemoteControl(on: wv)
+
+        let startPt = lastRemoteWinPt ?? NSPoint(x: max(0, winPt.x - 24), y: max(0, winPt.y - 18))
+        let nowTs = ProcessInfo.processInfo.systemUptime
+        let steps: [CGFloat] = [0.33, 0.66, 1.0]
+        for (idx, t) in steps.enumerated() {
+            let stepPt = NSPoint(
+                x: startPt.x + (winPt.x - startPt.x) * t,
+                y: startPt.y + (winPt.y - startPt.y) * t
+            )
+            if let moveEv = NSEvent.mouseEvent(
+                with: .mouseMoved,
+                location: stepPt,
+                modifierFlags: [],
+                timestamp: nowTs + Double(idx) * 0.008,
+                windowNumber: win.windowNumber,
+                context: nil,
+                eventNumber: nextEventNum(),
+                clickCount: 0,
+                pressure: 0
+            ) {
+                wv.mouseMoved(with: moveEv)
+            }
+        }
+        lastRemoteWinPt = winPt
+        _ = win.makeFirstResponder(wv)
+
+        let downType: NSEvent.EventType = isRight ? .rightMouseDown : .leftMouseDown
+        let upType: NSEvent.EventType = isRight ? .rightMouseUp : .leftMouseUp
+
+        func sendSingleClick(count: Int, dwellSeconds: TimeInterval, completion: @escaping () -> Void) {
+            let downTs = ProcessInfo.processInfo.systemUptime
+            if let downEv = NSEvent.mouseEvent(
+                with: downType,
+                location: winPt,
+                modifierFlags: [],
+                timestamp: downTs,
+                windowNumber: win.windowNumber,
+                context: nil,
+                eventNumber: nextEventNum(),
+                clickCount: count,
+                pressure: 1.0
+            ) {
+                if isRight {
+                    wv.rightMouseDown(with: downEv)
+                } else {
+                    wv.mouseDown(with: downEv)
+                }
+            }
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + dwellSeconds) { [weak self, weak wv, weak win] in
+                if let self = self, let wv = wv, let win = win {
+                    let upTs = ProcessInfo.processInfo.systemUptime
+                    if let upEv = NSEvent.mouseEvent(
+                        with: upType,
+                        location: winPt,
+                        modifierFlags: [],
+                        timestamp: upTs,
+                        windowNumber: win.windowNumber,
+                        context: nil,
+                        eventNumber: self.nextEventNum(),
+                        clickCount: count,
+                        pressure: 0.0
+                    ) {
+                        if isRight {
+                            wv.rightMouseUp(with: upEv)
+                        } else {
+                            wv.mouseUp(with: upEv)
+                        }
+                    }
+                }
+                completion()
+            }
+        }
+
+        if clickCount >= 2 {
+            sendSingleClick(count: 1, dwellSeconds: 0.055) { [weak self] in
+                guard self != nil else {
+                    releaseRemoteControl()
+                    return
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) { [weak self] in
+                    guard self != nil else {
+                        releaseRemoteControl()
+                        return
+                    }
+                    sendSingleClick(count: 2, dwellSeconds: 0.075) {
+                        releaseRemoteControl()
+                    }
+                }
+            }
+        } else {
+            sendSingleClick(count: 1, dwellSeconds: 0.075) {
+                releaseRemoteControl()
+            }
+        }
+    }
+
+    private func postTaggedCGEvent(_ event: CGEvent?) {
+        guard let ev = event else { return }
+        ev.setIntegerValueField(.eventSourceUserData, value: REMOTE_CGEVENT_USER_DATA_MAGIC)
+        ev.post(tap: .cghidEventTap)
+    }
+
+    private func injectCGEventTap(
+        winPt: NSPoint,
+        window win: NSWindow,
+        isRight: Bool,
+        clickCount: Int
+    ) {
+        let targetCG = cgScreenPoint(from: winPt, in: win)
+        let startWinPt = lastRemoteWinPt ?? NSPoint(x: max(0, winPt.x - 24), y: max(0, winPt.y - 18))
+        let startCG = cgScreenPoint(from: startWinPt, in: win)
+        lastRemoteWinPt = winPt
+
+        let releaseCurtains = acquireCurtainPassThrough()
+        let src = CGEventSource(stateID: .hidSystemState)
+        for t in [0.33, 0.66, 1.0] {
+            let pt = CGPoint(
+                x: startCG.x + (targetCG.x - startCG.x) * t,
+                y: startCG.y + (targetCG.y - startCG.y) * t
+            )
+            postTaggedCGEvent(CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left))
+        }
+
+        let downType: CGEventType = isRight ? .rightMouseDown : .leftMouseDown
+        let upType: CGEventType = isRight ? .rightMouseUp : .leftMouseUp
+        let mouseBtn: CGMouseButton = isRight ? .right : .left
+
+        func performCGClick(count: Int64, dwell: TimeInterval, done: @escaping () -> Void) {
+            let down = CGEvent(mouseEventSource: src, mouseType: downType, mouseCursorPosition: targetCG, mouseButton: mouseBtn)
+            down?.setIntegerValueField(.mouseEventClickState, value: count)
+            postTaggedCGEvent(down)
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + dwell) { [weak self] in
+                if let self = self {
+                    let up = CGEvent(mouseEventSource: src, mouseType: upType, mouseCursorPosition: targetCG, mouseButton: mouseBtn)
+                    up?.setIntegerValueField(.mouseEventClickState, value: count)
+                    self.postTaggedCGEvent(up)
+                }
+                done()
+            }
+        }
+
+        if clickCount >= 2 {
+            performCGClick(count: 1, dwell: 0.055) { [weak self] in
+                guard self != nil else {
+                    releaseCurtains()
+                    return
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) { [weak self] in
+                    guard self != nil else {
+                        releaseCurtains()
+                        return
+                    }
+                    performCGClick(count: 2, dwell: 0.075) {
+                        releaseCurtains()
+                    }
+                }
+            }
+        } else {
+            performCGClick(count: 1, dwell: 0.075) {
+                releaseCurtains()
+            }
+        }
+    }
+
+    // MARK: - Input Injection: Scroll
+
+    private func handleScrollCommand(_ dict: [String: Any]) {
+        guard let stream = activeStream else { return }
+        let mode = resolvedInputMode(from: dict, stream: stream)
+        guard let ctx = resolveActiveInputTarget(dict: dict, makeVisibleForCGEvent: mode == "cgevent") else { return }
+
+        let nx = min(max(parseDouble(dict["nx"]) ?? parseDouble(dict["x"]) ?? 0.5, 0.0), 1.0)
+        let ny = min(max(parseDouble(dict["ny"]) ?? parseDouble(dict["y"]) ?? 0.5, 0.0), 1.0)
+        let deltaX = parseDouble(dict["deltaX"]) ?? 0.0
+        let deltaY = parseDouble(dict["deltaY"]) ?? 0.0
+        guard deltaX != 0 || deltaY != 0 else { return }
+
+        let pts = windowPoint(forNormalizedNX: nx, ny: ny, in: ctx.webView)
+        let cgPt = cgScreenPoint(from: pts.win, in: ctx.window)
+        let wheel1 = Int32(max(-4000, min(4000, Int((-deltaY).rounded()))))
+        let wheel2 = Int32(max(-4000, min(4000, Int((-deltaX).rounded()))))
+
+        if mode == "cgevent" {
+            let releaseCurtains = acquireCurtainPassThrough()
+            let src = CGEventSource(stateID: .hidSystemState)
+            postTaggedCGEvent(CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: cgPt, mouseButton: .left))
+            if let scrollCG = CGEvent(
+                scrollWheelEvent2Source: src,
+                units: .pixel,
+                wheelCount: 2,
+                wheel1: wheel1,
+                wheel2: wheel2,
+                wheel3: 0
+            ) {
+                scrollCG.location = cgPt
+                postTaggedCGEvent(scrollCG)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
+                releaseCurtains()
+            }
+            return
+        }
+
+        let wv = ctx.webView
+        let win = ctx.window
+        let releaseRemoteControl = beginRemoteControl(on: wv)
+
+        // Probe same-origin scroll container before AppKit scrollWheel so we only fall back if unconsumed
+        let probeBeforeJS = """
+        (function(nx, ny) {
+          try {
+            var x = Math.max(0, Math.min(window.innerWidth - 1, Math.round(nx * window.innerWidth)));
+            var y = Math.max(0, Math.min(window.innerHeight - 1, Math.round(ny * window.innerHeight)));
+            var el = document.elementFromPoint(x, y);
+            if (el && el.tagName === 'IFRAME') return { skip: true };
+            var sc = null;
+            var cur = el;
+            while (cur && cur !== document.documentElement && cur !== document.body) {
+              var st = window.getComputedStyle(cur);
+              if (st && (/(auto|scroll|overlay)/.test(st.overflowY) || /(auto|scroll|overlay)/.test(st.overflowX))) {
+                if (cur.scrollHeight > cur.clientHeight + 1 || cur.scrollWidth > cur.clientWidth + 1) {
+                  sc = cur;
+                  break;
+                }
+              }
+              cur = cur.parentElement;
+            }
+            var root = document.scrollingElement || document.documentElement || document.body;
+            return {
+              skip: false,
+              winX: window.scrollX || (root ? root.scrollLeft : 0) || 0,
+              winY: window.scrollY || (root ? root.scrollTop : 0) || 0,
+              elX: sc ? sc.scrollLeft : 0,
+              elY: sc ? sc.scrollTop : 0
+            };
+          } catch (_) { return { skip: true }; }
+        })(\(nx), \(ny));
+        """
+
+        wv.evaluateJavaScript(probeBeforeJS) { [weak self, weak wv, weak win] beforeVal, _ in
+            guard let self = self, let wv = wv, let win = win else {
+                releaseRemoteControl()
+                return
+            }
+            let before = beforeVal as? [String: Any]
+            let skipFallback = (before?["skip"] as? Bool) ?? true
+
+            // Position WebKit pointer hover target directly over the normalized point (critical for cross-origin iframes)
+            if let moveEv = NSEvent.mouseEvent(
+                with: .mouseMoved,
+                location: pts.win,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: win.windowNumber,
+                context: nil,
+                eventNumber: self.nextEventNum(),
+                clickCount: 0,
+                pressure: 0
+            ) {
+                wv.mouseMoved(with: moveEv)
+                self.lastRemoteWinPt = pts.win
+            }
+
+            // Recompute screen coordinates via convertPoint(toScreen:) right before building CGEvent scrollWheel
+            let screenPt = win.convertPoint(toScreen: pts.win)
+            let primaryHeight = NSScreen.screens.first?.frame.height ?? (win.screen?.frame.height ?? 0)
+            let liveCgPt = CGPoint(x: screenPt.x, y: primaryHeight - screenPt.y)
+
+            var deliveredAppKit = false
+            if let cgEvent = CGEvent(
+                scrollWheelEvent2Source: nil,
+                units: .pixel,
+                wheelCount: 2,
+                wheel1: wheel1,
+                wheel2: wheel2,
+                wheel3: 0
+            ) {
+                cgEvent.location = liveCgPt
+                if let nsEvent = NSEvent(cgEvent: cgEvent) {
+                    wv.scrollWheel(with: nsEvent)
+                    deliveredAppKit = true
+                }
+            }
+
+            let finalizeAndMaybeFallback = { [weak wv] in
+                guard let wv = wv else {
+                    releaseRemoteControl()
+                    return
+                }
+                if !skipFallback, let before = before {
+                    let prevWinX = (before["winX"] as? NSNumber)?.doubleValue ?? 0
+                    let prevWinY = (before["winY"] as? NSNumber)?.doubleValue ?? 0
+                    let prevElX = (before["elX"] as? NSNumber)?.doubleValue ?? 0
+                    let prevElY = (before["elY"] as? NSNumber)?.doubleValue ?? 0
+                    let fallbackJS = """
+                    (function(nx, ny, dx, dy, prevWinX, prevWinY, prevElX, prevElY, hadAppKit) {
+                      try {
+                        var x = Math.max(0, Math.min(window.innerWidth - 1, Math.round(nx * window.innerWidth)));
+                        var y = Math.max(0, Math.min(window.innerHeight - 1, Math.round(ny * window.innerHeight)));
+                        var el = document.elementFromPoint(x, y);
+                        if (el && el.tagName === 'IFRAME') return;
+                        var sc = null;
+                        var cur = el;
+                        while (cur && cur !== document.documentElement && cur !== document.body) {
+                          var st = window.getComputedStyle(cur);
+                          if (st && (/(auto|scroll|overlay)/.test(st.overflowY) || /(auto|scroll|overlay)/.test(st.overflowX))) {
+                            if (cur.scrollHeight > cur.clientHeight + 1 || cur.scrollWidth > cur.clientWidth + 1) {
+                              sc = cur;
+                              break;
+                            }
+                          }
+                          cur = cur.parentElement;
+                        }
+                        var root = document.scrollingElement || document.documentElement || document.body;
+                        var curWinX = window.scrollX || (root ? root.scrollLeft : 0) || 0;
+                        var curWinY = window.scrollY || (root ? root.scrollTop : 0) || 0;
+                        var curElX = sc ? sc.scrollLeft : 0;
+                        var curElY = sc ? sc.scrollTop : 0;
+                        if (hadAppKit && (Math.abs(curWinX - prevWinX) > 0.5 || Math.abs(curWinY - prevWinY) > 0.5 || Math.abs(curElX - prevElX) > 0.5 || Math.abs(curElY - prevElY) > 0.5)) {
+                          return;
+                        }
+                        if (sc) {
+                          sc.scrollBy({ left: dx, top: dy, behavior: 'auto' });
+                        } else {
+                          window.scrollBy({ left: dx, top: dy, behavior: 'auto' });
+                        }
+                      } catch (_) {}
+                    })(\(nx), \(ny), \(deltaX), \(deltaY), \(prevWinX), \(prevWinY), \(prevElX), \(prevElY), \(deliveredAppKit ? "true" : "false"));
+                    """
+                    wv.evaluateJavaScript(fallbackJS) { _, _ in
+                        releaseRemoteControl()
+                    }
+                    return
+                }
+                releaseRemoteControl()
+            }
+
+            if deliveredAppKit {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.04, execute: finalizeAndMaybeFallback)
+            } else {
+                finalizeAndMaybeFallback()
+            }
+        }
+    }
+
+    // MARK: - Input Injection: Insert Text
+
+    private func handleInsertTextCommand(_ dict: [String: Any]) {
+        guard let stream = activeStream else { return }
+        let mode = resolvedInputMode(from: dict, stream: stream)
+        guard let ctx = resolveActiveInputTarget(dict: dict, makeVisibleForCGEvent: mode == "cgevent") else { return }
+        guard let text = dict["text"] as? String, !text.isEmpty else { return }
+        let shouldSubmit = parseBool(dict["submit"])
+
+        if mode == "cgevent" {
+            injectCGEventInsertText(text: text, submit: shouldSubmit)
+            return
+        }
+
+        let wv = ctx.webView
+        let win = ctx.window
+        let releaseRemoteControl = beginRemoteControl(on: wv)
+
+        let probeBeforeJS = """
+        (function() {
+          try {
+            var el = document.activeElement;
+            if (!el || el.tagName === 'IFRAME' || el === document.body || el === document.documentElement) {
+              return { canCheck: false };
+            }
+            var tag = (el.tagName || '').toUpperCase();
+            if (tag === 'INPUT' || tag === 'TEXTAREA') {
+              return { canCheck: true, kind: 'input', value: String(el.value || '') };
+            }
+            if (el.isContentEditable) {
+              return { canCheck: true, kind: 'editable', value: String(el.innerText || el.textContent || '') };
+            }
+            return { canCheck: false };
+          } catch (_) {
+            return { canCheck: false };
+          }
+        })();
+        """
+
+        wv.evaluateJavaScript(probeBeforeJS) { [weak self, weak wv, weak win] beforeVal, _ in
+            guard let self = self, let wv = wv, let win = win else {
+                releaseRemoteControl()
+                return
+            }
+            let before = beforeVal as? [String: Any]
+            let canCheck = (before?["canCheck"] as? Bool) ?? false
+            let beforeValue = (before?["value"] as? String) ?? ""
+
+            _ = win.makeFirstResponder(wv)
+            let notFoundRange = NSRange(location: NSNotFound, length: 0)
+            if let frView = win.firstResponder as? NSView,
+               (frView === wv || frView.isDescendant(of: wv)),
+               let textInput = frView as? NSTextInputClient {
+                textInput.insertText(text, replacementRange: notFoundRange)
+            } else if let textInput = wv as? NSTextInputClient {
+                textInput.insertText(text, replacementRange: notFoundRange)
+            } else {
+                wv.insertText(text)
+            }
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.065) { [weak self, weak wv, weak win] in
+                guard let wv = wv else {
+                    releaseRemoteControl()
+                    return
+                }
+
+                let finish = {
+                    if shouldSubmit, let self = self, let win = win {
+                        self.injectAppKitKey(keyName: "Enter", modifiers: [], webView: wv, window: win)
+                    }
+                    releaseRemoteControl()
+                }
+
+                guard canCheck, self != nil else {
+                    finish()
+                    return
+                }
+
+                let textJSON = (try? JSONSerialization.data(withJSONObject: [text], options: []))
+                    .flatMap { String(data: $0, encoding: .utf8) } ?? "[\"\"]"
+                let beforeJSON = (try? JSONSerialization.data(withJSONObject: [beforeValue], options: []))
+                    .flatMap { String(data: $0, encoding: .utf8) } ?? "[\"\"]"
+
+                let fallbackJS = """
+                (function(textArr, beforeArr) {
+                  try {
+                    var txt = textArr[0];
+                    var prev = beforeArr[0];
+                    var el = document.activeElement;
+                    if (!el || el.tagName === 'IFRAME') return;
+                    var tag = (el.tagName || '').toUpperCase();
+                    if (tag === 'INPUT' || tag === 'TEXTAREA') {
+                      if (String(el.value || '') !== prev) return;
+                      var ok = false;
+                      try { ok = document.execCommand('insertText', false, txt); } catch (_) {}
+                      if (!ok && String(el.value || '') === prev) {
+                        var start = typeof el.selectionStart === 'number' ? el.selectionStart : el.value.length;
+                        var end = typeof el.selectionEnd === 'number' ? el.selectionEnd : el.value.length;
+                        el.value = el.value.slice(0, start) + txt + el.value.slice(end);
+                        try { el.selectionStart = el.selectionEnd = start + txt.length; } catch (_) {}
+                        el.dispatchEvent(new Event('input', { bubbles: true }));
+                      }
+                    } else if (el.isContentEditable) {
+                      if (String(el.innerText || el.textContent || '') !== prev) return;
+                      try { document.execCommand('insertText', false, txt); } catch (_) {}
+                    }
+                  } catch (_) {}
+                })(\(textJSON), \(beforeJSON));
+                """
+
+                wv.evaluateJavaScript(fallbackJS) { _, _ in
+                    finish()
+                }
+            }
+        }
+    }
+
+    private func injectCGEventInsertText(text: String, submit: Bool) {
+        let releaseCurtains = acquireCurtainPassThrough()
+        let src = CGEventSource(stateID: .hidSystemState)
+        let utf16 = Array(text.utf16)
+        // Post in safe UTF-16 chunks (CGEvent keyboardSetUnicodeString caps at ~20 chars per event)
+        let chunkSize = 16
+        var offset = 0
+        while offset < utf16.count {
+            let end = min(offset + chunkSize, utf16.count)
+            var slice = Array(utf16[offset..<end])
+            if let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true) {
+                down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
+                postTaggedCGEvent(down)
+            }
+            if let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
+                up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
+                postTaggedCGEvent(up)
+            }
+            offset = end
+        }
+        if submit {
+            postTaggedCGEvent(CGEvent(keyboardEventSource: src, virtualKey: 36, keyDown: true))
+            postTaggedCGEvent(CGEvent(keyboardEventSource: src, virtualKey: 36, keyDown: false))
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
+            releaseCurtains()
+        }
+    }
+
+    // MARK: - Input Injection: Key
+
+    private func parseModifierFlags(from dict: [String: Any]) -> NSEvent.ModifierFlags {
+        var flags: NSEvent.ModifierFlags = []
+        if let arr = dict["modifiers"] as? [String] {
+            for raw in arr {
+                switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+                case "cmd", "command", "meta", "super":
+                    flags.insert(.command)
+                case "ctrl", "control":
+                    flags.insert(.control)
+                case "alt", "option":
+                    flags.insert(.option)
+                case "shift":
+                    flags.insert(.shift)
+                default:
+                    break
+                }
+            }
+        }
+        if parseBool(dict["metaKey"]) || parseBool(dict["cmdKey"]) { flags.insert(.command) }
+        if parseBool(dict["ctrlKey"]) { flags.insert(.control) }
+        if parseBool(dict["altKey"]) { flags.insert(.option) }
+        if parseBool(dict["shiftKey"]) { flags.insert(.shift) }
+        return flags
+    }
+
+    private func resolveKeyMapping(_ keyName: String) -> (keyCode: UInt16, chars: String, charsIgnoring: String, extraFlags: NSEvent.ModifierFlags)? {
+        let trimmed = keyName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        switch lower {
+        case "enter", "return":
+            return (36, "\r", "\r", [])
+        case "backspace":
+            return (51, "\u{7F}", "\u{7F}", [])
+        case "tab":
+            return (48, "\t", "\t", [])
+        case "escape", "esc":
+            return (53, "\u{1B}", "\u{1B}", [])
+        case "space", "spacebar":
+            return (49, " ", " ", [])
+        case "delete", "forwarddelete":
+            let s = String(UnicodeScalar(NSDeleteFunctionKey)!)
+            return (117, s, s, [.function])
+        case "arrowleft", "left":
+            let s = String(UnicodeScalar(NSLeftArrowFunctionKey)!)
+            return (123, s, s, [.numericPad, .function])
+        case "arrowright", "right":
+            let s = String(UnicodeScalar(NSRightArrowFunctionKey)!)
+            return (124, s, s, [.numericPad, .function])
+        case "arrowdown", "down":
+            let s = String(UnicodeScalar(NSDownArrowFunctionKey)!)
+            return (125, s, s, [.numericPad, .function])
+        case "arrowup", "up":
+            let s = String(UnicodeScalar(NSUpArrowFunctionKey)!)
+            return (126, s, s, [.numericPad, .function])
+        case "home":
+            let s = String(UnicodeScalar(NSHomeFunctionKey)!)
+            return (115, s, s, [.function])
+        case "end":
+            let s = String(UnicodeScalar(NSEndFunctionKey)!)
+            return (119, s, s, [.function])
+        case "pageup":
+            let s = String(UnicodeScalar(NSPageUpFunctionKey)!)
+            return (116, s, s, [.function])
+        case "pagedown":
+            let s = String(UnicodeScalar(NSPageDownFunctionKey)!)
+            return (121, s, s, [.function])
+        case "f1":
+            let s = String(UnicodeScalar(NSF1FunctionKey)!)
+            return (122, s, s, [.function])
+        case "f2":
+            let s = String(UnicodeScalar(NSF2FunctionKey)!)
+            return (120, s, s, [.function])
+        case "f3":
+            let s = String(UnicodeScalar(NSF3FunctionKey)!)
+            return (99, s, s, [.function])
+        case "f4":
+            let s = String(UnicodeScalar(NSF4FunctionKey)!)
+            return (118, s, s, [.function])
+        case "f5":
+            let s = String(UnicodeScalar(NSF5FunctionKey)!)
+            return (96, s, s, [.function])
+        case "f6":
+            let s = String(UnicodeScalar(NSF6FunctionKey)!)
+            return (97, s, s, [.function])
+        case "f7":
+            let s = String(UnicodeScalar(NSF7FunctionKey)!)
+            return (98, s, s, [.function])
+        case "f8":
+            let s = String(UnicodeScalar(NSF8FunctionKey)!)
+            return (100, s, s, [.function])
+        case "f9":
+            let s = String(UnicodeScalar(NSF9FunctionKey)!)
+            return (101, s, s, [.function])
+        case "f10":
+            let s = String(UnicodeScalar(NSF10FunctionKey)!)
+            return (109, s, s, [.function])
+        case "f11":
+            let s = String(UnicodeScalar(NSF11FunctionKey)!)
+            return (103, s, s, [.function])
+        case "f12":
+            let s = String(UnicodeScalar(NSF12FunctionKey)!)
+            return (111, s, s, [.function])
+        case "a":
+            return (0, "a", "a", [])
+        case "c":
+            return (8, "c", "c", [])
+        case "v":
+            return (9, "v", "v", [])
+        case "x":
+            return (7, "x", "x", [])
+        case "z":
+            return (6, "z", "z", [])
+        default:
+            if keyName == " " {
+                return (49, " ", " ", [])
+            }
+            if trimmed.count == 1 {
+                return (0, trimmed, lower, [])
+            }
+            return nil
+        }
+    }
+
+    private func handleKeyCommand(_ dict: [String: Any]) {
+        guard let stream = activeStream else { return }
+        let mode = resolvedInputMode(from: dict, stream: stream)
+        guard let ctx = resolveActiveInputTarget(dict: dict, makeVisibleForCGEvent: mode == "cgevent") else { return }
+        guard let keyName = dict["key"] as? String, !keyName.isEmpty else { return }
+
+        let modifiers = parseModifierFlags(from: dict)
+        if mode == "cgevent" {
+            injectCGEventKey(keyName: keyName, modifiers: modifiers)
+            return
+        }
+
+        let releaseRemoteControl = beginRemoteControl(on: ctx.webView)
+        defer { releaseRemoteControl() }
+        injectAppKitKey(keyName: keyName, modifiers: modifiers, webView: ctx.webView, window: ctx.window)
+    }
+
+    private func injectAppKitKey(
+        keyName: String,
+        modifiers: NSEvent.ModifierFlags,
+        webView wv: WKWebView,
+        window win: NSWindow
+    ) {
+        _ = win.makeFirstResponder(wv)
+
+        // Direct NSResponder selectors for Cmd+A/C/V/X
+        if modifiers.contains(.command) && !modifiers.contains(.control) && !modifiers.contains(.option) {
+            switch keyName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "a":
+                NSApp.sendAction(#selector(NSText.selectAll(_:)), to: wv, from: nil)
+                return
+            case "c":
+                NSApp.sendAction(#selector(NSText.copy(_:)), to: wv, from: nil)
+                return
+            case "v":
+                NSApp.sendAction(#selector(NSText.paste(_:)), to: wv, from: nil)
+                return
+            case "x":
+                NSApp.sendAction(#selector(NSText.cut(_:)), to: wv, from: nil)
+                return
+            default:
+                break
+            }
+        }
+
+        guard let mapped = resolveKeyMapping(keyName) else { return }
+        let effectiveFlags = modifiers.union(mapped.extraFlags)
+        let ts = ProcessInfo.processInfo.systemUptime
+
+        if let downEv = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: effectiveFlags,
+            timestamp: ts,
+            windowNumber: win.windowNumber,
+            context: nil,
+            characters: mapped.chars,
+            charactersIgnoringModifiers: mapped.charsIgnoring,
+            isARepeat: false,
+            keyCode: mapped.keyCode
+        ) {
+            wv.keyDown(with: downEv)
+        }
+        if let upEv = NSEvent.keyEvent(
+            with: .keyUp,
+            location: .zero,
+            modifierFlags: effectiveFlags,
+            timestamp: ts + 0.015,
+            windowNumber: win.windowNumber,
+            context: nil,
+            characters: mapped.chars,
+            charactersIgnoringModifiers: mapped.charsIgnoring,
+            isARepeat: false,
+            keyCode: mapped.keyCode
+        ) {
+            wv.keyUp(with: upEv)
+        }
+    }
+
+    private func injectCGEventKey(keyName: String, modifiers: NSEvent.ModifierFlags) {
+        guard let mapped = resolveKeyMapping(keyName) else { return }
+        let releaseCurtains = acquireCurtainPassThrough()
+        let src = CGEventSource(stateID: .hidSystemState)
+        var cgFlags: CGEventFlags = []
+        if modifiers.contains(.command) { cgFlags.insert(.maskCommand) }
+        if modifiers.contains(.control) { cgFlags.insert(.maskControl) }
+        if modifiers.contains(.option) { cgFlags.insert(.maskAlternate) }
+        if modifiers.contains(.shift) { cgFlags.insert(.maskShift) }
+
+        if let down = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(mapped.keyCode), keyDown: true) {
+            down.flags = cgFlags
+            postTaggedCGEvent(down)
+        }
+        if let up = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(mapped.keyCode), keyDown: false) {
+            up.flags = cgFlags
+            postTaggedCGEvent(up)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
+            releaseCurtains()
+        }
+    }
+
+    // MARK: - Input Injection: Navigation
+
+    private func handleNavCommand(_ dict: [String: Any]) {
+        guard let ctx = resolveActiveInputTarget(dict: dict, makeVisibleForCGEvent: false) else { return }
+        let action = ((dict["action"] as? String) ?? (dict["navAction"] as? String) ?? (dict["cmd"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let wv = ctx.webView
+
+        switch action {
+        case "back":
+            if wv.canGoBack {
+                ctx.slot.lastError = ""
+                wv.goBack()
+            }
+        case "forward":
+            if wv.canGoForward {
+                ctx.slot.lastError = ""
+                wv.goForward()
+            }
+        case "reload":
+            ctx.slot.lastError = ""
+            wv.reload()
+        case "goto":
+            let rawUrl = ((dict["url"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let url = normalizeRemoteURL(rawUrl),
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https" else {
+                sendStatus(streamId: ctx.stream.streamId, state: "error", message: "仅支持跳转 http/https 网址")
+                return
+            }
+            ctx.slot.lastError = ""
+            ctx.slot.lastLoadedURL = url.absoluteString
+            ctx.slot.needsReloadAfterTermination = false
+            ctx.slot.isRecoveringAfterTermination = false
+            wv.load(URLRequest(url: url))
+        default:
+            return
+        }
+
+        if var stream = activeStream, stream.streamId == ctx.stream.streamId {
+            stream.forceNextFrame = true
+            activeStream = stream
+        }
+        triggerBurst()
+    }
+}
+
+// MARK: - BridgeAdminAppDelegate Remote Viewport & Soft-Lock Integration
+
+extension BridgeAdminAppDelegate {
+    private func currentRemoteDisplayState() -> RemoteDisplayState {
+        RemoteDisplayState(
+            screenLocked: isScreenLocked,
+            displayAsleep: isDisplayAsleep,
+            softLockActive: softLockCurtainController?.isActive ?? false,
+            softLockStyle: softLockCurtainController?.style ?? "black",
+            accessibilityGranted: AXIsProcessTrusted(),
+            windowMinimized: window?.isMiniaturized ?? false
+        )
+    }
+
+    private func ensureSoftLockCurtainController() -> SoftLockCurtainController {
+        if let existing = softLockCurtainController {
+            return existing
+        }
+        let ctrl = SoftLockCurtainController(
+            onStateChanged: { [weak self] in
+                self?.notifyRemoteDisplayStateChanged(force: true)
+            },
+            log: { [weak self] msg in
+                self?.logNativeBrowser(msg)
+            }
+        )
+        softLockCurtainController = ctrl
+        return ctrl
+    }
+
+    private func startRemoteViewportStream() {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in
+                self?.startRemoteViewportStream()
+            }
+            return
+        }
+        if let existing = remoteViewportController {
+            existing.reconnectIfNeeded(force: false, reason: "start-called")
+            return
+        }
+        guard let wsURL = URL(string: "ws://127.0.0.1:\(adminPort)/ws/native-browser/stream") else { return }
+        _ = ensureSoftLockCurtainController()
+
+        let ctrl = RemoteViewportStreamController(
+            wsURL: wsURL,
+            readDisplayState: { [weak self] in
+                self?.currentRemoteDisplayState() ?? RemoteDisplayState(
+                    screenLocked: false,
+                    displayAsleep: false,
+                    softLockActive: false,
+                    softLockStyle: "black",
+                    accessibilityGranted: false,
+                    windowMinimized: false
+                )
+            },
+            resolveSlot: { [weak self] chatId, target, tabId in
+                self?.resolveSlotForRemoteStream(chatId: chatId, target: target, tabId: tabId)
+            },
+            prepareSlotForRemoteControl: { [weak self] slot, makeVisibleForCGEvent in
+                self?.prepareSlotForRemoteControl(slot: slot, makeVisibleForCGEvent: makeVisibleForCGEvent)
+            },
+            deminiaturizeMainWindowIfNeeded: { [weak self] in
+                guard let self = self, let win = self.window, win.isMiniaturized, !self.isScreenLocked else {
+                    return false
+                }
+                win.deminiaturize(nil)
+                return true
+            },
+            normalizeRemoteURL: { [weak self] raw in
+                self?.normalizeBrowserURL(raw, allowAbout: false)
+            },
+            onStreamingActiveChanged: { [weak self] active in
+                self?.setRemoteControlBannerVisible(active)
+            },
+            onSoftLockCommand: { [weak self] action, style, autoLockMinutes in
+                guard let self = self else { return }
+                switch action {
+                case "enter":
+                    self.enterSoftLock(style: style, autoLockMinutes: autoLockMinutes)
+                case "exit":
+                    self.exitSoftLock()
+                case "lock_mac", "lock":
+                    self.lockMacNow(reason: "remote_soft_lock_command")
+                default:
+                    break
+                }
+            },
+            onRemoteActivity: { [weak self] in
+                self?.softLockCurtainController?.touchRemoteActivity()
+            },
+            setSoftLockCurtainsPassThrough: { [weak self] ignore in
+                self?.softLockCurtainController?.setCurtainsIgnoreMouseEvents(ignore)
+            },
+            resetSoftLockCurtainsPassThrough: { [weak self] in
+                self?.softLockCurtainController?.resetCurtainsIgnoreMouseEvents()
+            },
+            log: { [weak self] msg in
+                self?.logNativeBrowser(msg)
+            }
+        )
+        remoteViewportController = ctrl
+        ctrl.start()
+    }
+
+    private func stopRemoteViewportStream() {
+        remoteViewportController?.stop()
+        remoteViewportController = nil
+        setRemoteControlBannerVisible(false)
+    }
+
+    private func notifyRemoteDisplayStateChanged(force: Bool = false) {
+        remoteViewportController?.notifyDisplayStateChanged(force: force)
+    }
+
+    private func resolveSlotForRemoteStream(
+        chatId: String,
+        target: BrowserSlotSource,
+        tabId: String
+    ) -> BrowserChatSlot? {
+        let normChat = normalizedChatId(chatId)
+        let normTab = normalizedTabId(tabId)
+
+        if target == .background {
+            if !normTab.isEmpty {
+                return existingSlot(chatId: normChat, tabId: normTab, source: .background)
+            }
+            return existingSlot(chatId: normChat, tabId: "", source: .background)
+        }
+
+        if !normTab.isEmpty {
+            if let exact = existingSlot(chatId: normChat, tabId: normTab, source: .foreground) {
+                return exact
+            }
+            // Fall back to orphan slot for the same chat when no named foreground slot exists yet
+            let hasNamedSlots = browserSlots.values.contains { $0.chatId == normChat && !$0.tabId.isEmpty }
+            if !hasNamedSlots, let orphan = browserSlots[normChat] {
+                return orphan
+            }
+            return nil
+        }
+
+        let resolvedTab = resolvedCommandTabId(
+            from: [:],
+            params: [:],
+            chatId: normChat,
+            target: .foreground,
+            wantsNewTab: false
+        )
+        if !resolvedTab.isEmpty,
+           let slot = existingSlot(chatId: normChat, tabId: resolvedTab, source: .foreground) {
+            return slot
+        }
+        return browserSlots[normChat]
+    }
+
+    private func prepareSlotForRemoteControl(
+        slot: BrowserChatSlot,
+        makeVisibleForCGEvent: Bool
+    ) -> NSWindow? {
+        ensureSlotMountedWithNonZeroFrame(slot)
+        guard let win = slot.webView.window ?? self.window else { return nil }
+
+        if makeVisibleForCGEvent && !isScreenLocked {
+            if win.isMiniaturized {
+                win.deminiaturize(nil)
+            }
+            win.orderFrontRegardless()
+            NSApp.activate(ignoringOtherApps: true)
+
+            if let container = containerView, let mainWV = webView {
+                let wv = slot.webView
+                if wv.isHidden {
+                    if let bg = wv as? BackgroundAutomationWebView {
+                        bg.isInteractiveVisible = true
+                    }
+                    if mainWV.superview === container {
+                        container.addSubview(wv, positioned: .above, relativeTo: mainWV)
+                    }
+                    wv.isHidden = false
+                }
+                bringRemoteControlBannerToFront()
+            }
+        }
+        return win
+    }
+
+    private func setupRemoteControlBannerIfNeeded() {
+        guard remoteControlBannerView == nil, let container = containerView else { return }
+        let banner = RemoteControlBannerView(frame: NSRect(x: 0, y: 0, width: 224, height: 32))
+        banner.isHidden = true
+        banner.applyTheme(currentWindowTheme)
+        banner.onDisconnect = { [weak self] in
+            self?.disconnectRemoteViewportStreamByHost()
+        }
+        container.addSubview(banner, positioned: .above, relativeTo: nil)
+        remoteControlBannerView = banner
+        layoutRemoteControlBanner()
+    }
+
+    private func layoutRemoteControlBanner() {
+        guard let container = containerView, let banner = remoteControlBannerView else { return }
+        let bannerW: CGFloat = 224
+        let bannerH: CGFloat = 32
+        let minSafeX: CGFloat = 86
+        let centeredX = round((container.bounds.width - bannerW) / 2.0)
+        let x = max(minSafeX, min(centeredX, max(minSafeX, container.bounds.width - bannerW - 12)))
+        let y = max(8, container.bounds.height - unifiedHeaderHeight + round((unifiedHeaderHeight - bannerH) / 2.0))
+        banner.frame = NSRect(x: x, y: y, width: bannerW, height: bannerH)
+    }
+
+    private func bringRemoteControlBannerToFront() {
+        guard let container = containerView,
+              let banner = remoteControlBannerView,
+              !banner.isHidden else {
+            return
+        }
+        if banner.superview !== container {
+            container.addSubview(banner, positioned: .above, relativeTo: nil)
+        } else if container.subviews.last !== banner {
+            container.addSubview(banner, positioned: .above, relativeTo: nil)
+        }
+        layoutRemoteControlBanner()
+    }
+
+    private func setRemoteControlBannerVisible(_ visible: Bool) {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in
+                self?.setRemoteControlBannerVisible(visible)
+            }
+            return
+        }
+        setupRemoteControlBannerIfNeeded()
+        guard let banner = remoteControlBannerView else { return }
+        banner.isHidden = !visible
+        if visible {
+            banner.applyTheme(currentWindowTheme)
+            bringRemoteControlBannerToFront()
+        }
+    }
+
+    private func disconnectRemoteViewportStreamByHost() {
+        remoteViewportController?.disconnectByHost()
+    }
+
+    private func enterSoftLock(style: String, autoLockMinutes: Int?) {
+        let ctrl = ensureSoftLockCurtainController()
+        ctrl.enter(style: style, autoLockMinutes: autoLockMinutes)
+    }
+
+    private func exitSoftLock() {
+        softLockCurtainController?.exit(notify: true)
+    }
+
+    private func lockMacNow(reason: String) {
+        let ctrl = ensureSoftLockCurtainController()
+        ctrl.triggerImmediateSystemLock(reason: reason)
+    }
+
+    @objc private func enterSoftLockBlackFromMenu() {
+        enterSoftLock(style: "black", autoLockMinutes: nil)
+    }
+
+    @objc private func enterSoftLockWallpaperFromMenu() {
+        enterSoftLock(style: "wallpaper", autoLockMinutes: nil)
     }
 }
 
