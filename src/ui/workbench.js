@@ -1364,6 +1364,15 @@
         omniboxTimer: null,
         lastMembersSig: "",
         lastResSig: "",
+        membersView: "messages", // "messages" | "manage"
+        membersRoleFilter: "", // "" (all sub-roles) | memberId
+        membersQuickTargetId: "",
+        roleMsgDrafts: new Map(), // targetKey -> draft text
+        roleMsgSending: false,
+        roleMsgMeta: null,
+        roleMsgScrollTop: 0,
+        roleMsgWasAtBottom: true,
+        roleMsgPendingHighlightId: "",
       };
       cs.pendingBrowserTab = createBrowserTabState(cs, "");
       cs.browser = createBrowserFacade(cs, () => getActiveOrPendingBrowserTabState(cs));
@@ -4948,6 +4957,50 @@
     });
   }
 
+  function isViewingRoleMessages(chatId, memberId = "") {
+    if (!chatId || B?.state?.splitView) return false;
+    const activeView = B?.state?.activeView;
+    if (!activeView || activeView.kind !== "chat" || activeView.id !== chatId) return false;
+    if (!isChatWorkbenchOpen(chatId)) return false;
+    const cs = wb.chatStates.get(chatId);
+    if (!cs) return false;
+    const activeTab = cs.tabs.find((t) => t.id === cs.activeTabId);
+    if (!activeTab || activeTab.kind !== "members") return false;
+    if ((cs.membersView || "messages") !== "messages") return false;
+    if (!memberId) return true;
+    return !cs.membersRoleFilter || cs.membersRoleFilter === memberId;
+  }
+
+  function openRoleMessages(chatId, memberId = "", { messageId = "" } = {}) {
+    const cid = chatId || getCurrentActiveChatId();
+    if (!cid) return;
+    const cs = getOrCreateChatState(cid);
+    const chat = getChatById(cid);
+    const cleanMid = String(memberId || "").trim();
+    const targetMember = cleanMid && chat ? (chat.members || []).find((m) => m && m.id === cleanMid) : null;
+    const resolvedMid = targetMember && targetMember.role === "moderator" ? "" : cleanMid;
+    cs.membersView = "messages";
+    cs.membersRoleFilter = resolvedMid;
+    if (resolvedMid) cs.membersQuickTargetId = resolvedMid;
+    if (messageId) cs.roleMsgPendingHighlightId = String(messageId).trim();
+    cs.roleMsgWasAtBottom = true;
+    openWorkbenchTab(cid, { kind: "members", title: "群成员" });
+    B?.clearRoleUnread?.(cid, resolvedMid || "");
+    B?.syncAllTopbarMembersPillsForChat?.(cid);
+    const slot = getChatSlot(cid);
+    const stageEl = slot?.nonBrowserStageEl;
+    if (chat && stageEl && isVisibleWorkbenchForChat(cid)) {
+      const activeTab = cs.tabs.find((t) => t.id === cs.activeTabId);
+      if (activeTab?.kind === "members") {
+        if (stageEl.querySelector("[data-wb-role-msg-view]")) {
+          patchRoleMessagesView(chat, cs, stageEl, { forceScrollBottom: !messageId });
+        } else {
+          renderMembersBody(chat, cs, stageEl);
+        }
+      }
+    }
+  }
+
   function ensureWorkbenchScaffold() {
     const pane = typeof document !== "undefined" ? document.getElementById("workbenchPane") : null;
     if (!pane) return null;
@@ -5795,6 +5848,15 @@
       hideNativeBrowserImmediately(chat.id);
       if (activeTab.kind === "terminal") {
         fitTerminalForSlot(slot);
+      } else if (activeTab.kind === "members") {
+        if ((cs.membersView || "messages") === "messages") {
+          clearVisibleRoleUnread(chat, cs);
+          if (slot.nonBrowserStageEl?.querySelector("[data-wb-role-msg-view]")) {
+            patchRoleMessagesView(chat, cs, slot.nonBrowserStageEl);
+          } else if (slot.nonBrowserStageEl) {
+            renderMembersBody(chat, cs, slot.nonBrowserStageEl);
+          }
+        }
       }
     }
   }
@@ -11175,14 +11237,765 @@
     });
   }
 
+  function getSubRoleMembers(chat) {
+    if (typeof B?.getChatSubRoleMembers === "function") return B.getChatSubRoleMembers(chat);
+    const list = (chat?.members || []).filter((m) => m && m.role && m.role !== "moderator");
+    return typeof B?.sortMembersForDisplay === "function" ? B.sortMembersForDisplay(list) : list;
+  }
+
+  function getRoleDrawerItems(chat, roleFilter = "") {
+    if (typeof B?.getRoleDrawerTimelineItems === "function") {
+      return B.getRoleDrawerTimelineItems(chat, roleFilter);
+    }
+    const targetId = String(roleFilter || "").trim();
+    const list = Array.isArray(chat?.timeline) ? chat.timeline : [];
+    return list.filter((ev) => {
+      if (!ev || ev.kind !== "member") return false;
+      const role = String(ev.sender?.role || "").trim();
+      if (!role || role === "moderator") return false;
+      return !targetId || String(ev.sender?.memberId || "") === targetId;
+    });
+  }
+
+  function getMemberRoleUnreadSet(chat) {
+    if (!chat || typeof B?.getUnreadSubRoleIds !== "function") return new Set();
+    return new Set(B.getUnreadSubRoleIds(chat) || []);
+  }
+
+  function clearVisibleRoleUnread(chat, cs) {
+    if (!chat?.id || !cs || (cs.membersView || "messages") !== "messages") return false;
+    if (!isViewingRoleMessages(chat.id)) return false;
+    const cleared = Boolean(B?.clearRoleUnread?.(chat.id, cs.membersRoleFilter || ""));
+    if (cleared) B?.syncAllTopbarMembersPillsForChat?.(chat.id);
+    return cleared;
+  }
+
+  function resolveRoleQuickTarget(chat, cs) {
+    const subMembers = getSubRoleMembers(chat);
+    if (!subMembers.length) return null;
+    if (cs.membersRoleFilter) {
+      const exact = subMembers.find((m) => m.id === cs.membersRoleFilter);
+      if (exact) return exact;
+    }
+    if (cs.membersQuickTargetId) {
+      const picked = subMembers.find((m) => m.id === cs.membersQuickTargetId);
+      if (picked) return picked;
+    }
+    // Prefer currently busy sub-role, then most recently active sub-role from timeline, then first
+    const busySorted = subMembers
+      .filter((m) => m.runtime?.busy || m.runtime?.inTurn)
+      .sort((a, b) => Number(b.runtime?.startedAt || 0) - Number(a.runtime?.startedAt || 0));
+    if (busySorted.length > 0) return busySorted[0];
+    const timeline = Array.isArray(chat?.timeline) ? chat.timeline : [];
+    for (let i = timeline.length - 1; i >= 0; i--) {
+      const ev = timeline[i];
+      if (ev?.kind === "member" && ev.sender?.memberId) {
+        const matched = subMembers.find((m) => m.id === ev.sender.memberId);
+        if (matched) return matched;
+      }
+    }
+    return subMembers[0];
+  }
+
+  function getRoleDraftKey(cs, targetMember) {
+    if (cs.membersRoleFilter) return `member:${cs.membersRoleFilter}`;
+    return targetMember?.id ? `member:${targetMember.id}` : "__all__";
+  }
+
+  function computeRoleItemMutSig(item) {
+    return item
+      ? `${item.actions?.length || 0}:${Array.isArray(item.nextSteps) ? item.nextSteps.length : 0}:${String(item.text || "").length}:${Array.isArray(item.workLog) ? item.workLog.length : 0}:${item.level || ""}:${item.subtitle || ""}:${item.meta?.askUserQuestionResponse?.questionPromptId || ""}`
+      : "";
+  }
+
+  function getSubRoleDotClass(m) {
+    const rt = m?.runtime || {};
+    const isBusy = Boolean(rt.busy || rt.inTurn);
+    if (isBusy) return "is-running";
+    const ver = B?.normalizeMemberVerification ? B.normalizeMemberVerification(m) : m?.runtime?.verification || null;
+    const isInterrupted = m?.status === "interrupted";
+    const qCount = Number(rt.pendingCount || 0);
+    if (isInterrupted || m?.status === "paused" || qCount > 0 || ver?.status === "retrying") return "amber";
+    if (m?.status === "error" || m?.status === "failed" || ver?.status === "failed") return "red";
+    return "idle";
+  }
+
+  function computeRoleChipsSig(chat, cs) {
+    const subMembers = getSubRoleMembers(chat);
+    const unreadSet = getMemberRoleUnreadSet(chat);
+    const counts = new Map();
+    const allItems = getRoleDrawerItems(chat, "");
+    for (const ev of allItems) {
+      if (ev.kind === "member" && ev.sender?.memberId) {
+        counts.set(ev.sender.memberId, (counts.get(ev.sender.memberId) || 0) + 1);
+      }
+    }
+    const allMsgCount = allItems.filter((ev) => ev.kind === "member" || ev.kind === "owner").length;
+    return [
+      cs.membersRoleFilter || "",
+      allMsgCount,
+      ...subMembers.map((m) => `${m.id}:${m.label}:${getSubRoleDotClass(m)}:${counts.get(m.id) || 0}:${unreadSet.has(m.id) ? 1 : 0}`),
+    ].join("|");
+  }
+
+  function renderRoleChipsHtml(chat, cs) {
+    const esc = B.esc;
+    const subMembers = getSubRoleMembers(chat);
+    const unreadSet = getMemberRoleUnreadSet(chat);
+    const allItems = getRoleDrawerItems(chat, "");
+    const memberCounts = new Map();
+    let totalCount = 0;
+    for (const ev of allItems) {
+      if (ev.kind === "owner") totalCount++;
+      else if (ev.kind === "member" && ev.sender?.memberId) {
+        totalCount++;
+        memberCounts.set(ev.sender.memberId, (memberCounts.get(ev.sender.memberId) || 0) + 1);
+      }
+    }
+    const anySubBusy = subMembers.some((m) => Boolean(m.runtime?.busy || m.runtime?.inTurn));
+    const activeFilter = cs.membersRoleFilter || "";
+    const anyOtherUnread = activeFilter ? [...unreadSet].some((id) => id !== activeFilter && subMembers.some((m) => m.id === id)) : false;
+
+    const allChip = `
+      <button type="button" class="wb-role-chip${!activeFilter ? " active" : ""}" data-wb-select-role="" title="聚合查看全部子角色消息、定向发言与调度动态">
+        ${anySubBusy ? '<span class="status-dot is-running"></span>' : ""}
+        <span>全部角色</span>
+        ${totalCount > 0 ? `<span class="wb-role-chip-count">${totalCount}</span>` : ""}
+        ${anyOtherUnread ? '<span class="wb-role-unread-dot" aria-label="其他角色有新消息"></span>' : ""}
+      </button>`;
+
+    const roleChips = subMembers
+      .map((m) => {
+        const dotCls = getSubRoleDotClass(m);
+        const count = memberCounts.get(m.id) || 0;
+        const isUnread = unreadSet.has(m.id) && activeFilter !== m.id;
+        const tip = typeof B?.getMemberTooltip === "function" ? B.getMemberTooltip(m) : m.label;
+        return `
+        <button type="button" class="wb-role-chip${activeFilter === m.id ? " active" : ""}${m.dynamic ? " is-dynamic" : ""}" data-wb-select-role="${esc(m.id)}" title="${esc(tip)}">
+          <span class="status-dot ${dotCls}"></span>
+          <span>${esc(m.label)}</span>
+          ${count > 0 ? `<span class="wb-role-chip-count">${count}</span>` : ""}
+          ${isUnread ? '<span class="wb-role-unread-dot" aria-label="有新消息"></span>' : ""}
+        </button>`;
+      })
+      .join("");
+
+    return allChip + roleChips;
+  }
+
+  function computeRoleInfoSig(chat, member) {
+    if (!member) return "";
+    const rt = member.runtime || {};
+    const mr = member.mr || {};
+    const peerMr = member.peerMr || {};
+    return [
+      member.id,
+      member.label,
+      member.role,
+      member.status || "",
+      member.specialty || "",
+      member.currentTask || "",
+      member.effectiveCwd || "",
+      rt.busy ? 1 : 0,
+      rt.inTurn ? 1 : 0,
+      rt.pendingCount || 0,
+      rt.lastActivity || "",
+      mr.mrId || "",
+      mr.autoMerge ? 1 : 0,
+      mr.currentReviewer?.name || "",
+      mr.checkpointsSummary?.allPass ? 1 : 0,
+      peerMr.mrUrl || "",
+    ].join("|");
+  }
+
+  function renderRoleInfoStripHtml(chat, member) {
+    if (!member) return "";
+    const esc = B.esc;
+    const rt = member.runtime || {};
+    const busy = Boolean(rt.busy || rt.inTurn);
+    const dotCls = getSubRoleDotClass(member);
+    const isMrGateway = member.role === "mr_review" && member.engine === "mr_gateway" && Boolean(member.mr);
+    const actRaw = rt.lastActivity || "";
+    const actText = busy
+      ? (typeof B?.normalizeLiveActivityText === "function" ? B.normalizeLiveActivityText(actRaw) : actRaw) || "运行中..."
+      : "";
+    const metaParts = [];
+    if (isMrGateway) {
+      const mr = member.mr;
+      metaParts.push(`${mr.repoName || "MR"} !${mr.mrId}`);
+      if (mr.currentReviewer?.name) metaParts.push(`评审: ${mr.currentReviewer.name}`);
+      if (mr.checkpointsSummary) metaParts.push(mr.checkpointsSummary.allPass ? "卡点全过" : "待通过卡点");
+    } else {
+      if (member.specialty) metaParts.push(member.specialty);
+      if (member.currentTask) metaParts.push(member.currentTask);
+      const shortCwd = B.shortDirLabel ? B.shortDirLabel(member.effectiveCwd || "") : "";
+      if (shortCwd) metaParts.push(shortCwd);
+    }
+    const metaLine = metaParts.join(" · ");
+    const avHtml = typeof B?.renderRoleAvatar === "function"
+      ? B.renderRoleAvatar(member.role, {
+          size: "xs",
+          label: member.label,
+          busy,
+          instanceBadge: typeof B?.getMemberInstanceBadge === "function" ? B.getMemberInstanceBadge(member, chat.members || []) : "",
+        })
+      : "";
+
+    let actionsHtml = "";
+    if (isMrGateway) {
+      const mr = member.mr;
+      actionsHtml = `
+        ${mr.mrUrl ? `<button type="button" class="wb-btn" data-open-mr-browser="${esc(mr.mrUrl)}">打开 MR</button>` : ""}
+        <button type="button" class="wb-btn" data-mr-act="nudge" data-mr-mid="${esc(member.id)}">复查卡点</button>
+        ${!["merged", "closed"].includes(member.status) ? `<button type="button" class="wb-btn primary" data-mr-act="merge" data-mr-mid="${esc(member.id)}">合并</button>` : ""}
+        <button type="button" class="wb-btn" data-wb-role-open-settings="${esc(member.id)}">设置</button>`;
+    } else {
+      actionsHtml = `
+        ${member.role === "mr_review" && member.peerMr?.mrUrl ? `<button type="button" class="wb-btn" data-open-mr-browser="${esc(member.peerMr.mrUrl)}">打开 MR</button>` : ""}
+        ${busy ? `<button type="button" class="wb-btn danger" data-abort-member="${esc(member.id)}" data-clear-queue="1">打断</button>` : `<button type="button" class="wb-btn" data-reset-member="${esc(member.id)}">重置</button>`}
+        <button type="button" class="wb-btn" data-wb-role-open-settings="${esc(member.id)}">设置</button>`;
+    }
+
+    return `
+      <div class="wb-role-info-top">
+        <div class="wb-role-info-who">
+          ${avHtml}
+          <strong class="wb-role-info-name truncate">${esc(member.label)}</strong>
+          ${dotCls !== "idle" ? `<span class="status-dot ${dotCls}"></span>` : ""}
+          ${busy && actText ? `<span class="wb-role-info-act truncate" title="${esc(actText)}">${esc(actText)}</span>` : ""}
+        </div>
+        <div class="wb-role-info-actions">${actionsHtml}</div>
+      </div>
+      ${metaLine ? `<div class="wb-role-info-meta truncate" title="${esc(metaLine)}">${esc(metaLine)}</div>` : ""}`;
+  }
+
+  function renderRoleEmptyHtml(chat, cs, subMembers) {
+    const esc = B.esc;
+    if (!subMembers.length) {
+      return `
+        <div class="wb-role-empty" data-wb-role-empty="1">
+          <div class="wb-role-empty-title">当前对话暂无子角色</div>
+          <div class="wb-role-empty-desc">主管理派发任务时会自动拉入研发或测试角色，也可以手动邀请角色入群。</div>
+          <button type="button" class="wb-btn primary" data-open-invite-role>${WB_SVG.plus}<span>拉入角色</span></button>
+        </div>`;
+    }
+    if (cs.membersRoleFilter) {
+      const m = subMembers.find((x) => x.id === cs.membersRoleFilter);
+      return `
+        <div class="wb-role-empty" data-wb-role-empty="1">
+          <div class="wb-role-empty-title">${esc(m?.label || "该角色")}暂无消息</div>
+          <div class="wb-role-empty-desc">在下方输入框直接发送消息即可与该角色定向沟通。</div>
+        </div>`;
+    }
+    return `
+      <div class="wb-role-empty" data-wb-role-empty="1">
+        <div class="wb-role-empty-title">暂无子角色消息</div>
+        <div class="wb-role-empty-desc">各执行角色的工作消息、调度记录与实时输出都会汇集在这里。</div>
+      </div>`;
+  }
+
+  function renderRoleTimelineHtml(chat, items, roleFilter) {
+    const members = chat.members || [];
+    const memberById = new Map(members.map((m) => [m.id, m]));
+    if (typeof B?.renderCollabTimelineItemsHtml === "function") {
+      let lastOwnerMsgId = "";
+      let lastMemberMsgId = "";
+      for (let i = items.length - 1; i >= 0; i--) {
+        if (!lastOwnerMsgId && items[i]?.kind === "owner") lastOwnerMsgId = items[i].id;
+        if (!lastMemberMsgId && items[i]?.kind === "member") lastMemberMsgId = items[i].id;
+        if (lastOwnerMsgId && lastMemberMsgId) break;
+      }
+      return B.renderCollabTimelineItemsHtml({
+        chat,
+        items,
+        members,
+        memberById,
+        activeBusyMembers: [],
+        streamMode: "full",
+        activeFilter: "",
+        inRoleDrawer: true,
+        msgIdPrefix: "wb-role-msg-",
+        lastOwnerMsgId,
+        lastMemberMsgId,
+        lastModeratorMsgId: "",
+      });
+    }
+    const esc = B.esc;
+    return {
+      html: items
+        .map(
+          (ev) =>
+            `<article class="gc-row" id="wb-role-msg-${esc(ev.id)}" data-msg-id="${esc(ev.id)}" data-sender-member-id="${esc(ev.sender?.memberId || "")}">${esc(ev.text || "")}</article>`,
+        )
+        .join(""),
+      lastTs: items.length ? Number(items[items.length - 1]?.ts || 0) : 0,
+      lastSenderId: items.length ? items[items.length - 1]?.sender?.memberId || "" : "",
+      lastKind: items.length ? items[items.length - 1]?.kind || "" : "",
+    };
+  }
+
+  function hydrateRoleDrawerNode(node, chat, colWidth = 0) {
+    if (!node || !chat) return;
+    if (typeof B?.hydrateCollabTimelineNode === "function") {
+      B.hydrateCollabTimelineNode(node, chat, colWidth);
+      return;
+    }
+    B?.bindWorkLogInteractions?.(node);
+    B?.bindImagePreviewClicks?.(node);
+    B?.bindChatRefClicks?.(node);
+    B?.bindWorkbenchChatLinks?.(node, chat.id);
+    B?.hydrateCollapsibleProse?.(node, chat.id, { colWidth });
+    B?.hydrateSystemPills?.(node, chat.id);
+    B?.hydrateMermaidInContainer?.(node);
+  }
+
+  function bindRoleInfoStripButtons(stripEl, chat, cs, stageEl) {
+    if (!stripEl || !chat) return;
+    B?.bindCollabMemberDrawer?.(stripEl, chat);
+    stripEl.querySelectorAll("[data-wb-role-open-settings]").forEach((btn) => {
+      if (btn.dataset.boundRoleSet) return;
+      btn.dataset.boundRoleSet = "1";
+      btn.addEventListener("click", () => {
+        const mid = btn.getAttribute("data-wb-role-open-settings") || "";
+        cs.membersView = "manage";
+        if (mid) B?.state?.chatEditingMember?.set(chat.id, mid);
+        renderMembersBody(chat, cs, stageEl);
+        if (mid) {
+          requestAnimationFrame(() => {
+            const escMid = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(mid) : mid;
+            const card = stageEl.querySelector(`[data-member-card="${escMid}"]`);
+            card?.scrollIntoView?.({ block: "nearest" });
+          });
+        }
+      });
+    });
+  }
+
+  function bindRoleChipsBar(chipsEl, chat, cs, stageEl) {
+    if (!chipsEl || !chat) return;
+    chipsEl.querySelectorAll("[data-wb-select-role]").forEach((btn) => {
+      if (btn.dataset.boundRoleChip) return;
+      btn.dataset.boundRoleChip = "1";
+      btn.addEventListener("click", () => {
+        const nextRole = btn.getAttribute("data-wb-select-role") || "";
+        const inputEl = stageEl.querySelector("[data-wb-role-input]");
+        if (inputEl) {
+          const prevTarget = resolveRoleQuickTarget(getChatById(chat.id) || chat, cs);
+          cs.roleMsgDrafts.set(getRoleDraftKey(cs, prevTarget), inputEl.value);
+        }
+        cs.membersRoleFilter = nextRole;
+        if (nextRole) cs.membersQuickTargetId = nextRole;
+        cs.roleMsgWasAtBottom = true;
+        const latestChat = getChatById(chat.id) || chat;
+        clearVisibleRoleUnread(latestChat, cs);
+        patchRoleMessagesView(latestChat, cs, stageEl, { forceScrollBottom: true, restoreDraft: true });
+      });
+    });
+  }
+
+  function syncRoleComposerUi(chat, cs, stageEl, { restoreDraft = false } = {}) {
+    const subMembers = getSubRoleMembers(chat);
+    const activeFilter = cs.membersRoleFilter || "";
+    const targetWrap = stageEl.querySelector("[data-wb-role-composer-target]");
+    const selectEl = stageEl.querySelector("[data-wb-role-target-select]");
+    const inputEl = stageEl.querySelector("[data-wb-role-input]");
+    const sendBtn = stageEl.querySelector("[data-wb-role-send]");
+    const targetMember = resolveRoleQuickTarget(chat, cs);
+    if (targetMember && !activeFilter && cs.membersQuickTargetId !== targetMember.id) {
+      cs.membersQuickTargetId = targetMember.id;
+    }
+
+    const showTargetSelect = !activeFilter && subMembers.length > 0;
+    if (targetWrap) targetWrap.classList.toggle("hidden", !showTargetSelect);
+    if (selectEl) {
+      const nextSig = `${activeFilter}|${targetMember?.id || ""}|${subMembers.map((m) => `${m.id}:${m.label}`).join(",")}`;
+      if (selectEl.dataset.targetSig !== nextSig) {
+        selectEl.dataset.targetSig = nextSig;
+        const esc = B.esc;
+        selectEl.innerHTML = subMembers
+          .map(
+            (m) =>
+              `<option value="${esc(m.id)}"${targetMember?.id === m.id ? " selected" : ""}>${esc(m.label)}</option>`,
+          )
+          .join("");
+      }
+      selectEl.disabled = !subMembers.length;
+    }
+    if (inputEl) {
+      inputEl.disabled = !subMembers.length;
+      const nextPlaceholder = !subMembers.length
+        ? "暂无可发送的子角色"
+        : targetMember
+          ? `发给 @${targetMember.label}...`
+          : "发消息给角色...";
+      if (inputEl.getAttribute("placeholder") !== nextPlaceholder) {
+        inputEl.setAttribute("placeholder", nextPlaceholder);
+      }
+      const nextTitle = targetMember
+        ? `发给 @${targetMember.label}（Enter 发送，Shift+Enter 换行）`
+        : "";
+      if (inputEl.getAttribute("title") !== nextTitle) {
+        if (nextTitle) inputEl.setAttribute("title", nextTitle);
+        else inputEl.removeAttribute("title");
+      }
+      if (restoreDraft) {
+        const saved = cs.roleMsgDrafts.get(getRoleDraftKey(cs, targetMember)) || "";
+        if (inputEl.value !== saved) {
+          inputEl.value = saved;
+          autoResizeRoleInput(inputEl);
+        }
+      }
+    }
+    if (sendBtn) {
+      const hasVal = Boolean(inputEl && inputEl.value.trim());
+      sendBtn.disabled = !subMembers.length || !targetMember || Boolean(cs.roleMsgSending) || !hasVal;
+    }
+  }
+
+  function autoResizeRoleInput(el) {
+    if (!el || !el.style) return;
+    el.style.height = "auto";
+    const maxH = 120;
+    const h = Number(el.scrollHeight || 0);
+    if (h > 0) el.style.height = `${Math.min(maxH, Math.max(32, h))}px`;
+  }
+
+  async function sendRoleDrawerMessage(chatId, cs, stageEl) {
+    const chat = getChatById(chatId);
+    if (!chat || cs.roleMsgSending) return;
+    const inputEl = stageEl.querySelector("[data-wb-role-input]");
+    if (!inputEl) return;
+    const rawText = inputEl.value.trim();
+    if (!rawText) return;
+    const targetMember = resolveRoleQuickTarget(chat, cs);
+    if (!targetMember) {
+      B?.showToast?.("当前群暂无可发送的子角色", true);
+      return;
+    }
+    const label = String(targetMember.label || "").trim();
+    const escLbl = label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const hasMention = label && new RegExp(`@${escLbl}(?=$|[\\s,，。：:、!?！？;)）\\]])`, "i").test(rawText);
+    const finalText = hasMention || !label ? rawText : `@${label} ${rawText}`;
+    const mentions = [{ memberId: targetMember.id, role: targetMember.role, label }];
+    const draftKey = getRoleDraftKey(cs, targetMember);
+
+    const dispatchNow = async ({ interrupt = false, clearQueue = false } = {}) => {
+      cs.roleMsgSending = true;
+      const sendBtn = stageEl.querySelector("[data-wb-role-send]");
+      if (sendBtn) sendBtn.disabled = true;
+      const prevDraft = inputEl.value;
+      inputEl.value = "";
+      cs.roleMsgDrafts.set(draftKey, "");
+      autoResizeRoleInput(inputEl);
+      try {
+        const mode = typeof B?.getTargetComposerSettings === "function"
+          ? B.getTargetComposerSettings(targetMember).mode
+          : targetMember.mode || "auto";
+        const res = await B.api(`/api/chats/${encodeURIComponent(chat.id)}/messages`, {
+          method: "POST",
+          body: JSON.stringify({
+            text: finalText,
+            interrupt: Boolean(interrupt),
+            clearQueue: Boolean(clearQueue),
+            mentions,
+            mode,
+            async: true,
+          }),
+        });
+        if (res?.chat) B?.upsertChatInState?.(res.chat);
+        cs.roleMsgWasAtBottom = true;
+        const latest = getChatById(chat.id) || chat;
+        if (isVisibleWorkbenchForChat(chat.id) && stageEl.querySelector("[data-wb-role-msg-view]")) {
+          patchRoleMessagesView(latest, cs, stageEl, { forceScrollBottom: true });
+        }
+      } catch (err) {
+        inputEl.value = prevDraft;
+        cs.roleMsgDrafts.set(draftKey, prevDraft);
+        autoResizeRoleInput(inputEl);
+        B?.showToast?.(`发送失败: ${err.message}`, true);
+      } finally {
+        cs.roleMsgSending = false;
+        syncRoleComposerUi(getChatById(chat.id) || chat, cs, stageEl);
+        inputEl.focus?.();
+      }
+    };
+
+    const isBusy =
+      targetMember.engine !== "mr_gateway" &&
+      Boolean(targetMember.runtime?.busy || targetMember.runtime?.inTurn);
+    if (isBusy && typeof B?.openSendDeliveryModal === "function") {
+      B.openSendDeliveryModal({
+        chat,
+        busyTargets: [targetMember],
+        text: finalText,
+        onChoose: dispatchNow,
+        onCancel: () => inputEl.focus?.(),
+      });
+      return;
+    }
+    await dispatchNow({ interrupt: false, clearQueue: false });
+  }
+
+  function patchRoleMessagesView(chat, cs, stageEl, { forceScrollBottom = false, restoreDraft = false } = {}) {
+    if (!chat || !cs || !stageEl) return;
+    const viewEl = stageEl.querySelector("[data-wb-role-msg-view]");
+    if (!viewEl) return;
+
+    clearVisibleRoleUnread(chat, cs);
+    const subMembers = getSubRoleMembers(chat);
+    // If selected sub-role was removed, gracefully fall back to 全部角色
+    if (cs.membersRoleFilter && !subMembers.some((m) => m.id === cs.membersRoleFilter)) {
+      cs.membersRoleFilter = "";
+    }
+    const roleFilter = cs.membersRoleFilter || "";
+    const selectedMember = roleFilter ? subMembers.find((m) => m.id === roleFilter) || null : null;
+
+    // 1. Update dual-view toggle metadata
+    const manageCountEl = stageEl.querySelector("[data-wb-manage-count]");
+    if (manageCountEl) manageCountEl.textContent = String((chat.members || []).length);
+    const msgUnreadDot = stageEl.querySelector("[data-wb-msg-tab-unread]");
+    if (msgUnreadDot) msgUnreadDot.classList.add("hidden");
+
+    // 2. Role chips bar (hide when no sub-roles exist; preserve horizontal scroll position)
+    const chipsEl = stageEl.querySelector("[data-wb-role-chips-bar]");
+    if (chipsEl) {
+      const hideChips = subMembers.length === 0;
+      chipsEl.classList.toggle("hidden", hideChips);
+      if (hideChips) {
+        if (chipsEl.dataset.chipsSig) {
+          chipsEl.dataset.chipsSig = "";
+          chipsEl.innerHTML = "";
+        }
+      } else {
+        const nextChipsSig = computeRoleChipsSig(chat, cs);
+        if (chipsEl.dataset.chipsSig !== nextChipsSig) {
+          const prevLeft = chipsEl.scrollLeft || 0;
+          chipsEl.dataset.chipsSig = nextChipsSig;
+          chipsEl.innerHTML = renderRoleChipsHtml(chat, cs);
+          chipsEl.scrollLeft = prevLeft;
+          bindRoleChipsBar(chipsEl, chat, cs, stageEl);
+        }
+      }
+    }
+
+    // 3. Single-role compact info strip
+    const infoEl = stageEl.querySelector("[data-wb-role-info-strip]");
+    if (infoEl) {
+      if (!selectedMember) {
+        infoEl.classList.add("hidden");
+        if (infoEl.dataset.infoSig) {
+          infoEl.dataset.infoSig = "";
+          infoEl.innerHTML = "";
+        }
+      } else {
+        infoEl.classList.remove("hidden");
+        const nextInfoSig = computeRoleInfoSig(chat, selectedMember);
+        if (infoEl.dataset.infoSig !== nextInfoSig) {
+          infoEl.dataset.infoSig = nextInfoSig;
+          infoEl.innerHTML = renderRoleInfoStripHtml(chat, selectedMember);
+          bindRoleInfoStripButtons(infoEl, chat, cs, stageEl);
+        }
+      }
+    }
+
+    const scroller = stageEl.querySelector("[data-wb-role-msg-scroll]");
+    const listEl = stageEl.querySelector("[data-wb-role-msg-list]");
+    const liveEl = stageEl.querySelector("[data-wb-role-live-area]");
+    const wasAtBottom = scroller
+      ? forceScrollBottom || scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80
+      : true;
+    const prevScrollTop = scroller ? scroller.scrollTop : 0;
+    const colWidth = Math.round(listEl?.getBoundingClientRect?.().width || scroller?.clientWidth || 0);
+
+    // 4. Role message list (tail-append fast path preserves existing DOM & collapsed/expanded states)
+    const items = getRoleDrawerItems(chat, roleFilter);
+    const busySubs = subMembers
+      .filter((m) => Boolean(m.runtime?.busy) && (!roleFilter || m.id === roleFilter))
+      .sort((a, b) => Number(a.runtime?.startedAt || Number.MAX_SAFE_INTEGER) - Number(b.runtime?.startedAt || Number.MAX_SAFE_INTEGER));
+
+    const prevMeta = cs.roleMsgMeta;
+    if (listEl) {
+      if (!items.length && !busySubs.length) {
+        const emptyKey = `empty:${roleFilter}:${subMembers.length > 0 ? 1 : 0}`;
+        if (!prevMeta || prevMeta.emptyKey !== emptyKey || !listEl.querySelector("[data-wb-role-empty]")) {
+          listEl.innerHTML = renderRoleEmptyHtml(chat, cs, subMembers);
+          B?.bindCollabMemberDrawer?.(listEl, chat);
+          cs.roleMsgMeta = {
+            chatId: chat.id,
+            roleFilter,
+            emptyKey,
+            timelineIds: [],
+            listSig: "",
+            lastTs: 0,
+            lastSenderId: "",
+            lastKind: "",
+            lastItemSig: "",
+            liveSigs: prevMeta?.liveSigs instanceof Map ? prevMeta.liveSigs : new Map(),
+          };
+        }
+      } else {
+        const nextListSig = items.map((ev) => `${ev.id}:${computeRoleItemMutSig(ev)}`).join(",");
+        const sameFilter = prevMeta && prevMeta.chatId === chat.id && prevMeta.roleFilter === roleFilter && !prevMeta.emptyKey;
+        const canTailAppend =
+          sameFilter &&
+          prevMeta.timelineIds.length > 0 &&
+          items.length >= prevMeta.timelineIds.length &&
+          !listEl.querySelector("[data-wb-role-empty]") &&
+          (() => {
+            for (let i = 0; i < prevMeta.timelineIds.length; i++) {
+              if (items[i]?.id !== prevMeta.timelineIds[i]) return false;
+            }
+            const prevLast = items[prevMeta.timelineIds.length - 1];
+            return prevLast && prevLast.kind !== "system" && computeRoleItemMutSig(prevLast) === prevMeta.lastItemSig;
+          })();
+
+        if (canTailAppend) {
+          const newItems = items.slice(prevMeta.timelineIds.length);
+          if (newItems.length > 0 && typeof B?.renderCollabTimelineItemsHtml === "function") {
+            const members = chat.members || [];
+            const memberById = new Map(members.map((m) => [m.id, m]));
+            let lastOwnerMsgId = "";
+            let lastMemberMsgId = "";
+            for (let i = items.length - 1; i >= 0; i--) {
+              if (!lastOwnerMsgId && items[i]?.kind === "owner") lastOwnerMsgId = items[i].id;
+              if (!lastMemberMsgId && items[i]?.kind === "member") lastMemberMsgId = items[i].id;
+              if (lastOwnerMsgId && lastMemberMsgId) break;
+            }
+            const sliceRes = B.renderCollabTimelineItemsHtml({
+              chat,
+              items: newItems,
+              members,
+              memberById,
+              activeBusyMembers: [],
+              streamMode: "full",
+              activeFilter: "",
+              inRoleDrawer: true,
+              msgIdPrefix: "wb-role-msg-",
+              lastOwnerMsgId,
+              lastMemberMsgId,
+              lastModeratorMsgId: "",
+              initPrevTs: prevMeta.lastTs || 0,
+              initPrevSenderId: prevMeta.lastSenderId || "",
+              initPrevKind: prevMeta.lastKind || "",
+            });
+            const temp = document.createElement("div");
+            temp.innerHTML = sliceRes.html;
+            const addedNodes = [...temp.children];
+            const frag = document.createDocumentFragment();
+            for (const node of addedNodes) frag.appendChild(node);
+            listEl.appendChild(frag);
+            for (const node of addedNodes) hydrateRoleDrawerNode(node, chat, colWidth);
+            prevMeta.timelineIds = items.map((ev) => ev.id);
+            prevMeta.listSig = nextListSig;
+            prevMeta.lastTs = sliceRes.lastTs;
+            prevMeta.lastSenderId = sliceRes.lastSenderId;
+            prevMeta.lastKind = sliceRes.lastKind;
+            prevMeta.lastItemSig = computeRoleItemMutSig(items[items.length - 1]);
+          }
+        } else if (!sameFilter || prevMeta.listSig !== nextListSig || listEl.querySelector("[data-wb-role-empty]")) {
+          const rendered = renderRoleTimelineHtml(chat, items, roleFilter);
+          listEl.innerHTML = rendered.html;
+          hydrateRoleDrawerNode(listEl, chat, colWidth);
+          cs.roleMsgMeta = {
+            chatId: chat.id,
+            roleFilter,
+            emptyKey: "",
+            timelineIds: items.map((ev) => ev.id),
+            listSig: nextListSig,
+            lastTs: rendered.lastTs,
+            lastSenderId: rendered.lastSenderId,
+            lastKind: rendered.lastKind,
+            lastItemSig: computeRoleItemMutSig(items[items.length - 1]),
+            liveSigs: prevMeta?.liveSigs instanceof Map ? prevMeta.liveSigs : new Map(),
+          };
+        }
+      }
+    }
+
+    // 5. Sub-role live streaming bubbles (isolated from main chat [data-live-member-slot])
+    if (liveEl) {
+      const liveSigs = cs.roleMsgMeta?.liveSigs instanceof Map ? cs.roleMsgMeta.liveSigs : new Map();
+      const activeIds = new Set(busySubs.map((m) => m.id));
+      liveEl.querySelectorAll("[data-wb-role-live-slot]").forEach((slotNode) => {
+        const mid = slotNode.getAttribute("data-wb-role-live-slot") || "";
+        if (!activeIds.has(mid)) {
+          liveSigs.delete(mid);
+          slotNode.remove();
+        }
+      });
+      const isParallel = busySubs.length >= 2;
+      for (const m of busySubs) {
+        const rt = m.runtime || {};
+        const wl = Array.isArray(rt.liveWorkLog) ? rt.liveWorkLog : [];
+        const liveGroupId = `live:chat:${chat.id}:${m.id}`;
+        const isGroupOpen = B?.state?.workGroupState?.get?.(liveGroupId) ? 1 : 0;
+        const stepsOpen = !B?.state?.liveStepsCollapsed?.has?.(`${chat.id}:${m.id}`) ? 1 : 0;
+        const diffSig = rt.diffStats ? `${rt.diffStats.added || 0}/${rt.diffStats.removed || 0}` : "";
+        const progSig = typeof B?.computeMemberProgressSig === "function" ? B.computeMemberProgressSig(m) : "";
+        const wlSig = typeof B?.computeLiveWorkLogSig === "function" ? B.computeLiveWorkLogSig(wl, rt.lastActivity) : `${wl.length}:${rt.lastActivity || ""}`;
+        const pendingSig = typeof B?.computePendingJobsSig === "function" ? B.computePendingJobsSig(rt) : String(rt.pendingCount || 0);
+        const memberSig = `${isParallel ? 1 : 0}|${m.label}|${m.currentTask || ""}|${rt.startedAt || 0}|${pendingSig}|${rt.lastActivity || ""}|${diffSig}|${isGroupOpen}|${stepsOpen}|${progSig}|${wlSig}`;
+
+        const escMid = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(m.id) : m.id.replace(/["\\]/g, "\\$&");
+        let slotNode = liveEl.querySelector(`[data-wb-role-live-slot="${escMid}"]`);
+        if (!slotNode) {
+          slotNode = document.createElement("div");
+          slotNode.className = "wb-role-live-slot";
+          slotNode.setAttribute("data-wb-role-live-slot", m.id);
+          liveEl.appendChild(slotNode);
+        }
+        if (liveSigs.get(m.id) !== memberSig || !slotNode.innerHTML) {
+          liveSigs.set(m.id, memberSig);
+          const bubbleHtml =
+            typeof B?.renderLiveMemberBubbleHtml === "function"
+              ? B.renderLiveMemberBubbleHtml(chat, m, { isParallel, idPrefix: "wb-role-live-" })
+              : `<div class="gc-row gc-row-live" id="wb-role-live-${B.esc(m.id)}">${B.esc(m.label)}: ${B.esc(rt.lastActivity || "运行中...")}</div>`;
+          slotNode.innerHTML = bubbleHtml;
+          B?.bindWorkLogInteractions?.(slotNode);
+          B?.bindMemberInterruptButtons?.(slotNode, chat);
+          B?.bindLiveProgressInteractions?.(slotNode);
+          B?.bindQueuePopoverTriggers?.(slotNode, stageEl, chat);
+          B?.bindWorkbenchChatLinks?.(slotNode, chat.id);
+        }
+      }
+      liveEl.classList.toggle("hidden", busySubs.length === 0);
+      if (cs.roleMsgMeta) cs.roleMsgMeta.liveSigs = liveSigs;
+    }
+
+    // 6. Sync composer metadata without touching active textarea draft or IME composition
+    syncRoleComposerUi(chat, cs, stageEl, { restoreDraft });
+
+    // 7. Highlight jumped message or restore/stick scroll
+    if (scroller) {
+      if (cs.roleMsgPendingHighlightId) {
+        const targetId = cs.roleMsgPendingHighlightId;
+        cs.roleMsgPendingHighlightId = "";
+        const escTid = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(targetId) : targetId.replace(/["\\]/g, "\\$&");
+        const targetEl = scroller.querySelector(`[data-msg-id="${escTid}"]`);
+        if (targetEl) {
+          targetEl.scrollIntoView?.({ behavior: "smooth", block: "center" });
+          targetEl.classList?.remove?.("gc-flash");
+          void targetEl.offsetWidth;
+          targetEl.classList?.add?.("gc-flash");
+        } else if (wasAtBottom) {
+          scroller.scrollTop = scroller.scrollHeight;
+        }
+      } else if (wasAtBottom) {
+        scroller.scrollTop = scroller.scrollHeight;
+      } else {
+        scroller.scrollTop = prevScrollTop;
+      }
+      cs.roleMsgScrollTop = scroller.scrollTop;
+      cs.roleMsgWasAtBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
+    }
+  }
+
   function computeMembersSig(chat) {
     const editingId = B?.state?.chatEditingMember?.get(chat.id) || "";
-    const activeFilter = B?.state?.chatMemberFilter?.get(chat.id) || "";
     const sc = chat.scaling ? `${chat.scaling.enabled ? 1 : 0}:${chat.scaling.maxDev || 0}:${chat.scaling.maxQa || 0}:${chat.scaling.maxTotalDynamic || 0}` : "";
     const ts = chat.teamStats ? `${chat.teamStats.devCount}:${chat.teamStats.devBusy}:${chat.teamStats.qaCount}:${chat.teamStats.qaBusy}:${chat.teamStats.dynamicCount}` : "";
     return [
       editingId,
-      activeFilter,
       sc,
       ts,
       ...(chat.members || []).map(
@@ -11196,23 +12009,281 @@
   }
 
   function renderMembersBody(chat, cs, bodyEl) {
-    cs.lastMembersSig = computeMembersSig(chat);
+    const esc = B.esc;
     const members = chat.members || [];
-    const busyCount = members.filter((m) => m.runtime?.busy || m.runtime?.inTurn).length;
-    bodyEl.innerHTML = `
+    const viewMode = cs.membersView === "manage" ? "manage" : "messages";
+    cs.membersView = viewMode;
+    cs.lastMembersSig = computeMembersSig(chat);
+    const unreadSet = getMemberRoleUnreadSet(chat);
+    const showMsgUnreadDot = viewMode !== "messages" && unreadSet.size > 0;
+
+    const subbarHtml = `
       <div class="wb-subbar wb-members-subbar">
         <div class="wb-subbar-left">
-          <span class="wb-members-summary">共 ${members.length} 位成员</span>
-          ${busyCount > 0 ? `<span class="wb-members-busy-pill"><span class="wb-ov-status-dot is-active"></span>${busyCount} 运行中</span>` : ""}
+          <div class="wb-members-view-switch" role="tablist" aria-label="成员面板视图">
+            <button type="button" role="tab" aria-selected="${viewMode === "messages" ? "true" : "false"}" class="wb-members-view-seg${viewMode === "messages" ? " active" : ""}" data-wb-members-view="messages">
+              <span>角色消息</span>
+              <span class="wb-role-unread-dot${showMsgUnreadDot ? "" : " hidden"}" data-wb-msg-tab-unread aria-label="有未读角色消息"></span>
+            </button>
+            <button type="button" role="tab" aria-selected="${viewMode === "manage" ? "true" : "false"}" class="wb-members-view-seg${viewMode === "manage" ? " active" : ""}" data-wb-members-view="manage">
+              <span>成员管理</span>
+              <span class="wb-members-seg-count" data-wb-manage-count>${members.length}</span>
+            </button>
+          </div>
         </div>
         <div class="wb-subbar-right">
           <button type="button" class="wb-btn primary wb-invite-role-btn" data-open-invite-role title="拉入研发、测试、MR 评审或自定义角色">${WB_SVG.plus}<span>拉角色</span></button>
         </div>
-      </div>
-      <div class="wb-members-host" data-wb-members-host>
-        ${B.renderCollabMemberDrawerHtml(chat)}
       </div>`;
-    B.bindCollabMemberDrawer(bodyEl, chat);
+
+    if (viewMode === "manage") {
+      cs.roleMsgMeta = null;
+      const drawerHtml =
+        typeof B.renderCollabMemberDrawerHtml === "function"
+          ? B.renderCollabMemberDrawerHtml(chat, { embedded: true })
+          : "";
+      bodyEl.innerHTML = `
+        <div class="wb-members-shell" data-wb-members-shell data-view="manage">
+          ${subbarHtml}
+          <div class="wb-members-host" data-wb-members-host>
+            ${drawerHtml}
+          </div>
+        </div>`;
+      B.bindCollabMemberDrawer?.(bodyEl, chat);
+    } else {
+      clearVisibleRoleUnread(chat, cs);
+      const subMembers = getSubRoleMembers(chat);
+      const targetMember = resolveRoleQuickTarget(chat, cs);
+      const initialDraft = cs.roleMsgDrafts.get(getRoleDraftKey(cs, targetMember)) || "";
+      cs.roleMsgMeta = null;
+      bodyEl.innerHTML = `
+        <div class="wb-members-shell" data-wb-members-shell data-view="messages">
+          ${subbarHtml}
+          <div class="wb-role-msg-view" data-wb-role-msg-view>
+            <div class="wb-role-chips-bar" data-wb-role-chips-bar></div>
+            <div class="wb-role-info-strip hidden" data-wb-role-info-strip></div>
+            <div class="wb-role-msg-scroll" data-wb-role-msg-scroll>
+              <div class="wb-role-msg-list" data-wb-role-msg-list></div>
+              <div class="wb-role-live-area hidden" data-wb-role-live-area></div>
+            </div>
+            <div class="wb-role-composer" data-wb-role-composer>
+              <div class="wb-role-composer-target${!cs.membersRoleFilter && subMembers.length > 0 ? "" : " hidden"}" data-wb-role-composer-target>
+                <span class="wb-role-composer-target-label">发给</span>
+                <select class="wb-select wb-role-target-select" data-wb-role-target-select aria-label="选择发送目标角色"></select>
+              </div>
+              <div class="wb-role-composer-row">
+                <textarea class="wb-role-input" data-wb-role-input rows="1" placeholder="输入消息发给角色..." ${subMembers.length ? "" : "disabled"}>${esc(initialDraft)}</textarea>
+                <button type="button" class="wb-btn primary wb-role-send-btn" data-wb-role-send disabled>发送</button>
+              </div>
+            </div>
+          </div>
+        </div>`;
+
+      bodyEl.querySelectorAll("[data-open-invite-role]").forEach((btn) => {
+        if (btn.dataset.boundMem) return;
+        btn.dataset.boundMem = "1";
+        btn.addEventListener("click", () => B?.openInviteRoleModal?.(chat.id));
+      });
+
+      const scroller = bodyEl.querySelector("[data-wb-role-msg-scroll]");
+      scroller?.addEventListener(
+        "scroll",
+        () => {
+          cs.roleMsgScrollTop = scroller.scrollTop;
+          cs.roleMsgWasAtBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
+        },
+        { passive: true },
+      );
+
+      scroller?.addEventListener("click", (ev) => {
+        const target = ev.target instanceof Element ? ev.target : null;
+        if (!target) return;
+        const latestChat = getChatById(chat.id) || chat;
+
+        const focusBtn = target.closest("[data-focus-member]");
+        if (focusBtn) {
+          const mid = focusBtn.getAttribute("data-focus-member") || "";
+          if (mid && getSubRoleMembers(latestChat).some((m) => m.id === mid)) {
+            cs.membersRoleFilter = mid;
+            cs.membersQuickTargetId = mid;
+            patchRoleMessagesView(latestChat, cs, bodyEl, { forceScrollBottom: true, restoreDraft: true });
+          }
+          return;
+        }
+
+        const mentionBtn = target.closest("[data-mention-id]");
+        if (mentionBtn) {
+          const mid = mentionBtn.getAttribute("data-mention-id") || "";
+          if (mid && getSubRoleMembers(latestChat).some((m) => m.id === mid)) {
+            cs.membersQuickTargetId = mid;
+            syncRoleComposerUi(latestChat, cs, bodyEl);
+            bodyEl.querySelector("[data-wb-role-input]")?.focus?.();
+          }
+          return;
+        }
+
+        const proseBtn = target.closest("[data-toggle-prose]");
+        if (proseBtn) {
+          const wrapEl = proseBtn.closest(".gc-prose-wrap");
+          if (wrapEl) {
+            const nextExpanded = wrapEl.classList.contains("is-collapsed");
+            B?.setProseWrapExpanded?.(wrapEl, chat.id, nextExpanded, { persist: true });
+          }
+          return;
+        }
+
+        const sysGroupBtn = target.closest("[data-toggle-sys-group]");
+        if (sysGroupBtn) {
+          const groupEl = sysGroupBtn.closest(".gc-sys-group");
+          if (groupEl) {
+            const nextExpanded = !groupEl.classList.contains("is-expanded");
+            B?.setSysGroupExpanded?.(groupEl, chat.id, nextExpanded, { persist: true });
+          }
+          return;
+        }
+
+        const sysPill = target.closest("[data-sys-pill]");
+        if (sysPill && sysPill.classList.contains("is-expandable")) {
+          const msgId = sysPill.getAttribute("data-sys-pill") || "";
+          const nextExpanded = !sysPill.classList.contains("is-expanded");
+          sysPill.classList.toggle("is-expanded", nextExpanded);
+          sysPill.setAttribute("aria-expanded", nextExpanded ? "true" : "false");
+          const textEl = sysPill.querySelector(".gc-system-text");
+          if (textEl && sysPill.hasAttribute("data-sys-full")) {
+            textEl.textContent = nextExpanded
+              ? sysPill.getAttribute("data-sys-full") || ""
+              : sysPill.getAttribute("data-sys-short") || "";
+          }
+          if (msgId && B?.state?.chatSystemPillExpandState) {
+            let map = B.state.chatSystemPillExpandState.get(chat.id);
+            if (!map) {
+              map = new Map();
+              B.state.chatSystemPillExpandState.set(chat.id, map);
+            }
+            map.set(msgId, nextExpanded);
+          }
+          if (!nextExpanded) B?.hydrateSystemPills?.(sysPill.parentElement || bodyEl, chat.id);
+          return;
+        }
+
+        const scrollMsgBtn = target.closest("[data-scroll-msg]");
+        if (scrollMsgBtn) {
+          const targetId = scrollMsgBtn.getAttribute("data-scroll-msg") || "";
+          const escTid = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(targetId) : targetId;
+          const insideEl = targetId ? scroller.querySelector(`[data-msg-id="${escTid}"]`) : null;
+          const mainEl = !insideEl && targetId ? document.querySelector(`#gc-msg-${escTid}`) : null;
+          const el = insideEl || mainEl;
+          if (el) {
+            el.scrollIntoView?.({ behavior: "smooth", block: "center" });
+            el.classList?.remove?.("gc-flash");
+            void el.offsetWidth;
+            el.classList?.add?.("gc-flash");
+          } else {
+            B?.showToast?.("原消息不在当前窗口内");
+          }
+          return;
+        }
+
+        const retryBtn = target.closest("[data-retry-msg-id]");
+        if (retryBtn && !retryBtn.disabled) {
+          B?.retryCollabFailedMessage?.(chat.id, retryBtn.getAttribute("data-retry-msg-id") || "");
+          return;
+        }
+
+        const forkBtn = target.closest("[data-fork-msg-id]");
+        if (forkBtn) {
+          B?.forkCollabChatAtMessage?.(chat.id, forkBtn.getAttribute("data-fork-msg-id") || "");
+          return;
+        }
+
+        const rewindBtn = target.closest("[data-rewind-cp-id]");
+        if (rewindBtn) {
+          B?.openRewindModal?.(chat.id, rewindBtn.getAttribute("data-rewind-cp-id") || "");
+          return;
+        }
+
+        const prefillBtn = target.closest("[data-prefill-channel]");
+        if (prefillBtn) {
+          B?.openSendChannelModal?.(chat.id, prefillBtn.getAttribute("data-prefill-channel") || "");
+          return;
+        }
+
+        const msgMoreBtn = target.closest("[data-toggle-msg-actions]");
+        if (msgMoreBtn) {
+          ev.stopPropagation();
+          const row = msgMoreBtn.closest(".gc-row");
+          if (row) {
+            const willOpen = !row.classList.contains("actions-open");
+            scroller.querySelectorAll(".gc-row.actions-open").forEach((r) => {
+              if (r !== row) r.classList.remove("actions-open");
+            });
+            row.classList.toggle("actions-open", willOpen);
+            msgMoreBtn.setAttribute("aria-expanded", willOpen ? "true" : "false");
+          }
+        }
+      });
+
+      const selectEl = bodyEl.querySelector("[data-wb-role-target-select]");
+      const inputEl = bodyEl.querySelector("[data-wb-role-input]");
+      const sendBtn = bodyEl.querySelector("[data-wb-role-send]");
+
+      selectEl?.addEventListener("change", () => {
+        const latestChat = getChatById(chat.id) || chat;
+        if (inputEl) {
+          const prevTarget = resolveRoleQuickTarget(latestChat, cs);
+          cs.roleMsgDrafts.set(getRoleDraftKey(cs, prevTarget), inputEl.value);
+        }
+        cs.membersQuickTargetId = selectEl.value || "";
+        syncRoleComposerUi(latestChat, cs, bodyEl, { restoreDraft: true });
+      });
+
+      inputEl?.addEventListener("input", () => {
+        const latestChat = getChatById(chat.id) || chat;
+        const targetMember = resolveRoleQuickTarget(latestChat, cs);
+        // Lock the selected target once the user starts typing so incoming SSE messages from another role never hijack the recipient
+        if (!cs.membersRoleFilter && !cs.membersQuickTargetId && targetMember?.id && inputEl.value.trim()) {
+          cs.membersQuickTargetId = targetMember.id;
+        }
+        cs.roleMsgDrafts.set(getRoleDraftKey(cs, targetMember), inputEl.value);
+        autoResizeRoleInput(inputEl);
+        if (sendBtn) {
+          sendBtn.disabled = !targetMember || Boolean(cs.roleMsgSending) || !inputEl.value.trim();
+        }
+      });
+
+      inputEl?.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing && ev.keyCode !== 229) {
+          ev.preventDefault();
+          void sendRoleDrawerMessage(chat.id, cs, bodyEl);
+        }
+      });
+
+      sendBtn?.addEventListener("click", () => {
+        void sendRoleDrawerMessage(chat.id, cs, bodyEl);
+      });
+
+      patchRoleMessagesView(chat, cs, bodyEl, { forceScrollBottom: !cs.roleMsgPendingHighlightId, restoreDraft: true });
+      if (inputEl && inputEl.value) autoResizeRoleInput(inputEl);
+    }
+
+    bodyEl.querySelectorAll("[data-wb-members-view]").forEach((btn) => {
+      if (btn.dataset.boundViewSwitch) return;
+      btn.dataset.boundViewSwitch = "1";
+      btn.addEventListener("click", () => {
+        const nextView = btn.getAttribute("data-wb-members-view") === "manage" ? "manage" : "messages";
+        if (cs.membersView === nextView) return;
+        const latestChat = getChatById(chat.id) || chat;
+        if (cs.membersView === "messages") {
+          const curInput = bodyEl.querySelector("[data-wb-role-input]");
+          if (curInput) {
+            const curTarget = resolveRoleQuickTarget(latestChat, cs);
+            cs.roleMsgDrafts.set(getRoleDraftKey(cs, curTarget), curInput.value);
+          }
+        }
+        cs.membersView = nextView;
+        renderMembersBody(latestChat, cs, bodyEl);
+      });
+    });
   }
 
   // ==================== Host Lifecycle Hooks Called by app.js ====================
@@ -11366,6 +12437,18 @@
     if (!activeTab) return;
 
     if (activeTab.kind === "members") {
+      if ((cs.membersView || "messages") === "messages") {
+        const slot = getChatSlot(chat.id);
+        const stageEl = slot?.nonBrowserStageEl;
+        if (stageEl?.querySelector("[data-wb-role-msg-view]")) {
+          patchRoleMessagesView(chat, cs, stageEl);
+          return;
+        }
+        if (stageEl) {
+          renderMembersBody(chat, cs, stageEl);
+          return;
+        }
+      }
       const editingId = B?.state?.chatEditingMember?.get(chat.id) || "";
       const activeForm = editingId
         ? queryChatSlot(chat.id, "[data-member-edit-form]")
@@ -11385,6 +12468,10 @@
         B?.state?.chatEditingMember?.delete(chat.id);
       }
       const nextSig = computeMembersSig(chat);
+      const unreadDot = queryChatSlot(chat.id, "[data-wb-msg-tab-unread]");
+      if (unreadDot) {
+        unreadDot.classList.toggle("hidden", getMemberRoleUnreadSet(chat).size === 0);
+      }
       if (nextSig !== cs.lastMembersSig) {
         renderWorkbenchShell({ forceBody: true });
       }
@@ -11402,11 +12489,21 @@
   }
 
   function onLiveTick(chat) {
-    if (!chat || B?.state?.splitView || isChatWorkbenchOpen(chat.id)) return;
-    if (B?.state?.activeView?.kind === "chat" && B.state.activeView.id === chat.id) {
-      const host = document.querySelector("#primaryPane [data-wb-overview-host]");
-      if (host) renderOverviewInto(chat, host);
+    if (!chat || B?.state?.splitView) return;
+    if (!(B?.state?.activeView?.kind === "chat" && B.state.activeView.id === chat.id)) return;
+    if (isChatWorkbenchOpen(chat.id)) {
+      const cs = wb.chatStates.get(chat.id);
+      const activeTab = cs?.tabs?.find((t) => t.id === cs.activeTabId);
+      if (activeTab?.kind === "members" && (cs.membersView || "messages") === "messages") {
+        const slot = getChatSlot(chat.id);
+        if (slot?.nonBrowserStageEl?.querySelector("[data-wb-role-msg-view]")) {
+          patchRoleMessagesView(chat, cs, slot.nonBrowserStageEl);
+        }
+      }
+      return;
     }
+    const host = document.querySelector("#primaryPane [data-wb-overview-host]");
+    if (host) renderOverviewInto(chat, host);
   }
 
   function toggleWorkbenchForChat(chatId, preferredKind = "") {
@@ -14986,6 +16083,8 @@
     isOverviewPinned: () => wb.overviewPinned,
     setOverviewPinned,
     openTab: openWorkbenchTab,
+    openRoleMessages,
+    isViewingRoleMessages,
     hide: hideWorkbench,
     hideWorkbench,
     close: hideWorkbench,

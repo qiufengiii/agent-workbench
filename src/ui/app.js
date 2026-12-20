@@ -113,8 +113,9 @@ const state = {
 
   // Per-chat collaboration group UI state
   groupMembersOpen: false,
-  chatMemberFilter: new Map(), // chatId -> memberId | ""
+  chatMemberFilter: new Map(), // legacy inert map kept for backward compatibility
   chatEditingMember: new Map(), // chatId -> memberId | ""
+  chatRoleUnread: new Map(), // chatId -> Set<memberId>
   chatReplyTo: new Map(), // chatId -> replyTo | null
   chatSelectedMentions: new Map(), // chatId -> Map(label -> { memberId, role, label })
   chatWorkerExpandState: new Map(), // chatId -> Map(msgId -> boolean)
@@ -4229,14 +4230,25 @@ async function navigateToSearchMatch({ kind, id, messageId = "", entryId = "", r
       return;
     }
 
-    if (targetMsgId && state.chatMemberFilter.get(targetId)) {
-      const activeFilter = state.chatMemberFilter.get(targetId);
+    if (targetMsgId) {
       const targetMsg = (chat.timeline || []).find((m) => m.id === targetMsgId);
-      const visibleUnderFilter =
-        targetMsg &&
-        (targetMsg.sender?.memberId === activeFilter ||
-          (Array.isArray(targetMsg.mentions) && targetMsg.mentions.some((x) => x.memberId === activeFilter)));
-      if (!visibleUnderFilter) {
+      const isSubOnlyMsg = targetMsg && !shouldShowInMainTimeline(chat, targetMsg);
+      if (isSubOnlyMsg && window.AgentWorkbench?.openRoleMessages) {
+        let targetRoleId = "";
+        if (targetMsg.kind === "member" && targetMsg.sender?.memberId) {
+          targetRoleId = targetMsg.sender.memberId;
+        } else if (targetMsg.kind === "owner") {
+          targetRoleId = getOwnerMessageTargets(chat, targetMsg).subTargets[0]?.memberId || "";
+        } else if (targetMsg.kind === "system") {
+          targetRoleId = classifySystemEventForSubRoles(chat, targetMsg).targetMemberIds[0] || "";
+        }
+        navigateTo({ kind: "chat", id: targetId }, { force: true });
+        requestAnimationFrame(() => {
+          window.AgentWorkbench?.openRoleMessages?.(targetId, targetRoleId, { messageId: targetMsgId });
+        });
+        return;
+      }
+      if (state.chatMemberFilter.get(targetId)) {
         state.chatMemberFilter.delete(targetId);
       }
     }
@@ -7786,11 +7798,382 @@ function renderWorkspace({ force = false } = {}) {
 
 // ==================== In-Place Live WorkLog & Attached Composer Bar ====================
 
-function getSortedBusyMembers(chat, { activeFilter = "", onlyActiveBubble = false } = {}) {
+function isModeratorMemberLike(member) {
+  if (!member || typeof member !== "object") return false;
+  return !member.role || member.role === "moderator";
+}
+
+function getChatSubRoleMembers(chat) {
+  const members = Array.isArray(chat?.members) ? chat.members : [];
+  return sortMembersForDisplay(members.filter((m) => m && m.role && m.role !== "moderator"));
+}
+
+function getOwnerMessageTargets(chat, ev) {
+  const mentions = Array.isArray(ev?.mentions) ? ev.mentions : [];
+  if (!mentions.length) {
+    return { hasModeratorMention: false, subTargets: [], onlySubTargets: false };
+  }
+  const memberById = new Map((chat?.members || []).map((m) => [m.id, m]));
+  let hasModeratorMention = false;
+  const subTargets = [];
+  const seenSubIds = new Set();
+  for (const ref of mentions) {
+    if (!ref || typeof ref !== "object") continue;
+    const mid = String(ref.memberId || "").trim();
+    const live = mid ? memberById.get(mid) : null;
+    const role = String(live?.role || ref.role || "").trim();
+    if (!role || role === "moderator") {
+      hasModeratorMention = true;
+      continue;
+    }
+    const key = mid || String(ref.label || "").trim();
+    if (key && !seenSubIds.has(key)) {
+      seenSubIds.add(key);
+      subTargets.push({ memberId: mid, role, label: String(live?.label || ref.label || "").trim() });
+    }
+  }
+  return {
+    hasModeratorMention,
+    subTargets,
+    onlySubTargets: subTargets.length > 0 && !hasModeratorMention,
+  };
+}
+
+function classifySystemEventForSubRoles(chat, ev) {
+  const empty = { showInMain: true, isSubRoleEvent: false, targetMemberIds: [] };
+  if (!ev || ev.kind !== "system") return empty;
+  const members = Array.isArray(chat?.members) ? chat.members : [];
+  const memberById = new Map(members.map((m) => [m.id, m]));
+  const subMembers = members.filter((m) => m && m.role && m.role !== "moderator");
+  const modMembers = members.filter((m) => m && (!m.role || m.role === "moderator"));
+  const meta = ev.meta && typeof ev.meta === "object" ? ev.meta : null;
+  const evType = String(meta?.eventType || "").trim();
+
+  const resolveIsSubMemberId = (id, roleHint = "") => {
+    const cleanId = String(id || "").trim();
+    const live = cleanId ? memberById.get(cleanId) : null;
+    const role = String(live?.role || roleHint || "").trim();
+    if (role === "moderator") return false;
+    if (role && role !== "system") return true;
+    return false;
+  };
+
+  if (Array.isArray(meta?.workers) && meta.workers.length > 0) {
+    const subIds = [];
+    let hasMod = false;
+    for (const w of meta.workers) {
+      if (!w || typeof w !== "object") continue;
+      const wid = String(w.memberId || "").trim();
+      const wRole = String(w.role || memberById.get(wid)?.role || "").trim();
+      if (wRole === "moderator") {
+        hasMod = true;
+      } else {
+        if (wid && !subIds.includes(wid)) subIds.push(wid);
+      }
+    }
+    if (
+      evType === "team_allocated" ||
+      evType === "member_spawned" ||
+      evType === "dispatch_batch_done" ||
+      subIds.length > 0
+    ) {
+      return {
+        showInMain: hasMod && evType !== "team_allocated" && evType !== "member_spawned" && evType !== "dispatch_batch_done",
+        isSubRoleEvent: true,
+        targetMemberIds: subIds,
+      };
+    }
+  }
+
+  if (
+    evType === "member_spawned" ||
+    evType === "team_allocated" ||
+    evType === "member_retired" ||
+    evType === "member_context_reset" ||
+    evType === "zombie_busy_recovered" ||
+    evType === "turn_verification_failed" ||
+    evType === "collab_recovery_resume_fallback" ||
+    evType === "collab_message_retry" ||
+    evType === "context_compacted"
+  ) {
+    const metaMid = String(meta?.memberId || "").trim();
+    const metaRole = String(meta?.role || "").trim();
+    if (metaMid || metaRole) {
+      if (resolveIsSubMemberId(metaMid, metaRole)) {
+        return {
+          showInMain: false,
+          isSubRoleEvent: true,
+          targetMemberIds: metaMid ? [metaMid] : [],
+        };
+      }
+      if (evType !== "member_retired") return empty;
+    }
+    if (evType === "member_retired") {
+      const removedIds = Array.isArray(meta?.removedMemberIds)
+        ? meta.removedMemberIds.map((x) => String(x || "").trim()).filter(Boolean)
+        : [];
+      return { showInMain: false, isSubRoleEvent: true, targetMemberIds: removedIds };
+    }
+    if (evType === "member_spawned" || evType === "team_allocated") {
+      return { showInMain: false, isSubRoleEvent: true, targetMemberIds: metaMid ? [metaMid] : [] };
+    }
+  }
+
+  const senderRole = String(ev.sender?.role || "").trim();
+  const senderMid = String(ev.sender?.memberId || "").trim();
+  const senderLabel = String(ev.sender?.label || "").trim();
+  if (senderRole && senderRole !== "system" && senderRole !== "moderator") {
+    return {
+      showInMain: false,
+      isSubRoleEvent: true,
+      targetMemberIds: senderMid ? [senderMid] : [],
+    };
+  }
+  if (ev.sender?.roleTag === "MR 评审" && senderLabel) {
+    const matched = subMembers.filter((m) => m.label === senderLabel).map((m) => m.id);
+    return { showInMain: false, isSubRoleEvent: true, targetMemberIds: matched };
+  }
+
+  const text = String(ev.text || "").trim();
+  if (text && !/^已创建协作对话/.test(text) && !/^已从对话/.test(text)) {
+    const isGlobalSys =
+      evType === "chat_rewound" ||
+      evType === "chat_forked" ||
+      evType === "collab_checkpoint_saved" ||
+      evType === "collab_recovery_discarded" ||
+      evType === "collab_recovery_started" ||
+      evType === "browser_watch_triggered" ||
+      evType === "browser_watch_timeout" ||
+      senderLabel === "外部回发";
+    if (!isGlobalSys) {
+      const matchedSubIds = [];
+      let matchedMod = false;
+      const isSubScopedPrefix =
+        senderLabel === "Worktree" ||
+        senderLabel === "完工自检" ||
+        senderLabel === "重试执行" ||
+        senderLabel === "防卡死看门狗" ||
+        /拉入「/.test(text) ||
+        /已清空「/.test(text) ||
+        /已打断「/.test(text) ||
+        /已取消「/.test(text) ||
+        /已移出「/.test(text) ||
+        /已清理\s+\d+\s+个空闲动态角色/.test(text) ||
+        /本轮已中止/.test(text);
+      if (isSubScopedPrefix) {
+        for (const m of subMembers) {
+          if (!m.label) continue;
+          if (
+            text.includes(`「${m.label}」`) ||
+            text.includes(`「@${m.label}」`) ||
+            text.startsWith(`${m.label} 本轮已中止`)
+          ) {
+            if (!matchedSubIds.includes(m.id)) matchedSubIds.push(m.id);
+          }
+        }
+        for (const m of modMembers) {
+          if (!m.label) continue;
+          if (
+            text.includes(`「${m.label}」`) ||
+            text.includes(`「@${m.label}」`) ||
+            text.startsWith(`${m.label} 本轮已中止`)
+          ) {
+            matchedMod = true;
+          }
+        }
+        if (matchedSubIds.length > 0 && !matchedMod) {
+          return { showInMain: false, isSubRoleEvent: true, targetMemberIds: matchedSubIds };
+        }
+      }
+    }
+  }
+  return empty;
+}
+
+function shouldShowInMainTimeline(chat, ev) {
+  if (!ev || typeof ev !== "object") return false;
+  if (ev.kind === "owner") {
+    return !getOwnerMessageTargets(chat, ev).onlySubTargets;
+  }
+  if (ev.kind === "member") {
+    const role = String(ev.sender?.role || "").trim();
+    return !role || role === "moderator";
+  }
+  if (ev.kind === "system") {
+    return classifySystemEventForSubRoles(chat, ev).showInMain;
+  }
+  return true;
+}
+
+function shouldShowInRoleDrawerTimeline(chat, ev, roleFilter = "") {
+  if (!ev || typeof ev !== "object") return false;
+  const targetId = String(roleFilter || "").trim();
+  if (ev.kind === "member") {
+    const role = String(ev.sender?.role || "").trim();
+    if (!role || role === "moderator") return false;
+    if (!targetId) return true;
+    return String(ev.sender?.memberId || "") === targetId;
+  }
+  if (ev.kind === "owner") {
+    const targets = getOwnerMessageTargets(chat, ev);
+    if (!targets.subTargets.length) return false;
+    if (!targetId) return true;
+    return targets.subTargets.some((t) => t.memberId === targetId);
+  }
+  if (ev.kind === "system") {
+    const cls = classifySystemEventForSubRoles(chat, ev);
+    if (!cls.isSubRoleEvent) return false;
+    if (!targetId) return true;
+    return cls.targetMemberIds.includes(targetId);
+  }
+  return false;
+}
+
+function getRoleDrawerTimelineItems(chat, roleFilter = "") {
+  const fullTimeline = Array.isArray(chat?.timeline) ? chat.timeline : [];
+  return fullTimeline.filter((ev) => shouldShowInRoleDrawerTimeline(chat, ev, roleFilter));
+}
+
+function getRoleUnreadSet(chatId, { create = false } = {}) {
+  if (!chatId || !state.chatRoleUnread) return null;
+  let set = state.chatRoleUnread.get(chatId) || null;
+  if (!set && create) {
+    set = new Set();
+    state.chatRoleUnread.set(chatId, set);
+  }
+  return set;
+}
+
+function getUnreadSubRoleIds(chat) {
+  if (!chat?.id) return [];
+  const raw = state.chatRoleUnread?.get?.(chat.id);
+  if (!raw || raw.size === 0) return [];
+  const subIds = new Set(getChatSubRoleMembers(chat).map((m) => m.id));
+  const out = [];
+  for (const mid of raw) {
+    if (subIds.has(mid)) out.push(mid);
+  }
+  return out;
+}
+
+function clearRoleUnread(chatId, memberId = "") {
+  const set = state.chatRoleUnread?.get?.(chatId);
+  if (!set) return false;
+  if (!memberId) {
+    if (set.size === 0) return false;
+    set.clear();
+    return true;
+  }
+  return set.delete(memberId);
+}
+
+function markSubRoleUnreadIfHidden(chat, msg) {
+  if (!chat?.id || !msg || msg.kind !== "member") return false;
+  const role = String(msg.sender?.role || "").trim();
+  const mid = String(msg.sender?.memberId || "").trim();
+  if (!mid || !role || role === "moderator") return false;
+  const visibleInDrawer =
+    !state.splitView &&
+    Boolean(window?.AgentWorkbench?.isViewingRoleMessages?.(chat.id, mid));
+  if (visibleInDrawer) return false;
+  const set = getRoleUnreadSet(chat.id, { create: true });
+  if (!set) return false;
+  const had = set.has(mid);
+  set.add(mid);
+  return !had;
+}
+
+function buildTopbarMembersPillState(chat) {
+  const members = Array.isArray(chat?.members) ? chat.members : [];
+  const subMembers = members.filter((m) => m && m.role && m.role !== "moderator");
+  const busySubMembers = subMembers.filter((m) => Boolean(m.runtime?.busy || m.runtime?.inTurn));
+  const allBusyCount = members.filter((m) => Boolean(m.runtime?.busy || m.runtime?.inTurn)).length;
+  const interruptedSubCount = subMembers.filter(
+    (m) => !(m.runtime?.busy || m.runtime?.inTurn) && m.status === "interrupted",
+  ).length;
+  const interruptedAllCount = members.filter(
+    (m) => !(m.runtime?.busy || m.runtime?.inTurn) && m.status === "interrupted",
+  ).length;
+  const unreadIds = getUnreadSubRoleIds(chat);
+  const subBusyCount = busySubMembers.length;
+  const interruptedCount = subBusyCount > 0 ? 0 : interruptedSubCount || interruptedAllCount;
+
+  const titleParts = [`查看角色消息与成员管理 (${members.length} 人`];
+  if (subBusyCount > 0) {
+    const activeLines = busySubMembers.slice(0, 3).map((m) => {
+      const act = typeof normalizeLiveActivityText === "function"
+        ? normalizeLiveActivityText(m.runtime?.lastActivity || "")
+        : String(m.runtime?.lastActivity || "").trim();
+      return act ? `${m.label}: ${act.slice(0, 40)}` : m.label;
+    });
+    const more = subBusyCount > 3 ? ` 等${subBusyCount}位` : "";
+    titleParts.push(` · ${subBusyCount} 运行中: ${activeLines.join("；")}${more}`);
+  } else if (allBusyCount > 0) {
+    titleParts.push(` · 主管理运行中`);
+  } else if (interruptedCount > 0) {
+    titleParts.push(` · ${interruptedCount} 断点中断`);
+  }
+  if (unreadIds.length > 0) {
+    const memberById = new Map(subMembers.map((m) => [m.id, m]));
+    const unreadLabels = unreadIds.slice(0, 3).map((id) => memberById.get(id)?.label || id);
+    titleParts.push(` · 有新消息: ${unreadLabels.join("、")}`);
+  }
+  titleParts.push(")");
+
+  return {
+    totalCount: members.length,
+    subCount: subMembers.length,
+    subBusyCount,
+    allBusyCount,
+    interruptedCount,
+    unreadCount: unreadIds.length,
+    title: titleParts.join(""),
+  };
+}
+
+function syncTopbarMembersPill(container, chat) {
+  if (!container || !chat) return;
+  const info = buildTopbarMembersPillState(chat);
+  const pill = container.querySelector(".gc-topbar-members-pill[data-toggle-members]");
+  if (!pill) return;
+  pill.title = info.title;
+  const countTextEl = pill.querySelector(".gc-member-count-text");
+  if (countTextEl) {
+    const nextTxt = `${info.totalCount}人`;
+    if (countTextEl.textContent !== nextTxt) countTextEl.textContent = nextTxt;
+  }
+  const busyDot = pill.querySelector("[data-topbar-busy-dot]");
+  if (busyDot) busyDot.classList.toggle("hidden", info.subBusyCount === 0);
+  const runCountEl = pill.querySelector("[data-topbar-running-count]");
+  if (runCountEl) {
+    runCountEl.classList.toggle("hidden", info.subBusyCount === 0);
+    const nextRunTxt = info.subBusyCount > 0 ? `${info.subBusyCount}运行` : "";
+    if (runCountEl.textContent !== nextRunTxt) runCountEl.textContent = nextRunTxt;
+  }
+  const intDot = pill.querySelector("[data-topbar-interrupted-dot]");
+  if (intDot) intDot.classList.toggle("hidden", info.subBusyCount > 0 || info.interruptedCount === 0);
+  const unreadDot = pill.querySelector("[data-topbar-unread-dot]");
+  if (unreadDot) unreadDot.classList.toggle("hidden", info.unreadCount === 0);
+  pill.classList.toggle("has-sub-running", info.subBusyCount > 0);
+  pill.classList.toggle("has-sub-unread", info.unreadCount > 0);
+}
+
+function syncAllTopbarMembersPillsForChat(chatId) {
+  if (!chatId) return;
+  const chat = state.chats.find((c) => c.id === chatId);
+  if (!chat) return;
+  const panes = typeof getVisibleChatPanes === "function" ? getVisibleChatPanes(chatId) : [];
+  for (const { container } of panes) {
+    syncTopbarMembersPill(container, chat);
+  }
+}
+
+function getSortedBusyMembers(chat, { activeFilter = "", onlyActiveBubble = false, onlyModerator = false } = {}) {
   const members = chat?.members || [];
   const indexed = [];
   for (let i = 0; i < members.length; i++) {
     const m = members[i];
+    if (onlyModerator && !isModeratorMemberLike(m)) continue;
     const rt = m.runtime || {};
     if (onlyActiveBubble) {
       if (!rt.busy) continue;
@@ -8624,7 +9007,7 @@ function renderMemberDrawerProgressHtml(chat, m) {
     </div>`;
 }
 
-function renderLiveMemberBubbleHtml(chat, m, { isParallel = false } = {}) {
+function renderLiveMemberBubbleHtml(chat, m, { isParallel = false, idPrefix = "gc-live-" } = {}) {
   const rt = m.runtime || {};
   const wl = Array.isArray(rt.liveWorkLog) ? rt.liveWorkLog : [];
   const elapsed = rt.startedAt ? fmtDuration(Math.max(0, Date.now() - rt.startedAt)) : "";
@@ -8655,7 +9038,7 @@ function renderLiveMemberBubbleHtml(chat, m, { isParallel = false } = {}) {
       state.openQueuePopover.memberId === m.id,
   );
   return `
-  <div class="gc-row gc-row-member gc-row-live" id="gc-live-${esc(m.id)}" data-role="${esc(m.role || "moderator")}">
+  <div class="gc-row gc-row-member gc-row-live" id="${esc(idPrefix)}${esc(m.id)}" data-role="${esc(m.role || "moderator")}">
     ${renderRoleAvatar(m.role, { size: "md", label: m.label, busy: true, instanceBadge, title: getMemberTooltip(m) })}
     <div class="gc-msg-col">
       <div class="gc-msg-head">
@@ -8701,7 +9084,9 @@ function syncAttachedBarVisibility(container, chat) {
     bar.classList.add("hidden");
     return;
   }
-  const busyMembers = getSortedBusyMembers(chat);
+  const busyMembers = getSortedBusyMembers(chat, { onlyModerator: true }).filter(
+    (m) => m && (!m.role || m.role === "moderator"),
+  );
   if (busyMembers.length === 0) {
     bar.classList.add("hidden");
     return;
@@ -8747,11 +9132,14 @@ function updateLiveAreaForSlot(slotName, container, view, { skipAutoScroll = fal
     !shouldSuppressTimelineAutoScroll(container, "chat", chat.id);
   const wasAtBottom = !scroller || scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
 
-  const activeFilter = state.chatMemberFilter.get(chat.id) || "";
-  const busyMembers = getSortedBusyMembers(chat);
-  const activeBusy = getSortedBusyMembers(chat, { activeFilter, onlyActiveBubble: true });
-  const runningCount = (chat.members || []).filter((m) => m.runtime?.busy || m.runtime?.inTurn).length;
-  const activeInterruptible = (chat.members || []).filter(
+  // Main chat strictly renders only moderator live streams; sub-role running state converges to the topbar members pill
+  const isModFn = (m) => Boolean(m && (!m.role || m.role === "moderator"));
+  const busyMembers = getSortedBusyMembers(chat, { onlyModerator: true }).filter(isModFn);
+  const activeBusy = getSortedBusyMembers(chat, { onlyModerator: true, onlyActiveBubble: true }).filter(isModFn);
+  const allMembers = Array.isArray(chat.members) ? chat.members : [];
+  const subBusyMembers = allMembers.filter((m) => m && m.role && m.role !== "moderator" && (m.runtime?.busy || m.runtime?.inTurn));
+  const runningCount = allMembers.filter((m) => m.runtime?.busy || m.runtime?.inTurn).length;
+  const activeInterruptible = allMembers.filter(
     (m) => m.runtime?.busy || m.runtime?.inTurn || (m.runtime?.pendingCount || 0) > 0,
   );
   const isParallelRun = busyMembers.length >= 2;
@@ -8760,6 +9148,30 @@ function updateLiveAreaForSlot(slotName, container, view, { skipAutoScroll = fal
   const dispatch = chat.activeDispatch && chat.activeDispatch.status === "running" ? chat.activeDispatch : null;
   const dispatchTasks = Array.isArray(dispatch?.tasks) ? dispatch.tasks : [];
   const dispatchDone = dispatchTasks.filter((t) => t.status === "done").length;
+
+  const syncPillInDom = () => {
+    if (typeof syncTopbarMembersPill === "function") {
+      syncTopbarMembersPill(container, chat);
+      return;
+    }
+    const membersPillEl = container.querySelector(".gc-topbar-members-pill[data-toggle-members]");
+    if (!membersPillEl) return;
+    const subBusyCount = subBusyMembers.length;
+    const interruptedCount = allMembers.filter(
+      (m) => !(m.runtime?.busy || m.runtime?.inTurn) && m.status === "interrupted",
+    ).length;
+    const pulseEl = membersPillEl.querySelector("[data-topbar-busy-dot]");
+    if (pulseEl) pulseEl.classList.toggle("hidden", subBusyCount === 0);
+    const runCountEl = membersPillEl.querySelector("[data-topbar-running-count]");
+    if (runCountEl) {
+      runCountEl.classList.toggle("hidden", subBusyCount === 0);
+      runCountEl.textContent = subBusyCount > 0 ? `${subBusyCount}运行` : "";
+    }
+    const intDotEl = membersPillEl.querySelector("[data-topbar-interrupted-dot]");
+    if (intDotEl) intDotEl.classList.toggle("hidden", subBusyCount > 0 || interruptedCount === 0);
+    membersPillEl.classList.toggle("has-sub-running", subBusyCount > 0);
+    membersPillEl.title = `查看角色消息与成员管理 (${allMembers.length} 人${subBusyCount > 0 ? ` · ${subBusyCount} 运行中` : runningCount > 0 ? " · 主管理运行中" : interruptedCount > 0 ? ` · ${interruptedCount} 断点中断` : ""})`;
+  };
 
   const stopBtn = container.querySelector("[data-t3-inline-stop]");
   if (stopBtn) {
@@ -8780,7 +9192,7 @@ function updateLiveAreaForSlot(slotName, container, view, { skipAutoScroll = fal
       const diffSig = rt.diffStats ? `${rt.diffStats.added || 0}/${rt.diffStats.removed || 0}` : "";
       return `${m.id}:${m.specialty || ""}:${m.currentTask || ""}:${rt.busy ? 1 : 0}:${rt.inTurn ? 1 : 0}:${rt.startedAt || 0}:${rt.depsWarming ? 1 : 0}:${computePendingJobsSig(rt)}:${rt.lastActivity || ""}:${diffSig}:${computeLiveWorkLogSig(wl, rt.lastActivity)}:${stepsOpen}:${computeMemberProgressSig(m)}`;
     }),
-    ...(chat.members || []).map((m) => {
+    ...allMembers.map((m) => {
       const p = m.runtime?.progress;
       const v = m.runtime?.verification;
       return `${m.id}:${m.status || ""}:${m.runtime?.busy ? 1 : 0}:${m.runtime?.compacting ? 1 : 0}:${m.runtime?.compactingMode || ""}:${p?.source || ""}:${p?.percent ?? ""}:${p?.status || ""}:${p?.currentStepIndex || 0}:${p?.currentDetail || ""}:${v?.status || ""}:${v?.attempts || 0}:${v?.checkedAt || 0}`;
@@ -8790,9 +9202,10 @@ function updateLiveAreaForSlot(slotName, container, view, { skipAutoScroll = fal
     syncFailedMessageRetryButtons(container, chat);
   }
 
-  const liveKey = `chat:${chat.id}|f:${activeFilter}|${liveSig}`;
+  const liveKey = `chat:${chat.id}|main|${liveSig}`;
   const barNeedsHydration = Boolean(bar && busyMembers.length > 0 && !hasAttachedBarContent(bar));
   if (state.liveRenderKeys[slotName] === liveKey && !barNeedsHydration) {
+    syncPillInDom();
     syncAttachedBarVisibility(container, chat);
     syncQueuePopoverForContainer(container, chat);
     const askChanged = window.WorkbenchAskUserQuestion?.syncHost?.(container, chat, {
@@ -8967,47 +9380,7 @@ function updateLiveAreaForSlot(slotName, container, view, { skipAutoScroll = fal
     }
   }
 
-  // In-place sync of secondary member filter chips (status dot, interrupted state, and rich tooltip)
-  const memberById = new Map((chat.members || []).map((m) => [m.id, m]));
-  const interruptedCount = (chat.members || []).filter(
-    (m) => !(m.runtime?.busy || m.runtime?.inTurn) && m.status === "interrupted",
-  ).length;
-  container.querySelectorAll(".gc-filter-chip[data-filter-member]").forEach((chip) => {
-    const mid = chip.getAttribute("data-filter-member");
-    if (!mid) return;
-    const m = memberById.get(mid);
-    if (!m) return;
-    chip.title = getMemberTooltip(m);
-    const ver = normalizeMemberVerification(m);
-    const isBusy = Boolean(m.runtime?.busy || m.runtime?.inTurn);
-    const isInterrupted = !isBusy && m.status === "interrupted";
-    chip.classList.toggle("is-interrupted", isInterrupted);
-    const dotEl = chip.querySelector(".status-dot");
-    if (dotEl) {
-      const qCount = m.runtime?.pendingCount || 0;
-      const showFailed = !isBusy && ver?.status === "failed";
-      const showRetry = ver?.status === "retrying";
-      dotEl.className = `status-dot ${
-        isBusy
-          ? "is-running"
-          : isInterrupted || m.status === "paused" || qCount > 0 || showRetry
-            ? "amber"
-            : m.status === "error" || m.status === "failed" || showFailed
-              ? "red"
-              : "idle"
-      }`;
-    }
-  });
-
-  const pulseEl = container.querySelector("[data-topbar-busy-dot]");
-  if (pulseEl) pulseEl.classList.toggle("hidden", runningCount === 0);
-  const intDotEl = container.querySelector("[data-topbar-interrupted-dot]");
-  if (intDotEl) intDotEl.classList.toggle("hidden", runningCount > 0 || interruptedCount === 0);
-  const membersPillEl = container.querySelector(".gc-topbar-members-pill[data-toggle-members]");
-  if (membersPillEl) {
-    const totalM = (chat.members || []).length;
-    membersPillEl.title = `在右侧工作台查看或管理群成员 (${totalM} 人${runningCount > 0 ? `，${runningCount} 运行中` : interruptedCount > 0 ? `，${interruptedCount} 断点中断` : ""})`;
-  }
+  syncPillInDom();
 
   if (canAutoScroll && wasAtBottom) {
     if (typeof setTimelineScrollTopProgrammatic === "function") {
@@ -9215,12 +9588,17 @@ function getMemberTooltip(m) {
 
 function focusMemberInChat(chatId, memberId, { container = null } = {}) {
   if (!chatId || !memberId) return;
-  const activeFilter = state.chatMemberFilter.get(chatId) || "";
-  if (activeFilter && activeFilter !== memberId) {
-    state.chatMemberFilter.set(chatId, "");
-    renderWorkspace({ force: true });
-    const latestChat = state.chats.find((c) => c.id === chatId);
-    if (latestChat) window.AgentWorkbench?.onChatUpdated?.(latestChat);
+  const chat = state.chats.find((c) => c.id === chatId);
+  const targetMember = chat?.members?.find((m) => m.id === memberId) || null;
+  if (targetMember && targetMember.role && targetMember.role !== "moderator") {
+    if (window.AgentWorkbench?.openRoleMessages) {
+      window.AgentWorkbench.openRoleMessages(chatId, memberId);
+      return;
+    }
+    if (window.AgentWorkbench) {
+      window.AgentWorkbench.openTab(chatId, { kind: "members", title: "群成员" });
+      return;
+    }
   }
   const host = container && container.isConnected
     ? container
@@ -9247,8 +9625,7 @@ function focusMemberInChat(chatId, memberId, { container = null } = {}) {
       return;
     }
   }
-  const chat = state.chats.find((c) => c.id === chatId);
-  const exists = chat?.members?.some((m) => m.id === memberId);
+  const exists = Boolean(targetMember);
   if (exists && window.AgentWorkbench) {
     window.AgentWorkbench.openTab(chatId, { kind: "members", title: "群成员" });
   } else if (exists) {
@@ -9440,9 +9817,10 @@ function systemPillIconHtml(level) {
   return SVG.sysInfo;
 }
 
-function renderSystemTimelineItemHtml(chat, item, memberById) {
+function renderSystemTimelineItemHtml(chat, item, memberById, { msgIdPrefix = "gc-msg-" } = {}) {
   const meta = item.meta && typeof item.meta === "object" ? item.meta : null;
   const evType = meta?.eventType || "";
+  const rowDomId = `${msgIdPrefix}${item.id}`;
 
   if (evType === "dispatch_batch_done") {
     const workers = Array.isArray(meta.workers) ? meta.workers : [];
@@ -9471,7 +9849,7 @@ function renderSystemTimelineItemHtml(chat, item, memberById) {
       })
       .join("");
     return `
-      <div class="gc-system-row gc-system-card-row" id="gc-msg-${esc(item.id)}" data-msg-id="${esc(item.id)}">
+      <div class="gc-system-row gc-system-card-row" id="${esc(rowDomId)}" data-msg-id="${esc(item.id)}">
         <div class="gc-alloc-card is-batch-done">
           <div class="gc-alloc-head">
             <span class="gc-alloc-icon">${failed > 0 ? SVG.x : SVG.check}</span>
@@ -9485,7 +9863,7 @@ function renderSystemTimelineItemHtml(chat, item, memberById) {
 
   if ((evType === "team_allocated" || evType === "member_spawned") && Array.isArray(meta.workers) && meta.workers.length) {
     return `
-      <div class="gc-system-row gc-system-card-row" id="gc-msg-${esc(item.id)}" data-msg-id="${esc(item.id)}">
+      <div class="gc-system-row gc-system-card-row" id="${esc(rowDomId)}" data-msg-id="${esc(item.id)}">
         ${renderAllocationCardHtml(
           chat,
           {
@@ -9514,7 +9892,7 @@ function renderSystemTimelineItemHtml(chat, item, memberById) {
     const retiredText = `已回收移出${meta.reason ? ` · ${meta.reason}` : ""}`;
     const isExpanded = Boolean(state.chatSystemPillExpandState.get(chat.id)?.get(item.id));
     return `
-      <div class="gc-system-row" id="gc-msg-${esc(item.id)}" data-msg-id="${esc(item.id)}">
+      <div class="gc-system-row" id="${esc(rowDomId)}" data-msg-id="${esc(item.id)}">
         <div class="gc-system-pill level-info is-retired${isExpanded ? " is-expanded is-expandable" : ""}" data-sys-pill="${esc(item.id)}" title="${esc(`${meta.memberLabel || "角色"} ${retiredText}`)}">
           <span class="gc-system-icon" aria-hidden="true">${SVG.sysInfo}</span>
           <span class="gc-role-badge gc-role-${esc(role)}">${esc(meta.memberLabel || "角色")}</span>
@@ -9526,7 +9904,7 @@ function renderSystemTimelineItemHtml(chat, item, memberById) {
   const rawText = String(item.text || "").trim();
   if (/^已创建协作对话/.test(rawText)) {
     return `
-      <div class="gc-system-row gc-system-created-row" id="gc-msg-${esc(item.id)}" data-msg-id="${esc(item.id)}">
+      <div class="gc-system-row gc-system-created-row" id="${esc(rowDomId)}" data-msg-id="${esc(item.id)}">
         <span class="gc-system-quiet-note">${esc(rawText)}</span>
       </div>`;
   }
@@ -9540,7 +9918,7 @@ function renderSystemTimelineItemHtml(chat, item, memberById) {
     : "";
 
   return `
-    <div class="gc-system-row" id="gc-msg-${esc(item.id)}" data-msg-id="${esc(item.id)}">
+    <div class="gc-system-row" id="${esc(rowDomId)}" data-msg-id="${esc(item.id)}">
       <div class="gc-system-pill level-${esc(level)}${formatted.simplified || isExpanded ? " is-expandable" : ""}${isExpanded ? " is-expanded" : ""}" data-sys-pill="${esc(item.id)}"${extraAttrs} title="${esc(formatted.full)}">
         <span class="gc-system-icon" aria-hidden="true">${systemPillIconHtml(level)}</span>
         <span class="gc-system-text">${esc(shownText)}</span>
@@ -9589,16 +9967,16 @@ function aggregateWorkLogMeta(item) {
   };
 }
 
-function renderSystemGroupHtml(chat, run, memberById) {
+function renderSystemGroupHtml(chat, run, memberById, { msgIdPrefix = "gc-msg-" } = {}) {
   const firstId = run[0]?.id || "group";
-  const groupKey = `sys:${firstId}`;
+  const groupKey = `${msgIdPrefix === "gc-msg-" ? "sys" : "role-sys"}:${firstId}`;
   const expanded = Boolean(state.chatSystemGroupExpandState.get(chat.id)?.get(groupKey));
   const hasError = run.some((x) => x.level === "error");
 
   const last = run[run.length - 1];
   const latestHintRaw = last?.meta?.title || last?.text || "";
   const latestHint = formatSystemTimelineText(latestHintRaw).text.slice(0, 56);
-  const itemsHtml = run.map((sysItem) => renderSystemTimelineItemHtml(chat, sysItem, memberById)).join("");
+  const itemsHtml = run.map((sysItem) => renderSystemTimelineItemHtml(chat, sysItem, memberById, { msgIdPrefix })).join("");
 
   return `
     <div class="gc-sys-group ${expanded ? "is-expanded" : ""}" data-sys-group="${esc(groupKey)}">
@@ -10499,11 +10877,10 @@ function detectChatMentionTrigger(chat, value, cursorPos) {
   return { startIndex: atIdx, query };
 }
 
-function renderCollabMemberDrawerHtml(chat) {
+function renderCollabMemberDrawerHtml(chat, { embedded = false } = {}) {
   const rawMembers = chat.members || [];
   const members = sortMembersForDisplay(rawMembers);
   const editingId = state.chatEditingMember.get(chat.id) || "";
-  const activeFilter = state.chatMemberFilter.get(chat.id) || "";
   const devMembers = members.filter((m) => m.role === "dev");
   const stats = getChatTeamStats(chat);
   const idleDynamic = getIdleDynamicMembers(chat);
@@ -10533,7 +10910,7 @@ function renderCollabMemberDrawerHtml(chat) {
     const rt = m.runtime || {};
     const busy = Boolean(rt.busy);
     const isEditing = editingId === m.id;
-    const isFiltered = activeFilter === m.id;
+    const isSubRole = Boolean(m.role && m.role !== "moderator");
     const instanceBadge = getMemberInstanceBadge(m, rawMembers);
 
     if (m.role === "mr_review" && m.engine === "mr_gateway" && m.mr) {
@@ -10577,7 +10954,7 @@ function renderCollabMemberDrawerHtml(chat) {
           <button type="button" class="gc-drawer-mini-btn" data-mr-act="toggle_auto_merge" data-mr-mid="${esc(m.id)}">${mr.autoMerge ? "关自动合" : "开自动合"}</button>
           <button type="button" class="gc-drawer-mini-btn" data-mr-act="${m.status === "paused" ? "resume" : "pause"}" data-mr-mid="${esc(m.id)}">${m.status === "paused" ? "恢复" : "暂停"}</button>
           ${!["merged", "closed"].includes(m.status) ? `<button type="button" class="gc-drawer-mini-btn primary" data-mr-act="merge" data-mr-mid="${esc(m.id)}">一键合并</button>` : ""}
-          <button type="button" class="gc-drawer-mini-btn ${isFiltered ? "primary" : ""}" data-filter-member="${esc(m.id)}">${isFiltered ? "取消筛选" : "只看TA"}</button>
+          <button type="button" class="gc-drawer-mini-btn" data-view-role-messages="${esc(m.id)}">看消息</button>
           <button type="button" class="gc-drawer-mini-btn danger" data-remove-member="${esc(m.id)}">移出</button>
         </div>
       </div>`;
@@ -10754,7 +11131,7 @@ function renderCollabMemberDrawerHtml(chat) {
         <button type="button" class="gc-drawer-mini-btn primary" data-mention-id="${esc(m.id)}" data-mention-label="${esc(m.label)}">@他</button>
         ${m.role === "mr_review" && m.peerMr?.mrUrl ? `<button type="button" class="gc-drawer-mini-btn primary" data-open-mr-browser="${esc(m.peerMr.mrUrl)}">打开 MR 页面</button>` : ""}
         ${m.role === "mr_review" && (m.peerMr?.sourceBranch || m.peerMr?.mrId) ? `<button type="button" class="gc-drawer-mini-btn" data-prepare-peer-wt="${esc(m.id)}">${m.worktreePath ? "刷新分支 Worktree" : "准备分支 Worktree"}</button>` : ""}
-        <button type="button" class="gc-drawer-mini-btn ${isFiltered ? "primary" : ""}" data-filter-member="${esc(m.id)}">${isFiltered ? "取消筛选" : "只看TA"}</button>
+        ${isSubRole ? `<button type="button" class="gc-drawer-mini-btn" data-view-role-messages="${esc(m.id)}">看消息</button>` : ""}
         <button type="button" class="gc-drawer-mini-btn ${isEditing ? "primary" : ""}" data-edit-member="${esc(m.id)}">设置</button>
         ${busy ? `<button type="button" class="gc-drawer-mini-btn danger" data-abort-member="${esc(m.id)}" data-clear-queue="1">人工打断</button>` : ""}
         ${busy && (rt.pendingCount || 0) > 0 ? `<button type="button" class="gc-drawer-mini-btn primary" data-interrupt-next-member="${esc(m.id)}">切入排队 (${rt.pendingCount})</button>` : ""}
@@ -10765,6 +11142,14 @@ function renderCollabMemberDrawerHtml(chat) {
       ${editFormHtml}
     </div>`;
   };
+
+  if (embedded) {
+    return `
+      <div class="gc-drawer-scroll wb-members-manage-scroll" style="display:flex;flex-direction:column;gap:8px;padding:10px;">
+        ${teamSummaryHtml}
+        ${members.map(renderCard).join("")}
+      </div>`;
+  }
 
   return `
     <div class="gc-drawer-head">
@@ -15364,6 +15749,8 @@ function renderCollabTimelineItemsHtml({
   activeBusyMembers = [],
   streamMode = "focus",
   activeFilter = "",
+  inRoleDrawer = false,
+  msgIdPrefix = "gc-msg-",
   lastOwnerMsgId = "",
   lastMemberMsgId = "",
   lastModeratorMsgId = "",
@@ -15384,9 +15771,9 @@ function renderCollabTimelineItemsHtml({
   const flushSystemRun = () => {
     if (!pendingSysRun.length) return;
     if (pendingSysRun.length === 1) {
-      parts.push(renderSystemTimelineItemHtml(chat, pendingSysRun[0], memberById));
+      parts.push(renderSystemTimelineItemHtml(chat, pendingSysRun[0], memberById, { msgIdPrefix }));
     } else {
-      parts.push(renderSystemGroupHtml(chat, pendingSysRun, memberById));
+      parts.push(renderSystemGroupHtml(chat, pendingSysRun, memberById, { msgIdPrefix }));
     }
     pendingSysRun = [];
   };
@@ -15452,7 +15839,7 @@ function renderCollabTimelineItemsHtml({
           : "";
       const ownerCp = typeof findCheckpointForMessage === "function" ? findCheckpointForMessage(chat, item.id) : null;
       parts.push(`
-        <div class="gc-row gc-row-owner" id="gc-msg-${esc(item.id)}" data-msg-id="${esc(item.id)}">
+        <div class="gc-row gc-row-owner" id="${esc(msgIdPrefix)}${esc(item.id)}" data-msg-id="${esc(item.id)}">
           <div class="gc-msg-col gc-msg-col-owner">
             <div class="gc-msg-head gc-msg-head-owner">
               <div class="gc-hover-actions">
@@ -15514,9 +15901,8 @@ function renderCollabTimelineItemsHtml({
       ? `<button type="button" class="gc-act-btn" data-prefill-channel="${esc(String(item.text || "").slice(0, 1500))}" title="将此消息回发到关联外部会话">回发通道</button>`
       : "";
 
-    // In Focus Mainline mode (without specific member filter), collapse non-moderator roles into structured summary cards
+    // Main chat only renders moderator; role drawer always renders full sub-role messages (no summary cards)
     const isLatestMessage = Boolean(lastMemberMsgId && item.id === lastMemberMsgId);
-    const useWorkerSummaryCard = !isModerator && streamMode === "focus" && !activeFilter;
     const nextStepsHtml =
       nextStepsApi && typeof nextStepsApi.renderNextStepsHtml === "function"
         ? nextStepsApi.renderNextStepsHtml({
@@ -15527,37 +15913,9 @@ function renderCollabTimelineItemsHtml({
             esc,
             runningKey: nextStepRunningKey,
             executedKeys: nextStepExecutedKeys,
-            compact: useWorkerSummaryCard,
+            compact: false,
           })
         : "";
-    if (useWorkerSummaryCard) {
-      const expanded = Boolean(state.chatWorkerExpandState.get(chat.id)?.get(item.id));
-      parts.push(
-        renderWorkerSummaryCardHtml(chat, item, {
-          sender,
-          liveMember,
-          isOnline,
-          isBusy,
-          members,
-          memberById,
-          workLogHtml: expanded ? undefined : undefined,
-          actionsHtml: expanded ? undefined : undefined,
-          quoteHtml,
-          subtitleHtml,
-          retryBtnHtml,
-          mentionBtn,
-          sendChannelBtn,
-          snippet,
-          wlMeta,
-          expanded,
-          nextStepsHtml,
-        }),
-      );
-      prevTs = item.ts || prevTs;
-      prevSenderId = sender.memberId || "";
-      prevKind = "worker_card";
-      continue;
-    }
 
     const workLogHtml =
       Array.isArray(item.workLog) && item.workLog.length
@@ -15588,8 +15946,8 @@ function renderCollabTimelineItemsHtml({
     const senderTip = liveMember ? getMemberTooltip(liveMember) : senderSpecialty;
     const showBadge = !compactGrouped && shouldShowRoleBadge(sender);
 
-    const isFilteredFocusMember = Boolean(activeFilter && sender.memberId === activeFilter);
-    const proseDefaultExpanded = (isModerator && item.id === lastModeratorMsgId) || isFilteredFocusMember;
+    const isFilteredFocusMember = Boolean(inRoleDrawer || (activeFilter && sender.memberId === activeFilter));
+    const proseDefaultExpanded = (isModerator && item.id === lastModeratorMsgId) || (inRoleDrawer && isLatestMessage);
     const proseThreshold = isModerator && item.id === lastModeratorMsgId ? 760 : isFilteredFocusMember ? 440 : 410;
     const proseHtml = renderCollapsibleProseHtml({
       msgId: item.id,
@@ -15603,7 +15961,7 @@ function renderCollabTimelineItemsHtml({
     const bubbleRoleCls = isModerator ? "gc-bubble-moderator" : "gc-bubble-worker";
 
     parts.push(`
-      <article class="gc-row gc-row-member ${rowRoleCls} ${compactGrouped ? "gc-grouped" : ""} ${item.level === "error" ? "gc-level-error" : ""}" id="gc-msg-${esc(item.id)}" data-msg-id="${esc(item.id)}" data-sender-member-id="${esc(sender.memberId || "")}" data-role="${esc(role)}">
+      <article class="gc-row gc-row-member ${rowRoleCls} ${compactGrouped ? "gc-grouped" : ""} ${item.level === "error" ? "gc-level-error" : ""}" id="${esc(msgIdPrefix)}${esc(item.id)}" data-msg-id="${esc(item.id)}" data-sender-member-id="${esc(sender.memberId || "")}" data-role="${esc(role)}">
         ${
           compactGrouped
             ? '<div class="gc-avatar-spacer"></div>'
@@ -15742,30 +16100,15 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
   const displayMembers = sortMembersForDisplay(members);
   const memberById = new Map(members.map((m) => [m.id, m]));
   const modMember = members.find((m) => m.role === "moderator") || members[0];
-  const activeFilter = state.chatMemberFilter.get(chat.id) || "";
   const replyTo = state.chatReplyTo.get(chat.id) || null;
-  const streamMode = state.chatStreamMode === "full" ? "full" : "focus";
-
   const fullTimeline = chat.timeline || [];
-  const memberMsgCounts = new Map();
-  let totalConvMsgCount = 0;
-  for (const ev of fullTimeline) {
-    if (ev.kind === "owner") {
-      totalConvMsgCount++;
-    } else if (ev.kind === "member") {
-      totalConvMsgCount++;
-      const mid = ev.sender?.memberId;
-      if (mid) memberMsgCounts.set(mid, (memberMsgCounts.get(mid) || 0) + 1);
-    }
-  }
 
-  const timeline = activeFilter
-    ? fullTimeline.filter(
-        (ev) =>
-          ev.sender?.memberId === activeFilter ||
-          (Array.isArray(ev.mentions) && ev.mentions.some((x) => x.memberId === activeFilter)),
-      )
-    : fullTimeline;
+  // Main chat strictly shows only owner <-> moderator conversation and global system events
+  const mainFilterFn =
+    typeof shouldShowInMainTimeline === "function"
+      ? (ev) => shouldShowInMainTimeline(chat, ev)
+      : (ev) => ev?.kind !== "member" || !ev.sender?.role || ev.sender.role === "moderator";
+  const timeline = fullTimeline.filter(mainFilterFn);
 
   let lastModeratorMsgId = "";
   let lastMemberMsgId = "";
@@ -15780,7 +16123,9 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
     if (lastOwnerMsgId && lastMemberMsgId && lastModeratorMsgId) break;
   }
 
-  const activeBusyMembers = getSortedBusyMembers(chat, { activeFilter, onlyActiveBubble: true });
+  const activeBusyMembers = getSortedBusyMembers(chat, { onlyModerator: true, onlyActiveBubble: true }).filter(
+    (m) => m && (!m.role || m.role === "moderator"),
+  );
 
   const modProvider = normalizeCliProviderId(modMember?.provider || "agy");
   const modModel =
@@ -15836,8 +16181,6 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
     state.splitView ? 1 : 0,
     state.expandTraces ? 1 : 0,
     state.forceExpandAllRows ? 1 : 0,
-    streamMode,
-    activeFilter,
     replyTo?.id || "",
     computeChatRecoverySig(chat),
     wbOpen ? 1 : 0,
@@ -15905,8 +16248,8 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
           members,
           memberById,
           activeBusyMembers: [],
-          streamMode,
-          activeFilter,
+          streamMode: "full",
+          activeFilter: "",
           lastOwnerMsgId,
           lastMemberMsgId,
           lastModeratorMsgId,
@@ -15966,23 +16309,9 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
         }
       }
 
-      // Update filter chip counts in-place
-      container.querySelectorAll(".gc-filter-chip[data-filter-member]").forEach((chip) => {
-        const mid = chip.getAttribute("data-filter-member") || "";
-        const nextCount = mid ? memberMsgCounts.get(mid) || 0 : totalConvMsgCount;
-        let countEl = chip.querySelector(".gc-chip-count");
-        if (nextCount > 0) {
-          if (!countEl) {
-            countEl = document.createElement("span");
-            countEl.className = "gc-chip-count";
-            chip.appendChild(countEl);
-          }
-          const nextStr = String(nextCount);
-          if (countEl.textContent !== nextStr) countEl.textContent = nextStr;
-        } else if (countEl) {
-          countEl.remove();
-        }
-      });
+      if (typeof syncTopbarMembersPill === "function") {
+        syncTopbarMembersPill(container, chat);
+      }
 
       syncExpandAllButton(container);
       state.liveRenderKeys[slotName] = "";
@@ -16046,11 +16375,7 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
         </div>
         <div>
           <h2>${esc(chat.title)}</h2>
-          <p>${
-            activeFilter
-              ? "筛选条件下暂无消息，点击上方「全部」恢复完整视图。"
-              : "直接发言默认由「主管理」统筹调度并按工作量动态分配多名研发/测试协作；输入 <code>@</code> 可随时点名群内任意角色。"
-          }</p>
+          <p>直接发言默认由「主管理」统筹调度；点击右上角成员胶囊可随时查看子角色消息与运行动态，输入 <code>@</code> 可定向指派角色。</p>
         </div>
         <div class="gc-empty-members">
           ${displayMembers
@@ -16067,19 +16392,15 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
             <span>+ 拉角色入群</span>
           </button>
         </div>
-        ${
-          !activeFilter
-            ? `<div class="prompt-suggestions">
-                 ${COLLAB_STARTERS.map(
-                   (s) => `
-                   <button type="button" class="prompt-suggestion" data-starter="${esc(s)}">
-                     <span>${esc(s)}</span>
-                     <span class="muted">${SVG.arrowRight}</span>
-                   </button>`,
-                 ).join("")}
-               </div>`
-            : ""
-        }
+        <div class="prompt-suggestions">
+          ${COLLAB_STARTERS.map(
+            (s) => `
+            <button type="button" class="prompt-suggestion" data-starter="${esc(s)}">
+              <span>${esc(s)}</span>
+              <span class="muted">${SVG.arrowRight}</span>
+            </button>`,
+          ).join("")}
+        </div>
       </div>`;
   } else {
     const rendered = renderCollabTimelineItemsHtml({
@@ -16088,8 +16409,8 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
       members,
       memberById,
       activeBusyMembers,
-      streamMode,
-      activeFilter,
+      streamMode: "full",
+      activeFilter: "",
       lastOwnerMsgId,
       lastMemberMsgId,
       lastModeratorMsgId,
@@ -16205,53 +16526,16 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
     sendBtnAttr: "data-send-chat",
   });
 
-  const showFilterBar = members.length > 1 || Boolean(activeFilter);
-  const filterBarHtml = showFilterBar
-    ? `
-    <div class="gc-member-filter-bar gc-control-bar">
-      <div class="gc-view-switch" role="tablist" aria-label="对话视图模式">
-        <button type="button" role="tab" aria-selected="${streamMode === "focus" ? "true" : "false"}" class="gc-view-seg ${streamMode === "focus" ? "active" : ""}" data-stream-mode="focus" title="保留「我」与「主管理」主干对话，执行角色折叠为结构化摘要卡片">聚焦主线</button>
-        <button type="button" role="tab" aria-selected="${streamMode === "full" ? "true" : "false"}" class="gc-view-seg ${streamMode === "full" ? "active" : ""}" data-stream-mode="full" title="完整展开展示所有角色消息主体">完整流</button>
-      </div>
-      <span class="gc-bar-divider" aria-hidden="true"></span>
-      <div class="gc-filter-chips-scroll" data-filter-chips-scroll>
-        <button type="button" class="gc-filter-chip ${!activeFilter ? "active" : ""}" data-filter-member="" title="查看全部成员消息">
-          <span>全部</span>
-          ${totalConvMsgCount > 0 ? `<span class="gc-chip-count">${totalConvMsgCount}</span>` : ""}
-        </button>
-        ${displayMembers
-          .map((m) => {
-            const rt = m.runtime || {};
-            const isBusy = Boolean(rt.busy || rt.inTurn);
-            const isInterrupted = !isBusy && m.status === "interrupted";
-            const ver = normalizeMemberVerification(m);
-            const showChipFailed = !isBusy && ver?.status === "failed";
-            const showChipRetry = ver?.status === "retrying";
-            const qCount = rt.pendingCount || 0;
-            const msgCount = memberMsgCounts.get(m.id) || 0;
-            const dotCls = isBusy
-              ? "is-running"
-              : isInterrupted || m.status === "paused" || qCount > 0 || showChipRetry
-                ? "amber"
-                : m.status === "error" || m.status === "failed" || showChipFailed
-                  ? "red"
-                  : "idle";
-            return `
-          <button type="button" class="gc-filter-chip ${activeFilter === m.id ? "active" : ""}${m.dynamic ? " is-dynamic" : ""}${isInterrupted ? " is-interrupted" : ""}" data-filter-member="${esc(m.id)}" title="${esc(getMemberTooltip(m))}">
-            <span class="status-dot ${dotCls}"></span>
-            <span>${esc(m.label)}</span>
-            ${msgCount > 0 ? `<span class="gc-chip-count">${msgCount}</span>` : ""}
-          </button>`;
-          })
-          .join("")}
-      </div>
-      <div class="gc-control-bar-right">
-        <button type="button" class="gc-expand-all-btn hidden" data-toggle-expand-all data-expand-all-action="expand" title="展开全部已折叠内容">
-          ${SVG.expand}<span>全部展开</span>
-        </button>
-      </div>
-    </div>`
-    : "";
+  const pillInfo =
+    typeof buildTopbarMembersPillState === "function"
+      ? buildTopbarMembersPillState(chat)
+      : {
+          totalCount: members.length,
+          subBusyCount: members.filter((m) => m.role && m.role !== "moderator" && (m.runtime?.busy || m.runtime?.inTurn)).length,
+          interruptedCount,
+          unreadCount: 0,
+          title: `查看角色消息与成员管理 (${members.length} 人${anyBusy ? `，${busyCount} 运行中` : interruptedCount > 0 ? `，${interruptedCount} 断点中断` : ""})`,
+        };
 
   if (state.liveRenderKeys) {
     state.liveRenderKeys[slotName] = "";
@@ -16263,12 +16547,14 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
           ${!isSecondary ? renderMobileNavBtnHtml() : ""}
           ${!isSecondary ? renderSidebarExpandBtnHtml() : ""}
           <button type="button" class="topbar-title btn-link" data-rename-chat title="${esc(chat.title)}（点击重命名）">${esc(chat.title)}</button>
-          <button type="button" class="gc-topbar-members-pill" data-toggle-members title="在右侧工作台查看或管理群成员 (${members.length} 人${anyBusy ? `，${busyCount} 运行中` : interruptedCount > 0 ? `，${interruptedCount} 断点中断` : ""})">
+          <button type="button" class="gc-topbar-members-pill${pillInfo.subBusyCount > 0 ? " has-sub-running" : ""}${pillInfo.unreadCount > 0 ? " has-sub-unread" : ""}" data-toggle-members title="${esc(pillInfo.title)}">
             <span class="gc-avatar-stack">${stackedAvatars}</span>
             <span class="gc-members-icon" aria-hidden="true">${SVG.users}</span>
-            <span class="gc-member-count-text">${members.length}人</span>
-            <span class="status-dot is-running gc-topbar-busy-dot ${anyBusy ? "" : "hidden"}" data-topbar-busy-dot></span>
-            <span class="status-dot amber gc-topbar-interrupted-dot ${!anyBusy && interruptedCount > 0 ? "" : "hidden"}" data-topbar-interrupted-dot></span>
+            <span class="gc-member-count-text">${pillInfo.totalCount}人</span>
+            <span class="status-dot is-running gc-topbar-busy-dot ${pillInfo.subBusyCount > 0 ? "" : "hidden"}" data-topbar-busy-dot></span>
+            <span class="gc-topbar-running-count ${pillInfo.subBusyCount > 0 ? "" : "hidden"}" data-topbar-running-count>${pillInfo.subBusyCount > 0 ? `${pillInfo.subBusyCount}运行` : ""}</span>
+            <span class="status-dot amber gc-topbar-interrupted-dot ${pillInfo.subBusyCount === 0 && pillInfo.interruptedCount > 0 ? "" : "hidden"}" data-topbar-interrupted-dot></span>
+            <span class="gc-topbar-unread-dot ${pillInfo.unreadCount > 0 ? "" : "hidden"}" data-topbar-unread-dot aria-label="有未读角色消息"></span>
           </button>
           ${
             linkedSession?.sessionId
@@ -16357,7 +16643,6 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
         </div>
       </header>
 
-      ${filterBarHtml}
       ${recoveryBannerHtml}
 
       <div class="gc-body">
@@ -16438,28 +16723,6 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
     );
   }
 
-  // Filter chips horizontal scroll fade mask sync (prevents hard-cut clipping & collision with Expand All)
-  const filterChipsScroll = container.querySelector("[data-filter-chips-scroll]");
-  if (filterChipsScroll) {
-    const syncChipsMask = () => {
-      const sl = filterChipsScroll.scrollLeft;
-      const maxScroll = filterChipsScroll.scrollWidth - filterChipsScroll.clientWidth;
-      filterChipsScroll.classList.toggle("is-overflow-left", sl > 4);
-      filterChipsScroll.classList.toggle("is-overflow-right", maxScroll > 4 && sl < maxScroll - 4);
-    };
-    filterChipsScroll.addEventListener("scroll", syncChipsMask, { passive: true });
-    requestAnimationFrame(syncChipsMask);
-    if (typeof ResizeObserver === "function") {
-      const prevCleanup = container._gcProseResizeCleanup;
-      const filterRo = new ResizeObserver(syncChipsMask);
-      filterRo.observe(filterChipsScroll);
-      container._gcProseResizeCleanup = () => {
-        try { filterRo.disconnect(); } catch {}
-        prevCleanup?.();
-      };
-    }
-  }
-
   // Delegated timeline interactions (handles initial, lazy-hydrated, and incrementally appended rows)
   const closeOpenMsgActions = (exceptRow = null) => {
     container.querySelectorAll(".gc-row.actions-open").forEach((row) => {
@@ -16534,6 +16797,16 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
       const targetId = scrollMsgBtn.getAttribute("data-scroll-msg");
       const targetEl = targetId ? container.querySelector(`#gc-msg-${CSS.escape(targetId)}`) : null;
       if (!targetEl) {
+        const latestChat = state.chats.find((c) => c.id === chat.id) || chat;
+        const hiddenMsg = targetId ? (latestChat.timeline || []).find((m) => m && m.id === targetId) : null;
+        if (hiddenMsg && window.AgentWorkbench?.openRoleMessages) {
+          let roleId = "";
+          if (hiddenMsg.kind === "member" && hiddenMsg.sender?.memberId) roleId = hiddenMsg.sender.memberId;
+          else if (hiddenMsg.kind === "owner") roleId = getOwnerMessageTargets(latestChat, hiddenMsg).subTargets[0]?.memberId || "";
+          else if (hiddenMsg.kind === "system") roleId = classifySystemEventForSubRoles(latestChat, hiddenMsg).targetMemberIds[0] || "";
+          window.AgentWorkbench.openRoleMessages(chat.id, roleId, { messageId: targetId });
+          return;
+        }
         showToast("原消息不在当前窗口内");
         return;
       }
@@ -16633,28 +16906,7 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
     }
   });
 
-  // View mode segmented switch, folding controls & topbar ··· menu
-  container.querySelectorAll("[data-stream-mode]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const mode = btn.getAttribute("data-stream-mode") || "focus";
-      setChatStreamMode(mode);
-    });
-  });
-
-  container.querySelector("[data-toggle-expand-all]")?.addEventListener("click", (ev) => {
-    const btn = ev.currentTarget;
-    const expand = btn.getAttribute("data-expand-all-action") !== "collapse";
-    container.querySelectorAll(".gc-worker-card").forEach((cardEl) => {
-      setWorkerCardExpanded(cardEl, chat.id, expand, { persist: true });
-    });
-    container.querySelectorAll(".gc-sys-group").forEach((groupEl) => {
-      setSysGroupExpanded(groupEl, chat.id, expand, { persist: true });
-    });
-    container.querySelectorAll(".gc-prose-wrap.is-collapsible").forEach((wrapEl) => {
-      setProseWrapExpanded(wrapEl, chat.id, expand, { persist: true });
-    });
-    syncExpandAllButton(container);
-  });
+  // Topbar ··· menu
 
   const moreWrap = container.querySelector("[data-topbar-more-wrap]");
   const moreBtn = container.querySelector("[data-topbar-more-btn]");
@@ -17007,6 +17259,14 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
         });
         onSuccess?.(res);
         if (res.chat) upsertChatInState(res.chat);
+        const subMentionTarget = mentionsToSend.find((ref) => {
+          const live = (res.chat?.members || latestChat.members || []).find((m) => m.id === ref.memberId);
+          const role = String(live?.role || ref.role || "").trim();
+          return role && role !== "moderator";
+        });
+        if (!isSecondary && subMentionTarget?.memberId && window.AgentWorkbench?.openRoleMessages) {
+          window.AgentWorkbench.openRoleMessages(chat.id, subMentionTarget.memberId);
+        }
         if (scrollToBottomOnSend) {
           const activeScroller = container.querySelector("[data-timeline-scroll]");
           if (activeScroller) {
@@ -19156,6 +19416,7 @@ function cleanupRemovedChatState(chatId) {
   state.chatRecoveryActionInFlight.delete(chatId);
   state.chatMemberFilter.delete(chatId);
   state.chatEditingMember.delete(chatId);
+  state.chatRoleUnread?.delete?.(chatId);
   state.chatReplyTo.delete(chatId);
   state.chatSelectedMentions.delete(chatId);
   state.chatWorkerExpandState.delete(chatId);
@@ -21238,7 +21499,11 @@ function handleSseMemberProgressEvent(payload) {
   if (!changed) return false;
 
   for (const { slotName, container } of getVisibleChatPanes(cid)) {
-    if (payload.busy && container.querySelector(".gc-column > .gc-empty")) {
+    const isModPayload = !payload.memberId || (() => {
+      const m = (localChat.members || []).find((x) => x && x.id === payload.memberId);
+      return !m || !m.role || m.role === "moderator";
+    })();
+    if (isModPayload && payload.busy && container.querySelector(".gc-column > .gc-empty")) {
       renderCollabChatPane(container, localChat, { slotName, isSecondary: slotName === "secondary" });
     } else {
       updateLiveAreaForSlot(slotName, container, { kind: "chat", id: cid });
@@ -21247,6 +21512,7 @@ function handleSseMemberProgressEvent(payload) {
       syncContextMeterForContainer(container, localChat);
     }
   }
+  window.AgentWorkbench?.onChatUpdated?.(localChat);
   patchSingleCollabSidebarRow(localChat);
   return true;
 }
@@ -21289,26 +21555,39 @@ function handleSseMessageAppendedEvent(payload) {
   }
 
   const msg = payload.message;
+  const mainFilterFn =
+    typeof shouldShowInMainTimeline === "function"
+      ? (ev) => shouldShowInMainTimeline(localChat, ev)
+      : (ev) => ev?.kind !== "member" || !ev.sender?.role || ev.sender.role === "moderator";
+  const showInMain = mainFilterFn(msg);
+
+  if (res?.inserted && typeof markSubRoleUnreadIfHidden === "function") {
+    markSubRoleUnreadIfHidden(localChat, msg);
+  }
 
   for (const { slotName, container } of visiblePanes) {
-    const activeFilter = state.chatMemberFilter.get(cid) || "";
-    const matchesFilter =
-      !activeFilter ||
-      msg.sender?.memberId === activeFilter ||
-      (Array.isArray(msg.mentions) && msg.mentions.some((x) => x.memberId === activeFilter));
-    if (!matchesFilter) continue;
+    if (!showInMain) {
+      if (typeof syncTopbarMembersPill === "function") {
+        syncTopbarMembersPill(container, localChat);
+      }
+      window.WorkbenchAskUserQuestion?.syncHost?.(container, localChat, {
+        api,
+        showToast: typeof showToast === "function" ? showToast : () => {},
+        onChatUpdated: (updatedChat) => {
+          if (updatedChat && updatedChat.id) upsertChatInState(updatedChat);
+        },
+      });
+      if (typeof syncPermissionDockForContainer === "function") {
+        syncPermissionDockForContainer(container, localChat);
+      }
+      state.slotKeys[slotName] = computeViewRenderKey({ kind: "chat", id: cid });
+      continue;
+    }
 
     const fullTimeline = localChat.timeline || [];
-    const filteredTimeline = activeFilter
-      ? fullTimeline.filter(
-          (ev) =>
-            ev.sender?.memberId === activeFilter ||
-            (Array.isArray(ev.mentions) && ev.mentions.some((x) => x.memberId === activeFilter)),
-        )
-      : fullTimeline;
+    const filteredTimeline = fullTimeline.filter(mainFilterFn);
     const members = localChat.members || [];
     const memberById = new Map(members.map((m) => [m.id, m]));
-    const streamMode = state.chatStreamMode === "full" ? "full" : "focus";
     let lastOwnerMsgId = "";
     let lastMemberMsgId = "";
     let lastModeratorMsgId = "";
@@ -21332,10 +21611,11 @@ function handleSseMessageAppendedEvent(payload) {
     const needsSystemGroupRebuild = msg.kind === "system" && prevItem?.kind === "system";
 
     if (col && !col.querySelector(".gc-empty") && !needsSystemGroupRebuild) {
+      const isModFn = (m) => Boolean(m && (!m.role || m.role === "moderator"));
       const activeBusyMembers =
         typeof getSortedBusyMembers === "function"
-          ? getSortedBusyMembers(localChat, { activeFilter, onlyActiveBubble: true })
-          : members.filter((m) => Boolean(m?.runtime?.busy) && (!activeFilter || m.id === activeFilter));
+          ? getSortedBusyMembers(localChat, { onlyModerator: true, onlyActiveBubble: true }).filter(isModFn)
+          : members.filter((m) => isModFn(m) && Boolean(m?.runtime?.busy));
       col.querySelectorAll("[data-live-member-slot]").forEach((el) => {
         const mid = el.getAttribute("data-live-member-slot");
         if (!activeBusyMembers.some((m) => m.id === mid)) {
@@ -21353,8 +21633,8 @@ function handleSseMessageAppendedEvent(payload) {
         chat: localChat,
         members,
         memberById,
-        streamMode,
-        activeFilter,
+        streamMode: "full",
+        activeFilter: "",
         lastOwnerMsgId,
         lastMemberMsgId,
         lastModeratorMsgId,
@@ -21391,31 +21671,9 @@ function handleSseMessageAppendedEvent(payload) {
         groupEl.classList.toggle("is-latest", isLatest);
         groupEl.classList.toggle("is-history", !isLatest);
       });
-      const memberMsgCounts = new Map();
-      let totalConvMsgCount = 0;
-      for (const ev of fullTimeline) {
-        if (ev.kind === "owner") totalConvMsgCount++;
-        else if (ev.kind === "member" && ev.sender?.memberId) {
-          totalConvMsgCount++;
-          memberMsgCounts.set(ev.sender.memberId, (memberMsgCounts.get(ev.sender.memberId) || 0) + 1);
-        }
+      if (typeof syncTopbarMembersPill === "function") {
+        syncTopbarMembersPill(container, localChat);
       }
-      container.querySelectorAll(".gc-filter-chip[data-filter-member]").forEach((chip) => {
-        const mid = chip.getAttribute("data-filter-member") || "";
-        const nextCount = mid ? memberMsgCounts.get(mid) || 0 : totalConvMsgCount;
-        let countEl = chip.querySelector(".gc-chip-count");
-        if (nextCount > 0) {
-          if (!countEl) {
-            countEl = document.createElement("span");
-            countEl.className = "gc-chip-count";
-            chip.appendChild(countEl);
-          }
-          const nextStr = String(nextCount);
-          if (countEl.textContent !== nextStr) countEl.textContent = nextStr;
-        } else if (countEl) {
-          countEl.remove();
-        }
-      });
     } else {
       // Transition cleanly from empty state or regroup consecutive system messages
       renderCollabChatPane(container, localChat, { slotName, isSecondary: slotName === "secondary" });
@@ -21435,6 +21693,8 @@ function handleSseMessageAppendedEvent(payload) {
     syncExpandAllButton(container);
     syncAttachedBarVisibility(container, localChat);
   }
+
+  window.AgentWorkbench?.onChatUpdated?.(localChat);
 
   // Reorder sidebar smoothly via keyed patch when chat recency advances
   const prevOrder = state.chats.map((c) => c.id).join(",");
@@ -21472,58 +21732,59 @@ function handleSseMessageUpdatedEvent(payload) {
   const updatedMsg = (localChat.timeline || []).find((m) => m && m.id === messageId);
   if (!updatedMsg) return true;
 
-  for (const { slotName, container } of getVisibleChatPanes(cid)) {
-    const activeFilter = state.chatMemberFilter.get(cid) || "";
-    const fullTimeline = localChat.timeline || [];
-    const filteredTimeline = activeFilter
-      ? fullTimeline.filter(
-          (ev) =>
-            ev.sender?.memberId === activeFilter ||
-            (Array.isArray(ev.mentions) && ev.mentions.some((x) => x.memberId === activeFilter)),
-        )
-      : fullTimeline;
-    const members = localChat.members || [];
-    const memberById = new Map(members.map((m) => [m.id, m]));
-    const streamMode = state.chatStreamMode === "full" ? "full" : "focus";
-    let lastOwnerMsgId = "";
-    let lastMemberMsgId = "";
-    let lastModeratorMsgId = "";
-    for (let i = filteredTimeline.length - 1; i >= 0; i--) {
-      const ev = filteredTimeline[i];
-      if (!lastOwnerMsgId && ev.kind === "owner") lastOwnerMsgId = ev.id;
-      if (!lastMemberMsgId && ev.kind === "member") lastMemberMsgId = ev.id;
-      if (!lastModeratorMsgId && ev.kind === "member" && (!ev.sender?.role || ev.sender.role === "moderator")) {
-        lastModeratorMsgId = ev.id;
-      }
-      if (lastOwnerMsgId && lastMemberMsgId && lastModeratorMsgId) break;
-    }
+  const mainFilterFn =
+    typeof shouldShowInMainTimeline === "function"
+      ? (ev) => shouldShowInMainTimeline(localChat, ev)
+      : (ev) => ev?.kind !== "member" || !ev.sender?.role || ev.sender.role === "moderator";
+  const showInMain = mainFilterFn(updatedMsg);
 
-    const escMsgId = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(messageId) : messageId.replace(/["\\]/g, "\\$&");
-    const existingEl = container.querySelector(`[data-msg-id="${escMsgId}"]`);
-    if (existingEl && existingEl.parentNode) {
-      const idx = filteredTimeline.findIndex((ev) => ev && ev.id === messageId);
-      const scroller = container.querySelector("[data-timeline-scroll]");
-      const prevScrollTop = scroller ? scroller.scrollTop : 0;
-      const { nodes } = renderSingleCollabTimelineNodes(filteredTimeline, idx >= 0 ? idx : 0, {
-        chat: localChat,
-        members,
-        memberById,
-        streamMode,
-        activeFilter,
-        lastOwnerMsgId,
-        lastMemberMsgId,
-        lastModeratorMsgId,
-        container,
-      });
-      const replacement =
-        nodes.find((el) => el.getAttribute?.("data-msg-id") === messageId) || nodes[nodes.length - 1];
-      if (replacement) {
-        existingEl.parentNode.replaceChild(replacement, existingEl);
+  for (const { slotName, container } of getVisibleChatPanes(cid)) {
+    if (showInMain) {
+      const fullTimeline = localChat.timeline || [];
+      const filteredTimeline = fullTimeline.filter(mainFilterFn);
+      const members = localChat.members || [];
+      const memberById = new Map(members.map((m) => [m.id, m]));
+      let lastOwnerMsgId = "";
+      let lastMemberMsgId = "";
+      let lastModeratorMsgId = "";
+      for (let i = filteredTimeline.length - 1; i >= 0; i--) {
+        const ev = filteredTimeline[i];
+        if (!lastOwnerMsgId && ev.kind === "owner") lastOwnerMsgId = ev.id;
+        if (!lastMemberMsgId && ev.kind === "member") lastMemberMsgId = ev.id;
+        if (!lastModeratorMsgId && ev.kind === "member" && (!ev.sender?.role || ev.sender.role === "moderator")) {
+          lastModeratorMsgId = ev.id;
+        }
+        if (lastOwnerMsgId && lastMemberMsgId && lastModeratorMsgId) break;
       }
-      if (scroller) scroller.scrollTop = prevScrollTop;
+
+      const escMsgId = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(messageId) : messageId.replace(/["\\]/g, "\\$&");
+      const existingEl = container.querySelector(`[data-msg-id="${escMsgId}"]`);
+      if (existingEl && existingEl.parentNode) {
+        const idx = filteredTimeline.findIndex((ev) => ev && ev.id === messageId);
+        const scroller = container.querySelector("[data-timeline-scroll]");
+        const prevScrollTop = scroller ? scroller.scrollTop : 0;
+        const { nodes } = renderSingleCollabTimelineNodes(filteredTimeline, idx >= 0 ? idx : 0, {
+          chat: localChat,
+          members,
+          memberById,
+          streamMode: "full",
+          activeFilter: "",
+          lastOwnerMsgId,
+          lastMemberMsgId,
+          lastModeratorMsgId,
+          container,
+        });
+        const replacement =
+          nodes.find((el) => el.getAttribute?.("data-msg-id") === messageId) || nodes[nodes.length - 1];
+        if (replacement) {
+          existingEl.parentNode.replaceChild(replacement, existingEl);
+        }
+        if (scroller) scroller.scrollTop = prevScrollTop;
+      }
     }
     state.slotKeys[slotName] = computeViewRenderKey({ kind: "chat", id: cid });
   }
+  window.AgentWorkbench?.onChatUpdated?.(localChat);
   return true;
 }
 
@@ -21573,6 +21834,9 @@ function handleSseChatMetaDeltaEvent(payload) {
     if (typeof syncContextMeterForContainer === "function") {
       syncContextMeterForContainer(container, localChat);
     }
+    if (typeof syncTopbarMembersPill === "function") {
+      syncTopbarMembersPill(container, localChat);
+    }
     if (
       patch.pinned === undefined &&
       patch.status === undefined &&
@@ -21583,6 +21847,7 @@ function handleSseChatMetaDeltaEvent(payload) {
       state.slotKeys[slotName] = computeViewRenderKey({ kind: "chat", id: cid });
     }
   }
+  window.AgentWorkbench?.onChatUpdated?.(localChat);
 
   const prevOrder = state.chats.map((c) => c.id).join(",");
   state.chats.sort(compareCollabChatsDesc);
@@ -23321,15 +23586,14 @@ function bindCollabMemberDrawer(rootEl, chat, { onMention = null } = {}) {
     });
   });
 
-  rootEl.querySelectorAll("[data-filter-member]").forEach((btn) => {
+  rootEl.querySelectorAll("[data-view-role-messages]").forEach((btn) => {
     if (btn.dataset.boundMem) return;
     btn.dataset.boundMem = "1";
     btn.addEventListener("click", () => {
-      const mid = btn.getAttribute("data-filter-member") || "";
-      const cur = state.chatMemberFilter.get(chat.id) || "";
-      state.chatMemberFilter.set(chat.id, cur === mid ? "" : mid);
-      renderWorkspace({ force: true });
-      window.AgentWorkbench?.onChatUpdated?.(state.chats.find((c) => c.id === chat.id) || chat);
+      const mid = btn.getAttribute("data-view-role-messages") || "";
+      if (window.AgentWorkbench?.openRoleMessages) {
+        window.AgentWorkbench.openRoleMessages(chat.id, mid);
+      }
     });
   });
 
@@ -23603,6 +23867,54 @@ if (window.AgentWorkbench) {
     renderDiffStatHtml,
     renderCollabMemberDrawerHtml,
     bindCollabMemberDrawer,
+    renderCollabTimelineItemsHtml,
+    renderLiveMemberBubbleHtml,
+    renderRoleAvatar,
+    shouldShowInMainTimeline,
+    shouldShowInRoleDrawerTimeline,
+    getRoleDrawerTimelineItems,
+    getChatSubRoleMembers,
+    getOwnerMessageTargets,
+    classifySystemEventForSubRoles,
+    sortMembersForDisplay,
+    getSortedBusyMembers,
+    hydrateCollabTimelineNode,
+    bindWorkLogInteractions,
+    bindMemberInterruptButtons,
+    bindLiveProgressInteractions,
+    bindQueuePopoverTriggers,
+    bindWorkbenchChatLinks,
+    bindImagePreviewClicks,
+    bindChatRefClicks,
+    hydrateCollapsibleProse,
+    hydrateSystemPills,
+    hydrateMermaidInContainer,
+    setProseWrapExpanded,
+    setSysGroupExpanded,
+    computeLiveWorkLogSig,
+    computePendingJobsSig,
+    normalizeLiveActivityText,
+    collectChatMentionsFromInput,
+    openSendDeliveryModal,
+    syncAllTopbarMembersPillsForChat,
+    clearRoleUnread,
+    getUnreadSubRoleIds,
+    buildTopbarMembersPillState,
+    retryCollabFailedMessage,
+    forkCollabChatAtMessage,
+    openRewindModal,
+    openSendChannelModal,
+    getLinkedSession,
+    getMemberTooltip,
+    getTargetComposerSettings: (member) => {
+      const prov = normalizeCliProviderId(member?.provider || "agy");
+      const mdl =
+        member?.effectiveModel ||
+        member?.model ||
+        (prov === "agy" ? state.config?.agent?.model || getProviderDefaultModel("agy") : getProviderDefaultModel(prov));
+      const md = MODE_META[member?.mode] ? member.mode : "auto";
+      return { provider: prov, model: mdl, mode: md };
+    },
     normalizeMemberProgress,
     normalizeMemberVerification,
     computeMemberProgressSig,

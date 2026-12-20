@@ -458,38 +458,64 @@ test("both collab live bubble and auto-reply live bubble default to collapsed si
   assert.match(typingHtml, /class="gc-typing-line"/);
   assert.match(typingHtml, /正在执行命令：npm test/);
 
-  // 2. updateLiveAreaForSlot refreshes when liveWorkLog length is unchanged but content/state changes, and clears fold state when member becomes idle
-  sb.state.chats = [chat];
-  const slotEl = {
+  // 2. updateLiveAreaForSlot in main chat only renders moderator live slots (sub-roles stay isolated in role drawer)
+  const modMember = {
+    id: "m_mod",
+    role: "moderator",
+    label: "主管理",
+    runtime: {
+      busy: true,
+      inTurn: true,
+      startedAt: Date.now() - 3000,
+      lastActivity: "执行 read_file: src/ui/app.js",
+      diffStats: { added: 8, removed: 2 },
+      liveWorkLog: [
+        { id: "think_1", kind: "thinking", state: "done", text: "梳理实时渲染" },
+        { id: "tool_2", kind: "tool", state: "running", toolName: "read_file", verb: "Read", target: "src/ui/app.js" },
+      ],
+    },
+  };
+  const chatMain = { id: "chat_1", members: [modMember, member] };
+  sb.state.chats = [chatMain];
+  const devSlotEl = {
     innerHTML: "",
     classList: { add() {}, remove() {}, toggle() {} },
     getAttribute(attr) { return attr === "data-live-member-slot" ? "m_dev" : ""; },
     querySelectorAll() { return []; },
   };
+  const slotEl = {
+    innerHTML: "",
+    classList: { add() {}, remove() {}, toggle() {} },
+    getAttribute(attr) { return attr === "data-live-member-slot" ? "m_mod" : ""; },
+    querySelectorAll() { return []; },
+  };
   const container = {
     querySelector() { return null; },
     querySelectorAll(sel) {
-      if (sel === "[data-live-member-slot]") return [slotEl];
+      if (sel === "[data-live-member-slot]") return [slotEl, devSlotEl];
       return [];
     },
   };
 
   sb.updateLiveAreaForSlot("primary", container, { kind: "chat", id: "chat_1" });
   assert.match(slotEl.innerHTML, /正在读取 src\/ui\/app\.js/);
+  assert.equal(devSlotEl.innerHTML, "", "sub-role live slot must stay empty in main chat");
 
   // User expands manually
-  sb.state.workGroupState.set("live:chat:chat_1:m_dev", true);
+  sb.state.workGroupState.set("live:chat:chat_1:m_mod", true);
 
   // Same workLog length (2), but item 2 transitions from running -> done (and changes target)
-  member.runtime.liveWorkLog = [
+  modMember.runtime.liveWorkLog = [
     { id: "think_1", kind: "thinking", state: "done", text: "梳理实时渲染" },
     { id: "tool_2", kind: "tool", state: "done", toolName: "read_file", verb: "Read", target: "src/ui/app.js", outputPreview: "ok" },
   ];
   sb.updateLiveAreaForSlot("primary", container, { kind: "chat", id: "chat_1" });
   assert.match(slotEl.innerHTML, /已读取 src\/ui\/app\.js，继续处理中/);
-  assert.match(slotEl.innerHTML, /class="worklog-group is-live " data-wl-group="live:chat:chat_1:m_dev"/);
+  assert.match(slotEl.innerHTML, /class="worklog-group is-live " data-wl-group="live:chat:chat_1:m_mod"/);
 
   // Member finishes turn -> idle clears old live fold state so next turn starts collapsed again
+  modMember.runtime.busy = false;
+  modMember.runtime.inTurn = false;
   member.runtime.busy = false;
   member.runtime.inTurn = false;
   sb.updateLiveAreaForSlot("primary", container, { kind: "chat", id: "chat_1" });

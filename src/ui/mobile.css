@@ -555,7 +555,8 @@ html.dark .remote-lan-row.is-selected {
   .new-chat-body,
   .new-chat-stage,
   .gc-drawer-scroll,
-  .gc-member-filter-bar,
+  .wb-role-chips-bar,
+  .wb-role-msg-scroll,
   .t3-bar-left,
   .modal-body,
   .audit-list,
@@ -656,7 +657,6 @@ html.dark .remote-lan-row.is-selected {
     padding: 0 7px;
   }
 
-  .gc-view-seg,
   .gc-expand-all-btn,
   .gc-prose-toggle-btn {
     min-height: 28px;
@@ -1166,34 +1166,27 @@ html.dark .remote-lan-row.is-selected {
     gap: 4px;
     flex-shrink: 0;
   }
-
-  /* Horizontal scrollable single-row control bar on mobile without colliding with Expand All */
-  .gc-member-filter-bar {
-    padding: 6px 10px;
-    gap: 6px;
-    flex-wrap: nowrap;
-    overflow: hidden;
+  .gc-topbar-running-count {
+    font-size: 10.6px;
   }
-  .gc-view-switch {
-    height: 28px;
-    border-radius: 8px;
-  }
-  .gc-view-seg {
-    height: 24px;
-    padding: 0 7px;
-    font-size: 11px;
-  }
-  .gc-filter-chips-scroll {
-    flex: 1 1 0;
-    min-width: 0;
-    overflow-x: auto;
-    -webkit-overflow-scrolling: touch;
-  }
-  .gc-filter-chip {
-    flex-shrink: 0;
-    height: 28px;
+  .wb-members-view-seg,
+  .wb-role-chip {
     min-height: 28px;
-    border-radius: 8px;
+    height: 28px;
+  }
+  .wb-role-info-strip {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .wb-role-input {
+    font-size: 16px;
+    min-height: 38px;
+    padding: 7px 10px;
+    line-height: 1.4;
+  }
+  .wb-role-send-btn {
+    min-height: 38px;
+    height: 38px;
   }
   .gc-system-pill {
     max-width: 94%;
