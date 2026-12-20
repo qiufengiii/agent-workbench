@@ -10593,6 +10593,406 @@ html.dark .rewind-cp-card.is-highlighted {
   flex-shrink: 0;
 }
 
+/* ==================== Collab Main Chat Flat Stream (.gc-main-flat) ==================== */
+/* Strictly scoped to the main collaboration timeline; leaves role drawer and auto-reply untouched. */
+
+.gc-column.gc-main-flat {
+  gap: 26px;
+  padding-bottom: 36px;
+}
+
+.gc-main-flat .gc-row-flat,
+.gc-main-flat .gc-row-live-flat {
+  position: relative;
+  gap: 0;
+  border-radius: 0;
+}
+
+.gc-main-flat .gc-row:not(.gc-row-owner) + .gc-row-owner,
+.gc-main-flat .gc-system-row + .gc-row-owner,
+.gc-main-flat .gc-sys-group + .gc-row-owner {
+  margin-top: 18px;
+}
+
+.gc-main-flat .gc-msg-col-flat {
+  width: 100%;
+  min-width: 0;
+  gap: 6px;
+}
+
+.gc-main-flat .gc-row-owner .gc-msg-col-flat {
+  align-items: flex-end;
+}
+
+.gc-main-flat .gc-bubble-moderator.is-flat {
+  width: 100%;
+  max-width: 100%;
+  padding: 0;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.gc-main-flat .gc-bubble-moderator.is-flat.is-error {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--red-soft);
+}
+.gc-main-flat .gc-bubble-moderator.is-flat.is-warn {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--amber-soft);
+}
+
+.gc-main-flat .gc-bubble-owner {
+  max-width: min(82%, 620px);
+  border-radius: 16px;
+  padding: 9px 14px;
+}
+
+.gc-main-flat .gc-flat-alert-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-height: 20px;
+}
+
+/* Zero-height floating hover bar (no persistent vertical chrome when idle) */
+.gc-main-flat .gc-flat-meta-bar {
+  position: absolute;
+  top: calc(100% + 2px);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 4px;
+  border-radius: 6px;
+  background: var(--canvas);
+  font-size: 11px;
+  color: var(--text-muted);
+  opacity: 0;
+  pointer-events: none;
+  z-index: 4;
+  transition: opacity 0.12s ease;
+}
+.gc-main-flat .gc-flat-meta-bar.is-owner {
+  right: 2px;
+  justify-content: flex-end;
+}
+.gc-main-flat .gc-flat-meta-bar.is-moderator {
+  left: 0;
+  justify-content: flex-start;
+}
+.gc-main-flat .gc-flat-meta-bar .gc-hover-actions {
+  opacity: 1;
+  pointer-events: auto;
+  margin-left: 0;
+  margin-right: 0;
+}
+.gc-main-flat .gc-row-flat:hover .gc-flat-meta-bar,
+.gc-main-flat .gc-row-flat:focus-within .gc-flat-meta-bar,
+.gc-main-flat .gc-row-flat.actions-open .gc-flat-meta-bar {
+  opacity: 1;
+  pointer-events: auto;
+}
+.gc-main-flat .gc-flat-more-btn {
+  display: none;
+}
+
+/* Flat WorkLog (completed + live) — zero card fill or border */
+.gc-main-flat .worklog-group {
+  gap: 2px;
+}
+.gc-main-flat .worklog-summary-btn.is-flat,
+.gc-main-flat .worklog-group.is-live:not(.collapsed) .worklog-summary-btn.is-flat,
+.gc-main-flat .worklog-group:not(.collapsed) .worklog-summary-btn.is-flat {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  width: auto;
+  max-width: 100%;
+  padding: 2px 4px 2px 0;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  opacity: 0.92;
+  font-size: 12.6px;
+  line-height: 1.45;
+  gap: 6px;
+}
+.gc-main-flat .worklog-summary-btn.is-flat:hover,
+.gc-main-flat .worklog-group.is-live:not(.collapsed) .worklog-summary-btn.is-flat:hover,
+.gc-main-flat .worklog-group:not(.collapsed) .worklog-summary-btn.is-flat:hover {
+  background: transparent;
+  color: var(--text);
+  opacity: 1;
+}
+.gc-main-flat .worklog-summary-btn.is-flat .wl-chevron {
+  flex-shrink: 0;
+  opacity: 0.52;
+  transition: transform 0.14s ease, opacity 0.14s ease;
+}
+.gc-main-flat .worklog-group:not(.collapsed) .worklog-summary-btn.is-flat .wl-chevron {
+  transform: rotate(90deg);
+}
+.gc-main-flat .worklog-group.is-live:not(.collapsed) .worklog-entries,
+.gc-main-flat .worklog-group:not(.collapsed) .worklog-entries {
+  margin-top: 3px;
+  margin-left: 6px;
+  padding: 1px 0 1px 12px;
+  border-top: none;
+  border-left: 1px solid var(--border);
+  gap: 2px;
+}
+.gc-main-flat .wl-line:hover {
+  background: transparent;
+  color: var(--text);
+}
+.gc-main-flat .wl-details {
+  margin: 2px 0 6px 24px;
+}
+.gc-main-flat .thinking-body {
+  padding: 2px 0 4px 10px;
+  border-radius: 0;
+  border-left: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.gc-main-flat .tool-panel {
+  border-radius: 0;
+  border-left: 1px solid var(--border);
+  background: transparent;
+  padding-left: 10px;
+}
+.gc-main-flat .tool-panel-head {
+  padding: 2px 0 2px;
+}
+.gc-main-flat .tool-panel pre,
+.gc-main-flat .tool-panel-body {
+  padding: 2px 0 4px;
+  background: transparent;
+}
+
+.wl-flat-lead-icon {
+  width: 14px;
+  height: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--icon-muted);
+  flex-shrink: 0;
+}
+.wl-flat-lead-icon svg {
+  width: 13px;
+  height: 13px;
+}
+.wl-flat-lead-icon.is-err {
+  color: var(--red-fg);
+}
+
+/* Flat Live Stream (no avatar, no header bar, no card shell) */
+.gc-main-flat .gc-live-flat-head {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-height: 18px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.gc-main-flat .gc-live-flat-status {
+  font-weight: 500;
+}
+.gc-main-flat .gc-live-flat-elapsed {
+  font-size: 11.4px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.gc-main-flat .gc-live-flat-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.gc-main-flat .gc-typing-line.is-flat {
+  padding: 2px 0;
+  gap: 6px;
+  font-size: 12.6px;
+  color: var(--text-muted);
+}
+.gc-main-flat .gc-live-progress {
+  padding: 2px 0 4px;
+  border: none;
+  background: transparent;
+}
+
+/* Flat Collaboration Actions & Allocation Tree (1px neutral hairline guide) */
+.gc-main-flat .action-strip-list.is-flat {
+  gap: 4px;
+  margin-top: 0;
+}
+.gc-alloc-flat {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+}
+.gc-alloc-flat-head {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12.8px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+.gc-alloc-flat-title {
+  font-weight: 520;
+  color: var(--text-secondary);
+  min-width: 0;
+}
+.gc-alloc-flat-meta {
+  font-size: 12px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.gc-alloc-flat.is-failed .gc-alloc-flat-title,
+.gc-alloc-flat.is-failed .gc-alloc-flat-meta {
+  color: var(--red-fg);
+}
+.gc-alloc-flat-reason {
+  padding-left: 20px;
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+.gc-alloc-flat-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin-left: 6px;
+  padding-left: 14px;
+  border-left: 1px solid var(--border);
+}
+.gc-alloc-flat-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  min-width: 0;
+  padding: 3px 4px 3px 0;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12.4px;
+  line-height: 1.4;
+  text-align: left;
+  transition: color 0.12s ease;
+}
+.gc-alloc-flat-row.clickable {
+  cursor: pointer;
+}
+.gc-alloc-flat-row.clickable:hover {
+  color: var(--text);
+}
+.gc-alloc-flat-row.clickable:hover .wl-chevron {
+  opacity: 1;
+}
+.gc-alloc-flat-row.is-error .gc-alloc-flat-state {
+  color: var(--red-fg);
+}
+.gc-alloc-flat-name {
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.gc-alloc-flat-desc {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+}
+.gc-alloc-flat-state {
+  font-size: 11.4px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.action-strip-flat {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  max-width: 100%;
+  min-width: 0;
+  padding: 2px 4px 2px 0;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12.4px;
+  line-height: 1.45;
+  text-align: left;
+  transition: color 0.12s ease;
+}
+.action-strip-flat.clickable {
+  cursor: pointer;
+}
+.action-strip-flat.clickable:hover {
+  color: var(--text);
+}
+.action-strip-flat.clickable:hover .wl-chevron {
+  opacity: 1;
+}
+.action-strip-flat.failed {
+  color: var(--red-fg);
+}
+.action-strip-flat-label {
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.action-strip-flat.failed .action-strip-flat-label {
+  color: var(--red-fg);
+}
+.action-strip-flat-summary {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+}
+
+.gc-system-flat-row {
+  justify-content: flex-start;
+  padding: 0;
+}
+
+html.dark .gc-main-flat .gc-alloc-flat-list,
+html.dark .gc-main-flat .worklog-group:not(.collapsed) .worklog-entries,
+html.dark .gc-main-flat .thinking-body,
+html.dark .gc-main-flat .tool-panel {
+  border-left-color: rgba(255, 255, 255, 0.10);
+}
+
 /* ==========================================================================
    Workbench Background Tab Unread Dot & Single-Line Notice Bar (Calm Monochrome)
    ========================================================================== */
@@ -10796,4 +11196,5 @@ html.dark .wb-bg-notice-btn-dismiss {
     font-size: 11px;
   }
 }
+
 

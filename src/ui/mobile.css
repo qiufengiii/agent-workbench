@@ -2049,3 +2049,47 @@ html.dark .remote-lan-row.is-selected {
   }
 }
 
+/* Flat Main Chat Stream — Mobile / Touch ergonomics */
+@media (max-width: 768px), (hover: none) and (pointer: coarse) {
+  .gc-column.gc-main-flat {
+    gap: 12px;
+    padding-bottom: 40px;
+  }
+
+  .gc-main-flat .gc-bubble-owner {
+    max-width: 88%;
+  }
+
+  .gc-main-flat .gc-flat-meta-bar {
+    position: static;
+    opacity: 0.72;
+    pointer-events: auto;
+    height: auto;
+    min-height: 22px;
+    margin-top: 2px;
+    flex-wrap: wrap;
+  }
+  .gc-main-flat .gc-flat-meta-bar .gc-hover-actions {
+    display: none;
+  }
+  .gc-main-flat .gc-row-flat.actions-open .gc-flat-meta-bar {
+    opacity: 1;
+  }
+  .gc-main-flat .gc-row-flat.actions-open .gc-flat-meta-bar .gc-hover-actions {
+    display: inline-flex;
+  }
+  .gc-main-flat .gc-flat-more-btn {
+    display: inline-flex;
+    width: 24px;
+    height: 24px;
+  }
+  .gc-main-flat .gc-alloc-flat-row {
+    min-height: 28px;
+  }
+  .gc-main-flat .worklog-summary-btn.is-flat {
+    font-size: 12.2px;
+    min-height: 28px;
+  }
+}
+
+

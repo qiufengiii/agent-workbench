@@ -2721,6 +2721,7 @@ function renderWorkLogGroup(
     hideDuration = false,
     compactDefault = isLive,
     fallbackActivity = "",
+    flat = false,
   } = {},
 ) {
   const entries = Array.isArray(workLog) ? workLog.filter(Boolean) : [];
@@ -2777,12 +2778,21 @@ function renderWorkLogGroup(
     summaryText = `<span class="worklog-summary-text">${esc(summaryPlain)}</span>`;
   }
 
+  const flatLeadIcon = flat
+    ? isLive
+      ? `<span class="wl-flat-lead-icon" aria-hidden="true">${SVG.terminal}</span>`
+      : thinkCount > 0 && toolCount === 0
+        ? `<span class="wl-flat-lead-icon" aria-hidden="true">${SVG.brain}</span>`
+        : `<span class="wl-flat-lead-icon" aria-hidden="true">${SVG.fileText}</span>`
+    : "";
+
   return `
-    <div class="worklog-group ${isLive ? "is-live " : ""}${groupOpen ? "" : "collapsed"}" data-wl-group="${esc(groupId)}">
-      <button type="button" class="worklog-summary-btn${isLive ? " is-live" : ""}" data-toggle-workgroup="${esc(groupId)}" aria-expanded="${groupOpen ? "true" : "false"}" title="${esc(summaryPlain)}">
-        ${SVG.chevronDown}
+    <div class="worklog-group ${isLive ? "is-live " : ""}${groupOpen ? "" : "collapsed"}" data-wl-group="${esc(groupId)}"${flat ? ' data-wl-flat="1"' : ""}>
+      <button type="button" class="worklog-summary-btn${isLive ? " is-live" : ""}${flat ? " is-flat" : ""}" data-toggle-workgroup="${esc(groupId)}" aria-expanded="${groupOpen ? "true" : "false"}" title="${esc(summaryPlain)}">
+        ${flat ? flatLeadIcon : SVG.chevronDown}
         ${summaryText}
         ${renderDiffStatHtml(aggDiff)}
+        ${flat ? SVG.chevronRight : ""}
       </button>
       ${entriesSlotHtml}
     </div>`;
@@ -9007,7 +9017,7 @@ function renderMemberDrawerProgressHtml(chat, m) {
     </div>`;
 }
 
-function renderLiveMemberBubbleHtml(chat, m, { isParallel = false, idPrefix = "gc-live-" } = {}) {
+function renderLiveMemberBubbleHtml(chat, m, { isParallel = false, idPrefix = "gc-live-", flatMainStream = false } = {}) {
   const rt = m.runtime || {};
   const wl = Array.isArray(rt.liveWorkLog) ? rt.liveWorkLog : [];
   const elapsed = rt.startedAt ? fmtDuration(Math.max(0, Date.now() - rt.startedAt)) : "";
@@ -9025,11 +9035,17 @@ function renderLiveMemberBubbleHtml(chat, m, { isParallel = false, idPrefix = "g
         fallbackActivity: rt.lastActivity || "",
         diffStats: rt.diffStats,
         compactDefault: true,
+        flat: flatMainStream,
       })
-    : `<div class="gc-typing-line">
-         <span class="gc-typing-dots"><span></span><span></span><span></span></span>
-         <span class="shimmer-text" title="${esc(fallbackTypingText)}">${esc(fallbackTypingText)}</span>
-       </div>`;
+    : flatMainStream
+      ? `<div class="gc-typing-line is-flat">
+           <span class="wl-flat-lead-icon" aria-hidden="true">${SVG.terminal}</span>
+           <span class="shimmer-text" title="${esc(fallbackTypingText)}">${esc(fallbackTypingText)}</span>
+         </div>`
+      : `<div class="gc-typing-line">
+           <span class="gc-typing-dots"><span></span><span></span><span></span></span>
+           <span class="shimmer-text" title="${esc(fallbackTypingText)}">${esc(fallbackTypingText)}</span>
+         </div>`;
   const showRoleBadge = shouldShowRoleBadge({ label: m.label, roleTag: m.roleTag || m.role });
   const progressHtml = renderLiveProgressBlockHtml(chat, m);
   const isQueuePopOpen = Boolean(
@@ -9037,6 +9053,30 @@ function renderLiveMemberBubbleHtml(chat, m, { isParallel = false, idPrefix = "g
       state.openQueuePopover.chatId === chat.id &&
       state.openQueuePopover.memberId === m.id,
   );
+  if (flatMainStream) {
+    return `
+  <div class="gc-row gc-row-member gc-row-live gc-row-live-flat" id="${esc(idPrefix)}${esc(m.id)}" data-role="${esc(m.role || "moderator")}">
+    <div class="gc-msg-col gc-msg-col-flat">
+      <div class="gc-live-flat-head">
+        <span class="gc-live-flat-status"><span class="shimmer-text">思考中</span></span>
+        ${elapsed ? `<span class="gc-live-flat-elapsed mono" data-elapsed-chat="${esc(chat.id)}" data-elapsed-member="${esc(m.id)}">· ${esc(elapsed)}</span>` : ""}
+        ${pendingCount > 0 ? `<button type="button" class="gc-queue-pill${isQueuePopOpen ? " is-open" : ""}" data-open-queue-popover="${esc(m.id)}" data-queue-chat-id="${esc(chat.id)}" title="点击查看并管理排队消息" aria-expanded="${isQueuePopOpen ? "true" : "false"}">排队 ${pendingCount} ▾</button>` : ""}
+        ${
+          isParallel
+            ? `<div class="gc-live-head-actions">
+                 <button type="button" class="gc-live-abort-x" data-abort-member="${esc(m.id)}" data-clear-queue="1" title="定向打断 ${esc(m.label)}${pendingCount > 0 ? " 并清空排队" : ""}" aria-label="定向打断 ${esc(m.label)}">${SVG.close}</button>
+               </div>`
+            : ""
+        }
+      </div>
+      ${progressHtml}
+      <div class="gc-live-flat-body">
+        ${taskStripHtml}
+        ${wlHtml}
+      </div>
+    </div>
+  </div>`;
+  }
   return `
   <div class="gc-row gc-row-member gc-row-live" id="${esc(idPrefix)}${esc(m.id)}" data-role="${esc(m.role || "moderator")}">
     ${renderRoleAvatar(m.role, { size: "md", label: m.label, busy: true, instanceBadge, title: getMemberTooltip(m) })}
@@ -9336,7 +9376,7 @@ function updateLiveAreaForSlot(slotName, container, view, { skipAutoScroll = fal
       slotEl.classList.remove("hidden");
       if (!slotEl.dataset || slotEl.dataset.liveMemberSig !== memberLiveSig || !slotEl.innerHTML) {
         if (slotEl.dataset) slotEl.dataset.liveMemberSig = memberLiveSig;
-        slotEl.innerHTML = renderLiveMemberBubbleHtml(chat, m, { isParallel: isParallelRun });
+        slotEl.innerHTML = renderLiveMemberBubbleHtml(chat, m, { isParallel: isParallelRun, flatMainStream: true });
         bindWorkLogInteractions(slotEl);
         bindMemberInterruptButtons(slotEl, chat);
         bindLiveProgressInteractions(slotEl);
@@ -9344,7 +9384,7 @@ function updateLiveAreaForSlot(slotName, container, view, { skipAutoScroll = fal
         updatedLiveRoots.push(slotEl);
       }
     } else {
-      fallbackHtmlParts.push(renderLiveMemberBubbleHtml(chat, m, { isParallel: isParallelRun }));
+      fallbackHtmlParts.push(renderLiveMemberBubbleHtml(chat, m, { isParallel: isParallelRun, flatMainStream: true }));
     }
   }
 
@@ -9687,18 +9727,19 @@ function allocStatusBadge(status) {
   return { dot: "gray", text: "就绪", cls: "" };
 }
 
-function renderAllocationCardHtml(chat, action, memberById) {
+function renderAllocationCardHtml(chat, action, memberById, { flat = false } = {}) {
   const allocations = Array.isArray(action.allocations) ? action.allocations : [];
   const members = chat.members || [];
   const dispatch = chat.activeDispatch && action.batchId && chat.activeDispatch.id === action.batchId ? chat.activeDispatch : null;
   const dispatchTasks = Array.isArray(dispatch?.tasks) ? dispatch.tasks : [];
 
+  let statusPlain = `${allocations.length} 项分工`;
   let headerPill = `<span class="gc-alloc-pill">${allocations.length} 项分工</span>`;
   if (dispatch && dispatchTasks.length) {
     const done = dispatchTasks.filter((t) => t.status === "done").length;
     const failed = dispatchTasks.filter((t) => t.status === "error").length;
     const total = dispatchTasks.length;
-    const statusText =
+    statusPlain =
       dispatch.status === "running"
         ? `进行中 ${done}/${total}`
         : dispatch.status === "completed"
@@ -9708,9 +9749,60 @@ function renderAllocationCardHtml(chat, action, memberById) {
             : dispatch.status === "superseded"
               ? `已更新 ${done}/${total}`
               : `${done}/${total}`;
-    headerPill = `<span class="gc-alloc-pill is-${esc(dispatch.status)}">${esc(statusText)}</span>`;
+    headerPill = `<span class="gc-alloc-pill is-${esc(dispatch.status)}">${esc(statusPlain)}</span>`;
   } else if (action.ok === false) {
+    statusPlain = "分配失败";
     headerPill = `<span class="gc-alloc-pill is-partial_failed">分配失败</span>`;
+  }
+
+  if (flat) {
+    const flatRowsHtml = allocations
+      .map((al) => {
+        const liveM = al.memberId ? memberById.get(al.memberId) : null;
+        const batchTask =
+          (al.taskId && dispatchTasks.find((t) => t.taskId === al.taskId)) ||
+          dispatchTasks.find((t) => t.memberId === al.memberId);
+        const isBusyForThisBatch =
+          Boolean(liveM?.runtime?.busy) &&
+          (!action.batchId || !liveM?.runtime?.activeBatchId || liveM.runtime.activeBatchId === action.batchId);
+        const effStatus = batchTask?.status || (isBusyForThisBatch ? "running" : liveM ? "done" : "");
+        const st = effStatus ? allocStatusBadge(effStatus) : null;
+        const label = al.label || liveM?.label || al.memberId || "角色";
+        const clickable = Boolean(al.memberId && liveM);
+        const statusPhrase =
+          effStatus === "running"
+            ? "正在工作"
+            : effStatus === "done"
+              ? "已完成"
+              : effStatus === "error"
+                ? "执行异常"
+                : effStatus === "aborted"
+                  ? "已中断"
+                  : "已就绪";
+        const detail = al.taskSummary ? String(al.taskSummary).trim() : "";
+        const tag = clickable ? "button" : "div";
+        const extraAttr = clickable
+          ? ` type="button" data-focus-member="${esc(al.memberId)}" title="点击在右侧角色抽屉查看 ${esc(label)}"`
+          : "";
+        return `
+          <${tag} class="gc-alloc-flat-row${clickable ? " clickable" : ""}${effStatus === "error" ? " is-error" : ""}"${extraAttr}>
+            <span class="status-dot ${st ? st.dot : "idle"}"></span>
+            <span class="gc-alloc-flat-name">${esc(label)}</span>
+            <span class="gc-alloc-flat-desc">${esc(detail || statusPhrase)}</span>
+            ${detail ? `<span class="gc-alloc-flat-state${st ? ` ${st.cls}` : ""}">${esc(statusPhrase)}</span>` : ""}
+            ${clickable ? SVG.chevronRight : ""}
+          </${tag}>`;
+      })
+      .join("");
+    return `
+      <div class="gc-alloc-flat${action.ok === false ? " is-failed" : ""}">
+        <div class="gc-alloc-flat-head">
+          <span class="wl-flat-lead-icon" aria-hidden="true">${SVG.users}</span>
+          <span class="gc-alloc-flat-title">${esc(action.planTitle || action.label || "并行分工方案")}</span>
+          <span class="gc-alloc-flat-meta">· ${esc(statusPlain)}</span>
+        </div>
+        ${flatRowsHtml ? `<div class="gc-alloc-flat-list">${flatRowsHtml}</div>` : action.summary || action.reason ? `<div class="gc-alloc-flat-reason">${esc(action.summary || action.reason)}</div>` : ""}
+      </div>`;
   }
 
   const rowsHtml = allocations
@@ -9817,7 +9909,7 @@ function systemPillIconHtml(level) {
   return SVG.sysInfo;
 }
 
-function renderSystemTimelineItemHtml(chat, item, memberById, { msgIdPrefix = "gc-msg-" } = {}) {
+function renderSystemTimelineItemHtml(chat, item, memberById, { msgIdPrefix = "gc-msg-", flat = false } = {}) {
   const meta = item.meta && typeof item.meta === "object" ? item.meta : null;
   const evType = meta?.eventType || "";
   const rowDomId = `${msgIdPrefix}${item.id}`;
@@ -9835,6 +9927,38 @@ function renderSystemTimelineItemHtml(chat, item, memberById, { msgIdPrefix = "g
         : aborted > 0
           ? `${completed}/${total} 完成 · ${aborted} 中断`
           : `${completed}/${total} 全部完成`;
+    if (flat) {
+      const flatWorkerRows = workers
+        .map((w) => {
+          const st = allocStatusBadge(w.status);
+          const liveM = w.memberId ? memberById.get(w.memberId) : null;
+          const clickable = Boolean(w.memberId && liveM);
+          const tag = clickable ? "button" : "div";
+          const extra = clickable
+            ? ` type="button" data-focus-member="${esc(w.memberId)}" title="点击在右侧角色抽屉查看 ${esc(w.label)}"`
+            : "";
+          return `
+            <${tag} class="gc-alloc-flat-row${clickable ? " clickable" : ""}${w.status === "error" ? " is-error" : ""}"${extra}>
+              <span class="status-dot ${st.dot}"></span>
+              <span class="gc-alloc-flat-name">${esc(w.label)}</span>
+              <span class="gc-alloc-flat-desc">${esc(w.specialty || st.text)}</span>
+              ${w.specialty ? `<span class="gc-alloc-flat-state ${st.cls}">${esc(st.text)}</span>` : ""}
+              ${clickable ? SVG.chevronRight : ""}
+            </${tag}>`;
+        })
+        .join("");
+      return `
+        <div class="gc-system-row gc-system-flat-row" id="${esc(rowDomId)}" data-msg-id="${esc(item.id)}">
+          <div class="gc-alloc-flat is-batch-done">
+            <div class="gc-alloc-flat-head">
+              <span class="wl-flat-lead-icon" aria-hidden="true">${failed > 0 ? SVG.x : SVG.check}</span>
+              <span class="gc-alloc-flat-title">${esc(meta.title || item.text || "并行批次已汇总")}</span>
+              <span class="gc-alloc-flat-meta">· ${esc(summaryPill)}</span>
+            </div>
+            ${flatWorkerRows ? `<div class="gc-alloc-flat-list">${flatWorkerRows}</div>` : ""}
+          </div>
+        </div>`;
+    }
     const chipsHtml = workers
       .map((w) => {
         const st = allocStatusBadge(w.status);
@@ -9863,7 +9987,7 @@ function renderSystemTimelineItemHtml(chat, item, memberById, { msgIdPrefix = "g
 
   if ((evType === "team_allocated" || evType === "member_spawned") && Array.isArray(meta.workers) && meta.workers.length) {
     return `
-      <div class="gc-system-row gc-system-card-row" id="${esc(rowDomId)}" data-msg-id="${esc(item.id)}">
+      <div class="gc-system-row ${flat ? "gc-system-flat-row" : "gc-system-card-row"}" id="${esc(rowDomId)}" data-msg-id="${esc(item.id)}">
         ${renderAllocationCardHtml(
           chat,
           {
@@ -9883,6 +10007,7 @@ function renderSystemTimelineItemHtml(chat, item, memberById, { msgIdPrefix = "g
             })),
           },
           memberById,
+          { flat },
         )}
       </div>`;
   }
@@ -9967,7 +10092,7 @@ function aggregateWorkLogMeta(item) {
   };
 }
 
-function renderSystemGroupHtml(chat, run, memberById, { msgIdPrefix = "gc-msg-" } = {}) {
+function renderSystemGroupHtml(chat, run, memberById, { msgIdPrefix = "gc-msg-", flat = false } = {}) {
   const firstId = run[0]?.id || "group";
   const groupKey = `${msgIdPrefix === "gc-msg-" ? "sys" : "role-sys"}:${firstId}`;
   const expanded = Boolean(state.chatSystemGroupExpandState.get(chat.id)?.get(groupKey));
@@ -9976,7 +10101,7 @@ function renderSystemGroupHtml(chat, run, memberById, { msgIdPrefix = "gc-msg-" 
   const last = run[run.length - 1];
   const latestHintRaw = last?.meta?.title || last?.text || "";
   const latestHint = formatSystemTimelineText(latestHintRaw).text.slice(0, 56);
-  const itemsHtml = run.map((sysItem) => renderSystemTimelineItemHtml(chat, sysItem, memberById, { msgIdPrefix })).join("");
+  const itemsHtml = run.map((sysItem) => renderSystemTimelineItemHtml(chat, sysItem, memberById, { msgIdPrefix, flat })).join("");
 
   return `
     <div class="gc-sys-group ${expanded ? "is-expanded" : ""}" data-sys-group="${esc(groupKey)}">
@@ -10695,9 +10820,36 @@ function revealMessageElement(targetEl, chatId) {
   syncExpandAllButton(targetEl.closest(".gc-pane"));
 }
 
-function renderMemberActionsHtml(chat, item, memberById) {
+function renderMemberActionsHtml(chat, item, memberById, { flat = false } = {}) {
   const actions = Array.isArray(item.actions) ? item.actions : [];
   if (!actions.length) return "";
+  if (flat) {
+    return `<div class="action-strip-list is-flat">
+      ${actions
+        .map((a) => {
+          if (a.type === "allocate_roles" && Array.isArray(a.allocations) && a.allocations.length) {
+            return renderAllocationCardHtml(chat, a, memberById, { flat: true });
+          }
+          const icon = a.ok
+            ? `<span class="wl-flat-lead-icon" aria-hidden="true">${SVG.check}</span>`
+            : `<span class="wl-flat-lead-icon is-err" aria-hidden="true">${SVG.x}</span>`;
+          const isRoleAction = ["invite_role", "dismiss_role", "update_role"].includes(a.type);
+          const liveTarget = isRoleAction && a.memberId ? memberById.get(a.memberId) : null;
+          const tag = liveTarget ? "button" : "div";
+          const focusAttr = liveTarget
+            ? ` type="button" data-focus-member="${esc(a.memberId)}" title="点击在右侧角色抽屉查看 ${esc(liveTarget.label)}"`
+            : "";
+          return `
+          <${tag} class="action-strip-flat${a.ok ? "" : " failed"}${liveTarget ? " clickable" : ""}"${focusAttr}>
+            ${icon}
+            <span class="action-strip-flat-label">${esc(a.label || a.type)}</span>
+            ${a.summary ? `<span class="action-strip-flat-summary" title="${esc(a.summary)}">${esc(a.summary)}</span>` : ""}
+            ${liveTarget ? SVG.chevronRight : ""}
+          </${tag}>`;
+        })
+        .join("")}
+    </div>`;
+  }
   return `<div class="action-strip-list">
     ${actions
       .map((a) => {
@@ -15750,6 +15902,7 @@ function renderCollabTimelineItemsHtml({
   streamMode = "focus",
   activeFilter = "",
   inRoleDrawer = false,
+  flatMainStream = false,
   msgIdPrefix = "gc-msg-",
   lastOwnerMsgId = "",
   lastMemberMsgId = "",
@@ -15771,9 +15924,9 @@ function renderCollabTimelineItemsHtml({
   const flushSystemRun = () => {
     if (!pendingSysRun.length) return;
     if (pendingSysRun.length === 1) {
-      parts.push(renderSystemTimelineItemHtml(chat, pendingSysRun[0], memberById, { msgIdPrefix }));
+      parts.push(renderSystemTimelineItemHtml(chat, pendingSysRun[0], memberById, { msgIdPrefix, flat: flatMainStream }));
     } else {
-      parts.push(renderSystemGroupHtml(chat, pendingSysRun, memberById, { msgIdPrefix }));
+      parts.push(renderSystemGroupHtml(chat, pendingSysRun, memberById, { msgIdPrefix, flat: flatMainStream }));
     }
     pendingSysRun = [];
   };
@@ -15829,16 +15982,40 @@ function renderCollabTimelineItemsHtml({
       const snippet = String(item.text || auqResp?.title || "").replace(/\s+/g, " ").trim().slice(0, 140);
       const ownerTextHtml =
         !auqCardHtml && item.text
-          ? renderCollapsibleProseHtml({
-              msgId: item.id,
-              innerHtml: `<div class="gc-owner-text">${renderOwnerGroupText(item.text, item.mentions, members)}</div>`,
-              defaultExpanded: item.id === lastOwnerMsgId,
-              threshold: 360,
-              clamp: 280,
-            })
+          ? flatMainStream
+            ? `<div class="gc-owner-text">${renderOwnerGroupText(item.text, item.mentions, members)}</div>`
+            : renderCollapsibleProseHtml({
+                msgId: item.id,
+                innerHtml: `<div class="gc-owner-text">${renderOwnerGroupText(item.text, item.mentions, members)}</div>`,
+                defaultExpanded: item.id === lastOwnerMsgId,
+                threshold: 360,
+                clamp: 280,
+              })
           : "";
       const ownerCp = typeof findCheckpointForMessage === "function" ? findCheckpointForMessage(chat, item.id) : null;
-      parts.push(`
+      if (flatMainStream) {
+        parts.push(`
+        <div class="gc-row gc-row-owner gc-row-flat" id="${esc(msgIdPrefix)}${esc(item.id)}" data-msg-id="${esc(item.id)}">
+          <div class="gc-msg-col gc-msg-col-owner gc-msg-col-flat">
+            <div class="gc-bubble gc-bubble-owner${auqCardHtml ? " gc-bubble-auq-response" : ""}">
+              ${quoteHtml}
+              ${item.mode === "plan" ? '<div class="t3-msg-mode-tag">Plan 模式</div>' : ""}
+              ${renderMessageAttachmentsHtml(item.attachments)}
+              ${auqCardHtml || ownerTextHtml}
+            </div>
+            <div class="gc-flat-meta-bar is-owner">
+              <div class="gc-hover-actions">
+                <button type="button" class="gc-act-btn" data-quote-id="${esc(item.id)}" data-quote-author="我" data-quote-role="owner" data-quote-sender-id="owner" data-quote-snippet="${esc(snippet)}" title="引用回复">${SVG.reply}<span>引用</span></button>
+                <button type="button" class="gc-act-btn" data-fork-msg-id="${esc(item.id)}" title="从此轮分叉创建新对话">${SVG.fork}<span>分叉</span></button>
+                ${ownerCp ? `<button type="button" class="gc-act-btn" data-rewind-cp-id="${esc(ownerCp.id)}" title="回滚代码到此轮快照">${SVG.rewind}<span>回滚到此轮</span></button>` : ""}
+              </div>
+              <span class="gc-msg-time" title="${esc(fmtTime(item.ts))}">${fmtTimeShort(item.ts)}</span>
+              <button type="button" class="gc-msg-more-btn gc-flat-more-btn" data-toggle-msg-actions title="消息操作" aria-label="消息操作" aria-expanded="false">${SVG.moreHorizontal}</button>
+            </div>
+          </div>
+        </div>`);
+      } else {
+        parts.push(`
         <div class="gc-row gc-row-owner" id="${esc(msgIdPrefix)}${esc(item.id)}" data-msg-id="${esc(item.id)}">
           <div class="gc-msg-col gc-msg-col-owner">
             <div class="gc-msg-head gc-msg-head-owner">
@@ -15859,6 +16036,7 @@ function renderCollabTimelineItemsHtml({
           </div>
           ${renderRoleAvatar("owner", { size: "md", label: "我" })}
         </div>`);
+      }
       prevTs = item.ts || prevTs;
       prevSenderId = "owner";
       prevKind = "owner";
@@ -15925,10 +16103,11 @@ function renderCollabTimelineItemsHtml({
             totalDurationMs: item.meta?.elapsedMs || 0,
             hideDuration: Boolean(item.meta?.elapsedMs),
             compactDefault: !state.expandTraces,
+            flat: flatMainStream,
           })
         : "";
 
-    const actionsHtml = renderMemberActionsHtml(chat, item, memberById);
+    const actionsHtml = renderMemberActionsHtml(chat, item, memberById, { flat: flatMainStream });
 
     const compactGrouped =
       prevKind === "member" &&
@@ -15949,16 +16128,55 @@ function renderCollabTimelineItemsHtml({
     const isFilteredFocusMember = Boolean(inRoleDrawer || (activeFilter && sender.memberId === activeFilter));
     const proseDefaultExpanded = (isModerator && item.id === lastModeratorMsgId) || (inRoleDrawer && isLatestMessage);
     const proseThreshold = isModerator && item.id === lastModeratorMsgId ? 760 : isFilteredFocusMember ? 440 : 410;
-    const proseHtml = renderCollapsibleProseHtml({
-      msgId: item.id,
-      innerHtml: `<div class="prose">${renderSafeMarkdown(item.text)}</div>`,
-      defaultExpanded: proseDefaultExpanded,
-      threshold: proseThreshold,
-      clamp: 360,
-    });
+    const proseHtml = flatMainStream
+      ? `<div class="prose">${renderSafeMarkdown(item.text)}</div>`
+      : renderCollapsibleProseHtml({
+          msgId: item.id,
+          innerHtml: `<div class="prose">${renderSafeMarkdown(item.text)}</div>`,
+          defaultExpanded: proseDefaultExpanded,
+          threshold: proseThreshold,
+          clamp: 360,
+        });
 
     const rowRoleCls = isModerator ? "gc-row-moderator" : "gc-row-worker";
     const bubbleRoleCls = isModerator ? "gc-bubble-moderator" : "gc-bubble-worker";
+
+    if (flatMainStream && isModerator) {
+      const cp = typeof findCheckpointForMessage === "function" ? findCheckpointForMessage(chat, item.id) : null;
+      const alertStripHtml =
+        subtitleHtml || retryBtnHtml
+          ? `<div class="gc-flat-alert-line">${subtitleHtml}${retryBtnHtml}</div>`
+          : "";
+      parts.push(`
+      <article class="gc-row gc-row-member ${rowRoleCls} gc-row-flat ${item.level === "error" ? "gc-level-error" : ""}" id="${esc(msgIdPrefix)}${esc(item.id)}" data-msg-id="${esc(item.id)}" data-sender-member-id="${esc(sender.memberId || "")}" data-role="${esc(role)}">
+        <div class="gc-msg-col gc-msg-col-flat">
+          <div class="gc-bubble gc-bubble-member ${bubbleRoleCls} is-flat ${item.level === "error" ? "is-error" : ""} ${item.level === "warn" ? "is-warn" : ""}" data-role="${esc(role)}">
+            ${alertStripHtml}
+            ${quoteHtml}
+            ${workLogHtml}
+            ${actionsHtml}
+            ${proseHtml}
+          </div>
+          ${nextStepsHtml}
+          <div class="gc-flat-meta-bar is-moderator">
+            <span class="gc-msg-time" title="${esc(fmtTime(item.ts))}">${fmtTimeShort(item.ts)}</span>
+            ${elapsedHtml}
+            ${renderDiffStatHtml(wlMeta.diffStats)}
+            <div class="gc-hover-actions">
+              <button type="button" class="gc-act-btn" data-quote-id="${esc(item.id)}" data-quote-author="${esc(sender.label)}" data-quote-role="${esc(role)}" data-quote-sender-id="${esc(sender.memberId)}" data-quote-snippet="${esc(snippet)}" title="引用回复">${SVG.reply}<span>引用</span></button>
+              <button type="button" class="gc-act-btn" data-fork-msg-id="${esc(item.id)}" title="从此轮分叉创建新对话">${SVG.fork}<span>分叉</span></button>
+              ${cp ? `<button type="button" class="gc-act-btn" data-rewind-cp-id="${esc(cp.id)}" title="回滚代码到此轮快照">${SVG.rewind}<span>回滚到此轮</span></button>` : ""}
+              ${sendChannelBtn}
+            </div>
+            <button type="button" class="gc-msg-more-btn gc-flat-more-btn" data-toggle-msg-actions title="消息操作" aria-label="消息操作" aria-expanded="false">${SVG.moreHorizontal}</button>
+          </div>
+        </div>
+      </article>`);
+      prevTs = item.ts || prevTs;
+      prevSenderId = sender.memberId || "";
+      prevKind = "member";
+      continue;
+    }
 
     parts.push(`
       <article class="gc-row gc-row-member ${rowRoleCls} ${compactGrouped ? "gc-grouped" : ""} ${item.level === "error" ? "gc-level-error" : ""}" id="${esc(msgIdPrefix)}${esc(item.id)}" data-msg-id="${esc(item.id)}" data-sender-member-id="${esc(sender.memberId || "")}" data-role="${esc(role)}">
@@ -16250,6 +16468,7 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
           activeBusyMembers: [],
           streamMode: "full",
           activeFilter: "",
+          flatMainStream: true,
           lastOwnerMsgId,
           lastMemberMsgId,
           lastModeratorMsgId,
@@ -16411,6 +16630,7 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
       activeBusyMembers,
       streamMode: "full",
       activeFilter: "",
+      flatMainStream: true,
       lastOwnerMsgId,
       lastMemberMsgId,
       lastModeratorMsgId,
@@ -16649,7 +16869,7 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
         <div class="gc-chat-main">
           ${!isSecondary ? '<div class="wb-overview-host" data-wb-overview-host></div>' : ""}
           <div class="chat-scroll" data-timeline-scroll data-timeline-key="${esc(draftKey)}" data-timeline-ready="${!chat._summary && (timeline.length > 0 || activeBusyMembers.length > 0) ? "1" : "0"}" data-timeline-restored="0">
-            <div class="chat-column gc-column">
+            <div class="chat-column gc-column gc-main-flat">
               ${streamHtml}
               <div class="live-stream-area hidden" data-live-stream></div>
             </div>
@@ -21453,6 +21673,9 @@ function renderSingleCollabTimelineNodes(timeline, idx, ctx) {
     activeBusyMembers: [],
     streamMode: ctx.streamMode,
     activeFilter: ctx.activeFilter,
+    flatMainStream: Boolean(ctx.flatMainStream),
+    inRoleDrawer: Boolean(ctx.inRoleDrawer),
+    msgIdPrefix: ctx.msgIdPrefix || "gc-msg-",
     lastOwnerMsgId: ctx.lastOwnerMsgId,
     lastMemberMsgId: ctx.lastMemberMsgId,
     lastModeratorMsgId: ctx.lastModeratorMsgId,
@@ -21635,6 +21858,7 @@ function handleSseMessageAppendedEvent(payload) {
         memberById,
         streamMode: "full",
         activeFilter: "",
+        flatMainStream: true,
         lastOwnerMsgId,
         lastMemberMsgId,
         lastModeratorMsgId,
@@ -21769,6 +21993,7 @@ function handleSseMessageUpdatedEvent(payload) {
           memberById,
           streamMode: "full",
           activeFilter: "",
+          flatMainStream: true,
           lastOwnerMsgId,
           lastMemberMsgId,
           lastModeratorMsgId,
