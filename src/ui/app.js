@@ -2672,9 +2672,19 @@ function renderWorkLogRowsHtml(entries, groupId, { lazyDetails = true, flat = fa
   let autoOpenedThink = 0;
   let autoOpenedTool = 0;
   const isLong = entries.length > 8;
+  const seenThinkIds = new Set();
 
   return entries
     .map((entry, idx) => {
+      if (flat && entry.kind === "thinking") {
+        const text = String(entry.text || "").trim();
+        if (!text) return "";
+        let tid = entry.id != null && String(entry.id) !== "" ? String(entry.id) : `think_${idx}`;
+        if (seenThinkIds.has(tid)) tid = `${tid}_${idx}`;
+        seenThinkIds.add(tid);
+        const rowKey = `${groupId}:${tid}`;
+        return `<div class="gc-flat-thinking" data-wl-entry-key="${esc(rowKey)}" data-thinking-id="${esc(tid)}">${esc(text)}</div>`;
+      }
       const rowKey = `${groupId}:${entry.id || idx}`;
       let isOpen;
       if (state.workRowState.has(rowKey)) {
@@ -2712,49 +2722,6 @@ function renderWorkLogRowsHtml(entries, groupId, { lazyDetails = true, flat = fa
     .join("");
 }
 
-function buildFlatWorkLogSegments(entries, groupId = "wl") {
-  const list = Array.isArray(entries) ? entries.filter(Boolean) : [];
-  const segments = [];
-  const seenThinkIds = new Set();
-  for (let i = 0; i < list.length; i++) {
-    const e = list[i];
-    if (e.kind === "thinking") {
-      const text = String(e.text || "").trim();
-      if (!text) continue;
-      let id = e.id != null && String(e.id) !== "" ? String(e.id) : `think_${i}`;
-      if (seenThinkIds.has(id)) id = `${id}_${i}`;
-      seenThinkIds.add(id);
-      segments.push({ kind: "thinking", key: `think:${id}`, id, text, entry: e });
-    } else {
-      const prev = segments[segments.length - 1];
-      if (prev && prev.kind === "tools") {
-        prev.entries.push(e);
-      } else {
-        segments.push({ kind: "tools", entries: [e] });
-      }
-    }
-  }
-  const toolSegCount = segments.filter((s) => s.kind === "tools").length;
-  let toolIdx = 0;
-  for (let i = 0; i < segments.length; i++) {
-    const seg = segments[i];
-    if (seg.kind === "tools") {
-      seg.groupId = toolSegCount === 1 ? groupId : `${groupId}:t${toolIdx}`;
-      seg.key = `tools:${seg.groupId}`;
-      seg.isLastToolSeg = toolIdx === toolSegCount - 1;
-      seg.toolSegCount = toolSegCount;
-      toolIdx++;
-    }
-  }
-  return segments;
-}
-
-function computeFlatToolSegSig(seg, { isLive = false, diffStats = null, fallbackActivity = "" } = {}) {
-  const isOpen = state.workGroupState.get(seg.groupId) ? 1 : 0;
-  const diffSig = diffStats ? `${diffStats.added || 0}/${diffStats.removed || 0}` : "";
-  return `${isLive ? 1 : 0}|${isOpen}|${diffSig}|${computeLiveWorkLogSig(seg.entries, isLive ? fallbackActivity : "")}`;
-}
-
 function formatFlatThinkingPreview(text, { isLive = false } = {}) {
   const lines = String(text || "")
     .split(/\r?\n/)
@@ -2768,39 +2735,36 @@ function formatFlatThinkingPreview(text, { isLive = false } = {}) {
   return latest.length > 72 ? `…${latest.slice(-72)}` : latest;
 }
 
-function formatFlatThinkingLabel(entry, { isLive = false } = {}) {
-  if (isLive) return "思考";
-  const durMs = Number(entry?.durationMs || 0);
-  return durMs > 0 ? `已思考 ${fmtDuration(durMs)}` : "已思考";
-}
-
-function reconcileFlatLiveThinking(segments, liveThinkingText) {
-  const baseSegs = Array.isArray(segments) ? segments.map((s) => ({ ...s })) : [];
+function reconcileFlatLiveWorkLog(entries, liveThinkingText) {
+  const list = Array.isArray(entries) ? entries.filter(Boolean).map((e) => ({ ...e })) : [];
   const rawStream = String(liveThinkingText || "").replace(/\r/g, "").trim();
-  if (!rawStream) return { segments: baseSegs, streamTail: "" };
+  if (!rawStream) return list;
 
   const thinkIdxs = [];
-  for (let i = 0; i < baseSegs.length; i++) {
-    if (baseSegs[i].kind === "thinking") thinkIdxs.push(i);
+  for (let i = 0; i < list.length; i++) {
+    if (list[i].kind === "thinking" && String(list[i].text || "").trim()) {
+      thinkIdxs.push(i);
+    }
   }
   if (!thinkIdxs.length) {
-    return { segments: baseSegs, streamTail: rawStream };
+    list.push({ id: "__stream__", kind: "thinking", state: "running", text: rawStream, _isStreamTail: true });
+    return list;
   }
 
   let rem = rawStream;
   for (let k = 0; k < thinkIdxs.length; k++) {
-    const seg = baseSegs[thinkIdxs[k]];
-    const sText = String(seg.text || "").replace(/\r/g, "").trim();
+    const entry = list[thinkIdxs[k]];
+    const eText = String(entry.text || "").replace(/\r/g, "").trim();
     if (!rem) break;
-    if (!sText) continue;
-    if (rem.startsWith(sText)) {
-      const after = rem.slice(sText.length);
+    if (!eText) continue;
+    if (rem.startsWith(eText)) {
+      const after = rem.slice(eText.length);
       const wsMatch = after.match(/^\s*/);
       const gap = wsMatch ? wsMatch[0] : "";
       const rest = after.slice(gap.length);
       if (k === thinkIdxs.length - 1 && rest) {
-        if (thinkIdxs[k] === baseSegs.length - 1) {
-          seg.text = `${sText}${gap}${rest}`;
+        if (thinkIdxs[k] === list.length - 1) {
+          entry.text = `${eText}${gap}${rest}`;
           rem = "";
         } else {
           rem = rest;
@@ -2808,125 +2772,52 @@ function reconcileFlatLiveThinking(segments, liveThinkingText) {
       } else {
         rem = rest;
       }
-    } else if (sText.startsWith(rem)) {
+    } else if (eText.startsWith(rem)) {
       rem = "";
       break;
     } else if (k === thinkIdxs.length - 1) {
-      if (sText.includes(rem)) {
+      if (eText.includes(rem)) {
         rem = "";
       } else {
-        const hitIdx = rem.indexOf(sText);
+        const hitIdx = rem.indexOf(eText);
         if (hitIdx >= 0) {
-          const after = rem.slice(hitIdx + sText.length);
+          const after = rem.slice(hitIdx + eText.length);
           const wsMatch = after.match(/^\s*/);
           const gap = wsMatch ? wsMatch[0] : "";
           const rest = after.slice(gap.length);
-          if (rest && thinkIdxs[k] === baseSegs.length - 1) {
-            seg.text = `${sText}${gap}${rest}`;
+          if (rest && thinkIdxs[k] === list.length - 1) {
+            entry.text = `${eText}${gap}${rest}`;
             rem = "";
           } else {
             rem = rest;
           }
-        } else if (thinkIdxs[k] === baseSegs.length - 1) {
-          // Divergent live stream tail on the active thinking block: keep fuller stream text
+        } else if (thinkIdxs[k] === list.length - 1 && thinkIdxs.length === 1 && rawStream.length > eText.length) {
+          entry.text = rawStream;
           rem = "";
-          if (rawStream.length > sText.length && rem === "" && thinkIdxs.length === 1) {
-            seg.text = rawStream;
-          }
         }
       }
     }
   }
 
-  return { segments: baseSegs, streamTail: rem };
-}
-
-function renderFlatThinkingGroupHtml(seg, { groupId = "wl", isLive = false, segIsLive = false, isLastSeg = false } = {}) {
-  const thinkKey = `fthink:${groupId}:${seg.id}`;
-  if (isLive && isLastSeg && seg.id !== "__stream__" && !state.workGroupState.has(thinkKey)) {
-    const streamKey = `fthink:${groupId}:__stream__`;
-    if (state.workGroupState.get(streamKey) === true) {
-      state.workGroupState.set(thinkKey, true);
-    }
+  if (rem) {
+    list.push({ id: "__stream__", kind: "thinking", state: "running", text: rem, _isStreamTail: true });
   }
-  const isOpen = state.workGroupState.has(thinkKey)
-    ? Boolean(state.workGroupState.get(thinkKey))
-    : !isLive && Boolean(state.expandTraces);
-  const label = formatFlatThinkingLabel(seg.entry, { isLive: segIsLive });
-  const preview = formatFlatThinkingPreview(seg.text, { isLive: segIsLive });
-  const titleText = preview ? `${label} · ${preview}` : label;
-  return `<div class="gc-flat-think-group${segIsLive ? " is-live" : ""}${isOpen ? "" : " collapsed"}" data-wl-seg-key="${esc(seg.key)}" data-think-toggle-key="${esc(thinkKey)}" data-thinking-id="${esc(seg.id)}">
-      <button type="button" class="gc-flat-think-head" data-toggle-flat-think="${esc(thinkKey)}" aria-expanded="${isOpen ? "true" : "false"}" title="${esc(titleText)}">
-        <span class="wl-flat-lead-icon" aria-hidden="true">${SVG.brain}</span>
-        <span class="gc-flat-think-label">${esc(label)}</span>
-        ${preview ? `<span class="gc-flat-think-sep" aria-hidden="true">·</span><span class="gc-flat-think-preview">${esc(preview)}</span>` : `<span class="gc-flat-think-sep hidden" aria-hidden="true">·</span><span class="gc-flat-think-preview hidden"></span>`}
-        ${SVG.chevronRight}
-      </button>
-      <div class="gc-flat-thinking" data-flat-think-body>${esc(seg.text)}</div>
-    </div>`;
+  return list;
 }
 
-function renderFlatWorkLogSegmentsHtml(
-  entries,
-  {
-    groupId = "wl",
-    isLive = false,
-    titlePrefix = "",
-    diffStats = null,
-    totalDurationMs = 0,
-    hideDuration = false,
-    compactDefault = isLive,
-    fallbackActivity = "",
-    liveThinkingText = "",
-  } = {},
-) {
-  const rawSegments = buildFlatWorkLogSegments(entries, groupId);
-  const { segments, streamTail } = isLive
-    ? reconcileFlatLiveThinking(rawSegments, liveThinkingText)
-    : { segments: rawSegments, streamTail: "" };
-  const allSegments = streamTail
-    ? [
-        ...segments,
-        {
-          kind: "thinking",
-          key: "think:__stream__",
-          id: "__stream__",
-          text: streamTail,
-          entry: { id: "__stream__", kind: "thinking", state: "running", text: streamTail },
-          isStreamTail: true,
-        },
-      ]
-    : segments;
-  if (!allSegments.length) return "";
-  const parts = allSegments.map((seg, idx) => {
-    if (seg.kind === "thinking") {
-      const segIsLive = Boolean(
-        isLive && (seg.isStreamTail || seg.entry?.state === "running" || idx === allSegments.length - 1),
-      );
-      return renderFlatThinkingGroupHtml(seg, { groupId, isLive, segIsLive, isLastSeg: idx === allSegments.length - 1 });
-    }
-    const segHasRunning = seg.entries.some((e) => e.state === "running");
-    const segIsLive = Boolean(isLive && (segHasRunning || seg.isLastToolSeg));
-    const useWholeStats = seg.toolSegCount === 1;
-    const segDiff = useWholeStats ? diffStats : null;
-    const segFallback = segIsLive ? fallbackActivity : "";
-    const segSig = computeFlatToolSegSig(seg, { isLive: segIsLive, diffStats: segDiff, fallbackActivity: segFallback });
-    return renderWorkLogGroup(seg.entries, {
-      groupId: seg.groupId,
-      isLive: segIsLive,
-      titlePrefix: segIsLive ? titlePrefix : "",
-      diffStats: segDiff,
-      totalDurationMs: useWholeStats ? totalDurationMs : 0,
-      hideDuration: useWholeStats ? hideDuration : false,
-      compactDefault,
-      fallbackActivity: segFallback,
-      flat: true,
-      _isFlatToolSegment: true,
-      _flatSegKey: seg.key,
-      _flatSegSig: segSig,
-    });
+function formatFlatLiveSummaryInfo(entries, { fallbackActivity = "", titlePrefix = "正在思考与执行..." } = {}) {
+  const list = Array.isArray(entries) ? entries.filter(Boolean) : [];
+  const hasRunningTool = list.some((e) => e.kind !== "thinking" && e.state === "running");
+  const last = list.length ? list[list.length - 1] : null;
+  if (!hasRunningTool && last && last.kind === "thinking" && String(last.text || "").trim()) {
+    const preview = formatFlatThinkingPreview(last.text, { isLive: true });
+    return { text: preview ? `思考 · ${preview}` : "正在思考...", isThinking: true };
+  }
+  const summaryPlain = formatLiveWorkLogSummary(list, {
+    fallbackActivity,
+    defaultText: titlePrefix || "正在思考与执行...",
   });
-  return `<div class="gc-flat-wl-flow">${parts.join("")}</div>`;
+  return { text: summaryPlain, isThinking: false };
 }
 
 function renderWorkLogGroup(
@@ -2942,28 +2833,13 @@ function renderWorkLogGroup(
     fallbackActivity = "",
     flat = false,
     liveThinkingText = "",
-    _isFlatToolSegment = false,
-    _flatSegKey = "",
-    _flatSegSig = "",
   } = {},
 ) {
-  const entries = Array.isArray(workLog) ? workLog.filter(Boolean) : [];
-  const hasStreamThink = Boolean(flat && isLive && String(liveThinkingText || "").trim());
-  if (!entries.length && !hasStreamThink) return "";
-
-  if (flat && !_isFlatToolSegment) {
-    return renderFlatWorkLogSegmentsHtml(entries, {
-      groupId,
-      isLive,
-      titlePrefix,
-      diffStats,
-      totalDurationMs,
-      hideDuration,
-      compactDefault,
-      fallbackActivity,
-      liveThinkingText,
-    });
-  }
+  const rawEntries = Array.isArray(workLog) ? workLog.filter(Boolean) : [];
+  const entries = flat && isLive
+    ? reconcileFlatLiveWorkLog(rawEntries, liveThinkingText)
+    : rawEntries;
+  if (!entries.length) return "";
 
   let thinkCount = 0;
   let toolCount = 0;
@@ -2988,8 +2864,9 @@ function renderWorkLogGroup(
     ? state.workGroupState.get(groupId)
     : !compactDefault;
 
+  // Keep live flat entries mounted in DOM so streaming thinking updates in-place and expands instantaneously
   let entriesSlotHtml = "";
-  if (!groupOpen && _wlGroupLazyStore) {
+  if (!groupOpen && _wlGroupLazyStore && !(flat && isLive)) {
     _wlStoreSet(_wlGroupLazyStore, groupId, { entries, isLive }, _WL_GROUP_LAZY_MAX);
     entriesSlotHtml = `<div class="worklog-entries" data-wl-group-lazy="${esc(groupId)}"></div>`;
   } else {
@@ -2999,14 +2876,20 @@ function renderWorkLogGroup(
 
   let summaryText = "";
   let summaryPlain = "";
+  let isThinkingLive = false;
   if (isLive) {
-    summaryPlain = formatLiveWorkLogSummary(entries, {
-      fallbackActivity,
-      defaultText: titlePrefix || "正在思考与执行...",
-    });
-    summaryText = flat
-      ? `<span class="worklog-summary-text">${esc(summaryPlain)}</span>`
-      : `<span class="worklog-summary-text shimmer-text">${esc(summaryPlain)}</span>`;
+    if (flat) {
+      const info = formatFlatLiveSummaryInfo(entries, { fallbackActivity, titlePrefix });
+      summaryPlain = info.text;
+      isThinkingLive = info.isThinking;
+      summaryText = `<span class="worklog-summary-text">${esc(summaryPlain)}</span>`;
+    } else {
+      summaryPlain = formatLiveWorkLogSummary(entries, {
+        fallbackActivity,
+        defaultText: titlePrefix || "正在思考与执行...",
+      });
+      summaryText = `<span class="worklog-summary-text shimmer-text">${esc(summaryPlain)}</span>`;
+    }
   } else {
     const parts = [];
     if (titlePrefix) parts.push(titlePrefix);
@@ -3020,18 +2903,14 @@ function renderWorkLogGroup(
 
   const flatLeadIcon = flat
     ? isLive
-      ? `<span class="wl-flat-lead-icon" aria-hidden="true">${SVG.terminal}</span>`
+      ? `<span class="wl-flat-lead-icon" aria-hidden="true">${isThinkingLive ? SVG.brain : SVG.terminal}</span>`
       : thinkCount > 0 && toolCount === 0
         ? `<span class="wl-flat-lead-icon" aria-hidden="true">${SVG.brain}</span>`
         : `<span class="wl-flat-lead-icon" aria-hidden="true">${SVG.fileText}</span>`
     : "";
 
-  const flatSegAttrs = _isFlatToolSegment
-    ? `${_flatSegKey ? ` data-wl-seg-key="${esc(_flatSegKey)}"` : ""}${_flatSegSig ? ` data-wl-seg-sig="${esc(_flatSegSig)}"` : ""}`
-    : "";
-
   return `
-    <div class="worklog-group ${isLive ? "is-live " : ""}${groupOpen ? "" : "collapsed"}" data-wl-group="${esc(groupId)}"${flat ? ' data-wl-flat="1"' : ""}${flatSegAttrs}>
+    <div class="worklog-group ${isLive ? "is-live " : ""}${groupOpen ? "" : "collapsed"}" data-wl-group="${esc(groupId)}"${flat ? ' data-wl-flat="1"' : ""}>
       <button type="button" class="worklog-summary-btn${isLive ? " is-live" : ""}${flat ? " is-flat" : ""}" data-toggle-workgroup="${esc(groupId)}" aria-expanded="${groupOpen ? "true" : "false"}" title="${esc(summaryPlain)}">
         ${flat ? flatLeadIcon : SVG.chevronDown}
         ${summaryText}
@@ -3045,35 +2924,17 @@ function renderWorkLogGroup(
 function resolveWorkLogEntriesFallback(gid) {
   if (!gid || typeof state === "undefined") return null;
   if (gid.startsWith("chat:")) {
-    let rest = gid.slice(5);
-    let toolSegIdx = -1;
-    const segMatch = rest.match(/:t(\d+)$/);
-    if (segMatch) {
-      toolSegIdx = Number(segMatch[1]);
-      rest = rest.slice(0, -segMatch[0].length);
-    }
+    const rest = gid.slice(5);
     const sep = rest.indexOf(":");
     if (sep > 0) {
       const cid = rest.slice(0, sep);
       const msgId = rest.slice(sep + 1);
       const chat = (state.chats || []).find((c) => c.id === cid);
       const item = (chat?.timeline || []).find((ev) => ev.id === msgId);
-      if (Array.isArray(item?.workLog)) {
-        if (toolSegIdx >= 0) {
-          const toolSegs = buildFlatWorkLogSegments(item.workLog, `chat:${cid}:${msgId}`).filter((s) => s.kind === "tools");
-          if (toolSegs[toolSegIdx]) return { entries: toolSegs[toolSegIdx].entries, isLive: false };
-        }
-        return { entries: item.workLog, isLive: false };
-      }
+      if (Array.isArray(item?.workLog)) return { entries: item.workLog, isLive: false };
     }
   } else if (gid.startsWith("live:chat:")) {
-    let rest = gid.slice(10);
-    let toolSegIdx = -1;
-    const segMatch = rest.match(/:t(\d+)$/);
-    if (segMatch) {
-      toolSegIdx = Number(segMatch[1]);
-      rest = rest.slice(0, -segMatch[0].length);
-    }
+    const rest = gid.slice(10);
     const sep = rest.indexOf(":");
     if (sep > 0) {
       const cid = rest.slice(0, sep);
@@ -3081,10 +2942,6 @@ function resolveWorkLogEntriesFallback(gid) {
       const chat = (state.chats || []).find((c) => c.id === cid);
       const member = (chat?.members || []).find((m) => m.id === mid);
       if (Array.isArray(member?.runtime?.liveWorkLog)) {
-        if (toolSegIdx >= 0) {
-          const toolSegs = buildFlatWorkLogSegments(member.runtime.liveWorkLog, `live:chat:${cid}:${mid}`).filter((s) => s.kind === "tools");
-          if (toolSegs[toolSegIdx]) return { entries: toolSegs[toolSegIdx].entries, isLive: true };
-        }
         return { entries: member.runtime.liveWorkLog, isLive: true };
       }
     }
@@ -3168,19 +3025,6 @@ function hydrateWorkLogRowElement(rowEl, rkey) {
 
 function bindWorkLogInteractions(root) {
   if (!root) return;
-  root.querySelectorAll("[data-toggle-flat-think]").forEach((btn) => {
-    if (btn.dataset.boundFlatThink) return;
-    btn.dataset.boundFlatThink = "1";
-    btn.addEventListener("click", () => {
-      const tkey = btn.getAttribute("data-toggle-flat-think");
-      const grp = btn.closest(".gc-flat-think-group");
-      if (!grp || !tkey) return;
-      const collapsed = grp.classList.toggle("collapsed");
-      btn.setAttribute("aria-expanded", collapsed ? "false" : "true");
-      state.workGroupState.set(tkey, !collapsed);
-    });
-  });
-
   root.querySelectorAll("[data-toggle-workgroup]").forEach((btn) => {
     if (btn.dataset.boundWl) return;
     btn.dataset.boundWl = "1";
@@ -9641,31 +9485,18 @@ function patchFlatLiveMemberElement(existingEl, container, chat, m, { isParallel
     }
   }
 
-  // WorkLog & single-layer collapsible thinking slot (zero teardown, in-place preview & body text updates)
+  // WorkLog & unified collapsible process area (single worklog-group containing thinking text + tool rows)
   const wl = Array.isArray(rt.liveWorkLog) ? rt.liveWorkLog : [];
   const liveThinkText = String(rt.liveThinkingText || "");
   const liveGroupId = `live:chat:${chat.id}:${m.id}`;
-  const rawSegments =
-    wl.length && typeof buildFlatWorkLogSegments === "function" ? buildFlatWorkLogSegments(wl, liveGroupId) : [];
-  const { segments, streamTail } =
-    typeof reconcileFlatLiveThinking === "function"
-      ? reconcileFlatLiveThinking(rawSegments, liveThinkText)
-      : { segments: rawSegments, streamTail: liveThinkText.trim() };
-  const allSegments = streamTail
-    ? [
-        ...segments,
-        {
-          kind: "thinking",
-          key: "think:__stream__",
-          id: "__stream__",
-          text: streamTail,
-          entry: { id: "__stream__", kind: "thinking", state: "running", text: streamTail },
-          isStreamTail: true,
-        },
-      ]
-    : segments;
+  const mergedEntries =
+    typeof reconcileFlatLiveWorkLog === "function"
+      ? reconcileFlatLiveWorkLog(wl, liveThinkText)
+      : liveThinkText.trim()
+        ? [...wl, { id: "__stream__", kind: "thinking", state: "running", text: liveThinkText.trim(), _isStreamTail: true }]
+        : wl;
 
-  if (!allSegments.length) {
+  if (!mergedEntries.length) {
     if (hasVisibleProse) {
       if (wlSlot.innerHTML) {
         wlSlot.innerHTML = "";
@@ -9675,7 +9506,7 @@ function patchFlatLiveMemberElement(existingEl, container, chat, m, { isParallel
       const fallbackTypingText = normalizeLiveActivityText(rt.lastActivity) || "正在思考与执行...";
       const typingEl = wlSlot.querySelector(".gc-typing-line.is-flat");
       const textEl = typingEl?.querySelector(".gc-typing-flat-text");
-      if (typingEl && textEl && !wlSlot.querySelector(".gc-flat-wl-flow")) {
+      if (typingEl && textEl && !wlSlot.querySelector(".worklog-group")) {
         if (textEl.textContent !== fallbackTypingText) {
           textEl.textContent = fallbackTypingText;
           textEl.setAttribute?.("title", fallbackTypingText);
@@ -9689,119 +9520,104 @@ function patchFlatLiveMemberElement(existingEl, container, chat, m, { isParallel
     return { patched: true, dirty };
   }
 
-  let flowEl = wlSlot.querySelector(".gc-flat-wl-flow");
-  if (!flowEl || typeof document === "undefined" || typeof document.createElement !== "function") {
-    if (!flowEl && typeof document !== "undefined" && typeof document.createElement === "function") {
-      flowEl = document.createElement("div");
-      flowEl.className = "gc-flat-wl-flow";
-      wlSlot.innerHTML = "";
-      wlSlot.appendChild(flowEl);
+  let groupEl = wlSlot.querySelector(`.worklog-group`);
+  const entriesEl = groupEl?.querySelector?.(".worklog-entries");
+  if (!groupEl || !entriesEl || typeof document === "undefined" || typeof document.createElement !== "function") {
+    wlSlot.innerHTML = renderWorkLogGroup(wl, {
+      groupId: liveGroupId,
+      isLive: true,
+      titlePrefix: "正在思考与执行...",
+      fallbackActivity: rt.lastActivity || "",
+      diffStats: rt.diffStats,
+      compactDefault: true,
+      flat: true,
+      liveThinkingText: liveThinkText,
+    });
+    bindWorkLogInteractions(wlSlot);
+    return { patched: true, dirty: true };
+  }
+
+  // Keep user's manual expand/collapse state intact across every streaming update
+  const isGroupOpen = Boolean(state.workGroupState.get(liveGroupId));
+  groupEl.classList?.toggle?.("collapsed", !isGroupOpen);
+  const summaryBtn = groupEl.querySelector("[data-toggle-workgroup]");
+  if (summaryBtn) {
+    summaryBtn.setAttribute?.("aria-expanded", isGroupOpen ? "true" : "false");
+    const info =
+      typeof formatFlatLiveSummaryInfo === "function"
+        ? formatFlatLiveSummaryInfo(mergedEntries, {
+            fallbackActivity: rt.lastActivity || "",
+            titlePrefix: "正在思考与执行...",
+          })
+        : { text: normalizeLiveActivityText(rt.lastActivity) || "正在思考与执行...", isThinking: false };
+    if (summaryBtn.getAttribute?.("title") !== info.text) summaryBtn.setAttribute?.("title", info.text);
+    const sumTextEl = summaryBtn.querySelector(".worklog-summary-text");
+    if (sumTextEl && sumTextEl.textContent !== info.text) {
+      sumTextEl.textContent = info.text;
       dirty = true;
-    } else {
-      wlSlot.innerHTML = renderFlatWorkLogSegmentsHtml(wl, {
-        groupId: liveGroupId,
-        isLive: true,
-        titlePrefix: "正在思考与执行...",
-        fallbackActivity: rt.lastActivity || "",
-        diffStats: rt.diffStats,
-        compactDefault: true,
-        liveThinkingText: liveThinkText,
-      });
-      bindWorkLogInteractions(wlSlot);
-      return { patched: true, dirty: true };
+    }
+    const leadIconEl = summaryBtn.querySelector(".wl-flat-lead-icon");
+    const wantIconKind = info.isThinking ? "brain" : "terminal";
+    if (leadIconEl && leadIconEl.dataset?.iconKind !== wantIconKind) {
+      if (leadIconEl.dataset) leadIconEl.dataset.iconKind = wantIconKind;
+      leadIconEl.innerHTML = info.isThinking ? SVG.brain : SVG.terminal;
     }
   }
 
+  // Reconcile children inside the single .worklog-entries in chronological order
+  entriesEl.removeAttribute?.("data-wl-group-lazy");
   const existingByKey = new Map();
-  const curChildren = Array.from(flowEl.children || []);
-  for (const child of curChildren) {
-    const key = child.getAttribute?.("data-wl-seg-key");
+  for (const child of Array.from(entriesEl.children || [])) {
+    const key = child.getAttribute?.("data-wl-entry-key") || child.getAttribute?.("data-wl-row");
     if (key) existingByKey.set(key, child);
   }
 
   const desiredNodes = [];
-  for (let sIdx = 0; sIdx < allSegments.length; sIdx++) {
-    const seg = allSegments[sIdx];
-    const existingNode = existingByKey.get(seg.key) || null;
-    if (seg.kind === "thinking") {
-      const segIsLive = Boolean(seg.isStreamTail || seg.entry?.state === "running" || sIdx === allSegments.length - 1);
-      const thinkKey = `fthink:${liveGroupId}:${seg.id}`;
-      if (sIdx === allSegments.length - 1 && seg.id !== "__stream__" && !state.workGroupState.has(thinkKey)) {
-        if (state.workGroupState.get(`fthink:${liveGroupId}:__stream__`) === true) {
-          state.workGroupState.set(thinkKey, true);
-        }
-      }
-      const isOpen = Boolean(state.workGroupState.get(thinkKey));
-      const nextLabel = formatFlatThinkingLabel(seg.entry, { isLive: segIsLive });
-      const nextPreview = formatFlatThinkingPreview(seg.text, { isLive: segIsLive });
-      const nextTitle = nextPreview ? `${nextLabel} · ${nextPreview}` : nextLabel;
-      if (existingNode && existingNode.classList?.contains?.("gc-flat-think-group")) {
-        existingNode.classList?.toggle?.("is-live", segIsLive);
-        existingNode.classList?.toggle?.("collapsed", !isOpen);
-        const headBtn = existingNode.querySelector(".gc-flat-think-head");
-        if (headBtn) {
-          headBtn.setAttribute?.("aria-expanded", isOpen ? "true" : "false");
-          if (headBtn.getAttribute?.("title") !== nextTitle) headBtn.setAttribute?.("title", nextTitle);
-          const lblEl = headBtn.querySelector(".gc-flat-think-label");
-          if (lblEl && lblEl.textContent !== nextLabel) lblEl.textContent = nextLabel;
-          const sepEl2 = headBtn.querySelector(".gc-flat-think-sep");
-          const prevEl = headBtn.querySelector(".gc-flat-think-preview");
-          if (sepEl2) sepEl2.classList?.toggle?.("hidden", !nextPreview);
-          if (prevEl) {
-            prevEl.classList?.toggle?.("hidden", !nextPreview);
-            if (prevEl.textContent !== nextPreview) {
-              prevEl.textContent = nextPreview;
-              dirty = true;
-            }
-          }
-        }
-        const bodyEl = existingNode.querySelector("[data-flat-think-body]");
-        if (bodyEl && bodyEl.textContent !== seg.text) {
-          bodyEl.textContent = seg.text;
+  const seenThinkIds = new Set();
+  for (let idx = 0; idx < mergedEntries.length; idx++) {
+    const entry = mergedEntries[idx];
+    if (!entry) continue;
+    if (entry.kind === "thinking") {
+      const text = String(entry.text || "").trim();
+      if (!text) continue;
+      let tid = entry.id != null && String(entry.id) !== "" ? String(entry.id) : `think_${idx}`;
+      if (seenThinkIds.has(tid)) tid = `${tid}_${idx}`;
+      seenThinkIds.add(tid);
+      const entryKey = `${liveGroupId}:${tid}`;
+      const existingNode = existingByKey.get(entryKey) || null;
+      if (existingNode && existingNode.classList?.contains?.("gc-flat-thinking")) {
+        if (existingNode.textContent !== text) {
+          existingNode.textContent = text;
           dirty = true;
         }
         desiredNodes.push(existingNode);
       } else {
-        const node = parseFirstHtmlElement(
-          renderFlatThinkingGroupHtml(seg, { groupId: liveGroupId, isLive: true, segIsLive, isLastSeg: sIdx === allSegments.length - 1 }),
-        );
-        if (node) {
-          bindWorkLogInteractions(node);
-          desiredNodes.push(node);
-          dirty = true;
-        }
+        const node = document.createElement("div");
+        node.className = "gc-flat-thinking";
+        node.setAttribute("data-wl-entry-key", entryKey);
+        node.setAttribute("data-thinking-id", tid);
+        node.textContent = text;
+        desiredNodes.push(node);
+        dirty = true;
       }
     } else {
-      const segHasRunning = seg.entries.some((e) => e.state === "running");
-      const segIsLive = Boolean(segHasRunning || seg.isLastToolSeg);
-      const useWholeStats = seg.toolSegCount === 1;
-      const segDiff = useWholeStats ? rt.diffStats : null;
-      const segFallback = segIsLive ? rt.lastActivity || "" : "";
-      const segSig = computeFlatToolSegSig(seg, { isLive: segIsLive, diffStats: segDiff, fallbackActivity: segFallback });
+      const rowKey = `${liveGroupId}:${entry.id || idx}`;
+      const rowDiff = entry.diffStats ? `${entry.diffStats.added || 0}/${entry.diffStats.removed || 0}` : "";
+      const rowSig = `${entry.state || ""}|${entry.verb || ""}|${entry.target || ""}|${String(entry.outputPreview || "").length}|${String(entry.paramsPreview || "").length}|${entry.exitCode ?? ""}|${rowDiff}|${entry.durationMs || 0}`;
+      const existingNode = existingByKey.get(rowKey) || null;
       if (
         existingNode &&
-        existingNode.classList?.contains?.("worklog-group") &&
-        existingNode.getAttribute?.("data-wl-seg-sig") === segSig
+        existingNode.classList?.contains?.("wl-row") &&
+        existingNode._wlRowSig === rowSig
       ) {
         desiredNodes.push(existingNode);
       } else {
-        const node = parseFirstHtmlElement(
-          renderWorkLogGroup(seg.entries, {
-            groupId: seg.groupId,
-            isLive: segIsLive,
-            titlePrefix: segIsLive ? "正在思考与执行..." : "",
-            diffStats: segDiff,
-            totalDurationMs: 0,
-            hideDuration: false,
-            compactDefault: true,
-            fallbackActivity: segFallback,
-            flat: true,
-            _isFlatToolSegment: true,
-            _flatSegKey: seg.key,
-            _flatSegSig: segSig,
-          }),
-        );
+        const isOpen = state.workRowState.has(rowKey)
+          ? state.workRowState.get(rowKey)
+          : entry.state === "running";
+        const node = parseFirstHtmlElement(renderWorkLogRow(entry, rowKey, isOpen, { lazyDetails: false, flat: true }));
         if (node) {
+          node._wlRowSig = rowSig;
           bindWorkLogInteractions(node);
           desiredNodes.push(node);
           dirty = true;
@@ -9812,14 +9628,14 @@ function patchFlatLiveMemberElement(existingEl, container, chat, m, { isParallel
 
   for (let i = 0; i < desiredNodes.length; i++) {
     const targetNode = desiredNodes[i];
-    const atIndex = flowEl.children[i];
+    const atIndex = entriesEl.children[i];
     if (atIndex !== targetNode) {
-      flowEl.insertBefore(targetNode, atIndex || null);
+      entriesEl.insertBefore(targetNode, atIndex || null);
       dirty = true;
     }
   }
-  while (flowEl.children.length > desiredNodes.length) {
-    flowEl.children[flowEl.children.length - 1].remove();
+  while (entriesEl.children.length > desiredNodes.length) {
+    entriesEl.children[entriesEl.children.length - 1].remove();
     dirty = true;
   }
 
@@ -10177,21 +9993,10 @@ function updateLiveAreaForSlot(slotName, container, view, { skipAutoScroll = fal
       state.liveLastPercent.delete(`${chat.id}:${m.id}`);
       state.liveStepsCollapsed?.delete?.(`${chat.id}:${m.id}`);
       const liveGroupId = `live:chat:${chat.id}:${m.id}`;
+      if (state.workGroupState.get(liveGroupId) === true && typeof _pendingLiveFlatThinkOpen !== "undefined") {
+        _pendingLiveFlatThinkOpen.set(`${chat.id}:${m.id}`, { open: true, savedAt: Date.now() });
+      }
       state.workGroupState.delete(liveGroupId);
-      const thinkPrefix = `fthink:${liveGroupId}:`;
-      const stashedOpenIds = new Set();
-      for (const gk of [...state.workGroupState.keys()]) {
-        const gks = String(gk);
-        if (gks.startsWith(thinkPrefix)) {
-          if (state.workGroupState.get(gk) === true) {
-            stashedOpenIds.add(gks.slice(thinkPrefix.length));
-          }
-          state.workGroupState.delete(gk);
-        }
-      }
-      if (stashedOpenIds.size > 0 && typeof _pendingLiveFlatThinkOpen !== "undefined") {
-        _pendingLiveFlatThinkOpen.set(`${chat.id}:${m.id}`, { ids: stashedOpenIds, savedAt: Date.now() });
-      }
       const rowPrefix = `${liveGroupId}:`;
       for (const rk of state.workRowState.keys()) {
         if (String(rk).startsWith(rowPrefix)) state.workRowState.delete(rk);
@@ -22505,30 +22310,15 @@ function transferLiveFlatThinkState(chat, memberId, persistedMsg) {
   const stashKey = `${chat.id}:${memberId}`;
   const stashed = typeof _pendingLiveFlatThinkOpen !== "undefined" ? _pendingLiveFlatThinkOpen.get(stashKey) : null;
   if (typeof _pendingLiveFlatThinkOpen !== "undefined") _pendingLiveFlatThinkOpen.delete(stashKey);
-  if (!persistedMsg || !Array.isArray(persistedMsg.workLog)) return;
+  if (!persistedMsg || !Array.isArray(persistedMsg.workLog) || !persistedMsg.workLog.length) return;
 
-  const livePrefix = `fthink:live:chat:${chat.id}:${memberId}:`;
+  const liveGroupId = `live:chat:${chat.id}:${memberId}`;
   const settledGroupId = `chat:${chat.id}:${persistedMsg.id}`;
-  const manualMap = new Map();
-  for (const [k, v] of state.workGroupState.entries()) {
-    const ks = String(k);
-    if (ks.startsWith(livePrefix) && v === true) {
-      manualMap.set(ks.slice(livePrefix.length), true);
-    }
-  }
   const ttlMs = typeof PENDING_LIVE_FLAT_THINK_TTL_MS === "number" ? PENDING_LIVE_FLAT_THINK_TTL_MS : 30_000;
-  if (stashed && stashed.ids && Date.now() - Number(stashed.savedAt || 0) <= ttlMs) {
-    for (const id of stashed.ids) {
-      manualMap.set(id, true);
-    }
-  }
-  if (!manualMap.size) return;
-  const thinkEntries = persistedMsg.workLog.filter((e) => e && e.kind === "thinking" && String(e.text || "").trim());
-  for (let i = 0; i < thinkEntries.length; i++) {
-    const tid = thinkEntries[i].id != null && String(thinkEntries[i].id) !== "" ? String(thinkEntries[i].id) : `think_${i}`;
-    if (manualMap.has(tid) || (manualMap.has("__stream__") && i === thinkEntries.length - 1)) {
-      state.workGroupState.set(`fthink:${settledGroupId}:${tid}`, true);
-    }
+  const wasOpenLive = state.workGroupState.get(liveGroupId) === true;
+  const wasOpenStashed = Boolean(stashed && stashed.open === true && Date.now() - Number(stashed.savedAt || 0) <= ttlMs);
+  if (wasOpenLive || wasOpenStashed) {
+    state.workGroupState.set(settledGroupId, true);
   }
 }
 
