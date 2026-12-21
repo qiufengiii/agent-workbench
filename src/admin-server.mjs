@@ -2214,6 +2214,39 @@ export function createAdminServer(options = {}) {
     broadcastNativeSseRaw(payload);
   };
 
+  const cleanNotifyText = (value, maxLen) =>
+    String(value ?? "")
+      .replace(/[\r\n\t]+/g, " ")
+      .replace(/\s{2,}/g, " ")
+      .trim()
+      .slice(0, maxLen);
+
+  const notifyDesktop = ({ title = "", subtitle = "", body = "", chatId = "", itemId = "" } = {}) => {
+    const safeItemId = String(itemId || "").trim();
+    const id = safeItemId || `notif-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
+    if (options.notifyMacOs === false) {
+      return { delivered: false, channel: "disabled", id };
+    }
+    const payload = {
+      id,
+      title: cleanNotifyText(title, 80) || "Agent Workbench",
+      subtitle: cleanNotifyText(subtitle, 100),
+      body: cleanNotifyText(body, 220),
+      chatId: String(chatId || "").trim(),
+      itemId: safeItemId || id,
+      ts: Date.now(),
+    };
+    if (nativeBrowserClients.size > 0) {
+      broadcastNativeSse("desktop_notify", payload);
+      return { delivered: true, channel: "native_sse", id: payload.id };
+    }
+    if (sseClients.size > 0) {
+      broadcastSse("desktop_notify", payload);
+      return { delivered: true, channel: "web_sse", id: payload.id };
+    }
+    return { delivered: false, channel: "none", id: payload.id };
+  };
+
   // Async buffered log writer to avoid sync mkdirSync + appendFileSync on every log line
   let logDirEnsured = false;
   let pendingLogLines = [];
@@ -2540,6 +2573,7 @@ export function createAdminServer(options = {}) {
   let codeReviewGateway = options.codeReviewGateway || options.mrGateway || null;
   if (codeReviewGateway) {
     codeReviewGateway.attachBridge?.(bridge);
+    codeReviewGateway.setDesktopNotifier?.(notifyDesktop);
     bridge.setCodeReviewGateway?.(codeReviewGateway);
   }
 
@@ -3535,6 +3569,7 @@ export function createAdminServer(options = {}) {
     if (!gw) return;
     codeReviewGateway = gw;
     gw.attachBridge?.(bridge);
+    gw.setDesktopNotifier?.(notifyDesktop);
     bridge.setCodeReviewGateway?.(gw);
     collabChats.attach?.({ codeReviewGateway: gw });
   };
@@ -3571,6 +3606,7 @@ export function createAdminServer(options = {}) {
                 account: rawConfig.account || {},
                 bridge,
                 logger,
+                notifyDesktop,
               });
               if (gw) attachCodeReviewGateway(gw);
             } catch (err) {
@@ -3986,23 +4022,10 @@ export function createAdminServer(options = {}) {
     return "";
   };
 
-  const notifyBotCollabMacOs = (title, body) => {
-    if (options.notifyMacOs === false) return;
-    if (process.env.NODE_TEST_CONTEXT) return;
-    if (rawConfig.botMessageTriage?.notifyMacOs === false) return;
-    const safeTitle = String(title || "Agent Workbench")
-      .replace(/\\/g, "\\\\")
-      .replace(/"/g, '\\"')
-      .replace(/[\r\n]+/g, " ")
-      .slice(0, 80);
-    const safeBody = String(body || "")
-      .replace(/\\/g, "\\\\")
-      .replace(/"/g, '\\"')
-      .replace(/[\r\n]+/g, " ")
-      .slice(0, 180);
-    runCommandAsync("osascript", ["-e", `display notification "${safeBody}" with title "${safeTitle}"`], {
-      timeoutMs: 5000,
-    }).catch(() => {});
+  const notifyBotCollabMacOs = (title, body, { chatId = "", itemId = "" } = {}) => {
+    if (options.notifyMacOs === false) return { delivered: false, channel: "disabled" };
+    if (rawConfig.botMessageTriage?.notifyMacOs === false) return { delivered: false, channel: "disabled" };
+    return notifyDesktop({ title, body, chatId, itemId });
   };
 
   bridge.setActiveCollabChatsProvider(() => collabChats.getActiveChatsForRouting({ limit: 15 }));
@@ -4050,9 +4073,15 @@ export function createAdminServer(options = {}) {
       channel: msg.channel || auditEntry?.channel || "",
       channelMeta: msg.channelMeta || auditEntry?.channelMeta || null,
     });
+    const notifChatId = String(res.chat?.id || "").trim();
+    const msgKey = String(msg?.messageId || msg?.id || auditEntry?.id || "").trim();
+    const notifItemId = msgKey
+      ? `bot-collab-${notifChatId || "chat"}-${msgKey}`
+      : `bot-collab-${notifChatId || "chat"}-${res.reused ? "reuse" : "open"}-${Date.now()}`;
     notifyBotCollabMacOs(
       res.reused ? "已复用协作群聊" : "已拉起协作群聊",
       `${res.chat?.title || "协作对话"}（来自 ${msg.senderName || "机器人"}）`,
+      { chatId: notifChatId, itemId: notifItemId },
     );
     return res;
   });
@@ -8989,6 +9018,7 @@ export function createAdminServer(options = {}) {
     profile,
     getRuntimeInfo,
     ensurePluginsInitialized,
+    notifyDesktop,
     start,
     stop,
     logger,

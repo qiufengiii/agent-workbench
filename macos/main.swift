@@ -2079,6 +2079,10 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     private var lastStatusTooltip: String = ""
     private var userNotificationsReady: Bool = false
     private var userNotificationsAuthorized: Bool = false
+    private var recentNativeNotificationIds: [String: TimeInterval] = [:]
+    private let recentNativeNotificationDedupTTL: TimeInterval = 300.0
+    private let recentNativeNotificationMaxEntries: Int = 500
+    private var pendingNotificationClickEvent: [String: Any]? = nil
     private let logDateFormatter = ISO8601DateFormatter()
     private let hiddenBrowserMinSize = NSSize(width: 1280, height: 800)
     private let maxBackgroundTabsPerChat: Int = 8
@@ -2893,12 +2897,20 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     @objc private func showMainWindow() {
-        guard let win = window else { return }
+        _ = showMainWindowAndReportReload()
+    }
+
+    @discardableResult
+    private func showMainWindowAndReportReload() -> Bool {
+        guard let win = window else { return false }
+        if win.isMiniaturized {
+            win.deminiaturize(nil)
+        }
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         repositionTrafficLights()
         scheduleTrafficLightsReposition()
-        reloadMainWebViewIfNeeded(reason: "show-main-window")
+        return reloadMainWebViewIfNeeded(reason: "show-main-window")
     }
 
     @objc private func hideMainWindow() {
@@ -2907,12 +2919,14 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         window?.orderOut(nil)
     }
 
-    private func reloadMainWebViewIfNeeded(reason: String) {
-        guard mainWebViewNeedsReload else { return }
-        guard !isScreenLocked && !isDisplayAsleep else { return }
+    @discardableResult
+    private func reloadMainWebViewIfNeeded(reason: String) -> Bool {
+        guard mainWebViewNeedsReload else { return false }
+        guard !isScreenLocked && !isDisplayAsleep else { return false }
         mainWebViewNeedsReload = false
         logNativeBrowser("auto-reloading main dashboard WKWebView (\(reason))")
         reloadMainDashboardWebView()
+        return true
     }
 
     private func reloadMainDashboardWebView() {
@@ -3277,6 +3291,28 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     private func handleNativeSSEEvent(event: String, data: String) {
         if event == "ready" || event == "connected" {
             logNativeBrowser("native SSE channel \(event)")
+            return
+        }
+        if event == "desktop_notify" {
+            guard let rawData = data.data(using: .utf8),
+                  let dict = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any] else {
+                logNativeBrowser("native SSE failed to parse desktop_notify payload")
+                return
+            }
+            let notifId = ((dict["id"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let itemId = ((dict["itemId"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let title = (dict["title"] as? String) ?? appDisplayName
+            let subtitle = (dict["subtitle"] as? String) ?? ""
+            let body = (dict["body"] as? String) ?? ""
+            let chatId = ((dict["chatId"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveItemId = !itemId.isEmpty ? itemId : notifId
+            deliverNativeNotification(
+                title: title,
+                subtitle: subtitle,
+                body: body,
+                chatId: chatId,
+                itemId: effectiveItemId
+            )
             return
         }
         guard event == "browser_cmd" else { return }
@@ -9617,7 +9653,65 @@ try {
                 guard let self = self else { return }
                 self.userNotificationsAuthorized = granted && (err == nil)
                 if let err = err {
-                    self.logNativeBrowser("nativeDesktop UNUserNotificationCenter auth unavailable, will degrade to osascript: \(err.localizedDescription)")
+                    self.logNativeBrowser("nativeDesktop UNUserNotificationCenter auth unavailable: \(err.localizedDescription)")
+                } else if !granted {
+                    self.logNativeBrowser("nativeDesktop UNUserNotificationCenter permission not granted; enable notifications for \(self.appDisplayName) in System Settings > Notifications")
+                }
+            }
+        }
+    }
+
+    private func shouldAcceptNativeNotification(dedupKey: String) -> Bool {
+        let key = dedupKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return true }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let prevTs = recentNativeNotificationIds[key], now - prevTs <= recentNativeNotificationDedupTTL {
+            logNativeBrowser("nativeDesktop ignored duplicate notification id=\(key)")
+            return false
+        }
+        if recentNativeNotificationIds.count >= recentNativeNotificationMaxEntries {
+            let cutoff = now - recentNativeNotificationDedupTTL
+            recentNativeNotificationIds = recentNativeNotificationIds.filter { $0.value >= cutoff }
+            if recentNativeNotificationIds.count >= recentNativeNotificationMaxEntries {
+                let overflow = recentNativeNotificationIds.count - (recentNativeNotificationMaxEntries / 2)
+                let oldestKeys = recentNativeNotificationIds
+                    .sorted { $0.value < $1.value }
+                    .prefix(max(1, overflow))
+                    .map { $0.key }
+                for k in oldestKeys {
+                    recentNativeNotificationIds.removeValue(forKey: k)
+                }
+            }
+        }
+        recentNativeNotificationIds[key] = now
+        return true
+    }
+
+    private func postUNNotification(
+        center: UNUserNotificationCenter,
+        title: String,
+        subtitle: String,
+        body: String,
+        chatId: String,
+        itemId: String
+    ) {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        if !subtitle.isEmpty {
+            content.subtitle = subtitle
+        }
+        content.body = body.isEmpty ? title : body
+        content.sound = .default
+        content.userInfo = [
+            "chatId": chatId,
+            "itemId": itemId,
+        ]
+        let reqId = itemId.isEmpty ? "workbench-notif-\(UUID().uuidString)" : "workbench-notif-\(itemId)"
+        let request = UNNotificationRequest(identifier: reqId, content: content, trigger: nil)
+        center.add(request) { [weak self] err in
+            if let err = err {
+                DispatchQueue.main.async {
+                    self?.logNativeBrowser("nativeDesktop UNNotification add failed (id=\(reqId)): \(err.localizedDescription)")
                 }
             }
         }
@@ -9630,58 +9724,84 @@ try {
         chatId: String,
         itemId: String
     ) {
-        let safeTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? appDisplayName : title
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in
+                self?.deliverNativeNotification(
+                    title: title,
+                    subtitle: subtitle,
+                    body: body,
+                    chatId: chatId,
+                    itemId: itemId
+                )
+            }
+            return
+        }
+
+        let safeTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? appDisplayName : title.trimmingCharacters(in: .whitespacesAndNewlines)
         let safeSubtitle = subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
         let safeBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        let safeChatId = chatId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let safeItemId = itemId.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        if userNotificationsReady && userNotificationsAuthorized {
-            let content = UNMutableNotificationContent()
-            content.title = safeTitle
-            if !safeSubtitle.isEmpty {
-                content.subtitle = safeSubtitle
-            }
-            content.body = safeBody.isEmpty ? safeTitle : safeBody
-            content.sound = .default
-            content.userInfo = [
-                "chatId": chatId,
-                "itemId": itemId,
-            ]
-            let reqId = itemId.isEmpty ? "workbench-notif-\(UUID().uuidString)" : "workbench-notif-\(itemId)"
-            let request = UNNotificationRequest(identifier: reqId, content: content, trigger: nil)
-            UNUserNotificationCenter.current().add(request) { [weak self] err in
-                if let err = err {
-                    self?.logNativeBrowser("nativeDesktop UNNotification add failed, falling back to osascript: \(err.localizedDescription)")
-                    self?.deliverNotificationViaOsascript(title: safeTitle, subtitle: safeSubtitle, body: safeBody)
+        guard shouldAcceptNativeNotification(dedupKey: safeItemId) else { return }
+
+        let bundleId = Bundle.main.bundleIdentifier ?? ""
+        let isAppBundle = Bundle.main.bundleURL.pathExtension.lowercased() == "app"
+        guard isAppBundle, !bundleId.isEmpty else {
+            userNotificationsReady = false
+            userNotificationsAuthorized = false
+            logNativeBrowser("nativeDesktop UNUserNotificationCenter unavailable (not a .app bundle with bundleIdentifier); dropping notification id=\(safeItemId)")
+            return
+        }
+
+        let center = UNUserNotificationCenter.current()
+        if !userNotificationsReady {
+            center.delegate = self
+            userNotificationsReady = true
+        }
+        center.getNotificationSettings { [weak self] settings in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                switch settings.authorizationStatus {
+                case .authorized, .provisional:
+                    self.userNotificationsAuthorized = true
+                    self.postUNNotification(
+                        center: center,
+                        title: safeTitle,
+                        subtitle: safeSubtitle,
+                        body: safeBody,
+                        chatId: safeChatId,
+                        itemId: safeItemId
+                    )
+                case .notDetermined:
+                    center.requestAuthorization(options: [.alert, .sound, .badge]) { [weak self] granted, err in
+                        DispatchQueue.main.async {
+                            guard let self = self else { return }
+                            let ok = granted && (err == nil)
+                            self.userNotificationsAuthorized = ok
+                            if ok {
+                                self.postUNNotification(
+                                    center: center,
+                                    title: safeTitle,
+                                    subtitle: safeSubtitle,
+                                    body: safeBody,
+                                    chatId: safeChatId,
+                                    itemId: safeItemId
+                                )
+                            } else {
+                                let reason = err?.localizedDescription ?? "permission not granted"
+                                self.logNativeBrowser("nativeDesktop notification skipped (\(reason)); enable notifications for \(self.appDisplayName) in System Settings > Notifications")
+                            }
+                        }
+                    }
+                case .denied:
+                    self.userNotificationsAuthorized = false
+                    self.logNativeBrowser("nativeDesktop notification denied; enable notifications for \(self.appDisplayName) in System Settings > Notifications (id=\(safeItemId))")
+                @unknown default:
+                    self.userNotificationsAuthorized = false
+                    self.logNativeBrowser("nativeDesktop notification skipped (unknown authorizationStatus=\(settings.authorizationStatus.rawValue))")
                 }
             }
-        } else {
-            deliverNotificationViaOsascript(title: safeTitle, subtitle: safeSubtitle, body: safeBody)
-        }
-    }
-
-    private func appleScriptStringLiteral(_ raw: String) -> String {
-        let escaped = raw
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-            .replacingOccurrences(of: "\r", with: " ")
-            .replacingOccurrences(of: "\n", with: " ")
-        return "\"\(escaped)\""
-    }
-
-    private func deliverNotificationViaOsascript(title: String, subtitle: String, body: String) {
-        let effectiveBody = body.isEmpty ? title : body
-        var script = "display notification \(appleScriptStringLiteral(effectiveBody)) with title \(appleScriptStringLiteral(title))"
-        if !subtitle.isEmpty {
-            script += " subtitle \(appleScriptStringLiteral(subtitle))"
-        }
-        DispatchQueue.global(qos: .utility).async {
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            proc.arguments = ["-e", script]
-            proc.standardOutput = Pipe()
-            proc.standardError = Pipe()
-            try? proc.run()
-            proc.waitUntilExit()
         }
     }
 
@@ -9707,13 +9827,25 @@ try {
                 completionHandler()
                 return
             }
-            self.showMainWindow()
-            self.dispatchNativeDesktopEvent([
+            let didReload = self.showMainWindowAndReportReload()
+            let eventPayload: [String: Any] = [
                 "type": "notificationClicked",
                 "chatId": chatId,
                 "itemId": itemId,
                 "actionId": actionId,
-            ])
+            ]
+            let loadedUrl = self.webView?.url?.absoluteString ?? ""
+            let isMainWebViewReady =
+                (self.webView != nil) &&
+                !(self.webView?.isLoading ?? true) &&
+                !loadedUrl.isEmpty &&
+                loadedUrl != "about:blank"
+            if didReload || !isMainWebViewReady {
+                self.pendingNotificationClickEvent = eventPayload
+                self.logNativeBrowser("nativeDesktop deferred notificationClicked until main webView didFinish (didReload=\(didReload), chatId=\(chatId))")
+            } else {
+                self.dispatchNativeDesktopEvent(eventPayload)
+            }
             completionHandler()
         }
     }
@@ -9757,8 +9889,10 @@ try {
             let title = (dict["title"] as? String) ?? appDisplayName
             let subtitle = (dict["subtitle"] as? String) ?? ""
             let body = (dict["body"] as? String) ?? ""
-            let chatId = (dict["chatId"] as? String) ?? ""
-            let itemId = (dict["itemId"] as? String) ?? ""
+            let chatId = ((dict["chatId"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawItemId = ((dict["itemId"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawId = ((dict["id"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let itemId = !rawItemId.isEmpty ? rawItemId : rawId
             deliverNativeNotification(title: title, subtitle: subtitle, body: body, chatId: chatId, itemId: itemId)
 
         case "openQuickEntry":
@@ -10768,6 +10902,10 @@ try {
             mainWebViewNeedsReload = false
             if isFullScreen {
                 notifyFullScreenChange(true, forceDispatch: true)
+            }
+            if let pending = pendingNotificationClickEvent {
+                pendingNotificationClickEvent = nil
+                dispatchNativeDesktopEvent(pending)
             }
             return
         }
