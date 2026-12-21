@@ -63,6 +63,7 @@ import { AutomationRunner } from "./automation-runner.mjs";
 import { ExtensionsManager } from "./extensions-manager.mjs";
 import { exportChatToMarkdown, exportChatToHtml } from "./chat-exporter.mjs";
 import { PermissionGuard, PERMISSION_MODES, normalizePermissionMode } from "./permission-guard.mjs";
+import { summarizeAskUserQuestion } from "./ask-user-question.mjs";
 import { CheckpointManager } from "./checkpoint-manager.mjs";
 import { SseDeltaBus } from "./transport/sse-delta-bus.mjs";
 import { AsyncCheckpointScheduler } from "./transport/async-checkpoint.mjs";
@@ -2238,12 +2239,21 @@ export function createAdminServer(options = {}) {
     };
     if (nativeBrowserClients.size > 0) {
       broadcastNativeSse("desktop_notify", payload);
+      logger.log?.(
+        `[notify] desktop_notify id=${payload.id} channel=native_sse chatId=${payload.chatId || "-"} native=${nativeBrowserClients.size} sse=${sseClients.size}`,
+      );
       return { delivered: true, channel: "native_sse", id: payload.id };
     }
     if (sseClients.size > 0) {
       broadcastSse("desktop_notify", payload);
+      logger.log?.(
+        `[notify] desktop_notify id=${payload.id} channel=web_sse chatId=${payload.chatId || "-"} native=${nativeBrowserClients.size} sse=${sseClients.size}`,
+      );
       return { delivered: true, channel: "web_sse", id: payload.id };
     }
+    logger.log?.(
+      `[notify] desktop_notify id=${payload.id} channel=none chatId=${payload.chatId || "-"} native=${nativeBrowserClients.size} sse=${sseClients.size}`,
+    );
     return { delivered: false, channel: "none", id: payload.id };
   };
 
@@ -2627,6 +2637,30 @@ export function createAdminServer(options = {}) {
     if (recentPermissionBroadcasts.size > 64) {
       const oldest = recentPermissionBroadcasts.keys().next().value;
       if (oldest) recentPermissionBroadcasts.delete(oldest);
+    }
+    const getChatTitleForNotify = (chatId, fallback = "") => {
+      const fb = String(fallback || "").trim();
+      if (fb) return fb;
+      if (!chatId) return "";
+      try {
+        if (typeof collabChats?._getRawChat === "function") {
+          return String(collabChats._getRawChat(chatId)?.title || "").trim();
+        }
+        return String(collabChats?.getChat?.(chatId)?.title || "").trim();
+      } catch {
+        return "";
+      }
+    };
+    if (evType === "permission_requested" && ev.request?.id) {
+      const reqRecord = ev.request;
+      const reqChatId = String(ev.chatId || reqRecord.chatId || "").trim();
+      notifyDesktop({
+        title: `高危操作待审批 (${reqRecord.memberLabel || "助手"})`,
+        subtitle: getChatTitleForNotify(reqChatId, ev.chatTitle),
+        body: reqRecord.summary || reqRecord.reason || "等待人工确认",
+        chatId: reqChatId,
+        itemId: `perm:${reqRecord.id}`,
+      });
     }
     chatsRev++;
     broadcastSse(evType, ev);
@@ -4200,6 +4234,35 @@ export function createAdminServer(options = {}) {
       sseDeltaBus.clearChatState(ev.chatId);
       broadcastSse("chat_removed", { chatId: ev.chatId });
       scheduleInboxBroadcast();
+    } else if (ev.type === "user_question_created" && ev.question?.id) {
+      const q = ev.question;
+      const qChatId = String(ev.chatId || q.chatId || "").trim();
+      const chatTitle = String(
+        ev.chatTitle ||
+          (qChatId
+            ? typeof collabChats?._getRawChat === "function"
+              ? collabChats._getRawChat(qChatId)?.title
+              : collabChats?.getChat?.(qChatId)?.title
+            : "") ||
+          "",
+      ).trim();
+      const qTitle =
+        String(q.title || q.questions?.[0]?.question || "").trim() || "待回答确认问题";
+      const qSummary = summarizeAskUserQuestion(q);
+      const askerLabel = String(q.asker?.label || q.memberLabel || "").trim();
+      notifyDesktop({
+        title: qTitle,
+        subtitle: chatTitle || (askerLabel ? `来自 @${askerLabel}` : ""),
+        body:
+          qSummary && qSummary !== qTitle
+            ? qSummary
+            : askerLabel
+              ? `来自 @${askerLabel} · 等待你的决策与回复`
+              : "等待你的决策与回复",
+        chatId: qChatId,
+        itemId: `question:${qChatId}:${q.id}`,
+      });
+      scheduleInboxBroadcast();
     } else if (
       ev.type === "permission_requested" ||
       ev.type === "permission_decided" ||
@@ -4620,6 +4683,41 @@ export function createAdminServer(options = {}) {
         ok: true,
         ...outcome.command,
         nativeDisplayState: outcome.nativeDisplayState,
+      });
+    }
+
+    if (method === "POST" && pathname === "/api/desktop-notify/test") {
+      const isLocalClient = isTrustedLocalRequest(req, {
+        allowLoopbackBypass: true,
+        forceAuth: Boolean(req._remoteReqOpts?.forceAuth),
+      });
+      if (!isLocalClient) {
+        return sendJson(res, 403, {
+          ok: false,
+          error: "Forbidden: desktop notify test endpoint requires trusted local loopback access",
+          code: "DESKTOP_NOTIFY_TEST_FORBIDDEN",
+        });
+      }
+      const body = await readJsonBody(req);
+      const ts = Date.now();
+      const itemId =
+        String(body?.itemId || "").trim() ||
+        `test-notify-${ts}-${crypto.randomBytes(3).toString("hex")}`;
+      const result = notifyDesktop({
+        title: String(body?.title || "").trim() || "Agent Workbench 测试通知",
+        subtitle:
+          body?.subtitle !== undefined ? String(body.subtitle).trim() : "系统通知联调验证",
+        body:
+          String(body?.body || "").trim() ||
+          `收到此横幅说明原生通知链路正常（${new Date(ts).toLocaleTimeString("zh-CN", { hour12: false })}）`,
+        chatId: String(body?.chatId || "").trim(),
+        itemId,
+      });
+      return sendJson(res, 200, {
+        ok: true,
+        result,
+        nativeBrowserClients: nativeBrowserClients.size,
+        sseClients: sseClients.size,
       });
     }
 

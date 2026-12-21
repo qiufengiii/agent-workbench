@@ -360,6 +360,8 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
   <true/>
   <key>NSAppSleepDisabled</key>
   <true/>
+  <key>NSUserNotificationAlertStyle</key>
+  <string>banner</string>
   <key>NSAppTransportSecurity</key>
   <dict>
     <key>NSAllowsLocalNetworking</key>
