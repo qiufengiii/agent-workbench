@@ -9002,9 +9002,33 @@ export class CollabChatManager {
                 });
               }
 
+              const prevWl = Array.isArray(rt.liveWorkLog) ? rt.liveWorkLog : [];
+              const prevWlLen = prevWl.length;
+              let prevThinkCount = 0;
+              let prevThinkLen = 0;
+              for (let i = 0; i < prevWl.length; i++) {
+                const w = prevWl[i];
+                if (w && w.kind === "thinking") {
+                  prevThinkCount++;
+                  prevThinkLen += String(w.text || "").length;
+                }
+              }
+              let thinkingChanged = false;
+              let workLogGrew = false;
               if (Array.isArray(p?.workLog)) {
                 rt.liveWorkLog = p.workLog;
                 if (p.workLog.length > 0) lastCapturedWorkLog = [...p.workLog];
+                let nextThinkCount = 0;
+                let nextThinkLen = 0;
+                for (let i = 0; i < p.workLog.length; i++) {
+                  const w = p.workLog[i];
+                  if (w && w.kind === "thinking") {
+                    nextThinkCount++;
+                    nextThinkLen += String(w.text || "").length;
+                  }
+                }
+                thinkingChanged = nextThinkCount !== prevThinkCount || nextThinkLen !== prevThinkLen;
+                workLogGrew = p.workLog.length !== prevWlLen || thinkingChanged;
               }
               if (p?.usage && typeof p.usage === "object") {
                 const liveNorm = normalizeUsageSnapshot(p.usage, effectiveModel, memberContextWindowMax);
@@ -9038,6 +9062,7 @@ export class CollabChatManager {
               const nextProgress = this._refreshMemberProgress(chat, member);
               const meaningfulChange =
                 planStepsChanged ||
+                workLogGrew ||
                 nextProgress?.percent !== prevPct ||
                 nextProgress?.currentStepIndex !== prevIdx;
               const now = Date.now();
@@ -9069,6 +9094,7 @@ export class CollabChatManager {
               }
               if (
                 planStepsChanged ||
+                thinkingChanged ||
                 now - lastProgressEmit >= 400 ||
                 (meaningfulChange && now - lastProgressEmit >= 150)
               ) {

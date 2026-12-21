@@ -1877,6 +1877,9 @@ export class AgyStreamSession {
               state: stepState,
             });
             this._upsertWorkLogEntry(pending, builtToolEntry);
+            if (this.conversationId) {
+              this._mergeTranscriptThinking(pending, null, null);
+            }
           } else if (stepType === "agent_response" || stepType === "thinking") {
             const extractedDelta = extractAgyStepTextDelta(step);
             if (extractedDelta.textDelta) {
@@ -1935,9 +1938,15 @@ export class AgyStreamSession {
                   thinkingTokens: Number(step.usage?.thinking_tokens || 0),
                 });
               }
-            } else if (stepState === "DONE") {
-              this._mergeTranscriptThinking(pending, stepIdx, step);
+            } else if (this.conversationId) {
+              this._mergeTranscriptThinking(
+                pending,
+                stepState === "DONE" ? stepIdx : null,
+                stepState === "DONE" ? step : null,
+              );
             }
+          } else if (this.conversationId) {
+            this._mergeTranscriptThinking(pending, null, null);
           }
 
           if (stepState === "DONE" || stepType === "agent_response") {
@@ -2366,10 +2375,19 @@ export class AgyStreamSession {
       }
       wl[idx] = merged;
     } else {
-      const lastStep = wl.length > 0 ? wl[wl.length - 1].stepIndex || 0 : -Infinity;
+      const last = wl.length > 0 ? wl[wl.length - 1] : null;
+      const lastStep = last ? Number(last.stepIndex ?? 0) : -Infinity;
+      const entryStep = Number(entry.stepIndex ?? 0);
       wl.push(entry);
-      if ((entry.stepIndex || 0) < lastStep) {
-        wl.sort((a, b) => (a.stepIndex || 0) - (b.stepIndex || 0));
+      const needsSort =
+        entryStep < lastStep ||
+        (entryStep === lastStep && entry.kind === "thinking" && last?.kind !== "thinking");
+      if (needsSort) {
+        wl.sort((a, b) => {
+          const diff = Number(a.stepIndex ?? 0) - Number(b.stepIndex ?? 0);
+          if (diff !== 0) return diff;
+          return (a.kind === "thinking" ? 0 : 1) - (b.kind === "thinking" ? 0 : 1);
+        });
       }
       if (wl.length > MAX_WORKLOG_ENTRIES) {
         wl.splice(0, wl.length - MAX_WORKLOG_ENTRIES);
