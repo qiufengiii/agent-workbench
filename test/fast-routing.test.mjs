@@ -32,6 +32,16 @@ test("classifyTaskTier routes trivial Q&A to fast direct path skipping checkpoin
   });
   assert.equal(cnConcept.tier, TASK_TIERS.TRIVIAL_QA);
   assert.equal(cnConcept.skipPreTurnCheckpoint, true);
+  assert.equal(cnConcept.skipModeratorWrapup, true);
+
+  // Worker-targeted trivial Q&A must NOT skip moderator wrapup
+  const workerQa = classifyTaskTier({
+    prompt: "这个方法返回值是什么？",
+    chat: { id: "c1" },
+    member: { id: "m_dev", role: "dev" },
+  });
+  assert.equal(workerQa.tier, TASK_TIERS.TRIVIAL_QA);
+  assert.equal(workerQa.skipModeratorWrapup, false);
 });
 
 test("classifyTaskTier never misclassifies short code edits or attachment tasks as trivial_qa", () => {
@@ -43,7 +53,7 @@ test("classifyTaskTier never misclassifies short code edits or attachment tasks 
   assert.equal(shortEdit.tier, TASK_TIERS.SINGLE_ACTION);
   assert.equal(shortEdit.fastPathDirect, true);
   assert.equal(shortEdit.skipPreTurnCheckpoint, false);
-  assert.equal(shortEdit.skipModeratorWrapup, true);
+  assert.equal(shortEdit.skipModeratorWrapup, false);
   assert.equal(shortEdit.suggestedModelTier, MODEL_TIERS.BALANCED);
   assert.equal(shortEdit.suggestedEffort, "medium");
 

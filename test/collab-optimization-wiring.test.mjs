@@ -204,7 +204,7 @@ test("11. CollabChatManager passes effective permissionMode to inspectTurnComple
   assert.equal(planDev.runtime.verification.attempts, 0);
 });
 
-test("3. Fast routing model tiering honors autoModelTiering, never overrides locked member.model, and skips single-worker wrapup", async (t) => {
+test("3. Fast routing model tiering honors autoModelTiering, never overrides locked member.model, and keeps single-worker wrapup enabled unless opted out", async (t) => {
   const tmpDir = makeTempDir();
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
 
@@ -220,6 +220,13 @@ test("3. Fast routing model tiering honors autoModelTiering, never overrides loc
           conversation_id: "conv_mod",
           response:
             '派单个研发完成微调。\n```group-actions\n[{"type":"allocate_roles","planTitle":"单点微调","workers":[{"role":"dev","label":"研发·单点","task":"修复 src/util.mjs 空值判断"}]}]\n```',
+        };
+      }
+      if (prompt.includes("触发显式静默单工")) {
+        return {
+          conversation_id: "conv_mod",
+          response:
+            '派单个研发且显式关闭汇总。\n```group-actions\n[{"type":"allocate_roles","planTitle":"显式静默单点","notifyOnAllDone":false,"workers":[{"role":"dev","label":"研发·静默","task":"后台整理日志"}]}]\n```',
         };
       }
       if (prompt.includes("触发双工并行")) {
@@ -263,16 +270,32 @@ test("3. Fast routing model tiering honors autoModelTiering, never overrides loc
   assert.equal(usedModels[1].model, "claude-opus-4-1");
   assert.equal(usedModels[1].effort, "high");
 
-  // Chat B: single-worker allocate_roles fast-path skips redundant second moderator wrapup
-  const chatB = mgr.createChat({ title: "单工快通测试", defaultCwd: tmpDir });
+  // Chat B: single-worker allocate_roles MUST wake moderator by default (worker replies live in right drawer)
+  const chatB = mgr.createChat({ title: "单工回流测试", defaultCwd: tmpDir });
   const modBeforeSingle = modCalls;
   const devBeforeSingle = devCalls;
   await mgr.sendOwnerMessage(chatB.id, "触发单工快通");
-  await waitFor(() => devCalls > devBeforeSingle && mgr.getRawChat(chatB.id)?.activeDispatch?.status === "completed");
-  // Give a brief tick to verify moderator wrapup was NOT enqueued
+  await waitFor(
+    () =>
+      devCalls > devBeforeSingle &&
+      mgr.getRawChat(chatB.id)?.activeDispatch?.status === "completed" &&
+      modCalls >= modBeforeSingle + 2,
+  );
+  assert.equal(mgr.getRawChat(chatB.id).activeDispatch.fastPathWrapupSkipped, undefined);
+  assert.equal(modCalls, modBeforeSingle + 2, "single-worker allocate_roles must reflow to moderator by default");
+
+  // Explicit notifyOnAllDone: false MUST still suppress moderator wrap-up
+  const modBeforeSilent = modCalls;
+  const devBeforeSilent = devCalls;
+  await mgr.sendOwnerMessage(chatB.id, "触发显式静默单工");
+  await waitFor(
+    () =>
+      devCalls > devBeforeSilent &&
+      mgr.getRawChat(chatB.id)?.activeDispatch?.title === "显式静默单点" &&
+      mgr.getRawChat(chatB.id)?.activeDispatch?.status === "completed",
+  );
   await new Promise((r) => setTimeout(r, 60));
-  assert.equal(mgr.getRawChat(chatB.id).activeDispatch.fastPathWrapupSkipped, true);
-  assert.equal(modCalls, modBeforeSingle + 1, "single-worker fast-path must skip redundant moderator wrapup turn");
+  assert.equal(modCalls, modBeforeSilent + 1, "explicit notifyOnAllDone=false must still skip moderator wrap-up");
 
   // Multi-worker allocate_roles MUST still fan-in to moderator
   const modBeforeDual = modCalls;

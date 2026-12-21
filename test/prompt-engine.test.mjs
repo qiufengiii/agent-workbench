@@ -387,17 +387,38 @@ test("All 6 role variants enforce anti-laziness and anti-hallucination rules acr
   const roleSpecs = [
     {
       member: { id: "r1", role: "moderator", label: "主管理" },
-      l0MustMatch: [/明确目标\/契约\/路径\/验收标准/, /禁模糊甩手/, /真实回执/, /脑补已完成/, /2\. 轻量用1研发/],
+      l0MustMatch: [
+        /明确目标\/契约\/路径\/验收标准/,
+        /禁模糊甩手/,
+        /真实回执/,
+        /脑补已完成/,
+        /2\. 轻量用1研发/,
+        /allocate_roles\{planTitle,workers:\[\{role,label,ownedPaths,task\}\]\}/,
+      ],
       legacyMustMatch: [/反偷懒与防幻觉铁律/, /严禁模糊甩手/, /严禁脑补已完成/],
     },
     {
       member: { id: "r2", role: "dev", label: "研发·核心" },
-      l0MustMatch: [/先读目标源码与调用方/, /TODO\/占位\/省略代码/, /弱化测试凑绿/, /未跑校验说成已通过/],
+      l0MustMatch: [
+        /先读目标源码与调用方/,
+        /TODO\/占位\/省略代码/,
+        /弱化测试凑绿/,
+        /未跑校验说成已通过/,
+        /\[并行分工批次\]完工直出免handoff/,
+        /非批次完工未转交\/等待须handoff回@主管理/,
+      ],
       legacyMustMatch: [/反偷懒与防幻觉铁律/, /TODO\/占位\/省略代码/, /未运行校验说成已通过/],
     },
     {
       member: { id: "r3", role: "qa", label: "测试·回归" },
-      l0MustMatch: [/严禁只看diff或跑空壳检查/, /边界反例/, /复现与实测输出证据/, /未覆盖项明列缺口/],
+      l0MustMatch: [
+        /严禁只看diff或跑空壳检查/,
+        /边界反例/,
+        /复现与实测输出证据/,
+        /未覆盖项明列缺口/,
+        /\[并行分工批次\]完工直出免handoff/,
+        /非批次完工未转交\/等待须handoff回@主管理/,
+      ],
       legacyMustMatch: [/反偷懒与防幻觉铁律/, /严禁只看 diff 或跑空壳检查/, /未覆盖项明列缺口/],
     },
     {
@@ -412,7 +433,14 @@ test("All 6 role variants enforce anti-laziness and anti-hallucination rules acr
     },
     {
       member: { id: "r6", role: "custom", label: "架构顾问", roleTag: "架构师" },
-      l0MustMatch: [/先查证再作答/, /TODO\/占位\/省略敷衍/, /真实依据/, /未验证边界/],
+      l0MustMatch: [
+        /先查证再作答/,
+        /TODO\/占位\/省略敷衍/,
+        /真实依据/,
+        /未验证边界/,
+        /\[并行分工批次\]完工直出免handoff/,
+        /非批次完工未转交\/等待须handoff回@主管理/,
+      ],
       legacyMustMatch: [/反偷懒与防幻觉铁律/, /占位\/省略敷衍/, /未验证边界/],
     },
   ];

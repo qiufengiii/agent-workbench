@@ -781,7 +781,7 @@ export function inspectTurnCompletion({
     if (r.type === "create_automation" && r.ok === false) {
       issues.push(`创建定时任务失败：${r.summary || r.label}`);
     }
-    if (CRITICAL_ACTION_TYPES.has(r.type) && r.ok === false && !isGuardrailPausedAction(r)) {
+    if (CRITICAL_ACTION_TYPES.has(r.type) && r.ok === false && r.deduplicated !== true && !isGuardrailPausedAction(r)) {
       failedActions.push(r);
       issues.push(`关键协作动作 ${r.type} 执行失败：${r.summary || r.label || "未知错误"}`);
       retryable = true;
