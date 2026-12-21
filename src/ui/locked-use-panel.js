@@ -190,6 +190,9 @@
 
   let copiedTimer = null;
   let noticeTimer = null;
+  const observedBannerEls = typeof WeakSet === "function" ? new WeakSet() : null;
+  let bannerResizeObserver = null;
+  let bannerListenersBound = false;
   const listeners = new Set();
 
   function notifyListeners() {
@@ -272,14 +275,136 @@
     }
   }
 
+  function isBannerVisible(el) {
+    if (!el) return false;
+    if (typeof el.classList?.contains === "function") {
+      return !el.classList.contains("hidden");
+    }
+    if (el.classList?.classes instanceof Set) {
+      return !el.classList.classes.has("hidden");
+    }
+    if (el.classes instanceof Set) {
+      return !el.classes.has("hidden");
+    }
+    return true;
+  }
+
+  function measureBannerHeight(el) {
+    if (!isBannerVisible(el)) return 0;
+    let h = 0;
+    try {
+      if (typeof el.getBoundingClientRect === "function") {
+        const rect = el.getBoundingClientRect();
+        if (rect && Number.isFinite(rect.height) && rect.height > 0) {
+          h = rect.height;
+        }
+      }
+    } catch {}
+    if (h <= 0) {
+      const offsetH = Number(el.offsetHeight || 0);
+      if (Number.isFinite(offsetH) && offsetH > 0) h = offsetH;
+    }
+    return h > 0 ? Math.ceil(h) : 0;
+  }
+
+  function observeBannerElement(el) {
+    if (!el || typeof ResizeObserver !== "function") return;
+    if (!bannerResizeObserver) {
+      bannerResizeObserver = new ResizeObserver(() => {
+        syncTopBannerOffsets();
+      });
+    }
+    if (observedBannerEls) {
+      if (observedBannerEls.has(el)) return;
+      observedBannerEls.add(el);
+    }
+    try {
+      bannerResizeObserver.observe(el);
+    } catch {}
+  }
+
+  function setRootCssPx(style, name, pxValue) {
+    if (!style || typeof style.setProperty !== "function") return false;
+    const next = `${Math.max(0, Math.ceil(Number(pxValue) || 0))}px`;
+    const prev = typeof style.getPropertyValue === "function" ? style.getPropertyValue(name) : "";
+    if (prev === next) return false;
+    style.setProperty(name, next);
+    return (prev || "0px") !== next;
+  }
+
+  function syncTopBannerOffsets() {
+    if (typeof document === "undefined") {
+      return { sseVisible: false, luVisible: false, sseHeight: 0, luHeight: 0, totalHeight: 0 };
+    }
+    const rootEl = document.documentElement;
+    const sseEl = document.getElementById("sseReconnectBanner");
+    const luEl = document.getElementById("lockedUseActiveBanner");
+
+    if (sseEl) observeBannerElement(sseEl);
+    if (luEl) observeBannerElement(luEl);
+
+    const sseVisible = isBannerVisible(sseEl);
+    const luVisible = isBannerVisible(luEl);
+    const hasAny = sseVisible || luVisible;
+
+    // Toggle root state classes before measuring so stacked/titlebar padding rules apply first.
+    rootEl?.classList?.toggle?.("has-sse-banner", sseVisible);
+    rootEl?.classList?.toggle?.("has-lu-banner", luVisible);
+    rootEl?.classList?.toggle?.("has-top-banner", hasAny);
+
+    const sseHeight = sseVisible ? measureBannerHeight(sseEl) : 0;
+    const luHeight = luVisible ? measureBannerHeight(luEl) : 0;
+    const totalHeight = sseHeight + luHeight;
+
+    let changed = false;
+    if (rootEl?.style) {
+      changed = setRootCssPx(rootEl.style, "--sse-banner-height", sseHeight) || changed;
+      changed = setRootCssPx(rootEl.style, "--lu-banner-height", luHeight) || changed;
+      changed = setRootCssPx(rootEl.style, "--top-banner-height", totalHeight) || changed;
+    }
+
+    if (changed && typeof window !== "undefined") {
+      const syncBounds = () => {
+        try {
+          window.AgentWorkbench?.syncNativeBrowserBounds?.({ force: true });
+        } catch {}
+      };
+      if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(syncBounds);
+      } else {
+        syncBounds();
+      }
+    }
+
+    return { sseVisible, luVisible, sseHeight, luHeight, totalHeight };
+  }
+
+  function bindBannerResizeListeners() {
+    if (bannerListenersBound || typeof window === "undefined") return;
+    bannerListenersBound = true;
+    const onResize = () => syncTopBannerOffsets();
+    window.addEventListener?.("resize", onResize);
+    window.visualViewport?.addEventListener?.("resize", onResize);
+    window.addEventListener?.("workbench-native-fullscreen", onResize);
+    if (typeof document !== "undefined") {
+      document.addEventListener?.("workbench-native-fullscreen", onResize);
+    }
+  }
+
   function renderGlobalBanner() {
     if (typeof document === "undefined") return;
     const banner = document.getElementById("lockedUseActiveBanner");
-    if (!banner) return;
+    if (!banner) {
+      syncTopBannerOffsets();
+      return;
+    }
     const st = state.status;
     const active = Boolean(st && st.lockedUseActive === true);
     banner.classList.toggle("hidden", !active);
-    if (!active) return;
+    if (!active) {
+      syncTopBannerOffsets();
+      return;
+    }
 
     const leaseCount = Number(st?.activeLeaseCount || 0);
     const metaParts = [];
@@ -293,6 +418,7 @@
         ? `<span class="lu-banner-meta">${esc(metaParts.join(" · "))}</span>`
         : "") +
       `<button type="button" class="lu-banner-btn" data-lu-banner-relock${state.relocking ? " disabled" : ""}>${state.relocking ? "回锁中..." : "立即回锁"}</button>`;
+    syncTopBannerOffsets();
   }
 
   function getChecksToRender(status) {
@@ -743,6 +869,7 @@
     if (state.initialized) return;
     state.initialized = true;
     bindGlobalListeners();
+    bindBannerResizeListeners();
     renderGlobalBanner();
     renderSettingsPanel();
   }
@@ -792,5 +919,6 @@
     isReadyForUnlock,
     onStatusChange,
     formatStatusLabel,
+    syncTopBannerOffsets,
   };
 });

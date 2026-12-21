@@ -5,6 +5,10 @@
   color-scheme: light;
   --topbar-height: 48px;
   --mac-traffic-light-clearance: 78px;
+  --sse-banner-height: 0px;
+  --lu-banner-height: 0px;
+  --top-banner-height: 0px;
+  --top-safe-area: env(safe-area-inset-top, 0px);
   --ease-soft: cubic-bezier(0.2, 0.8, 0.2, 1);
   --topbar-hover: rgba(24, 26, 32, 0.048);
   --topbar-active: rgba(24, 26, 32, 0.082);
@@ -232,6 +236,10 @@ html, body {
 html.dark ::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.11); }
 html.dark ::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.21); }
 
+html.has-top-banner {
+  --top-safe-area: 0px;
+}
+
 /* ==================== Shell ==================== */
 .app-shell {
   display: grid;
@@ -239,6 +247,21 @@ html.dark ::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.21
   height: 100vh;
   overflow: hidden;
   background: var(--canvas);
+}
+
+html.has-top-banner .app-shell {
+  position: relative;
+  top: var(--top-banner-height, 0px);
+  height: calc(100vh - var(--top-banner-height, 0px));
+  grid-template-rows: minmax(0, 1fr);
+}
+
+html.has-top-banner .sidebar,
+html.has-top-banner .plugin-view-host,
+html.has-top-banner .workspace-main,
+html.has-top-banner .pane-slot,
+html.has-top-banner .wb-shell {
+  height: 100%;
 }
 
 /* ==================== Sidebar (Antigravity / ChatGPT Minimal) ==================== */
@@ -297,6 +320,19 @@ html.native-mac-titlebar:not(.native-mac-fullscreen) .head-actions {
   order: 2;
 }
 
+/* When a top banner occupies the unified macOS titlebar, restore normal header alignment below it */
+html.has-top-banner.native-mac-titlebar:not(.native-mac-fullscreen) .sidebar-head {
+  padding-left: 10px;
+}
+
+html.has-top-banner.native-mac-titlebar:not(.native-mac-fullscreen) .sidebar-toggle-btn {
+  order: 0;
+}
+
+html.has-top-banner.native-mac-titlebar:not(.native-mac-fullscreen) .sidebar-head-spacer {
+  order: 1;
+}
+
 @media (min-width: 901px) {
   .app-shell {
     transition: grid-template-columns 0.2s cubic-bezier(0.22, 1, 0.36, 1);
@@ -350,6 +386,10 @@ html.native-mac-titlebar:not(.native-mac-fullscreen) .head-actions {
 
   html.sidebar-collapsed.native-mac-titlebar:not(.native-mac-fullscreen) #primaryPane .chat-topbar {
     padding-left: var(--mac-traffic-light-clearance, 78px);
+  }
+
+  html.has-top-banner.sidebar-collapsed.native-mac-titlebar:not(.native-mac-fullscreen) #primaryPane .chat-topbar {
+    padding-left: 16px;
   }
 
   html:not(.sidebar-collapsed) .new-chat-topbar {
@@ -2914,6 +2954,29 @@ html.dark .send-circle-btn:hover:not(:disabled) { opacity: 0.9; }
 }
 html.dark .modal-backdrop {
   background: rgba(0, 0, 0, 0.62);
+}
+
+/* Keep full-screen overlays and drawers below active global top banner(s) */
+html.has-top-banner .modal-backdrop,
+html.has-top-banner .cref-modal-backdrop,
+html.has-top-banner .t3-lightbox,
+html.has-top-banner .auto-overlay,
+html.has-top-banner .auto-drawer-backdrop,
+html.has-top-banner .ext-overlay,
+html.has-top-banner .ext-drawer-backdrop {
+  top: calc(var(--app-offset-top, 0px) + var(--top-banner-height, 0px));
+  bottom: auto;
+  height: calc(var(--app-height, 100%) - var(--top-banner-height, 0px));
+}
+
+@media (min-width: 841px) {
+  html.has-top-banner .modal-sheet {
+    max-height: min(90vh, 100%);
+  }
+
+  html.has-top-banner .modal-settings {
+    height: min(800px, 88vh, 100%);
+  }
 }
 
 .modal-sheet {

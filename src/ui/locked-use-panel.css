@@ -10,7 +10,7 @@
 
 .lu-active-banner {
   position: fixed;
-  top: 0;
+  top: calc(var(--app-offset-top, 0px) + var(--sse-banner-height, 0px));
   left: 0;
   right: 0;
   z-index: 184;
@@ -27,6 +27,17 @@
   box-shadow: var(--shadow-sm);
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
+}
+
+/* Prevent duplicate top safe-area when SSE banner sits above Locked Use banner */
+html.has-sse-banner .lu-active-banner {
+  padding-top: 6px;
+}
+
+/* Native macOS non-fullscreen: vertically align topmost banner with traffic lights */
+html.native-mac-titlebar:not(.native-mac-fullscreen):not(.has-sse-banner) .lu-active-banner {
+  min-height: var(--topbar-height, 48px);
+  padding: 6px var(--mac-traffic-light-clearance, 78px);
 }
 
 html.dark .lu-active-banner {
@@ -521,7 +532,21 @@ html.dark .lu-commands-details {
     padding-right: 10px;
   }
 
+  html.native-mac-titlebar:not(.native-mac-fullscreen):not(.has-sse-banner) .lu-active-banner {
+    padding-left: var(--mac-traffic-light-clearance, 78px);
+    padding-right: 10px;
+  }
+
   .lu-banner-meta {
     display: none;
+  }
+}
+
+/* Shift fixed Workbench overlay below active top banner(s) on narrow viewports (<= 960px) */
+@media (max-width: 960px) {
+  html.has-top-banner .wb-shell {
+    top: calc(var(--app-offset-top, 0px) + var(--top-banner-height, 0px));
+    bottom: auto;
+    height: calc(var(--app-height, 100%) - var(--top-banner-height, 0px));
   }
 }
