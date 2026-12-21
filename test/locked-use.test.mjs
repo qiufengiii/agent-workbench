@@ -1208,3 +1208,223 @@ test("LockedUseManager resolves preflight.sh across [dataDir, repoRoot] (deduped
     fs.rmSync(rootB, { recursive: true, force: true });
   }
 });
+
+test("locked-use-panel syncs root banner classes and measured CSS height variables across single, stacked, resize, and idle states", () => {
+  const makeClassList = (initial = []) => {
+    const set = new Set(initial);
+    return {
+      contains: (cls) => set.has(cls),
+      add: (...names) => names.forEach((n) => set.add(n)),
+      remove: (...names) => names.forEach((n) => set.delete(n)),
+      toggle: (cls, force) => {
+        const next = force === undefined ? !set.has(cls) : Boolean(force);
+        if (next) set.add(cls);
+        else set.delete(cls);
+        return next;
+      },
+    };
+  };
+
+  const cssVars = new Map();
+  const rootEl = {
+    classList: makeClassList(),
+    style: {
+      setProperty: (k, v) => cssVars.set(k, String(v)),
+      getPropertyValue: (k) => cssVars.get(k) || "",
+      removeProperty: (k) => cssVars.delete(k),
+    },
+  };
+
+  let sseMeasured = 35;
+  let luMeasured = 31.4;
+  let luHeightSawHasSse = null;
+
+  const sseEl = {
+    classList: makeClassList(["hidden"]),
+    getBoundingClientRect: () => ({ height: sseEl.classList.contains("hidden") ? 0 : sseMeasured }),
+  };
+  const luEl = {
+    innerHTML: "",
+    classList: makeClassList(["hidden"]),
+    getBoundingClientRect: () => {
+      if (luEl.classList.contains("hidden")) return { height: 0 };
+      luHeightSawHasSse = rootEl.classList.contains("has-sse-banner");
+      return { height: luHeightSawHasSse ? 31.2 : luMeasured };
+    },
+  };
+  const mountEl = { innerHTML: "" };
+
+  const observed = [];
+  let roCallback = null;
+  class FakeResizeObserver {
+    constructor(cb) {
+      roCallback = cb;
+    }
+    observe(el) {
+      observed.push(el);
+    }
+  }
+
+  const winListeners = new Map();
+  const rafQueue = [];
+  let boundsSyncCalls = 0;
+  const fakeWin = {
+    addEventListener: (type, fn) => {
+      const list = winListeners.get(type) || [];
+      list.push(fn);
+      winListeners.set(type, list);
+    },
+    visualViewport: {
+      addEventListener: (type, fn) => {
+        const key = `vv:${type}`;
+        const list = winListeners.get(key) || [];
+        list.push(fn);
+        winListeners.set(key, list);
+      },
+    },
+    AgentWorkbench: {
+      syncNativeBrowserBounds: () => {
+        boundsSyncCalls += 1;
+      },
+    },
+  };
+  const fakeDoc = {
+    readyState: "complete",
+    documentElement: rootEl,
+    getElementById: (id) =>
+      id === "lockedUseSettingsMount"
+        ? mountEl
+        : id === "lockedUseActiveBanner"
+          ? luEl
+          : id === "sseReconnectBanner"
+            ? sseEl
+            : null,
+    addEventListener() {},
+    querySelector: () => null,
+  };
+
+  const panel = loadUmdModule("src/ui/locked-use-panel.js", {
+    document: fakeDoc,
+    window: fakeWin,
+    ResizeObserver: FakeResizeObserver,
+    requestAnimationFrame: (fn) => rafQueue.push(fn),
+  });
+  const flushRaf = () => {
+    while (rafQueue.length > 0) rafQueue.shift()();
+  };
+
+  // 1. Initial idle state: zero height variables & no banner classes
+  assert.equal(rootEl.classList.contains("has-top-banner"), false);
+  assert.equal(rootEl.classList.contains("has-sse-banner"), false);
+  assert.equal(rootEl.classList.contains("has-lu-banner"), false);
+  assert.equal(cssVars.get("--sse-banner-height"), "0px");
+  assert.equal(cssVars.get("--lu-banner-height"), "0px");
+  assert.equal(cssVars.get("--top-banner-height"), "0px");
+  assert.ok(observed.includes(sseEl) && observed.includes(luEl), "both banners must be observed via ResizeObserver");
+
+  // 2. Locked Use only (with safe-area simulated at 91.4px -> ceil to 92px)
+  luMeasured = 91.4;
+  panel.applyStatus({ enabled: true, lockedUseActive: true, activeLeaseCount: 1, keychainLocked: true });
+  flushRaf();
+  assert.equal(rootEl.classList.contains("has-top-banner"), true);
+  assert.equal(rootEl.classList.contains("has-lu-banner"), true);
+  assert.equal(rootEl.classList.contains("has-sse-banner"), false);
+  assert.equal(luHeightSawHasSse, false);
+  assert.equal(cssVars.get("--sse-banner-height"), "0px");
+  assert.equal(cssVars.get("--lu-banner-height"), "92px");
+  assert.equal(cssVars.get("--top-banner-height"), "92px");
+  assert.equal(boundsSyncCalls, 1);
+
+  // 3. Stacked SSE + Locked Use: has-sse-banner must toggle BEFORE measuring LU banner
+  sseEl.classList.remove("hidden");
+  sseMeasured = 93;
+  const stacked = panel.syncTopBannerOffsets();
+  flushRaf();
+  assert.equal(stacked.sseVisible, true);
+  assert.equal(stacked.luVisible, true);
+  assert.equal(luHeightSawHasSse, true, "has-sse-banner must be set before reading Locked Use banner height");
+  assert.equal(rootEl.classList.contains("has-top-banner"), true);
+  assert.equal(rootEl.classList.contains("has-sse-banner"), true);
+  assert.equal(rootEl.classList.contains("has-lu-banner"), true);
+  assert.equal(cssVars.get("--sse-banner-height"), "93px");
+  assert.equal(cssVars.get("--lu-banner-height"), "32px");
+  assert.equal(cssVars.get("--top-banner-height"), "125px");
+  assert.equal(boundsSyncCalls, 2);
+
+  // 4. ResizeObserver update (e.g. narrow wrap expands SSE banner)
+  sseMeasured = 114;
+  roCallback();
+  flushRaf();
+  assert.equal(cssVars.get("--sse-banner-height"), "114px");
+  assert.equal(cssVars.get("--top-banner-height"), "146px");
+
+  // 5. Window resize + visualViewport resize + native fullscreen events re-measure
+  sseEl.classList.add("hidden");
+  luMeasured = 48;
+  for (const fn of winListeners.get("workbench-native-fullscreen") || []) fn();
+  flushRaf();
+  assert.equal(rootEl.classList.contains("has-sse-banner"), false);
+  assert.equal(rootEl.classList.contains("has-lu-banner"), true);
+  assert.equal(rootEl.classList.contains("has-top-banner"), true);
+  assert.equal(cssVars.get("--sse-banner-height"), "0px");
+  assert.equal(cssVars.get("--lu-banner-height"), "48px");
+  assert.equal(cssVars.get("--top-banner-height"), "48px");
+
+  luMeasured = 54;
+  for (const fn of winListeners.get("vv:resize") || []) fn();
+  flushRaf();
+  assert.equal(cssVars.get("--lu-banner-height"), "54px");
+  assert.equal(cssVars.get("--top-banner-height"), "54px");
+
+  // 6. Deactivate Locked Use -> full reset to 0px and idle classes
+  panel.applyStatus({ enabled: true, lockedUseActive: false, activeLeaseCount: 0 });
+  flushRaf();
+  assert.equal(rootEl.classList.contains("has-top-banner"), false);
+  assert.equal(rootEl.classList.contains("has-lu-banner"), false);
+  assert.equal(rootEl.classList.contains("has-sse-banner"), false);
+  assert.equal(cssVars.get("--sse-banner-height"), "0px");
+  assert.equal(cssVars.get("--lu-banner-height"), "0px");
+  assert.equal(cssVars.get("--top-banner-height"), "0px");
+});
+
+test("CSS and app.js top-banner offset contracts avoid overlap, double safe-area, and macOS traffic-light collision", () => {
+  const stylesCss = fs.readFileSync(path.join(REPO_ROOT, "src/ui/styles.css"), "utf8");
+  const luCss = fs.readFileSync(path.join(REPO_ROOT, "src/ui/locked-use-panel.css"), "utf8");
+  const mobileCss = fs.readFileSync(path.join(REPO_ROOT, "src/ui/mobile.css"), "utf8");
+  const appJs = fs.readFileSync(path.join(REPO_ROOT, "src/ui/app.js"), "utf8");
+
+  // Root defaults and top-safe-area suppression when any banner is visible
+  assert.match(stylesCss, /--sse-banner-height:\s*0px;/);
+  assert.match(stylesCss, /--lu-banner-height:\s*0px;/);
+  assert.match(stylesCss, /--top-banner-height:\s*0px;/);
+  assert.match(stylesCss, /--top-safe-area:\s*env\(safe-area-inset-top,\s*0px\);/);
+  assert.match(stylesCss, /html\.has-top-banner\s*\{[^}]*--top-safe-area:\s*0px;/s);
+  assert.match(stylesCss, /html\.has-top-banner\s+\.app-shell\s*\{[^}]*top:\s*var\(--top-banner-height,\s*0px\);[^}]*height:\s*calc\(100vh\s*-\s*var\(--top-banner-height,\s*0px\)\);/s);
+  assert.match(stylesCss, /html\.has-top-banner\s+\.modal-backdrop[\s\S]*?height:\s*calc\(var\(--app-height,\s*100%\)\s*-\s*var\(--top-banner-height,\s*0px\)\);/);
+  assert.match(stylesCss, /html\.has-top-banner\.native-mac-titlebar:not\(\.native-mac-fullscreen\)\s+\.sidebar-head\s*\{[^}]*padding-left:\s*10px;/s);
+  assert.match(stylesCss, /html\.has-top-banner\.sidebar-collapsed\.native-mac-titlebar:not\(\.native-mac-fullscreen\)\s+#primaryPane\s+\.chat-topbar\s*\{[^}]*padding-left:\s*16px;/s);
+
+  // Locked Use banner stacks under SSE banner, drops duplicate safe-area when stacked, clears macOS traffic lights, shifts <=960px wb-shell
+  assert.match(luCss, /\.lu-active-banner\s*\{[^}]*top:\s*calc\(var\(--app-offset-top,\s*0px\)\s*\+\s*var\(--sse-banner-height,\s*0px\)\);/s);
+  assert.match(luCss, /html\.has-sse-banner\s+\.lu-active-banner\s*\{[^}]*padding-top:\s*6px;/s);
+  assert.match(luCss, /html\.native-mac-titlebar:not\(\.native-mac-fullscreen\):not\(\.has-sse-banner\)\s+\.lu-active-banner\s*\{[^}]*min-height:\s*var\(--topbar-height,\s*48px\);/s);
+  assert.match(luCss, /@media\s*\(max-width:\s*960px\)\s*\{[\s\S]*?html\.has-top-banner\s+\.wb-shell\s*\{[^}]*top:\s*calc\(var\(--app-offset-top,\s*0px\)\s*\+\s*var\(--top-banner-height,\s*0px\)\);/s);
+
+  // mobile.css: ONLY .sse-reconnect-banner keeps direct env(safe-area-inset-top, 0px); all pushed chrome uses var(--top-safe-area, 0px)
+  const directSafeTopMatches = mobileCss.match(/env\(safe-area-inset-top,\s*0px\)/g) || [];
+  assert.equal(directSafeTopMatches.length, 1, "only .sse-reconnect-banner should directly consume env(safe-area-inset-top, 0px) in mobile.css");
+  assert.match(mobileCss, /\.sse-reconnect-banner\s*\{[^}]*top:\s*var\(--app-offset-top,\s*0px\);/s);
+  assert.match(mobileCss, /html\.has-lu-banner\s+\.sse-reconnect-banner\s*\{[^}]*border-bottom:\s*1px\s+solid\s+var\(--border\);/s);
+  assert.match(mobileCss, /html\.native-mac-titlebar:not\(\.native-mac-fullscreen\)\s+\.sse-reconnect-banner\s*\{[^}]*min-height:\s*var\(--topbar-height,\s*48px\);/s);
+  assert.match(mobileCss, /#workbenchPane\.wb-shell,[\s\S]*?top:\s*calc\(var\(--app-offset-top,\s*0px\)\s*\+\s*var\(--top-banner-height,\s*0px\)\);[\s\S]*?height:\s*calc\(var\(--app-height,\s*100%\)\s*-\s*var\(--top-banner-height,\s*0px\)\);/);
+  assert.match(mobileCss, /\.gc-members-drawer\s*\{[^}]*top:\s*calc\(var\(--app-offset-top,\s*0px\)\s*\+\s*var\(--top-banner-height,\s*0px\)\);[^}]*height:\s*calc\(var\(--app-height,\s*100%\)\s*-\s*var\(--top-banner-height,\s*0px\)\);/s);
+  assert.match(mobileCss, /\.sidebar-backdrop\s*\{[^}]*top:\s*calc\(var\(--app-offset-top,\s*0px\)\s*\+\s*var\(--top-banner-height,\s*0px\)\);[^}]*height:\s*calc\(var\(--app-height,\s*100%\)\s*-\s*var\(--top-banner-height,\s*0px\)\);/s);
+  assert.match(mobileCss, /#globalSearchModal\.modal-backdrop,\s*\.cref-modal-backdrop\s*\{[^}]*top:\s*calc\(var\(--app-offset-top,\s*0px\)\s*\+\s*var\(--top-banner-height,\s*0px\)\);[^}]*height:\s*calc\(var\(--app-height,\s*100%\)\s*-\s*var\(--top-banner-height,\s*0px\)\);/s);
+  assert.match(mobileCss, /\.settings-nav\s*\{[^}]*padding:\s*calc\(8px\s*\+\s*var\(--top-safe-area,\s*0px\)\)/s);
+  assert.match(mobileCss, /\.modal-sheet\.modal-search,\s*\.cref-sheet\s*\{[^}]*padding-top:\s*var\(--top-safe-area,\s*0px\);/s);
+
+  // app.js wires SSE banner toggle and native fullscreen transitions to shared syncTopBannerOffsets
+  assert.match(appJs, /WINDOW_DRAG_REGION_SELECTOR[\s\S]*?\.lu-active-banner,\s*\.sse-reconnect-banner/);
+  assert.match(appJs, /function setSseReconnectBanner\([\s\S]*?window\.WorkbenchLockedUse\?\.syncTopBannerOffsets\?\.\(\);/);
+  assert.match(appJs, /const handleNativeFullscreenEvent\s*=\s*\(ev\)\s*=>\s*\{[\s\S]*?window\.WorkbenchLockedUse\?\.syncTopBannerOffsets\?\.\(\);/);
+});

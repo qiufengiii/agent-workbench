@@ -412,7 +412,7 @@ const WORKSPACE_COLORS = [
 
 // ==================== Native macOS Titlebar, Theme & UI Preference Helpers ====================
 
-const WINDOW_DRAG_REGION_SELECTOR = "[data-window-drag-region], .sidebar-head, .chat-topbar, .wb-tabbar, .wb-tabs, [data-wb-tabs]";
+const WINDOW_DRAG_REGION_SELECTOR = "[data-window-drag-region], .sidebar-head, .chat-topbar, .wb-tabbar, .wb-tabs, [data-wb-tabs], .lu-active-banner, .sse-reconnect-banner";
 const WINDOW_DRAG_EXCLUDE_SELECTOR = [
   "button",
   "a",
@@ -21635,6 +21635,7 @@ function setSseReconnectBanner(visible, text = "实时连接已断开，正在�
   if (textEl && text) textEl.textContent = text;
   banner.classList.toggle("is-error", Boolean(isError));
   banner.classList.toggle("hidden", !visible);
+  window.WorkbenchLockedUse?.syncTopBannerOffsets?.();
 }
 
 async function refreshStateAfterReconnect({ force = false } = {}) {
@@ -23514,6 +23515,7 @@ function bindEvents() {
 
   const handleNativeFullscreenEvent = (ev) => {
     syncNativeMacWindowClasses(extractNativeFullscreenFlag(ev));
+    window.WorkbenchLockedUse?.syncTopBannerOffsets?.();
     requestAnimationFrame(() => window.AgentWorkbench?.syncNativeBrowserBounds?.({ force: true }));
   };
   window.addEventListener("workbench-native-fullscreen", handleNativeFullscreenEvent);

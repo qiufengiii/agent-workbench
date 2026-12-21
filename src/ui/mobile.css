@@ -18,7 +18,7 @@
 /* ==================== SSE Reconnect Status Banner ==================== */
 .sse-reconnect-banner {
   position: fixed;
-  top: 0;
+  top: var(--app-offset-top, 0px);
   left: 0;
   right: 0;
   z-index: 185;
@@ -35,6 +35,22 @@
   box-shadow: var(--shadow-sm);
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
+}
+
+html.has-lu-banner .sse-reconnect-banner {
+  border-bottom: 1px solid var(--border);
+}
+
+html.native-mac-titlebar:not(.native-mac-fullscreen) .sse-reconnect-banner {
+  min-height: var(--topbar-height, 48px);
+  padding: 6px var(--mac-traffic-light-clearance, 78px);
+}
+
+@media (max-width: 640px) {
+  html.native-mac-titlebar:not(.native-mac-fullscreen) .sse-reconnect-banner {
+    padding-left: var(--mac-traffic-light-clearance, 78px);
+    padding-right: 14px;
+  }
 }
 
 html.dark .sse-reconnect-banner {
@@ -340,14 +356,15 @@ html.dark .remote-lan-row.is-selected {
     background: var(--canvas);
   }
 
-  .app-shell {
+  .app-shell,
+  html.has-top-banner .app-shell {
     position: fixed;
-    top: var(--app-offset-top, 0px);
+    top: calc(var(--app-offset-top, 0px) + var(--top-banner-height, 0px));
     left: 0;
     right: 0;
     bottom: auto;
     width: 100%;
-    height: var(--app-height, 100%);
+    height: calc(var(--app-height, 100%) - var(--top-banner-height, 0px));
     background: var(--canvas);
     grid-template-columns: calc(256px + env(safe-area-inset-left, 0px)) minmax(0, 1fr);
     grid-template-rows: minmax(0, 1fr);
@@ -357,7 +374,7 @@ html.dark .remote-lan-row.is-selected {
   .sidebar {
     height: 100%;
     min-height: 0;
-    padding-top: env(safe-area-inset-top, 0px);
+    padding-top: var(--top-safe-area, 0px);
     padding-bottom: env(safe-area-inset-bottom, 0px);
     padding-left: env(safe-area-inset-left, 0px);
   }
@@ -390,8 +407,8 @@ html.dark .remote-lan-row.is-selected {
   .chat-topbar,
   .wb-tabbar {
     height: auto;
-    min-height: calc(48px + env(safe-area-inset-top, 0px));
-    padding-top: env(safe-area-inset-top, 0px);
+    min-height: calc(48px + var(--top-safe-area, 0px));
+    padding-top: var(--top-safe-area, 0px);
     position: relative;
     z-index: 2;
   }
@@ -429,11 +446,11 @@ html.dark .remote-lan-row.is-selected {
   }
 
   .modal-backdrop {
-    top: var(--app-offset-top, 0px);
+    top: calc(var(--app-offset-top, 0px) + var(--top-banner-height, 0px));
     bottom: auto;
-    height: var(--app-height, 100%);
+    height: calc(var(--app-height, 100%) - var(--top-banner-height, 0px));
     padding:
-      max(20px, env(safe-area-inset-top, 0px))
+      max(20px, var(--top-safe-area, 0px))
       max(20px, env(safe-area-inset-right, 0px))
       max(20px, env(safe-area-inset-bottom, 0px))
       max(20px, env(safe-area-inset-left, 0px));
@@ -588,7 +605,7 @@ html.dark .remote-lan-row.is-selected {
 
   .chat-topbar,
   .wb-tabbar {
-    min-height: calc(48px + env(safe-area-inset-top, 0px));
+    min-height: calc(48px + var(--top-safe-area, 0px));
   }
 
   .icon-btn {
@@ -802,15 +819,16 @@ html.dark .remote-lan-row.is-selected {
   }
 
   /* Single-column shell pinned edge-to-edge (avoids iOS 26 100dvh chin gap) */
-  .app-shell {
+  .app-shell,
+  html.has-top-banner .app-shell {
     position: fixed;
-    top: var(--app-offset-top, 0px);
+    top: calc(var(--app-offset-top, 0px) + var(--top-banner-height, 0px));
     left: 0;
     right: 0;
     bottom: auto;
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: minmax(0, 1fr);
-    height: var(--app-height, 100%);
+    height: calc(var(--app-height, 100%) - var(--top-banner-height, 0px));
     width: 100%;
     max-width: 100vw;
     overflow: hidden;
@@ -845,18 +863,19 @@ html.dark .remote-lan-row.is-selected {
   }
 
   /* Off-canvas Slide-Over Sidebar Drawer */
-  .sidebar {
+  .sidebar,
+  html.has-top-banner .sidebar {
     position: fixed;
-    top: var(--app-offset-top, 0px);
+    top: calc(var(--app-offset-top, 0px) + var(--top-banner-height, 0px));
     left: 0;
     bottom: auto;
     width: min(86vw, 304px);
-    height: var(--app-height, 100%);
+    height: calc(var(--app-height, 100%) - var(--top-banner-height, 0px));
     z-index: 120;
     transform: translateX(-100%);
     transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
     box-shadow: none;
-    padding-top: env(safe-area-inset-top, 0px);
+    padding-top: var(--top-safe-area, 0px);
     padding-bottom: env(safe-area-inset-bottom, 0px);
     padding-left: env(safe-area-inset-left, 0px);
     will-change: transform;
@@ -884,7 +903,11 @@ html.dark .remote-lan-row.is-selected {
   .sidebar-backdrop {
     display: block;
     position: fixed;
-    inset: 0;
+    top: calc(var(--app-offset-top, 0px) + var(--top-banner-height, 0px));
+    right: 0;
+    bottom: auto;
+    left: 0;
+    height: calc(var(--app-height, 100%) - var(--top-banner-height, 0px));
     z-index: 110;
     background: rgba(0, 0, 0, 0.34);
     backdrop-filter: blur(2px);
@@ -1060,8 +1083,8 @@ html.dark .remote-lan-row.is-selected {
   .chat-topbar,
   html.sidebar-collapsed.native-mac-titlebar:not(.native-mac-fullscreen) #primaryPane .chat-topbar {
     height: auto;
-    min-height: calc(48px + env(safe-area-inset-top, 0px));
-    padding: env(safe-area-inset-top, 0px) 10px 0;
+    min-height: calc(48px + var(--top-safe-area, 0px));
+    padding: var(--top-safe-area, 0px) 10px 0;
     gap: 6px;
   }
 
@@ -1428,16 +1451,18 @@ html.dark .remote-lan-row.is-selected {
   }
 
   #workbenchPane.wb-shell,
-  .wb-shell {
+  .wb-shell,
+  html.has-top-banner #workbenchPane.wb-shell,
+  html.has-top-banner .wb-shell {
     position: fixed;
-    top: var(--app-offset-top, 0px);
+    top: calc(var(--app-offset-top, 0px) + var(--top-banner-height, 0px));
     right: 0;
     bottom: auto;
     left: 0;
     width: 100% !important;
     max-width: 100vw !important;
     min-width: 0 !important;
-    height: var(--app-height, 100%);
+    height: calc(var(--app-height, 100%) - var(--top-banner-height, 0px));
     border-left: none;
     z-index: 130;
     padding-right: env(safe-area-inset-right, 0px);
@@ -1454,8 +1479,8 @@ html.dark .remote-lan-row.is-selected {
     top: 0;
     z-index: 5;
     height: auto;
-    min-height: calc(48px + env(safe-area-inset-top, 0px));
-    padding: env(safe-area-inset-top, 0px) 8px 0;
+    min-height: calc(48px + var(--top-safe-area, 0px));
+    padding: var(--top-safe-area, 0px) 8px 0;
     gap: 6px;
   }
 
@@ -1496,13 +1521,13 @@ html.dark .remote-lan-row.is-selected {
 
   .gc-members-drawer {
     position: fixed;
-    top: var(--app-offset-top, 0px);
+    top: calc(var(--app-offset-top, 0px) + var(--top-banner-height, 0px));
     right: 0;
     bottom: auto;
     left: 0;
     width: 100%;
     max-width: 100vw;
-    height: var(--app-height, 100%);
+    height: calc(var(--app-height, 100%) - var(--top-banner-height, 0px));
     border-left: none;
     z-index: 130;
     padding-right: env(safe-area-inset-right, 0px);
@@ -1515,8 +1540,8 @@ html.dark .remote-lan-row.is-selected {
     top: 0;
     z-index: 5;
     height: auto;
-    min-height: calc(48px + env(safe-area-inset-top, 0px));
-    padding: env(safe-area-inset-top, 0px) 12px 0;
+    min-height: calc(48px + var(--top-safe-area, 0px));
+    padding: var(--top-safe-area, 0px) 12px 0;
     background: var(--toolbar);
   }
 
@@ -1692,7 +1717,7 @@ html.dark .remote-lan-row.is-selected {
     flex-direction: row;
     align-items: center;
     gap: 4px;
-    padding: calc(8px + env(safe-area-inset-top, 0px)) 10px 8px;
+    padding: calc(8px + var(--top-safe-area, 0px)) 10px 8px;
     border-right: none;
     border-bottom: none;
     overflow-x: auto;
@@ -1751,6 +1776,9 @@ html.dark .remote-lan-row.is-selected {
 
   #globalSearchModal.modal-backdrop,
   .cref-modal-backdrop {
+    top: calc(var(--app-offset-top, 0px) + var(--top-banner-height, 0px));
+    bottom: auto;
+    height: calc(var(--app-height, 100%) - var(--top-banner-height, 0px));
     padding: 0;
     align-items: stretch;
   }
@@ -1763,7 +1791,7 @@ html.dark .remote-lan-row.is-selected {
     max-height: 100%;
     border-radius: 0;
     border: none;
-    padding-top: env(safe-area-inset-top, 0px);
+    padding-top: var(--top-safe-area, 0px);
     padding-bottom: env(safe-area-inset-bottom, 0px);
   }
 
