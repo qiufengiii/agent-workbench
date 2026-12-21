@@ -715,3 +715,117 @@ rl.on("line", (line) => {
   await pool.shutdown({ immediate: true, waitMs: 2500 });
   assert.equal(pool.getStats().totalProcesses, 0);
 });
+
+test("Agy tool step_update pulls preceding PLANNER_RESPONSE thinking from transcript.jsonl in real time sorted by stepIndex", async (t) => {
+  const dir = makeTempDir(t, "agy-midturn-think-");
+  const brainDir = path.join(dir, "brain");
+  const convId = "agy-midturn-conv-1";
+  const logDir = path.join(brainDir, convId, ".system_generated", "logs");
+  fs.mkdirSync(logDir, { recursive: true });
+  const transcriptPath = path.join(logDir, "transcript.jsonl");
+
+  const fakeAgy = writeExecutableScript(
+    dir,
+    "fake-agy-midturn.mjs",
+    `
+import fs from "node:fs";
+import readline from "node:readline";
+const write = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+const convId = ${JSON.stringify(convId)};
+const transcriptPath = ${JSON.stringify(transcriptPath)};
+write({ event: "init", conversation_id: convId, model: "gemini-2.5-pro" });
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  // Write step 2 thinking before tool step 3 fires (no agent_response DONE yet!)
+  fs.appendFileSync(transcriptPath, JSON.stringify({
+    type: "PLANNER_RESPONSE",
+    step_index: 2,
+    thinking: "先读取配置并排查链路",
+  }) + "\\n");
+  write({ event: "step_update", step_update: { step_index: 3, step_type: "tool", state: "ACTIVE", tool_name: "read_file", tool_info: { parameters: { Path: "src/a.js" } } } });
+  // Delay step 4 slightly so parent processes tool step 3 before step 4 is appended
+  setTimeout(() => {
+    fs.appendFileSync(transcriptPath, JSON.stringify({
+      type: "PLANNER_RESPONSE",
+      step_index: 4,
+      thinking: "再检查前端折叠逻辑",
+    }) + "\\n");
+    write({ event: "step_update", step_update: { step_index: 5, step_type: "tool", state: "DONE", tool_name: "read_file", tool_info: { parameters: { Path: "src/b.js" }, output: "ok" } } });
+    write({ event: "result", result: { status: "SUCCESS", conversation_id: convId, response: "完成" } });
+  }, 60);
+});
+`,
+  );
+
+  const progressEvents = [];
+  const res = await runWithProvider({
+    provider: "agy",
+    bin: fakeAgy,
+    cwd: dir,
+    prompt: "check",
+    brainDirs: [brainDir],
+    onProgress: (p) => progressEvents.push(p),
+  });
+  assert.equal(res.response, "完成");
+  assert.ok(progressEvents.length >= 2, "expected onProgress on both tool steps");
+
+  // First tool step_update already includes preceding step 2 thinking sorted BEFORE step 3 tool!
+  const firstWl = progressEvents[0].workLog || [];
+  assert.deepEqual(
+    firstWl.map((w) => [w.kind, w.stepIndex]),
+    [["thinking", 2], ["tool", 3]],
+    "step 2 thinking must be read on tool step 3 and ordered before tool step 3",
+  );
+  assert.equal(firstWl[0].text, "先读取配置并排查链路");
+
+  // Second tool step_update includes both thinking entries interleaved chronologically
+  const secondWl = progressEvents[1].workLog || [];
+  assert.deepEqual(
+    secondWl.map((w) => [w.kind, w.stepIndex]),
+    [["thinking", 2], ["tool", 3], ["thinking", 4], ["tool", 5]],
+    "multi-step thinking and tools must stay ordered by stepIndex before result event",
+  );
+  assert.equal(secondWl[2].text, "再检查前端折叠逻辑");
+});
+
+test("Codex exec path emits pure thinkingDelta and textDelta events even when parseCodexStreamEvent returns null", async (t) => {
+  const dir = makeTempDir(t, "codex-pure-delta-");
+  const execScript = path.join(dir, "mock-codex-pure-delta.mjs");
+  fs.writeFileSync(
+    execScript,
+    `
+process.stdin.setEncoding("utf8");
+process.stdin.resume();
+process.stdin.on("end", () => {
+  const write = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+  write({ type: "thread.started", thread_id: "cx-pure-1" });
+  write({ method: "item/reasoning/textDelta", params: { delta: "先定位 " } });
+  write({ method: "item/reasoning/textDelta", params: { delta: "先定位 " } });
+  write({ method: "item/agentMessage/delta", params: { delta: "已修复" } });
+  write({ type: "item.completed", item: { id: "i_final", type: "agent_message", text: "已修复完成" } });
+  write({ type: "turn.completed", usage: { input_tokens: 10, output_tokens: 5 } });
+});
+`,
+    "utf8",
+  );
+
+  const thinkingDeltas = [];
+  const textDeltas = [];
+  const res = await runWithProvider({
+    provider: "codex",
+    bin: "codex-exec",
+    cwd: dir,
+    model: "gpt-5",
+    prompt: "go",
+    spawnFn: (_bin, args, opts) => spawn(process.execPath, [execScript, ...args], opts),
+    onProgress: (p) => {
+      if (p.thinkingDelta) thinkingDeltas.push(p.thinkingDelta);
+      if (p.textDelta) textDeltas.push(p.textDelta);
+    },
+  });
+  assert.equal(res.response, "已修复完成");
+  assert.deepEqual(thinkingDeltas, ["先定位 ", "先定位 "], "pure params.delta reasoning chunks must emit immediately without snapshot dedupe");
+  assert.ok(textDeltas.includes("已修复"), "pure agentMessage delta must emit immediately");
+});

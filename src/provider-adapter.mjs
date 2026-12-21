@@ -3113,15 +3113,22 @@ function createCodexAdapter() {
             deltaAcc.setSnapshotText(extracted.snapshotText, { blockId: itemId });
           }
           if (extracted.thinkingDelta) {
-            if (typeof obj?.item?.delta === "string" && obj.item.delta) {
+            const hasExplicitDelta =
+              (typeof obj?.item?.delta === "string" && obj.item.delta.length > 0) ||
+              (typeof obj?.params?.delta === "string" && obj.params.delta.length > 0);
+            if (hasExplicitDelta) {
               deltaAcc.appendThinkingDelta(extracted.thinkingDelta);
             } else {
               deltaAcc.setSnapshotThinking(extracted.thinkingDelta);
             }
           }
-          if (prog && typeof onProgress === "function") {
+          if ((prog || deltaAcc.hasPendingDelta()) && typeof onProgress === "function") {
+            const baseProg = prog || {
+              summary: "",
+              conversationId: state.conversationId || "",
+            };
             const enriched = deltaAcc.nextProgressPayload({
-              ...prog,
+              ...baseProg,
               isFinalText: false,
             });
             try {

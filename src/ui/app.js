@@ -9165,7 +9165,7 @@ function renderLiveMemberBubbleHtml(chat, m, { isParallel = false, idPrefix = "g
           titlePrefix: "正在思考与执行...",
           fallbackActivity: rt.lastActivity || "",
           diffStats: rt.diffStats,
-          compactDefault: true,
+          compactDefault: !flatMainStream,
           flat: flatMainStream,
           liveThinkingText,
         })
@@ -9529,7 +9529,7 @@ function patchFlatLiveMemberElement(existingEl, container, chat, m, { isParallel
       titlePrefix: "正在思考与执行...",
       fallbackActivity: rt.lastActivity || "",
       diffStats: rt.diffStats,
-      compactDefault: true,
+      compactDefault: false,
       flat: true,
       liveThinkingText: liveThinkText,
     });
@@ -9537,8 +9537,10 @@ function patchFlatLiveMemberElement(existingEl, container, chat, m, { isParallel
     return { patched: true, dirty: true };
   }
 
-  // Keep user's manual expand/collapse state intact across every streaming update
-  const isGroupOpen = Boolean(state.workGroupState.get(liveGroupId));
+  // Keep user's explicit expand/collapse choice intact; default open while live so streaming thinking is visible
+  const isGroupOpen = state.workGroupState.has(liveGroupId)
+    ? Boolean(state.workGroupState.get(liveGroupId))
+    : true;
   groupEl.classList?.toggle?.("collapsed", !isGroupOpen);
   const summaryBtn = groupEl.querySelector("[data-toggle-workgroup]");
   if (summaryBtn) {

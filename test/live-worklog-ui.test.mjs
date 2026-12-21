@@ -591,17 +591,23 @@ test("both collab live bubble and auto-reply live bubble default to collapsed si
   assert.match(arContainer.innerHTML, /正在思考：先定位接口定义并检查鉴权逻辑/);
 });
 
-test("static audit: all isLive renderWorkLogGroup call sites default to compactDefault: true and CSS enforces single-line ellipsis", () => {
+test("static audit: non-flat isLive renderWorkLogGroup call sites default to compactDefault: true, flat main live defaults open, and CSS enforces single-line ellipsis", () => {
   const appSrc = readUi("app.js");
   const stylesCss = readUi("styles.css");
   const mobileCss = readUi("mobile.css");
 
-  // Every isLive: true call must pair with compactDefault: true (none with compactDefault: false)
+  // Non-flat / auto-reply isLive: true calls must pair with compactDefault: true; flat main chat live explicitly opens while running
   const liveCallMatches = [...appSrc.matchAll(/renderWorkLogGroup\([\s\S]{0,420}?isLive:\s*true[\s\S]{0,240}?\}\)/g)];
   assert.ok(liveCallMatches.length >= 2, "expected at least 2 isLive: true renderWorkLogGroup call sites");
   for (const m of liveCallMatches) {
-    assert.match(m[0], /compactDefault:\s*true/, `isLive call must set compactDefault: true:\n${m[0]}`);
-    assert.doesNotMatch(m[0], /compactDefault:\s*false/);
+    if (m[0].includes("flat: flatMainStream")) {
+      assert.match(m[0], /compactDefault:\s*!flatMainStream/, `flat main chat live call must open while running and keep non-flat collapsed:\n${m[0]}`);
+    } else if (m[0].includes("flat: true")) {
+      assert.match(m[0], /compactDefault:\s*false/, `flat main chat live fallback call must default open while running:\n${m[0]}`);
+    } else {
+      assert.match(m[0], /compactDefault:\s*true/, `isLive call must set compactDefault: true:\n${m[0]}`);
+      assert.doesNotMatch(m[0], /compactDefault:\s*false/);
+    }
   }
 
   // CSS single-line ellipsis & non-overflow protections on desktop and mobile
