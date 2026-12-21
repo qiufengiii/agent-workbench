@@ -2079,6 +2079,11 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     private var lastStatusTooltip: String = ""
     private var userNotificationsReady: Bool = false
     private var userNotificationsAuthorized: Bool = false
+    private var userNotificationsAuthStatus: String = "unknown"
+    private var userNotificationsAlertSetting: String = "unknown"
+    private var userNotificationsAlertStyle: String = "unknown"
+    private var userNotificationsSoundSetting: String = "unknown"
+    private var userNotificationsCenterSetting: String = "unknown"
     private var recentNativeNotificationIds: [String: TimeInterval] = [:]
     private let recentNativeNotificationDedupTTL: TimeInterval = 300.0
     private let recentNativeNotificationMaxEntries: Int = 500
@@ -3311,7 +3316,8 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 subtitle: subtitle,
                 body: body,
                 chatId: chatId,
-                itemId: effectiveItemId
+                itemId: effectiveItemId,
+                source: "native_sse"
             )
             return
         }
@@ -3602,11 +3608,9 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         let currentStateDir = stateDir
         try? FileManager.default.createDirectory(atPath: currentStateDir, withIntermediateDirectories: true)
         let bootLogPath = (currentStateDir as NSString).appendingPathComponent("desktop-boot.log")
-        if !FileManager.default.fileExists(atPath: bootLogPath) {
-            FileManager.default.createFile(atPath: bootLogPath, contents: nil)
-        }
-        if let fh = FileHandle(forWritingAtPath: bootLogPath) {
-            fh.seekToEndOfFile()
+        let logFd = open(bootLogPath, O_WRONLY | O_CREAT | O_APPEND, 0o644)
+        if logFd >= 0 {
+            let fh = FileHandle(fileDescriptor: logFd, closeOnDealloc: true)
             proc.standardOutput = fh
             proc.standardError = fh
         }
@@ -9635,6 +9639,55 @@ try {
         }
     }
 
+    private func describeUNAuthStatus(_ status: UNAuthorizationStatus) -> String {
+        switch status {
+        case .notDetermined: return "notDetermined"
+        case .denied: return "denied"
+        case .authorized: return "authorized"
+        case .provisional: return "provisional"
+        @unknown default: return "unknown(\(status.rawValue))"
+        }
+    }
+
+    private func describeUNSetting(_ setting: UNNotificationSetting) -> String {
+        switch setting {
+        case .notSupported: return "notSupported"
+        case .disabled: return "disabled"
+        case .enabled: return "enabled"
+        @unknown default: return "unknown(\(setting.rawValue))"
+        }
+    }
+
+    private func describeUNAlertStyle(_ style: UNAlertStyle) -> String {
+        switch style {
+        case .none: return "none"
+        case .banner: return "banner"
+        case .alert: return "alert"
+        @unknown default: return "unknown(\(style.rawValue))"
+        }
+    }
+
+    @discardableResult
+    private func updateCachedNotificationSettings(_ settings: UNNotificationSettings) -> String {
+        let auth = describeUNAuthStatus(settings.authorizationStatus)
+        let alertSetting = describeUNSetting(settings.alertSetting)
+        let alertStyle = describeUNAlertStyle(settings.alertStyle)
+        let soundSetting = describeUNSetting(settings.soundSetting)
+        let centerSetting = describeUNSetting(settings.notificationCenterSetting)
+        userNotificationsAuthStatus = auth
+        userNotificationsAlertSetting = alertSetting
+        userNotificationsAlertStyle = alertStyle
+        userNotificationsSoundSetting = soundSetting
+        userNotificationsCenterSetting = centerSetting
+        switch settings.authorizationStatus {
+        case .authorized, .provisional:
+            userNotificationsAuthorized = true
+        default:
+            userNotificationsAuthorized = false
+        }
+        return "authorizationStatus=\(auth) alertSetting=\(alertSetting) alertStyle=\(alertStyle) soundSetting=\(soundSetting) notificationCenterSetting=\(centerSetting)"
+    }
+
     private func setupNotifications() {
         // UNUserNotificationCenter.current() raises an ObjC exception when executed outside a .app bundle
         let bundleId = Bundle.main.bundleIdentifier ?? ""
@@ -9642,6 +9695,8 @@ try {
         guard isAppBundle, !bundleId.isEmpty else {
             userNotificationsReady = false
             userNotificationsAuthorized = false
+            userNotificationsAuthStatus = "unavailable"
+            logNativeBrowser("nativeDesktop UNUserNotificationCenter unavailable at setup (isAppBundle=\(isAppBundle) bundleId=\(bundleId))")
             return
         }
 
@@ -9652,21 +9707,31 @@ try {
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.userNotificationsAuthorized = granted && (err == nil)
-                if let err = err {
-                    self.logNativeBrowser("nativeDesktop UNUserNotificationCenter auth unavailable: \(err.localizedDescription)")
-                } else if !granted {
-                    self.logNativeBrowser("nativeDesktop UNUserNotificationCenter permission not granted; enable notifications for \(self.appDisplayName) in System Settings > Notifications")
+                let errDesc = err?.localizedDescription ?? "none"
+                center.getNotificationSettings { [weak self] settings in
+                    DispatchQueue.main.async {
+                        guard let self = self else { return }
+                        let summary = self.updateCachedNotificationSettings(settings)
+                        self.logNativeBrowser("nativeDesktop setupNotifications bundleId=\(bundleId) granted=\(granted) err=\(errDesc) \(summary)")
+                        if !granted && err != nil {
+                            self.logNativeBrowser("nativeDesktop UNUserNotificationCenter auth unavailable: \(errDesc)")
+                        } else if !granted {
+                            self.logNativeBrowser("nativeDesktop UNUserNotificationCenter permission not granted; enable notifications for \(self.appDisplayName) in System Settings > Notifications")
+                        } else if settings.alertStyle == .none || settings.alertSetting == .disabled {
+                            self.logNativeBrowser("nativeDesktop WARNING: notification banners suppressed for \(self.appDisplayName) (\(summary)); check System Settings > Notifications")
+                        }
+                    }
                 }
             }
         }
     }
 
-    private func shouldAcceptNativeNotification(dedupKey: String) -> Bool {
+    private func shouldAcceptNativeNotification(dedupKey: String, source: String = "unknown") -> Bool {
         let key = dedupKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { return true }
         let now = ProcessInfo.processInfo.systemUptime
         if let prevTs = recentNativeNotificationIds[key], now - prevTs <= recentNativeNotificationDedupTTL {
-            logNativeBrowser("nativeDesktop ignored duplicate notification id=\(key)")
+            logNativeBrowser("nativeDesktop ignored duplicate notification source=\(source) id=\(key)")
             return false
         }
         if recentNativeNotificationIds.count >= recentNativeNotificationMaxEntries {
@@ -9693,7 +9758,8 @@ try {
         subtitle: String,
         body: String,
         chatId: String,
-        itemId: String
+        itemId: String,
+        source: String = "unknown"
     ) {
         let content = UNMutableNotificationContent()
         content.title = title
@@ -9705,13 +9771,16 @@ try {
         content.userInfo = [
             "chatId": chatId,
             "itemId": itemId,
+            "source": source,
         ]
         let reqId = itemId.isEmpty ? "workbench-notif-\(UUID().uuidString)" : "workbench-notif-\(itemId)"
         let request = UNNotificationRequest(identifier: reqId, content: content, trigger: nil)
         center.add(request) { [weak self] err in
-            if let err = err {
-                DispatchQueue.main.async {
-                    self?.logNativeBrowser("nativeDesktop UNNotification add failed (id=\(reqId)): \(err.localizedDescription)")
+            DispatchQueue.main.async {
+                if let err = err {
+                    self?.logNativeBrowser("nativeDesktop UNNotification center.add FAILED source=\(source) reqId=\(reqId) chatId=\(chatId) itemId=\(itemId) err=\(err.localizedDescription)")
+                } else {
+                    self?.logNativeBrowser("nativeDesktop UNNotification center.add OK source=\(source) reqId=\(reqId) chatId=\(chatId) itemId=\(itemId)")
                 }
             }
         }
@@ -9722,7 +9791,8 @@ try {
         subtitle: String,
         body: String,
         chatId: String,
-        itemId: String
+        itemId: String,
+        source: String = "wk_bridge"
     ) {
         if !Thread.isMainThread {
             DispatchQueue.main.async { [weak self] in
@@ -9731,7 +9801,8 @@ try {
                     subtitle: subtitle,
                     body: body,
                     chatId: chatId,
-                    itemId: itemId
+                    itemId: itemId,
+                    source: source
                 )
             }
             return
@@ -9743,14 +9814,15 @@ try {
         let safeChatId = chatId.trimmingCharacters(in: .whitespacesAndNewlines)
         let safeItemId = itemId.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        guard shouldAcceptNativeNotification(dedupKey: safeItemId) else { return }
+        guard shouldAcceptNativeNotification(dedupKey: safeItemId, source: source) else { return }
 
         let bundleId = Bundle.main.bundleIdentifier ?? ""
         let isAppBundle = Bundle.main.bundleURL.pathExtension.lowercased() == "app"
         guard isAppBundle, !bundleId.isEmpty else {
             userNotificationsReady = false
             userNotificationsAuthorized = false
-            logNativeBrowser("nativeDesktop UNUserNotificationCenter unavailable (not a .app bundle with bundleIdentifier); dropping notification id=\(safeItemId)")
+            userNotificationsAuthStatus = "unavailable"
+            logNativeBrowser("nativeDesktop UNUserNotificationCenter unavailable (not a .app bundle with bundleIdentifier); dropping notification source=\(source) itemId=\(safeItemId) chatId=\(safeChatId)")
             return
         }
 
@@ -9762,44 +9834,53 @@ try {
         center.getNotificationSettings { [weak self] settings in
             DispatchQueue.main.async {
                 guard let self = self else { return }
+                let summary = self.updateCachedNotificationSettings(settings)
                 switch settings.authorizationStatus {
                 case .authorized, .provisional:
-                    self.userNotificationsAuthorized = true
+                    self.logNativeBrowser("nativeDesktop deliverNotification source=\(source) itemId=\(safeItemId) chatId=\(safeChatId) \(summary)")
                     self.postUNNotification(
                         center: center,
                         title: safeTitle,
                         subtitle: safeSubtitle,
                         body: safeBody,
                         chatId: safeChatId,
-                        itemId: safeItemId
+                        itemId: safeItemId,
+                        source: source
                     )
                 case .notDetermined:
+                    self.logNativeBrowser("nativeDesktop deliverNotification requesting auth source=\(source) itemId=\(safeItemId) chatId=\(safeChatId) \(summary)")
                     center.requestAuthorization(options: [.alert, .sound, .badge]) { [weak self] granted, err in
                         DispatchQueue.main.async {
                             guard let self = self else { return }
                             let ok = granted && (err == nil)
                             self.userNotificationsAuthorized = ok
                             if ok {
-                                self.postUNNotification(
-                                    center: center,
-                                    title: safeTitle,
-                                    subtitle: safeSubtitle,
-                                    body: safeBody,
-                                    chatId: safeChatId,
-                                    itemId: safeItemId
-                                )
+                                center.getNotificationSettings { [weak self] updated in
+                                    DispatchQueue.main.async {
+                                        guard let self = self else { return }
+                                        let updatedSummary = self.updateCachedNotificationSettings(updated)
+                                        self.logNativeBrowser("nativeDesktop auth granted source=\(source) itemId=\(safeItemId) chatId=\(safeChatId) \(updatedSummary)")
+                                        self.postUNNotification(
+                                            center: center,
+                                            title: safeTitle,
+                                            subtitle: safeSubtitle,
+                                            body: safeBody,
+                                            chatId: safeChatId,
+                                            itemId: safeItemId,
+                                            source: source
+                                        )
+                                    }
+                                }
                             } else {
                                 let reason = err?.localizedDescription ?? "permission not granted"
-                                self.logNativeBrowser("nativeDesktop notification skipped (\(reason)); enable notifications for \(self.appDisplayName) in System Settings > Notifications")
+                                self.logNativeBrowser("nativeDesktop notification skipped source=\(source) itemId=\(safeItemId) chatId=\(safeChatId) (\(reason)); enable notifications for \(self.appDisplayName) in System Settings > Notifications")
                             }
                         }
                     }
                 case .denied:
-                    self.userNotificationsAuthorized = false
-                    self.logNativeBrowser("nativeDesktop notification denied; enable notifications for \(self.appDisplayName) in System Settings > Notifications (id=\(safeItemId))")
+                    self.logNativeBrowser("nativeDesktop notification denied source=\(source) itemId=\(safeItemId) chatId=\(safeChatId) \(summary); enable notifications for \(self.appDisplayName) in System Settings > Notifications")
                 @unknown default:
-                    self.userNotificationsAuthorized = false
-                    self.logNativeBrowser("nativeDesktop notification skipped (unknown authorizationStatus=\(settings.authorizationStatus.rawValue))")
+                    self.logNativeBrowser("nativeDesktop notification skipped source=\(source) itemId=\(safeItemId) chatId=\(safeChatId) (\(summary))")
                 }
             }
         }
@@ -9810,7 +9891,13 @@ try {
         willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
-        completionHandler([.banner, .sound, .badge])
+        let reqId = notification.request.identifier
+        let info = notification.request.content.userInfo
+        let chatId = (info["chatId"] as? String) ?? ""
+        let itemId = (info["itemId"] as? String) ?? ""
+        let source = (info["source"] as? String) ?? "unknown"
+        logNativeBrowser("nativeDesktop UNNotification willPresent reqId=\(reqId) source=\(source) chatId=\(chatId) itemId=\(itemId) options=[banner,list,sound,badge] isAppActive=\(NSApp.isActive)")
+        completionHandler([.banner, .list, .sound, .badge])
     }
 
     func userNotificationCenter(
@@ -9818,10 +9905,13 @@ try {
         didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
+        let reqId = response.notification.request.identifier
         let info = response.notification.request.content.userInfo
         let chatId = (info["chatId"] as? String) ?? ""
         let itemId = (info["itemId"] as? String) ?? ""
+        let source = (info["source"] as? String) ?? "unknown"
         let actionId = response.actionIdentifier
+        logNativeBrowser("nativeDesktop UNNotification didReceive reqId=\(reqId) source=\(source) chatId=\(chatId) itemId=\(itemId) actionId=\(actionId)")
         DispatchQueue.main.async { [weak self] in
             guard let self = self else {
                 completionHandler()
@@ -9893,7 +9983,7 @@ try {
             let rawItemId = ((dict["itemId"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let rawId = ((dict["id"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let itemId = !rawItemId.isEmpty ? rawItemId : rawId
-            deliverNativeNotification(title: title, subtitle: subtitle, body: body, chatId: chatId, itemId: itemId)
+            deliverNativeNotification(title: title, subtitle: subtitle, body: body, chatId: chatId, itemId: itemId, source: "wk_bridge")
 
         case "openQuickEntry":
             let prefill = dict["text"] as? String
@@ -9975,15 +10065,36 @@ try {
             printWebView(webView)
 
         case "getDesktopState":
-            dispatchNativeDesktopEvent([
-                "type": "desktopState",
-                "mode": appMode,
-                "badgeCount": unreadBadgeCount,
-                "quickEntryEnabled": quickEntryEnabled,
-                "quickEntryShortcut": quickEntryHotkey.displayString,
-                "notificationsAuthorized": userNotificationsAuthorized,
-                "nativeVoiceSupported": true,
-            ])
+            let emitState: () -> Void = { [weak self] in
+                guard let self = self else { return }
+                self.dispatchNativeDesktopEvent([
+                    "type": "desktopState",
+                    "mode": self.appMode,
+                    "badgeCount": self.unreadBadgeCount,
+                    "quickEntryEnabled": self.quickEntryEnabled,
+                    "quickEntryShortcut": self.quickEntryHotkey.displayString,
+                    "notificationsAuthorized": self.userNotificationsAuthorized,
+                    "notificationAuthStatus": self.userNotificationsAuthStatus,
+                    "notificationAlertSetting": self.userNotificationsAlertSetting,
+                    "notificationAlertStyle": self.userNotificationsAlertStyle,
+                    "notificationSoundSetting": self.userNotificationsSoundSetting,
+                    "notificationCenterSetting": self.userNotificationsCenterSetting,
+                    "nativeVoiceSupported": true,
+                ])
+            }
+            let bundleId = Bundle.main.bundleIdentifier ?? ""
+            let isAppBundle = Bundle.main.bundleURL.pathExtension.lowercased() == "app"
+            if isAppBundle, !bundleId.isEmpty {
+                UNUserNotificationCenter.current().getNotificationSettings { [weak self] settings in
+                    DispatchQueue.main.async {
+                        self?.updateCachedNotificationSettings(settings)
+                        emitState()
+                    }
+                }
+            } else {
+                userNotificationsAuthStatus = "unavailable"
+                emitState()
+            }
 
         default:
             break
@@ -10046,16 +10157,16 @@ try {
         fflush(stderr)
         NSLog("[native-browser] %@", message)
         let currentStateDir = stateDir
-        guard FileManager.default.fileExists(atPath: currentStateDir) else { return }
-        let bootLogPath = (currentStateDir as NSString).appendingPathComponent("desktop-boot.log")
-        if !FileManager.default.fileExists(atPath: bootLogPath) {
-            FileManager.default.createFile(atPath: bootLogPath, contents: nil)
+        if !FileManager.default.fileExists(atPath: currentStateDir) {
+            try? FileManager.default.createDirectory(atPath: currentStateDir, withIntermediateDirectories: true)
         }
-        if let data = line.data(using: .utf8),
-           let fh = FileHandle(forWritingAtPath: bootLogPath) {
-            fh.seekToEndOfFile()
-            try? fh.write(contentsOf: data)
-            try? fh.close()
+        let bootLogPath = (currentStateDir as NSString).appendingPathComponent("desktop-boot.log")
+        if let data = line.data(using: .utf8) {
+            let logFd = open(bootLogPath, O_WRONLY | O_CREAT | O_APPEND, 0o644)
+            if logFd >= 0 {
+                let fh = FileHandle(fileDescriptor: logFd, closeOnDealloc: true)
+                try? fh.write(contentsOf: data)
+            }
         }
     }
 

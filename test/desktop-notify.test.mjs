@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 
 import { createAdminServer } from "../src/admin-server.mjs";
 import { CollabChatManager } from "../src/collab-chat-manager.mjs";
+import { PermissionGuard } from "../src/permission-guard.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, "..");
@@ -397,8 +398,194 @@ test("CollabChatManager passes chatId, subtitle, and itemId to mrGateway.notifyF
   assert.equal(notified[2].itemId, `mr-merged-501-${chat.id}`);
 });
 
+test("admin-server POST /api/desktop-notify/test enforces loopback and delivers via notifyDesktop", async (t) => {
+  const dir = makeTempDir("wb-desktop-notify-test-ep-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const server = createAdminServer({
+    rootDir: dir,
+    host: "127.0.0.1",
+    port: 0,
+    autoStartBridge: false,
+    autoStartMrPolling: false,
+    takeOverStandalone: false,
+    disableLocalPlugins: true,
+    disableAutomationAutoStart: true,
+    logger: { log() {}, warn() {}, error() {} },
+  });
+  await server.start();
+  t.after(async () => {
+    await server.stop();
+  });
+  const baseUrl = `http://127.0.0.1:${server.server.address().port}`;
+
+  // Rejects proxied / non-trusted-local request
+  const resForbidden = await fetch(`${baseUrl}/api/desktop-notify/test`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Forwarded-For": "203.0.113.10",
+    },
+    body: JSON.stringify({ title: "blocked" }),
+  });
+  assert.equal(resForbidden.status, 403);
+  const forbiddenJson = await resForbidden.json();
+  assert.equal(forbiddenJson.code, "DESKTOP_NOTIFY_TEST_FORBIDDEN");
+
+  // No clients connected -> ok: true, delivered: false, channel: "none"
+  const resNone = await fetch(`${baseUrl}/api/desktop-notify/test`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({}),
+  });
+  assert.equal(resNone.status, 200);
+  const noneJson = await resNone.json();
+  assert.equal(noneJson.ok, true);
+  assert.equal(noneJson.result.delivered, false);
+  assert.equal(noneJson.result.channel, "none");
+  assert.match(noneJson.result.id, /^test-notify-/);
+  assert.equal(noneJson.nativeBrowserClients, 0);
+  assert.equal(noneJson.sseClients, 0);
+
+  // With native SSE connected (and zero web SSE clients) -> delivers directly over native_sse
+  const nativeStream = connectSseStream(`${baseUrl}/api/native-browser/events`, {
+    "X-Workbench-Client": "macos-native",
+  });
+  await nativeStream.ready;
+  t.after(() => nativeStream.close());
+
+  const resNative = await fetch(`${baseUrl}/api/desktop-notify/test`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      title: "自定义测试标题",
+      subtitle: "自定义副标题",
+      body: "自定义内容",
+      chatId: "chat_test_99",
+      itemId: "test-custom-99",
+    }),
+  });
+  assert.equal(resNative.status, 200);
+  const nativeJson = await resNative.json();
+  assert.equal(nativeJson.ok, true);
+  assert.equal(nativeJson.result.delivered, true);
+  assert.equal(nativeJson.result.channel, "native_sse");
+  assert.equal(nativeJson.result.id, "test-custom-99");
+  assert.equal(nativeJson.nativeBrowserClients, 1);
+  assert.equal(nativeJson.sseClients, 0);
+
+  const ev = await nativeStream.waitForEvent("desktop_notify");
+  assert.equal(ev.data.title, "自定义测试标题");
+  assert.equal(ev.data.subtitle, "自定义副标题");
+  assert.equal(ev.data.body, "自定义内容");
+  assert.equal(ev.data.chatId, "chat_test_99");
+  assert.equal(ev.data.itemId, "test-custom-99");
+});
+
+test("admin-server directly pushes desktop_notify for createUserQuestion and permission_requested with zero web SSE clients", async (t) => {
+  const dir = makeTempDir("wb-desktop-notify-direct-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const permGuard = new PermissionGuard({ defaultTimeoutMs: 5000 });
+  const server = createAdminServer({
+    rootDir: dir,
+    host: "127.0.0.1",
+    port: 0,
+    autoStartBridge: false,
+    autoStartMrPolling: false,
+    takeOverStandalone: false,
+    disableLocalPlugins: true,
+    disableAutomationAutoStart: true,
+    permissionGuard: permGuard,
+    logger: { log() {}, warn() {}, error() {} },
+  });
+  await server.start();
+  t.after(async () => {
+    permGuard.cancelAll?.("test cleanup");
+    await server.stop();
+  });
+
+  const baseUrl = `http://127.0.0.1:${server.server.address().port}`;
+  const nativeStream = connectSseStream(`${baseUrl}/api/native-browser/events`, {
+    "X-Workbench-Client": "macos-native",
+  });
+  await nativeStream.ready;
+  t.after(() => nativeStream.close());
+
+  const createChatRes = await fetch(`${baseUrl}/api/chats`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ title: "直推测试群", defaultCwd: dir }),
+  });
+  assert.equal(createChatRes.status, 201);
+  const { chat } = await createChatRes.json();
+  assert.ok(chat?.id);
+
+  // 1. createUserQuestion via HTTP API -> emits desktop_notify with itemId = question:<chatId>:<qId>
+  const qRes = await fetch(`${baseUrl}/api/chats/${encodeURIComponent(chat.id)}/questions`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      title: "是否继续发布？",
+      questions: [{ question: "确认使用方案 A 还是 B？", options: ["方案 A", "方案 B"] }],
+      memberLabel: "主管理",
+    }),
+  });
+  assert.equal(qRes.status, 201);
+  const { question } = await qRes.json();
+  assert.ok(question?.id);
+
+  const expectedQItemId = `question:${chat.id}:${question.id}`;
+  const qDeadline = Date.now() + 3000;
+  let qEv = null;
+  while (Date.now() < qDeadline) {
+    qEv = nativeStream.events.find(
+      (e) => e.event === "desktop_notify" && e.data?.itemId === expectedQItemId,
+    );
+    if (qEv) break;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.ok(qEv, `expected desktop_notify for ${expectedQItemId}`);
+  assert.equal(qEv.data.chatId, chat.id);
+  assert.equal(qEv.data.title, "是否继续发布？");
+  assert.equal(qEv.data.subtitle, "直推测试群");
+
+  // 2. permission_requested -> emits exactly one desktop_notify with itemId = perm:<reqId>
+  const reqPromise = permGuard.requestApproval({
+    id: "perm_direct_42",
+    chatId: chat.id,
+    memberLabel: "研发",
+    toolName: "Bash",
+    command: "rm -rf /tmp/demo",
+    reason: "危险删除命令",
+    riskLevel: "high",
+  });
+  reqPromise.catch(() => {});
+
+  const pDeadline = Date.now() + 3000;
+  let pEvs = [];
+  while (Date.now() < pDeadline) {
+    pEvs = nativeStream.events.filter(
+      (e) => e.event === "desktop_notify" && e.data?.itemId === "perm:perm_direct_42",
+    );
+    if (pEvs.length > 0) break;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  await new Promise((r) => setTimeout(r, 80));
+  pEvs = nativeStream.events.filter(
+    (e) => e.event === "desktop_notify" && e.data?.itemId === "perm:perm_direct_42",
+  );
+  assert.equal(pEvs.length, 1, "permission_requested must emit exactly one desktop_notify");
+  assert.equal(pEvs[0].data.chatId, chat.id);
+  assert.equal(pEvs[0].data.subtitle, "直推测试群");
+  assert.match(pEvs[0].data.title, /高危操作待审批/);
+  permGuard.cancelChatApprovals?.(chat.id, "test done");
+});
+
 test("static & native/UI contract guards: no osascript display notification, dynamic UNUserNotificationCenter auth, deferred click flush, Web Notification fallback", () => {
   const adminSrc = fs.readFileSync(path.join(ROOT_DIR, "src/admin-server.mjs"), "utf8");
+  const collabSrc = fs.readFileSync(path.join(ROOT_DIR, "src/collab-chat-manager.mjs"), "utf8");
+  const buildSrc = fs.readFileSync(path.join(ROOT_DIR, "macos/build.sh"), "utf8");
   const swiftSrc = fs.readFileSync(path.join(ROOT_DIR, "macos/main.swift"), "utf8");
   const uiSrc = fs.readFileSync(path.join(ROOT_DIR, "src/ui/app.js"), "utf8");
 
@@ -407,15 +594,20 @@ test("static & native/UI contract guards: no osascript display notification, dyn
   assert.doesNotMatch(swiftSrc, /deliverNotificationViaOsascript/);
   assert.doesNotMatch(swiftSrc, /appleScriptStringLiteral/);
 
-  // Swift SSE handler handles desktop_notify and deduplicates via dedicated table
+  // Server emits user_question_created and build.sh declares banner alert style
+  assert.match(collabSrc, /this\._emit\("user_question_created"/);
+  assert.match(buildSrc, /<key>NSUserNotificationAlertStyle<\/key>\s*<string>banner<\/string>/);
+
+  // Swift SSE handler handles desktop_notify with source tag and deduplicates via dedicated table
   const sseStart = swiftSrc.indexOf("private func handleNativeSSEEvent(");
   const sseEnd = swiftSrc.indexOf("private func postDirectJSON(", sseStart);
   const sseBlock = swiftSrc.slice(sseStart, sseEnd);
   assert.match(sseBlock, /if event == "desktop_notify"/);
   assert.match(sseBlock, /deliverNativeNotification\(/);
+  assert.match(sseBlock, /source:\s*"native_sse"/);
   assert.match(swiftSrc, /shouldAcceptNativeNotification\(dedupKey:/);
 
-  // Swift checks real-time authorization status without osascript fallback
+  // Swift checks real-time authorization status, logs full settings/add/willPresent/didReceive, and uses [.banner, .list, .sound, .badge]
   const deliverStart = swiftSrc.indexOf("private func deliverNativeNotification(");
   const deliverEnd = swiftSrc.indexOf("func userNotificationCenter(", deliverStart);
   const deliverBlock = swiftSrc.slice(deliverStart, deliverEnd);
@@ -424,6 +616,19 @@ test("static & native/UI contract guards: no osascript display notification, dyn
   assert.match(deliverBlock, /case \.notDetermined:/);
   assert.match(deliverBlock, /case \.denied:/);
   assert.doesNotMatch(deliverBlock, /osascript/);
+  assert.match(swiftSrc, /authorizationStatus=\\\(auth\)/);
+  assert.match(swiftSrc, /alertSetting=\\\(alertSetting\)/);
+  assert.match(swiftSrc, /alertStyle=\\\(alertStyle\)/);
+  assert.match(swiftSrc, /soundSetting=\\\(soundSetting\)/);
+  assert.match(swiftSrc, /notificationCenterSetting=\\\(centerSetting\)/);
+  assert.match(swiftSrc, /center\.add OK/);
+  assert.match(swiftSrc, /center\.add FAILED/);
+  assert.match(swiftSrc, /UNNotification willPresent reqId=/);
+  assert.match(swiftSrc, /completionHandler\(\[\.banner, \.list, \.sound, \.badge\]\)/);
+  assert.match(swiftSrc, /UNNotification didReceive reqId=/);
+  assert.match(swiftSrc, /"notificationAlertStyle":\s*self\.userNotificationsAlertStyle/);
+  assert.match(swiftSrc, /"notificationAlertSetting":\s*self\.userNotificationsAlertSetting/);
+  assert.match(swiftSrc, /open\(bootLogPath,\s*O_WRONLY\s*\|\s*O_CREAT\s*\|\s*O_APPEND/);
 
   // Swift deminiaturizes window and buffers notification click until main webView finishes loading
   assert.match(swiftSrc, /if win\.isMiniaturized \{\s*win\.deminiaturize\(nil\)\s*\}/);
@@ -434,9 +639,10 @@ test("static & native/UI contract guards: no osascript display notification, dyn
   assert.match(didFinishBlock, /if let pending = pendingNotificationClickEvent/);
   assert.match(didFinishBlock, /dispatchNativeDesktopEvent\(pending\)/);
 
-  // UI listens to desktop_notify, bridges to nativeDesktop, falls back to Web Notification, and preserves fetched chats during initial load
+  // UI listens to desktop_notify, normalizes pending_approval itemId to perm:, bridges to nativeDesktop, falls back to Web Notification, and preserves fetched chats during initial load
   assert.match(uiSrc, /es\.addEventListener\("desktop_notify"/);
   assert.match(uiSrc, /postNativeDesktopMessage\(\{\s*type:\s*"notify"/);
+  assert.match(uiSrc, /const notifyItemId = approvalId \? `perm:\$\{approvalId\}` : item\.id;/);
   assert.match(uiSrc, /Notification\.permission === "granted"/);
   assert.match(uiSrc, /new Notification\(title/);
   assert.match(uiSrc, /navigateToReferencedChat\(chatId\)/);

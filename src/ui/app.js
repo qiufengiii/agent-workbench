@@ -4169,13 +4169,19 @@ function notifyNativeDesktopForInboxItems(items = []) {
       const first = state.notifiedInboxIds.values().next().value;
       if (first) state.notifiedInboxIds.delete(first);
     }
+    const approvalId =
+      item.type === "pending_approval"
+        ? String(item.meta?.approvalId || "").trim() ||
+          (String(item.id).startsWith("approval:") ? String(item.id).slice("approval:".length) : "")
+        : "";
+    const notifyItemId = approvalId ? `perm:${approvalId}` : item.id;
     postNativeDesktopMessage({
       type: "notify",
       title: item.title || "待我处理",
       subtitle: item.chatTitle || item.memberLabel || "",
       body: item.summary || item.subtitle || item.title || "有新的待处理事项",
       chatId: item.chatId || "",
-      itemId: item.id,
+      itemId: notifyItemId,
     });
   }
 }

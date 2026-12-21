@@ -7397,6 +7397,11 @@ export class CollabChatManager {
 
     chat.updatedAt = Date.now();
     this._emitChatUpdated(chat, { persist: opts.persist !== false });
+    this._emit("user_question_created", {
+      chatId: chat.id,
+      chatTitle: chat.title || "",
+      question: normalized,
+    });
     return {
       question: normalized,
       chat: this._formatChatForApi(chat),
