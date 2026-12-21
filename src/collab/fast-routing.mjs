@@ -3,7 +3,8 @@
  *
  * Goals:
  * - Route trivial Q&A / status lookups directly with zero orchestration overhead,
- *   skipping pre-turn git checkpoints and redundant moderator wrap-up turns.
+ *   skipping pre-turn git checkpoints. Moderator answers skip redundant wrap-up,
+ *   while dispatched worker turns always reflow back to moderator unless opted out.
  * - Direct single-owner tasks cleanly while keeping full checkpoint safety for writes.
  * - Escalate complex parallel refactors and deep PR/MR reviews to deep reasoning.
  * - Never override user-locked `member.model` or activate when `autoModelTiering` is off.
@@ -198,7 +199,7 @@ export function classifyTaskTier({
       tier: TASK_TIERS.TRIVIAL_QA,
       fastPathDirect: true,
       skipPreTurnCheckpoint: true,
-      skipModeratorWrapup: !autoExternalReply,
+      skipModeratorWrapup: role === "moderator" && !autoExternalReply,
       suggestedModelTier: MODEL_TIERS.FAST,
       suggestedEffort: "low",
       reason: text.length === 0 ? "空指令快速直通" : "轻量问答/状态查询，无代码修改或重执行动作",
@@ -217,7 +218,7 @@ export function classifyTaskTier({
     tier: TASK_TIERS.SINGLE_ACTION,
     fastPathDirect: isDirectToWorker,
     skipPreTurnCheckpoint: isReadonlyLookupAction,
-    skipModeratorWrapup: isDirectToWorker && !autoExternalReply,
+    skipModeratorWrapup: false,
     suggestedModelTier: MODEL_TIERS.BALANCED,
     suggestedEffort: "medium",
     reason: isReadonlyLookupAction

@@ -237,6 +237,8 @@ test("CollabChatManager auto-retries broken actions / missed dispatch / unfinish
   let devCalls = 0;
   let devUnfinishedCalls = 0;
   let devAlwaysBrokenCalls = 0;
+  let initialDevStarted = false;
+  let releaseInitialDev = null;
 
   const sessionFactory = (opts) => {
     let alive = true;
@@ -302,6 +304,13 @@ test("CollabChatManager auto-retries broken actions / missed dispatch / unfinish
             };
           }
 
+          if (prompt.includes("实现自检修复") && !initialDevStarted) {
+            initialDevStarted = true;
+            await new Promise((resolve) => {
+              releaseInitialDev = resolve;
+            });
+          }
+
           return { conversation_id: "conv_dev", response: "研发已完成任务。", workLog: [] };
         }
 
@@ -331,14 +340,13 @@ test("CollabChatManager auto-retries broken actions / missed dispatch / unfinish
 
   const chat = mgr.createChat({ title: "自检守卫测试" });
 
-  // 1. Moderator silent missed dispatch -> auto-retried once -> invites dev & passes!
+  // 1. Moderator silent missed dispatch -> auto-retried once -> invites dev & passes, then auto-reflows on dev completion!
   await mgr.sendOwnerMessage(chat.id, "触发主管理漏派测试");
-  await waitFor(() => {
-    const latest = mgr.getChat(chat.id);
-    return latest.members.some((m) => m.role === "dev") && latest.timeline.some((e) => e.text.includes("研发已完成任务"));
-  });
+  await waitFor(() => initialDevStarted);
   const afterMod = mgr.getChat(chat.id);
   const modMember = afterMod.members.find((m) => m.role === "moderator");
+  assert.equal(modCalls, 2, "1 initial missed-dispatch turn + 1 auto-retry turn");
+  assert.equal(modPrompts.some((p) => p.includes("系统完工自检续跑指令")), true);
   assert.equal(modMember.runtime.verification.status, "passed");
   assert.equal(modMember.runtime.verification.attempts, 1);
   assert.equal(modMember.runtime.verification.maxAttempts, 2);
@@ -350,6 +358,24 @@ test("CollabChatManager auto-retries broken actions / missed dispatch / unfinish
   // System prompts contain 完工自检纪律
   assert.match(modPrompts[0], /完工自检纪律/);
   assert.match(devPrompts[0], /完工自检纪律/);
+
+  // Release dev so Scenario A auto-reflow wakes moderator once with dev completion summary
+  releaseInitialDev?.();
+  await waitFor(() => {
+    const latest = mgr.getChat(chat.id);
+    const mod = latest.members.find((m) => m.role === "moderator");
+    return (
+      modCalls === 3 &&
+      !mod?.runtime?.busy &&
+      latest.timeline.some((e) => e.text.includes("研发已完成任务"))
+    );
+  });
+  assert.equal(modCalls, 3, "dev completion must auto-reflow to moderator exactly once");
+  assert.match(modPrompts[2], /协作派发汇总/);
+  assert.match(modPrompts[2], /研发已完成任务/);
+  const modAfterReflow = mgr.getChat(chat.id).members.find((m) => m.role === "moderator");
+  assert.equal(modAfterReflow.runtime.verification.status, "passed");
+  assert.equal(modAfterReflow.runtime.verification.attempts, 0);
 
   // 2. Dev unfinished update_steps -> auto-retried once -> passes cleanly!
   await mgr.sendOwnerMessage(chat.id, "@研发 触发步骤未闭环测试");

@@ -82,6 +82,9 @@ test("Multi-role collaboration chat: per-chat moderator, multi-instance naming, 
         }
         return `交接给研发。\n\`\`\`group-actions\n[{"type":"handoff","target":"研发","message":"继续 ping #${handoffHops}"}]\n\`\`\``;
       }
+      if (ownCmd.includes("协作派发汇总") || ownCmd.includes("并行分工批次汇总")) {
+        return "主管理已收到派发汇总结果。";
+      }
       return '明白，我拉研发入群一起处理。\n```group-actions\n[{"type":"invite_role","role":"dev","initialMessage":"实现登录态续期"}]\n```';
     }
     if (role === "dev") {
@@ -153,6 +156,7 @@ test("Multi-role collaboration chat: per-chat moderator, multi-instance naming, 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
 
 test("Full code review gateway <-> 研发 closed loop: auto-attach, offline reassign, feedback fix, and allPass dev merge", async () => {
   const dir = makeTempDir();
@@ -428,6 +432,7 @@ test("Smooth legacy migration imports active subtasks & active MRs into state/ch
   }
 });
 
+
 test("Admin API end-to-end: Auto-Reply <-> Collaboration Chat bidirectional escalation & POST /api/chats/attach-mr", async () => {
   const dir = makeTempDir("wb-e2e-test-");
   const configPath = path.join(dir, "config.json");
@@ -690,6 +695,7 @@ test("Interrupt vs queue delivery, priority unshift on interrupt, clearMemberQue
   }
 });
 
+
 test("CollabChatManager uses --print-timeout 0s with idle watchdog and preserves workLog + diagnostics on empty response", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "collab-empty-diag-"));
   const spawnedArgs = [];
@@ -758,6 +764,7 @@ test("CollabChatManager uses --print-timeout 0s with idle watchdog and preserves
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
 
 test("Bot fast-model triage filters noise and automatically creates or reuses collaboration chats end-to-end", async () => {
   const dir = makeTempDir("wb-bot-triage-e2e-");
@@ -1639,6 +1646,7 @@ test("createChat applies moderator model/effort/mode, initialAttachments, attach
   }
 });
 
+
 test("POST /api/chats forwards moderatorModel, moderatorEffort, moderatorMode, and initialAttachments cleanly", async () => {
   const dir = makeTempDir("wb-home-create-api-");
   const configPath = path.join(dir, "config.json");
@@ -1860,6 +1868,7 @@ test("CollabChatManager per-chat storage: migrates monolithic chats.json (preser
   }
 });
 
+
 test("Cross-chat reference attachment (chat_ref) injects archived chat context into createChat and sendOwnerMessage prompts", async () => {
   const dir = makeTempDir("wb-chat-ref-inject-");
   const seenTurns = [];
@@ -1925,6 +1934,7 @@ test("Cross-chat reference attachment (chat_ref) injects archived chat context i
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
 
 test("lookup_chat action supports search + read modes across archived chats and enforces 3-step loop guardrail", async () => {
   const dir = makeTempDir("wb-lookup-chat-");
@@ -2011,6 +2021,7 @@ test("lookup_chat action supports search + read modes across archived chats and 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
 
 test("deleteChat during an in-flight busy turn never resurrects chat file or splices wrong chat on concurrent create", async () => {
   const dir = makeTempDir("wb-delete-race-");
@@ -2117,6 +2128,7 @@ test("deleteChat during an in-flight busy turn never resurrects chat file or spl
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
 
 test("allocate_roles dynamically spawns parallel dev/qa instances with sanitized labels, runs concurrently, and triggers a single aggregated fan-in to moderator", async () => {
   const dir = makeTempDir("wb-alloc-parallel-");
@@ -2289,6 +2301,7 @@ test("allocate_roles dynamically spawns parallel dev/qa instances with sanitized
   }
 });
 
+
 test("allocate_roles reuses idle members first, spawns only when peers are busy, and update_role updates scope", async () => {
   const dir = makeTempDir("wb-alloc-reuse-");
   let round = 0;
@@ -2403,6 +2416,7 @@ test("allocate_roles reuses idle members first, spawns only when peers are busy,
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
 
 test("Scaling caps queue onto least-loaded member with dual-task barrier tracking, scaling.enabled=false blocks spawning, and owner bypassCap succeeds", async () => {
   const dir = makeTempDir("wb-alloc-caps-");
@@ -2543,6 +2557,7 @@ test("Scaling caps queue onto least-loaded member with dual-task barrier trackin
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
 
 test("dismiss_role enforces safety checks and force-dismiss or clearMemberQueue unblocks active batch barriers cleanly", async () => {
   const dir = makeTempDir("wb-dismiss-barrier-");
@@ -2704,6 +2719,7 @@ test("dismiss_role enforces safety checks and force-dismiss or clearMemberQueue 
   }
 });
 
+
 test("Same-chat collaborative devs share workspace while cross-chat repo conflict creates one shared chat worktree, and isolateWorktree=true isolates per member", async () => {
   const { execFileSync } = await import("node:child_process");
   const dir = makeTempDir("wb-wt-collab-");
@@ -2797,6 +2813,7 @@ test("Same-chat collaborative devs share workspace while cross-chat repo conflic
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
 
 test("Prompts, snapshot capacity/batch context, specialty routing, legacy chat normalization, fan-out hop budget & owner message preserves running batch", async () => {
   const dir = makeTempDir("wb-prompt-compat-");
@@ -2913,6 +2930,7 @@ test("Prompts, snapshot capacity/batch context, specialty routing, legacy chat n
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
 
 test("Admin REST API supports scaling config, member specialty/ownedPaths PATCH, and POST /api/chats/:id/members/cleanup-idle", async () => {
   const dir = makeTempDir("wb-admin-scaling-");
@@ -3653,6 +3671,7 @@ test("CollabChatManager cross-module contracts: persistChatById, listChats({ inc
   }
 });
 
+
 test("CollabChatManager supports pinned/unpinned persistence, deterministic sorting, and archive auto-unpin", async () => {
   const dir = makeTempDir("wb-collab-pin-");
   const mgr1 = new CollabChatManager({
@@ -4024,6 +4043,7 @@ test("Continuous 10+ allocate_roles waves, batch fan-in callbacks & handoffs are
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
 
 test("dispatcher_precheck attaches to existing chat via moderator MR mention or specific branch, picks repo-matched dev, skips round increment & avoids bootstrap double-wake, and reuses existing binding", async () => {
   const dir = makeTempDir("wb-precheck-test-");
@@ -4794,4 +4814,1078 @@ test("CollabChatManager exposes lastOwnerMessageAt in summary/full API, enforces
   mgr.applyConfig({}, {}, {}, null, { autoDistillOnBatchDone: true });
   assert.equal(mgr._scheduleMemoryDistill(rawChat, "batch_done", { delayMs: 1000 }), true);
   assert.equal(distillCalls.at(-1).reason, "batch_done");
+});
+
+test("Scenario A: moderator multi-way handoff, invite_role(initialMessage/task/message), interrupt old batch settlement, and explicit dev->mod dedup", async () => {
+  const dir = makeTempDir("wb-reflow-a-");
+  const modPrompts = [];
+  const workerGates = new Map();
+  let modCalls = 0;
+
+  const sessionFactory = createFakeSessionFactory(async ({ role, memberId, prompt }) => {
+    const ownCmd = prompt.split("=== 来自").pop() || prompt;
+    if (role === "moderator") {
+      modCalls += 1;
+      modPrompts.push(ownCmd);
+      if (ownCmd.includes("[MULTI_HANDOFF]")) {
+        return (
+          "同时交接两路。\n```group-actions\n" +
+          JSON.stringify([
+            { type: "handoff", target: "研发·A", message: "GATE_A" },
+            { type: "handoff", target: "研发·B", message: "GATE_B" },
+          ]) +
+          "\n```"
+        );
+      }
+      if (ownCmd.includes("[INVITE_MIXED]")) {
+        return (
+          "拉入测试并交接研发。\n```group-actions\n" +
+          JSON.stringify([
+            { type: "invite_role", role: "qa", label: "测试·联调", task: "TASK_ALIAS_QA" },
+            { type: "handoff", target: "研发·A", message: "MIXED_DEV_A" },
+          ]) +
+          "\n```"
+        );
+      }
+      if (ownCmd.includes("[INVITE_MSG_ALIAS]")) {
+        return (
+          "用 message 别名拉入研发。\n```group-actions\n" +
+          JSON.stringify([{ type: "invite_role", role: "dev", label: "研发·别名", message: "MSG_ALIAS_DONE" }]) +
+          "\n```"
+        );
+      }
+      if (ownCmd.includes("[INTERRUPT_DEV_A]")) {
+        return (
+          "立即打断研发A切新任务。\n```group-actions\n" +
+          JSON.stringify([{ type: "handoff", target: "研发·A", message: "PIVOT_DEV_A", interrupt: true }]) +
+          "\n```"
+        );
+      }
+      if (ownCmd.includes("[HOLD_DEV_A]")) {
+        return (
+          "先派长任务。\n```group-actions\n" +
+          JSON.stringify([{ type: "handoff", target: "研发·A", message: "HOLD_OLD_A" }]) +
+          "\n```"
+        );
+      }
+      if (ownCmd.includes("[DEV_EXPLICIT_RETURN]")) {
+        return (
+          "交接给研发A并等它回报。\n```group-actions\n" +
+          JSON.stringify([{ type: "handoff", target: "研发·A", message: "EXPLICIT_BACK" }]) +
+          "\n```"
+        );
+      }
+      return "主管理已汇总收到。";
+    }
+
+    if (ownCmd.includes("GATE_A") || ownCmd.includes("GATE_B") || ownCmd.includes("HOLD_OLD_A")) {
+      const key = ownCmd.includes("GATE_A") ? "GATE_A" : ownCmd.includes("GATE_B") ? "GATE_B" : "HOLD_OLD_A";
+      return await new Promise((resolve, reject) => {
+        workerGates.set(key, { resolve, reject });
+      });
+    }
+    if (ownCmd.includes("EXPLICIT_BACK")) {
+      return '完成，直接回传主管理。\n```group-actions\n[{"type":"handoff","target":"主管理","message":"显式回报完成"}]\n```';
+    }
+    if (ownCmd.includes("TASK_ALIAS_QA")) return "测试别名任务完成";
+    if (ownCmd.includes("MIXED_DEV_A")) return "混合交接研发完成";
+    if (ownCmd.includes("MSG_ALIAS_DONE")) return "message别名研发完成";
+    if (ownCmd.includes("PIVOT_DEV_A")) return "打断后的新任务完成";
+    return `完成:${memberId}`;
+  });
+
+  // Override factory to support abortTurn cleanly for interrupt: true
+  const abortableFactory = (opts) => {
+    let currentReject = null;
+    const base = sessionFactory(opts);
+    const origSendTurn = base.sendTurn.bind(base);
+    base.sendTurn = (prompt, timeout, turnOpts) =>
+      new Promise((resolve, reject) => {
+        currentReject = reject;
+        Promise.resolve(origSendTurn(prompt, timeout, turnOpts)).then(
+          (val) => {
+            currentReject = null;
+            resolve(val);
+          },
+          (err) => {
+            currentReject = null;
+            reject(err);
+          },
+        );
+      });
+    base.abortTurn = async (reason) => {
+      const rej = currentReject;
+      currentReject = null;
+      const g = workerGates.get("HOLD_OLD_A");
+      if (g) {
+        workerGates.delete("HOLD_OLD_A");
+      }
+      if (rej) {
+        const err = new Error(reason || "aborted");
+        err.aborted = true;
+        err.code = "TURN_ABORTED";
+        rej(err);
+      }
+    };
+    return base;
+  };
+
+  const mgr = new CollabChatManager({
+    rootDir: dir,
+    sessionFactory: abortableFactory,
+    config: { zombieSweepIntervalMs: 0 },
+    logger: { log() {}, warn() {}, error() {} },
+  });
+
+  try {
+    // 1. Multi-way handoff waits for BOTH workers and wakes moderator ONCE
+    const chat = mgr.createChat({
+      title: "多路handoff回流",
+      defaultCwd: dir,
+      initialRoles: [
+        { role: "dev", label: "研发·A" },
+        { role: "dev", label: "研发·B" },
+      ],
+    });
+    await mgr.sendOwnerMessage(chat.id, "[MULTI_HANDOFF]");
+    await waitFor(() => workerGates.has("GATE_A") && workerGates.has("GATE_B"));
+    assert.equal(modCalls, 1);
+
+    workerGates.get("GATE_A").resolve({ response: "研发A已完成", workLog: [] });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(modCalls, 1, "moderator must NOT wake when only 1 of 2 handoffs finishes");
+
+    workerGates.get("GATE_B").resolve({ response: "研发B已完成", workLog: [] });
+    await waitFor(() => modCalls === 2);
+    assert.match(modPrompts[1], /协作派发汇总/);
+    assert.match(modPrompts[1], /研发A已完成/);
+    assert.match(modPrompts[1], /研发B已完成/);
+
+    // 2. Mixed invite_role(task alias) + handoff in same turn -> wakes moderator ONCE
+    const modBeforeMixed = modCalls;
+    await mgr.sendOwnerMessage(chat.id, "[INVITE_MIXED]");
+    await waitFor(() => modCalls === modBeforeMixed + 2);
+    const mixedSummary = modPrompts.at(-1);
+    assert.match(mixedSummary, /测试别名任务完成/);
+    assert.match(mixedSummary, /混合交接研发完成/);
+
+    // 3. Single invite_role(message alias) auto-reflows to moderator
+    const modBeforeMsgAlias = modCalls;
+    await mgr.sendOwnerMessage(chat.id, "[INVITE_MSG_ALIAS]");
+    await waitFor(() => modCalls === modBeforeMsgAlias + 2);
+    assert.match(modPrompts.at(-1), /message别名研发完成/);
+
+    // 4. interrupt: true settles old batch as aborted without spurious wake-up, then wakes once for new task
+    const modBeforeHold = modCalls;
+    await mgr.sendOwnerMessage(chat.id, "[HOLD_DEV_A]");
+    await waitFor(() => workerGates.has("HOLD_OLD_A"));
+    const oldBatchId = mgr.getRawChat(chat.id).activeDispatch.id;
+
+    await mgr.sendOwnerMessage(chat.id, "[INTERRUPT_DEV_A]");
+    await waitFor(() => modCalls === modBeforeHold + 3);
+    const allModSummaries = modPrompts.slice(modBeforeHold).join("\n");
+    assert.equal(allModSummaries.includes("HOLD_OLD_A"), false, "aborted old task must not wake moderator");
+    assert.match(modPrompts.at(-1), /打断后的新任务完成/);
+    assert.equal(mgr._activeBatches.has(oldBatchId), false);
+
+    // 5. Worker explicit handoff to moderator suppresses duplicate autoDispatchBatch wake-up
+    const modBeforeExplicit = modCalls;
+    await mgr.sendOwnerMessage(chat.id, "[DEV_EXPLICIT_RETURN]");
+    await waitFor(() => modCalls === modBeforeExplicit + 2);
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(modCalls, modBeforeExplicit + 2, "explicit dev->mod handoff must NOT wake moderator twice");
+    assert.match(modPrompts.at(-1), /显式回报完成/);
+  } finally {
+    await mgr.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test("Scenario B: QA->dev->QA relay reflows once at chain end, owner-direct/ask_user_question/browser_watch stay silent, and mr_merged reflows", async () => {
+  const dir = makeTempDir("wb-reflow-b-");
+  const modPrompts = [];
+  let modCalls = 0;
+  let qaStep = 0;
+
+  const mockBrowserWatcher = {
+    watches: [],
+    listWatches() {
+      return [...this.watches];
+    },
+    createWatch(opts) {
+      const w = { id: `bw_${this.watches.length + 1}`, target: opts.target || "background", tabId: opts.tabId || "", reason: opts.reason || "" };
+      this.watches.push(w);
+      return { watch: w, replacedWatchId: "" };
+    },
+    cancelWatchesForChat() {
+      return [];
+    },
+    notifyMemberTurnFinished() {},
+  };
+
+  const sessionFactory = createFakeSessionFactory(async ({ role, prompt }) => {
+    const ownCmd = prompt.split("=== 来自").pop() || prompt;
+    if (role === "moderator") {
+      modCalls += 1;
+      modPrompts.push(ownCmd);
+      if (ownCmd.includes("[START_RELAY]")) {
+        return '派给测试开启接力。\n```group-actions\n[{"type":"handoff","target":"测试","message":"RELAY_QA_1"}]\n```';
+      }
+      if (ownCmd.includes("[START_ASK]")) {
+        return '派研发确认。\n```group-actions\n[{"type":"handoff","target":"研发","message":"ASK_USER_NOW"}]\n```';
+      }
+      if (ownCmd.includes("[START_WATCH]")) {
+        return '派研发等待扫码。\n```group-actions\n[{"type":"handoff","target":"研发","message":"WATCH_NOW"}]\n```';
+      }
+      return "主管理收到回流并汇报主人。";
+    }
+    if (role === "qa") {
+      if (ownCmd.includes("RELAY_QA_1")) {
+        qaStep = 1;
+        return '发现边界缺陷，转交研发修复。\n```group-actions\n[{"type":"handoff","target":"研发","message":"RELAY_DEV_FIX"}]\n```';
+      }
+      if (ownCmd.includes("RELAY_QA_2")) {
+        qaStep = 2;
+        return "二轮回归验证全部通过，无新增缺陷。";
+      }
+    }
+    if (role === "dev") {
+      if (ownCmd.includes("RELAY_DEV_FIX")) {
+        return '已修复边界缺陷并补测，回交测试复验。\n```group-actions\n[{"type":"handoff","target":"测试","message":"RELAY_QA_2"}]\n```';
+      }
+      if (ownCmd.includes("DIRECT_OWNER_PING")) {
+        return "直接回复主人抽屉消息。";
+      }
+      if (ownCmd.includes("ASK_USER_NOW")) {
+        return '需要用户选方案。\n```group-actions\n[{"type":"ask_user_question","questions":[{"header":"方案","question":"选哪个？","options":[{"label":"A"},{"label":"B"}]}]}]\n```';
+      }
+      if (ownCmd.includes("WATCH_NOW")) {
+        return '请扫码登录，已开启监测。\n```group-actions\n[{"type":"browser_watch","reason":"等待扫码登录","until":{"urlChanged":true},"resumePrompt":"继续验收"}]\n```';
+      }
+      if (ownCmd.includes("请执行合并")) {
+        return '已完成合并。\n```group-actions\n[{"type":"mr_merged","target":"MR评审","summary":"!777 已合入 main"}]\n```';
+      }
+    }
+    return "已完成";
+  });
+
+  const mgr = new CollabChatManager({
+    rootDir: dir,
+    sessionFactory,
+    browserWatcher: mockBrowserWatcher,
+    config: { zombieSweepIntervalMs: 0 },
+    logger: { log() {}, warn() {}, error() {} },
+  });
+
+  try {
+    const chat = mgr.createChat({
+      title: "接力与防误唤醒",
+      defaultCwd: dir,
+      initialRoles: ["dev", "qa"],
+    });
+
+    // 1. QA -> dev -> QA relay chain: NO premature wake-up, single reflow at chain end with all summaries
+    await mgr.sendOwnerMessage(chat.id, "[START_RELAY]");
+    await waitFor(() => qaStep === 2 && modCalls === 2);
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(modCalls, 2, "relay chain must wake moderator exactly once at the end");
+    assert.match(modPrompts[1], /子角色完工自动回流/);
+    assert.match(modPrompts[1], /发现边界缺陷，转交研发修复/);
+    assert.match(modPrompts[1], /已修复边界缺陷并补测/);
+    assert.match(modPrompts[1], /二轮回归验证全部通过/);
+
+    // 2. Owner direct @研发 in drawer must NEVER wake moderator
+    const modBeforeDirect = modCalls;
+    await mgr.sendOwnerMessage(chat.id, "@研发 DIRECT_OWNER_PING");
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(modCalls, modBeforeDirect, "owner direct @worker must not wake moderator");
+
+    // 3. Worker emitting ask_user_question must NOT wake moderator
+    const modBeforeAsk = modCalls;
+    await mgr.sendOwnerMessage(chat.id, "[START_ASK]");
+    await waitFor(() => (mgr.getChat(chat.id).pendingQuestions || []).length > 0);
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(modCalls, modBeforeAsk + 1, "ask_user_question must not prematurely wake moderator");
+
+    // 4. Worker emitting browser_watch must NOT wake moderator
+    const modBeforeWatch = modCalls;
+    await mgr.sendOwnerMessage(chat.id, "[START_WATCH]");
+    await waitFor(() => mockBrowserWatcher.watches.length === 1);
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(modCalls, modBeforeWatch + 1, "browser_watch must not prematurely wake moderator");
+
+    // 5. mr_merged completed via _forwardMrApproved (mrContext) DOES reflow to moderator
+    const rawChat = mgr.getRawChat(chat.id);
+    rawChat.members.push({
+      id: "mem_mr_777",
+      role: "mr_review",
+      engine: "mr_gateway",
+      label: "MR评审",
+      roleTag: "MR 评审",
+      status: "watching",
+      mr: { repoId: "r1", mrId: "777", repoName: "demo", title: "fix", sourceBranch: "fix/a", targetBranch: "main", autoMerge: true },
+    });
+    const modBeforeMerge = modCalls;
+    await mgr._forwardMrApproved(rawChat, rawChat.members.find((m) => m.id === "mem_mr_777"), {
+      reason: "allPass",
+      checkpoints: { allPass: true, approvedUsers: ["Reviewer"] },
+    });
+    await waitFor(() => modCalls === modBeforeMerge + 1);
+    assert.match(modPrompts.at(-1), /已完成合并/);
+  } finally {
+    await mgr.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test("allocate_roles supports prompt/instructions/instruction/description aliases, rejects all-empty tasks (ok:false + guard retry), and reports partial missing tasks", async () => {
+  const dir = makeTempDir("wb-alloc-aliases-");
+  const seenDevPrompts = [];
+  let emptyAttempt = 0;
+
+  const sessionFactory = createFakeSessionFactory(async ({ role, prompt }) => {
+    const ownCmd = prompt.split("=== 来自").pop() || prompt;
+    if (role === "moderator") {
+      if (ownCmd.includes("[ALL_EMPTY]")) {
+        emptyAttempt += 1;
+        if (emptyAttempt === 1) {
+          return '派发空任务。\n```group-actions\n[{"type":"allocate_roles","planTitle":"空任务校验","workers":[{"role":"dev","label":"研发·空"}]}]\n```';
+        }
+        return '补齐 task 后重派。\n```group-actions\n[{"type":"allocate_roles","planTitle":"空任务纠偏","workers":[{"role":"dev","label":"研发·补","task":"RECOVERED_TASK"}]}]\n```';
+      }
+      if (ownCmd.includes("[ALIASES]")) {
+        return (
+          "测试任务字段别名。\n```group-actions\n" +
+          JSON.stringify([
+            {
+              type: "allocate_roles",
+              planTitle: "别名并行",
+              notifyOnAllDone: false,
+              workers: [
+                { role: "dev", label: "研发·P", prompt: "ALIAS_PROMPT" },
+                { role: "dev", label: "研发·Is", instructions: "ALIAS_INSTRUCTIONS" },
+                { role: "dev", label: "研发·I", instruction: "ALIAS_INSTRUCTION" },
+                { role: "dev", label: "研发·D", description: "ALIAS_DESCRIPTION" },
+                { role: "dev", label: "研发·缺" },
+              ],
+            },
+          ]) +
+          "\n```"
+        );
+      }
+      return "主管理收到。";
+    }
+    seenDevPrompts.push(ownCmd);
+    return "执行完毕";
+  });
+
+  const mgr = new CollabChatManager({
+    rootDir: dir,
+    sessionFactory,
+    config: { zombieSweepIntervalMs: 0, verifyMaxAttempts: 2 },
+    logger: { log() {}, warn() {}, error() {} },
+  });
+
+  try {
+    // 1. All-empty workers -> first attempt returns ok:false, spawns 0 orphan devs, triggers guard retry
+    const chat1 = mgr.createChat({ title: "空任务假成功拦截", defaultCwd: dir });
+    await mgr.sendOwnerMessage(chat1.id, "[ALL_EMPTY]");
+    await waitFor(() => seenDevPrompts.some((p) => p.includes("RECOVERED_TASK")));
+    assert.equal(emptyAttempt, 2, "turn-completion-guard must retry when allocate_roles fails with missing task");
+    const c1 = mgr.getChat(chat1.id);
+    assert.equal(c1.members.some((m) => m.label === "研发·空"), false, "must NOT spawn orphan member for missing task");
+    const firstModAct = c1.timeline.find((e) => e.sender?.role === "moderator").actions[0];
+    assert.equal(firstModAct.ok, false);
+    assert.match(firstModAct.summary, /workers\[\]\.task/);
+
+    // 2. Partial aliases + 1 missing task -> 4 dispatched with proper text, 1 skipped and noted in summary
+    const chat2 = mgr.createChat({ title: "别名兼容与部分缺失", defaultCwd: dir });
+    await mgr.sendOwnerMessage(chat2.id, "[ALIASES]");
+    await waitFor(() => mgr.getChat(chat2.id).activeDispatch?.status === "completed");
+    const c2 = mgr.getChat(chat2.id);
+    assert.equal(c2.members.some((m) => m.label === "研发·缺"), false, "missing-task worker must not be spawned");
+    const allocAct = c2.timeline.find((e) => e.sender?.role === "moderator").actions[0];
+    assert.equal(allocAct.ok, true);
+    assert.equal(allocAct.allocations.length, 4);
+    assert.match(allocAct.summary, /未启动「研发·缺」/);
+    for (const marker of ["ALIAS_PROMPT", "ALIAS_INSTRUCTIONS", "ALIAS_INSTRUCTION", "ALIAS_DESCRIPTION"]) {
+      assert.ok(seenDevPrompts.some((p) => p.includes(marker)), `expected worker prompt to contain ${marker}`);
+    }
+  } finally {
+    await mgr.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test("QA regression (1-3): busy moderator pendingAutoReflow preserves QA verdict, _normalizeLoadedChat preserves batch flags & distinct checkpoint.activeBatch, and bare invite_role still reflows", async () => {
+  const dir = makeTempDir("wb-qa-reg-123-");
+  const modPrompts = [];
+  let modCalls = 0;
+  let releaseBusyMod = null;
+  let busyModStarted = false;
+  let releaseQaWait = null;
+  let qaStarted = false;
+
+  const sessionFactory = createFakeSessionFactory(async ({ role, prompt }) => {
+    const ownCmd = prompt.split("=== 来自").pop() || prompt;
+    if (role === "moderator") {
+      modCalls += 1;
+      modPrompts.push(ownCmd);
+      if (ownCmd.includes("[START_RELAY_THEN_BUSY_MOD]")) {
+        return '交接给测试。\n```group-actions\n[{"type":"handoff","target":"测试","message":"QA_RELAY_START"}]\n```';
+      }
+      if (ownCmd.includes("[OWNER_HOLD_MOD]")) {
+        busyModStarted = true;
+        await new Promise((r) => {
+          releaseBusyMod = r;
+        });
+        return "主管理已回复无关问题。";
+      }
+      if (ownCmd.includes("[START_BARE_INVITE_DEV]")) {
+        return '派给研发。\n```group-actions\n[{"type":"handoff","target":"研发","message":"DO_BARE_INVITE"}]\n```';
+      }
+      return "主管理已收到回流。";
+    }
+    if (role === "qa" && ownCmd.includes("QA_RELAY_START")) {
+      return '转给研发。\n```group-actions\n[{"type":"handoff","target":"研发","message":"DEV_FIX_BEFORE_QA2"}]\n```';
+    }
+    if (role === "dev" && ownCmd.includes("DEV_FIX_BEFORE_QA2")) {
+      return '修完了，回交测试。\n```group-actions\n[{"type":"handoff","target":"测试","message":"QA_VERIFY_FINAL"}]\n```';
+    }
+    if (role === "qa" && ownCmd.includes("QA_VERIFY_FINAL")) {
+      qaStarted = true;
+      await new Promise((r) => {
+        releaseQaWait = r;
+      });
+      return "QA_FINAL_VERDICT_ALL_GREEN";
+    }
+    if (role === "dev" && ownCmd.includes("DO_BARE_INVITE")) {
+      return '仅预拉角色但不派活。\n```group-actions\n[{"type":"invite_role","role":"custom","label":"顾问·旁听"}]\n```';
+    }
+    return "ok";
+  });
+
+  const mgr = new CollabChatManager({
+    rootDir: dir,
+    sessionFactory,
+    config: { zombieSweepIntervalMs: 0 },
+    logger: { log() {}, warn() {}, error() {} },
+  });
+
+  try {
+    // Bug 1: QA finishes Scenario B while moderator is busy with an unrelated owner message
+    const chat1 = mgr.createChat({ title: "忙时回流不丢", defaultCwd: dir, initialRoles: ["dev", "qa"] });
+    await mgr.sendOwnerMessage(chat1.id, "[START_RELAY_THEN_BUSY_MOD]");
+    await waitFor(() => qaStarted);
+
+    const holdPromise = mgr.sendOwnerMessage(chat1.id, "[OWNER_HOLD_MOD]");
+    await waitFor(() => busyModStarted);
+    const modBeforeQaDone = modCalls;
+
+    // Release QA while moderator is STILL busy
+    releaseQaWait();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(modCalls, modBeforeQaDone, "reflow waits until moderator finishes current busy turn");
+
+    // Release moderator -> pendingAutoReflow flushes ONCE with the exact QA verdict snapshot
+    releaseBusyMod();
+    await holdPromise;
+    await waitFor(() => modCalls === modBeforeQaDone + 1);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(modCalls, modBeforeQaDone + 1, "pendingAutoReflow must fire exactly once");
+    assert.match(modPrompts.at(-1), /QA_FINAL_VERDICT_ALL_GREEN/);
+
+    // Bug 2 & 2b: _normalizeLoadedChat preserves deferredReflow/handedOffToWorker/tier and does not clobber distinct checkpoint.activeBatch
+    const persistedBatch = {
+      id: "batch_restore_a",
+      title: "派发给双路",
+      status: "running",
+      createdBy: "mod_1",
+      createdAt: Date.now() - 2000,
+      notifyOnAllDone: true,
+      autoDispatchBatch: true,
+      tasks: [
+        {
+          taskId: "t1",
+          memberId: "m_dev1",
+          memberLabel: "研发·1",
+          role: "dev",
+          status: "done",
+          tier: "single_action",
+          deferredReflow: true,
+          handedOffToWorker: true,
+        },
+        {
+          taskId: "t2",
+          memberId: "m_dev2",
+          memberLabel: "研发·2",
+          role: "dev",
+          status: "running",
+          tier: "complex_parallel",
+        },
+      ],
+    };
+    const distinctPrimary = {
+      id: "batch_restore_b",
+      title: "新主批次",
+      status: "running",
+      createdBy: "mod_1",
+      createdAt: Date.now() - 1000,
+      notifyOnAllDone: true,
+      tasks: [{ taskId: "t3", memberId: "m_dev3", memberLabel: "研发·3", role: "dev", status: "running" }],
+    };
+    const normalized = mgr._normalizeLoadedChat({
+      id: "chat_norm_restore",
+      title: "重启保留标志",
+      status: "active",
+      members: [
+        { id: "m_mod", role: "moderator", label: "主管理", engine: "agy", status: "idle" },
+        { id: "m_dev1", role: "dev", label: "研发·1", engine: "agy", status: "idle" },
+        { id: "m_dev2", role: "dev", label: "研发·2", engine: "agy", status: "running" },
+        { id: "m_dev3", role: "dev", label: "研发·3", engine: "agy", status: "running" },
+      ],
+      timeline: [],
+      activeDispatch: persistedBatch,
+      checkpoint: {
+        status: "pending",
+        activeBatch: distinctPrimary,
+        activeBatches: [persistedBatch, distinctPrimary],
+        inFlight: {
+          m_dev2: { memberId: "m_dev2", batchId: "batch_restore_a", batchTaskId: "t2", triggerPrompt: "continue" },
+          m_dev3: { memberId: "m_dev3", batchId: "batch_restore_b", batchTaskId: "t3", triggerPrompt: "continue" },
+        },
+        queues: {},
+      },
+    });
+    assert.equal(normalized.activeDispatch.tasks[0].deferredReflow, true);
+    assert.equal(normalized.activeDispatch.tasks[0].handedOffToWorker, true);
+    assert.equal(normalized.activeDispatch.tasks[0].tier, "single_action");
+    assert.equal(normalized.activeDispatch.tasks[1].tier, "complex_parallel");
+    assert.equal(
+      normalized.checkpoint.activeBatch.id,
+      "batch_restore_b",
+      "must not clobber distinct running checkpoint.activeBatch",
+    );
+
+    // Bug 2b runtime: completing t2 with deferredReflow=true after reload must NOT wake moderator
+    const chatsDir = path.join(dir, "state", "chats");
+    fs.mkdirSync(chatsDir, { recursive: true });
+    mgr.state.chats.push(normalized);
+    mgr._activeBatches.set("batch_restore_a", { chatId: normalized.id, batch: normalized.activeDispatch });
+    const modBeforeBug2b = modCalls;
+    mgr._settleBatchTask(normalized, "batch_restore_a", "t2", "done", "ask_user_question", {
+      deferredReflow: true,
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(modCalls, modBeforeBug2b, "reloaded allDeferred autoDispatchBatch must stay silent");
+    assert.equal(normalized.activeDispatch.autoReflowDeferred, true);
+
+    // Bug 3: bare invite_role without initialMessage must NOT suppress reflow
+    const chat3 = mgr.createChat({ title: "空invite回流", defaultCwd: dir, initialRoles: ["dev"] });
+    const modBeforeBare = modCalls;
+    await mgr.sendOwnerMessage(chat3.id, "[START_BARE_INVITE_DEV]");
+    await waitFor(() => modCalls === modBeforeBare + 2);
+    assert.match(modPrompts.at(-1), /仅预拉角色但不派活/);
+    assert.equal(mgr.getRawChat(chat3.id).activeDispatch.autoReflowDeferred, undefined);
+  } finally {
+    await mgr.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("QA regression (4-8): Stage2 defers flush, lookup/read_memory !found marks continuationEnqueued, 2-way abort fallback & pendingQuestion block, non-string task rejected, and invite_role+handoff dedup", async () => {
+  const dir = makeTempDir("wb-qa-reg-45678-");
+  const modPrompts = [];
+  let modCalls = 0;
+  let stage2Attempt = 0;
+  let stage2DevCalls = 0;
+  let dedupDevCalls = 0;
+  let dedupAttempt = 0;
+  let qaAbortStarted = false;
+  let qaAbortReject = null;
+  let modCallsWhenContRunning = -1;
+  let releaseCont = null;
+  let contStarted = false;
+
+  const mockMemoryStore = {
+    getMemory() {
+      return null;
+    },
+    recordHits() {},
+  };
+
+  const abortableFactory = (opts) => {
+    let alive = true;
+    return {
+      get alive() {
+        return alive;
+      },
+      conversationId: `conv_${opts.memberId}`,
+      async sendTurn(prompt) {
+        const ownCmd = prompt.split("=== 来自").pop() || prompt;
+        if (opts.role === "moderator") {
+          modCalls += 1;
+          modPrompts.push(ownCmd);
+          const reply = (text) => ({ conversation_id: `conv_${opts.memberId}`, response: text, workLog: [] });
+          if (ownCmd.includes("[STAGE2_RETRY]") || (stage2Attempt === 1 && prompt.includes("系统完工自检续跑指令"))) {
+            stage2Attempt += 1;
+            if (stage2Attempt === 1) {
+              return reply(
+                "先派研发但漏填另一个目标。\n```group-actions\n" +
+                  JSON.stringify([
+                    { type: "handoff", target: "研发", message: "STAGE2_DEV_TASK" },
+                    { type: "handoff", target: "不存在的角色", message: "FAIL" },
+                  ]) +
+                  "\n```",
+              );
+            }
+            return reply(
+              "修复后重发。\n```group-actions\n" +
+                JSON.stringify([{ type: "handoff", target: "研发", message: "STAGE2_DEV_TASK" }]) +
+                "\n```",
+            );
+          }
+          if (ownCmd.includes("[START_MISSING_LOOKUP]")) {
+            return reply('派研发查记忆。\n```group-actions\n[{"type":"handoff","target":"研发","message":"DO_MISSING_MEM"}]\n```');
+          }
+          if (ownCmd.includes("[TWO_WAY_ABORT]")) {
+            return reply(
+              "派发两路。\n```group-actions\n" +
+                JSON.stringify([
+                  { type: "handoff", target: "研发·1", message: "DEV1_DONE_NO_DEFER" },
+                  { type: "handoff", target: "研发·2", message: "DEV2_HANDOFF_QA_ABORT" },
+                ]) +
+                "\n```",
+            );
+          }
+          if (ownCmd.includes("[TWO_WAY_PENDING_Q]")) {
+            return reply(
+              "派发两路带提问。\n```group-actions\n" +
+                JSON.stringify([
+                  { type: "handoff", target: "研发·1", message: "DEV1_ASK_Q" },
+                  { type: "handoff", target: "研发·2", message: "DEV2_HANDOFF_QA_DONE" },
+                ]) +
+                "\n```",
+            );
+          }
+          if (ownCmd.includes("[NON_STRING_TASK]")) {
+            return reply(
+              "尝试非字符串任务。\n```group-actions\n" +
+                JSON.stringify([
+                  {
+                    type: "allocate_roles",
+                    planTitle: "非字符串拦截",
+                    workers: [
+                      { role: "dev", label: "研发·Obj", task: { foo: 1 } },
+                      { role: "dev", label: "研发·Bool", task: true },
+                      { role: "dev", label: "研发·Num", task: 123 },
+                      { role: "dev", label: "研发·Arr", task: ["bad"] },
+                    ],
+                  },
+                ]) +
+                "\n```",
+            );
+          }
+          if (ownCmd.includes("[DEDUP_HANDOFF_THEN_INVITE]")) {
+            return reply(
+              "先 handoff 再 reuse invite。\n```group-actions\n" +
+                JSON.stringify([
+                  { type: "handoff", target: "研发", message: "DEDUP_TASK_1" },
+                  { type: "invite_role", role: "dev", reuseIdle: true, initialMessage: "DEDUP_TASK_2" },
+                ]) +
+                "\n```",
+            );
+          }
+          if (ownCmd.includes("[DEDUP_INVITE_THEN_HANDOFF]") || (dedupAttempt === 1 && prompt.includes("系统完工自检续跑指令"))) {
+            dedupAttempt += 1;
+            if (dedupAttempt === 1) {
+              return reply(
+                "先 reuse invite 再 handoff。\n```group-actions\n" +
+                  JSON.stringify([
+                    { type: "invite_role", role: "dev", reuseIdle: true, initialMessage: "DEDUP_TASK_A" },
+                    { type: "handoff", target: "研发", message: "DEDUP_TASK_B" },
+                  ]) +
+                  "\n```",
+              );
+            }
+            return reply(
+              "重试后仅保留 invite。\n```group-actions\n" +
+                JSON.stringify([{ type: "invite_role", role: "dev", reuseIdle: true, initialMessage: "DEDUP_TASK_A" }]) +
+                "\n```",
+            );
+          }
+          return reply("主管理收到。");
+        }
+        if (ownCmd.includes("STAGE2_DEV_TASK")) {
+          stage2DevCalls += 1;
+          return { conversation_id: `conv_${opts.memberId}`, response: "stage2 done", workLog: [] };
+        }
+        if (ownCmd.includes("DO_MISSING_MEM")) {
+          return {
+            conversation_id: `conv_${opts.memberId}`,
+            response: '尝试读记忆。\n```group-actions\n[{"type":"read_memory","memoryId":"mem_missing"}]\n```',
+            workLog: [],
+          };
+        }
+        if (ownCmd.includes("长期记忆详情") || ownCmd.includes("mem_missing")) {
+          contStarted = true;
+          modCallsWhenContRunning = modCalls;
+          await new Promise((r) => {
+            releaseCont = r;
+          });
+          return { conversation_id: `conv_${opts.memberId}`, response: "续跑完毕", workLog: [] };
+        }
+        if (ownCmd.includes("DEV1_DONE_NO_DEFER")) {
+          return { conversation_id: `conv_${opts.memberId}`, response: "DEV1_RESULT_MUST_NOT_DROP", workLog: [] };
+        }
+        if (ownCmd.includes("DEV2_HANDOFF_QA_ABORT")) {
+          return {
+            conversation_id: `conv_${opts.memberId}`,
+            response: '转给测试。\n```group-actions\n[{"type":"handoff","target":"测试","message":"QA_HOLD_ABORT"}]\n```',
+            workLog: [],
+          };
+        }
+        if (ownCmd.includes("QA_HOLD_ABORT")) {
+          return await new Promise((_resolve, reject) => {
+            qaAbortStarted = true;
+            qaAbortReject = reject;
+          });
+        }
+        if (ownCmd.includes("DEV1_ASK_Q")) {
+          return {
+            conversation_id: `conv_${opts.memberId}`,
+            response:
+              '需用户拍板。\n```group-actions\n[{"type":"ask_user_question","questions":[{"header":"选型","question":"A还是B？","options":[{"label":"A"},{"label":"B"}]}]}]\n```',
+            workLog: [],
+          };
+        }
+        if (ownCmd.includes("DEV2_HANDOFF_QA_DONE")) {
+          return {
+            conversation_id: `conv_${opts.memberId}`,
+            response: '转给测试。\n```group-actions\n[{"type":"handoff","target":"测试","message":"QA_FAST_DONE"}]\n```',
+            workLog: [],
+          };
+        }
+        if (ownCmd.includes("QA_FAST_DONE")) {
+          return { conversation_id: `conv_${opts.memberId}`, response: "测试完成", workLog: [] };
+        }
+        if (ownCmd.includes("DEDUP_TASK_")) {
+          dedupDevCalls += 1;
+          return { conversation_id: `conv_${opts.memberId}`, response: "dedup done", workLog: [] };
+        }
+        return { conversation_id: `conv_${opts.memberId}`, response: "done", workLog: [] };
+      },
+      async abortTurn(reason) {
+        if (qaAbortReject) {
+          const rej = qaAbortReject;
+          qaAbortReject = null;
+          const err = new Error(reason || "aborted");
+          err.aborted = true;
+          err.code = "TURN_ABORTED";
+          rej(err);
+        }
+      },
+      close() {
+        alive = false;
+      },
+      async closeAndWait() {
+        alive = false;
+      },
+    };
+  };
+
+  const mgr = new CollabChatManager({
+    rootDir: dir,
+    sessionFactory: abortableFactory,
+    memoryStore: mockMemoryStore,
+    config: { zombieSweepIntervalMs: 0, verifyMaxAttempts: 2 },
+    logger: { log() {}, warn() {}, error() {} },
+  });
+
+  try {
+    // Bug 4: Stage 2 retry must NOT double-dispatch dev
+    const c4 = mgr.createChat({ title: "Stage2防双派", defaultCwd: dir, initialRoles: ["dev"] });
+    await mgr.sendOwnerMessage(c4.id, "[STAGE2_RETRY]");
+    await waitFor(() => stage2DevCalls >= 1 && modCalls >= 3);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(stage2Attempt, 2);
+    assert.equal(stage2DevCalls, 1, "deferred dispatches must flush only after Stage 2 passes");
+
+    // Bug 5: read_memory returning ok:false for missing ID still sets continuationEnqueued and defers reflow
+    const c5 = mgr.createChat({ title: "续跑不早醒", defaultCwd: dir, initialRoles: ["dev"] });
+    const modBeforeMem = modCalls;
+    await mgr.sendOwnerMessage(c5.id, "[START_MISSING_LOOKUP]");
+    await waitFor(() => contStarted);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(modCallsWhenContRunning, modBeforeMem + 1, "moderator must NOT wake while continuation runs");
+    releaseCont();
+    await waitFor(() => modCalls === modBeforeMem + 2);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(modCalls, modBeforeMem + 2, "must reflow exactly once after continuation finishes");
+
+    // Bug 6a: 2-way autoDispatchBatch -> dev1 done + dev2 handoff qa -> qa manually aborted -> dev1 result flushed!
+    const c6a = mgr.createChat({
+      title: "abort兜底",
+      defaultCwd: dir,
+      initialRoles: [{ role: "dev", label: "研发·1" }, { role: "dev", label: "研发·2" }, "qa"],
+    });
+    const modBefore6a = modCalls;
+    await mgr.sendOwnerMessage(c6a.id, "[TWO_WAY_ABORT]");
+    await waitFor(() => qaAbortStarted);
+    const qa6a = mgr.getChat(c6a.id).members.find((m) => m.role === "qa");
+    await mgr.abortMemberTurn(c6a.id, qa6a.id, "人工取消测试");
+    await waitFor(() => modCalls === modBefore6a + 2);
+    assert.match(modPrompts.at(-1), /DEV1_RESULT_MUST_NOT_DROP/);
+    assert.match(modPrompts.at(-1), /已中止/);
+
+    // Bug 6b: 2-way autoDispatchBatch -> dev1 ask_user_question + dev2 handoff qa -> qa finishes -> moderator stays silent!
+    const c6b = mgr.createChat({
+      title: "未决提问防抢话",
+      defaultCwd: dir,
+      initialRoles: [{ role: "dev", label: "研发·1" }, { role: "dev", label: "研发·2" }, "qa"],
+    });
+    const modBefore6b = modCalls;
+    await mgr.sendOwnerMessage(c6b.id, "[TWO_WAY_PENDING_Q]");
+    await waitFor(() => (mgr.getChat(c6b.id).pendingQuestions || []).length === 1);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(modCalls, modBefore6b + 1, "must NOT wake moderator while dev1 pendingQuestion is unanswered");
+
+    // Bug 7: non-string task values must be rejected without spawning [object Object]
+    const c7 = mgr.createChat({ title: "非字符串task拦截", defaultCwd: dir });
+    await mgr.sendOwnerMessage(c7.id, "[NON_STRING_TASK]");
+    const c7Data = mgr.getChat(c7.id);
+    assert.equal(c7Data.members.filter((m) => m.role === "dev").length, 0);
+    const nonStrAct = c7Data.timeline.find((e) => e.sender?.role === "moderator").actions[0];
+    assert.equal(nonStrAct.ok, false);
+    assert.match(nonStrAct.summary, /workers\[\]\.task/);
+
+    // Bug 8: same-turn handoff + invite_role(reuseIdle, initialMessage) deduplicates in both orders
+    const c8a = mgr.createChat({ title: "同轮去重A", defaultCwd: dir, initialRoles: ["dev"] });
+    await mgr.sendOwnerMessage(c8a.id, "[DEDUP_HANDOFF_THEN_INVITE]");
+    await waitFor(() => dedupDevCalls >= 1);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(dedupDevCalls, 1, "handoff then reuse invite_role must enqueue only once");
+
+    dedupDevCalls = 0;
+    const c8b = mgr.createChat({ title: "同轮去重B", defaultCwd: dir, initialRoles: ["dev"] });
+    await mgr.sendOwnerMessage(c8b.id, "[DEDUP_INVITE_THEN_HANDOFF]");
+    await waitFor(() => dedupDevCalls >= 1);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(dedupAttempt, 1, "deduplicated handoff must NOT trigger Stage 2 retry");
+    assert.equal(dedupDevCalls, 1, "reuse invite_role then handoff must enqueue only once");
+    const c8bActions = mgr.getChat(c8b.id).timeline.find((e) => e.sender?.role === "moderator").actions;
+    assert.equal(c8bActions.some((a) => a.type === "handoff" && a.deduplicated === true), true);
+  } finally {
+    await mgr.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("R2 regression (A-D): dedup skips Stage2 retry, partial repair preserves carriedDeferred, removeMember flushes deferredBatchFallback, and abortMemberTurn(moderator) cancels pendingAutoReflow before abortTurn", async () => {
+  const dir = makeTempDir("wb-r2-reg-");
+  const modPrompts = [];
+  let modCalls = 0;
+  let r2aDevCalls = 0;
+  let r2bDevCalls = 0;
+  let r2bQaCalls = 0;
+  let r2bAttempt = 0;
+  let qaDismissStarted = false;
+  let qaDismissReject = null;
+  let modAbortStarted = false;
+  let modAbortReject = null;
+  let qaForAbortModStarted = false;
+  let releaseQaForAbortMod = null;
+
+  const sessionFactory = (opts) => {
+    let alive = true;
+    return {
+      get alive() {
+        return alive;
+      },
+      conversationId: `conv_${opts.memberId}`,
+      async sendTurn(prompt) {
+        const ownCmd = prompt.split("=== 来自").pop() || prompt;
+        const reply = (text) => ({ conversation_id: `conv_${opts.memberId}`, response: text, workLog: [] });
+
+        if (opts.role === "moderator") {
+          modCalls += 1;
+          modPrompts.push(ownCmd);
+          if (ownCmd.includes("[R2_A]")) {
+            return reply(
+              "invite+handoff 同目标去重。\n```group-actions\n" +
+                JSON.stringify([
+                  { type: "invite_role", role: "dev", reuseIdle: true, initialMessage: "R2_A_TASK" },
+                  { type: "handoff", target: "研发", message: "R2_A_DUP" },
+                ]) +
+                "\n```",
+            );
+          }
+          if (ownCmd.includes("[R2_B]") || (r2bAttempt === 1 && prompt.includes("系统完工自检续跑指令"))) {
+            r2bAttempt += 1;
+            if (r2bAttempt === 1) {
+              return reply(
+                "先派研发，另一项失败。\n```group-actions\n" +
+                  JSON.stringify([
+                    { type: "handoff", target: "研发", message: "R2_B_DEV" },
+                    { type: "handoff", target: "不存在的角色", message: "FAIL" },
+                  ]) +
+                  "\n```",
+              );
+            }
+            // Partial repair: only emit the replacement action for QA, omitting already-ok dev handoff
+            return reply(
+              "仅补发失败项给测试。\n```group-actions\n" +
+                JSON.stringify([{ type: "handoff", target: "测试", message: "R2_B_QA" }]) +
+                "\n```",
+            );
+          }
+          if (ownCmd.includes("[R2_C]")) {
+            return reply(
+              "派发两路。\n```group-actions\n" +
+                JSON.stringify([
+                  { type: "handoff", target: "研发·1", message: "R2_C_DEV1" },
+                  { type: "handoff", target: "研发·2", message: "R2_C_DEV2" },
+                ]) +
+                "\n```",
+            );
+          }
+          if (ownCmd.includes("[R2_D_START]")) {
+            return reply('派测试跑任务。\n```group-actions\n[{"type":"handoff","target":"测试","message":"R2_D_QA"}]\n```');
+          }
+          if (ownCmd.includes("[R2_D_HOLD_MOD]")) {
+            return await new Promise((_resolve, reject) => {
+              modAbortStarted = true;
+              modAbortReject = reject;
+            });
+          }
+          return reply("主管理已收到。");
+        }
+
+        if (ownCmd.includes("R2_A_TASK") || ownCmd.includes("R2_A_DUP")) {
+          r2aDevCalls += 1;
+          return reply("R2_A_DONE");
+        }
+        if (ownCmd.includes("R2_B_DEV")) {
+          r2bDevCalls += 1;
+          return reply("R2_B_DEV_DONE");
+        }
+        if (ownCmd.includes("R2_B_QA")) {
+          r2bQaCalls += 1;
+          return reply("R2_B_QA_DONE");
+        }
+        if (ownCmd.includes("R2_C_DEV1")) {
+          return reply("R2_C_DEV1_RESULT");
+        }
+        if (ownCmd.includes("R2_C_DEV2")) {
+          return reply('转测试。\n```group-actions\n[{"type":"handoff","target":"测试","message":"R2_C_QA_HOLD"}]\n```');
+        }
+        if (ownCmd.includes("R2_C_QA_HOLD")) {
+          return await new Promise((_resolve, reject) => {
+            qaDismissStarted = true;
+            qaDismissReject = reject;
+          });
+        }
+        if (ownCmd.includes("R2_D_QA")) {
+          return reply('转研发接力。\n```group-actions\n[{"type":"handoff","target":"研发","message":"R2_D_DEV_WAIT"}]\n```');
+        }
+        if (ownCmd.includes("R2_D_DEV_WAIT")) {
+          qaForAbortModStarted = true;
+          await new Promise((r) => {
+            releaseQaForAbortMod = r;
+          });
+          return reply("R2_D_DEV_FINISHED_WHILE_MOD_BUSY");
+        }
+        return reply("ok");
+      },
+      async abortTurn(reason) {
+        if (opts.role === "qa" && qaDismissReject) {
+          const rej = qaDismissReject;
+          qaDismissReject = null;
+          const err = new Error(reason || "aborted");
+          err.aborted = true;
+          err.code = "TURN_ABORTED";
+          rej(err);
+        }
+        if (opts.role === "moderator" && modAbortReject) {
+          const rej = modAbortReject;
+          modAbortReject = null;
+          const err = new Error(reason || "aborted");
+          err.aborted = true;
+          err.code = "TURN_ABORTED";
+          rej(err);
+        }
+      },
+      close() {
+        alive = false;
+      },
+      async closeAndWait() {
+        alive = false;
+      },
+    };
+  };
+
+  const mgr = new CollabChatManager({
+    rootDir: dir,
+    sessionFactory,
+    config: { zombieSweepIntervalMs: 0, verifyMaxAttempts: 2 },
+    logger: { log() {}, warn() {}, error() {} },
+  });
+
+  try {
+    // R2_A: invite_role + duplicate handoff to same target executes initial task once without Stage 2 retry
+    const ca = mgr.createChat({ title: "R2_A", defaultCwd: dir, initialRoles: ["dev"] });
+    await mgr.sendOwnerMessage(ca.id, "[R2_A]");
+    await waitFor(() => r2aDevCalls === 1 && modCalls === 2);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(modCalls, 2, "R2_A must not trigger Stage 2 retry or duplicate reflow");
+    assert.equal(r2aDevCalls, 1);
+
+    // R2_B: Stage 2 partial repair preserves carriedDeferred so BOTH dev and qa run once
+    const cb = mgr.createChat({ title: "R2_B", defaultCwd: dir, initialRoles: ["dev", "qa"] });
+    const modBeforeB = modCalls;
+    await mgr.sendOwnerMessage(cb.id, "[R2_B]");
+    await waitFor(() => r2bDevCalls === 1 && r2bQaCalls === 1 && modCalls >= modBeforeB + 2);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(r2bAttempt, 2);
+    assert.equal(r2bDevCalls, 1, "carriedDeferred must preserve turn-1 valid handoff across partial repair");
+    assert.equal(r2bQaCalls, 1, "turn-2 repair handoff must also dispatch");
+
+    // R2_C: removeMember (dismiss_role force:true) flushes deferredBatchFallback
+    const cc = mgr.createChat({
+      title: "R2_C",
+      defaultCwd: dir,
+      initialRoles: [{ role: "dev", label: "研发·1" }, { role: "dev", label: "研发·2" }, "qa"],
+    });
+    const modBeforeC = modCalls;
+    await mgr.sendOwnerMessage(cc.id, "[R2_C]");
+    await waitFor(() => qaDismissStarted);
+    const qaC = mgr.getChat(cc.id).members.find((m) => m.role === "qa");
+    await mgr.removeMember(cc.id, qaC.id, { force: true, reason: "强制回收测试" });
+    await waitFor(() => modCalls === modBeforeC + 2);
+    assert.match(modPrompts.at(-1), /R2_C_DEV1_RESULT/);
+    assert.match(modPrompts.at(-1), /强制回收测试/);
+    assert.equal(mgr._pendingAutoReflows.has(cc.id), false);
+
+    // D: abortMemberTurn(moderator) deletes _pendingAutoReflows BEFORE abortTurn so finally cannot flush
+    const cd = mgr.createChat({ title: "R2_D", defaultCwd: dir, initialRoles: ["dev", "qa"] });
+    await mgr.sendOwnerMessage(cd.id, "[R2_D_START]");
+    await waitFor(() => qaForAbortModStarted);
+    const modHoldPromise = mgr.sendOwnerMessage(cd.id, "[R2_D_HOLD_MOD]");
+    await waitFor(() => modAbortStarted);
+    releaseQaForAbortMod();
+    await waitFor(() => mgr._pendingAutoReflows.has(cd.id));
+    const modCallsBeforeAbort = modCalls;
+    const modD = mgr.getChat(cd.id).members.find((m) => m.role === "moderator");
+    await mgr.abortMemberTurn(cd.id, modD.id, "人工中止主管理");
+    await modHoldPromise.catch(() => {});
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(mgr._pendingAutoReflows.has(cd.id), false);
+    assert.equal(modCalls, modCallsBeforeAbort, "aborting moderator must NOT spuriously flush pendingAutoReflow");
+  } finally {
+    await mgr.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

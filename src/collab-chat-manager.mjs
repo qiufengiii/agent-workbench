@@ -136,6 +136,15 @@ function firstNonEmpty(...values) {
   return "";
 }
 
+function firstNonEmptyString(...values) {
+  for (const val of values) {
+    if (typeof val !== "string") continue;
+    const str = val.trim();
+    if (str) return str;
+  }
+  return "";
+}
+
 function copyCustomUserIdFields(target, sourceObj) {
   if (!sourceObj || typeof sourceObj !== "object" || Array.isArray(sourceObj)) return;
   for (const [key, val] of Object.entries(sourceObj)) {
@@ -499,6 +508,30 @@ const MAX_CHAT_TIMELINE = 300;
 const MAX_PENDING_QUESTIONS = 12;
 const MAX_QUESTION_HISTORY = 40;
 const ASK_USER_QUESTION_ACTION_TYPES = new Set(["ask_user_question", "askUserQuestion", "ask_question"]);
+const AUTO_REFLOW_SUPPRESS_ACTION_TYPES = new Set([
+  "handoff",
+  "allocate_roles",
+  "mr_control",
+  "ask_user_question",
+  "askUserQuestion",
+  "ask_question",
+  "browser_watch",
+  "lookup_chat",
+  "search_memory",
+  "read_memory",
+]);
+
+function isAutoReflowSuppressAction(r) {
+  if (!r || typeof r !== "object") return false;
+  const actType = String(r.type || "").trim();
+  if (actType === "lookup_chat" || actType === "search_memory" || actType === "read_memory") {
+    return r.continuationEnqueued === true || (r.continuationEnqueued === undefined && r.ok === true);
+  }
+  if (actType === "invite_role") {
+    return r.ok === true && r.enqueued === true;
+  }
+  return r.ok === true && AUTO_REFLOW_SUPPRESS_ACTION_TYPES.has(actType);
+}
 // "0s" matches `agy --print-timeout` default ("0 waits until the turn completes") so long coding/research turns
 // are never prematurely cut off with an empty result at 10 minutes; stalled turns are guarded by idleTimeoutMs.
 const DEFAULT_PRINT_TIMEOUT = "0s";
@@ -972,6 +1005,8 @@ function cloneActiveBatchForCheckpoint(batch) {
     completedAt: Number(batch.completedAt || 0),
     notifyOnAllDone: Boolean(batch.notifyOnAllDone),
     ...(batch.notifyOnAllDoneExplicit ? { notifyOnAllDoneExplicit: true } : {}),
+    ...(batch.autoDispatchBatch ? { autoDispatchBatch: true } : {}),
+    ...(batch.autoReflowDeferred ? { autoReflowDeferred: true } : {}),
     tasks: batch.tasks.map((t) => ({
       taskId: String(t.taskId || ""),
       memberId: String(t.memberId || ""),
@@ -985,6 +1020,9 @@ function cloneActiveBatchForCheckpoint(batch) {
       startedAt: Number(t.startedAt || 0),
       finishedAt: Number(t.finishedAt || 0),
       resultSnippet: String(t.resultSnippet || ""),
+      ...(t.tier ? { tier: String(t.tier) } : {}),
+      ...(t.deferredReflow ? { deferredReflow: true } : {}),
+      ...(t.handedOffToWorker ? { handedOffToWorker: true } : {}),
     })),
   };
 }
@@ -2449,6 +2487,7 @@ export class CollabChatManager {
     this._draining = new Set(); // key
     this._activeCompacts = new Map(); // key -> { mode, startedAt, promise }
     this._activeBatches = new Map(); // batchId -> { chatId, batch }
+    this._pendingAutoReflows = new Map(); // chatId -> { memberId, memberLabel, reflowPrompt, requestedAt, deferredBatchFallback, lastModTs }
     this._pendingWorktreePrep = new Map(); // key -> Promise
     this._offGateway = null;
     this._stopping = false;
@@ -3853,6 +3892,9 @@ export class CollabChatManager {
       const preservedNotifyExplicit = Boolean(
         rawDispatch.notifyOnAllDoneExplicit || checkpoint?.activeBatch?.notifyOnAllDoneExplicit,
       );
+      const preservedAutoDispatch = Boolean(
+        rawDispatch.autoDispatchBatch || checkpoint?.activeBatch?.autoDispatchBatch,
+      );
       activeDispatch = {
         id: dispatchId,
         title: String(rawDispatch.title || "并行协作分工"),
@@ -3863,6 +3905,8 @@ export class CollabChatManager {
         completedAt: preserveRunning ? 0 : wasRunning ? now : Number(rawDispatch.completedAt || 0),
         notifyOnAllDone: preserveRunning ? preservedNotify : false,
         ...(preserveRunning && preservedNotifyExplicit ? { notifyOnAllDoneExplicit: true } : {}),
+        ...(preserveRunning && preservedAutoDispatch ? { autoDispatchBatch: true } : {}),
+        ...(rawDispatch.autoReflowDeferred ? { autoReflowDeferred: true } : {}),
         tasks: rawDispatch.tasks.map((t) => ({
           taskId: String(t.taskId || this._nextId("task")),
           memberId: String(t.memberId || ""),
@@ -3876,10 +3920,21 @@ export class CollabChatManager {
           startedAt: Number(t.startedAt || 0),
           finishedAt: preserveRunning ? Number(t.finishedAt || 0) : t.status === "running" ? now : Number(t.finishedAt || 0),
           resultSnippet: String(t.resultSnippet || ""),
+          ...(t.tier ? { tier: String(t.tier) } : {}),
+          ...(t.deferredReflow ? { deferredReflow: true } : {}),
+          ...(t.handedOffToWorker ? { handedOffToWorker: true } : {}),
         })),
       };
       if (preserveRunning && checkpoint) {
-        checkpoint.activeBatch = cloneActiveBatchForCheckpoint(activeDispatch);
+        const cpBatchId = String(checkpoint.activeBatch?.id || "");
+        const keepExistingCpPrimary =
+          Boolean(cpBatchId) &&
+          cpBatchId !== activeDispatch.id &&
+          checkpoint.activeBatch?.status === "running" &&
+          checkpointReferencesBatch(cpBatchId);
+        if (!keepExistingCpPrimary) {
+          checkpoint.activeBatch = cloneActiveBatchForCheckpoint(activeDispatch);
+        }
       }
     }
     if (!isArchived && checkpoint) {
@@ -5605,7 +5660,11 @@ export class CollabChatManager {
     return scored[0]?.m || null;
   }
 
-  async inviteMember(chatId, spec = {}, { silent = false, invitedBy = "我", allocatedBy = "", bypassCap } = {}) {
+  async inviteMember(
+    chatId,
+    spec = {},
+    { silent = false, invitedBy = "我", allocatedBy = "", bypassCap, onEnqueueTurn = null } = {},
+  ) {
     const chat = this._getRawChat(chatId);
     if (!chat) throw new Error(`协作对话不存在: ${chatId}`);
 
@@ -5615,13 +5674,27 @@ export class CollabChatManager {
     }
 
     if (role === "mr_review") {
-      return this._inviteMrReviewMember(chat, spec, { silent, invitedBy });
+      return this._inviteMrReviewMember(chat, spec, { silent, invitedBy, onEnqueueTurn });
     }
 
     const effectiveBypass = bypassCap !== undefined ? Boolean(bypassCap) : invitedBy === "我";
     const specialty = normalizeSpecialty(spec.specialty);
     const ownedPaths = normalizeOwnedPaths(spec.ownedPaths);
     const currentTask = normalizeCurrentTask(spec.currentTask || spec.taskSummary || spec.initialMessage || "");
+    const dispatchInitialTurn = (targetMember, triggerText) => {
+      const enqueueOpts = {
+        triggerPrompt: triggerText,
+        fromLabel: invitedBy,
+        isAutoHandoff: invitedBy !== "我",
+      };
+      if (typeof onEnqueueTurn === "function") {
+        return onEnqueueTurn(targetMember, enqueueOpts) !== false;
+      }
+      void this._enqueueMemberTurn(chat.id, targetMember.id, enqueueOpts).catch((err) => {
+        this.logger.error?.(`[collab] initialMessage for ${targetMember.label} failed: ${err.message}`);
+      });
+      return true;
+    };
 
     if (spec.reuseIdle === true) {
       const reusable = this._findReusableIdleMember(chat, {
@@ -5640,19 +5713,15 @@ export class CollabChatManager {
         }
         chat.updatedAt = Date.now();
         this._emitChatUpdated(chat);
+        let enqueued = false;
         if (spec.initialMessage && String(spec.initialMessage).trim()) {
-          void this._enqueueMemberTurn(chat.id, reusable.id, {
-            triggerPrompt: String(spec.initialMessage).trim(),
-            fromLabel: invitedBy,
-            isAutoHandoff: invitedBy !== "我",
-          }).catch((err) => {
-            this.logger.error?.(`[collab] initialMessage for ${reusable.label} failed: ${err.message}`);
-          });
+          enqueued = dispatchInitialTurn(reusable, String(spec.initialMessage).trim());
         }
         return {
           chat: this._formatChatForApi(chat),
           member: this._formatMemberForApi(chat, reusable),
           reused: true,
+          enqueued,
         };
       }
     }
@@ -5699,20 +5768,16 @@ export class CollabChatManager {
       this._emitChatUpdated(chat);
     }
 
+    let enqueued = false;
     if (spec.initialMessage && String(spec.initialMessage).trim()) {
-      void this._enqueueMemberTurn(chat.id, member.id, {
-        triggerPrompt: String(spec.initialMessage).trim(),
-        fromLabel: invitedBy,
-        isAutoHandoff: invitedBy !== "我",
-      }).catch((err) => {
-        this.logger.error?.(`[collab] initialMessage for ${member.label} failed: ${err.message}`);
-      });
+      enqueued = dispatchInitialTurn(member, String(spec.initialMessage).trim());
     }
 
     return {
       chat: this._formatChatForApi(chat),
       member: this._formatMemberForApi(chat, member),
       reused: false,
+      enqueued,
     };
   }
 
@@ -5720,7 +5785,7 @@ export class CollabChatManager {
     return this.inviteMember(chatId, spec, opts);
   }
 
-  async _inviteMrReviewMember(chat, spec = {}, { silent = false, invitedBy = "我" } = {}) {
+  async _inviteMrReviewMember(chat, spec = {}, { silent = false, invitedBy = "我", onEnqueueTurn = null } = {}) {
     const mrGateway = this.deps.mrGateway;
     const mrSpec = spec.mr && typeof spec.mr === "object" ? { ...spec, ...spec.mr } : spec;
     const parsed = parseGenericReviewInput(mrSpec, this.pluginHost);
@@ -5743,7 +5808,14 @@ export class CollabChatManager {
 
     // If no MR ID is provided at all and not explicitly asking for gateway mode, spawn peer_review AI reviewer!
     if (isExplicitPeer || (!isExplicitGateway && (!parsed.repoId || !parsed.mrId))) {
-      return this._invitePeerMrReviewer(chat, mrSpec, { parsed, detail: {}, reviewAuthor: String(mrSpec.author || "").trim(), silent, invitedBy });
+      return this._invitePeerMrReviewer(chat, mrSpec, {
+        parsed,
+        detail: {},
+        reviewAuthor: String(mrSpec.author || "").trim(),
+        silent,
+        invitedBy,
+        onEnqueueTurn,
+      });
     }
 
     if (!parsed.repoId || !parsed.mrId) {
@@ -5774,7 +5846,7 @@ export class CollabChatManager {
       !isAuthorMatchingAccount(reviewAuthor, ownerAccount);
 
     if (isOthersMr) {
-      return this._invitePeerMrReviewer(chat, mrSpec, { parsed, detail, reviewAuthor, silent, invitedBy });
+      return this._invitePeerMrReviewer(chat, mrSpec, { parsed, detail, reviewAuthor, silent, invitedBy, onEnqueueTurn });
     }
 
     // Deduplicate same MR already bound in this chat (gateway mode)
@@ -5962,7 +6034,11 @@ export class CollabChatManager {
     return { chat: this._formatChatForApi(chat), member: this._formatMemberForApi(chat, member), existed: false };
   }
 
-  async _invitePeerMrReviewer(chat, mrSpec = {}, { parsed = {}, detail = {}, reviewAuthor = "", silent = false, invitedBy = "我" } = {}) {
+  async _invitePeerMrReviewer(
+    chat,
+    mrSpec = {},
+    { parsed = {}, detail = {}, reviewAuthor = "", silent = false, invitedBy = "我", onEnqueueTurn = null } = {},
+  ) {
     const mrGateway = this.deps.mrGateway;
     let resolvedDetail = detail && typeof detail === "object" ? detail : {};
     if (parsed.repoId && parsed.mrId && Object.keys(resolvedDetail).length === 0 && mrGateway) {
@@ -5983,19 +6059,27 @@ export class CollabChatManager {
           String(m.peerMr?.mrId) === String(parsed.mrId),
       );
       if (existingPeer) {
+        let enqueued = false;
         if (mrSpec.initialMessage && String(mrSpec.initialMessage).trim()) {
-          void this._enqueueMemberTurn(chat.id, existingPeer.id, {
+          const enqueueOpts = {
             triggerPrompt: String(mrSpec.initialMessage).trim(),
             fromLabel: invitedBy,
             isAutoHandoff: invitedBy !== "我",
-          }).catch((err) => {
-            this.logger.error?.(`[collab] initialMessage for existing peer ${existingPeer.label} failed: ${err.message}`);
-          });
+          };
+          if (typeof onEnqueueTurn === "function") {
+            enqueued = onEnqueueTurn(existingPeer, enqueueOpts) !== false;
+          } else {
+            void this._enqueueMemberTurn(chat.id, existingPeer.id, enqueueOpts).catch((err) => {
+              this.logger.error?.(`[collab] initialMessage for existing peer ${existingPeer.label} failed: ${err.message}`);
+            });
+            enqueued = true;
+          }
         }
         return {
           chat: this._formatChatForApi(chat),
           member: this._formatMemberForApi(chat, existingPeer),
           existed: true,
+          enqueued,
         };
       }
     }
@@ -6153,17 +6237,29 @@ export class CollabChatManager {
       });
     }
 
+    let enqueued = false;
     if (initialPrompt) {
-      void this._enqueueMemberTurn(chat.id, member.id, {
+      const enqueueOpts = {
         triggerPrompt: initialPrompt,
         fromLabel: invitedBy,
         isAutoHandoff: invitedBy !== "我",
-      }).catch((err) => {
-        this.logger.error?.(`[collab] initialMessage for peer MR reviewer ${member.label} failed: ${err.message}`);
-      });
+      };
+      if (typeof onEnqueueTurn === "function") {
+        enqueued = onEnqueueTurn(member, enqueueOpts) !== false;
+      } else {
+        void this._enqueueMemberTurn(chat.id, member.id, enqueueOpts).catch((err) => {
+          this.logger.error?.(`[collab] initialMessage for peer MR reviewer ${member.label} failed: ${err.message}`);
+        });
+        enqueued = true;
+      }
     }
 
-    return { chat: this._formatChatForApi(chat), member: this._formatMemberForApi(chat, member), existed: false };
+    return {
+      chat: this._formatChatForApi(chat),
+      member: this._formatMemberForApi(chat, member),
+      existed: false,
+      enqueued,
+    };
   }
 
   async _bootstrapMrMember(chatId, memberId, { skipInitialHygiene = false } = {}) {
@@ -6425,6 +6521,9 @@ export class CollabChatManager {
       this._settleBatchTask(chat, item.batchId, item.taskId, "aborted", cleanReason || "成员已移出");
     }
     this._settleRunningBatchTasksForMember(chat, memberId, "aborted", cleanReason || "成员已移出");
+    if (member.role !== "moderator" && this._pendingAutoReflows.get(chat.id)?.deferredBatchFallback === true) {
+      this._flushPendingAutoReflow(chat, { fromAbortMember: member, abortReason: cleanReason || "成员已移出" });
+    }
 
     return true;
   }
@@ -6528,6 +6627,10 @@ export class CollabChatManager {
     if (prevRt && wasBusy) {
       prevRt.aborted = true;
     }
+    // Clear pending auto-reflow BEFORE abortTurn/pAbort so the moderator drain-loop finally block cannot flush after manual abort.
+    if (member.role === "moderator") {
+      this._pendingAutoReflows.delete(chat.id);
+    }
     const s = this._sessions.get(key);
     const pAbort = this._providerAborts.get(key);
     const hadSession = Boolean(s || pAbort);
@@ -6604,6 +6707,9 @@ export class CollabChatManager {
     }
     for (const item of droppedBatchTasks) {
       this._settleBatchTask(chat, item.batchId, item.taskId, "aborted", reason);
+    }
+    if (member.role !== "moderator" && this._pendingAutoReflows.get(chat.id)?.deferredBatchFallback === true) {
+      this._flushPendingAutoReflow(chat, { fromAbortMember: member, abortReason: reason });
     }
 
     if (clearedCount > 0 && !hadSession && !wasBusy) {
@@ -8464,6 +8570,8 @@ export class CollabChatManager {
         let resumeFallbackUsed = false;
         let resumeFallbackPrompt = "";
         let lastCapturedWorkLog = [];
+        const carriedDeferred = member.role === "moderator" ? [] : null;
+        const carriedHandoffTargets = new Set();
 
         member.status = "running";
         if (job.batchTaskSummary) {
@@ -9445,15 +9553,16 @@ export class CollabChatManager {
 
             const actionResults = [];
             const turnCtx = {
-              handoffTargets: new Set(),
+              handoffTargets: carriedHandoffTargets,
               askedUserQuestion: false,
               ownerEntry,
               mode: job.modeOverride || member.mode,
+              deferredDispatches: carriedDeferred,
             };
             if (actions.length > 0) {
               for (const act of actions) {
                 const resAct = await this._executeGroupAction(chat, member, act, msgEntry, turnCtx);
-                if (resAct.deduplicated && actionResults.some((r) => r.taskId === resAct.taskId)) continue;
+                if (resAct.deduplicated && resAct.taskId && actionResults.some((r) => r.taskId === resAct.taskId)) continue;
                 actionResults.push(resAct);
               }
               msgEntry.actions = actionResults;
@@ -9506,6 +9615,9 @@ export class CollabChatManager {
 
             // Stage 2 (Post-action) Completion Verification
             const busyAfterActions = this._collectBusyOrQueuedMemberIds(chat);
+            for (const d of turnCtx.deferredDispatches || []) {
+              if (d?.member?.id) busyAfterActions.add(d.member.id);
+            }
             const finalCheck =
               actions.length > 0 || !preCheck.ok
                 ? inspectTurnCompletion({
@@ -9559,6 +9671,7 @@ export class CollabChatManager {
               continue;
             }
 
+            this._flushDeferredModeratorDispatches(chat, member, turnCtx);
             this._clearCheckpointInFlight(chat, member.id);
 
             let needsPostTurnEmit = false;
@@ -9658,6 +9771,22 @@ export class CollabChatManager {
               }
             }
 
+            const hasDeferredReflowAction =
+              finalCheck.ok && actionResults.some((r) => isAutoReflowSuppressAction(r));
+            const handedOffToWorker =
+              finalCheck.ok &&
+              actionResults.some((r) => {
+                if (!r || r.ok !== true) return false;
+                const actType = String(r.type || "").trim();
+                if (actType === "allocate_roles") return true;
+                if (actType === "invite_role" && r.enqueued !== true) return false;
+                if ((actType === "handoff" || actType === "invite_role") && r.role !== "moderator" && r.memberId) {
+                  const targetMember = (chat.members || []).find((m) => m.id === r.memberId);
+                  return Boolean(targetMember && targetMember.engine === "agy");
+                }
+                return false;
+              });
+
             let batchStillActive = false;
             if (job.batchId && job.batchTaskId) {
               this._settleBatchTask(
@@ -9667,8 +9796,9 @@ export class CollabChatManager {
                 finalCheck.ok ? "done" : "error",
                 msgEntry.text,
                 {
-                  skipModeratorWrapup: Boolean(tierInfo.skipModeratorWrapup && finalCheck.ok),
                   tier: tierInfo.tier,
+                  deferredReflow: hasDeferredReflowAction,
+                  handedOffToWorker,
                 },
               );
               batchStillActive = this._activeBatches.has(job.batchId);
@@ -9679,6 +9809,14 @@ export class CollabChatManager {
                 verification: rt.verification,
                 issues: finalCheck.issues,
                 job,
+              });
+            }
+
+            if (finalCheck.ok && !job.batchId && member.role !== "moderator" && member.engine === "agy") {
+              this._maybeAutoReflowWorkerToModerator(chat, member, {
+                job,
+                actionResults,
+                hasDeferredReflowAction,
               });
             }
 
@@ -10000,6 +10138,7 @@ export class CollabChatManager {
             }
 
             if (member.role !== "moderator" && (!job.batchId || batchStillActive)) {
+              this._pendingAutoReflows.delete(chat.id);
               this._escalateVerificationFailureToModerator(chat, member, {
                 verification: rt.verification,
                 issues: errCheck.issues,
@@ -10038,6 +10177,11 @@ export class CollabChatManager {
       this._draining.delete(key);
       if (!this._stopping && !this._stopped && !this.isMemberBusy(chatId, memberId)) {
         this.deps.browserWatcher?.notifyMemberTurnFinished?.(chatId, memberId);
+        const finishedChat = this._getRawChat(chatId);
+        const finishedMember = finishedChat?.members?.find((m) => m.id === memberId);
+        if (finishedChat && finishedMember?.role === "moderator" && (this._queues.get(key) || []).length === 0) {
+          this._flushPendingAutoReflow(finishedChat);
+        }
       }
     }
   }
@@ -10175,6 +10319,7 @@ export class CollabChatManager {
 
   _supersedeActiveBatchesForChat(chatId, { persist = true } = {}) {
     let changed = false;
+    this._pendingAutoReflows.delete(chatId);
     const now = Date.now();
     for (const [batchId, entry] of this._activeBatches.entries()) {
       if (entry.chatId !== chatId) continue;
@@ -10223,6 +10368,242 @@ export class CollabChatManager {
     }
   }
 
+  _hasOtherActiveNonModeratorAgyWork(chat, excludeMemberId = "") {
+    for (const m of chat?.members || []) {
+      if (!m || m.engine !== "agy" || m.role === "moderator") continue;
+      if (excludeMemberId && m.id === excludeMemberId) continue;
+      const k = this._runtimeKey(chat.id, m.id);
+      const rt = this._runtimes.get(k);
+      if (rt?.busy || rt?.inTurn || (this._queues.get(k) || []).length > 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  _flushDeferredModeratorDispatches(chat, actor, turnCtx) {
+    const items = turnCtx?.deferredDispatches;
+    if (!Array.isArray(items) || items.length === 0) return null;
+    turnCtx.deferredDispatches = [];
+    if (!this._isChatLive(chat) || chat.status === "archived" || this._stopping || this._stopped) {
+      return null;
+    }
+
+    const now = Date.now();
+    const batchId = this._nextId("batch");
+    const title =
+      items.length === 1
+        ? `派发给 ${items[0].member.label}`
+        : `协作派发（${items.length} 项）`;
+    const batch = {
+      id: batchId,
+      title,
+      reason: "主管理同轮 handoff / invite_role 自动完结回流追踪",
+      status: "running",
+      createdBy: actor.id,
+      createdAt: now,
+      completedAt: 0,
+      notifyOnAllDone: true,
+      autoDispatchBatch: true,
+      tasks: items.map((d) => ({
+        taskId: d.taskId,
+        memberId: d.member.id,
+        memberLabel: d.member.label,
+        role: d.member.role,
+        specialty: normalizeSpecialty(d.member.specialty),
+        ownedPaths: normalizeOwnedPaths(d.member.ownedPaths),
+        taskSummary: d.taskSummary,
+        mode: d.mode,
+        status: "running",
+        startedAt: now,
+        finishedAt: 0,
+        resultSnippet: "",
+      })),
+    };
+    chat.activeDispatch = batch;
+    this._activeBatches.set(batchId, { chatId: chat.id, batch });
+    if (chat.checkpoint) {
+      this._syncCheckpointActiveBatch(chat, chat.checkpoint);
+    }
+    this._emitChatUpdated(chat, { persist: false });
+
+    for (const d of items) {
+      void this._enqueueMemberTurn(chat.id, d.member.id, {
+        ...d.enqueueOpts,
+        batchId: batch.id,
+        batchTaskId: d.taskId,
+        batchTaskSummary: d.taskSummary,
+      }).catch((err) => {
+        this._settleBatchTask(chat, batch.id, d.taskId, "error", err?.message || "派发失败");
+        this.logger.error?.(`[collab] deferred ${d.mode} to ${d.member.label} failed: ${err.message}`);
+      });
+    }
+    return batch;
+  }
+
+  _hasPendingWorkerQuestionSince(chat, modId, lastModIdx, lastModTs) {
+    return (chat?.pendingQuestions || []).some(
+      (q) =>
+        q &&
+        q.status === "pending" &&
+        q.memberRole !== "moderator" &&
+        (!modId || q.memberId !== modId) &&
+        (lastModIdx === -1 || lastModTs <= 0 || Number(q.createdAt || 0) >= lastModTs),
+    );
+  }
+
+  _buildAutoReflowContext(chat, member, mod) {
+    const timeline = Array.isArray(chat.timeline) ? chat.timeline : [];
+    let lastModIdx = -1;
+    let lastModTs = 0;
+    for (let i = timeline.length - 1; i >= 0; i -= 1) {
+      const e = timeline[i];
+      if (e && e.kind === "member" && (e.sender?.role === "moderator" || e.sender?.memberId === mod.id)) {
+        lastModIdx = i;
+        lastModTs = Number(e.ts || 0);
+        break;
+      }
+    }
+    const agyMemberIds = new Set(
+      (chat.members || []).filter((m) => m && m.engine === "agy" && m.role !== "moderator").map((m) => m.id),
+    );
+    const completedEntries = timeline
+      .slice(lastModIdx + 1)
+      .filter(
+        (e) =>
+          e &&
+          e.kind === "member" &&
+          e.level !== "error" &&
+          e.sender?.role !== "moderator" &&
+          e.sender?.memberId !== mod.id &&
+          (!e.sender?.memberId || agyMemberIds.has(e.sender.memberId) || e.sender.role !== "mr_review"),
+      )
+      .slice(-12);
+
+    const reportLines = completedEntries.map((e) => {
+      const spec = e.sender?.specialty ? `（${e.sender.specialty}）` : "";
+      const snip = String(e.text || "").replace(/\s+/g, " ").trim().slice(0, 200) || "（无摘要）";
+      return `- @${e.sender?.label || "成员"}${spec}：${snip}`;
+    });
+    if (reportLines.length === 0) {
+      reportLines.push(`- @${member.label}：已完成`);
+    }
+    const reflowPrompt = [
+      `[子角色完工自动回流：@${member.label} 已完成，无后续移交]`,
+      ...reportLines,
+      "",
+      "以上子角色已完成且当前无其他运行中或排队中的子任务。请核查结果并向主人总结汇报，或决定下一步分工/验收。",
+    ].join("\n");
+    return { lastModIdx, lastModTs, reflowPrompt };
+  }
+
+  _flushPendingAutoReflow(chat, { fromAbortMember = null, abortReason = "" } = {}) {
+    if (!chat?.id) return false;
+    const pending = this._pendingAutoReflows.get(chat.id);
+    if (!pending) return false;
+    if (this._stopping || this._stopped || !this._isChatLive(chat) || chat.status === "archived") {
+      this._pendingAutoReflows.delete(chat.id);
+      return false;
+    }
+    const mod = (chat.members || []).find((m) => m.role === "moderator" && m.engine === "agy");
+    if (!mod) {
+      this._pendingAutoReflows.delete(chat.id);
+      return false;
+    }
+
+    if (fromAbortMember && pending.deferredBatchFallback) {
+      const abortLine = `\n- 后续转交任务 @${fromAbortMember.label} 已中止：${String(abortReason || "手动中止").trim()}`;
+      pending.reflowPrompt = `${pending.reflowPrompt}${abortLine}`;
+    }
+
+    // Never flush a deferredBatchFallback while unrelated moderator turns end if delegated workers are still active.
+    if (this._hasOtherActiveNonModeratorAgyWork(chat, "") || this._getRunningBatchesForChat(chat).length > 0) {
+      if (!pending.deferredBatchFallback) {
+        this._pendingAutoReflows.delete(chat.id);
+      }
+      return false;
+    }
+    if (pending.deferredBatchFallback && !fromAbortMember) {
+      return false;
+    }
+    if (this._hasPendingWorkerQuestionSince(chat, mod.id, pending.lastModIdx ?? -1, pending.lastModTs ?? 0)) {
+      this._pendingAutoReflows.delete(chat.id);
+      return false;
+    }
+
+    const modKey = this._runtimeKey(chat.id, mod.id);
+    const modRt = this._runtimes.get(modKey);
+    if (modRt?.busy || modRt?.inTurn || (this._queues.get(modKey) || []).length > 0) {
+      if (fromAbortMember && pending.deferredBatchFallback) {
+        pending.deferredBatchFallback = false;
+      }
+      return false;
+    }
+
+    this._pendingAutoReflows.delete(chat.id);
+    void this._enqueueMemberTurn(chat.id, mod.id, {
+      triggerPrompt: pending.reflowPrompt,
+      fromLabel: "子角色完工回流",
+      isAutoHandoff: true,
+      interrupt: false,
+    }).catch((err) => {
+      this.logger.error?.(`[collab] pending auto-reflow callback to ${mod.label} failed: ${err.message}`);
+    });
+    return true;
+  }
+
+  _maybeAutoReflowWorkerToModerator(chat, member, { job = null, actionResults = [], hasDeferredReflowAction = false } = {}) {
+    if (!chat || !member || member.role === "moderator" || member.engine !== "agy") return false;
+    if (this._stopping || this._stopped || !this._isChatLive(chat) || chat.status === "archived") return false;
+    if (job?.batchId) return false;
+    if (hasDeferredReflowAction) return false;
+
+    const hasSucceededMrMerged = actionResults.some((r) => r && r.ok === true && r.type === "mr_merged");
+    const isEligibleTrigger =
+      job?.isAutoHandoff === true || (Boolean(job?.mrContext?.mrMemberId) && hasSucceededMrMerged);
+    if (!isEligibleTrigger) return false;
+
+    const mod = (chat.members || []).find((m) => m.role === "moderator" && m.engine === "agy");
+    if (!mod) return false;
+
+    const selfKey = this._runtimeKey(chat.id, member.id);
+    if ((this._queues.get(selfKey) || []).length > 0) return false;
+    if (this._hasOtherActiveNonModeratorAgyWork(chat, member.id)) return false;
+    if (this._getRunningBatchesForChat(chat).length > 0) return false;
+
+    const { lastModIdx, lastModTs, reflowPrompt } = this._buildAutoReflowContext(chat, member, mod);
+    if (this._hasPendingWorkerQuestionSince(chat, mod.id, lastModIdx, lastModTs)) {
+      this._pendingAutoReflows.delete(chat.id);
+      return false;
+    }
+
+    const modKey = this._runtimeKey(chat.id, mod.id);
+    const modRt = this._runtimes.get(modKey);
+    if (modRt?.busy || modRt?.inTurn || (this._queues.get(modKey) || []).length > 0) {
+      this._pendingAutoReflows.set(chat.id, {
+        memberId: member.id,
+        memberLabel: member.label,
+        reflowPrompt,
+        requestedAt: Date.now(),
+        deferredBatchFallback: false,
+        lastModIdx,
+        lastModTs,
+      });
+      return false;
+    }
+
+    this._pendingAutoReflows.delete(chat.id);
+    void this._enqueueMemberTurn(chat.id, mod.id, {
+      triggerPrompt: reflowPrompt,
+      fromLabel: "子角色完工回流",
+      isAutoHandoff: true,
+      interrupt: false,
+    }).catch((err) => {
+      this.logger.error?.(`[collab] auto-reflow callback to ${mod.label} failed: ${err.message}`);
+    });
+    return true;
+  }
+
   _settleBatchTask(chat, batchId, taskId, status, resultSnippet = "", meta = {}) {
     if (!chat || !batchId || !taskId) return false;
     const entry = this._activeBatches.get(batchId);
@@ -10235,8 +10616,9 @@ export class CollabChatManager {
     task.finishedAt = Date.now();
     task.resultSnippet = String(resultSnippet || "").replace(/\s+/g, " ").trim().slice(0, 200);
     if (meta && typeof meta === "object") {
-      if (meta.skipModeratorWrapup !== undefined) task.skipModeratorWrapup = Boolean(meta.skipModeratorWrapup);
       if (meta.tier) task.tier = String(meta.tier);
+      if (meta.deferredReflow !== undefined) task.deferredReflow = Boolean(meta.deferredReflow);
+      if (meta.handedOffToWorker !== undefined) task.handedOffToWorker = Boolean(meta.handedOffToWorker);
     }
 
     if (chat.checkpoint) {
@@ -10279,14 +10661,69 @@ export class CollabChatManager {
 
     if (!this._isChatLive(chat) || chat.status === "archived") return;
 
+    // Auto-tracked moderator handoff/invite_role batches: suppress redundant/premature wake-up when
+    // every task explicitly handed off/waited (e.g. dev -> mod, ask_user_question, browser_watch),
+    // or when a worker handed off to another active non-moderator agy worker (Scenario B will reflow at chain end).
+    if (batch.autoDispatchBatch === true) {
+      const allDeferred =
+        batch.tasks.length > 0 && batch.tasks.every((t) => t.status === "done" && t.deferredReflow === true);
+      const handedOffToActiveWorker =
+        failed === 0 &&
+        aborted === 0 &&
+        batch.tasks.some((t) => t.handedOffToWorker === true) &&
+        this._hasOtherActiveNonModeratorAgyWork(chat, "");
+      if (allDeferred || handedOffToActiveWorker) {
+        batch.autoReflowDeferred = true;
+        if (handedOffToActiveWorker && !allDeferred) {
+          const statusMap = { done: "完成", error: "失败", aborted: "中止" };
+          const mod = (chat.members || []).find((m) => m.role === "moderator" && m.engine === "agy");
+          let lastModIdx = -1;
+          let lastModTs = 0;
+          if (mod) {
+            const timeline = Array.isArray(chat.timeline) ? chat.timeline : [];
+            for (let i = timeline.length - 1; i >= 0; i -= 1) {
+              const e = timeline[i];
+              if (e && e.kind === "member" && (e.sender?.role === "moderator" || e.sender?.memberId === mod.id)) {
+                lastModIdx = i;
+                lastModTs = Number(e.ts || 0);
+                break;
+              }
+            }
+          }
+          const taskLines = batch.tasks.map((t) => {
+            const spec = t.specialty ? `（${t.specialty}）` : "";
+            return `- @${t.memberLabel}${spec} [${statusMap[t.status] || t.status}]：${t.resultSnippet || "（无摘要）"}`;
+          });
+          this._pendingAutoReflows.set(chat.id, {
+            memberId: "",
+            memberLabel: batch.title,
+            reflowPrompt: [
+              `[协作派发汇总：${batch.title}（后续转交任务中止兜底）]`,
+              ...taskLines,
+              "",
+              "以上派发任务已完成，其转交的下游任务已中止；请核查并决定下一步。",
+            ].join("\n"),
+            requestedAt: Date.now(),
+            deferredBatchFallback: true,
+            lastModIdx,
+            lastModTs,
+          });
+        }
+        if (completed > 0) {
+          this._scheduleMemoryDistill(chat, "batch_done", { delayMs: 10000 });
+        }
+        return;
+      }
+    }
+
     const statusSummaryParts = [`${completed}/${total} 完成`];
     if (failed > 0) statusSummaryParts.push(`${failed} 失败`);
     if (aborted > 0) statusSummaryParts.push(`${aborted} 中止`);
 
     this._appendTimeline(chat, {
       kind: "system",
-      sender: { memberId: "system", role: "system", label: "并行分工", roleTag: "" },
-      text: `并行批次「${batch.title}」已汇总（${statusSummaryParts.join(" · ")}）`,
+      sender: { memberId: "system", role: "system", label: batch.autoDispatchBatch ? "协作派发" : "并行分工", roleTag: "" },
+      text: `${batch.autoDispatchBatch ? "派发" : "并行批次"}「${batch.title}」已汇总（${statusSummaryParts.join(" · ")}）`,
       level: failed > 0 ? "warn" : "info",
       meta: {
         eventType: "dispatch_batch_done",
@@ -10312,22 +10749,6 @@ export class CollabChatManager {
       }
       return;
     }
-    // Lightweight fast-path: when a single-worker batch finishes cleanly with skipModeratorWrapup,
-    // and caller did not explicitly force notifyOnAllDone=true or autoReplyOnComplete, skip redundant
-    // second-round moderator prose wrap-up.
-    const canSkipSingleWorkerWrapup =
-      total === 1 &&
-      completed === 1 &&
-      failed === 0 &&
-      aborted === 0 &&
-      batch.tasks[0]?.skipModeratorWrapup === true &&
-      batch.notifyOnAllDoneExplicit !== true &&
-      !chat.linkedSession?.autoReplyOnComplete;
-    if (canSkipSingleWorkerWrapup) {
-      batch.fastPathWrapupSkipped = true;
-      this._scheduleMemoryDistill(chat, "batch_done", { delayMs: 10000 });
-      return;
-    }
     if (completed > 0) {
       this._scheduleMemoryDistill(chat, "batch_done", { delayMs: 10000 });
     }
@@ -10343,8 +10764,9 @@ export class CollabChatManager {
       return `- @${t.memberLabel}${spec} [${st}]：${snip}`;
     });
 
+    const fanInTitle = batch.autoDispatchBatch ? "协作派发汇总" : "并行分工批次汇总";
     const fanInPrompt = [
-      `[并行分工批次汇总：${batch.title}（${statusSummaryParts.join(" · ")}）]`,
+      `[${fanInTitle}：${batch.title}（${statusSummaryParts.join(" · ")}）]`,
       ...reportLines,
       "",
       "请综合以上全部并行结果进行验收与下一步决策：如需测试验证可分配测试角色，如发现缺口/失败可精准交办对应研发，如已全部达标请直接向主人总结汇报（必要时可用 dismiss_role 清理不再需要的空闲动态角色）。",
@@ -10352,7 +10774,7 @@ export class CollabChatManager {
 
     void this._enqueueMemberTurn(chat.id, mod.id, {
       triggerPrompt: fanInPrompt,
-      fromLabel: "并行分工汇总",
+      fromLabel: fanInTitle,
       isAutoHandoff: true,
       interrupt: false,
     }).catch((err) => {
@@ -10399,7 +10821,20 @@ export class CollabChatManager {
 
       const specialty = normalizeSpecialty(raw.specialty || raw.focus);
       const ownedPaths = normalizeOwnedPaths(raw.ownedPaths);
-      const taskText = String(raw.task || raw.initialMessage || raw.message || "").trim();
+      const taskText = firstNonEmptyString(
+        raw.task,
+        raw.initialMessage,
+        raw.message,
+        raw.prompt,
+        raw.instructions,
+        raw.instruction,
+        raw.description,
+      );
+      if (!taskText) {
+        const missingDesc = String(raw.label || raw.name || specialty || ROLE_TEMPLATES[role]?.label || role).trim();
+        skippedNotes.push(`未启动「${missingDesc}」（缺少 workers[].task 字段）`);
+        continue;
+      }
       const taskSummary = normalizeCurrentTask(raw.taskSummary || raw.currentTask || taskText);
       const cwd = String(raw.cwd || "").trim();
       const model = String(raw.model || "").trim();
@@ -10494,12 +10929,20 @@ export class CollabChatManager {
       });
     }
 
-    if (allocations.length === 0) {
-      const summary = [...capNotes, ...skippedNotes].filter(Boolean).join("；") || "无有效分工项";
+    const dispatched = allocations.filter((a) => Boolean(a.taskText));
+    if (dispatched.length === 0) {
+      const hasMissingTask = skippedNotes.some((n) => n.includes("缺少 workers[].task"));
+      const summary =
+        [...capNotes, ...skippedNotes].filter(Boolean).join("；") ||
+        "缺少 workers[].task 字段导致未启动任何任务";
       return {
         type: "allocate_roles",
         ok: false,
-        label: !effScaling.enabled ? "动态扩容已关闭，未分配角色" : "未分配任何角色",
+        label: hasMissingTask
+          ? "未启动任何任务（缺少 workers[].task）"
+          : !effScaling.enabled
+            ? "动态扩容已关闭，未分配角色"
+            : "未分配任何角色",
         summary,
         batchId: "",
         planTitle,
@@ -10508,7 +10951,6 @@ export class CollabChatManager {
       };
     }
 
-    const dispatched = allocations.filter((a) => Boolean(a.taskText));
     let batch = null;
     if (dispatched.length > 0) {
       const batchId = this._nextId("batch");
@@ -10629,7 +11071,7 @@ export class CollabChatManager {
       type: "allocate_roles",
       ok: true,
       label: labelStr,
-      summary: summaryStr.slice(0, 200),
+      summary: summaryStr.slice(0, 300),
       batchId: batch?.id || "",
       planTitle,
       reason,
@@ -10883,12 +11325,41 @@ export class CollabChatManager {
               ...(invitePreferredReviewer ? { preferredReviewer: invitePreferredReviewer } : {}),
               requestInitialReview: action.requestInitialReview,
               ...(inviteNote ? { note: inviteNote } : {}),
-              initialMessage: action.initialMessage || action.prompt || "",
+              initialMessage: firstNonEmptyString(action.initialMessage, action.prompt, action.task, action.message),
             },
             {
               invitedBy: actor.label,
               allocatedBy: actor.role === "moderator" ? "moderator" : actor.id,
               bypassCap: false,
+              onEnqueueTurn: turnCtx?.handoffTargets
+                ? (targetMember, enqueueOpts) => {
+                    if (!targetMember) return false;
+                    if (turnCtx.handoffTargets.has(targetMember.id)) return false;
+                    turnCtx.handoffTargets.add(targetMember.id);
+                    if (
+                      actor.role === "moderator" &&
+                      Array.isArray(turnCtx.deferredDispatches) &&
+                      targetMember.engine === "agy" &&
+                      targetMember.role !== "moderator" &&
+                      targetMember.id !== actor.id
+                    ) {
+                      turnCtx.deferredDispatches.push({
+                        member: targetMember,
+                        taskId: this._nextId("task"),
+                        taskSummary: normalizeCurrentTask(enqueueOpts?.triggerPrompt || ""),
+                        mode: "invite_role",
+                        enqueueOpts,
+                      });
+                    } else {
+                      void this._enqueueMemberTurn(chat.id, targetMember.id, enqueueOpts).catch((err) => {
+                        this.logger.error?.(
+                          `[collab] initialMessage for ${targetMember.label} failed: ${err.message}`,
+                        );
+                      });
+                    }
+                    return true;
+                  }
+                : null,
             },
           );
           const mrBadge = res.member.mr
@@ -10899,6 +11370,7 @@ export class CollabChatManager {
           return {
             ...base,
             ok: true,
+            enqueued: Boolean(res.enqueued),
             label: res.reused ? `已复用 ${res.member.label}` : `已拉入 ${res.member.label}`,
             summary: res.member.role === "mr_review" ? mrBadge : res.member.specialty || res.member.roleTag,
             memberId: res.member.id,
@@ -10923,7 +11395,7 @@ export class CollabChatManager {
           if (!target) throw new Error(`群内找不到目标角色: ${action.target}`);
           if (target.id === actor.id) throw new Error("不能向自己发起交接");
 
-          const msgText = String(action.message || action.text || "").trim();
+          const msgText = firstNonEmptyString(action.message, action.text);
           if (!msgText) throw new Error("handoff 缺少 message 内容");
 
           if (target.engine === "mr_gateway") {
@@ -10951,6 +11423,7 @@ export class CollabChatManager {
             return {
               ...base,
               ok: false,
+              deduplicated: true,
               label: `同轮重复交接 @${target.label} 已忽略`,
               summary: "单轮内同一目标仅执行一次交接",
             };
@@ -10961,7 +11434,7 @@ export class CollabChatManager {
           const targetWasBusy = Boolean(this._runtimes.get(targetKey)?.busy || this._runtimes.get(targetKey)?.inTurn);
           const shouldClearQueue = action.clearQueue === true;
 
-          void this._enqueueMemberTurn(chat.id, target.id, {
+          const enqueueOpts = {
             triggerPrompt: msgText,
             fromLabel: actor.label,
             ownerEntryId: sourceEntry.id,
@@ -10976,9 +11449,25 @@ export class CollabChatManager {
             clearQueue: shouldClearQueue,
             interruptReason: `收到来自「${actor.label}」的优先打断交接`,
             isAutoHandoff: true,
-          }).catch((err) => {
-            this.logger.error?.(`[collab] handoff to ${target.label} failed: ${err.message}`);
-          });
+          };
+          if (
+            actor.role === "moderator" &&
+            Array.isArray(turnCtx?.deferredDispatches) &&
+            target.engine === "agy" &&
+            target.role !== "moderator"
+          ) {
+            turnCtx.deferredDispatches.push({
+              member: target,
+              taskId: this._nextId("task"),
+              taskSummary: normalizeCurrentTask(msgText),
+              mode: "handoff",
+              enqueueOpts,
+            });
+          } else {
+            void this._enqueueMemberTurn(chat.id, target.id, enqueueOpts).catch((err) => {
+              this.logger.error?.(`[collab] handoff to ${target.label} failed: ${err.message}`);
+            });
+          }
 
           const handoffLabel = targetWasBusy
             ? shouldInterrupt
@@ -11377,6 +11866,7 @@ export class CollabChatManager {
               return {
                 ...base,
                 ok: false,
+                continuationEnqueued: true,
                 label: `未找到对话 ${targetId}`,
                 summary: "已将查询结果回喂继续处理",
               };
@@ -11385,6 +11875,7 @@ export class CollabChatManager {
             return {
               ...base,
               ok: true,
+              continuationEnqueued: true,
               label: `已读取对话「${target.title}」`,
               summary: `${statusTag} · ${ctx?.messages?.length || 0}/${ctx?.totalMessages || 0} 条消息${query ? ` · 聚焦「${query}」` : ""}`,
             };
@@ -11417,6 +11908,7 @@ export class CollabChatManager {
             return {
               ...base,
               ok: true,
+              continuationEnqueued: true,
               label: `已检索跨对话「${query}」`,
               summary: `命中 ${results.length} 个对话`,
             };
@@ -11473,6 +11965,7 @@ export class CollabChatManager {
           return {
             ...base,
             ok: true,
+            continuationEnqueued: true,
             label: `已检索长期记忆「${query || "全部"}」`,
             summary: `命中 ${retrieved.selected.length} 条记忆`,
           };
@@ -11511,6 +12004,7 @@ export class CollabChatManager {
           return {
             ...base,
             ok: Boolean(mem),
+            continuationEnqueued: true,
             label: mem ? `已读取长期记忆「${mem.title}」` : `未找到记忆 ${memoryId}`,
             summary: mem ? `${mem.kind} · ${mem.scope === "repo" ? mem.repoKey : "全局"}` : "已通知角色继续",
           };
