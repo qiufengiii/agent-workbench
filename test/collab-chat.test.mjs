@@ -1936,22 +1936,56 @@ test("Cross-chat reference attachment (chat_ref) injects archived chat context i
 });
 
 
-test("lookup_chat action supports search + read modes across archived chats and enforces 3-step loop guardrail", async () => {
+test("lookup_chat, search_memory, and read_memory allow >3 consecutive calls without chain limit", async () => {
   const dir = makeTempDir("wb-lookup-chat-");
   const seenPrompts = [];
 
+  const memoryStore = new MemoryStore({
+    rootDir: dir,
+    storageDir: path.join(dir, "memories"),
+    logger: { log() {}, warn() {}, error() {} },
+  });
+  memoryStore.createMemory({
+    id: "mem_chain_1",
+    kind: "pitfall",
+    scope: "global",
+    roles: ["all"],
+    status: "active",
+    confidence: 0.9,
+    title: "分库分表幂等对账避坑",
+    summary: "超时后必须补偿幂等对账",
+    trigger: "分库分表事务补偿超时",
+    content: "CHAIN_MEMORY_DETAIL_OK",
+    tags: ["分库分表", "事务补偿"],
+  });
+
   let archivedId = "";
-  let guardrailLoop = false;
+  let chainMode = false;
+  let chainStep = 0;
 
   const mgr = new CollabChatManager({
     rootDir: dir,
+    memoryStore,
     sessionFactory: createFakeSessionFactory(async ({ chatId, prompt }) => {
       seenPrompts.push({ chatId, prompt });
       if (chatId === archivedId && prompt.includes("记录分库分表复盘")) {
         return "根因确认：分库分表事务补偿机制在超时后未重试幂等对账任务。";
       }
-      if (guardrailLoop) {
-        return '继续查历史。\n```group-actions\n[{"type":"lookup_chat","query":"事务补偿","includeArchived":true}]\n```';
+      if (chainMode) {
+        chainStep += 1;
+        if (chainStep === 1 || chainStep === 3) {
+          return `第 ${chainStep} 步检索历史。\n\`\`\`group-actions\n[{"type":"lookup_chat","query":"事务补偿","includeArchived":true}]\n\`\`\``;
+        }
+        if (chainStep === 2 || chainStep === 4) {
+          return `第 ${chainStep} 步读取历史。\n\`\`\`group-actions\n[{"type":"lookup_chat","chatId":"${archivedId}","query":"事务补偿"}]\n\`\`\``;
+        }
+        if (chainStep === 5) {
+          return '第 5 步检索记忆。\n```group-actions\n[{"type":"search_memory","query":"分库分表"}]\n```';
+        }
+        if (chainStep === 6) {
+          return '第 6 步读取记忆。\n```group-actions\n[{"type":"read_memory","memoryId":"mem_chain_1"}]\n```';
+        }
+        return "连续查阅链已顺利完成。";
       }
       if (prompt.includes("[跨对话读取结果（lookup_chat · read）]")) {
         return "已查明历史结论：分库分表事务补偿机制在超时后缺少幂等对账重试。";
@@ -1999,23 +2033,244 @@ test("lookup_chat action supports search + read modes across archived chats and 
     assert.equal(memberMsgs[1].actions?.[0]?.type, "lookup_chat");
     assert.equal(memberMsgs[1].actions?.[0]?.ok, true);
 
-    // 3. Guardrail: owner message resets chain count; 4th consecutive lookup_chat is blocked at cap=3
-    guardrailLoop = true;
-    const promptsBeforeGuardrail = seenPrompts.length;
-    await mgr.sendOwnerMessage(curChat.id, "开始触发查阅上限护栏测试");
+    // 3. Consecutive >3 lookup_chat / search_memory / read_memory chain succeeds without cap=3 block
+    chainMode = true;
+    const promptsBeforeChain = seenPrompts.length;
+    const msgsBeforeChain = mgr.getChat(curChat.id).timeline.filter((e) => e.kind === "member").length;
+    await mgr.sendOwnerMessage(curChat.id, "开始连续查阅链无上限测试");
 
     await waitFor(() =>
       mgr
         .getChat(curChat.id)
-        .timeline.some((e) =>
-          (e.actions || []).some((a) => a.type === "lookup_chat" && a.ok === false && a.label.includes("上限 (3)")),
-        ),
+        .timeline.some((e) => e.kind === "member" && e.text.includes("连续查阅链已顺利完成")),
     );
-    // Allow brief settle time to verify no extra turns fire after guardrail triggers
-    await new Promise((r) => setTimeout(r, 120));
-    const guardrailPrompts = seenPrompts.slice(promptsBeforeGuardrail);
-    // 1 initial turn + 3 lookup continuation turns = 4 turns total (4th turn's lookup_chat was blocked)
-    assert.equal(guardrailPrompts.length, 4);
+    await new Promise((r) => setTimeout(r, 80));
+
+    const chainPrompts = seenPrompts.slice(promptsBeforeChain);
+    // 1 initial turn + 6 lookup/memory continuation turns = 7 turns total
+    assert.equal(chainPrompts.length, 7);
+    assert.match(chainPrompts[6].prompt, /CHAIN_MEMORY_DETAIL_OK/);
+
+    const chainMsgs = mgr.getChat(curChat.id).timeline.filter((e) => e.kind === "member").slice(msgsBeforeChain);
+    const chainActions = chainMsgs.flatMap((m) => m.actions || []);
+    assert.deepEqual(
+      chainActions.map((a) => a.type),
+      ["lookup_chat", "lookup_chat", "lookup_chat", "lookup_chat", "search_memory", "read_memory"],
+    );
+    for (const act of chainActions) {
+      assert.equal(act.ok, true, `${act.type} should not be blocked`);
+      assert.equal(act.continuationEnqueued, true);
+      assert.doesNotMatch(String(act.label || ""), /上限 \(3\)|已达单轮上限/);
+    }
+  } finally {
+    await mgr.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("batched read_memory and mixed lookup actions merge into a single continuation turn with direct fallback", async () => {
+  const dir = makeTempDir("wb-batch-lookup-");
+  const seenPrompts = [];
+
+  const memoryStore = new MemoryStore({
+    rootDir: dir,
+    storageDir: path.join(dir, "memories"),
+    logger: { log() {}, warn() {}, error() {} },
+  });
+  for (let i = 1; i <= 4; i += 1) {
+    memoryStore.createMemory({
+      id: `mem_batch_${i}`,
+      kind: "pitfall",
+      scope: "global",
+      roles: ["all"],
+      status: "active",
+      confidence: 0.9,
+      title: `批量记忆 ${i}`,
+      summary: `第 ${i} 条批量记忆摘要`,
+      trigger: `批量读取场景 ${i}`,
+      content: `BATCH_MEM_PAYLOAD_${i}`,
+      tags: ["batch", `item${i}`],
+    });
+  }
+
+  let refChatId = "";
+  const mgr = new CollabChatManager({
+    rootDir: dir,
+    memoryStore,
+    sessionFactory: createFakeSessionFactory(async ({ chatId, prompt }) => {
+      seenPrompts.push({ chatId, prompt });
+      if (chatId === refChatId) {
+        return "归档参考记录：MIXED_LOOKUP_CHAT_PAYLOAD";
+      }
+      if (prompt.includes("批量读取四条记忆")) {
+        return (
+          "一次性读取 4 条记忆。\n```group-actions\n" +
+          JSON.stringify([
+            { type: "read_memory", memoryId: "mem_batch_1" },
+            { type: "read_memory", memoryId: "mem_batch_2" },
+            { type: "read_memory", memoryId: "mem_batch_3" },
+            { type: "read_memory", memoryId: "mem_batch_4" },
+          ]) +
+          "\n```"
+        );
+      }
+      if (prompt.includes("混合查阅对话和记忆")) {
+        return (
+          "同时查阅历史对话与记忆。\n```group-actions\n" +
+          JSON.stringify([
+            { type: "lookup_chat", chatId: refChatId, query: "MIXED_LOOKUP" },
+            { type: "read_memory", memoryId: "mem_batch_1" },
+          ]) +
+          "\n```"
+        );
+      }
+      if (prompt.includes("BATCH_MEM_PAYLOAD_4")) {
+        return "已合并读取 4 条记忆。";
+      }
+      if (prompt.includes("MIXED_LOOKUP_CHAT_PAYLOAD")) {
+        return "已合并完成混合查阅。";
+      }
+      return "收到。";
+    }),
+    logger: { log() {}, warn() {}, error() {} },
+  });
+
+  try {
+    const refChat = mgr.createChat({ title: "混合查阅目标对话", defaultCwd: dir });
+    refChatId = refChat.id;
+    await mgr.sendOwnerMessage(refChat.id, "写入一条参考消息");
+    await waitFor(() => mgr.getChat(refChat.id).timeline.some((e) => e.kind === "member"));
+
+    const chat = mgr.createChat({ title: "批量记忆读取测试", defaultCwd: dir });
+    const startIdx = seenPrompts.length;
+    await mgr.sendOwnerMessage(chat.id, "批量读取四条记忆");
+    await waitFor(() =>
+      mgr.getChat(chat.id).timeline.some((e) => e.kind === "member" && e.text.includes("已合并读取 4 条记忆")),
+    );
+    await new Promise((r) => setTimeout(r, 80));
+
+    const batchPrompts = seenPrompts.slice(startIdx).filter((p) => p.chatId === chat.id);
+    assert.equal(batchPrompts.length, 2, "4 read_memory actions in one turn must merge into 1 continuation turn");
+    const mergedPrompt = batchPrompts[1].prompt;
+    let lastPos = -1;
+    for (let i = 1; i <= 4; i += 1) {
+      assert.ok(mergedPrompt.includes(`批量记忆 ${i}`), `missing title ${i}`);
+      const pos = mergedPrompt.indexOf(`BATCH_MEM_PAYLOAD_${i}`);
+      assert.ok(pos > lastPos, `payload ${i} must appear in order`);
+      lastPos = pos;
+    }
+
+    const firstMsg = mgr.getChat(chat.id).timeline.find((e) => e.kind === "member");
+    assert.equal(firstMsg.actions?.length, 4);
+    for (const act of firstMsg.actions) {
+      assert.equal(act.type, "read_memory");
+      assert.equal(act.ok, true);
+      assert.equal(act.continuationEnqueued, true);
+    }
+
+    // Mixed lookup_chat + read_memory in one turn uses combined label "跨对话/记忆查阅结果"
+    const mixedStartIdx = seenPrompts.length;
+    await mgr.sendOwnerMessage(chat.id, "混合查阅对话和记忆");
+    await waitFor(() =>
+      mgr.getChat(chat.id).timeline.some((e) => e.kind === "member" && e.text.includes("已合并完成混合查阅")),
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    const mixedPrompts = seenPrompts.slice(mixedStartIdx).filter((p) => p.chatId === chat.id);
+    assert.equal(mixedPrompts.length, 2);
+    assert.match(mixedPrompts[1].prompt, /跨对话\/记忆查阅结果/);
+    assert.ok(mixedPrompts[1].prompt.includes("MIXED_LOOKUP_CHAT_PAYLOAD"));
+    assert.ok(mixedPrompts[1].prompt.includes("BATCH_MEM_PAYLOAD_1"));
+
+    // Direct _executeGroupAction without turnCtx falls back to enqueueing continuation immediately
+    const rawChat = mgr.getRawChat(chat.id);
+    const mod = rawChat.members.find((m) => m.role === "moderator");
+    const directStartIdx = seenPrompts.length;
+    const directRes = await mgr._executeGroupAction(
+      rawChat,
+      mod,
+      { type: "read_memory", memoryId: "mem_batch_2" },
+      firstMsg,
+      null,
+    );
+    assert.equal(directRes.ok, true);
+    assert.equal(directRes.continuationEnqueued, true);
+    await waitFor(() => seenPrompts.length === directStartIdx + 1);
+    assert.ok(seenPrompts[directStartIdx].prompt.includes("BATCH_MEM_PAYLOAD_2"));
+  } finally {
+    await mgr.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("_forwardMrFeedbackToDev continues past default maxSafetyRounds (18) without hard circuit breaker", async () => {
+  const dir = makeTempDir("wb-mr-no-cap-");
+  const devPrompts = [];
+  const sentGroupMsgs = [];
+  const mockGateway = {
+    sendGroupMessage: async ({ text }) => {
+      sentGroupMsgs.push(text);
+      return { ok: true, text, mentions: [], sentMsgIds: [`mr-out-${sentGroupMsgs.length}`] };
+    },
+    stop() {},
+  };
+
+  const mgr = new CollabChatManager({
+    rootDir: dir,
+    sessionFactory: createFakeSessionFactory(async ({ role, prompt }) => {
+      if (role === "dev") {
+        devPrompts.push(prompt);
+        return '已修复第 19 轮问题。\n```group-actions\n[{"type":"handoff","target":"MR评审","message":"!901 已修复第 19 轮问题，请复审核准"}]\n```';
+      }
+      return "收到";
+    }),
+    logger: { log() {}, warn() {}, error() {} },
+  });
+  mgr.attach({ codeReviewGateway: mockGateway });
+
+  try {
+    const chat = mgr.createChat({ title: "MR 超过 18 轮测试", defaultCwd: dir, initialRoles: ["dev"] });
+    const rawChat = mgr.getRawChat(chat.id);
+    const mrMember = {
+      id: "mem_mr_901",
+      role: "mr_review",
+      engine: "mr_gateway",
+      label: "MR评审",
+      roleTag: "MR 评审",
+      status: "reviewing",
+      mr: {
+        repoId: "acme/demo-server",
+        mrId: "901",
+        repoName: "demo-server",
+        title: "fix: 轮次测试",
+        mrUrl: "https://example.com/mr/901",
+        sourceBranch: "fix/round",
+        targetBranch: "main",
+        groupSessionId: "4_review_group",
+        currentReviewer: { id: "rev-1", name: "Reviewer-X" },
+        round: 18,
+        sameRootCauseStreak: 0,
+        checkpointsSummary: {},
+      },
+    };
+    rawChat.members.push(mrMember);
+
+    await mgr._forwardMrFeedbackToDev(rawChat, mrMember, {
+      source: "external_callback",
+      reviewerName: "Reviewer-X",
+      feedbackText: "第 19 轮仍有真实边界问题需要修复",
+    });
+
+    await waitFor(() => devPrompts.length === 1 && sentGroupMsgs.length === 1 && mrMember.mr.round >= 19);
+    assert.match(devPrompts[0], /深度全局根因复盘模式 \| 第 19 轮/);
+    assert.ok(devPrompts[0].includes("第 19 轮仍有真实边界问题需要修复"));
+    assert.equal(mrMember.status, "reviewing");
+    assert.equal(mrMember.mr.round, 19);
+    assert.equal(mrMember.mr.deepAuditMode, true);
+    assert.ok(!mrMember.mr.lastError);
+    assert.equal(
+      rawChat.timeline.some((e) => /已达到安全上限|达到安全轮次上限|已停止自动唤醒研发/.test(String(e.text || "") + String(e.subtitle || ""))),
+      false,
+    );
   } finally {
     await mgr.stop();
     fs.rmSync(dir, { recursive: true, force: true });

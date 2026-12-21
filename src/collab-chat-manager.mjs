@@ -7190,8 +7190,7 @@ export class CollabChatManager {
             ? "请结合附带的引用对话上下文进行分析与推进。"
             : `请查看附带的 ${cleanAttachments.length} 个附件并分析。`);
 
-    // Owner input always resets lookup chain guardrail & unread counter
-    chat._lookupChainCount = 0;
+    // Owner input always resets unread counter
     chat.unreadCount = 0;
 
     const normalizedReplyTo = this._enrichReplyTo(chat, replyTo);
@@ -7446,7 +7445,6 @@ export class CollabChatManager {
       routedFallback,
     });
 
-    chat._lookupChainCount = 0;
     chat.unreadCount = 0;
 
     const ownerEntry = this._appendTimeline(chat, {
@@ -9597,6 +9595,7 @@ export class CollabChatManager {
               ownerEntry,
               mode: job.modeOverride || member.mode,
               deferredDispatches: carriedDeferred,
+              pendingLookupContinuations: [],
             };
             if (actions.length > 0) {
               for (const act of actions) {
@@ -9617,6 +9616,27 @@ export class CollabChatManager {
                 }
               }
               this._emitChatUpdated(chat, { persist: false });
+              if (turnCtx.pendingLookupContinuations.length > 0) {
+                const pending = turnCtx.pendingLookupContinuations.splice(0);
+                const combinedPrompt =
+                  pending.length === 1
+                    ? pending[0].prompt
+                    : pending.map((item) => item.prompt).join("\n\n");
+                const uniqueLabels = [...new Set(pending.map((item) => item.fromLabel).filter(Boolean))];
+                const combinedFromLabel =
+                  uniqueLabels.length === 1 ? uniqueLabels[0] : "跨对话/记忆查阅结果";
+                void this._enqueueMemberTurn(chat.id, member.id, {
+                  triggerPrompt: combinedPrompt,
+                  fromLabel: combinedFromLabel,
+                  ownerEntryId: msgEntry.id,
+                  isAutoHandoff: true,
+                  interrupt: false,
+                }).catch((err) => {
+                  this.logger.error?.(
+                    `[collab] lookup/memory continuation failed for ${member.label}: ${err.message}`,
+                  );
+                });
+              }
             }
 
             // Auto-promote unanswered native `ask_question` tool calls when turn did not already emit an ask_user_question action
@@ -11144,6 +11164,22 @@ export class CollabChatManager {
       };
     }
 
+    const queueLookupContinuation = (followUpPrompt, fromLabel, logTag) => {
+      if (turnCtx && Array.isArray(turnCtx.pendingLookupContinuations)) {
+        turnCtx.pendingLookupContinuations.push({ prompt: followUpPrompt, fromLabel });
+        return;
+      }
+      void this._enqueueMemberTurn(chat.id, actor.id, {
+        triggerPrompt: followUpPrompt,
+        fromLabel,
+        ownerEntryId: sourceEntry.id,
+        isAutoHandoff: true,
+        interrupt: false,
+      }).catch((err) => {
+        this.logger.error?.(`[collab] ${logTag} continuation failed for ${actor.label}: ${err.message}`);
+      });
+    };
+
     try {
       switch (type) {
         case "allocate_roles": {
@@ -11863,16 +11899,6 @@ export class CollabChatManager {
         }
 
         case "lookup_chat": {
-          const MAX_LOOKUP_CHAIN = 3;
-          if ((chat._lookupChainCount || 0) >= MAX_LOOKUP_CHAIN) {
-            return {
-              ...base,
-              ok: false,
-              label: `跨对话查阅已达单轮上限 (${MAX_LOOKUP_CHAIN})`,
-              summary: "请直接基于已有信息回答或提示主人手动引用",
-            };
-          }
-
           const targetId = String(action.chatId || "").trim();
           const query = String(action.query || "").trim();
 
@@ -11890,16 +11916,7 @@ export class CollabChatManager {
               query,
               context: ctx,
             });
-            chat._lookupChainCount = (chat._lookupChainCount || 0) + 1;
-            void this._enqueueMemberTurn(chat.id, actor.id, {
-              triggerPrompt: followUpPrompt,
-              fromLabel: "跨对话查阅结果",
-              ownerEntryId: sourceEntry.id,
-              isAutoHandoff: true,
-              interrupt: false,
-            }).catch((err) => {
-              this.logger.error?.(`[collab] lookup_chat continuation failed for ${actor.label}: ${err.message}`);
-            });
+            queueLookupContinuation(followUpPrompt, "跨对话查阅结果", "lookup_chat");
 
             if (!target) {
               return {
@@ -11934,16 +11951,7 @@ export class CollabChatManager {
               query,
               results,
             });
-            chat._lookupChainCount = (chat._lookupChainCount || 0) + 1;
-            void this._enqueueMemberTurn(chat.id, actor.id, {
-              triggerPrompt: followUpPrompt,
-              fromLabel: "跨对话查阅结果",
-              ownerEntryId: sourceEntry.id,
-              isAutoHandoff: true,
-              interrupt: false,
-            }).catch((err) => {
-              this.logger.error?.(`[collab] lookup_chat continuation failed for ${actor.label}: ${err.message}`);
-            });
+            queueLookupContinuation(followUpPrompt, "跨对话查阅结果", "lookup_chat");
             return {
               ...base,
               ok: true,
@@ -11959,15 +11967,6 @@ export class CollabChatManager {
         case "search_memory": {
           const store = this.deps.memoryStore;
           if (!store) throw new Error("长期记忆库未启用");
-          const MAX_LOOKUP_CHAIN = 3;
-          if ((chat._lookupChainCount || 0) >= MAX_LOOKUP_CHAIN) {
-            return {
-              ...base,
-              ok: false,
-              label: `记忆检索已达单轮上限 (${MAX_LOOKUP_CHAIN})`,
-              summary: "请直接基于已有信息继续回答",
-            };
-          }
           const query = String(action.query || "").trim();
           const rawCfg = this.deps.getRawConfig?.() || {};
           const repoMap = rawCfg?.mrReview?.repoMap || {};
@@ -11991,16 +11990,7 @@ export class CollabChatManager {
             query,
             results: retrieved.selected,
           });
-          chat._lookupChainCount = (chat._lookupChainCount || 0) + 1;
-          void this._enqueueMemberTurn(chat.id, actor.id, {
-            triggerPrompt: followUpPrompt,
-            fromLabel: "长期记忆检索结果",
-            ownerEntryId: sourceEntry.id,
-            isAutoHandoff: true,
-            interrupt: false,
-          }).catch((err) => {
-            this.logger.error?.(`[collab] search_memory continuation failed for ${actor.label}: ${err.message}`);
-          });
+          queueLookupContinuation(followUpPrompt, "长期记忆检索结果", "search_memory");
           return {
             ...base,
             ok: true,
@@ -12013,15 +12003,6 @@ export class CollabChatManager {
         case "read_memory": {
           const store = this.deps.memoryStore;
           if (!store) throw new Error("长期记忆库未启用");
-          const MAX_LOOKUP_CHAIN = 3;
-          if ((chat._lookupChainCount || 0) >= MAX_LOOKUP_CHAIN) {
-            return {
-              ...base,
-              ok: false,
-              label: `记忆读取已达单轮上限 (${MAX_LOOKUP_CHAIN})`,
-              summary: "请直接基于已有信息继续回答",
-            };
-          }
           const memoryId = String(action.memoryId || action.id || "").trim();
           if (!memoryId) throw new Error("read_memory 缺少 memoryId");
           const mem = store.getMemory(memoryId);
@@ -12030,16 +12011,7 @@ export class CollabChatManager {
             mode: "read",
             memory: mem,
           });
-          chat._lookupChainCount = (chat._lookupChainCount || 0) + 1;
-          void this._enqueueMemberTurn(chat.id, actor.id, {
-            triggerPrompt: followUpPrompt,
-            fromLabel: "长期记忆详情",
-            ownerEntryId: sourceEntry.id,
-            isAutoHandoff: true,
-            interrupt: false,
-          }).catch((err) => {
-            this.logger.error?.(`[collab] read_memory continuation failed for ${actor.label}: ${err.message}`);
-          });
+          queueLookupContinuation(followUpPrompt, "长期记忆详情", "read_memory");
           return {
             ...base,
             ok: Boolean(mem),
@@ -12807,23 +12779,6 @@ export class CollabChatManager {
     const dev = this._findPairedDev(chat, mrMember);
     const mod = chat.members.find((m) => m.role === "moderator");
     const targetMember = dev || mod;
-
-    if (!skipRoundIncrement && (mr.round || 0) >= this._config.maxSafetyRounds) {
-      mrMember.status = "failed";
-      mr.lastError = `已达到安全上限 ${this._config.maxSafetyRounds} 轮仍未通过核准`;
-      this._appendTimeline(
-        chat,
-        {
-          kind: "member",
-          sender: { memberId: mrMember.id, role: "mr_review", label: mrMember.label, roleTag: "MR 评审" },
-          subtitle: "达到安全轮次上限",
-          text: `${mr.repoName} !${mr.mrId} 已连续跟进 ${mr.round} 轮仍未合入，已停止自动唤醒研发；请在群里人工确认后继续。`,
-          level: "error",
-        },
-        { incrementUnread: true },
-      );
-      return;
-    }
 
     const candidateRound = skipRoundIncrement ? mr.round || 0 : (mr.round || 0) + 1;
     const candidateDeepAudit =
