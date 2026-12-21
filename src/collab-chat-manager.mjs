@@ -12671,7 +12671,10 @@ export class CollabChatManager {
       const shortReason = extractShortMrMergeReason(mr, reasonText);
       await this.deps.mrGateway?.notifyFinal?.({
         title: `MR !${mr.mrId} 已合入`,
+        subtitle: chat.title || "",
         body: `${mr.repoName} !${mr.mrId} — ${mr.title}\n分支：${mr.sourceBranch} → ${mr.targetBranch}${shortReason ? ` · ${shortReason}` : ""}`,
+        chatId: chat.id,
+        itemId: `mr-merged-${mr.mrId}-${chat.id}`,
       });
     }
   }
@@ -12749,7 +12752,10 @@ export class CollabChatManager {
     );
     await this.deps.mrGateway?.notifyFinal?.({
       title: `MR !${mr.mrId} 已核准待合并`,
+      subtitle: chat.title || "",
       body: `${mr.repoName} !${mr.mrId} — ${mr.title} 全部卡点通过，等待确认合并。`,
+      chatId: chat.id,
+      itemId: `mr-approved-${mr.mrId}-${chat.id}`,
     });
   }
 
@@ -13397,7 +13403,10 @@ export class CollabChatManager {
         );
         await this.deps.mrGateway?.notifyFinal?.({
           title: `MR !${mr.mrId} 无在线评审 Agent`,
+          subtitle: chat.title || "",
           body: `${mr.repoName} !${mr.mrId} 全部候选评审 Agent 均离线，请稍后手动改派。`,
+          chatId: chat.id,
+          itemId: `mr-no-reviewer-${mr.mrId}-${chat.id}`,
         });
         return;
       }

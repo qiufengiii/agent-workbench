@@ -21562,7 +21562,26 @@ async function loadInitialData() {
       const wsRes = await api("/api/workspaces").catch(() => ({ workspaces: [] }));
       state.workspaces = Array.isArray(wsRes?.workspaces) ? wsRes.workspaces : [];
     }
-    state.chats = (ch.chats || []).slice().sort(compareCollabChatsDesc);
+    const incomingChats = Array.isArray(ch.chats) ? ch.chats : [];
+    const incomingIds = new Set(incomingChats.map((c) => c?.id).filter(Boolean));
+    const prevFullById = new Map();
+    const extraChats = [];
+    for (const prev of state.chats) {
+      if (!prev?.id) continue;
+      if (!prev._summary) prevFullById.set(prev.id, prev);
+      if (!incomingIds.has(prev.id)) extraChats.push(prev);
+    }
+    state.chats = [
+      ...incomingChats.map((incoming) => {
+        if (!incoming?._summary) return incoming;
+        const prev = prevFullById.get(incoming.id);
+        if (prev && Number(prev.updatedAt || 0) >= Number(incoming.updatedAt || 0)) {
+          return { ...prev, ...incoming, _summary: false, timeline: prev.timeline };
+        }
+        return incoming;
+      }),
+      ...extraChats,
+    ].sort(compareCollabChatsDesc);
     syncBrowserWatchesFromChatList(state.chats);
     state.collabSummary = ch.summary || null;
     state.roleTemplates = ch.roleTemplates || [];
@@ -23401,6 +23420,50 @@ function connectSse() {
     try {
       const payload = JSON.parse(ev.data);
       window.WorkbenchLockedUse?.applyStatus?.(payload);
+    } catch {}
+  });
+
+  es.addEventListener("desktop_notify", (ev) => {
+    try {
+      const payload = JSON.parse(ev.data || "{}");
+      const title = String(payload?.title || "Agent Workbench").trim() || "Agent Workbench";
+      const subtitle = String(payload?.subtitle || "").trim();
+      const body = String(payload?.body || "").trim();
+      const chatId = String(payload?.chatId || "").trim();
+      const itemId = String(payload?.itemId || payload?.id || "").trim();
+      if (
+        postNativeDesktopMessage({
+          type: "notify",
+          id: String(payload?.id || itemId || "").trim(),
+          title,
+          subtitle,
+          body,
+          chatId,
+          itemId,
+        })
+      ) {
+        return;
+      }
+      if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+        const combinedBody = subtitle && body ? `${subtitle}\n${body}` : body || subtitle;
+        const notif = new Notification(title, {
+          body: combinedBody,
+          tag: itemId || undefined,
+        });
+        notif.onclick = () => {
+          try {
+            window.focus?.();
+          } catch {}
+          if (chatId) {
+            void navigateToReferencedChat(chatId);
+          } else {
+            openInboxPage({ force: true });
+          }
+          try {
+            notif.close?.();
+          } catch {}
+        };
+      }
     } catch {}
   });
 }
