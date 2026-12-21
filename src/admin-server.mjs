@@ -4036,6 +4036,9 @@ export function createAdminServer(options = {}) {
         ...(auditEntry?.channelMeta && typeof auditEntry.channelMeta === "object" ? auditEntry.channelMeta : {}),
         ...(msg?.channelMeta && typeof msg.channelMeta === "object" ? msg.channelMeta : {}),
         ...(channelMeta && typeof channelMeta === "object" ? channelMeta : {}),
+        ...(msg?.senderUserName || auditEntry?.senderUserName
+          ? { senderUserName: String(msg?.senderUserName || auditEntry?.senderUserName).trim() }
+          : {}),
       };
       return collabChats.createChatFromAutoReply({
         sessionId: msg.sessionId,
@@ -4057,6 +4060,13 @@ export function createAdminServer(options = {}) {
 
   bridge.setBotCollabLauncher(({ triage, msg, auditEntry, recentMessages, sessionTitle }) => {
     const resolvedCwd = resolveRepoCwdFromConfig(triage?.repoName, `${triage?.taskSummary || ""}\n${msg.cleanText || msg.text || ""}`);
+    const mergedMeta = {
+      ...(auditEntry?.channelMeta && typeof auditEntry.channelMeta === "object" ? auditEntry.channelMeta : {}),
+      ...(msg?.channelMeta && typeof msg.channelMeta === "object" ? msg.channelMeta : {}),
+      ...(msg?.senderUserName || auditEntry?.senderUserName
+        ? { senderUserName: String(msg?.senderUserName || auditEntry?.senderUserName).trim() }
+        : {}),
+    };
     const res = collabChats.openOrReuseChatFromExternalMessage({
       sessionId: msg.sessionId,
       sessionTitle: enrichSessionTitle(msg.sessionId) || sessionTitle || msg.sessionTitle || msg.senderName || msg.sessionId,
@@ -4071,7 +4081,7 @@ export function createAdminServer(options = {}) {
       source: "bot_triage",
       triage,
       channel: msg.channel || auditEntry?.channel || "",
-      channelMeta: msg.channelMeta || auditEntry?.channelMeta || null,
+      channelMeta: Object.keys(mergedMeta).length > 0 ? mergedMeta : null,
     });
     const notifChatId = String(res.chat?.id || "").trim();
     const msgKey = String(msg?.messageId || msg?.id || auditEntry?.id || "").trim();
@@ -4817,16 +4827,49 @@ export function createAdminServer(options = {}) {
           matchedBinding?.binding?.botName ||
           "",
       ).trim();
+      const baseMetaEntry = auditEntry || latestChannelEntry;
+      const resolvedHeader = String(
+        body.channelHeader ||
+          body.channelMeta?.header ||
+          body.channelMeta?.channelHeader ||
+          baseMetaEntry?.channelHeader ||
+          baseMetaEntry?.channelMeta?.header ||
+          "",
+      ).trim();
+      const resolvedQuestionId = String(
+        body.questionId ||
+          body.channelMeta?.questionId ||
+          baseMetaEntry?.questionId ||
+          baseMetaEntry?.channelMeta?.questionId ||
+          "",
+      ).trim();
+      const resolvedSourceMessageId = String(
+        body.sourceMessageId ||
+          body.channelMeta?.sourceMessageId ||
+          body.channelMeta?.messageId ||
+          baseMetaEntry?.sourceMessageId ||
+          baseMetaEntry?.channelMeta?.messageId ||
+          baseMetaEntry?.msgId ||
+          "",
+      ).trim();
+      const resolvedSenderUserName = String(
+        body.senderUserName ||
+          body.channelMeta?.senderUserName ||
+          body.channelMeta?.source?.username ||
+          baseMetaEntry?.senderUserName ||
+          "",
+      ).trim();
       const mergedChannelMeta = {
-        ...(latestChannelEntry?.channelMeta && typeof latestChannelEntry.channelMeta === "object"
-          ? latestChannelEntry.channelMeta
+        ...(baseMetaEntry?.channelMeta && typeof baseMetaEntry.channelMeta === "object"
+          ? baseMetaEntry.channelMeta
           : {}),
-        ...(auditEntry?.channelMeta && typeof auditEntry.channelMeta === "object" ? auditEntry.channelMeta : {}),
         ...(body.channelMeta && typeof body.channelMeta === "object" ? body.channelMeta : {}),
         ...(resolvedBindingId ? { bindingId: resolvedBindingId } : {}),
         ...(resolvedBotName ? { botName: resolvedBotName } : {}),
-        ...(body.questionId ? { questionId: String(body.questionId).trim() } : {}),
-        ...(body.sourceMessageId ? { sourceMessageId: String(body.sourceMessageId).trim() } : {}),
+        ...(resolvedHeader ? { header: resolvedHeader } : {}),
+        ...(resolvedQuestionId ? { questionId: resolvedQuestionId } : {}),
+        ...(resolvedSourceMessageId ? { sourceMessageId: resolvedSourceMessageId } : {}),
+        ...(resolvedSenderUserName ? { senderUserName: resolvedSenderUserName } : {}),
       };
       const chat = collabChats.createChatFromAutoReply({
         sessionId: sid,

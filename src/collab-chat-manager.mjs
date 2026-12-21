@@ -444,6 +444,45 @@ function buildDefaultPeerReviewRulesPrompt({ previewPolicyLine = "", hasExternal
   ].join("\n");
 }
 
+const LINKED_HEX_12_RE = /^[a-f0-9]{12}$/;
+const LINKED_ASCII_USERNAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+function isLinkedAsciiUsername(raw) {
+  const s = String(raw ?? "").replace(/^@+/, "").trim();
+  if (!s || /^\d+$/.test(s)) return false;
+  return LINKED_ASCII_USERNAME_RE.test(s);
+}
+
+function normalizeLinkedQuestionId(raw) {
+  return String(raw ?? "").trim().replace(/^#/, "").toLowerCase();
+}
+
+function mergeLinkedSources(...sources) {
+  let merged = null;
+  for (const src of sources) {
+    if (!src || typeof src !== "object" || Array.isArray(src)) continue;
+    if (!merged) merged = {};
+    for (const [k, v] of Object.entries(src)) {
+      if (v === undefined || v === null) continue;
+      if (typeof v === "string" && v.trim() === "") continue;
+      if (k === "loopCount" && v === 0 && Number(merged[k]) > 0) continue;
+      merged[k] = v;
+    }
+  }
+  return merged && Object.keys(merged).length > 0 ? merged : null;
+}
+
+function extractReplyableLinkedQuestionId(source) {
+  if (!source || typeof source !== "object") return "";
+  const direction = String(source.direction || "").trim().toLowerCase();
+  if (direction === "answer") return "";
+  const qid = normalizeLinkedQuestionId(source.questionId);
+  if (!qid) return "";
+  if (source.kind === "bot" && direction === "ask") return qid;
+  if (LINKED_HEX_12_RE.test(qid)) return qid;
+  return "";
+}
+
 function normalizeLinkedSession(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const sessionId = String(raw.sessionId || "").trim();
@@ -13708,47 +13747,120 @@ export class CollabChatManager {
     source = "auto_reply",
     triage = null,
     channel = "",
+    channelMeta = null,
     extraMeta = null,
     ...restMeta
   } = {}) {
     const sid = String(sessionId || "").trim();
     if (!sid) throw new Error("缺少外部会话 sessionId");
-    const effectiveChannel = String(channel || auditEntry?.channel || "").trim();
+    const effectiveChannel = String(
+      channel ||
+        channelMeta?.channelId ||
+        auditEntry?.channel ||
+        auditEntry?.channelMeta?.channelId ||
+        "",
+    ).trim();
 
     // Transparently collect plugin-defined session metadata fields from auditEntry/options
     const pluginMeta = {};
+    const reserved = new Set([
+      "id",
+      "ts",
+      "msgId",
+      "sessionId",
+      "sessionTitle",
+      "chatType",
+      "senderId",
+      "senderName",
+      "senderType",
+      "senderUserName",
+      "lastSenderUserName",
+      "text",
+      "cleanText",
+      "replyText",
+      "status",
+      "reason",
+      "error",
+      "quotes",
+      "mentions",
+      "channel",
+      "channelId",
+      "channelMeta",
+      "channelHeader",
+      "header",
+      "questionId",
+      "sourceMessageId",
+      "messageId",
+      "source",
+      "autoReplyOnComplete",
+    ]);
     const collectExtra = (obj) => {
       if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
-      const reserved = new Set([
-        "id",
-        "ts",
-        "msgId",
-        "sessionId",
-        "sessionTitle",
-        "chatType",
-        "senderId",
-        "senderName",
-        "senderType",
-        "text",
-        "cleanText",
-        "replyText",
-        "status",
-        "reason",
-        "error",
-        "quotes",
-        "mentions",
-        "channel",
-        "autoReplyOnComplete",
-      ]);
       for (const [k, v] of Object.entries(obj)) {
         if (reserved.has(k) || v === undefined || v === null) continue;
         if (typeof v === "string" && v.trim()) pluginMeta[k] = v.trim();
         else if (typeof v === "boolean" || (typeof v === "number" && Number.isFinite(v))) pluginMeta[k] = v;
       }
     };
-    collectExtra(auditEntry);
-    collectExtra(extraMeta);
-    collectExtra(restMeta);
+    const metaBags = [
+      auditEntry?.channelMeta,
+      auditEntry,
+      extraMeta?.channelMeta,
+      extraMeta,
+      channelMeta,
+      restMeta,
+    ];
+    for (const bag of metaBags) {
+      collectExtra(bag);
+    }
+
+    const pickStr = (keys, bags = metaBags) => {
+      let out = "";
+      for (const bag of bags) {
+        if (!bag || typeof bag !== "object" || Array.isArray(bag)) continue;
+        for (const key of keys) {
+          const v = bag[key];
+          if (typeof v === "string" && v.trim()) {
+            out = v.trim();
+          }
+        }
+      }
+      return out;
+    };
+
+    const resolvedBindingId = pickStr(["bindingId"]);
+    const resolvedBotName = pickStr(["botName"]);
+    const resolvedChannelHeader = pickStr(["channelHeader", "header"]);
+    const resolvedSourceMessageId =
+      pickStr(["sourceMessageId", "messageId"]) || String(auditEntry?.msgId || "").trim();
+
+    const mergedSource = mergeLinkedSources(
+      auditEntry?.channelMeta?.source,
+      extraMeta?.channelMeta?.source,
+      extraMeta?.source,
+      channelMeta?.source,
+      restMeta?.source,
+    );
+    const sourceDirection = String(mergedSource?.direction || "").trim().toLowerCase();
+    const rawUserFromMeta =
+      pickStr(["senderUserName", "lastSenderUserName"]) || String(mergedSource?.username || "").trim();
+    const resolvedSenderUserName = rawUserFromMeta.replace(/^@+/, "").trim();
+
+    const explicitOverrideQid = pickStr(["questionId"], [extraMeta?.channelMeta, extraMeta, restMeta]);
+    const explicitAnyQid = pickStr(["questionId"]);
+    let resolvedQuestionId = "";
+    if (sourceDirection === "answer") {
+      resolvedQuestionId = "";
+    } else if (explicitOverrideQid) {
+      resolvedQuestionId = normalizeLinkedQuestionId(explicitOverrideQid);
+    } else if (explicitAnyQid) {
+      resolvedQuestionId = normalizeLinkedQuestionId(explicitAnyQid);
+    } else if (mergedSource) {
+      resolvedQuestionId = extractReplyableLinkedQuestionId(mergedSource);
+    }
+
+    if (resolvedBindingId) pluginMeta.bindingId = resolvedBindingId;
+    if (resolvedBotName) pluginMeta.botName = resolvedBotName;
 
     const resolvedTitle =
       String(sessionTitle || "").trim() ||
@@ -13767,6 +13879,10 @@ export class CollabChatManager {
       lastSenderName: String(auditEntry?.senderName || "").trim(),
       lastSenderType: String(auditEntry?.senderType || "").trim(),
       lastMsgId: String(auditEntry?.msgId || "").trim(),
+      ...(resolvedSenderUserName ? { lastSenderUserName: resolvedSenderUserName } : {}),
+      ...(resolvedChannelHeader ? { channelHeader: resolvedChannelHeader } : {}),
+      ...(resolvedSourceMessageId ? { sourceMessageId: resolvedSourceMessageId } : {}),
+      ...(resolvedQuestionId ? { questionId: resolvedQuestionId } : {}),
       ...(effectiveChannel ? { channel: effectiveChannel } : {}),
     });
 
@@ -13776,7 +13892,8 @@ export class CollabChatManager {
       if (!existing.linkedSession?.sessionId) {
         existing.linkedSession = linkedData;
       } else if (existing.linkedSession.sessionId === sid) {
-        existing.linkedSession = normalizeLinkedSession({
+        const hasNewInbound = Boolean(auditEntry || channelMeta);
+        const nextLinked = {
           ...existing.linkedSession,
           ...pluginMeta,
           ...(auditEntry?.senderId ? { lastSenderId: String(auditEntry.senderId).trim() } : {}),
@@ -13784,7 +13901,26 @@ export class CollabChatManager {
           ...(auditEntry?.senderType ? { lastSenderType: String(auditEntry.senderType).trim() } : {}),
           ...(auditEntry?.msgId ? { lastMsgId: String(auditEntry.msgId).trim() } : {}),
           ...(effectiveChannel ? { channel: effectiveChannel } : {}),
-        });
+        };
+        if (hasNewInbound) {
+          if (resolvedSenderUserName) nextLinked.lastSenderUserName = resolvedSenderUserName;
+          else delete nextLinked.lastSenderUserName;
+
+          if (resolvedChannelHeader) nextLinked.channelHeader = resolvedChannelHeader;
+          else delete nextLinked.channelHeader;
+
+          if (resolvedSourceMessageId) nextLinked.sourceMessageId = resolvedSourceMessageId;
+          else delete nextLinked.sourceMessageId;
+
+          if (resolvedQuestionId) nextLinked.questionId = resolvedQuestionId;
+          else delete nextLinked.questionId;
+        } else {
+          if (resolvedSenderUserName) nextLinked.lastSenderUserName = resolvedSenderUserName;
+          if (resolvedChannelHeader) nextLinked.channelHeader = resolvedChannelHeader;
+          if (resolvedSourceMessageId) nextLinked.sourceMessageId = resolvedSourceMessageId;
+          if (resolvedQuestionId) nextLinked.questionId = resolvedQuestionId;
+        }
+        existing.linkedSession = normalizeLinkedSession(nextLinked);
       }
       if (defaultCwd && String(defaultCwd).trim() && !existing.defaultCwd) {
         existing.defaultCwd = String(defaultCwd).trim();
@@ -13908,21 +14044,33 @@ export class CollabChatManager {
       "lastSenderId",
       "lastSenderName",
       "lastSenderType",
+      "lastSenderUserName",
       "lastMsgId",
       "channel",
+      "channelId",
+      "channelHeader",
+      "channelMeta",
+      "source",
     ]);
-    if (sameLinkedSession && linked) {
-      for (const [k, v] of Object.entries(linked)) {
-        if (skipKeys.has(k) || v === undefined || v === null || v === "") continue;
-        passthroughMeta[k] = v;
+    const mergeMetaObject = (bag) => {
+      if (!bag || typeof bag !== "object" || Array.isArray(bag)) return;
+      if (bag.channelMeta && typeof bag.channelMeta === "object" && !Array.isArray(bag.channelMeta)) {
+        mergeMetaObject(bag.channelMeta);
       }
-    }
-    for (const bag of [extraMeta, restOpts]) {
-      if (!bag || typeof bag !== "object") continue;
       for (const [k, v] of Object.entries(bag)) {
         if (skipKeys.has(k) || v === undefined || v === null || v === "") continue;
-        passthroughMeta[k] = v;
+        if (k === "header" || k === "messageId") continue;
+        passthroughMeta[k] = typeof v === "string" ? v.trim() : v;
       }
+      if (!bag.sourceMessageId && typeof bag.messageId === "string" && bag.messageId.trim()) {
+        passthroughMeta.sourceMessageId = bag.messageId.trim();
+      }
+    };
+    if (sameLinkedSession && linked) {
+      mergeMetaObject(linked);
+    }
+    for (const bag of [extraMeta, restOpts]) {
+      mergeMetaObject(bag);
     }
     if (bindingId) {
       passthroughMeta.bindingId = String(bindingId).trim();
@@ -13932,15 +14080,106 @@ export class CollabChatManager {
       channel || (sameLinkedSession ? linked?.channel : "") || "",
     ).trim();
 
+    // Legacy persisted chat fallback: parse linkedSession.channelHeader via channel adapter
+    let parsedHeaderSource = null;
+    let resolvedSenderUserName = sameLinkedSession
+      ? String(linked?.lastSenderUserName || "").replace(/^@+/, "").trim()
+      : "";
+    if (
+      sameLinkedSession &&
+      linked?.channelHeader &&
+      (!passthroughMeta.questionId || !resolvedSenderUserName)
+    ) {
+      let adapter =
+        (effectiveChannel ? bridge.getChannel?.(effectiveChannel) : null) ||
+        (linked.channel ? bridge.getChannel?.(linked.channel) : null) ||
+        null;
+      if (
+        typeof adapter?.parseInboundText !== "function" &&
+        typeof bridge.getChannelsMap === "function"
+      ) {
+        const channelsMap = bridge.getChannelsMap();
+        let firstParser = null;
+        for (const ch of channelsMap.values()) {
+          if (typeof ch?.parseInboundText !== "function") continue;
+          if (!firstParser) firstParser = ch;
+          if (
+            (passthroughMeta.bindingId && ch.getBinding?.(passthroughMeta.bindingId)) ||
+            ch.findBindingBySessionId?.(sid)
+          ) {
+            adapter = ch;
+            break;
+          }
+        }
+        if (typeof adapter?.parseInboundText !== "function") adapter = firstParser;
+      }
+      if (typeof adapter?.parseInboundText === "function") {
+        try {
+          const parsedHeader = adapter.parseInboundText(linked.channelHeader);
+          if (parsedHeader?.source && typeof parsedHeader.source === "object") {
+            parsedHeaderSource = parsedHeader.source;
+            if (
+              !passthroughMeta.questionId &&
+              linked.lastSenderType !== "USER" &&
+              parsedHeaderSource.kind === "bot" &&
+              parsedHeaderSource.direction === "ask" &&
+              parsedHeaderSource.questionId
+            ) {
+              passthroughMeta.questionId = normalizeLinkedQuestionId(parsedHeaderSource.questionId);
+            }
+            if (
+              !resolvedSenderUserName &&
+              linked.lastSenderType !== "BOT" &&
+              parsedHeaderSource.kind === "person" &&
+              parsedHeaderSource.username
+            ) {
+              const candidateUsername = String(parsedHeaderSource.username).replace(/^@+/, "").trim();
+              if (isLinkedAsciiUsername(candidateUsername)) {
+                resolvedSenderUserName = candidateUsername;
+              }
+            }
+          }
+        } catch {
+          // Ignore header parse errors from adapters
+        }
+      }
+    }
+
     let effectiveRefMsgId = refMsgId;
     if (effectiveRefMsgId === "auto") {
       effectiveRefMsgId =
-        (sameLinkedSession ? linked?.lastMsgId : "") ||
+        (sameLinkedSession ? linked?.lastMsgId || linked?.sourceMessageId : "") ||
         (peerMemberWithReq?.peerMr?.replySessionId === sid ? peerMemberWithReq.peerMr.requesterMsgId : "") ||
         null;
     }
 
-    let effectiveMentions = Array.isArray(mentions) ? mentions.filter((m) => m && typeof m === "object") : [];
+    const isPeerTargetBot =
+      sameLinkedSession &&
+      linked?.lastSenderType !== "USER" &&
+      (linked?.lastSenderType === "BOT" ||
+        parsedHeaderSource?.kind === "bot" ||
+        Boolean(passthroughMeta.questionId));
+    const peerSenderId = isPeerTargetBot ? String(linked?.lastSenderId || "").trim() : "";
+    const peerSenderName = isPeerTargetBot
+      ? String(linked?.lastSenderName || parsedHeaderSource?.name || "").trim()
+      : "";
+
+    let effectiveMentions = Array.isArray(mentions)
+      ? mentions.filter((m) => m && typeof m === "object").map((m) => ({ ...m }))
+      : [];
+    if (effectiveMentions.length > 0 && sameLinkedSession && resolvedSenderUserName && !isPeerTargetBot) {
+      for (const m of effectiveMentions) {
+        if (m.username) continue;
+        const mUid = String(m.uid || m.userId || m.targetId || "").trim();
+        const mName = String(m.name || m.displayName || "").replace(/^@+/, "").trim();
+        if (
+          (linked?.lastSenderId && mUid && mUid === linked.lastSenderId) ||
+          (linked?.lastSenderName && mName && mName.toLowerCase() === linked.lastSenderName.toLowerCase())
+        ) {
+          m.username = resolvedSenderUserName;
+        }
+      }
+    }
     if (effectiveMentions.length === 0 && mentionSender) {
       const uid =
         (sameLinkedSession ? linked?.lastSenderId : "") ||
@@ -13950,13 +14189,23 @@ export class CollabChatManager {
         (sameLinkedSession ? linked?.lastSenderName : "") ||
         (peerMemberWithReq?.peerMr?.replySessionId === sid ? peerMemberWithReq.peerMr.requesterName : "") ||
         "";
-      if (uid || name) {
-        effectiveMentions = [{ uid, name: name || uid }];
+      const username = sameLinkedSession && !isPeerTargetBot ? resolvedSenderUserName : "";
+      if (uid || name || username) {
+        effectiveMentions = [
+          {
+            uid,
+            name: name || username || uid,
+            ...(username ? { username } : {}),
+            ...(isPeerTargetBot ? { isPeerBot: true } : {}),
+          },
+        ];
       }
     }
 
     const sent = await bridge.sendDirectMessage(sid, cleanText, {
       ...passthroughMeta,
+      ...(peerSenderId ? { peerSenderId } : {}),
+      ...(peerSenderName ? { peerSenderName } : {}),
       refMsgId: effectiveRefMsgId || null,
       mentions: effectiveMentions,
       source: "collab_chat_reply",
@@ -13974,11 +14223,12 @@ export class CollabChatManager {
         : "";
     const channelNote = effectiveChannel ? `（${effectiveChannel}）` : "";
     const sentVia = sent.sent?.sendResult?.via || "";
+    const viaNote = sentVia ? `（via=${sentVia}）` : "";
 
     this._appendTimeline(chat, {
       kind: "system",
       sender: { memberId: "system", role: "system", label: "外部回发", roleTag: "" },
-      text: `已向外部会话「${sessionTitle}」${channelNote}${mentionNote}发送结果：\n${sent.sentText}`,
+      text: `已向外部会话「${sessionTitle}」${channelNote}${viaNote}${mentionNote}发送结果：\n${sent.sentText}`,
       level: "success",
       meta: {
         ...passthroughMeta,

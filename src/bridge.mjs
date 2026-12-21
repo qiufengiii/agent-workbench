@@ -188,6 +188,175 @@ export function buildMentionPayload(text, rawMentions = []) {
   return { text: finalText, mentions: nonOverlapping };
 }
 
+const HEX_12_RE = /^[a-f0-9]{12}$/;
+const ASCII_USERNAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+function escapeRegexLiteral(str) {
+  return String(str ?? "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function isAsciiUsername(raw) {
+  const s = String(raw ?? "").replace(/^@+/, "").trim();
+  if (!s || /^\d+$/.test(s)) return false;
+  return ASCII_USERNAME_RE.test(s);
+}
+
+function normalizeQuestionId(raw) {
+  return String(raw ?? "").trim().replace(/^#/, "").toLowerCase();
+}
+
+export function mergeInboundSource(parsedSource, messageSource) {
+  const p = parsedSource && typeof parsedSource === "object" && !Array.isArray(parsedSource) ? parsedSource : null;
+  const m = messageSource && typeof messageSource === "object" && !Array.isArray(messageSource) ? messageSource : null;
+  if (!p && !m) return null;
+  const merged = { ...(p || {}) };
+  if (m) {
+    for (const [k, v] of Object.entries(m)) {
+      if (v === undefined || v === null) continue;
+      if (typeof v === "string" && v.trim() === "") continue;
+      if (k === "loopCount" && v === 0 && Number(merged[k]) > 0) continue;
+      merged[k] = v;
+    }
+  }
+  return Object.keys(merged).length > 0 ? merged : null;
+}
+
+export function extractReplyableQuestionId(source) {
+  if (!source || typeof source !== "object") return "";
+  const direction = String(source.direction || "").trim().toLowerCase();
+  if (direction === "answer") return "";
+  const qid = normalizeQuestionId(source.questionId);
+  if (!qid) return "";
+  if (source.kind === "bot" && direction === "ask") return qid;
+  if (HEX_12_RE.test(qid)) return qid;
+  return "";
+}
+
+function isBindingAdapterObj(adapter, bindingId = "") {
+  return Boolean(
+    bindingId ||
+      typeof adapter?.findBindingBySessionId === "function" ||
+      typeof adapter?.replyPeerQuestion === "function",
+  );
+}
+
+function isMentionMatchingPeerTarget(mention, { peerSenderId = "", peerSenderName = "" } = {}) {
+  if (!mention || typeof mention !== "object") return false;
+  const uid = extractMentionUid(mention);
+  const name = String(mention.name || mention.displayName || mention.raw || "").replace(/^@+/, "").trim();
+  const hasPeerIdentity = Boolean(peerSenderId || peerSenderName);
+  if (peerSenderId && uid && uid === peerSenderId) return true;
+  if (peerSenderName && name && name.toLowerCase() === peerSenderName.toLowerCase()) return true;
+  if (mention.isPeerBot === true) return true;
+  if (!hasPeerIdentity && uid && /^bot:/i.test(uid)) return true;
+  return false;
+}
+
+function hasMentionToken(text, token) {
+  if (!token) return false;
+  const re = new RegExp(`(^|[^A-Za-z0-9._-])@${escapeRegexLiteral(token)}(?![A-Za-z0-9._-])`);
+  return re.test(text);
+}
+
+function buildBindingMentionPayload(text, rawMentions = [], { stripLeadingMentions = [] } = {}) {
+  let workingText = String(text ?? "");
+  const normalized = [];
+  const seenKey = new Set();
+
+  for (const m of Array.isArray(rawMentions) ? rawMentions : []) {
+    if (!m || typeof m !== "object") continue;
+    const uid = extractMentionUid(m);
+    const origName = String(m.name || m.displayName || m.raw || "").replace(/^@+/, "").trim();
+    const rawUsername = String(m.username || "").replace(/^@+/, "").trim();
+    const username = rawUsername && isAsciiUsername(rawUsername) ? rawUsername : "";
+    const token = username || origName || uid;
+    if (!token) continue;
+    const key = uid || token.toLowerCase();
+    if (seenKey.has(key)) continue;
+    seenKey.add(key);
+    normalized.push({ uid, token, origName, username });
+  }
+
+  // Strip redundant leading @peerBot mentions when replying via /calls (only if body remains non-empty)
+  const stripTokens = [];
+  for (const m of Array.isArray(stripLeadingMentions) ? stripLeadingMentions : []) {
+    if (!m || typeof m !== "object") continue;
+    for (const candidate of [m.name, m.displayName, m.username, m.raw]) {
+      const clean = String(candidate || "").replace(/^@+/, "").trim();
+      if (clean && !stripTokens.includes(clean)) stripTokens.push(clean);
+    }
+  }
+  if (stripTokens.length > 0) {
+    let stripped = workingText;
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const tok of stripTokens) {
+        const leadRe = new RegExp(`^@${escapeRegexLiteral(tok)}(?=\\s|$)\\s*`);
+        if (leadRe.test(stripped)) {
+          const next = stripped.replace(leadRe, "");
+          if (next.trim()) {
+            stripped = next;
+            changed = true;
+          }
+        }
+      }
+    }
+    workingText = stripped;
+  }
+
+  if (normalized.length === 0) {
+    return { text: workingText, mentions: [] };
+  }
+
+  // Rewrite leading "@DisplayName " to "@username " when username is available so binding servers convert it
+  for (const m of normalized) {
+    if (!m.username || !m.origName || m.origName.toLowerCase() === m.token.toLowerCase()) continue;
+    const leadDisplayRe = new RegExp(`^@${escapeRegexLiteral(m.origName)}(?=\\s|$)`);
+    if (leadDisplayRe.test(workingText) && !hasMentionToken(workingText, m.token)) {
+      workingText = workingText.replace(leadDisplayRe, `@${m.token}`);
+    }
+  }
+
+  const missingPrefixes = [];
+  for (const m of normalized) {
+    if (!hasMentionToken(workingText, m.token)) {
+      missingPrefixes.push(`@${m.token}`);
+    }
+  }
+  const finalText = missingPrefixes.length
+    ? `${missingPrefixes.join(" ")}${workingText ? ` ${workingText}` : ""}`
+    : workingText;
+
+  const resolved = [];
+  let searchFrom = 0;
+  for (const m of normalized) {
+    const atToken = `@${m.token}`;
+    let idx = finalText.indexOf(atToken, searchFrom);
+    if (idx < 0) idx = finalText.indexOf(atToken);
+    if (idx >= 0) {
+      resolved.push({
+        uid: m.uid,
+        name: m.token,
+        ...(m.username ? { username: m.username } : {}),
+        ...(m.origName && m.origName !== m.token ? { displayName: m.origName } : {}),
+        startIndex: idx,
+        length: atToken.length,
+      });
+      searchFrom = idx + atToken.length;
+    }
+  }
+  resolved.sort((a, b) => a.startIndex - b.startIndex);
+  const nonOverlapping = [];
+  let cursor = 0;
+  for (const m of resolved) {
+    if (m.startIndex < cursor) continue;
+    nonOverlapping.push(m);
+    cursor = m.startIndex + m.length;
+  }
+  return { text: finalText, mentions: nonOverlapping };
+}
+
 function isAdapterConnected(adapter) {
   if (!adapter || typeof adapter !== "object") return false;
   if (typeof adapter.isConnected === "function") return Boolean(adapter.isConnected());
@@ -1262,6 +1431,7 @@ export class AgentBridge {
         return adapter.replyPeerQuestion(resolvedBindingId, {
           questionId: String(opts.questionId),
           text,
+          ...(opts.fallbackText ? { fallbackText: String(opts.fallbackText) } : {}),
           sourceMessageId: String(opts.sourceMessageId || ""),
           clientMessageId: String(opts.clientMessageId || ""),
           groupId: String(opts.groupId || ""),
@@ -1315,12 +1485,7 @@ export class AgentBridge {
     throw new Error(`Channel "${channelId}" does not implement a send method`);
   }
 
-  async sendTextReply(sessionId, text, opts = {}) {
-    const sid = String(sessionId || "").trim();
-    const rawText = String(text ?? "");
-    if (!sid) throw new Error("sessionId is required");
-    if (!rawText.trim()) return { chunksSent: 0, outgoingIds: [] };
-
+  _resolveOutboundAdapter(opts = {}) {
     const explicitChannelId = String(opts.channelId || opts.channel || "").trim();
     let targetChannelId = explicitChannelId;
     let adapter = targetChannelId ? this.getChannel(targetChannelId) : null;
@@ -1348,6 +1513,73 @@ export class AgentBridge {
       }
     }
 
+    return { targetChannelId, adapter };
+  }
+
+  _prepareOutboundMentions({
+    adapter = null,
+    bindingId = "",
+    questionId = "",
+    formattedBase = "",
+    mentions = [],
+    peerSenderId = "",
+    peerSenderName = "",
+  } = {}) {
+    const list = Array.isArray(mentions) ? mentions : [];
+    const isBindingBased = isBindingAdapterObj(adapter, bindingId);
+    const isBindingCall = Boolean(
+      isBindingBased && questionId && typeof adapter?.replyPeerQuestion === "function",
+    );
+
+    if (!isBindingBased) {
+      const prepared = list.length > 0 ? buildMentionPayload(formattedBase, list) : { text: formattedBase, mentions: [] };
+      return {
+        isBindingBased: false,
+        isBindingCall: false,
+        primaryPrepared: prepared,
+        fallbackPrepared: null,
+      };
+    }
+
+    if (isBindingCall) {
+      const peerInfo = {
+        peerSenderId: String(peerSenderId || "").trim(),
+        peerSenderName: String(peerSenderName || "").trim(),
+      };
+      const omittedPeerMentions = list.filter((m) => isMentionMatchingPeerTarget(m, peerInfo));
+      const callMentions = list.filter((m) => !isMentionMatchingPeerTarget(m, peerInfo));
+      const stripTargets = [
+        ...omittedPeerMentions,
+        ...(peerInfo.peerSenderName ? [{ name: peerInfo.peerSenderName }] : []),
+      ];
+      const fallbackPrepared = buildBindingMentionPayload(formattedBase, list);
+      const callsPrepared = buildBindingMentionPayload(formattedBase, callMentions, {
+        stripLeadingMentions: stripTargets,
+      });
+      return {
+        isBindingBased: true,
+        isBindingCall: true,
+        primaryPrepared: callsPrepared,
+        fallbackPrepared,
+      };
+    }
+
+    const prepared = buildBindingMentionPayload(formattedBase, list);
+    return {
+      isBindingBased: true,
+      isBindingCall: false,
+      primaryPrepared: prepared,
+      fallbackPrepared: null,
+    };
+  }
+
+  async sendTextReply(sessionId, text, opts = {}) {
+    const sid = String(sessionId || "").trim();
+    const rawText = String(text ?? "");
+    if (!sid) throw new Error("sessionId is required");
+    if (!rawText.trim()) return { chunksSent: 0, outgoingIds: [], sentText: "", mentions: [] };
+
+    const { targetChannelId, adapter } = this._resolveOutboundAdapter(opts);
     if (!adapter) {
       throw new Error("No active messaging channel available to send reply");
     }
@@ -1356,19 +1588,46 @@ export class AgentBridge {
     const alreadyFormatted = Boolean(opts.alreadyFormatted);
     const mentions = Array.isArray(opts.mentions) ? opts.mentions : [];
     const formattedBase = alreadyFormatted || useMarkdown ? rawText : formatTextForPlainChannel(rawText);
-    const mentionPrepared = mentions.length > 0 ? buildMentionPayload(formattedBase, mentions) : { text: formattedBase, mentions: [] };
 
-    // Binding-based channel sends as a single managed dispatch (adapter handles chunking)
-    const isBindingBased =
-      Boolean(opts.bindingId) ||
-      typeof adapter.findBindingBySessionId === "function" ||
-      typeof adapter.replyPeerQuestion === "function";
+    let isBindingBased;
+    let isBindingCall;
+    let mentionPrepared;
+    let fallbackPrepared = null;
+
+    if (opts.mentionsPrepared) {
+      isBindingBased = isBindingAdapterObj(adapter, opts.bindingId);
+      isBindingCall = Boolean(
+        isBindingBased && opts.questionId && typeof adapter.replyPeerQuestion === "function",
+      );
+      mentionPrepared = { text: formattedBase, mentions };
+      if (isBindingCall && opts.fallbackText) {
+        fallbackPrepared = {
+          text: String(opts.fallbackText),
+          mentions: Array.isArray(opts.fallbackMentions) ? opts.fallbackMentions : mentions,
+        };
+      }
+    } else {
+      const prepared = this._prepareOutboundMentions({
+        adapter,
+        bindingId: opts.bindingId,
+        questionId: opts.questionId,
+        formattedBase,
+        mentions,
+        peerSenderId: opts.peerSenderId,
+        peerSenderName: opts.peerSenderName,
+      });
+      isBindingBased = prepared.isBindingBased;
+      isBindingCall = prepared.isBindingCall;
+      mentionPrepared = prepared.primaryPrepared;
+      fallbackPrepared = prepared.fallbackPrepared;
+    }
 
     if (isBindingBased) {
       const sendRes = await this.sendMessageToChannel(targetChannelId, {
         ...opts,
         sessionId: sid,
         text: mentionPrepared.text,
+        ...(isBindingCall && fallbackPrepared?.text ? { fallbackText: fallbackPrepared.text } : {}),
         mentions: mentionPrepared.mentions,
         markdown: useMarkdown,
       });
@@ -1380,9 +1639,16 @@ export class AgentBridge {
       if (opts.conversationId && outgoingIds.length > 0) {
         this.agentRunner?.attachReplyMsgIds?.(sid, opts.conversationId, outgoingIds);
       }
+      const usedFallbackText = Boolean(isBindingCall && sendRes?.via === "send_fallback" && fallbackPrepared?.text);
+      const effectiveSentText = String(
+        sendRes?.sentText || (usedFallbackText ? fallbackPrepared.text : mentionPrepared.text),
+      );
+      const effectiveMentions = usedFallbackText ? fallbackPrepared.mentions : mentionPrepared.mentions;
       return {
         chunksSent: sendRes?.chunksSent ?? 1,
         outgoingIds,
+        sentText: effectiveSentText,
+        mentions: effectiveMentions,
         sendResult: sendRes,
       };
     }
@@ -1418,7 +1684,12 @@ export class AgentBridge {
       this.agentRunner?.attachReplyMsgIds?.(sid, opts.conversationId, allOutgoingIds);
     }
 
-    return { chunksSent: chunks.length, outgoingIds: allOutgoingIds };
+    return {
+      chunksSent: chunks.length,
+      outgoingIds: allOutgoingIds,
+      sentText: mentionPrepared.text,
+      mentions: mentionPrepared.mentions,
+    };
   }
 
   async _sendReplyForMessage(message, replyText, conversationId, opts = {}) {
@@ -1432,6 +1703,7 @@ export class AgentBridge {
         (message.chatType === "dm" && this.quoteReplyInDm) ||
         Boolean(message.isDelegatedByOwner && message.quotes?.[0]?.ids?.[0]));
 
+    const isPeerBot = message.senderType === "BOT";
     return this.sendTextReply(message.sessionId, replyText, {
       ...opts,
       channelId: message.channel || opts.channelId || "",
@@ -1439,6 +1711,8 @@ export class AgentBridge {
       groupId: message.channelMeta?.groupId || opts.groupId || "",
       questionId: message.channelMeta?.questionId || opts.questionId || "",
       sourceMessageId: message.channelMeta?.messageId || opts.sourceMessageId || "",
+      ...(isPeerBot && message.senderId && !opts.peerSenderId ? { peerSenderId: message.senderId } : {}),
+      ...(isPeerBot && message.senderName && !opts.peerSenderName ? { peerSenderName: message.senderName } : {}),
       refMsgId: shouldQuote ? targetRefMsgId : null,
       conversationId,
     });
@@ -1743,10 +2017,18 @@ export class AgentBridge {
     const parsed = typeof adapter?.parseInboundText === "function" ? adapter.parseInboundText(rawText) : null;
     const cleanText = String(parsed?.cleanText ?? rawText).trim();
     const header = String(parsed?.header || "");
+    const mergedSource = mergeInboundSource(parsed?.source, message.source);
+    const questionId = extractReplyableQuestionId(mergedSource);
     const parsedTs = message.createdAt ? Date.parse(message.createdAt) : NaN;
     const timestampMs = Number.isFinite(parsedTs) ? parsedTs : Date.now();
-    const senderName = String(message.senderName || parsed?.source?.name || message.senderUserId || "unknown").trim();
-    const senderId = String(message.senderUserId || parsed?.source?.username || "").trim();
+    const senderName = String(message.senderName || mergedSource?.name || message.senderUserId || "unknown").trim();
+    const senderId = String(message.senderUserId || mergedSource?.username || "").trim();
+    const senderType = mergedSource?.kind === "bot" ? "BOT" : "USER";
+    const sourceUsername = String(mergedSource?.username || "").replace(/^@+/, "").trim();
+    const rawSenderUserId = String(message.senderUserId || "").trim();
+    const senderUserName =
+      sourceUsername ||
+      (senderType !== "BOT" && isAsciiUsername(rawSenderUserId) ? rawSenderUserId : "");
     const baseTitle = groupName || sessionId;
 
     const msg = {
@@ -1765,7 +2047,8 @@ export class AgentBridge {
       allIds: [message.messageId, message.messageKey, message.eventId].filter(Boolean).map(String),
       senderId,
       senderName,
-      senderType: parsed?.source?.kind === "bot" ? "BOT" : "USER",
+      ...(senderUserName ? { senderUserName } : {}),
+      senderType,
       isSendByMe: false,
       isSystemMessage: false,
       timestampMs,
@@ -1784,7 +2067,8 @@ export class AgentBridge {
         messageId: String(message.messageId || ""),
         messageKey: String(message.messageKey || ""),
         header,
-        source: parsed?.source || message.source || null,
+        source: mergedSource,
+        ...(questionId ? { questionId } : {}),
         markdown: channelCfg.markdown !== false,
       },
     };
@@ -1940,6 +2224,19 @@ export class AgentBridge {
         };
 
     if (entry.channel && !baseMsg.channel) baseMsg.channel = entry.channel;
+    if (!baseMsg.sessionId && entry.sessionId) baseMsg.sessionId = entry.sessionId;
+    if (entry.chatType && (!entry.raw || !entry.raw.sessionId)) baseMsg.chatType = entry.chatType;
+    if (!baseMsg.msgId && entry.msgId) {
+      baseMsg.msgId = entry.msgId;
+      baseMsg.seqId = entry.msgId;
+      baseMsg.allIds = [entry.msgId];
+    }
+    if (!baseMsg.senderId && entry.senderId) baseMsg.senderId = entry.senderId;
+    if ((!baseMsg.senderName || baseMsg.senderName === "unknown") && entry.senderName) {
+      baseMsg.senderName = entry.senderName;
+    }
+    if (!baseMsg.senderType && entry.senderType) baseMsg.senderType = entry.senderType;
+    if (entry.senderUserName && !baseMsg.senderUserName) baseMsg.senderUserName = entry.senderUserName;
     if (entry.bindingId) {
       baseMsg.isBotChannel = true;
       baseMsg.channelMeta = {
@@ -1947,7 +2244,7 @@ export class AgentBridge {
         bindingId: entry.bindingId,
         botName: entry.botName || "",
         header: entry.channelHeader || "",
-        questionId: entry.questionId || "",
+        ...(entry.questionId ? { questionId: entry.questionId } : {}),
         messageId: entry.sourceMessageId || entry.msgId || "",
       };
     }
@@ -1984,6 +2281,8 @@ export class AgentBridge {
       questionId = "",
       sourceMessageId = "",
       clientMessageId = "",
+      peerSenderId = "",
+      peerSenderName = "",
       aiTag = undefined,
       markdown = undefined,
     } = {},
@@ -1997,14 +2296,25 @@ export class AgentBridge {
     const chatType = sid.startsWith("4_") || sid.startsWith("2_") ? "group" : "dm";
     const useMarkdown = markdown !== undefined ? Boolean(markdown) : this.replyMarkdown;
     const formattedBase = useMarkdown ? rawText : formatTextForPlainChannel(rawText);
-    const prepared = mentions.length > 0 ? buildMentionPayload(formattedBase, mentions) : { text: formattedBase, mentions: [] };
-    const outboundText = prepared.text;
+    const { adapter } = this._resolveOutboundAdapter({ channelId: effectiveChannel, bindingId });
+    const { primaryPrepared, fallbackPrepared, isBindingCall } = this._prepareOutboundMentions({
+      adapter,
+      bindingId,
+      questionId,
+      formattedBase,
+      mentions,
+      peerSenderId,
+      peerSenderName,
+    });
+    const outboundText = primaryPrepared.text;
 
     const pseudoMsg = {
       sessionId: sid,
       chatType,
       ...(effectiveChannel ? { channel: effectiveChannel } : {}),
-      ...(bindingId ? { channelMeta: { bindingId, questionId, messageId: sourceMessageId } } : {}),
+      ...(bindingId
+        ? { channelMeta: { bindingId, ...(questionId ? { questionId } : {}), messageId: sourceMessageId } }
+        : {}),
       msgId: refMsgId || "",
       senderId: this.filter?.myUserId || "",
       senderName: authorName,
@@ -2012,7 +2322,7 @@ export class AgentBridge {
       text: "",
       cleanText: "",
       quotes: [],
-      mentions: prepared.mentions,
+      mentions: primaryPrepared.mentions,
     };
 
     const entryObj = this._createAuditObject(pseudoMsg, {
@@ -2028,7 +2338,14 @@ export class AgentBridge {
 
     if (this.dryRun) {
       this._emitStatus();
-      return { ok: true, dryRun: true, sentText: outboundText, mentions: prepared.mentions, entry };
+      return {
+        ok: true,
+        dryRun: true,
+        sentText: outboundText,
+        mentions: primaryPrepared.mentions,
+        ...(isBindingCall && fallbackPrepared ? { fallbackText: fallbackPrepared.text } : {}),
+        entry,
+      };
     }
 
     try {
@@ -2040,22 +2357,29 @@ export class AgentBridge {
         clientMessageId,
         aiTag,
         refMsgId: refMsgId || null,
-        mentions: prepared.mentions,
+        mentions: primaryPrepared.mentions,
+        mentionsPrepared: true,
+        ...(isBindingCall && fallbackPrepared
+          ? { fallbackText: fallbackPrepared.text, fallbackMentions: fallbackPrepared.mentions }
+          : {}),
         markdown: useMarkdown,
         alreadyFormatted: true,
       });
+      const actualSentText = String(sent.sentText || sent.sendResult?.sentText || outboundText);
+      const actualMentions = Array.isArray(sent.mentions) ? sent.mentions : primaryPrepared.mentions;
       this._stats.replied++;
       this._updateAuditEntry(entry, {
         status: "replied",
-        replyText: outboundText,
+        replyText: actualSentText,
+        mentions: actualMentions,
         dispatchedManually: true,
       });
       this._emitStatus();
       this.logger.log?.(
         `[bridge] direct send (${source}) session=${sid} chunks=${sent.chunksSent}` +
-          (prepared.mentions.length ? ` mentions=${prepared.mentions.map((m) => m.name).join(",")}` : ""),
+          (actualMentions.length ? ` mentions=${actualMentions.map((m) => m.name).join(",")}` : ""),
       );
-      return { ok: true, sentText: outboundText, mentions: prepared.mentions, sent, entry };
+      return { ok: true, sentText: actualSentText, mentions: actualMentions, sent, entry };
     } catch (err) {
       this._stats.errors++;
       this._updateAuditEntry(entry, {

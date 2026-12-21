@@ -3590,6 +3590,192 @@ test("CollabChatManager persists linkedSession plugin metadata (questionId & sou
   }
 });
 
+test("CollabChatManager extracts nested channelMeta, refreshes/clears questionId on reuse, and recovers legacy channelHeader via adapter.parseInboundText", async () => {
+  const dir = makeTempDir();
+  const sentCalls = [];
+  let nextVia = "calls";
+  let nextSentOverride = "";
+
+  const mockAdapter = {
+    parseInboundText(raw) {
+      const s = String(raw || "");
+      const peer = s.match(/^\[Peer · ([^(#\]]+)\(#([a-f0-9]{6})\) (ask|answer) #([a-f0-9]{12})\]$/i);
+      if (peer) {
+        return {
+          header: s,
+          cleanText: "",
+          source: { kind: "bot", name: peer[1].trim(), direction: peer[3].toLowerCase(), questionId: peer[4].toLowerCase() },
+        };
+      }
+      const person = s.match(/^\[Person · ([^(\]]+)\(@([^)]+)\)\]$/);
+      if (person) {
+        return {
+          header: s,
+          cleanText: "",
+          source: { kind: "person", name: person[1].trim(), username: person[2].trim() },
+        };
+      }
+      return { header: "", cleanText: s, source: null };
+    },
+  };
+
+  const mockBridge = {
+    getChannel: (id) => (id === "demo_bot" ? mockAdapter : null),
+    async sendDirectMessage(sessionId, text, opts) {
+      sentCalls.push({ sessionId, text, opts });
+      const actualText = nextSentOverride || text;
+      return {
+        ok: true,
+        channel: opts.channel || "demo_bot",
+        sentText: actualText,
+        mentions: opts.mentions || [],
+        sent: {
+          chunksSent: 1,
+          outgoingIds: ["mk_reuse"],
+          sendResult: { via: nextVia, sentText: actualText },
+        },
+      };
+    },
+  };
+
+  const mgr = new CollabChatManager({
+    rootDir: dir,
+    bridge: mockBridge,
+    sessionFactory: () => ({
+      alive: true,
+      conversationId: "conv-reuse-meta",
+      async sendTurn() {
+        return { conversation_id: "conv-reuse-meta", response: "处理中", workLog: [] };
+      },
+      async abortTurn() {},
+      close() {},
+      async closeAndWait() {},
+    }),
+    logger: { log() {}, warn() {}, error() {} },
+  });
+
+  try {
+    // 1. Nested channelMeta extraction for peer ask
+    const opened = mgr.openOrReuseChatFromExternalMessage({
+      sessionId: "4_550099887766",
+      sessionTitle: "协作测试群",
+      chatType: "group",
+      channel: "demo_bot",
+      auditEntry: {
+        id: "aud_ask_1",
+        msgId: "msg_ask_1",
+        senderId: "bot_patrol",
+        senderName: "巡检助手",
+        senderType: "BOT",
+        cleanText: "排查 502",
+      },
+      channelMeta: {
+        bindingId: "bind_abc",
+        botName: "研发助手",
+        header: "[Peer · 巡检助手(#aabbcc) ask #111122223333]",
+        messageId: "msg_ask_1",
+        source: { kind: "bot", name: "巡检助手", direction: "ask", questionId: "111122223333" },
+      },
+    });
+    assert.equal(opened.chat.linkedSession?.bindingId, "bind_abc");
+    assert.equal(opened.chat.linkedSession?.botName, "研发助手");
+    assert.equal(opened.chat.linkedSession?.questionId, "111122223333");
+    assert.equal(opened.chat.linkedSession?.sourceMessageId, "msg_ask_1");
+    assert.equal(opened.chat.linkedSession?.channelHeader, "[Peer · 巡检助手(#aabbcc) ask #111122223333]");
+
+    // 2. Reuse with human message -> refreshes lastSenderUserName/channelHeader/sourceMessageId and CLEARS stale questionId
+    const reusedHuman = mgr.openOrReuseChatFromExternalMessage({
+      sessionId: "4_550099887766",
+      targetChatId: opened.chat.id,
+      channel: "demo_bot",
+      auditEntry: {
+        id: "aud_human_2",
+        msgId: "msg_human_2",
+        senderId: "u_owner",
+        senderName: "Alice Chen",
+        senderType: "USER",
+        senderUserName: "alice.chen",
+        cleanText: "补充现象",
+      },
+      channelMeta: {
+        bindingId: "bind_abc",
+        header: "[Person · Alice Chen(@alice.chen)]",
+        messageId: "msg_human_2",
+        source: { kind: "person", name: "Alice Chen", username: "alice.chen" },
+      },
+    });
+    assert.equal(reusedHuman.reused, true);
+    assert.equal(reusedHuman.chat.linkedSession?.questionId, undefined);
+    assert.equal(reusedHuman.chat.linkedSession?.lastSenderUserName, "alice.chen");
+    assert.equal(reusedHuman.chat.linkedSession?.sourceMessageId, "msg_human_2");
+    assert.equal(reusedHuman.chat.linkedSession?.channelHeader, "[Person · Alice Chen(@alice.chen)]");
+
+    // 3. Reuse with peer answer -> clears lastSenderUserName and MUST NOT set questionId
+    const reusedAnswer = mgr.openOrReuseChatFromExternalMessage({
+      sessionId: "4_550099887766",
+      targetChatId: opened.chat.id,
+      channel: "demo_bot",
+      auditEntry: {
+        id: "aud_ans_3",
+        msgId: "msg_ans_3",
+        senderId: "bot_patrol",
+        senderName: "巡检助手",
+        senderType: "BOT",
+        cleanText: "已收到",
+      },
+      channelMeta: {
+        bindingId: "bind_abc",
+        header: "[Peer · 巡检助手(#aabbcc) answer #999988887777]",
+        messageId: "msg_ans_3",
+        source: { kind: "bot", name: "巡检助手", direction: "answer", questionId: "999988887777" },
+      },
+    });
+    assert.equal(reusedAnswer.chat.linkedSession?.questionId, undefined);
+    assert.equal(reusedAnswer.chat.linkedSession?.lastSenderUserName, undefined);
+    assert.equal(reusedAnswer.chat.linkedSession?.sourceMessageId, "msg_ans_3");
+
+    // 4. Legacy chat without questionId/lastSenderUserName recovers ONLY ask questionId and person username; timeline logs via
+    const legacyAnswer = mgr.createChat({
+      title: "旧回复群",
+      linkedSession: {
+        sessionId: "4_550099887766",
+        channel: "demo_bot",
+        bindingId: "bind_abc",
+        lastSenderId: "bot_patrol",
+        lastSenderName: "巡检助手",
+        lastSenderType: "BOT",
+        channelHeader: "[Peer · 巡检助手(#aabbcc) answer #999988887777]",
+      },
+    });
+    nextVia = "send";
+    nextSentOverride = "@巡检助手 收到";
+    const ansSend = await mgr.sendResultToExternalSession(legacyAnswer.id, { text: "收到", mentionSender: true });
+    assert.equal(sentCalls[sentCalls.length - 1].opts.questionId, undefined);
+    assert.equal(ansSend.via, "send");
+    assert.equal(ansSend.sentText, "@巡检助手 收到");
+    assert.match(ansSend.chat.timeline[ansSend.chat.timeline.length - 1].text, /via=send/);
+
+    const legacyPerson = mgr.createChat({
+      title: "旧人类群",
+      linkedSession: {
+        sessionId: "4_550099887766",
+        channel: "demo_bot",
+        bindingId: "bind_abc",
+        lastSenderId: "u_owner",
+        lastSenderName: "Alice Chen",
+        lastSenderType: "USER",
+        channelHeader: "[Person · Alice Chen(@alice.chen)]",
+      },
+    });
+    nextSentOverride = "@alice.chen 完成";
+    await mgr.sendResultToExternalSession(legacyPerson.id, { text: "完成", mentionSender: true });
+    assert.equal(sentCalls[sentCalls.length - 1].opts.mentions[0].username, "alice.chen");
+  } finally {
+    await mgr.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("CollabChatManager cross-module contracts: persistChatById, listChats({ includeTimeline: false }), getRawChatsForSearch, and fullOutput stripping", async () => {
   const dir = makeTempDir();
   const mgr = new CollabChatManager({

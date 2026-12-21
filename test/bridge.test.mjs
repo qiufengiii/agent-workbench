@@ -946,3 +946,229 @@ test("AgentBridge._handleBindingBotMessage silently routes gateway-consumed mess
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("AgentBridge binding inbound metadata propagation, peer reply dedup/fallbackText, human @username rendering, and non-binding mention preservation", async () => {
+  const dir = makeTempDir("workbench-binding-meta-");
+  try {
+    const callPayloads = [];
+    const sendPayloads = [];
+    let forceFallback = false;
+
+    const bindingAdapter = {
+      id: "mock-binding",
+      isConnected: () => true,
+      getStatus: () => ({ running: true, connected: true }),
+      findBindingBySessionId: (sid) => (sid === "4_7001" ? { bindingId: "bind_7001", groupId: "7001" } : null),
+      parseInboundText(raw) {
+        const s = String(raw || "");
+        const peer = s.match(/^\[Peer · ([^(#\]]+)\(#([a-f0-9]{6})\) (ask|answer) #([a-f0-9]{12})\]\n\n([\s\S]*)$/i);
+        if (peer) {
+          return {
+            header: `[Peer · ${peer[1]}(#${peer[2]}) ${peer[3]} #${peer[4]}]`,
+            cleanText: peer[5].trim(),
+            source: {
+              kind: "bot",
+              name: peer[1].trim(),
+              botRef: peer[2].toLowerCase(),
+              direction: peer[3].toLowerCase(),
+              questionId: peer[4].toLowerCase(),
+            },
+          };
+        }
+        const person = s.match(/^\[Person · ([^(\]]+)\(@([^)]+)\)\]\n\n([\s\S]*)$/);
+        if (person) {
+          return {
+            header: `[Person · ${person[1]}(@${person[2]})]`,
+            cleanText: person[3].trim(),
+            source: { kind: "person", name: person[1].trim(), username: person[2].trim() },
+          };
+        }
+        return { header: "", cleanText: s.trim(), source: null };
+      },
+      async replyPeerQuestion(bindingId, payload) {
+        callPayloads.push({ bindingId, ...payload });
+        if (forceFallback) {
+          const fb = payload.fallbackText || payload.text;
+          sendPayloads.push({ bindingId, text: fb });
+          return { status: "sent", via: "send_fallback", sentText: fb, messageKeys: ["fb_1"], chunksSent: 1 };
+        }
+        return { status: "sent", via: "calls", sentText: payload.text, messageKeys: ["call_1"], chunksSent: 1 };
+      },
+      async sendMessage(bindingId, text, opts) {
+        sendPayloads.push({ bindingId, text, opts });
+        return { status: "sent", via: "send", messageKeys: [`send_${sendPayloads.length}`], chunksSent: 1 };
+      },
+      async start() {},
+      async stop() {},
+    };
+
+    const cdpSent = [];
+    const cdpAdapter = {
+      id: "mock-cdp",
+      isConnected: () => true,
+      getStatus: () => ({ running: true, connected: true }),
+      async sendMessage(sessionId, text, opts) {
+        cdpSent.push({ sessionId, text, opts });
+        return { ok: true, id: "cdp_1" };
+      },
+      async start() {},
+      async stop() {},
+    };
+
+    const mockRunner = new AgentRunner({
+      useWarmPool: false,
+      stateFile: path.join(dir, "sessions.json"),
+      logger: createSilentLogger(),
+      async execAgy() {
+        return {
+          code: 0,
+          stdout: JSON.stringify({ status: "SUCCESS", conversation_id: "conv_meta", response: "OK" }),
+          stderr: "",
+        };
+      },
+    });
+
+    const bridge = new AgentBridge(
+      {
+        dryRun: false,
+        auditLogPath: path.join(dir, "audit.jsonl"),
+        agent: { useWarmPool: false, processTimeoutMs: 0, idleTimeoutMs: 45_000 },
+      },
+      {
+        channels: { "mock-binding": bindingAdapter, "mock-cdp": cdpAdapter },
+        agentRunner: mockRunner,
+        logger: createSilentLogger(),
+      },
+    );
+
+    const binding = { bindingId: "bind_7001", groupId: "7001", groupName: "Group 7001", botId: "b1", botName: "SelfBot" };
+
+    // 1. Peer ask: null fields in message.source must NOT clobber parsed.source; writes channelMeta.questionId & audit.questionId
+    const askRes = await bridge.handleChannelMessage("mock-binding", {
+      binding,
+      message: {
+        messageId: "m_ask_1",
+        senderUserId: "bot_patrol",
+        senderName: "PatrolBot",
+        text: "[Peer · PatrolBot(#aabbcc) ask #0123456789ab]\n\nCheck timeout",
+        source: { kind: "bot", direction: null, questionId: null, name: "PatrolBot" },
+      },
+    });
+    const askAudit = bridge.getAuditEntryById(askRes.auditId);
+    assert.equal(askAudit.questionId, "0123456789ab");
+    assert.equal(askAudit.senderUserName, undefined);
+    assert.equal(callPayloads.length, 1);
+    assert.equal(callPayloads[0].questionId, "0123456789ab");
+
+    // 2. Peer answer: MUST NOT write top-level questionId and MUST NOT call replyPeerQuestion
+    const callsBeforeAns = callPayloads.length;
+    const ansRes = await bridge.handleChannelMessage("mock-binding", {
+      binding,
+      message: {
+        messageId: "m_ans_1",
+        senderUserId: "bot_patrol",
+        senderName: "PatrolBot",
+        text: "[Peer · PatrolBot(#aabbcc) answer #fedcba987654]\n\nDone",
+        source: { kind: "bot", direction: "answer", questionId: "fedcba987654" },
+      },
+    });
+    const ansAudit = bridge.getAuditEntryById(ansRes.auditId);
+    assert.equal(ansAudit.questionId, undefined);
+    assert.equal(callPayloads.length, callsBeforeAns);
+
+    // 3. Human message: source.username populates senderUserName; ASCII non-BOT senderUserId also works; pure digits ignored
+    const pRes = await bridge.handleChannelMessage("mock-binding", {
+      binding,
+      message: {
+        messageId: "m_person_1",
+        senderUserId: "100889900",
+        senderName: "Alice",
+        text: "[Person · Alice(@alice.dev)]\n\nHello",
+        source: null,
+      },
+    });
+    assert.equal(bridge.getAuditEntryById(pRes.auditId).senderUserName, "alice.dev");
+
+    const pAsciiRes = await bridge.handleChannelMessage("mock-binding", {
+      binding,
+      message: {
+        messageId: "m_person_2",
+        senderUserId: "bob_eng",
+        senderName: "Bob",
+        text: "Direct ASCII sender",
+        source: null,
+      },
+    });
+    assert.equal(bridge.getAuditEntryById(pAsciiRes.auditId).senderUserName, "bob_eng");
+
+    const pNumericRes = await bridge.handleChannelMessage("mock-binding", {
+      binding,
+      message: {
+        messageId: "m_person_3",
+        senderUserId: "123456789",
+        senderName: "Carol",
+        text: "Numeric sender",
+        source: null,
+      },
+    });
+    assert.equal(bridge.getAuditEntryById(pNumericRes.auditId).senderUserName, undefined);
+
+    // 4. dispatchAuditEntry preserves senderUserName, channelHeader, and questionId
+    const dispatchRes = await bridge.dispatchAuditEntry(askRes.auditId);
+    assert.equal(dispatchRes.handled, true);
+    assert.equal(callPayloads[callPayloads.length - 1].questionId, "0123456789ab");
+
+    // 5. sendDirectMessage -> /calls strips peer bot mention, keeps extra human @username, passes fallbackText
+    const callsBeforeDm = callPayloads.length;
+    const dmCall = await bridge.sendDirectMessage("4_7001", "All checked.", {
+      channel: "mock-binding",
+      bindingId: "bind_7001",
+      questionId: "0123456789ab",
+      peerSenderId: "bot_patrol",
+      peerSenderName: "PatrolBot",
+      mentions: [
+        { uid: "bot_patrol", name: "PatrolBot" },
+        { uid: "u_helper", name: "Dev Helper", username: "dev.helper" },
+      ],
+    });
+    assert.equal(dmCall.sentText, "@dev.helper All checked.");
+    assert.equal(callPayloads[callsBeforeDm].text, "@dev.helper All checked.");
+    assert.equal(callPayloads[callsBeforeDm].fallbackText, "@PatrolBot @dev.helper All checked.");
+
+    // 6. sendDirectMessage -> /calls fallback reports fallbackText and mentions accurately
+    forceFallback = true;
+    const dmFb = await bridge.sendDirectMessage("4_7001", "Fallback delivered.", {
+      channel: "mock-binding",
+      bindingId: "bind_7001",
+      questionId: "0123456789ab",
+      mentions: [{ uid: "bot:patrol", name: "PatrolBot" }],
+    });
+    assert.equal(dmFb.sentText, "@PatrolBot Fallback delivered.");
+    assert.equal(dmFb.mentions.length, 1);
+    assert.equal(dmFb.mentions[0].name, "PatrolBot");
+    assert.equal(bridge.getAuditEntryById(dmFb.entry.id).replyText, "@PatrolBot Fallback delivered.");
+    forceFallback = false;
+
+    // 7. Human on binding /send renders @username; non-binding channel keeps @DisplayName + uid/startIndex/length
+    const dmHumanBinding = await bridge.sendDirectMessage("4_7001", "Done.", {
+      channel: "mock-binding",
+      bindingId: "bind_7001",
+      mentions: [{ uid: "u_owner", name: "Alice Chen", username: "alice.chen" }],
+    });
+    assert.equal(dmHumanBinding.sentText, "@alice.chen Done.");
+    assert.equal(sendPayloads[sendPayloads.length - 1].text, "@alice.chen Done.");
+
+    const dmNonBinding = await bridge.sendDirectMessage("4_8002", "Done.", {
+      channel: "mock-cdp",
+      mentions: [{ uid: "u_owner", name: "Alice Chen", username: "alice.chen" }],
+    });
+    assert.equal(dmNonBinding.sentText, "@Alice Chen Done.");
+    assert.equal(cdpSent[0].opts.mentions[0].uid, "u_owner");
+    assert.equal(cdpSent[0].opts.mentions[0].startIndex, 0);
+    assert.equal(cdpSent[0].opts.mentions[0].length, 11);
+
+    await bridge.stop();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
