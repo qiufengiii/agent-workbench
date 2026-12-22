@@ -53,6 +53,7 @@
     zoomIn: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>',
     zoomOut: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="8" y1="11" x2="14" y2="11"/></svg>',
     softLock: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 4.8-3 8.8-7 10-4-1.2-7-5.2-7-10V6l7-3z"/><circle cx="12" cy="11" r="2"/></svg>',
+    keyboard: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><line x1="6" y1="9" x2="6.01" y2="9"/><line x1="10" y1="9" x2="10.01" y2="9"/><line x1="14" y1="9" x2="14.01" y2="9"/><line x1="18" y1="9" x2="18.01" y2="9"/><line x1="8" y1="15" x2="16" y2="15"/></svg>',
   };
 
   let B = null; // Bridge injected by app.js
@@ -457,6 +458,15 @@
     return Boolean(wb.remoteStream.connected || wb.remoteStream.everEnabled || bt?.remoteViewMode === "native");
   }
 
+  function isCompactOrTouchViewport() {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
+    try {
+      return Boolean(window.matchMedia("(max-width: 900px), (pointer: coarse)").matches);
+    } catch {
+      return false;
+    }
+  }
+
   function isRemoteNativeStreamActive(bt) {
     if (isNativeBrowser()) return false;
     if (!bt || bt.serversDrawerOpen) return false;
@@ -588,6 +598,7 @@
         tabId: resolved.tabId,
       });
       paneEntry.remoteStage.resume?.();
+      updateBrowserToolbarInPlace(cs, chat.id, { tabId: tab.id, syncBounds: false });
       return paneEntry.remoteStage;
     }
 
@@ -596,9 +607,17 @@
       chatId: chat.id,
       target: resolved.target,
       tabId: resolved.tabId,
+      compactChrome: true,
+      imeCollapsed: isCompactOrTouchViewport(),
       streamConnected: wb.remoteStream.connected,
       displayState: wb.remoteStream.displayState,
       onFrameMeta: (meta) => syncRemoteBrowserFrameMeta(chat.id, tab.id, meta),
+      onUiStateChange: () => {
+        const liveCs = wb.chatStates.get(chat.id);
+        if (liveCs) {
+          updateBrowserToolbarInPlace(liveCs, chat.id, { tabId: tab.id, syncBounds: false });
+        }
+      },
       onSwitchToProxy: () => {
         const liveCs = wb.chatStates.get(chat.id);
         const liveBt = liveCs?.browserTabs?.get(tab.id);
@@ -662,6 +681,7 @@
         );
       },
     });
+    updateBrowserToolbarInPlace(cs, chat.id, { tabId: tab.id, syncBounds: false });
     return paneEntry.remoteStage;
   }
 
@@ -4690,6 +4710,7 @@
     const pane = document.getElementById("workbenchPane");
     if (ws) ws.classList.remove("workbench-active");
     if (pane) pane.classList.add("hidden");
+    if (typeof window !== "undefined") window.WorkbenchLockedUse?.syncTopBannerOffsets?.();
     updateTopbarWorkbenchButton();
   }
 
@@ -4928,6 +4949,8 @@
       syncActiveChatSlotVisibility(activeCid);
       pane.classList.remove("hidden");
     }
+
+    if (typeof window !== "undefined") window.WorkbenchLockedUse?.syncTopBannerOffsets?.();
 
     const chat = eligible ? getChatById(activeCid) : null;
     const ovHost = document.querySelector("#primaryPane [data-wb-overview-host]");
@@ -10158,6 +10181,18 @@
     }
     const remoteNativeActive = isRemoteNativeStreamActive(bt);
     const showRemoteModeSeg = shouldShowRemoteModeSwitch(bt);
+    const activePaneEntry = targetTid ? getBrowserTabPaneEntry(cid, targetTid) : null;
+    const stageState = activePaneEntry?.remoteStage?.getState?.() || null;
+    const accessibilityGranted = Boolean(
+      stageState?.displayState?.accessibilityGranted ?? wb.remoteStream.displayState.accessibilityGranted,
+    );
+    const activeInputMode = stageState?.inputMode === "cgevent" ? "cgevent" : "appkit";
+    const screenLockedNow = Boolean(
+      stageState?.displayState?.screenLocked ?? wb.remoteStream.displayState.screenLocked,
+    );
+    const luActiveNow = Boolean(
+      typeof window !== "undefined" && window.WorkbenchLockedUse?.getStatus?.()?.lockedUseActive,
+    );
     const backBtn = q("[data-wb-nav='back']");
     const fwdBtn = q("[data-wb-nav='forward']");
     if (backBtn) backBtn.disabled = native || remoteNativeActive ? !getDisplayedBrowserCanGoBack(b) : !displayedUrl;
@@ -10173,6 +10208,45 @@
         btn.setAttribute("aria-checked", String(isAct));
       });
     }
+    const imeBtn = q("[data-wb-remote-ime-btn]");
+    if (imeBtn) {
+      const imeOpen = Boolean(remoteNativeActive && stageState && !stageState.imeCollapsed);
+      imeBtn.classList.toggle("hidden", !remoteNativeActive);
+      imeBtn.classList.toggle("active", imeOpen);
+      imeBtn.setAttribute("aria-pressed", String(imeOpen));
+    }
+    const moreRemoteGroup = q("[data-wb-more-remote-group]");
+    if (moreRemoteGroup) {
+      moreRemoteGroup.classList.toggle("hidden", !showRemoteModeSeg);
+      moreRemoteGroup.querySelectorAll("[data-wb-more-remote-mode]").forEach((btn) => {
+        const mode = btn.getAttribute("data-wb-more-remote-mode");
+        const isAct = mode === "native" ? remoteNativeActive : !remoteNativeActive;
+        btn.classList.toggle("active", isAct);
+        btn.setAttribute("aria-checked", String(isAct));
+        const iconEl = btn.querySelector(".wb-more-icon");
+        if (iconEl) iconEl.innerHTML = isAct ? WB_SVG.check : "";
+      });
+    }
+    const moreRemoteDivider = q("[data-wb-more-remote-divider]");
+    if (moreRemoteDivider) {
+      moreRemoteDivider.classList.toggle("hidden", !showRemoteModeSeg);
+    }
+    const moreInputGroup = q("[data-wb-more-input-group]");
+    if (moreInputGroup) {
+      moreInputGroup.classList.toggle("hidden", !(remoteNativeActive && accessibilityGranted));
+      moreInputGroup.querySelectorAll("[data-wb-more-input-mode]").forEach((btn) => {
+        const mode = btn.getAttribute("data-wb-more-input-mode");
+        const isAct = mode === activeInputMode;
+        btn.classList.toggle("active", isAct);
+        btn.setAttribute("aria-checked", String(isAct));
+        const iconEl = btn.querySelector(".wb-more-icon");
+        if (iconEl) iconEl.innerHTML = isAct ? WB_SVG.check : "";
+      });
+    }
+    const moreLockMacBtn = q("[data-wb-more-lock-mac]");
+    if (moreLockMacBtn) {
+      moreLockMacBtn.classList.toggle("hidden", !(remoteNativeActive && (luActiveNow || !screenLockedNow)));
+    }
     const softLockBtn = q("[data-wb-softlock-btn]");
     if (softLockBtn) {
       softLockBtn.classList.toggle("active", Boolean(wb.remoteStream.displayState.softLockActive));
@@ -10187,6 +10261,7 @@
     const runningServers = getChatPreviewServers(chat, cs).filter((s) => s.status === "running" || s.status === "starting");
     const inspectBtn = q("[data-wb-browser-inspect]");
     if (inspectBtn) {
+      inspectBtn.classList.toggle("hidden", remoteNativeActive);
       inspectBtn.classList.toggle("active", Boolean(b.inspectMode));
       inspectBtn.disabled = !displayedUrl || !canInspect;
       inspectBtn.setAttribute("aria-pressed", String(Boolean(b.inspectMode)));
@@ -10341,8 +10416,7 @@
         <div class="wb-scroll" data-wb-browser-empty="1">
           <div class="wb-native-stage-placeholder" style="padding:18px 12px 14px;">
             <span style="color:var(--text-secondary);">${WB_SVG.browser}</span>
-            <strong style="color:var(--text);font-size:13px;">在上方输入网址，或一键启动本地预览服务</strong>
-            <span>${native ? "当前运行在 macOS 原生 WKWebView，可流畅浏览网页文档、代码仓库与本地服务并支持元素点选" : "当前为 Web 浏览器模式，已通过同源代理支持浏览网页、本地服务与元素点选"}</span>
+            <strong style="color:var(--text);font-size:13px;">输入网址或启动预览服务</strong>
           </div>
           ${renderPreviewServersBoxHtml(chat, cs)}
         </div>`;
@@ -10370,6 +10444,20 @@
     const bgPillLabel = formatBgPillLabel(b);
     const bgMenuLabel = formatBgMenuLabel(b);
 
+    const initialStageState = paneEntry?.remoteStage?.getState?.() || null;
+    const initialAccessibilityGranted = Boolean(
+      initialStageState?.displayState?.accessibilityGranted ?? wb.remoteStream.displayState.accessibilityGranted,
+    );
+    const initialInputMode = initialStageState?.inputMode === "cgevent" ? "cgevent" : "appkit";
+    const initialImeOpen = Boolean(remoteNativeActive && initialStageState && !initialStageState.imeCollapsed);
+    const initialScreenLocked = Boolean(
+      initialStageState?.displayState?.screenLocked ?? wb.remoteStream.displayState.screenLocked,
+    );
+    const initialLuActive = Boolean(
+      typeof window !== "undefined" && window.WorkbenchLockedUse?.getStatus?.()?.lockedUseActive,
+    );
+    const showMoreLockMac = Boolean(remoteNativeActive && (initialLuActive || !initialScreenLocked));
+
     bodyEl.innerHTML = `
       <div class="wb-browser-wrap" data-wb-browser-tab-id="${esc(tab.id)}">
         <div class="wb-browser-bar">
@@ -10380,7 +10468,7 @@
           </div>
 
           <div class="wb-browser-url-wrap">
-            <input type="text" class="wb-browser-url" data-wb-browser-url value="${esc(displayedUrl)}" placeholder="${esc(boundUrl ? `输入网址或打开 ${boundUrl}` : "输入网址或选择本地服务...")}" spellcheck="false" />
+            <input type="text" class="wb-browser-url" data-wb-browser-url value="${esc(displayedUrl)}" placeholder="${esc(boundUrl || "输入网址...")}" spellcheck="false" />
             <button type="button" class="wb-browser-url-drop-btn" data-wb-url-drop-btn title="本对话域名、本地服务与会话链接" aria-label="快捷链接">${WB_SVG.chevDown}</button>
             <div class="wb-browser-dropdown hidden" data-wb-url-dropdown>
               ${
@@ -10440,7 +10528,7 @@
           }
 
           <div class="wb-browser-actions">
-            <button type="button" class="wb-btn${b.inspectMode ? " active" : ""}" data-wb-browser-inspect ${!displayedUrl || !canInspect ? "disabled" : ""} title="${!displayedUrl ? (native ? "选取元素：打开网页后可在页面点击元素并备注" : "选取元素：打开网页后可通过同源代理点选页面元素并备注") : remoteNativeActive ? "原生画面模式下暂不支持网页代理选元素，可切换至网页代理" : canInspect ? "选取元素：开启后在页面点击元素并备注，加入底部对话框" : "Web 模式下当前页面未通过同源代理加载，暂不支持选元素"}" aria-label="选取元素" aria-pressed="${String(Boolean(b.inspectMode))}">${WB_SVG.inspect}</button>
+            <button type="button" class="wb-btn${b.inspectMode ? " active" : ""}${remoteNativeActive ? " hidden" : ""}" data-wb-browser-inspect ${!displayedUrl || !canInspect ? "disabled" : ""} title="${!displayedUrl ? (native ? "选取元素：打开网页后可在页面点击元素并备注" : "选取元素：打开网页后可通过同源代理点选页面元素并备注") : remoteNativeActive ? "原生画面模式下暂不支持网页代理选元素，可切换至网页代理" : canInspect ? "选取元素：开启后在页面点击元素并备注，加入底部对话框" : "Web 模式下当前页面未通过同源代理加载，暂不支持选元素"}" aria-label="选取元素" aria-pressed="${String(Boolean(b.inspectMode))}">${WB_SVG.inspect}</button>
             ${
               native
                 ? `<div class="wb-softlock-wrap">
@@ -10448,7 +10536,7 @@
                       type="button"
                       class="wb-btn wb-softlock-btn${wb.remoteStream.displayState.softLockActive ? " active" : ""}"
                       data-wb-softlock-btn
-                      title="远程托管遮罩（离座防窥 · 保持手机可操控，碰键鼠即真锁）"
+                      title="远程托管遮罩"
                       aria-label="远程托管遮罩"
                       aria-haspopup="menu"
                       aria-expanded="false"
@@ -10458,16 +10546,22 @@
                         <span class="wb-softlock-menu-title">远程托管遮罩</span>
                         <span class="wb-softlock-menu-state ${wb.remoteStream.displayState.softLockActive ? "" : "hidden"}" data-wb-softlock-state>已开启</span>
                       </div>
-                      <div class="wb-softlock-menu-desc">离座防窥 · 保持手机可操控，碰键鼠即真锁</div>
                       <button type="button" class="wb-ov-menu-item wb-more-item" data-wb-softlock-style="black" role="menuitem">
-                        <span class="wb-more-label">纯黑遮罩（省电推荐）</span>
+                        <span class="wb-more-label">纯黑遮罩</span>
                       </button>
                       <button type="button" class="wb-ov-menu-item wb-more-item" data-wb-softlock-style="wallpaper" role="menuitem">
-                        <span class="wb-more-label">桌面壁纸遮罩</span>
+                        <span class="wb-more-label">壁纸遮罩</span>
                       </button>
                     </div>
                   </div>`
-                : ""
+                : `<button
+                    type="button"
+                    class="wb-btn wb-remote-ime-btn${initialImeOpen ? " active" : ""}${remoteNativeActive ? "" : " hidden"}"
+                    data-wb-remote-ime-btn
+                    title="键盘输入"
+                    aria-label="展开或收起键盘输入栏"
+                    aria-pressed="${String(initialImeOpen)}"
+                  >${WB_SVG.keyboard}</button>`
             }
             <div class="wb-browser-more-wrap">
               <button
@@ -10483,6 +10577,36 @@
                 <span class="wb-browser-more-dot ${dtCounts.problemCount > 0 ? "" : "hidden"}" data-wb-browser-more-dot aria-hidden="true"></span>
               </button>
               <div class="wb-browser-dropdown wb-browser-more-menu hidden" data-wb-browser-more-menu role="menu">
+                ${
+                  !native
+                    ? `<div class="wb-browser-more-remote-group ${showRemoteModeSeg ? "" : "hidden"}" data-wb-more-remote-group>
+                        <button type="button" class="wb-ov-menu-item wb-more-item ${remoteNativeActive ? "active" : ""}" data-wb-more-remote-mode="native" role="menuitemradio" aria-checked="${String(remoteNativeActive)}">
+                          <span class="wb-more-icon">${remoteNativeActive ? WB_SVG.check : ""}</span>
+                          <span class="wb-more-label">原生画面</span>
+                        </button>
+                        <button type="button" class="wb-ov-menu-item wb-more-item ${!remoteNativeActive ? "active" : ""}" data-wb-more-remote-mode="proxy" role="menuitemradio" aria-checked="${String(!remoteNativeActive)}">
+                          <span class="wb-more-icon">${!remoteNativeActive ? WB_SVG.check : ""}</span>
+                          <span class="wb-more-label">网页代理</span>
+                        </button>
+                      </div>
+                      <div class="wb-browser-dropdown-divider ${showRemoteModeSeg ? "" : "hidden"}" data-wb-more-remote-divider></div>
+                      <div class="wb-browser-more-input-group ${remoteNativeActive && initialAccessibilityGranted ? "" : "hidden"}" data-wb-more-input-group>
+                        <button type="button" class="wb-ov-menu-item wb-more-item ${initialInputMode === "appkit" ? "active" : ""}" data-wb-more-input-mode="appkit" role="menuitemradio" aria-checked="${String(initialInputMode === "appkit")}">
+                          <span class="wb-more-icon">${initialInputMode === "appkit" ? WB_SVG.check : ""}</span>
+                          <span class="wb-more-label">标准点击</span>
+                        </button>
+                        <button type="button" class="wb-ov-menu-item wb-more-item ${initialInputMode === "cgevent" ? "active" : ""}" data-wb-more-input-mode="cgevent" role="menuitemradio" aria-checked="${String(initialInputMode === "cgevent")}">
+                          <span class="wb-more-icon">${initialInputMode === "cgevent" ? WB_SVG.check : ""}</span>
+                          <span class="wb-more-label">系统光标点击</span>
+                        </button>
+                        <div class="wb-browser-dropdown-divider"></div>
+                      </div>
+                      <button type="button" class="wb-ov-menu-item wb-more-item ${showMoreLockMac ? "" : "hidden"}" data-wb-more-lock-mac role="menuitem">
+                        <span class="wb-more-icon">${WB_SVG.softLock}</span>
+                        <span class="wb-more-label">锁定 Mac</span>
+                      </button>`
+                    : ""
+                }
                 <button type="button" class="wb-ov-menu-item wb-more-item ${b.devtoolsOpen ? "active" : ""}" data-wb-browser-devtools role="menuitem" title="展开 / 收起控制台与网络调试面板">
                   <span class="wb-more-icon">${WB_SVG.devtools}</span>
                   <span class="wb-more-label">控制台与网络</span>
@@ -10742,21 +10866,74 @@
       });
     });
 
+    const switchRemoteViewMode = (rawMode) => {
+      const nextMode = rawMode === "native" ? "native" : "proxy";
+      const currentlyNative = isRemoteNativeStreamActive(bt);
+      if ((nextMode === "native") === currentlyNative && bt.remoteViewMode === nextMode) return;
+      bt.remoteViewMode = nextMode;
+      if (nextMode === "native") {
+        wb.remoteStream.everEnabled = true;
+        bt.serversDrawerOpen = false;
+      } else {
+        const activePaneEntry = paneEntry || getBrowserTabPaneEntry(chat.id, tab.id);
+        destroyRemoteStageForPane(activePaneEntry);
+      }
+      renderWorkbenchShell({ forceBody: true });
+    };
+
     bodyEl.querySelectorAll("[data-wb-remote-mode]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        const nextMode = btn.getAttribute("data-wb-remote-mode") === "native" ? "native" : "proxy";
-        const currentlyNative = isRemoteNativeStreamActive(bt);
-        if ((nextMode === "native") === currentlyNative && bt.remoteViewMode === nextMode) return;
-        bt.remoteViewMode = nextMode;
-        if (nextMode === "native") {
-          wb.remoteStream.everEnabled = true;
-          bt.serversDrawerOpen = false;
-        } else {
-          const activePaneEntry = paneEntry || getBrowserTabPaneEntry(chat.id, tab.id);
-          destroyRemoteStageForPane(activePaneEntry);
-        }
-        renderWorkbenchShell({ forceBody: true });
+        switchRemoteViewMode(btn.getAttribute("data-wb-remote-mode"));
       });
+    });
+
+    bodyEl.querySelectorAll("[data-wb-more-remote-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        closeMoreMenu({ syncBounds: false });
+        switchRemoteViewMode(btn.getAttribute("data-wb-more-remote-mode"));
+      });
+    });
+
+    bodyEl.querySelector("[data-wb-remote-ime-btn]")?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      closeMoreMenu({ syncBounds: false });
+      const activePaneEntry = paneEntry || getBrowserTabPaneEntry(chat.id, tab.id);
+      activePaneEntry?.remoteStage?.toggleIme?.();
+    });
+
+    bodyEl.querySelectorAll("[data-wb-more-input-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        closeMoreMenu({ syncBounds: false });
+        const mode = btn.getAttribute("data-wb-more-input-mode") === "cgevent" ? "cgevent" : "appkit";
+        const activePaneEntry = paneEntry || getBrowserTabPaneEntry(chat.id, tab.id);
+        activePaneEntry?.remoteStage?.setInputMode?.(mode);
+      });
+    });
+
+    bodyEl.querySelector("[data-wb-more-lock-mac]")?.addEventListener("click", async () => {
+      closeMoreMenu({ syncBounds: false });
+      const activePaneEntry = paneEntry || getBrowserTabPaneEntry(chat.id, tab.id);
+      const stage = activePaneEntry?.remoteStage || null;
+      stage?.markManualLock?.();
+      const lu = typeof window !== "undefined" ? window.WorkbenchLockedUse : null;
+      const luStatus = lu?.getStatus?.();
+      if (luStatus?.lockedUseActive && typeof lu?.requestRelock === "function") {
+        try {
+          const res = await lu.requestRelock("manual_lock_mac");
+          if (!res || res.ok === false) {
+            stage?.clearManualLock?.();
+            B?.showToast?.(String(res?.error || "锁定 Mac 失败"), true);
+          }
+        } catch (err) {
+          stage?.clearManualLock?.();
+          B?.showToast?.(String(err?.message || err || "锁定 Mac 失败"), true);
+        }
+      } else {
+        const res = await stage?.sendSoftLock?.("lock_mac");
+        if (res && res.ok === false) {
+          stage?.clearManualLock?.();
+        }
+      }
     });
 
     urlInput?.addEventListener("keydown", (ev) => {

@@ -2853,11 +2853,20 @@ export function createAdminServer(options = {}) {
   const ensureRemoteBrowserLockedUseLease = async (reason = "remote_browser_command") => {
     const luCfg = lockedUseManager.getConfig();
     if (!luCfg.enabled || !luCfg.autoUnlockForRemoteBrowser) return null;
+    if (browserStreamWsServer?.isAutoUnlockSuppressed?.()) return null;
     const ds = browserStreamWsServer?.getNativeDisplayState?.();
-    const hasExisting = lockedUseManager
-      .getStatus()
-      .activeLeases.some((l) => l.leaseId === REMOTE_BROWSER_CMD_LEASE_ID);
-    if (!hasExisting && ds?.screenLocked !== true) return null;
+    const luStatus = lockedUseManager.getStatus();
+    const hasExisting = luStatus.activeLeases.some(
+      (l) => l.leaseId === REMOTE_BROWSER_CMD_LEASE_ID,
+    );
+    if (
+      !hasExisting &&
+      ds?.screenLocked !== true &&
+      ds?.lockedUseActive !== true &&
+      luStatus.lockedUseActive !== true
+    ) {
+      return null;
+    }
     const acq = await lockedUseManager.acquireLease({
       leaseId: REMOTE_BROWSER_CMD_LEASE_ID,
       source: "remote_browser",
@@ -2872,6 +2881,18 @@ export function createAdminServer(options = {}) {
 
   const syncRemoteBrowserStreamLease = async ({ active, chatId = "", reason = "" } = {}) => {
     if (!active) {
+      if (reason === "lock_mac") {
+        clearRemoteBrowserCmdIdleTimer();
+        await Promise.all([
+          lockedUseManager
+            .releaseLease(REMOTE_BROWSER_STREAM_LEASE_ID, { reason: "lock_mac" })
+            .catch(() => {}),
+          lockedUseManager
+            .releaseLease(REMOTE_BROWSER_CMD_LEASE_ID, { reason: "lock_mac" })
+            .catch(() => {}),
+        ]);
+        return;
+      }
       await lockedUseManager
         .releaseLease(REMOTE_BROWSER_STREAM_LEASE_ID, {
           reason: reason || "remote_browser_stream_closed",
@@ -2881,8 +2902,20 @@ export function createAdminServer(options = {}) {
     }
     const luCfg = lockedUseManager.getConfig();
     if (!luCfg.enabled || !luCfg.autoUnlockForRemoteBrowser) return;
+    if (browserStreamWsServer?.isAutoUnlockSuppressed?.()) return;
     const ds = browserStreamWsServer?.getNativeDisplayState?.();
-    if (ds?.screenLocked !== true) return;
+    const luStatus = lockedUseManager.getStatus();
+    const hasExisting = luStatus.activeLeases.some(
+      (l) => l.leaseId === REMOTE_BROWSER_STREAM_LEASE_ID,
+    );
+    if (
+      !hasExisting &&
+      ds?.screenLocked !== true &&
+      ds?.lockedUseActive !== true &&
+      luStatus.lockedUseActive !== true
+    ) {
+      return;
+    }
     await lockedUseManager
       .acquireLease({
         leaseId: REMOTE_BROWSER_STREAM_LEASE_ID,
@@ -7730,12 +7763,36 @@ export function createAdminServer(options = {}) {
         return sendJson(res, 403, {
           ok: false,
           code: "LOCKED_USE_DISABLED",
-          error: "Locked Use 未开启，请先在设置中显式启用",
+          error: "Locked Use 未启用",
         });
+      }
+      const isAuto = body?.auto === true;
+      const source =
+        typeof body?.source === "string" && body.source.trim() ? body.source.trim() : "manual";
+      if (isAuto && source === "remote_browser") {
+        if (!luCfg.autoUnlockForRemoteBrowser) {
+          return sendJson(res, 403, {
+            ok: false,
+            code: "AUTO_UNLOCK_DISABLED",
+            error: "远程浏览器自动解锁已关闭",
+            status: lockedUseManager.getStatus(),
+          });
+        }
+        if (browserStreamWsServer?.isAutoUnlockSuppressed?.()) {
+          return sendJson(res, 409, {
+            ok: false,
+            code: "AUTO_UNLOCK_SUPPRESSED",
+            error: "已手动锁定 Mac",
+            status: lockedUseManager.getStatus(),
+          });
+        }
+      }
+      if (!isAuto) {
+        browserStreamWsServer?.clearManualLockSuppression?.();
       }
       const outcome = await lockedUseManager.acquireLease({
         leaseId: typeof body?.leaseId === "string" ? body.leaseId : "",
-        source: typeof body?.source === "string" && body.source.trim() ? body.source.trim() : "manual",
+        source,
         reason: typeof body?.reason === "string" ? body.reason : "手动受控解锁",
         ttlMinutes: body?.ttlMinutes,
       });
@@ -7770,6 +7827,7 @@ export function createAdminServer(options = {}) {
 
     if (method === "POST" && pathname === "/api/locked-use/relock") {
       const body = await readJsonBody(req);
+      clearRemoteBrowserCmdIdleTimer();
       const outcome = await lockedUseManager.forceRelock(
         typeof body?.reason === "string" && body.reason.trim() ? body.reason.trim() : "manual_relock",
       );

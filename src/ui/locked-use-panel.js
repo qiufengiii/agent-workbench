@@ -39,22 +39,22 @@
   const DEFAULT_COMMANDS = Object.freeze([
     {
       id: "preflight",
-      label: "只读环境预检",
+      label: "只读预检",
       command: "bash macos/locked-use-plugin/preflight.sh --json",
     },
     {
       id: "build",
-      label: "构建 Universal 插件",
+      label: "构建插件",
       command: "bash macos/locked-use-plugin/build-plugin.sh",
     },
     {
       id: "install",
-      label: "安装插件并登记授权规则（需人工终端执行）",
+      label: "安装插件 (sudo)",
       command: "sudo bash macos/locked-use-plugin/install.sh --confirm-system-install",
     },
     {
       id: "rollback",
-      label: "一键回滚并恢复系统默认登录（需人工终端执行）",
+      label: "回滚卸载 (sudo)",
       command: "sudo bash macos/locked-use-plugin/uninstall.sh",
     },
   ]);
@@ -65,35 +65,35 @@
       label: "AuthorizationPlugin 安装",
       ok: false,
       status: "unknown",
-      detail: "点击“重新预检”查看本机插件状态",
+      detail: "",
     },
     {
       id: "universal_arch",
       label: "Universal 架构 (arm64 / x86_64)",
       ok: false,
       status: "unknown",
-      detail: "待预检确认",
+      detail: "",
     },
     {
       id: "code_signature",
       label: "代码签名",
       ok: false,
       status: "unknown",
-      detail: "待预检确认",
+      detail: "",
     },
     {
       id: "authorization_db",
       label: "authorizationdb 原生回退",
       ok: false,
       status: "unknown",
-      detail: "待预检确认",
+      detail: "",
     },
     {
       id: "curtain_keychain_boundary",
       label: "防窥遮罩与 login.keychain-db 边界",
       ok: false,
       status: "unknown",
-      detail: "受控解锁后 login.keychain-db 保持锁定态",
+      detail: "",
     },
   ]);
 
@@ -278,14 +278,24 @@
   function isBannerVisible(el) {
     if (!el) return false;
     if (typeof el.classList?.contains === "function") {
-      return !el.classList.contains("hidden");
+      if (el.classList.contains("hidden")) return false;
+    } else if (el.classList?.classes instanceof Set) {
+      if (el.classList.classes.has("hidden")) return false;
+    } else if (el.classes instanceof Set) {
+      if (el.classes.has("hidden")) return false;
     }
-    if (el.classList?.classes instanceof Set) {
-      return !el.classList.classes.has("hidden");
-    }
-    if (el.classes instanceof Set) {
-      return !el.classes.has("hidden");
-    }
+    try {
+      const getStyle =
+        typeof window !== "undefined" && typeof window.getComputedStyle === "function"
+          ? window.getComputedStyle
+          : typeof getComputedStyle === "function"
+            ? getComputedStyle
+            : null;
+      if (getStyle) {
+        const cs = getStyle(el);
+        if (cs && cs.display === "none") return false;
+      }
+    } catch {}
     return true;
   }
 
@@ -406,18 +416,10 @@
       return;
     }
 
-    const leaseCount = Number(st?.activeLeaseCount || 0);
-    const metaParts = [];
-    if (leaseCount > 0) metaParts.push(`活跃租约 ${leaseCount}`);
-    if (st?.keychainLocked === true) metaParts.push("login.keychain-db 已锁定");
-
     banner.innerHTML =
       `<span class="lu-banner-dot" aria-hidden="true"></span>` +
-      `<span class="lu-banner-title">受控解锁运行中</span>` +
-      (metaParts.length > 0
-        ? `<span class="lu-banner-meta">${esc(metaParts.join(" · "))}</span>`
-        : "") +
-      `<button type="button" class="lu-banner-btn" data-lu-banner-relock${state.relocking ? " disabled" : ""}>${state.relocking ? "回锁中..." : "立即回锁"}</button>`;
+      `<span class="lu-banner-title">Mac 已解锁</span>` +
+      `<button type="button" class="lu-banner-btn" data-lu-banner-relock${state.relocking ? " disabled" : ""}>${state.relocking ? "回锁中..." : "回锁"}</button>`;
     syncTopBannerOffsets();
   }
 
@@ -428,10 +430,10 @@
     }
     return DEFAULT_CHECKS.map((item) => {
       if (item.id === "plugin_installed" && status?.pluginInstalled === true) {
-        return { ...item, ok: true, status: "ok", detail: status.pluginVersion ? `已安装 (${status.pluginVersion})` : "已安装" };
+        return { ...item, ok: true, status: "ok", detail: status.pluginVersion ? String(status.pluginVersion) : "已安装" };
       }
       if (item.id === "plugin_installed" && status?.pluginInstalled === false) {
-        return { ...item, ok: false, status: "fail", detail: "未检测到插件，请展开下方命令人工安装" };
+        return { ...item, ok: false, status: "fail", detail: "未安装" };
       }
       return item;
     });
@@ -454,7 +456,7 @@
       ? `${st.preflight.summary}`
       : st?.preflight?.checkedAt
         ? "已完成预检"
-        : "尚未执行预检";
+        : "尚未预检";
 
     mount.innerHTML = `
       <div class="lu-section" data-lu-section>
@@ -470,10 +472,6 @@
             <input type="checkbox" data-lu-field="enabled"${d.enabled ? " checked" : ""} />
             <div class="toggle-title">启用 Locked Use</div>
           </label>
-        </div>
-
-        <div class="lu-boundary-note">
-          默认关闭（显式 Opt-in）。开启后，仅在按需触发时使用单次票据进行受控解锁并叠加防窥遮罩；期间 <code>login.keychain-db</code> 保持锁定态，依赖登录钥匙串的凭据操作不会被自动放行。工作台 UI 绝不自动执行 <code>sudo</code> 或修改系统授权数据库。
         </div>
 
         <div class="lu-error-bar${displayError ? "" : " hidden"}" role="alert">${esc(displayError)}</div>
@@ -548,31 +546,19 @@
           <div class="toggle-grid">
             <label class="toggle-row">
               <input type="checkbox" data-lu-field="autoUnlockForAutomations"${d.autoUnlockForAutomations ? " checked" : ""} />
-              <div>
-                <div class="toggle-title">定时任务自动解锁</div>
-                <div class="toggle-desc">执行自动化任务遇锁屏时申请租约，结束释放</div>
-              </div>
+              <div class="toggle-title">定时任务自动解锁</div>
             </label>
             <label class="toggle-row">
               <input type="checkbox" data-lu-field="autoUnlockForRemoteBrowser"${d.autoUnlockForRemoteBrowser ? " checked" : ""} />
-              <div>
-                <div class="toggle-title">远程浏览器自动解锁</div>
-                <div class="toggle-desc">远程画面或浏览器指令遇锁屏时按需申请并续期</div>
-              </div>
+              <div class="toggle-title">远程浏览器自动解锁</div>
             </label>
             <label class="toggle-row">
               <input type="checkbox" data-lu-field="autoUnlockForRemoteChat"${d.autoUnlockForRemoteChat ? " checked" : ""} />
-              <div>
-                <div class="toggle-title">远程对话自动解锁</div>
-                <div class="toggle-desc">经认证的远程会话发消息遇锁屏时自动解锁</div>
-              </div>
+              <div class="toggle-title">远程对话自动解锁</div>
             </label>
             <label class="toggle-row">
               <input type="checkbox" data-lu-field="relockOnTaskFinish"${d.relockOnTaskFinish ? " checked" : ""} />
-              <div>
-                <div class="toggle-title">任务结束立即回锁</div>
-                <div class="toggle-desc">最后一个活跃租约释放后立即触发系统回锁</div>
-              </div>
+              <div class="toggle-title">任务结束立即回锁</div>
             </label>
           </div>
 
@@ -599,7 +585,7 @@
           </div>
 
           <div class="lu-save-row" style="margin-top:10px;">
-            <span class="lu-dirty-hint">${state.dirty ? "有未保存的更改" : "配置与本机实时同步"}</span>
+            <span class="lu-dirty-hint">${state.dirty ? "未保存" : "已同步"}</span>
             <button type="button" class="btn btn-primary btn-sm" data-lu-save${state.saving ? " disabled" : ""}>${state.saving ? "保存中..." : "保存设置"}</button>
           </div>
         </div>
@@ -607,12 +593,10 @@
         <details class="lu-commands-details" data-lu-commands-details${state.commandsOpen ? " open" : ""}>
           <summary class="lu-commands-summary">
             <span>安装与一键回滚命令</span>
-            <span class="lu-commands-summary-hint">需人工在终端执行 sudo</span>
+            <span class="lu-commands-summary-hint">sudo 手动执行</span>
           </summary>
           <div class="lu-commands-body">
-            <div class="lu-commands-note">
-              以下命令仅供复制并在本机终端手动审查执行；Agent Workbench 不会静默提权或写入 <code>/Library/Security/SecurityAgentPlugins/</code> 与 <code>authorizationdb</code>。
-            </div>
+            <div class="lu-commands-note">仅限本机终端手动执行</div>
             ${commands
               .map(
                 (cmd) => `
@@ -635,6 +619,9 @@
   function applyStatus(nextStatus) {
     if (!nextStatus || typeof nextStatus !== "object") return;
     state.status = nextStatus;
+    if (nextStatus.lockedUseActive === true && !(typeof nextStatus.lastError === "string" && nextStatus.lastError.trim())) {
+      state.error = "";
+    }
     if (nextStatus.config && !state.dirty) {
       state.draft = normalizeConfig(nextStatus.config);
     }
@@ -669,6 +656,9 @@
         : {}),
     };
     state.status = merged;
+    if (merged.lockedUseActive === true && !(typeof merged.lastError === "string" && merged.lastError.trim())) {
+      state.error = "";
+    }
     renderGlobalBanner();
     renderSettingsPanel();
     notifyListeners();
@@ -747,12 +737,14 @@
     }
   }
 
-  async function requestUnlock({ source = "manual", reason = "手动受控解锁" } = {}) {
+  async function requestUnlock({ source = "manual", reason = "手动受控解锁", auto = undefined } = {}) {
     state.error = "";
+    const payload = { source, reason };
+    if (auto !== undefined) payload.auto = Boolean(auto);
     try {
       const data = await requestJson("/api/locked-use/unlock", {
         method: "POST",
-        body: JSON.stringify({ source, reason }),
+        body: JSON.stringify(payload),
       });
       if (data?.status) applyStatus(data.status);
       return data;
@@ -809,7 +801,7 @@
     }
     state.dirty = true;
     const dirtyHint = typeof document !== "undefined" ? document.querySelector(".lu-dirty-hint") : null;
-    if (dirtyHint) dirtyHint.textContent = "有未保存的更改";
+    if (dirtyHint) dirtyHint.textContent = "未保存";
   }
 
   function bindGlobalListeners() {

@@ -168,14 +168,18 @@ html.dark .wb-browser-dropdown.wb-softlock-menu {
 
 /* ==================== Slim Top Status & Action Strip ==================== */
 
+.rbs-root.is-compact-chrome .rbs-topbar {
+  display: none;
+}
+
 .rbs-topbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 4px 8px;
-  min-height: 32px;
-  padding: 4px 10px;
+  flex-wrap: nowrap;
+  gap: 6px;
+  min-height: 28px;
+  padding: 3px 8px;
   background: var(--surface-raised);
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
@@ -188,10 +192,10 @@ html.dark .rbs-topbar {
 .rbs-topbar-left {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   min-width: 0;
   overflow: hidden;
-  flex: 1 1 180px;
+  flex: 1 1 auto;
 }
 
 .rbs-conn-dot {
@@ -224,24 +228,7 @@ html.dark .rbs-topbar {
   text-overflow: ellipsis;
 }
 
-.rbs-softlock-note {
-  flex: 0 1 auto;
-  min-width: 0;
-  font-size: 11px;
-  font-weight: 450;
-  color: var(--text-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.rbs-softlock-note::before {
-  content: "·";
-  margin-right: 6px;
-  opacity: 0.6;
-}
-
-.rbs-softlock-note.hidden {
+.rbs-status-label.hidden {
   display: none !important;
 }
 
@@ -249,8 +236,8 @@ html.dark .rbs-topbar {
   display: inline-flex;
   align-items: center;
   justify-content: flex-end;
-  flex-wrap: wrap;
-  gap: 6px;
+  flex-wrap: nowrap;
+  gap: 4px;
   flex-shrink: 0;
 }
 
@@ -614,6 +601,14 @@ html.dark .rbs-status-overlay {
   text-align: left;
 }
 
+.rbs-status-panel.is-compact {
+  width: auto;
+  max-width: min(260px, 100%);
+  padding: 12px 18px;
+  text-align: center;
+  align-items: center;
+}
+
 html.dark .rbs-status-panel {
   border-color: rgba(255, 255, 255, 0.085);
   background: #17171c;
@@ -634,6 +629,10 @@ html.dark .rbs-status-panel {
   word-break: break-word;
 }
 
+.rbs-status-detail.hidden {
+  display: none !important;
+}
+
 .rbs-status-actions {
   display: flex;
   align-items: center;
@@ -641,6 +640,10 @@ html.dark .rbs-status-panel {
   flex-wrap: wrap;
   gap: 8px;
   padding-top: 6px;
+}
+
+.rbs-status-actions:empty {
+  display: none;
 }
 
 .rbs-action-btn {
@@ -803,19 +806,13 @@ html.dark .rbs-key-btn:hover {
 
 /* Narrow Workbench Container Adaptation (covers 440px desktop side panel & narrow viewports) */
 @container (max-width: 520px) {
+  .wb-remote-mode-seg {
+    display: none !important;
+  }
+
   .rbs-topbar {
-    flex-wrap: wrap;
-    row-gap: 5px;
-    padding: 5px 8px;
-  }
-
-  .rbs-topbar-left {
-    flex: 1 1 100%;
-  }
-
-  .rbs-topbar-right {
-    flex: 1 1 100%;
-    justify-content: flex-end;
+    flex-wrap: nowrap;
+    padding: 3px 8px;
   }
 }
 

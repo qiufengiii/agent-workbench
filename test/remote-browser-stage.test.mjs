@@ -990,8 +990,9 @@ test("RemoteBrowserStage decodes binary frames without leaking bitmaps, sends st
 
   inst.updateDisplayState({ accessibilityGranted: true, softLockActive: true, softLockStyle: "black" });
   assert.ok(!modeSeg.classList.contains("hidden"));
-  assert.ok(!softLockNote.classList.contains("hidden"));
-  assert.equal(softLockNote.textContent, "Mac 隐私遮罩已开启");
+  assert.ok(softLockNote.classList.contains("hidden"), "redundant Mac 隐私遮罩已开启 note must stay hidden");
+  assert.equal(softLockNote.textContent, "");
+  assert.equal(host.querySelector("[data-rbs-conn-dot]").title, "隐私遮罩已开启");
 
   host.querySelector('[data-rbs-input-mode="cgevent"]').click();
   assert.equal(ws.sentJson().at(-1).type, "start");
@@ -1014,7 +1015,7 @@ test("RemoteBrowserStage decodes binary frames without leaking bitmaps, sends st
   doc.dispatchEvent({ type: "visibilitychange" });
   assert.deepEqual(ws.sentJson().at(-1), { type: "resume" });
 
-  // Honest status overlay for all required states + switch to proxy button
+  // Honest status overlay for all required states + switch to proxy button (minimal 3~6 char titles, default detail empty/hidden)
   const allStates = [
     "screen_locked",
     "display_asleep",
@@ -1031,11 +1032,14 @@ test("RemoteBrowserStage decodes binary frames without leaking bitmaps, sends st
     const overlay = host.querySelector("[data-rbs-status-overlay]");
     assert.ok(!overlay.classList.contains("hidden"), `overlay visible for ${st}`);
     assert.equal(overlay.getAttribute("data-rbs-status"), st);
-    assert.ok(host.querySelector("[data-rbs-overlay-title]").textContent.trim().length > 0);
-    assert.ok(host.querySelector("[data-rbs-overlay-detail]").textContent.trim().length > 0);
+    const titleText = host.querySelector("[data-rbs-overlay-title]").textContent.trim();
+    assert.ok(titleText.length >= 3 && titleText.length <= 12, `concise title for ${st}: ${titleText}`);
+    const detailEl = host.querySelector("[data-rbs-overlay-detail]");
+    assert.equal(detailEl.textContent, "");
+    assert.ok(detailEl.classList.contains("hidden"), `empty detail must be hidden for ${st}`);
   }
   inst.setStatus("screen_locked");
-  assert.match(host.querySelector("[data-rbs-overlay-detail]").textContent, /锁屏/);
+  assert.equal(host.querySelector("[data-rbs-overlay-title]").textContent, "Mac 已锁屏");
   host.querySelector('[data-rbs-action="switch_proxy"]').click();
   assert.equal(switchedToProxy, 1);
 
@@ -1296,19 +1300,21 @@ test("Calm Monochrome CSS redlines hold for remote-browser-stage.css and mobile 
   assert.match(mobileRemoteSlice, /touch-action:\s*none/);
   assert.match(mobileRemoteSlice, /env\(safe-area-inset-bottom/);
 
-  // [P0 #2] Topbar narrow/mobile wrapping & anti-overflow rules
+  // [P0] Topbar ultra-compact single-line & compactChrome hiding + mobile single-line bar
+  const topbarBlock = stageCss.match(/(?:^|\n)\.rbs-topbar\s*\{[^}]*\}/)?.[0] || "";
+  assert.match(topbarBlock, /flex-wrap:\s*nowrap/);
+  assert.match(stageCss, /\.rbs-root\.is-compact-chrome\s+\.rbs-topbar\s*\{[^}]*display:\s*none/);
+  assert.match(stageCss, /\.rbs-status-detail\.hidden\s*\{[^}]*display:\s*none\s*!important/);
+  assert.match(stageCss, /@container\s*\(max-width:\s*520px\)[\s\S]*?\.wb-remote-mode-seg\s*\{[^}]*display:\s*none\s*!important/);
   const leftBlock = stageCss.match(/\.rbs-topbar-left\s*\{[^}]*\}/)?.[0] || "";
   assert.match(leftBlock, /overflow:\s*hidden/);
-  assert.match(leftBlock, /flex:\s*1\s+1\s+\d+px/);
-  const noteBlock = stageCss.match(/\.rbs-softlock-note\s*\{[^}]*\}/)?.[0] || "";
-  assert.match(noteBlock, /min-width:\s*0/);
-  assert.match(noteBlock, /overflow:\s*hidden/);
-  assert.match(noteBlock, /text-overflow:\s*ellipsis/);
-  assert.ok(!/flex-shrink:\s*0/.test(noteBlock), ".rbs-softlock-note must not set flex-shrink: 0");
-  assert.match(stageCss, /@container\s*\(max-width:\s*520px\)[\s\S]*?\.rbs-topbar-left\s*\{[^}]*flex:\s*1\s+1\s+100%/);
-  assert.match(stageCss, /@container\s*\(max-width:\s*520px\)[\s\S]*?\.rbs-topbar-right\s*\{[^}]*flex:\s*1\s+1\s+100%[^}]*justify-content:\s*flex-end/);
-  assert.match(mobileRemoteSlice, /\.rbs-topbar-left\s*\{[^}]*flex:\s*1\s+1\s+100%/);
-  assert.match(mobileRemoteSlice, /\.rbs-topbar-right\s*\{[^}]*flex:\s*1\s+1\s+100%[^}]*justify-content:\s*flex-end/);
+  assert.doesNotMatch(stageCss, /\.rbs-softlock-note\b/, "dead .rbs-softlock-note CSS must be removed");
+  assert.match(stageCss, /\.rbs-status-panel\.is-compact\s*\{[^}]*align-items:\s*center/);
+  assert.match(mobileCss, /\.wb-hide-panel-btn\s*\{[^}]*display:\s*none\s*!important/);
+  assert.match(mobileRemoteSlice, /\.wb-browser-bar\s*\{[^}]*flex-wrap:\s*nowrap/);
+  assert.match(mobileRemoteSlice, /\.wb-remote-mode-seg\s*\{[^}]*display:\s*none\s*!important/);
+  assert.match(mobileRemoteSlice, /#workbenchPane\s+\.rbs-topbar\s*\{[^}]*display:\s*none/);
+  assert.match(mobileRemoteSlice, /\.rbs-topbar\s*\{[^}]*flex-wrap:\s*nowrap/);
 
   // [P2 #10 & #11] URL input right padding & widened Soft-Lock menu
   assert.match(stageCss, /\.wb-browser-url,\s*\.wb-url-input\s*\{[^}]*padding-right:\s*3[2-8]px/);
@@ -1542,5 +1548,517 @@ test("QA P1 #7 & P2 #11: session_revoked, accessibility_required, error notices,
   host.querySelector('[data-rbs-action="relogin"]').click();
   assert.equal(reloginCalls, 1);
 
+  inst.destroy();
+});
+
+// ==================== 9. Mobile Slim Chrome, More Menu & Auto-Unlock Suite ====================
+
+test("RemoteBrowserStage compactChrome, toggleIme, setInputMode, onUiStateChange, and minimal copy", () => {
+  const stageMod = loadRemoteStageModule();
+  const doc = createMockDocument();
+  const MockWS = createMockWebSocketClass();
+  const host = doc.createElement("div");
+  doc.body.appendChild(host);
+
+  let imeFocused = 0;
+  const uiEvents = [];
+  const inst = stageMod.create(host, {
+    chatId: "chat_compact",
+    target: "foreground",
+    tabId: "tab-c",
+    compactChrome: true,
+    imeCollapsed: true,
+    document: doc,
+    WebSocket: MockWS,
+    displayState: { accessibilityGranted: true, softLockActive: true },
+    onUiStateChange: (ev) => uiEvents.push(ev),
+  });
+
+  const root = host.querySelector("[data-rbs-root]");
+  assert.ok(root.classList.contains("is-compact-chrome"));
+  assert.equal(inst.getState().compactChrome, true);
+  assert.equal(inst.getState().imeCollapsed, true);
+  assert.ok(host.querySelector("[data-rbs-ime-bar]").classList.contains("is-collapsed"));
+  assert.equal(host.querySelector("[data-rbs-ime-input]").getAttribute("placeholder"), "输入文本...");
+  assert.equal(host.querySelector("[data-rbs-status-label]").textContent.includes("Mac 原生画面"), false);
+  assert.equal(host.querySelector("[data-rbs-softlock-note]").textContent, "");
+
+  // All STATUS_MAP titles are 3~6 chars with empty default detail
+  for (const [k, v] of Object.entries(stageMod.STATUS_MAP)) {
+    assert.equal(v.detail, "", `STATUS_MAP.${k}.detail must default to empty string`);
+    assert.ok(v.title.length >= 3 && v.title.length <= 8, `STATUS_MAP.${k}.title should be concise: ${v.title}`);
+  }
+
+  // toggleIme opens & focuses, then closes
+  const imeInput = host.querySelector("[data-rbs-ime-input]");
+  imeInput.focus = () => {
+    imeFocused += 1;
+  };
+  assert.equal(inst.toggleIme(), true);
+  assert.equal(inst.getState().imeCollapsed, false);
+  assert.ok(!host.querySelector("[data-rbs-ime-bar]").classList.contains("is-collapsed"));
+  assert.equal(imeFocused, 1);
+  assert.equal(uiEvents.at(-1).imeCollapsed, false);
+
+  assert.equal(inst.toggleIme(false), false);
+  assert.equal(inst.getState().imeCollapsed, true);
+  assert.ok(host.querySelector("[data-rbs-ime-bar]").classList.contains("is-collapsed"));
+  assert.equal(uiEvents.at(-1).imeCollapsed, true);
+
+  // setInputMode switches & sends updated start config over WS
+  const ws = MockWS.instances[0];
+  ws._open();
+  assert.equal(inst.setInputMode("cgevent"), "cgevent");
+  assert.equal(ws.sentJson().at(-1).inputMode, "cgevent");
+  assert.equal(uiEvents.at(-1).inputMode, "cgevent");
+
+  // Disallow cgevent when accessibility is revoked
+  inst.updateDisplayState({ accessibilityGranted: false });
+  assert.equal(inst.getState().inputMode, "appkit");
+  assert.equal(inst.setInputMode("cgevent"), "appkit");
+
+  inst.destroy();
+});
+
+test("workbench mobile remote browser hides inspect, collapses IME on touch/narrow, wires keyboard + more menu + unified Lock Mac", async () => {
+  const h = createWorkbenchIntegrationHarness({ native: false, activeChatId: "chat_mob" });
+  const bannerSyncCalls = [];
+  const luCalls = [];
+  let luStatus = { enabled: true, ready: true, lockedUseActive: true, nativeConnected: true };
+
+  h.window.matchMedia = (q) => ({ matches: /max-width:\s*900px|pointer:\s*coarse/.test(q) });
+  h.window.WorkbenchLockedUse = {
+    getStatus: () => ({ ...luStatus }),
+    onStatusChange: () => () => {},
+    syncTopBannerOffsets: () => {
+      bannerSyncCalls.push("sync");
+    },
+    requestRelock: async (reason) => {
+      luCalls.push({ action: "relock", reason });
+      return { ok: true };
+    },
+    requestUnlock: async () => ({ ok: true }),
+  };
+
+  h.wb._automation.applyServerForegroundTabsSnapshot("chat_mob", {
+    foregroundTabs: [{ tabId: "tab-mob", url: "https://example.com/m", title: "Mobile", active: true }],
+    activeForegroundTabId: "tab-mob",
+    fromHydrate: true,
+    alignActiveTab: true,
+  });
+  h.wb.onStatusUpdate({
+    workbenchActivity: {
+      nativeBrowserStreamConnected: true,
+      nativeDisplayState: {
+        screenLocked: false,
+        displayAsleep: false,
+        softLockActive: false,
+        accessibilityGranted: true,
+      },
+    },
+  });
+  h.wb.openTab("chat_mob", { kind: "browser", url: "https://example.com/m" });
+  assert.ok(bannerSyncCalls.length >= 1, "opening workbench must call syncTopBannerOffsets()");
+
+  const paneEl = h.document.querySelector('[data-wb-browser-tab-pane="tab-mob"]');
+  const stageRoot = paneEl.querySelector("[data-rbs-root]");
+  assert.ok(stageRoot.classList.contains("is-compact-chrome"), "workbench stage must use compactChrome");
+  assert.ok(paneEl.querySelector("[data-rbs-ime-bar]").classList.contains("is-collapsed"), "IME must start collapsed on narrow/touch");
+  assert.ok(paneEl.querySelector("[data-wb-browser-inspect]").classList.contains("hidden"), "inspect button must hide in remoteNativeActive");
+
+  // Empty browser copy has no verbose explanation
+  const hEmpty = createWorkbenchIntegrationHarness({ native: false, activeChatId: "chat_empty" });
+  hEmpty.wb.openTab("chat_empty", { kind: "browser" });
+  const emptyEl = hEmpty.document.querySelector("[data-wb-browser-empty]");
+  assert.ok(emptyEl);
+  assert.equal(emptyEl.textContent.includes("同源代理支持浏览网页"), false);
+
+  // Keyboard button toggles IME bar and syncs active state
+  const imeBtn = paneEl.querySelector("[data-wb-remote-ime-btn]");
+  assert.ok(!imeBtn.classList.contains("hidden"));
+  assert.ok(!imeBtn.classList.contains("active"));
+  imeBtn.click();
+  assert.ok(imeBtn.classList.contains("active"));
+  assert.ok(!paneEl.querySelector("[data-rbs-ime-bar]").classList.contains("is-collapsed"));
+  imeBtn.click();
+  assert.ok(!imeBtn.classList.contains("active"));
+  assert.ok(paneEl.querySelector("[data-rbs-ime-bar]").classList.contains("is-collapsed"));
+
+  // More menu shows browse mode switch, accessibility-gated click mode switch, and Lock Mac
+  const ws = h.MockWS.instances.at(-1);
+  ws._open();
+  const moreMenu = paneEl.querySelector("[data-wb-browser-more-menu]");
+  assert.ok(!moreMenu.querySelector("[data-wb-more-remote-group]").classList.contains("hidden"));
+  assert.ok(!moreMenu.querySelector("[data-wb-more-input-group]").classList.contains("hidden"));
+  assert.ok(!moreMenu.querySelector("[data-wb-more-lock-mac]").classList.contains("hidden"));
+
+  // Switch click mode via more menu
+  moreMenu.querySelector('[data-wb-more-input-mode="cgevent"]').click();
+  assert.equal(ws.sentJson().at(-1).inputMode, "cgevent");
+  assert.ok(moreMenu.querySelector('[data-wb-more-input-mode="cgevent"]').classList.contains("active"));
+
+  // Unified Lock Mac calls requestRelock when lockedUseActive === true
+  moreMenu.querySelector("[data-wb-more-lock-mac]").click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(luCalls, [{ action: "relock", reason: "manual_lock_mac" }]);
+
+  // P2 #1: requestRelock failure rolls back manualLockRequested (allowing auto-unlock again) and surfaces error toast
+  let rollbackUnlockCalls = 0;
+  h.window.WorkbenchLockedUse.requestUnlock = async () => {
+    rollbackUnlockCalls += 1;
+    return { ok: true, status: { ...luStatus, lockedUseActive: true } };
+  };
+  h.window.WorkbenchLockedUse.requestRelock = async () => ({ ok: false, error: "原生回锁超时" });
+  moreMenu.querySelector("[data-wb-more-lock-mac]").click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(h.toasts.some((t) => t.isErr && t.msg.includes("原生回锁超时")), "requestRelock failure must show error toast");
+  h.wb.onStatusUpdate({
+    workbenchActivity: {
+      nativeBrowserStreamConnected: true,
+      nativeDisplayState: { screenLocked: true, accessibilityGranted: true },
+    },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(rollbackUnlockCalls, 1, "rolled-back manualLockRequested must permit auto-unlock");
+  h.wb.onStatusUpdate({
+    workbenchActivity: {
+      nativeBrowserStreamConnected: true,
+      nativeDisplayState: { screenLocked: false, accessibilityGranted: true },
+    },
+  });
+  const liveWsAfterRollback = h.MockWS.instances.at(-1);
+  liveWsAfterRollback._open();
+
+  // Restore requestRelock throwing case
+  h.window.WorkbenchLockedUse.requestRelock = async () => {
+    throw new Error("网络断开");
+  };
+  moreMenu.querySelector("[data-wb-more-lock-mac]").click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(h.toasts.some((t) => t.isErr && t.msg.includes("网络断开")), "requestRelock throw must show error toast");
+
+  // P1 #1: Manual lock -> switch to another tab and back must NOT clear manualLockRequested or auto-unlock
+  let autoUnlockAfterTabSwitch = 0;
+  h.window.WorkbenchLockedUse.requestUnlock = async () => {
+    autoUnlockAfterTabSwitch += 1;
+    return { ok: true };
+  };
+  luStatus = { enabled: true, ready: true, lockedUseActive: false, nativeConnected: true };
+  moreMenu.querySelector("[data-wb-more-lock-mac]").click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(liveWsAfterRollback.sentJson().at(-1), { type: "soft_lock", action: "lock_mac" });
+  h.wb.onStatusUpdate({
+    workbenchActivity: {
+      nativeBrowserStreamConnected: true,
+      nativeDisplayState: { screenLocked: true, accessibilityGranted: true },
+    },
+  });
+  h.wb.openTab("chat_mob", { kind: "resources", title: "资源" });
+  h.wb.openTab("chat_mob", { kind: "browser", url: "https://example.com/m" });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(autoUnlockAfterTabSwitch, 0, "switching tab and returning after manual lock must NOT auto-unlock");
+  assert.equal(paneEl.querySelector("[data-rbs-overlay-title]").textContent, "Mac 已锁屏");
+  assert.equal(paneEl.querySelector('[data-rbs-action="unlock"]').textContent, "解锁");
+
+  // Switch to web proxy via more menu
+  moreMenu.querySelector('[data-wb-more-remote-mode="proxy"]').click();
+  assert.equal(h.wb._automation.isRemoteNativeStreamActive("chat_mob", "tab-mob"), false);
+  assert.ok(paneEl.querySelector("[data-wb-browser-iframe]"));
+
+  // Hide workbench triggers syncTopBannerOffsets()
+  const beforeHideSync = bannerSyncCalls.length;
+  h.wb.hide("chat_mob");
+  assert.ok(bannerSyncCalls.length > beforeHideSync, "hiding workbench must call syncTopBannerOffsets()");
+
+  h.wb.onChatRemoved("chat_mob");
+  hEmpty.wb.onChatRemoved("chat_empty");
+});
+
+test("screen_locked auto-unlocks directly without confirmation, guards failure loops, respects autoUnlockForRemoteBrowser/auto flags, and handles suppressed/disabled codes", async () => {
+  const stageMod = loadRemoteStageModule();
+  const doc = createMockDocument();
+  const MockWS = createMockWebSocketClass();
+  const host = doc.createElement("div");
+  doc.body.appendChild(host);
+
+  const unlockArgs = [];
+  let unlockMode = "ok";
+  let resolvePendingUnlock = null;
+  const notices = [];
+  let luStatus = { enabled: true, ready: true, nativeConnected: true, autoUnlockForRemoteBrowser: true };
+
+  const fakeWin = {
+    location: { protocol: "https:", host: "remote.example.test" },
+    WorkbenchLockedUse: {
+      getStatus: () => luStatus,
+      onStatusChange: () => () => {},
+      requestUnlock: async (payload) => {
+        unlockArgs.push(payload);
+        if (unlockMode === "defer") {
+          return new Promise((resolve) => {
+            resolvePendingUnlock = resolve;
+          });
+        }
+        if (unlockMode === "fail") {
+          return { ok: false, error: "插件未响应" };
+        }
+        if (unlockMode === "suppressed") {
+          return { ok: false, code: "AUTO_UNLOCK_SUPPRESSED", error: "手动锁屏冷却中" };
+        }
+        if (unlockMode === "disabled") {
+          return { ok: false, code: "AUTO_UNLOCK_DISABLED", error: "未开启远程浏览器自动解锁" };
+        }
+        return { ok: true, status: { ...luStatus, lockedUseActive: true } };
+      },
+    },
+  };
+
+  // 1. Auto-unlock starts immediately with auto:true and compact single-line panel
+  unlockMode = "defer";
+  const inst = stageMod.create(host, {
+    chatId: "chat_auto",
+    target: "foreground",
+    tabId: "tab-a",
+    document: doc,
+    window: fakeWin,
+    WebSocket: MockWS,
+    displayState: { screenLocked: true },
+    onNotice: (m, isErr) => notices.push({ m, isErr }),
+  });
+
+  assert.equal(unlockArgs.length, 1, "must auto-unlock immediately without confirmation button");
+  assert.equal(unlockArgs[0].auto, true, "automatic unlock must pass auto: true");
+  assert.equal(MockWS.instances.length, 0, "must not open doomed WS before unlock resolves");
+  assert.equal(host.querySelector("[data-rbs-overlay-title]").textContent, "正在解锁...");
+  assert.ok(host.querySelector(".rbs-status-panel").classList.contains("is-compact"), "single-line unlocking panel must use .is-compact");
+  assert.ok(host.querySelector("[data-rbs-overlay-detail]").classList.contains("hidden"));
+  assert.equal(host.querySelector("[data-rbs-overlay-actions]").innerHTML, "");
+
+  // Resolve unlock -> zero notice/toast noise, reconnects WS, removes .is-compact
+  resolvePendingUnlock({ ok: true, status: { ...luStatus, lockedUseActive: true } });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(MockWS.instances.length, 1);
+  assert.equal(notices.length, 0, "auto-unlock success must not emit noisy notice/toast");
+  assert.ok(!host.querySelector(".rbs-status-panel").classList.contains("is-compact"));
+  const ws = MockWS.instances[0];
+  ws._open();
+  ws._receiveBinary(packBinaryFrame({ seq: 1, width: 960, height: 600 }));
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(inst.getState().status, "streaming");
+
+  // 2. Failure stops infinite loop across repeated screen_locked signals
+  unlockMode = "fail";
+  ws._receiveJson({ type: "display_state", screenLocked: true });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(unlockArgs.length, 2);
+  assert.equal(unlockArgs[1].auto, true);
+  assert.equal(inst.getState().autoUnlockFailedForLock, true);
+  assert.equal(host.querySelector("[data-rbs-overlay-title]").textContent, "解锁失败");
+  assert.equal(host.querySelector("[data-rbs-overlay-detail]").textContent, "插件未响应");
+  assert.ok(!host.querySelector("[data-rbs-overlay-detail]").classList.contains("hidden"));
+  assert.equal(notices.length, 0, "failure displays inline on overlay without redundant notice/toast");
+
+  // Repeated screen_locked must NOT retry automatically
+  ws._receiveJson({ type: "display_state", screenLocked: true });
+  ws._receiveJson({ type: "status", state: "screen_locked" });
+  inst.updateDisplayState({ screenLocked: true });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(unlockArgs.length, 2, "must not auto-loop after failure");
+
+  // Explicit Retry clears failure guard, passes auto:false, and succeeds
+  unlockMode = "ok";
+  host.querySelector('[data-rbs-action="retry"]').click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(unlockArgs.length, 3);
+  assert.equal(unlockArgs[2].auto, false, "manual retry must pass auto: false");
+  assert.equal(inst.getState().autoUnlockFailedForLock, false);
+  const ws2 = MockWS.instances[1];
+  ws2._open();
+
+  // 3. Manual lock prevents bounce-back auto-unlock (even across resume & updateTarget)
+  inst.markManualLock();
+  assert.equal(inst.getState().manualLockRequested, true);
+  ws2._receiveJson({ type: "display_state", screenLocked: true });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(unlockArgs.length, 3, "manual lock must not bounce back into auto-unlock");
+  assert.equal(host.querySelector("[data-rbs-overlay-title]").textContent, "Mac 已锁屏");
+  assert.ok(host.querySelector("[data-rbs-overlay-detail]").classList.contains("hidden"));
+  assert.equal(host.querySelector('[data-rbs-action="unlock"]').textContent, "解锁");
+
+  inst.pause();
+  inst.resume();
+  inst.updateTarget({ chatId: "chat_auto", target: "foreground", tabId: "tab-b" });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(unlockArgs.length, 3, "resume/updateTarget must not bypass manual lock");
+
+  // clearManualLock() rolls back manualLockRequested cleanly (used when relock fails)
+  inst.clearManualLock();
+  assert.equal(inst.getState().manualLockRequested, false);
+  inst.markManualLock();
+
+  // Explicit click on 「解锁」 button clears manualLockRequested and calls auto:false
+  host.querySelector('[data-rbs-action="unlock"]').click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(unlockArgs.length, 4);
+  assert.equal(unlockArgs[3].auto, false, "manual unlock click must pass auto: false");
+  assert.equal(inst.getState().manualLockRequested, false);
+  const ws3 = MockWS.instances.at(-1);
+  ws3._open();
+
+  // 4. AUTO_UNLOCK_SUPPRESSED sets manualLockRequested=true and stays calm without red error
+  unlockMode = "suppressed";
+  ws3._receiveJson({ type: "display_state", screenLocked: true });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(unlockArgs.length, 5);
+  assert.equal(unlockArgs[4].auto, true);
+  assert.equal(inst.getState().manualLockRequested, true);
+  assert.equal(inst.getState().autoUnlockFailedForLock, false);
+  assert.equal(host.querySelector("[data-rbs-overlay-title]").textContent, "Mac 已锁屏");
+  assert.ok(host.querySelector("[data-rbs-overlay-detail]").classList.contains("hidden"));
+  assert.equal(notices.length, 0);
+
+  // 5. AUTO_UNLOCK_DISABLED stops auto attempt without red error
+  inst.clearManualLock();
+  unlockMode = "disabled";
+  inst.setStatus("screen_locked");
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(unlockArgs.length, 6);
+  assert.equal(inst.getState().autoUnlockDisabledForLock, true);
+  assert.equal(inst.getState().autoUnlockFailedForLock, false);
+  inst.setStatus("screen_locked");
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(unlockArgs.length, 6, "AUTO_UNLOCK_DISABLED must stop repeated auto attempts in this lock cycle");
+  assert.equal(host.querySelector("[data-rbs-overlay-title]").textContent, "Mac 已锁屏");
+  assert.ok(host.querySelector("[data-rbs-overlay-detail]").classList.contains("hidden"));
+  assert.equal(notices.length, 0);
+
+  // 6. autoUnlockForRemoteBrowser=false (top-level or nested config) skips auto-unlock but shows 「解锁」
+  const host2 = doc.createElement("div");
+  doc.body.appendChild(host2);
+  let callsDisabled = 0;
+  const disabledArgs = [];
+  const instDisabled = stageMod.create(host2, {
+    chatId: "chat_no_auto",
+    target: "foreground",
+    tabId: "tab-n",
+    document: doc,
+    WebSocket: MockWS,
+    window: {
+      location: { protocol: "https:", host: "remote.example.test" },
+      WorkbenchLockedUse: {
+        getStatus: () => ({ enabled: true, ready: true, nativeConnected: true, autoUnlockForRemoteBrowser: false }),
+        onStatusChange: () => () => {},
+        requestUnlock: async (payload) => {
+          callsDisabled += 1;
+          disabledArgs.push(payload);
+          return { ok: true, status: { enabled: true, ready: true, lockedUseActive: true, autoUnlockForRemoteBrowser: false } };
+        },
+      },
+    },
+    displayState: { screenLocked: true },
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(callsDisabled, 0, "must NOT auto-unlock when autoUnlockForRemoteBrowser=false");
+  assert.equal(host2.querySelector("[data-rbs-overlay-title]").textContent, "Mac 已锁屏");
+  assert.equal(host2.querySelector('[data-rbs-action="unlock"]').textContent, "解锁");
+  host2.querySelector('[data-rbs-action="unlock"]').click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(callsDisabled, 1);
+  assert.equal(disabledArgs[0].auto, false);
+
+  // Nested config.autoUnlockForRemoteBrowser=false also blocks auto-unlock
+  const host3 = doc.createElement("div");
+  doc.body.appendChild(host3);
+  let callsNested = 0;
+  const instNested = stageMod.create(host3, {
+    chatId: "chat_no_auto_nested",
+    target: "foreground",
+    tabId: "tab-nn",
+    document: doc,
+    WebSocket: MockWS,
+    window: {
+      location: { protocol: "https:", host: "remote.example.test" },
+      WorkbenchLockedUse: {
+        getStatus: () => ({ enabled: true, ready: true, nativeConnected: true, config: { autoUnlockForRemoteBrowser: false } }),
+        onStatusChange: () => () => {},
+        requestUnlock: async () => {
+          callsNested += 1;
+          return { ok: true };
+        },
+      },
+    },
+    displayState: { screenLocked: true },
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(callsNested, 0, "must NOT auto-unlock when config.autoUnlockForRemoteBrowser=false");
+
+  inst.destroy();
+  instDisabled.destroy();
+  instNested.destroy();
+});
+
+test("maybeFetchLockedUseStatus triggers auto-unlock once status endpoint confirms enabled & ready", async () => {
+  const code = fs.readFileSync(STAGE_JS_PATH, "utf8");
+  const mod = { exports: {} };
+  const fetchCalls = [];
+  const ctx = vm.createContext({
+    module: mod,
+    exports: mod.exports,
+    console,
+    TextDecoder,
+    Blob,
+    Buffer,
+    ArrayBuffer,
+    Uint8Array,
+    DataView,
+    URL,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    Math,
+    Date,
+    Number,
+    String,
+    Boolean,
+    Object,
+    Array,
+    Set,
+    Map,
+    JSON,
+    encodeURIComponent,
+    fetch: async (url, init = {}) => {
+      fetchCalls.push({ url, method: init.method || "GET" });
+      if (url === "/api/locked-use/status") {
+        return { ok: true, json: async () => ({ ok: true, status: { enabled: true, ready: true, nativeConnected: true } }) };
+      }
+      if (url === "/api/locked-use/unlock") {
+        return { ok: true, json: async () => ({ ok: true, status: { enabled: true, ready: true, lockedUseActive: true } }) };
+      }
+      return { ok: false, json: async () => ({}) };
+    },
+  });
+  vm.runInContext(code, ctx, { filename: "remote-browser-stage.js" });
+  const stageMod = mod.exports;
+  const doc = createMockDocument();
+  const MockWS = createMockWebSocketClass();
+  const host = doc.createElement("div");
+  doc.body.appendChild(host);
+
+  const inst = stageMod.create(host, {
+    chatId: "chat_fetch",
+    target: "foreground",
+    tabId: "tab-f",
+    document: doc,
+    WebSocket: MockWS,
+    displayState: { screenLocked: true },
+  });
+
+  await new Promise((r) => setTimeout(r, 25));
+  assert.deepEqual(fetchCalls, [
+    { url: "/api/locked-use/status", method: "GET" },
+    { url: "/api/locked-use/unlock", method: "POST" },
+  ]);
+  assert.equal(inst.getState().manualLockRequested, false);
   inst.destroy();
 });

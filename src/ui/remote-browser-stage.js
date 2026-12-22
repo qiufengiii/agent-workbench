@@ -78,74 +78,74 @@
 
   const STATUS_MAP = {
     connecting: {
-      title: "正在连接 Mac 原生画面",
-      detail: "等待桌面端返回首帧画面，也可随时切换至网页代理浏览。",
+      title: "正在连接",
+      detail: "",
       actions: ["switch_proxy"],
       dotTone: "muted",
     },
     reconnecting: {
-      title: "正在重新连接 Mac 原生画面",
-      detail: "连接短暂中断，正在自动恢复实时画面。",
+      title: "正在重连",
+      detail: "",
       actions: ["retry", "switch_proxy"],
       dotTone: "muted",
     },
     screen_locked: {
-      title: "Mac 已处于系统真锁屏",
-      detail: "系统锁屏期间无法采集实时画面，也无法远程完成登录或人机验证。请解锁 Mac 后重试，或先切换至网页代理。",
+      title: "Mac 已锁屏",
+      detail: "",
       actions: ["switch_proxy", "retry"],
       dotTone: "error",
     },
     display_asleep: {
-      title: "Mac 显示器已休眠",
-      detail: "显示器休眠期间暂停画面采集，唤醒 Mac 显示器后可点击重试，或先切换至网页代理。",
+      title: "显示器已休眠",
+      detail: "",
       actions: ["retry", "switch_proxy"],
       dotTone: "muted",
     },
     window_minimized: {
-      title: "Mac 窗口已最小化",
-      detail: "桌面端窗口最小化时无法持续采集画面，恢复窗口后点击重试，或先切换至网页代理。",
+      title: "窗口已最小化",
+      detail: "",
       actions: ["retry", "switch_proxy"],
       dotTone: "muted",
     },
     slot_missing: {
-      title: "未找到对应浏览器标签页",
-      detail: "Mac 原生浏览器中暂未找到该标签页，可点击重试同步，或切换至网页代理打开。",
+      title: "未找到标签页",
+      detail: "",
       actions: ["retry", "switch_proxy"],
       dotTone: "muted",
     },
     native_offline: {
-      title: "Mac 桌面端暂未在线",
-      detail: "当前未检测到 Mac 原生推流连接，请确认桌面端运行中后点击重试，或切换至网页代理。",
+      title: "桌面端离线",
+      detail: "",
       actions: ["retry", "switch_proxy"],
       dotTone: "error",
     },
     disconnected_by_host: {
-      title: "Mac 端已断开投屏",
-      detail: "桌面端已结束当前远程画面会话，如需继续查看可点击重新连接。",
+      title: "投屏已断开",
+      detail: "",
       actions: ["retry", "switch_proxy"],
       dotTone: "muted",
     },
     idle_timeout: {
-      title: "长时间无操作已自动断开",
-      detail: "为节省 Mac 与移动端电量，实时画面已暂停传输，点击重新连接即可恢复。",
+      title: "空闲已断开",
+      detail: "",
       actions: ["retry", "switch_proxy"],
       dotTone: "muted",
     },
     preempted: {
-      title: "其他设备已接管原生画面",
-      detail: "当前同一时间仅允许一台远程设备操控该视口，点击重新连接可切回本设备。",
+      title: "其他设备接管",
+      detail: "",
       actions: ["retry", "switch_proxy"],
       dotTone: "muted",
     },
     session_revoked: {
-      title: "远程会话已失效，请重新登录",
-      detail: "当前远程登录凭据已失效或被撤销，请重新登录后再查看 Mac 原生画面。",
+      title: "会话已失效",
+      detail: "",
       actions: ["relogin", "switch_proxy"],
       dotTone: "error",
     },
     paused: {
-      title: "实时画面已暂停",
-      detail: "页面切入后台时已自动省电暂停，点击继续即可恢复画面。",
+      title: "画面已暂停",
+      detail: "",
       actions: ["resume", "switch_proxy"],
       dotTone: "muted",
     },
@@ -423,6 +423,7 @@
       lastNotice: "",
       lastNoticeTone: "muted",
       paused: false,
+      compactChrome: Boolean(opts.compactChrome),
       imeCollapsed: Boolean(opts.imeCollapsed),
       lockConfirmOpen: false,
       streamConnected: opts.streamConnected !== false,
@@ -433,11 +434,17 @@
           : win?.WorkbenchLockedUse?.getStatus?.() || null,
       lockedUseUnlocking: false,
       lockedUseFetchedForLock: false,
+      manualLockRequested: false,
+      autoUnlockFailedForLock: false,
+      autoUnlockDisabledForLock: false,
+      autoUnlockError: "",
       destroyed: false,
       manualClose: false,
       reconnectAttempt: 0,
       lastSeq: 0,
     };
+
+    let lastUiStateSig = "";
 
     let ws = null;
     let reconnectTimer = null;
@@ -475,12 +482,12 @@
 
     // Build Calm Monochrome DOM
     containerEl.innerHTML = `
-      <div class="rbs-root" data-rbs-root>
+      <div class="rbs-root${state.compactChrome ? " is-compact-chrome" : ""}" data-rbs-root>
         <div class="rbs-topbar" data-rbs-topbar>
           <div class="rbs-topbar-left">
             <span class="rbs-conn-dot" data-rbs-conn-dot aria-hidden="true"></span>
-            <span class="rbs-status-label" data-rbs-status-label>Mac 原生画面</span>
-            <span class="rbs-softlock-note hidden" data-rbs-softlock-note>Mac 隐私遮罩已开启</span>
+            <span class="rbs-status-label hidden" data-rbs-status-label></span>
+            <span class="rbs-softlock-note hidden" data-rbs-softlock-note></span>
           </div>
           <div class="rbs-topbar-right">
             <div class="rbs-mode-seg hidden" data-rbs-input-mode-seg role="radiogroup" aria-label="点击方式">
@@ -488,14 +495,14 @@
               <button type="button" class="rbs-seg-btn" data-rbs-input-mode="cgevent" role="radio" aria-checked="false">系统光标点击</button>
             </div>
             <div class="rbs-lock-wrap" data-rbs-lock-wrap>
-              <button type="button" class="rbs-chip-btn" data-rbs-lock-trigger title="立即真锁 Mac 屏幕并结束投屏">锁定 Mac</button>
+              <button type="button" class="rbs-chip-btn" data-rbs-lock-trigger title="锁定 Mac">锁定 Mac</button>
               <div class="rbs-lock-confirm hidden" data-rbs-lock-confirm role="group" aria-label="确认锁定 Mac">
-                <span class="rbs-lock-confirm-text">真锁 Mac？</span>
+                <span class="rbs-lock-confirm-text">锁定 Mac？</span>
                 <button type="button" class="rbs-chip-btn rbs-chip-confirm" data-rbs-lock-confirm-yes>确认</button>
                 <button type="button" class="rbs-chip-btn" data-rbs-lock-confirm-no>取消</button>
               </div>
             </div>
-            <button type="button" class="rbs-icon-btn ${state.imeCollapsed ? "" : "active"}" data-rbs-toggle-ime title="展开或收起底部输入栏" aria-label="展开或收起输入栏" aria-expanded="${String(!state.imeCollapsed)}">${KEYBOARD_ICON_SVG}</button>
+            <button type="button" class="rbs-icon-btn ${state.imeCollapsed ? "" : "active"}" data-rbs-toggle-ime title="输入栏" aria-label="展开或收起输入栏" aria-expanded="${String(!state.imeCollapsed)}">${KEYBOARD_ICON_SVG}</button>
           </div>
         </div>
         <div class="rbs-notice-bar hidden" data-rbs-notice-bar role="status" aria-live="polite">
@@ -509,14 +516,14 @@
           <div class="rbs-status-overlay hidden" data-rbs-status-overlay role="status" aria-live="polite">
             <div class="rbs-status-panel">
               <div class="rbs-status-title" data-rbs-overlay-title></div>
-              <div class="rbs-status-detail" data-rbs-overlay-detail></div>
+              <div class="rbs-status-detail hidden" data-rbs-overlay-detail></div>
               <div class="rbs-status-actions" data-rbs-overlay-actions></div>
             </div>
           </div>
         </div>
         <div class="rbs-ime-bar ${state.imeCollapsed ? "is-collapsed" : ""}" data-rbs-ime-bar>
           <div class="rbs-ime-input-row">
-            <input type="text" class="rbs-ime-input" data-rbs-ime-input placeholder="输入中文、验证码或粘贴后发送..." enterkeyhint="send" spellcheck="false" />
+            <input type="text" class="rbs-ime-input" data-rbs-ime-input placeholder="输入文本..." enterkeyhint="send" spellcheck="false" />
             <button type="button" class="rbs-ime-send" data-rbs-ime-send>发送</button>
           </div>
           <div class="rbs-ime-keys" role="group" aria-label="快捷按键">
@@ -548,6 +555,7 @@
     const rippleLayerEl = containerEl.querySelector("[data-rbs-ripple-layer]");
     const zoomResetBtn = containerEl.querySelector("[data-rbs-zoom-reset]");
     const statusOverlayEl = containerEl.querySelector("[data-rbs-status-overlay]");
+    const statusPanelEl = containerEl.querySelector(".rbs-status-panel");
     const overlayTitleEl = containerEl.querySelector("[data-rbs-overlay-title]");
     const overlayDetailEl = containerEl.querySelector("[data-rbs-overlay-detail]");
     const overlayActionsEl = containerEl.querySelector("[data-rbs-overlay-actions]");
@@ -648,6 +656,77 @@
       }
     }
 
+    function emitUiStateChange({ force = false } = {}) {
+      if (state.destroyed || typeof opts.onUiStateChange !== "function") return;
+      const locked = isScreenLockedNow();
+      const sig = `${state.imeCollapsed ? 1 : 0}|${state.inputMode}|${state.displayState.accessibilityGranted ? 1 : 0}|${state.displayState.softLockActive ? 1 : 0}|${locked ? 1 : 0}|${state.status}`;
+      if (!force && sig === lastUiStateSig) return;
+      lastUiStateSig = sig;
+      try {
+        opts.onUiStateChange({
+          imeCollapsed: state.imeCollapsed,
+          inputMode: state.inputMode,
+          accessibilityGranted: state.displayState.accessibilityGranted,
+          softLockActive: state.displayState.softLockActive,
+          screenLocked: locked,
+          status: state.status,
+        });
+      } catch {}
+    }
+
+    function clearLockGuards() {
+      state.manualLockRequested = false;
+      state.autoUnlockFailedForLock = false;
+      state.autoUnlockDisabledForLock = false;
+      state.autoUnlockError = "";
+    }
+
+    function markManualLock() {
+      if (state.destroyed) return;
+      state.manualLockRequested = true;
+      state.autoUnlockFailedForLock = false;
+      state.autoUnlockError = "";
+    }
+
+    function clearManualLock() {
+      if (state.destroyed) return;
+      state.manualLockRequested = false;
+    }
+
+    function toggleIme(forceOpen) {
+      if (state.destroyed) return false;
+      const nextOpen = forceOpen === undefined ? state.imeCollapsed : Boolean(forceOpen);
+      state.imeCollapsed = !nextOpen;
+      if (imeBarEl) imeBarEl.classList.toggle("is-collapsed", state.imeCollapsed);
+      if (toggleImeBtn) {
+        toggleImeBtn.classList.toggle("active", !state.imeCollapsed);
+        toggleImeBtn.setAttribute("aria-expanded", String(!state.imeCollapsed));
+      }
+      if (!state.imeCollapsed) {
+        try {
+          imeInputEl?.focus?.();
+        } catch {}
+      }
+      emitUiStateChange();
+      return !state.imeCollapsed;
+    }
+
+    function setInputMode(mode) {
+      if (state.destroyed) return state.inputMode;
+      const nextMode = mode === "cgevent" ? "cgevent" : "appkit";
+      if (nextMode === "cgevent" && !state.displayState.accessibilityGranted) {
+        return state.inputMode;
+      }
+      if (nextMode === state.inputMode) return state.inputMode;
+      state.inputMode = nextMode;
+      renderDisplayStateUi();
+      if (isSocketOpen()) {
+        sendStartConfig();
+      }
+      emitUiStateChange();
+      return state.inputMode;
+    }
+
     function isScreenLockedNow() {
       return Boolean(state.displayState.screenLocked || state.status === "screen_locked");
     }
@@ -659,11 +738,35 @@
       return Boolean(lu.nativeConnected === true && lu.pluginInstalled !== false);
     }
 
+    function isAutoUnlockForRemoteBrowserAllowed() {
+      if (!isLockedUseUnlockAvailable()) return false;
+      const lu = state.lockedUse;
+      if (lu.autoUnlockForRemoteBrowser === false) return false;
+      if (lu.config && lu.config.autoUnlockForRemoteBrowser === false) return false;
+      return true;
+    }
+
+    function shouldAutoUnlockForScreenLock() {
+      if (state.destroyed || state.paused) return false;
+      if (state.status !== "screen_locked") return false;
+      if (!isAutoUnlockForRemoteBrowserAllowed()) return false;
+      if (state.manualLockRequested) return false;
+      if (state.autoUnlockFailedForLock) return false;
+      if (state.autoUnlockDisabledForLock) return false;
+      if (state.lockedUseUnlocking) return false;
+      return true;
+    }
+
+    function maybeAutoUnlockForScreenLock() {
+      if (!shouldAutoUnlockForScreenLock()) return false;
+      void triggerLockedUseUnlock({ auto: true });
+      return true;
+    }
+
     function maybeFetchLockedUseStatus() {
       if (state.destroyed || state.lockedUse || state.lockedUseFetchedForLock) return;
       if (win?.WorkbenchLockedUse?.getStatus?.()) {
         state.lockedUse = win.WorkbenchLockedUse.getStatus();
-        renderStatusUi();
         return;
       }
       if (typeof fetch !== "function") return;
@@ -678,21 +781,25 @@
           state.lockedUse = { ...data.status };
           if (state.status === "screen_locked") {
             renderStatusUi();
+            maybeAutoUnlockForScreenLock();
           }
         })
         .catch(() => {});
     }
 
-    async function triggerLockedUseUnlock() {
+    async function triggerLockedUseUnlock({ auto = false } = {}) {
       if (state.destroyed || state.lockedUseUnlocking) return { ok: false };
+      const isAuto = Boolean(auto);
       state.lockedUseUnlocking = true;
+      state.autoUnlockError = "";
       renderStatusUi();
       try {
         let data;
         if (typeof win?.WorkbenchLockedUse?.requestUnlock === "function") {
           data = await win.WorkbenchLockedUse.requestUnlock({
             source: "remote_browser",
-            reason: "远程画面解锁并连接",
+            reason: isAuto ? "远程画面自动解锁" : "远程画面手动解锁",
+            auto: isAuto,
           });
         } else if (typeof fetch === "function") {
           const resp = await fetch("/api/locked-use/unlock", {
@@ -701,13 +808,15 @@
             credentials: "same-origin",
             body: JSON.stringify({
               source: "remote_browser",
-              reason: "远程画面解锁并连接",
+              reason: isAuto ? "远程画面自动解锁" : "远程画面手动解锁",
+              auto: isAuto,
             }),
           });
           data = await resp.json().catch(() => ({}));
           if (!resp.ok || data?.ok === false) {
             data = {
               ok: false,
+              code: String(data?.code || ""),
               error: String(data?.error || `HTTP ${resp.status}`),
               status: data?.status || null,
             };
@@ -721,16 +830,38 @@
           state.lockedUse = { ...data.status };
         }
         if (!data || data.ok === false) {
-          showInlineNotice(`受控解锁失败：${String(data?.error || "请检查插件状态")}`, { tone: "error" });
+          const errCode = String(data?.code || "");
+          if (errCode === "AUTO_UNLOCK_SUPPRESSED") {
+            state.manualLockRequested = true;
+            state.autoUnlockFailedForLock = false;
+            state.autoUnlockError = "";
+            state.lockedUseUnlocking = false;
+            renderStatusUi();
+            return data;
+          }
+          if (errCode === "AUTO_UNLOCK_DISABLED") {
+            state.autoUnlockDisabledForLock = true;
+            state.autoUnlockFailedForLock = false;
+            state.autoUnlockError = "";
+            state.lockedUseUnlocking = false;
+            renderStatusUi();
+            return data;
+          }
+          state.autoUnlockFailedForLock = true;
+          state.autoUnlockError = String(data?.error || "请检查插件状态").trim();
+          state.lockedUseUnlocking = false;
+          renderStatusUi();
           return data || { ok: false };
         }
         state.displayState.screenLocked = false;
-        showInlineNotice("已触发受控解锁，正在重新连接画面", { tone: "muted" });
+        clearLockGuards();
+        state.lockedUseUnlocking = false;
         connect();
         return data;
       } catch (err) {
         if (!state.destroyed) {
-          showInlineNotice(`受控解锁失败：${String(err?.message || err || "网络异常")}`, { tone: "error" });
+          state.autoUnlockFailedForLock = true;
+          state.autoUnlockError = String(err?.message || err || "网络异常").trim();
         }
         return { ok: false, error: String(err?.message || err) };
       } finally {
@@ -741,8 +872,12 @@
 
     function renderDisplayStateUi() {
       const locked = isScreenLockedNow();
+      if (connDotEl) {
+        connDotEl.title = state.displayState.softLockActive && !locked ? "隐私遮罩已开启" : "";
+      }
       if (softLockNoteEl) {
-        softLockNoteEl.classList.toggle("hidden", !state.displayState.softLockActive || locked);
+        softLockNoteEl.textContent = "";
+        softLockNoteEl.classList.add("hidden");
       }
       if (locked && state.lockConfirmOpen) {
         setLockConfirmOpen(false);
@@ -766,6 +901,7 @@
           btn.setAttribute("aria-checked", String(active));
         });
       }
+      emitUiStateChange();
     }
 
     function setLockConfirmOpen(open) {
@@ -781,65 +917,101 @@
 
     function renderStatusUi() {
       const isStreaming = state.status === "streaming";
+      const desc = isStreaming ? null : describeStageStatus(state.status, state.statusMessage);
+      const isScreenLocked = Boolean(desc && desc.key === "screen_locked");
+      const isUnlocking = Boolean(isScreenLocked && state.lockedUseUnlocking);
+      const isUnlockFailed = Boolean(isScreenLocked && !isUnlocking && state.autoUnlockFailedForLock);
+      const canManualUnlock = Boolean(isScreenLocked && !isUnlocking && !isUnlockFailed && isLockedUseUnlockAvailable());
+
+      let displayTitle = desc ? desc.title : "";
+      let displayDetail = desc ? desc.detail : "";
+      let displayActions = desc ? desc.actions : [];
+      if (isUnlocking) {
+        displayTitle = "正在解锁...";
+        displayDetail = "";
+        displayActions = [];
+      } else if (isUnlockFailed) {
+        displayTitle = "解锁失败";
+        displayDetail = state.autoUnlockError || "请检查插件状态";
+        displayActions = ["retry", "switch_proxy"];
+      } else if (isScreenLocked) {
+        displayTitle = "Mac 已锁屏";
+        displayDetail = "";
+        displayActions = canManualUnlock ? ["unlock", "switch_proxy"] : ["switch_proxy", "retry"];
+      }
+
       if (connDotEl) {
         connDotEl.classList.remove("is-live", "is-error", "is-muted");
         if (isStreaming) {
           connDotEl.classList.add("is-live");
+        } else if (isUnlocking) {
+          connDotEl.classList.add("is-muted");
         } else {
-          const desc = describeStageStatus(state.status, state.statusMessage);
           connDotEl.classList.add(desc.dotTone === "error" ? "is-error" : "is-muted");
         }
       }
       if (statusLabelEl) {
-        if (isStreaming) {
-          statusLabelEl.textContent = state.target === "background" ? "Mac 后台画面" : "Mac 原生画面";
-        } else {
-          const desc = describeStageStatus(state.status, state.statusMessage);
-          statusLabelEl.textContent = desc.title;
-        }
+        const labelText = isStreaming
+          ? state.target === "background"
+            ? "后台"
+            : ""
+          : displayTitle;
+        statusLabelEl.textContent = labelText;
+        statusLabelEl.classList.toggle("hidden", !labelText);
       }
       if (!statusOverlayEl) return;
       if (isStreaming) {
         statusOverlayEl.classList.add("hidden");
         statusOverlayEl.removeAttribute("data-rbs-status");
+        statusOverlayEl.removeAttribute("data-rbs-unlock-phase");
         return;
       }
 
-      const desc = describeStageStatus(state.status, state.statusMessage);
       statusOverlayEl.classList.remove("hidden");
       statusOverlayEl.setAttribute("data-rbs-status", desc.key);
-      if (overlayTitleEl) overlayTitleEl.textContent = desc.title;
-      if (overlayDetailEl) overlayDetailEl.textContent = desc.detail;
+      if (isUnlocking) {
+        statusOverlayEl.setAttribute("data-rbs-unlock-phase", "unlocking");
+      } else if (isUnlockFailed) {
+        statusOverlayEl.setAttribute("data-rbs-unlock-phase", "failed");
+      } else {
+        statusOverlayEl.removeAttribute("data-rbs-unlock-phase");
+      }
+      if (overlayTitleEl) overlayTitleEl.textContent = displayTitle;
+      if (statusPanelEl) {
+        statusPanelEl.classList.toggle("is-compact", isUnlocking);
+      }
+      if (overlayDetailEl) {
+        overlayDetailEl.textContent = displayDetail;
+        overlayDetailEl.classList.toggle("hidden", !displayDetail);
+      }
       if (overlayActionsEl) {
         const btns = [];
-        const showLockedUseBtn = desc.key === "screen_locked" && isLockedUseUnlockAvailable();
-        if (showLockedUseBtn) {
-          btns.push(
-            `<button type="button" class="rbs-action-btn is-primary" data-rbs-action="locked_use_unlock"${state.lockedUseUnlocking ? " disabled" : ""}>${state.lockedUseUnlocking ? "解锁中..." : "受控解锁并连接"}</button>`,
-          );
-        }
-        for (const act of desc.actions) {
-          if (act === "switch_proxy") {
-            const isPrimary = desc.key === "screen_locked" && !showLockedUseBtn;
+        for (const act of displayActions) {
+          if (act === "unlock") {
             btns.push(
-              `<button type="button" class="rbs-action-btn${isPrimary ? " is-primary" : ""}" data-rbs-action="switch_proxy">切换网页代理</button>`,
+              `<button type="button" class="rbs-action-btn is-primary" data-rbs-action="unlock">解锁</button>`,
+            );
+          } else if (act === "switch_proxy") {
+            const isPrimary = isScreenLocked && !isUnlockFailed && !canManualUnlock;
+            btns.push(
+              `<button type="button" class="rbs-action-btn${isPrimary ? " is-primary" : ""}" data-rbs-action="switch_proxy">网页代理</button>`,
             );
           } else if (act === "retry") {
-            const isPrimary = desc.key !== "screen_locked";
+            const isPrimary = !isScreenLocked || isUnlockFailed;
             const label =
               desc.key === "disconnected_by_host" || desc.key === "idle_timeout" || desc.key === "preempted"
-                ? "重新连接"
+                ? "重连"
                 : "重试";
             btns.push(
               `<button type="button" class="rbs-action-btn${isPrimary ? " is-primary" : ""}" data-rbs-action="retry">${escapeHtml(label)}</button>`,
             );
           } else if (act === "resume") {
             btns.push(
-              `<button type="button" class="rbs-action-btn is-primary" data-rbs-action="resume">恢复画面</button>`,
+              `<button type="button" class="rbs-action-btn is-primary" data-rbs-action="resume">恢复</button>`,
             );
           } else if (act === "relogin") {
             btns.push(
-              `<button type="button" class="rbs-action-btn is-primary" data-rbs-action="relogin">重新登录</button>`,
+              `<button type="button" class="rbs-action-btn is-primary" data-rbs-action="relogin">登录</button>`,
             );
           }
         }
@@ -857,9 +1029,15 @@
         maybeFetchLockedUseStatus();
       } else {
         state.lockedUseFetchedForLock = false;
+        if (norm === "streaming") {
+          clearLockGuards();
+        }
       }
       renderDisplayStateUi();
       renderStatusUi();
+      if (norm === "screen_locked") {
+        maybeAutoUnlockForScreenLock();
+      }
       if (changed && typeof opts.onStatusChange === "function") {
         try {
           opts.onStatusChange(norm, msg);
@@ -964,6 +1142,16 @@
 
     async function sendSoftLock(action = "lock_mac", style = "") {
       const cleanAction = String(action || "lock_mac").trim() || "lock_mac";
+      const isLockMac = cleanAction === "lock_mac";
+      const prevManualLock = state.manualLockRequested;
+      if (isLockMac) {
+        markManualLock();
+      }
+      const restoreManualLockIfNeeded = () => {
+        if (isLockMac && !isScreenLockedNow()) {
+          state.manualLockRequested = prevManualLock;
+        }
+      };
       const payload = { type: "soft_lock", action: cleanAction };
       if (style) payload.style = String(style);
       if (sendJson(payload)) {
@@ -973,11 +1161,13 @@
         try {
           const res = await opts.onSoftLockFallback(cleanAction, style);
           if (res && res.ok === false) {
+            restoreManualLockIfNeeded();
             const errMsg = String(res.error || "锁定 Mac 失败").trim();
             showInlineNotice(errMsg, { tone: "error", notify: false });
           }
           return res || { ok: true, transport: "fallback" };
         } catch (err) {
+          restoreManualLockIfNeeded();
           const errMsg = String(err?.message || err || "锁定 Mac 失败").trim();
           showInlineNotice(`锁定 Mac 失败：${errMsg}`, { tone: "error" });
           return { ok: false, transport: "fallback", error: errMsg };
@@ -991,6 +1181,7 @@
             body: JSON.stringify({ action: cleanAction, ...(style ? { style } : {}) }),
           });
           if (!res.ok) {
+            restoreManualLockIfNeeded();
             let errDetail = `HTTP ${res.status}`;
             try {
               const data = await res.json();
@@ -1001,11 +1192,13 @@
           }
           return { ok: true, transport: "http", status: res.status };
         } catch (err) {
+          restoreManualLockIfNeeded();
           const errMsg = String(err?.message || err || "网络异常").trim();
           showInlineNotice(`锁定 Mac 失败：${errMsg}`, { tone: "error" });
           return { ok: false, transport: "http", error: errMsg };
         }
       }
+      restoreManualLockIfNeeded();
       const unavailableMsg = "当前无法连接 Mac 执行锁定操作";
       showInlineNotice(unavailableMsg, { tone: "error" });
       return { ok: false, transport: "none", error: unavailableMsg };
@@ -1264,7 +1457,7 @@
       }, delay);
     }
 
-    function connect({ preserveAttempts = false } = {}) {
+    function connect({ preserveAttempts = false, userInitiated = false } = {}) {
       if (state.destroyed) return false;
       clearTrackedTimeout(pauseCloseTimer);
       pauseCloseTimer = null;
@@ -1273,12 +1466,19 @@
       if (!preserveAttempts) {
         state.reconnectAttempt = 0;
       }
+      if (userInitiated) {
+        clearLockGuards();
+        state.lockedUseFetchedForLock = false;
+      }
       state.manualClose = false;
       state.paused = false;
 
       const blocking = deriveDisplayBlockingStatus(state.displayState, state.streamConnected);
       if (blocking) {
         setStatus(blocking);
+        if (blocking === "screen_locked" && state.lockedUseUnlocking) {
+          return true;
+        }
       } else {
         setStatus(state.hasFrame ? "reconnecting" : "connecting");
       }
@@ -1388,7 +1588,7 @@
             setStatus("streaming");
           }
         }
-      } else if (!isSocketConnecting()) {
+      } else if (!isSocketConnecting() && !state.lockedUseUnlocking) {
         connect();
       }
     }
@@ -1411,6 +1611,7 @@
       state.target = nextTarget;
       state.tabId = nextTabId;
       state.hasFrame = false;
+      state.lockedUseFetchedForLock = false;
       resetZoom();
       connect();
       return true;
@@ -1439,6 +1640,9 @@
 
       // Recovered from Mac lock/sleep/minimize/offline -> auto-resume or reconnect
       if (!state.paused && DISPLAY_BLOCKING_STATUSES.has(state.status)) {
+        if (!state.displayState.screenLocked) {
+          clearLockGuards();
+        }
         if (isSocketOpen()) {
           sendStartConfig();
           setStatus(state.hasFrame ? "streaming" : "connecting");
@@ -1462,9 +1666,14 @@
     if (typeof win?.WorkbenchLockedUse?.onStatusChange === "function") {
       unsubLockedUse = win.WorkbenchLockedUse.onStatusChange((nextLu) => {
         if (state.destroyed) return;
+        const prevAllowed = isAutoUnlockForRemoteBrowserAllowed();
         state.lockedUse = nextLu && typeof nextLu === "object" ? { ...nextLu } : null;
+        if (!prevAllowed && isAutoUnlockForRemoteBrowserAllowed()) {
+          state.autoUnlockDisabledForLock = false;
+        }
         if (state.status === "screen_locked") {
           renderStatusUi();
+          maybeAutoUnlockForScreenLock();
         }
       });
     }
@@ -1487,13 +1696,7 @@
       listen(inputModeSegEl, "click", (ev) => {
         const btn = ev?.target?.closest?.("[data-rbs-input-mode]");
         if (!btn) return;
-        const nextMode = btn.getAttribute("data-rbs-input-mode") === "cgevent" ? "cgevent" : "appkit";
-        if (nextMode === state.inputMode) return;
-        state.inputMode = nextMode;
-        renderDisplayStateUi();
-        if (isSocketOpen()) {
-          sendStartConfig();
-        }
+        setInputMode(btn.getAttribute("data-rbs-input-mode"));
       });
     }
 
@@ -1526,10 +1729,7 @@
 
     if (toggleImeBtn && imeBarEl) {
       listen(toggleImeBtn, "click", () => {
-        state.imeCollapsed = !state.imeCollapsed;
-        imeBarEl.classList.toggle("is-collapsed", state.imeCollapsed);
-        toggleImeBtn.classList.toggle("active", !state.imeCollapsed);
-        toggleImeBtn.setAttribute("aria-expanded", String(!state.imeCollapsed));
+        toggleIme();
       });
     }
 
@@ -1545,12 +1745,18 @@
         const btn = ev?.target?.closest?.("[data-rbs-action]");
         if (!btn) return;
         const act = btn.getAttribute("data-rbs-action");
-        if (act === "locked_use_unlock") {
-          void triggerLockedUseUnlock();
+        if (act === "unlock" || act === "locked_use_unlock") {
+          clearLockGuards();
+          void triggerLockedUseUnlock({ auto: false });
         } else if (act === "switch_proxy") {
           opts.onSwitchToProxy?.();
         } else if (act === "retry") {
-          connect();
+          if (state.status === "screen_locked" && isLockedUseUnlockAvailable()) {
+            clearLockGuards();
+            void triggerLockedUseUnlock({ auto: false });
+          } else {
+            connect({ userInitiated: true });
+          }
         } else if (act === "resume") {
           resume();
         } else if (act === "relogin") {
@@ -1909,9 +2115,14 @@
 
     function updateLockedUseStatus(nextLockedUse) {
       if (state.destroyed) return;
+      const prevAllowed = isAutoUnlockForRemoteBrowserAllowed();
       state.lockedUse = nextLockedUse && typeof nextLockedUse === "object" ? { ...nextLockedUse } : null;
+      if (!prevAllowed && isAutoUnlockForRemoteBrowserAllowed()) {
+        state.autoUnlockDisabledForLock = false;
+      }
       if (state.status === "screen_locked") {
         renderStatusUi();
+        maybeAutoUnlockForScreenLock();
       }
     }
 
@@ -1921,6 +2132,10 @@
       resume,
       destroy,
       resetZoom,
+      toggleIme,
+      setInputMode,
+      markManualLock,
+      clearManualLock,
       sendNav,
       sendInsertText,
       sendKey,
@@ -1946,7 +2161,13 @@
         inputMode: state.inputMode,
         paused: state.paused,
         connected: isSocketOpen(),
+        compactChrome: state.compactChrome,
         imeCollapsed: state.imeCollapsed,
+        lockedUseUnlocking: state.lockedUseUnlocking,
+        manualLockRequested: state.manualLockRequested,
+        autoUnlockFailedForLock: state.autoUnlockFailedForLock,
+        autoUnlockDisabledForLock: state.autoUnlockDisabledForLock,
+        autoUnlockError: state.autoUnlockError,
         destroyed: state.destroyed,
         displayState: { ...state.displayState },
       }),

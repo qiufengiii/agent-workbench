@@ -1479,24 +1479,35 @@ html.dark .remote-lan-row.is-selected {
     top: 0;
     z-index: 5;
     height: auto;
-    min-height: calc(48px + var(--top-safe-area, 0px));
-    padding: var(--top-safe-area, 0px) 8px 0;
-    gap: 6px;
+    min-height: calc(40px + var(--top-safe-area, 0px));
+    padding: var(--top-safe-area, 0px) 6px 0;
+    gap: 4px;
+  }
+
+  .wb-hide-panel-btn {
+    display: none !important;
+  }
+
+  .wb-tabbar-actions .icon-btn {
+    width: 30px;
+    height: 30px;
+    min-width: 30px;
+    min-height: 30px;
   }
 
   .wb-mobile-back-btn {
     display: inline-flex;
     align-items: center;
-    gap: 4px;
-    height: 36px;
-    min-height: 36px;
-    padding: 0 10px 0 7px;
-    border-radius: 10px;
+    gap: 2px;
+    height: 30px;
+    min-height: 30px;
+    padding: 0 8px 0 5px;
+    border-radius: 8px;
     border: none;
     background: var(--surface-subtle);
     color: var(--text);
     font: inherit;
-    font-size: 12.5px;
+    font-size: 12px;
     font-weight: 560;
     cursor: pointer;
     flex-shrink: 0;
@@ -1509,8 +1520,10 @@ html.dark .remote-lan-row.is-selected {
   }
 
   .wb-tab {
-    min-height: 36px;
-    font-size: 12.2px;
+    height: 30px;
+    min-height: 30px;
+    padding: 0 5px 0 8px;
+    font-size: 12px;
   }
 
   .wb-subbar {
@@ -1994,23 +2007,44 @@ html.dark .remote-lan-row.is-selected {
   }
 
   .wb-browser-bar {
-    flex-wrap: wrap;
-    row-gap: 4px;
-    padding: 5px 8px 6px;
+    flex-wrap: nowrap;
+    gap: 3px;
+    min-height: 40px;
+    padding: 4px 6px;
+  }
+
+  .wb-browser-nav-group {
+    gap: 0;
+  }
+
+  .wb-browser-bar .icon-btn,
+  .wb-browser-actions > .wb-btn,
+  .wb-browser-more-btn {
+    width: 28px;
+    height: 32px;
+    min-width: 28px;
+    min-height: 32px;
+  }
+
+  .wb-browser-bar .wb-bar-txt {
+    display: none;
   }
 
   .wb-browser-url-wrap {
-    flex: 1 1 140px;
-    min-width: 110px;
+    flex: 1 1 0;
+    min-width: 0;
   }
 
   .wb-browser-url,
   .wb-url-input {
-    padding-right: 34px;
+    height: 32px;
+    padding: 0 32px 0 10px;
+    font-family: var(--font-sans, inherit);
+    font-size: 13px;
   }
 
   .wb-remote-mode-seg {
-    padding: 2px;
+    display: none !important;
   }
 
   .wb-remote-mode-btn {
@@ -2019,22 +2053,26 @@ html.dark .remote-lan-row.is-selected {
     font-size: 11.5px;
   }
 
+  #workbenchPane .rbs-topbar {
+    display: none;
+  }
+
   .rbs-topbar {
-    flex-wrap: wrap;
-    row-gap: 5px;
-    padding: 5px 8px;
+    flex-wrap: nowrap;
+    min-height: 28px;
+    padding: 3px 8px;
   }
 
   .rbs-topbar-left {
-    flex: 1 1 100%;
+    flex: 1 1 auto;
     min-width: 0;
     overflow: hidden;
   }
 
   .rbs-topbar-right {
-    flex: 1 1 100%;
+    flex: 0 0 auto;
     justify-content: flex-end;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
   }
 
   .rbs-chip-btn {
