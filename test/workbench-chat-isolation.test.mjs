@@ -650,6 +650,22 @@ function createIsolationHarness({
           vp.appendChild(iframeNode);
           createdForegroundIframes.push(iframeNode);
         }
+        if (s.includes("data-wb-native-placeholder")) {
+          const ph = createMockElement("div", elementOpts);
+          ph.classList.add("wb-native-stage-placeholder");
+          ph.setAttribute("data-wb-native-placeholder", "");
+          const freezeImg = createMockElement("img", elementOpts);
+          freezeImg.classList.add("wb-native-freeze-img", "hidden");
+          freezeImg.setAttribute("data-wb-freeze-img", "");
+          const label = createMockElement("span", elementOpts);
+          label.classList.add("wb-native-stage-label", "shimmer-text");
+          label.setAttribute("data-wb-native-stage-label", "");
+          const labelMatch = s.match(/data-wb-native-stage-label[^>]*>([^<]*)</i);
+          label.textContent = labelMatch ? labelMatch[1] : "";
+          ph.appendChild(freezeImg);
+          ph.appendChild(label);
+          vp.appendChild(ph);
+        }
         bodyEl.appendChild(vp);
       }
 
@@ -4260,4 +4276,569 @@ test("P1-F1: server-broadcast foreground closedTabId and evictedForegroundTabIds
     h.nativeMessages.some((m) => m.action === "closeBrowserTab" && (m.tabId === "fg-1" || m.tabId === bgTab.id)),
     false,
   );
+});
+
+test("Overlay intersection helpers handle margin, invalid viewport, missing rect, collapsed elements, and multi-element queries", () => {
+  const h = createIsolationHarness({ activeChatId: "chat_a" });
+  const { rectsIntersectWithMargin, hasIntersectingElement } = h.wb._test;
+  const vp = { left: 820, top: 96, width: 520, height: 680, right: 1340, bottom: 776 };
+
+  // Margin boundary checks (default margin = 4)
+  assert.equal(rectsIntersectWithMargin({ left: 120, top: 400, width: 300, height: 220 }, vp, 4), false);
+  assert.equal(rectsIntersectWithMargin({ left: 516, top: 400, width: 300, height: 220 }, vp, 4), false); // right=816 === 820-4
+  assert.equal(rectsIntersectWithMargin({ left: 517, top: 400, width: 300, height: 220 }, vp, 4), true); // right=817 > 820-4
+  assert.equal(rectsIntersectWithMargin({ left: 800, top: 400, width: 100, height: 220 }, vp, 4), true); // overlapping
+  assert.equal(rectsIntersectWithMargin({ left: 820, top: 96, width: 0, height: 100 }, vp, 4), false);
+  assert.equal(rectsIntersectWithMargin({ left: 820, top: 96, width: 100, height: 100, right: null, bottom: null }, vp, 4), true);
+
+  // hasIntersectingElement behavior
+  assert.equal(hasIntersectingElement([], vp), false);
+  assert.equal(hasIntersectingElement([{}], null), true, "invalid viewportRect falls back conservatively");
+  assert.equal(hasIntersectingElement([{}], { left: 0, top: 0, width: 0, height: 0 }), true, "zero viewportRect falls back conservatively");
+  assert.equal(hasIntersectingElement([{}], vp), true, "missing getBoundingClientRect falls back conservatively");
+  assert.equal(
+    hasIntersectingElement(
+      [{ getBoundingClientRect: () => ({ left: 0, top: 0, width: 0, height: 0 }) }],
+      vp,
+    ),
+    false,
+    "collapsed 0x0 element must be skipped",
+  );
+  assert.equal(
+    hasIntersectingElement(
+      [
+        { getBoundingClientRect: () => ({ left: 0, top: 0, width: 0, height: 0 }) },
+        { getBoundingClientRect: () => ({ left: 80, top: 200, width: 260, height: 200 }) },
+        { getBoundingClientRect: () => ({ left: 810, top: 150, width: 200, height: 180 }) },
+      ],
+      vp,
+    ),
+    true,
+    "must inspect all matching elements and return true if a later element intersects",
+  );
+});
+
+test("Non-overlapping left popovers keep right native browser visible while intersecting/fullscreen overlays trigger overlay hide, freeze frame, and late-frame rejection", async () => {
+  const rectByEl = new WeakMap();
+  const h = createIsolationHarness({
+    activeChatId: "chat_a",
+    getViewportRect: () => ({ left: 820, top: 96, width: 520, height: 680, right: 1340, bottom: 776 }),
+  });
+
+  const makeOverlay = (tag, { id = "", className = "", attr = "", rect = null } = {}) => {
+    const el = h.doc.createElement(tag);
+    if (id) el.id = id;
+    if (className) el.className = className;
+    if (attr) el.setAttribute(attr, "");
+    if (rect) {
+      el.getBoundingClientRect = () => {
+        let cur = el;
+        while (cur) {
+          if (cur.classList?.contains?.("hidden")) return { left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0 };
+          cur = cur.parentNode;
+        }
+        return rectByEl.get(el) || rect;
+      };
+      rectByEl.set(el, rect);
+    }
+    el.classList.add("hidden");
+    h.doc.body.appendChild(el);
+    return el;
+  };
+
+  h.wb.openTab("chat_a", { kind: "browser", url: "https://overlay-test.example/home", title: "Overlay" });
+  await waitMs(25);
+  const bt = h.wb._automation.getBrowserTabState("chat_a");
+  assert.ok(bt?.tabId);
+  assert.ok(h.wb.getNativeBrowserBounds(), "native browser should start visible");
+
+  // 1. Every left-side non-overlapping local popover keeps visible: true and emits ZERO visible: false
+  const leftRect = { left: 140, top: 520, width: 320, height: 220, right: 460, bottom: 740 };
+  const localOverlays = [
+    makeOverlay("div", { attr: "data-t3-popover", rect: leftRect }),
+    makeOverlay("div", { attr: "data-slash-popover", rect: leftRect }),
+    makeOverlay("div", { attr: "data-mention-popover", rect: leftRect }),
+    makeOverlay("div", { className: "popover-menu", rect: leftRect }),
+    makeOverlay("div", { attr: "data-queue-popover", rect: leftRect }),
+  ];
+
+  const startIdx = h.nativeMessages.length;
+  for (const ov of localOverlays) {
+    ov.classList.remove("hidden");
+    h.wb.syncNativeBrowserBounds({ force: false });
+    assert.ok(h.wb.getNativeBrowserBounds(), `non-overlapping popover must keep native browser visible (${ov.className})`);
+    ov.classList.add("hidden");
+    h.wb.syncNativeBrowserBounds({ force: false });
+  }
+  const leftHideMsgs = h.nativeMessages.slice(startIdx).filter((m) => m.action === "syncBounds" && m.visible === false);
+  assert.equal(leftHideMsgs.length, 0, "left non-overlapping popovers must NEVER send visible: false");
+
+  // 2. Intersecting [data-t3-popover] triggers overlay hide with captureFreezeFrame: true and calm static label
+  const crossingPop = localOverlays[0];
+  rectByEl.set(crossingPop, { left: 640, top: 500, width: 260, height: 200, right: 900, bottom: 700 });
+  const beforeCross = h.nativeMessages.length;
+  crossingPop.classList.remove("hidden");
+  h.wb.syncNativeBrowserBounds();
+  const crossHide = h.nativeMessages.slice(beforeCross).find((m) => m.action === "syncBounds" && m.visible === false);
+  assert.ok(crossHide, "intersecting [data-t3-popover] must hide native browser");
+  assert.equal(crossHide.hideReason, "overlay");
+  assert.equal(crossHide.captureFreezeFrame, true);
+  assert.equal(crossHide.displaySlot, "foreground");
+  assert.equal(crossHide.slot, "foreground");
+  assert.equal(crossHide.url, "https://overlay-test.example/home");
+  assert.equal(bt.nativeHideReason, "overlay");
+
+  const slotEl = h.getSlotEl("chat_a");
+  const placeholder = slotEl.querySelector("[data-wb-native-placeholder]");
+  const freezeImg = slotEl.querySelector("[data-wb-freeze-img]");
+  const label = slotEl.querySelector("[data-wb-native-stage-label]");
+  assert.equal(label.textContent, "弹层展开中，浏览器视图已暂时避让");
+  assert.equal(label.textContent.includes("原生浏览器视口同步中"), false);
+  assert.equal(label.classList.contains("shimmer-text"), false);
+  assert.equal(freezeImg.classList.contains("hidden"), true);
+  assert.equal(placeholder.classList.contains("has-freeze-frame"), false);
+
+  // Invalid or wrong-slot freezeFrame events are ignored
+  h.wb._automation.handleNativeBrowserEvent({
+    type: "freezeFrame",
+    chatId: "chat_a",
+    tabId: bt.tabId,
+    displaySlot: "foreground",
+    url: "https://overlay-test.example/home",
+    dataUrl: "https://not-a-data-url.example/x.png",
+  });
+  h.wb._automation.handleNativeBrowserEvent({
+    type: "freezeFrame",
+    chatId: "chat_a",
+    tabId: bt.tabId,
+    displaySlot: "background",
+    url: "https://overlay-test.example/home",
+    dataUrl: "data:image/png;base64,WRONGSLOT",
+  });
+  h.wb._automation.handleNativeBrowserEvent({
+    type: "freezeFrame",
+    chatId: "chat_a",
+    tabId: bt.tabId,
+    displaySlot: "foreground",
+    url: "https://other.example/stale",
+    dataUrl: "data:image/png;base64,STALEURL",
+  });
+  assert.equal(bt.freezeFrame, null);
+  assert.equal(freezeImg.classList.contains("hidden"), true);
+
+  // Valid freezeFrame displays image and hides label
+  const dataUrl1 = "data:image/png;base64,FREEZEFRAME1";
+  h.wb._automation.handleNativeBrowserEvent({
+    type: "freezeFrame",
+    chatId: "chat_a",
+    tabId: bt.tabId,
+    displaySlot: "foreground",
+    url: "https://overlay-test.example/home",
+    dataUrl: dataUrl1,
+    width: 520,
+    height: 680,
+  });
+  assert.equal(freezeImg.getAttribute("src"), dataUrl1);
+  assert.equal(freezeImg.classList.contains("hidden"), false);
+  assert.equal(label.classList.contains("hidden"), true);
+  assert.equal(placeholder.classList.contains("has-freeze-frame"), true);
+
+  // Closing popover restores visible: true, clears freezeFrame, and resets syncing label
+  const beforeRestore = h.nativeMessages.length;
+  crossingPop.classList.add("hidden");
+  h.wb.syncNativeBrowserBounds();
+  const restoreMsg = h.nativeMessages.slice(beforeRestore).find((m) => m.action === "syncBounds" && m.visible === true);
+  assert.ok(restoreMsg, "closing popover must restore visible: true");
+  assert.equal(bt.nativeHideReason, "");
+  assert.equal(bt.freezeFrame, null);
+  assert.equal(freezeImg.classList.contains("hidden"), true);
+  assert.equal(placeholder.classList.contains("has-freeze-frame"), false);
+  assert.equal(label.classList.contains("hidden"), false);
+  assert.equal(label.classList.contains("shimmer-text"), true);
+  assert.equal(label.textContent, "原生浏览器视口同步中 (https://overlay-test.example/home)");
+
+  // Late freezeFrame arriving after visible: true must be discarded
+  h.wb._automation.handleNativeBrowserEvent({
+    type: "freezeFrame",
+    chatId: "chat_a",
+    tabId: bt.tabId,
+    displaySlot: "foreground",
+    url: "https://overlay-test.example/home",
+    dataUrl: "data:image/png;base64,LATEFRAME",
+  });
+  assert.equal(bt.freezeFrame, null);
+  assert.equal(freezeImg.classList.contains("hidden"), true);
+
+  // 3. Intersecting .wb-browser-dropdown triggers overlay hide
+  const drop = slotEl.querySelector("[data-wb-url-dropdown]");
+  drop.getBoundingClientRect = () => ({ left: 840, top: 82, width: 320, height: 180, right: 1160, bottom: 262 });
+  const beforeDrop = h.nativeMessages.length;
+  drop.classList.remove("hidden");
+  h.wb.syncNativeBrowserBounds();
+  const dropHide = h.nativeMessages.slice(beforeDrop).find((m) => m.action === "syncBounds" && m.visible === false);
+  assert.ok(dropHide);
+  assert.equal(dropHide.hideReason, "overlay");
+  assert.equal(dropHide.captureFreezeFrame, true);
+  drop.classList.add("hidden");
+  h.wb.syncNativeBrowserBounds();
+
+  // 4. Fullscreen overlays (.modal-backdrop, .cref-modal-backdrop, #t3ImageLightbox) always block even with offscreen/empty rect
+  const fullscreenEls = [
+    makeOverlay("div", { className: "modal-backdrop", rect: { left: 0, top: 0, width: 10, height: 10 } }),
+    makeOverlay("div", { className: "cref-modal-backdrop", rect: { left: 0, top: 0, width: 10, height: 10 } }),
+    makeOverlay("div", { id: "t3ImageLightbox", rect: { left: 0, top: 0, width: 10, height: 10 } }),
+  ];
+  for (const fsEl of fullscreenEls) {
+    const idx = h.nativeMessages.length;
+    fsEl.classList.remove("hidden");
+    h.wb.syncNativeBrowserBounds();
+    const hideMsg = h.nativeMessages.slice(idx).find((m) => m.action === "syncBounds" && m.visible === false);
+    assert.ok(hideMsg, `fullscreen overlay ${fsEl.id || fsEl.className} must hide native browser`);
+    assert.equal(hideMsg.hideReason, "overlay");
+    assert.equal(hideMsg.captureFreezeFrame, true);
+    fsEl.classList.add("hidden");
+    h.wb.syncNativeBrowserBounds();
+    assert.ok(h.wb.getNativeBrowserBounds());
+  }
+
+  // 5. hideNativeBrowserImmediately with reason:"overlay" sends captureFreezeFrame:true and dedups subsequent MutationObserver sync
+  const beforeImmOverlay = h.nativeMessages.length;
+  h.wb.hideNativeBrowserImmediately("", { reason: "overlay" });
+  const immOverlayMsgs = h.nativeMessages.slice(beforeImmOverlay).filter((m) => m.action === "syncBounds");
+  assert.equal(immOverlayMsgs.length, 1);
+  assert.equal(immOverlayMsgs[0].hideReason, "overlay");
+  assert.equal(immOverlayMsgs[0].captureFreezeFrame, true);
+  fullscreenEls[0].classList.remove("hidden");
+  h.wb.syncNativeBrowserBounds();
+  assert.equal(
+    h.nativeMessages.slice(beforeImmOverlay).filter((m) => m.action === "syncBounds").length,
+    1,
+    "subsequent syncNativeBrowserBounds with same overlay hide key must not emit duplicate syncBounds",
+  );
+  fullscreenEls[0].classList.add("hidden");
+  h.wb.syncNativeBrowserBounds();
+
+  // 6. Non-overlay hides (default hideNativeBrowserImmediately, servers drawer, switching to files tab) NEVER send captureFreezeFrame: true
+  const beforePlainHide = h.nativeMessages.length;
+  h.wb.hideNativeBrowserImmediately("chat_a");
+  const plainHide = h.nativeMessages.slice(beforePlainHide).find((m) => m.action === "syncBounds" && m.visible === false);
+  assert.ok(plainHide);
+  assert.equal(plainHide.captureFreezeFrame, undefined);
+  assert.equal(plainHide.hideReason, undefined);
+
+  h.wb.syncNativeBrowserBounds({ force: true });
+  const beforeDrawer = h.nativeMessages.length;
+  bt.serversDrawerOpen = true;
+  h.wb.syncNativeBrowserBounds();
+  const drawerHide = h.nativeMessages.slice(beforeDrawer).find((m) => m.action === "syncBounds" && m.visible === false);
+  assert.ok(drawerHide);
+  assert.equal(drawerHide.captureFreezeFrame, undefined);
+  assert.equal(drawerHide.hideReason, undefined);
+  bt.serversDrawerOpen = false;
+  h.wb.syncNativeBrowserBounds();
+
+  const beforeTabSwitch = h.nativeMessages.length;
+  h.wb.openTab("chat_a", { kind: "files", title: "文件" });
+  const tabHideMsgs = h.nativeMessages.slice(beforeTabSwitch).filter((m) => m.action === "syncBounds" && m.visible === false);
+  assert.ok(tabHideMsgs.length >= 1);
+  assert.equal(tabHideMsgs.some((m) => m.captureFreezeFrame === true || m.hideReason === "overlay"), false);
+});
+
+test("Web background iframe mode also uses rect intersection for local popovers", () => {
+  const h = createIsolationHarness({
+    native: false,
+    activeChatId: "chat_bg_ov",
+    chats: [{ id: "chat_bg_ov", title: "BG", resources: [], previewServers: [], members: [] }],
+    getViewportRect: () => ({ left: 820, top: 96, width: 520, height: 680, right: 1340, bottom: 776 }),
+  });
+
+  h.wb.openTab("chat_bg_ov", { kind: "browser", url: "https://fg.example/", title: "FG" });
+  const bgEntry = h.wb._automation.getOrCreateBgIframe("chat_bg_ov", "bg-1");
+  bgEntry.url = "https://bg.example/";
+  bgEntry.src = "https://bg.example/";
+  const cs = h.wb._automation.getChatState("chat_bg_ov");
+  cs.browserShared.bgTabs.set("bg-1", {
+    tabId: "bg-1",
+    url: "https://bg.example/",
+    title: "BG",
+    loading: false,
+    updatedAt: Date.now(),
+  });
+  cs.browserShared.activeBgTabId = "bg-1";
+  const bt = h.wb._automation.getBrowserTabState("chat_bg_ov");
+  bt.boundBgTabId = "bg-1";
+  bt.viewingBackground = true;
+
+  assert.equal(h.wb._automation.syncWebBgIframeBounds("chat_bg_ov"), true);
+  assert.equal(bgEntry.iframe.style.opacity, "1");
+
+  const leftPop = h.doc.createElement("div");
+  leftPop.setAttribute("data-t3-popover", "");
+  let popRect = { left: 100, top: 500, width: 300, height: 220, right: 400, bottom: 720 };
+  leftPop.getBoundingClientRect = () => popRect;
+  h.doc.body.appendChild(leftPop);
+
+  assert.equal(h.wb._automation.syncWebBgIframeBounds("chat_bg_ov"), true, "non-overlapping popover must keep Web bg iframe visible");
+  assert.equal(bgEntry.iframe.style.opacity, "1");
+
+  popRect = { left: 680, top: 500, width: 220, height: 200, right: 900, bottom: 700 };
+  assert.equal(h.wb._automation.syncWebBgIframeBounds("chat_bg_ov"), false, "intersecting popover must hide Web bg iframe offscreen");
+  assert.equal(bgEntry.iframe.style.opacity, "0");
+});
+
+test("QA overlay & freeze-frame regressions: P1-1 snapshot URL clear, P1-4 unbound bgTabId check, P1-3 bg freezeFrame lookup, P2-1 bg nav A->B->A clear, P2-2 sc-popover/sidebar-ctx-menu, and P2-3 visibility hidden normal hide", async () => {
+  const h = createIsolationHarness({
+    activeChatId: "chat_a",
+    getViewportRect: () => ({ left: 820, top: 96, width: 520, height: 680, right: 1340, bottom: 776 }),
+  });
+
+  // Setup foreground browser tab and enter overlay hide with freeze frame A
+  h.wb.openTab("chat_a", { kind: "browser", url: "https://fg.example/page-a", title: "FG A" });
+  await waitMs(25);
+  const cs = h.wb._automation.getChatState("chat_a");
+  const fgTab = cs.tabs.find((t) => t.id === cs.activeTabId);
+  const fgBt = h.wb._automation.getBrowserTabState("chat_a", fgTab.id);
+  const slotEl = h.getSlotEl("chat_a");
+
+  const modal = h.doc.createElement("div");
+  modal.className = "modal-backdrop hidden";
+  h.doc.body.appendChild(modal);
+
+  modal.classList.remove("hidden");
+  h.wb.syncNativeBrowserBounds();
+  h.wb._automation.handleNativeBrowserEvent({
+    type: "freezeFrame",
+    chatId: "chat_a",
+    tabId: fgTab.id,
+    displaySlot: "foreground",
+    url: "https://fg.example/page-a",
+    dataUrl: "data:image/png;base64,FG_FRAME_A",
+  });
+  let freezeImg = slotEl.querySelector("[data-wb-freeze-img]");
+  let label = slotEl.querySelector("[data-wb-native-stage-label]");
+  assert.equal(freezeImg.getAttribute("src"), "data:image/png;base64,FG_FRAME_A");
+  assert.equal(freezeImg.classList.contains("hidden"), false);
+
+  // [P1-1] applyServerForegroundTabsSnapshot updating A -> B must clear freezeFrame and update placeholder
+  h.wb._automation.applyServerForegroundTabsSnapshot("chat_a", {
+    foregroundTabs: [{ tabId: fgTab.id, url: "https://fg.example/page-b", title: "FG B", loading: false, active: true }],
+    activeForegroundTabId: fgTab.id,
+  });
+  assert.equal(fgBt.url, "https://fg.example/page-b");
+  assert.equal(fgBt.freezeFrame, null, "P1-1: snapshot URL change A->B must clear stale freezeFrame");
+  assert.equal(freezeImg.classList.contains("hidden"), true, "P1-1: stale freeze image must be hidden immediately");
+  assert.equal(label.classList.contains("hidden"), false);
+  assert.equal(label.textContent, "弹层展开中，浏览器视图已暂时避让");
+
+  // Restore visible and verify [P2-2] .sc-popover and .sidebar-ctx-menu trigger overlay hide only when intersecting
+  modal.classList.add("hidden");
+  h.wb.syncNativeBrowserBounds();
+  assert.ok(h.wb.getNativeBrowserBounds());
+
+  for (const cls of ["sc-popover", "sidebar-ctx-menu"]) {
+    const pop = h.doc.createElement("div");
+    pop.className = `${cls} hidden`;
+    let rect = { left: 60, top: 200, width: 240, height: 180, right: 300, bottom: 380 };
+    pop.getBoundingClientRect = () =>
+      pop.classList.contains("hidden") ? { left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0 } : rect;
+    h.doc.body.appendChild(pop);
+
+    // Non-overlapping left side keeps visible
+    pop.classList.remove("hidden");
+    h.wb.syncNativeBrowserBounds();
+    assert.ok(h.wb.getNativeBrowserBounds(), `P2-2: non-overlapping .${cls} must keep native browser visible`);
+
+    // Intersecting right side triggers overlay hide with captureFreezeFrame: true
+    rect = { left: 780, top: 200, width: 220, height: 180, right: 1000, bottom: 380 };
+    const before = h.nativeMessages.length;
+    h.wb.syncNativeBrowserBounds();
+    const hideMsg = h.nativeMessages.slice(before).find((m) => m.action === "syncBounds" && m.visible === false);
+    assert.ok(hideMsg, `P2-2: intersecting .${cls} must hide native browser`);
+    assert.equal(hideMsg.hideReason, "overlay");
+    assert.equal(hideMsg.captureFreezeFrame, true);
+
+    pop.classList.add("hidden");
+    h.wb.syncNativeBrowserBounds();
+    assert.ok(h.wb.getNativeBrowserBounds());
+  }
+
+  // [P2-3] document.visibilityState === "hidden" uses normal hide (NOT overlay / captureFreezeFrame / overlay placeholder text)
+  const beforeVisHide = h.nativeMessages.length;
+  h.doc.visibilityState = "hidden";
+  h.wb.syncNativeBrowserBounds();
+  const visHide = h.nativeMessages.slice(beforeVisHide).find((m) => m.action === "syncBounds" && m.visible === false);
+  assert.ok(visHide, "P2-3: hidden document must hide native browser");
+  assert.equal(visHide.hideReason, undefined, "P2-3: visibilityState=hidden must not set hideReason='overlay'");
+  assert.equal(visHide.captureFreezeFrame, undefined, "P2-3: visibilityState=hidden must not request freeze frame");
+  assert.equal(fgBt.nativeHideReason, "", "P2-3: visibilityState=hidden must not enter overlay hideReason");
+  assert.notEqual(label.textContent, "弹层展开中，浏览器视图已暂时避让");
+  h.doc.visibilityState = "visible";
+  h.wb.syncNativeBrowserBounds({ force: true });
+  assert.ok(h.wb.getNativeBrowserBounds());
+
+  // [P1-4] Unbound background tab following activeBgTabId ("bg-2") rejects stale "bg-1" freezeFrame
+  cs.browserShared.bgTabs.set("bg-1", {
+    tabId: "bg-1",
+    url: "https://bg.example/same",
+    title: "BG1",
+    loading: false,
+    updatedAt: 100,
+  });
+  cs.browserShared.bgTabs.set("bg-2", {
+    tabId: "bg-2",
+    url: "https://bg.example/same",
+    title: "BG2",
+    loading: false,
+    updatedAt: 200,
+  });
+  cs.browserShared.activeBgTabId = "bg-2";
+  fgBt.boundBgTabId = "";
+  fgBt.viewingBackground = true;
+  h.wb.syncNativeBrowserBounds({ force: true });
+
+  modal.classList.remove("hidden");
+  h.wb.syncNativeBrowserBounds();
+  assert.equal(fgBt.nativeHideReason, "overlay");
+
+  h.wb._automation.handleNativeBrowserEvent({
+    type: "freezeFrame",
+    chatId: "chat_a",
+    tabId: fgTab.id,
+    displaySlot: "background",
+    bgTabId: "bg-1",
+    url: "https://bg.example/same",
+    dataUrl: "data:image/png;base64,STALE_BG1",
+  });
+  assert.equal(fgBt.freezeFrame, null, "P1-4: unbound tab following bg-2 must reject bg-1 freezeFrame");
+
+  // [P1-3] displaySlot:"background" with empty tabId or tabId:"bg-2" resolves and displays frame
+  h.wb._automation.handleNativeBrowserEvent({
+    type: "freezeFrame",
+    chatId: "chat_a",
+    tabId: "",
+    displaySlot: "background",
+    bgTabId: "bg-2",
+    url: "https://bg.example/same",
+    dataUrl: "data:image/png;base64,BG2_EMPTY_TABID",
+  });
+  assert.equal(fgBt.freezeFrame?.dataUrl, "data:image/png;base64,BG2_EMPTY_TABID");
+
+  // Switch activeBgTabId bg-2 -> bg-1 while fgBt is unbound: clears bg-2 freezeFrame and keeps it cleared when switching back
+  h.wb._automation.handleNativeBrowserEvent({
+    type: "navState",
+    chatId: "chat_a",
+    source: "background",
+    tabId: "bg-1",
+    url: "https://bg.example/same",
+    title: "BG1",
+    loading: false,
+    makeActive: true,
+    deliveredToServer: true,
+  });
+  assert.equal(fgBt.freezeFrame, null, "switching activeBgTabId must clear unbound tab stale freezeFrame");
+
+  // Accept tabId:"bg-1" directly (Swift sending bg tabId in tabId field)
+  fgBt.boundBgTabId = "bg-1";
+  h.wb._automation.handleNativeBrowserEvent({
+    type: "freezeFrame",
+    chatId: "chat_a",
+    tabId: "bg-1",
+    displaySlot: "background",
+    url: "https://bg.example/same",
+    dataUrl: "data:image/png;base64,BG1_VIA_BG_TABID",
+  });
+  assert.equal(fgBt.freezeFrame?.dataUrl, "data:image/png;base64,BG1_VIA_BG_TABID");
+
+  // Bound bg-1 tab frame must NOT be cleared when another bg tab becomes active
+  h.wb._automation.handleNativeBrowserEvent({
+    type: "navState",
+    chatId: "chat_a",
+    source: "background",
+    tabId: "bg-2",
+    url: "https://bg.example/same",
+    title: "BG2",
+    loading: false,
+    makeActive: true,
+    deliveredToServer: true,
+  });
+  assert.equal(fgBt.freezeFrame?.dataUrl, "data:image/png;base64,BG1_VIA_BG_TABID", "bound bg-1 tab frame must survive bg-2 becoming active");
+
+  // [P1-3 guard] Closed/unknown UI tabId ("tab-closed") on background slot must NOT fall back to active tab
+  h.wb._automation.handleNativeBrowserEvent({
+    type: "freezeFrame",
+    chatId: "chat_a",
+    tabId: "tab-closed",
+    displaySlot: "background",
+    bgTabId: "bg-1",
+    url: "https://bg.example/same",
+    dataUrl: "data:image/png;base64,SHOULD_IGNORE",
+  });
+  assert.equal(fgBt.freezeFrame?.dataUrl, "data:image/png;base64,BG1_VIA_BG_TABID");
+
+  // [P2-1] Background navState A -> B clears associated bt.freezeFrame so B -> A cannot resurrect stale A
+  h.wb._automation.handleNativeBrowserEvent({
+    type: "navState",
+    chatId: "chat_a",
+    source: "background",
+    tabId: "bg-1",
+    url: "https://bg.example/page-b",
+    title: "BG1 B",
+    loading: false,
+    deliveredToServer: true,
+  });
+  assert.equal(fgBt.freezeFrame, null, "P2-1: bg navState A->B must clear freezeFrame");
+  freezeImg = slotEl.querySelector("[data-wb-freeze-img]");
+  label = slotEl.querySelector("[data-wb-native-stage-label]");
+  assert.equal(freezeImg.classList.contains("hidden"), true);
+  assert.equal(label.textContent, "弹层展开中，浏览器视图已暂时避让");
+
+  // Navigating B -> A must NOT resurrect stale A freezeFrame
+  h.wb._automation.handleNativeBrowserEvent({
+    type: "navState",
+    chatId: "chat_a",
+    source: "background",
+    tabId: "bg-1",
+    url: "https://bg.example/same",
+    title: "BG1 A again",
+    loading: false,
+    deliveredToServer: true,
+  });
+  assert.equal(fgBt.freezeFrame, null, "P2-1: bg navState B->A must NOT resurrect cleared A frame");
+  assert.equal(freezeImg.classList.contains("hidden"), true);
+
+  // [P2-1 legacy branch] Unbound tab following legacy shared.bgUrl clears frame on A -> B -> A
+  fgBt.boundBgTabId = "";
+  cs.browserShared.activeBgTabId = "";
+  cs.browserShared.bgTabs.clear();
+  cs.browserShared.bgUrl = "https://legacy-bg.example/a";
+  fgBt.viewingBackground = true;
+  h.wb._automation.handleNativeBrowserEvent({
+    type: "freezeFrame",
+    chatId: "chat_a",
+    tabId: fgTab.id,
+    displaySlot: "background",
+    url: "https://legacy-bg.example/a",
+    dataUrl: "data:image/png;base64,LEGACY_A",
+  });
+  assert.equal(fgBt.freezeFrame?.dataUrl, "data:image/png;base64,LEGACY_A");
+  h.wb._automation.handleNativeBrowserEvent({
+    type: "navState",
+    chatId: "chat_a",
+    source: "background",
+    url: "https://legacy-bg.example/b",
+    title: "Legacy B",
+    loading: false,
+    deliveredToServer: true,
+  });
+  assert.equal(fgBt.freezeFrame, null, "P2-1: legacy bg navState A->B must clear freezeFrame");
+  h.wb._automation.handleNativeBrowserEvent({
+    type: "navState",
+    chatId: "chat_a",
+    source: "background",
+    url: "https://legacy-bg.example/a",
+    title: "Legacy A",
+    loading: false,
+    deliveredToServer: true,
+  });
+  assert.equal(fgBt.freezeFrame, null, "P2-1: legacy bg navState B->A must NOT resurrect stale A frame");
 });

@@ -1285,6 +1285,8 @@
       expandedLogIds: new Set(),
       remoteViewMode: "",
       remoteViewAutoPreferred: false,
+      nativeHideReason: "",
+      freezeFrame: null,
       ...overrides,
     };
     if (cs) {
@@ -1451,6 +1453,12 @@
       resetInspectModeForChat(cid, bt.tabId);
     }
     bt.viewingBackground = target;
+    if (prevSlot !== nextSlot) {
+      bt.freezeFrame = null;
+      if (bt.nativeHideReason === "overlay") {
+        syncNativePlaceholderState(cid, bt.tabId, { mode: "overlay", url: getDisplayedBrowserUrl(b) });
+      }
+    }
     return prevSlot !== nextSlot;
   }
 
@@ -1985,27 +1993,241 @@
 
   // ==================== Native WKWebView Visibility & Bounds Sync ====================
 
-  function hasBlockingOverlayOpen(chatId = "") {
-    if (document.visibilityState === "hidden") return true;
+  const OVERLAY_INTERSECT_MARGIN_PX = 4;
+  const OVERLAY_PLACEHOLDER_TEXT = "弹层展开中，浏览器视图已暂时避让";
+  const LOCAL_OVERLAY_SELECTORS = [
+    ".popover-menu:not(.hidden)",
+    ".sc-popover:not(.hidden)",
+    ".sidebar-ctx-menu:not(.hidden)",
+    "[data-t3-popover]:not(.hidden)",
+    "[data-slash-popover]:not(.hidden)",
+    "[data-mention-popover]:not(.hidden)",
+    "[data-queue-popover]:not(.hidden)",
+    ".wb-ov-menu:not(.hidden)",
+  ];
+
+  function rectsIntersectWithMargin(a, b, margin = OVERLAY_INTERSECT_MARGIN_PX) {
+    if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+    const aw = Number(a.width);
+    const ah = Number(a.height);
+    const bw = Number(b.width);
+    const bh = Number(b.height);
+    if (!Number.isFinite(aw) || !Number.isFinite(ah) || !Number.isFinite(bw) || !Number.isFinite(bh)) return false;
+    if (aw <= 0 || ah <= 0 || bw <= 0 || bh <= 0) return false;
+    const al = Number(a.left);
+    const at = Number(a.top);
+    const bl = Number(b.left);
+    const bt = Number(b.top);
+    if (!Number.isFinite(al) || !Number.isFinite(at) || !Number.isFinite(bl) || !Number.isFinite(bt)) return false;
+    const ar = a.right != null && Number.isFinite(Number(a.right)) ? Number(a.right) : al + aw;
+    const ab = a.bottom != null && Number.isFinite(Number(a.bottom)) ? Number(a.bottom) : at + ah;
+    const br = b.right != null && Number.isFinite(Number(b.right)) ? Number(b.right) : bl + bw;
+    const bb = b.bottom != null && Number.isFinite(Number(b.bottom)) ? Number(b.bottom) : bt + bh;
+    const m = Number.isFinite(Number(margin)) ? Math.max(0, Number(margin)) : 0;
+    return al < br + m && ar > bl - m && at < bb + m && ab > bt - m;
+  }
+
+  function hasIntersectingElement(elements, viewportRect, margin = OVERLAY_INTERSECT_MARGIN_PX) {
+    if (!elements || !elements.length) return false;
+    const hasValidViewport =
+      Boolean(viewportRect) &&
+      typeof viewportRect === "object" &&
+      Number.isFinite(Number(viewportRect.width)) &&
+      Number.isFinite(Number(viewportRect.height)) &&
+      Number(viewportRect.width) > 0 &&
+      Number(viewportRect.height) > 0;
+    if (!hasValidViewport) return true;
+    for (let i = 0; i < elements.length; i++) {
+      const el = elements[i];
+      if (!el) continue;
+      if (typeof el.getBoundingClientRect !== "function") return true;
+      const rect = el.getBoundingClientRect();
+      if (!rect || typeof rect !== "object") return true;
+      const rw = Number(rect.width);
+      const rh = Number(rect.height);
+      if (!Number.isFinite(rw) || !Number.isFinite(rh)) return true;
+      if (rw <= 0 || rh <= 0) continue;
+      if (rectsIntersectWithMargin(rect, viewportRect, margin)) return true;
+    }
+    return false;
+  }
+
+  function queryOverlayElements(root, selector) {
+    if (!root) return [];
+    if (typeof root.querySelectorAll === "function") return root.querySelectorAll(selector) || [];
+    if (typeof root.querySelector === "function") {
+      const one = root.querySelector(selector);
+      return one ? [one] : [];
+    }
+    return [];
+  }
+
+  function hasFullscreenBlockingOverlayOpen() {
     if (document.querySelector(".modal-backdrop:not(.hidden)")) return true;
+    if (document.querySelector(".cref-modal-backdrop:not(.hidden)")) return true;
     if (document.querySelector("#t3ImageLightbox:not(.hidden)")) return true;
-    if (document.querySelector(".popover-menu:not(.hidden)")) return true;
-    if (document.querySelector("[data-t3-popover]:not(.hidden)")) return true;
-    if (document.querySelector("[data-slash-popover]:not(.hidden)")) return true;
-    if (document.querySelector("[data-mention-popover]:not(.hidden)")) return true;
-    const activeCid = chatId || wb.activeChatId;
-    const activeSlot = getChatSlot(activeCid);
-    if (activeSlot?.tabbarEl?.querySelector?.(".wb-browser-dropdown:not(.hidden)")) return true;
-    const activePane = getBrowserTabPaneEl(activeCid);
-    if (activePane && activePane.querySelector(".wb-browser-dropdown:not(.hidden)")) return true;
-    if (activeSlot?.bodyEl && (activeSlot.browserPanes?.size || 0) <= 1) {
-      const directDrop = activeSlot.bodyEl.querySelector?.(".wb-browser-dropdown:not(.hidden)");
-      if (directDrop && (!activeSlot.browserPanesHostEl || !activeSlot.browserPanesHostEl.contains?.(directDrop))) {
+    return false;
+  }
+
+  function hasBlockingOverlayOpen(chatId = "", viewportRect = null) {
+    if (document.visibilityState === "hidden") return true;
+    if (hasFullscreenBlockingOverlayOpen()) return true;
+    for (let i = 0; i < LOCAL_OVERLAY_SELECTORS.length; i++) {
+      if (hasIntersectingElement(queryOverlayElements(document, LOCAL_OVERLAY_SELECTORS[i]), viewportRect)) {
         return true;
       }
     }
-    if (document.querySelector(".wb-ov-menu:not(.hidden)")) return true;
+    const activeCid = chatId || wb.activeChatId;
+    const activeSlot = getChatSlot(activeCid);
+    if (
+      activeSlot?.tabbarEl &&
+      hasIntersectingElement(queryOverlayElements(activeSlot.tabbarEl, ".wb-browser-dropdown:not(.hidden)"), viewportRect)
+    ) {
+      return true;
+    }
+    const activePane = getBrowserTabPaneEl(activeCid);
+    if (
+      activePane &&
+      hasIntersectingElement(queryOverlayElements(activePane, ".wb-browser-dropdown:not(.hidden)"), viewportRect)
+    ) {
+      return true;
+    }
+    if (activeSlot?.bodyEl && (activeSlot.browserPanes?.size || 0) <= 1) {
+      const bodyDrops = queryOverlayElements(activeSlot.bodyEl, ".wb-browser-dropdown:not(.hidden)");
+      const directDrops = [];
+      for (let i = 0; i < bodyDrops.length; i++) {
+        const drop = bodyDrops[i];
+        if (drop && (!activeSlot.browserPanesHostEl || !activeSlot.browserPanesHostEl.contains?.(drop))) {
+          directDrops.push(drop);
+        }
+      }
+      if (hasIntersectingElement(directDrops, viewportRect)) {
+        return true;
+      }
+    }
     return false;
+  }
+
+  function isFreezeFrameMatch(bt, ff, displaySlot, bgTabId, targetUrl) {
+    if (!bt || !ff || typeof ff !== "object") return false;
+    if (typeof ff.dataUrl !== "string" || !ff.dataUrl.startsWith("data:image/")) return false;
+    const ffSlot = String(ff.displaySlot || "").trim();
+    if (ffSlot && displaySlot && ffSlot !== displaySlot) return false;
+    if (displaySlot === "background") {
+      const ffBgId = String(ff.bgTabId || "").trim();
+      const wantBgId = String(bgTabId || "").trim();
+      if (ffBgId && wantBgId && ffBgId !== wantBgId) return false;
+    }
+    const ffUrl = String(ff.url || "").trim();
+    const wantUrl = String(targetUrl || "").trim();
+    if (ffUrl && wantUrl && ffUrl !== wantUrl) {
+      const normFf = normalizeNavUrl(ffUrl);
+      const normWant = normalizeNavUrl(wantUrl);
+      if (!normFf || !normWant || normFf !== normWant) return false;
+    }
+    return true;
+  }
+
+  function clearBrowserTabFreezeFrame(bt, { resetReason = false } = {}) {
+    if (!bt) return;
+    bt.freezeFrame = null;
+    if (resetReason) bt.nativeHideReason = "";
+  }
+
+  function clearBgFreezeFramesForTab(
+    chatId,
+    cs,
+    bgTabId = "",
+    nextUrl = "",
+    { forcePlaceholderSync = false, unboundOnly = false } = {},
+  ) {
+    if (!cs?.browserTabs) return;
+    const tid = String(bgTabId || "").trim();
+    const normNext = nextUrl ? normalizeNavUrl(nextUrl) : "";
+    for (const bt of cs.browserTabs.values()) {
+      if (!bt) continue;
+      const bView = bt.view;
+      const slot = getDisplayedBrowserSlot(bView);
+      const boundId = String(bt.boundBgTabId || "").trim();
+      if (unboundOnly && boundId) continue;
+      const effBgId = getEffectiveBgTabIdForView(bView);
+      const matchesBgTab = unboundOnly
+        ? !boundId && (slot === "background" || Boolean(bt.freezeFrame?.bgTabId))
+        : tid
+          ? boundId === tid || (!boundId && effBgId === tid)
+          : !boundId;
+      if (!matchesBgTab) continue;
+      let cleared = false;
+      if (bt.freezeFrame) {
+        const ffSlot = String(bt.freezeFrame.displaySlot || "").trim();
+        const isBgFrame = !ffSlot || ffSlot === "background";
+        const ffBgId = String(bt.freezeFrame.bgTabId || "").trim();
+        const bgMismatch = Boolean(unboundOnly && ffBgId && effBgId && ffBgId !== effBgId);
+        const ffNormUrl = bt.freezeFrame.url ? normalizeNavUrl(bt.freezeFrame.url) : "";
+        const urlMismatch = Boolean(!normNext || !ffNormUrl || ffNormUrl !== normNext);
+        if (isBgFrame && (unboundOnly ? bgMismatch : urlMismatch)) {
+          clearBrowserTabFreezeFrame(bt);
+          cleared = true;
+        }
+      }
+      if (chatId && bt.nativeHideReason === "overlay" && bt.tabId && (cleared || (forcePlaceholderSync && slot === "background"))) {
+        syncNativePlaceholderState(chatId, bt.tabId, { mode: "overlay", url: nextUrl || getDisplayedBrowserUrl(bView) });
+      }
+    }
+  }
+
+  function syncNativePlaceholderState(cid, tabId, { mode = "syncing", url = "" } = {}) {
+    const chatId = String(cid || "").trim();
+    const tid = String(tabId || "").trim();
+    if (!chatId || !tid) return;
+    const cs = wb.chatStates.get(chatId);
+    const bt = cs?.browserTabs?.get(tid) || null;
+    const bView = bt?.view || cs?.browser || null;
+    const targetUrl = String(url || getDisplayedBrowserUrl(bView) || "").trim();
+    const displaySlot = getDisplayedBrowserSlot(bView);
+    const bgTabId = displaySlot === "background" ? getEffectiveBgTabIdForView(bView) : "";
+
+    const placeholder = queryBrowserPane(chatId, tid, "[data-wb-native-placeholder]");
+    if (!placeholder) return;
+    const img = placeholder.querySelector?.("[data-wb-freeze-img]") || null;
+    const label = placeholder.querySelector?.("[data-wb-native-stage-label]") || null;
+
+    if (mode === "overlay") {
+      const ff = bt?.freezeFrame || null;
+      if (isFreezeFrameMatch(bt, ff, displaySlot, bgTabId, targetUrl) && img) {
+        if (img.getAttribute?.("src") !== ff.dataUrl) {
+          if (typeof img.setAttribute === "function") img.setAttribute("src", ff.dataUrl);
+          else img.src = ff.dataUrl;
+        }
+        img.classList?.remove?.("hidden");
+        label?.classList?.add?.("hidden");
+        label?.classList?.remove?.("shimmer-text");
+        placeholder.classList?.add?.("has-freeze-frame");
+      } else {
+        if (img) {
+          img.classList?.add?.("hidden");
+          if (typeof img.removeAttribute === "function") img.removeAttribute("src");
+        }
+        placeholder.classList?.remove?.("has-freeze-frame");
+        if (label) {
+          label.classList?.remove?.("hidden");
+          label.classList?.remove?.("shimmer-text");
+          label.textContent = OVERLAY_PLACEHOLDER_TEXT;
+        }
+      }
+      return;
+    }
+
+    if (img) {
+      img.classList?.add?.("hidden");
+      if (typeof img.removeAttribute === "function") img.removeAttribute("src");
+    }
+    placeholder.classList?.remove?.("has-freeze-frame");
+    if (label) {
+      label.classList?.remove?.("hidden");
+      label.classList?.add?.("shimmer-text");
+      label.textContent = `原生浏览器视口同步中 (${targetUrl})`;
+    }
   }
 
   function closeSlotDropdowns(chatId = "", { exceptEl = null, syncBounds = false } = {}) {
@@ -2141,11 +2363,14 @@
       Boolean(displayedUrl) &&
       !activeBrowserView?.serversDrawerOpen;
 
-    if (!browserTabReady) {
+    if (!browserTabReady || document.visibilityState === "hidden") {
       _nativeBoundsRetryCount = 0;
       if (_nativeBoundsRetryTimer) {
         clearTimeout(_nativeBoundsRetryTimer);
         _nativeBoundsRetryTimer = 0;
+      }
+      if (activeBt) {
+        clearBrowserTabFreezeFrame(activeBt, { resetReason: true });
       }
       const key = `hidden:${cid}`;
       wb.nativeVisibleBounds = null;
@@ -2161,13 +2386,64 @@
     }
 
     const viewport = queryBrowserPane(cid, activeTabId, "[data-wb-browser-viewport]");
-    const shouldShow = Boolean(viewport) && !hasBlockingOverlayOpen(cid);
+    const viewportRect =
+      viewport && typeof viewport.getBoundingClientRect === "function"
+        ? viewport.getBoundingClientRect()
+        : null;
+    const hasViewportRect = Boolean(viewportRect && typeof viewportRect === "object");
+    const isCollapsedRect =
+      hasViewportRect && (Number(viewportRect.width) < 20 || Number(viewportRect.height) < 20);
+    const blockedByOverlay =
+      Boolean(viewport) &&
+      (hasFullscreenBlockingOverlayOpen() || (!isCollapsedRect && hasBlockingOverlayOpen(cid, viewportRect)));
 
-    if (!shouldShow) {
+    if (blockedByOverlay) {
       _nativeBoundsRetryCount = 0;
       if (_nativeBoundsRetryTimer) {
         clearTimeout(_nativeBoundsRetryTimer);
         _nativeBoundsRetryTimer = 0;
+      }
+      const wasVisible = Boolean(wb.nativeVisibleBounds);
+      wb.nativeVisibleBounds = null;
+      const bgTabId = displaySlot === "background" ? String(activeBt?.boundBgTabId || "").trim() : "";
+      const effectiveBgKey = displaySlot === "background" ? getEffectiveBgTabIdForView(activeBrowserView) : "";
+      if (activeBt) {
+        activeBt.nativeHideReason = "overlay";
+      }
+      syncNativePlaceholderState(cid, activeTabId, { mode: "overlay", url: displayedUrl });
+      const key = `hidden-overlay:${cid}:${activeTabId}:${displaySlot}:${effectiveBgKey}`;
+      if (force || wb.nativeLastBoundsKey !== key) {
+        wb.nativeLastBoundsKey = key;
+        postNative(
+          {
+            action: "syncBounds",
+            tabId: activeTabId,
+            ...(bgTabId ? { bgTabId } : {}),
+            displaySlot,
+            slot: displaySlot,
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+            visible: false,
+            hideReason: "overlay",
+            captureFreezeFrame: wasVisible,
+            url: displayedUrl,
+          },
+          cid,
+        );
+      }
+      return;
+    }
+
+    if (!viewport) {
+      _nativeBoundsRetryCount = 0;
+      if (_nativeBoundsRetryTimer) {
+        clearTimeout(_nativeBoundsRetryTimer);
+        _nativeBoundsRetryTimer = 0;
+      }
+      if (activeBt) {
+        clearBrowserTabFreezeFrame(activeBt, { resetReason: true });
       }
       const key = `hidden:${cid}`;
       wb.nativeVisibleBounds = null;
@@ -2181,8 +2457,8 @@
       return;
     }
 
-    const r = viewport.getBoundingClientRect();
-    if (r.width < 20 || r.height < 20) {
+    const r = viewportRect;
+    if (!r || r.width < 20 || r.height < 20) {
       const key = `hidden:${cid}`;
       wb.nativeVisibleBounds = null;
       if (force || wb.nativeLastBoundsKey !== key) {
@@ -2210,6 +2486,11 @@
     if (_nativeBoundsRetryTimer) {
       clearTimeout(_nativeBoundsRetryTimer);
       _nativeBoundsRetryTimer = 0;
+    }
+
+    if (activeBt && (activeBt.nativeHideReason || activeBt.freezeFrame)) {
+      clearBrowserTabFreezeFrame(activeBt, { resetReason: true });
+      syncNativePlaceholderState(cid, activeTabId, { mode: "syncing", url: displayedUrl });
     }
 
     // Only navigate native foreground slot when displaying foreground
@@ -2247,8 +2528,9 @@
     }
   }
 
-  function hideNativeBrowserImmediately(chatId = "", { force = false } = {}) {
+  function hideNativeBrowserImmediately(chatId = "", { force = false, reason = "" } = {}) {
     cancelPendingNativeBoundsSync();
+    const wasVisible = Boolean(wb.nativeVisibleBounds);
     wb.nativeVisibleBounds = null;
     if (!isNativeBrowser()) {
       for (const entry of wb.bgIframes.values()) {
@@ -2258,11 +2540,57 @@
       return;
     }
     const cid = chatId || wb.activeChatId || "default";
+    const cs = wb.chatStates.get(cid);
+    const hideTabId = getActiveBrowserTab(cs)?.id || cs?.activeBrowserTabId || "";
+    const currentTab = cs?.tabs?.find((t) => t && t.id === cs.activeTabId) || null;
+    const activeBt = cs && hideTabId ? cs.browserTabs?.get(hideTabId) || null : null;
+    if (
+      reason === "overlay" &&
+      !B?.state?.splitView &&
+      isChatWorkbenchOpen(cid) &&
+      currentTab?.kind === "browser" &&
+      currentTab.id === hideTabId &&
+      activeBt
+    ) {
+      const activeBrowserView = activeBt.view;
+      const displayedUrl = getDisplayedBrowserUrl(activeBrowserView);
+      const displaySlot = getDisplayedBrowserSlot(activeBrowserView);
+      const bgTabId = displaySlot === "background" ? String(activeBt.boundBgTabId || "").trim() : "";
+      const effectiveBgKey = displaySlot === "background" ? getEffectiveBgTabIdForView(activeBrowserView) : "";
+      if (displayedUrl && !activeBrowserView?.serversDrawerOpen) {
+        activeBt.nativeHideReason = "overlay";
+        syncNativePlaceholderState(cid, hideTabId, { mode: "overlay", url: displayedUrl });
+        const key = `hidden-overlay:${cid}:${hideTabId}:${displaySlot}:${effectiveBgKey}`;
+        if (force || wb.nativeLastBoundsKey !== key) {
+          wb.nativeLastBoundsKey = key;
+          postNative(
+            {
+              action: "syncBounds",
+              tabId: hideTabId,
+              ...(bgTabId ? { bgTabId } : {}),
+              displaySlot,
+              slot: displaySlot,
+              x: 0,
+              y: 0,
+              width: 0,
+              height: 0,
+              visible: false,
+              hideReason: "overlay",
+              captureFreezeFrame: wasVisible,
+              url: displayedUrl,
+            },
+            cid,
+          );
+        }
+        return;
+      }
+    }
+    if (activeBt) {
+      clearBrowserTabFreezeFrame(activeBt, { resetReason: true });
+    }
     const key = `hidden:${cid}`;
     if (force || wb.nativeLastBoundsKey !== key) {
       wb.nativeLastBoundsKey = key;
-      const cs = wb.chatStates.get(cid);
-      const hideTabId = getActiveBrowserTab(cs)?.id || cs?.activeBrowserTabId || "";
       postNative(
         { action: "syncBounds", ...(hideTabId ? { tabId: hideTabId } : {}), x: 0, y: 0, width: 0, height: 0, visible: false },
         cid,
@@ -2378,6 +2706,13 @@
     const key = nativeUrlKey(cid, tid);
     if (force || wb.nativeCurrentUrlByChat.get(key) !== url) {
       wb.nativeCurrentUrlByChat.set(key, url);
+      const bt = tid ? cs?.browserTabs?.get(tid) : null;
+      if (bt?.freezeFrame && (force || !bt.freezeFrame.url || normalizeNavUrl(bt.freezeFrame.url) !== normalizeNavUrl(url))) {
+        clearBrowserTabFreezeFrame(bt);
+        if (bt.nativeHideReason === "overlay") {
+          syncNativePlaceholderState(cid, tid, { mode: "overlay", url });
+        }
+      }
       postNative({ action: "navigate", url, ...(tid ? { tabId: tid } : {}) }, cid);
     }
   }
@@ -2507,6 +2842,8 @@
     if (!(shared.bgTabs instanceof Map)) shared.bgTabs = new Map();
     const now = Date.now();
     let rec = shared.bgTabs.get(tid);
+    const prevRecUrl = rec?.url || "";
+    const prevActiveBgTabId = String(shared.activeBgTabId || "").trim();
     if (!rec) {
       rec = {
         tabId: tid,
@@ -2549,6 +2886,12 @@
       shared.activeBgTabId = tid;
     }
     syncSharedBgMirror(cs);
+    if (patch && typeof patch.url === "string" && patch.url && prevRecUrl && normalizeNavUrl(prevRecUrl) !== normalizeNavUrl(rec.url)) {
+      clearBgFreezeFramesForTab("", cs, tid, rec.url);
+    }
+    if (prevActiveBgTabId && prevActiveBgTabId !== shared.activeBgTabId) {
+      clearBgFreezeFramesForTab("", cs, prevActiveBgTabId, "", { unboundOnly: true });
+    }
     return rec;
   }
 
@@ -2695,6 +3038,14 @@
           }
           if (rec.url && tab.url !== rec.url) {
             tab.url = rec.url;
+            if (isViewingBackground(bt.view)) {
+              if (bt.freezeFrame && normalizeNavUrl(bt.freezeFrame.url || prevUrl) !== normalizeNavUrl(rec.url)) {
+                clearBrowserTabFreezeFrame(bt);
+              }
+              if (bt.nativeHideReason === "overlay") {
+                syncNativePlaceholderState(cid, tab.id, { mode: "overlay", url: rec.url });
+              }
+            }
             if (!fromHydrate && (activeCommand || allowAutoFollowSwitch || !prevUrl)) {
               urlChangedBgIds.push(rec.tabId);
             }
@@ -3153,6 +3504,12 @@
           bt.url = item.url;
           existingTab.url = item.url;
           wb.nativeCurrentUrlByChat.set(nativeUrlKey(cid, existingTab.id), item.url);
+          if (bt.freezeFrame) {
+            clearBrowserTabFreezeFrame(bt);
+            if (bt.nativeHideReason === "overlay") {
+              syncNativePlaceholderState(cid, existingTab.id, { mode: "overlay", url: item.url });
+            }
+          }
           tabMutated = true;
         } else if (prevNormUrl === item.url && !wb.nativeCurrentUrlByChat.has(nativeUrlKey(cid, existingTab.id))) {
           wb.nativeCurrentUrlByChat.set(nativeUrlKey(cid, existingTab.id), bt.url || item.url);
@@ -3336,6 +3693,69 @@
       return;
     }
 
+    if (ev.type === "freezeFrame") {
+      if (typeof ev.dataUrl !== "string" || !ev.dataUrl.startsWith("data:image/")) return;
+      const ffChatId = ev.chatId && ev.chatId !== "default" ? ev.chatId : wb.activeChatId;
+      const liveCs = ffChatId ? wb.chatStates.get(ffChatId) : null;
+      if (!liveCs) return;
+      const ffEvTabId = String(ev.tabId || "").trim();
+      const ffEvBgTabId = String(ev.bgTabId || "").trim();
+      const ffEvSlot = String(ev.displaySlot || "").trim();
+      let resolvedTabId = "";
+      let targetBt = null;
+      if (ffEvTabId) {
+        const found = resolveNativeForegroundTab(liveCs, ffEvTabId);
+        if (!found.stale && found.bt) {
+          targetBt = found.bt;
+          resolvedTabId = found.bt.tabId || ffEvTabId;
+        }
+      }
+      const canLookupByBg =
+        !targetBt &&
+        ffEvSlot === "background" &&
+        (!ffEvTabId || /^bg-/i.test(ffEvTabId) || (ffEvBgTabId && ffEvTabId === ffEvBgTabId));
+      if (canLookupByBg) {
+        const bgLookupId = ffEvBgTabId || ffEvTabId;
+        const mappedBg = bgLookupId ? findMappedWorkbenchTabForBgTab(liveCs, bgLookupId) : null;
+        if (mappedBg?.tab?.id && mappedBg.bt) {
+          targetBt = mappedBg.bt;
+          resolvedTabId = mappedBg.tab.id;
+        } else {
+          const activeTab = getActiveBrowserTab(liveCs);
+          if (activeTab?.id) {
+            targetBt = liveCs.browserTabs?.get(activeTab.id) || null;
+            resolvedTabId = activeTab.id;
+          }
+        }
+      } else if (!targetBt && !ffEvTabId) {
+        const activeTab = getActiveBrowserTab(liveCs);
+        if (activeTab?.id) {
+          targetBt = liveCs.browserTabs?.get(activeTab.id) || null;
+          resolvedTabId = activeTab.id;
+        }
+      }
+      if (!targetBt || !resolvedTabId) return;
+      if (targetBt.nativeHideReason !== "overlay" || wb.nativeVisibleBounds) return;
+      const curDisplaySlot = getDisplayedBrowserSlot(targetBt.view);
+      const curBgTabId = curDisplaySlot === "background" ? getEffectiveBgTabIdForView(targetBt.view) : "";
+      const curUrl = getDisplayedBrowserUrl(targetBt.view);
+      const resolvedFrameBgTabId =
+        ffEvBgTabId ||
+        (ffEvSlot === "background" && /^bg-/i.test(ffEvTabId) ? ffEvTabId : "") ||
+        curBgTabId;
+      const nextFrame = {
+        dataUrl: ev.dataUrl,
+        url: String(ev.url || "").trim() || curUrl,
+        displaySlot: ffEvSlot || curDisplaySlot,
+        bgTabId: resolvedFrameBgTabId,
+        capturedAt: Date.now(),
+      };
+      if (!isFreezeFrameMatch(targetBt, nextFrame, curDisplaySlot, curBgTabId, curUrl)) return;
+      targetBt.freezeFrame = nextFrame;
+      syncNativePlaceholderState(ffChatId, resolvedTabId, { mode: "overlay", url: curUrl });
+      return;
+    }
+
     const chatId = ev.chatId && ev.chatId !== "default" ? ev.chatId : wb.activeChatId;
     const cs = chatId ? getOrCreateChatState(chatId) : null;
     const evTabId = String(ev.tabId || "").trim();
@@ -3388,6 +3808,7 @@
       if (src === "background") {
         if (evTabId) {
           const prevActiveBgTabId = String(shared.activeBgTabId || "").trim();
+          const prevBgTabUrl = String(shared.bgTabs?.get?.(evTabId)?.url || "").trim();
           const explicitMakeActive = ev.makeActive === true;
           const rec = upsertLocalBgTab(
             cs,
@@ -3402,6 +3823,12 @@
             },
             { makeActive: Boolean(explicitMakeActive || !shared.activeBgTabId) },
           );
+          if (typeof ev.url === "string" && ev.url && prevBgTabUrl && normalizeNavUrl(prevBgTabUrl) !== normalizeNavUrl(ev.url)) {
+            clearBgFreezeFramesForTab(chatId, cs, evTabId, ev.url, { forcePlaceholderSync: true });
+          }
+          if (prevActiveBgTabId && prevActiveBgTabId !== shared.activeBgTabId) {
+            clearBgFreezeFramesForTab(chatId, cs, prevActiveBgTabId, "", { unboundOnly: true, forcePlaceholderSync: true });
+          }
           if (!deliveredToServer && rec) {
             sendNavStateTelemetry(
               chatId,
@@ -3416,6 +3843,7 @@
           });
           return;
         }
+        const prevLegacyBgUrl = String(shared.bgUrl || "").trim();
         if (typeof ev.url === "string" && ev.url) shared.bgUrl = ev.url;
         if (typeof ev.title === "string") shared.bgTitle = ev.title;
         shared.bgLoading = Boolean(ev.loading);
@@ -3423,6 +3851,9 @@
         if (ev.canGoForward !== undefined) shared.bgCanGoForward = Boolean(ev.canGoForward);
         if (typeof ev.error === "string") shared.bgError = ev.error;
         shared.bgUpdatedAt = Date.now();
+        if (typeof ev.url === "string" && ev.url && prevLegacyBgUrl && normalizeNavUrl(prevLegacyBgUrl) !== normalizeNavUrl(ev.url)) {
+          clearBgFreezeFramesForTab(chatId, cs, "", ev.url, { forcePlaceholderSync: true });
+        }
         if (!deliveredToServer) {
           sendNavStateTelemetry(
             chatId,
@@ -3436,9 +3867,16 @@
       const { tab, bt, stale } = resolveNativeForegroundTab(cs, evTabId);
       if (stale || !bt) return;
       if (typeof ev.url === "string" && ev.url) {
+        const prevUrl = bt.url;
         bt.url = ev.url;
         if (tab) tab.url = ev.url;
         wb.nativeCurrentUrlByChat.set(nativeUrlKey(chatId, bt.tabId), ev.url);
+        if (bt.freezeFrame && prevUrl && normalizeNavUrl(prevUrl) !== normalizeNavUrl(ev.url)) {
+          clearBrowserTabFreezeFrame(bt);
+          if (bt.nativeHideReason === "overlay") {
+            syncNativePlaceholderState(chatId, bt.tabId, { mode: "overlay", url: ev.url });
+          }
+        }
       }
       if (typeof ev.title === "string") bt.title = ev.title;
       bt.loading = Boolean(ev.loading);
@@ -4555,6 +4993,7 @@
           bt.bgFollowDetached = true;
         }
         bt.url = url;
+        bt.freezeFrame = null;
         bt.error = "";
         bt.serversDrawerOpen = false;
         bt.navNonce++;
@@ -4763,6 +5202,9 @@
     if (closedTab?.kind === "browser") {
       if (wasActive || closingBt?.inspectMode) {
         resetInspectModeForChat(chatId, tabId);
+      }
+      if (closingBt) {
+        clearBrowserTabFreezeFrame(closingBt, { resetReason: true });
       }
       cs.browserTabs.delete(tabId);
       wb.nativeCurrentUrlByChat.delete(nativeUrlKey(chatId, tabId));
@@ -10179,6 +10621,14 @@
     if (urlInput && document.activeElement !== urlInput) {
       urlInput.value = displayedUrl || "";
     }
+    if (native && targetTid && bt.nativeHideReason === "overlay") {
+      const curSlot = getDisplayedBrowserSlot(b);
+      const curBgId = curSlot === "background" ? getEffectiveBgTabIdForView(b) : "";
+      if (bt.freezeFrame && !isFreezeFrameMatch(bt, bt.freezeFrame, curSlot, curBgId, displayedUrl)) {
+        clearBrowserTabFreezeFrame(bt);
+      }
+      syncNativePlaceholderState(cid, targetTid, { mode: "overlay", url: displayedUrl });
+    }
     const remoteNativeActive = isRemoteNativeStreamActive(bt);
     const showRemoteModeSeg = shouldShowRemoteModeSwitch(bt);
     const activePaneEntry = targetTid ? getBrowserTabPaneEntry(cid, targetTid) : null;
@@ -10422,8 +10872,9 @@
         </div>`;
     } else if (native) {
       viewportInner = `
-        <div class="wb-native-stage-placeholder">
-          <span class="shimmer-text">原生浏览器视口同步中 (${esc(displayedUrl)})</span>
+        <div class="wb-native-stage-placeholder" data-wb-native-placeholder>
+          <img class="wb-native-freeze-img hidden" data-wb-freeze-img alt="" draggable="false" />
+          <span class="wb-native-stage-label shimmer-text" data-wb-native-stage-label>原生浏览器视口同步中 (${esc(displayedUrl)})</span>
         </div>`;
     } else if (hasLiveWebBgIframe) {
       viewportInner = `
@@ -10756,6 +11207,10 @@
         tab.url = next;
         tab.title = normalizeStandardTabTitle("browser", shortUrlTitle(next));
         if (native) {
+          clearBrowserTabFreezeFrame(bt);
+          if (bt.nativeHideReason === "overlay") {
+            syncNativePlaceholderState(chat.id, tab.id, { mode: "overlay", url: next });
+          }
           postNative({ action: "navigate", url: next, slot: "background", tabId: tab.id, bgTabId: bgTid }, chat.id);
         } else {
           const servers = getChatPreviewServers(chat, cs);
@@ -11351,6 +11806,9 @@
     }
     if (native) {
       if (displayedUrl && !bt.serversDrawerOpen) {
+        if (bt.nativeHideReason === "overlay") {
+          syncNativePlaceholderState(chat.id, tab.id, { mode: "overlay", url: displayedUrl });
+        }
         if (getDisplayedBrowserSlot(b) === "foreground") {
           navigateNativeIfNeeded(chat.id, displayedUrl, { tabId: tab.id });
         }
@@ -13172,7 +13630,7 @@
           if (t instanceof Element) {
             if (
               t.closest("#sidebarCategories, #logConsole, #auditList, [data-timeline-scroll]") &&
-              !t.matches(".modal-backdrop, .popover-menu, [data-t3-popover], [data-slash-popover], [data-mention-popover]")
+              !t.matches(".modal-backdrop, .cref-modal-backdrop, .popover-menu, .sc-popover, .sidebar-ctx-menu, [data-t3-popover], [data-slash-popover], [data-mention-popover], [data-queue-popover]")
             ) {
               continue;
             }
@@ -13415,7 +13873,9 @@
     if (isRemoteNativeStreamActive(bt)) return false;
     const b = getBrowserTabView(cs, activeTab.id);
     if (!isViewingBackground(b) || b.serversDrawerOpen) return false;
-    if (hasBlockingOverlayOpen(cid)) return false;
+    const viewport = queryBrowserPane(cid, activeTab.id, "[data-wb-browser-viewport]");
+    const viewportRect = viewport?.getBoundingClientRect?.() || null;
+    if (hasBlockingOverlayOpen(cid, viewportRect)) return false;
     return true;
   }
 
@@ -16398,6 +16858,9 @@
       isProxiedBrowserSrc,
       buildIframeSrcForUrl,
       normalizeNavUrl,
+      rectsIntersectWithMargin,
+      hasIntersectingElement,
+      hasBlockingOverlayOpen,
       isNoisyAutoResourceClient,
       getResourceTier,
       isOverviewWorthyResource,

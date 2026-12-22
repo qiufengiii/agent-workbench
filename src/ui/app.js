@@ -13281,7 +13281,7 @@ function openImageLightbox(url, name = "图片预览") {
   const img = lb.querySelector(".t3-lightbox-img");
   img.src = url;
   img.alt = name || "";
-  window.AgentWorkbench?.hideNativeBrowserImmediately?.();
+  window.AgentWorkbench?.hideNativeBrowserImmediately?.("", { reason: "overlay" });
   lb.classList.remove("hidden");
 }
 
@@ -13415,7 +13415,7 @@ function openChatRefPickerForDraft({ draftKey, excludeChatId = "", container, t3
       .filter((a) => a && a.kind === "chat_ref" && a.chatId)
       .map((a) => a.chatId),
   );
-  window.AgentWorkbench?.hideNativeBrowserImmediately?.();
+  window.AgentWorkbench?.hideNativeBrowserImmediately?.("", { reason: "overlay" });
   window.WorkbenchChatRefPicker.open({
     excludeChatId,
     selectedChatIds,
@@ -20839,7 +20839,7 @@ async function triggerManualInterrupt(chat) {
 
 function openModal(modalId) {
   closeMobileDrawer();
-  window.AgentWorkbench?.hideNativeBrowserImmediately?.();
+  window.AgentWorkbench?.hideNativeBrowserImmediately?.("", { reason: "overlay" });
   document.getElementById(modalId)?.classList.remove("hidden");
   if (modalId === "settingsModal") {
     state.settingsOpen = true;
