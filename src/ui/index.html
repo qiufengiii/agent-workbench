@@ -11,7 +11,8 @@
   <title>Agent Workbench</title>
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" type="image/svg+xml" href="/icon.svg" />
-  <link rel="apple-touch-icon" href="/icon.svg" />
+  <meta name="apple-mobile-web-app-title" content="Workbench" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
   <script>
     (function () {
       try {
@@ -72,6 +73,7 @@
   <link rel="stylesheet" href="/modules/stream-bubble.css" />
   <link rel="stylesheet" href="/remote-browser-stage.css" />
   <link rel="stylesheet" href="/locked-use-panel.css" />
+  <link rel="stylesheet" href="/pwa-push.css" />
   <link rel="stylesheet" href="/mobile.css" />
   <script type="module" src="/modules/bootstrap.js"></script>
 </head>
@@ -897,6 +899,9 @@
               </div>
             </div>
 
+            <!-- PWA & Web Push Settings (mounted by pwa-push.js) -->
+            <div id="pwaPushSettingsMount"></div>
+
             <!-- Locked Use Settings (mounted by locked-use-panel.js) -->
             <div id="lockedUseSettingsMount"></div>
           </section>
@@ -1396,6 +1401,7 @@
   <script src="/browser-watch-ui.js"></script>
   <script src="/remote-browser-stage.js"></script>
   <script src="/locked-use-panel.js"></script>
+  <script src="/pwa-push.js"></script>
   <script src="/workbench.js"></script>
   <script src="/automations-panel.js"></script>
   <script src="/extensions-panel.js"></script>

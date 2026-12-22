@@ -10,6 +10,7 @@
  */
 
 import http from "node:http";
+import https from "node:https";
 import net from "node:net";
 import fs from "node:fs";
 import path from "node:path";
@@ -56,12 +57,11 @@ export function buildForwardHeaders(req) {
     .split(",")[0]
     .trim()
     .toLowerCase();
-  const forwardedProto =
-    peerIsLoopback && (incomingProto === "https" || incomingProto === "http")
+  const forwardedProto = req.socket?.encrypted
+    ? "https"
+    : peerIsLoopback && (incomingProto === "https" || incomingProto === "http")
       ? incomingProto
-      : req.socket?.encrypted
-        ? "https"
-        : "http";
+      : "http";
 
   const incomingFwdHost = String(req.headers["x-forwarded-host"] || "")
     .split(",")[0]
@@ -331,6 +331,32 @@ function buildRawUpgradeRequest(req, fwd) {
   return lines.join("\r\n") + "\r\n\r\n";
 }
 
+export function resolveTlsOptions({ tlsCert = "", tlsKey = "" } = {}) {
+  const certPath = String(tlsCert || "").trim();
+  const keyPath = String(tlsKey || "").trim();
+  if (!certPath && !keyPath) return null;
+  if (!certPath || !keyPath) {
+    throw new Error(
+      "Both --tls-cert (FORWARDER_TLS_CERT) and --tls-key (FORWARDER_TLS_KEY) must be provided together",
+    );
+  }
+  const resolvedCertPath = path.resolve(certPath);
+  const resolvedKeyPath = path.resolve(keyPath);
+  let cert;
+  let key;
+  try {
+    cert = fs.readFileSync(resolvedCertPath);
+  } catch (err) {
+    throw new Error(`Failed to read TLS certificate (${resolvedCertPath}): ${err.message}`);
+  }
+  try {
+    key = fs.readFileSync(resolvedKeyPath);
+  } catch (err) {
+    throw new Error(`Failed to read TLS private key (${resolvedKeyPath}): ${err.message}`);
+  }
+  return { cert, key };
+}
+
 export function createForwarderServer(options = {}) {
   const listenHost = String(options.listenHost || DEFAULT_LISTEN_HOST);
   const listenPort = Number.isInteger(Number(options.listenPort))
@@ -340,6 +366,11 @@ export function createForwarderServer(options = {}) {
   const targetPort = Number.isInteger(Number(options.targetPort))
     ? Number(options.targetPort)
     : DEFAULT_TARGET_PORT;
+  const tlsOptions = resolveTlsOptions({
+    tlsCert: options.tlsCert,
+    tlsKey: options.tlsKey,
+  });
+  const protocol = tlsOptions ? "https" : "http";
   const logger = options.logger || console;
   const startedAtMs = Date.now();
 
@@ -350,7 +381,7 @@ export function createForwarderServer(options = {}) {
   });
   const activeSockets = new Set();
 
-  const server = http.createServer(async (req, res) => {
+  const handleRequest = async (req, res) => {
     const rawUrl = req.url || "/";
     const qIdx = rawUrl.indexOf("?");
     const urlPath = qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl;
@@ -485,7 +516,11 @@ export function createForwarderServer(options = {}) {
     req.on("error", cleanupUpstream);
 
     req.pipe(proxyReq);
-  });
+  };
+
+  const server = tlsOptions
+    ? https.createServer(tlsOptions, handleRequest)
+    : http.createServer(handleRequest);
 
   // Disable server-level timeouts so long-lived SSE / WebSockets never drop
   server.requestTimeout = 0;
@@ -568,7 +603,7 @@ export function createForwarderServer(options = {}) {
     const addr = server.address();
     const actualPort = addr && typeof addr === "object" ? addr.port : listenPort;
     logger.log(
-      `[forwarder] listening on http://${listenHost}:${actualPort} -> ${targetHost}:${targetPort} (stateless)`,
+      `[forwarder] listening on ${protocol}://${listenHost}:${actualPort} -> ${targetHost}:${targetPort} (stateless)`,
     );
     return { listenHost, listenPort: actualPort, targetHost, targetPort };
   };
@@ -601,6 +636,8 @@ if (isDirectRun) {
   let targetHost = process.env.FORWARDER_TARGET_HOST || DEFAULT_TARGET_HOST;
   let targetPort = Number(process.env.FORWARDER_TARGET_PORT || DEFAULT_TARGET_PORT);
   let pidFile = process.env.FORWARDER_PID_FILE || "";
+  let tlsCert = process.env.FORWARDER_TLS_CERT || "";
+  let tlsKey = process.env.FORWARDER_TLS_KEY || "";
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -615,6 +652,8 @@ Options:
   --listen-port <port>   Bind port (env: FORWARDER_LISTEN_PORT, default: ${DEFAULT_LISTEN_PORT})
   --target-host <host>   Upstream tunnel host (env: FORWARDER_TARGET_HOST, default: ${DEFAULT_TARGET_HOST})
   --target-port <port>   Upstream tunnel port (env: FORWARDER_TARGET_PORT, default: ${DEFAULT_TARGET_PORT})
+  --tls-cert <path>      Optional TLS certificate PEM path (env: FORWARDER_TLS_CERT)
+  --tls-key <path>       Optional TLS private key PEM path (env: FORWARDER_TLS_KEY)
   --pid-file <path>      Optional PID file path (env: FORWARDER_PID_FILE)
   -h, --help             Show this help
 `);
@@ -627,6 +666,18 @@ Options:
       targetHost = argv[++i];
     } else if (arg === "--target-port" && argv[i + 1]) {
       targetPort = Number(argv[++i]);
+    } else if (arg === "--tls-cert") {
+      if (!argv[i + 1] || argv[i + 1].startsWith("--")) {
+        console.error("[forwarder] Missing value for --tls-cert");
+        process.exit(1);
+      }
+      tlsCert = argv[++i];
+    } else if (arg === "--tls-key") {
+      if (!argv[i + 1] || argv[i + 1].startsWith("--")) {
+        console.error("[forwarder] Missing value for --tls-key");
+        process.exit(1);
+      }
+      tlsKey = argv[++i];
     } else if (arg === "--pid-file" && argv[i + 1]) {
       pidFile = path.resolve(argv[++i]);
     }
@@ -641,12 +692,20 @@ Options:
     process.exit(1);
   }
 
-  const forwarder = createForwarderServer({
-    listenHost,
-    listenPort,
-    targetHost,
-    targetPort,
-  });
+  let forwarder;
+  try {
+    forwarder = createForwarderServer({
+      listenHost,
+      listenPort,
+      targetHost,
+      targetPort,
+      tlsCert,
+      tlsKey,
+    });
+  } catch (err) {
+    console.error(`[forwarder] ${err.message}`);
+    process.exit(1);
+  }
 
   const removeOwnPidFile = () => {
     if (!pidFile) return;

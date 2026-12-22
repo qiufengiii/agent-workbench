@@ -389,7 +389,16 @@ export function sanitizeRedirectNext(rawNext) {
 
 export function isPublicAuthPath(method, pathname) {
   const m = String(method || "GET").toUpperCase();
-  if ((m === "GET" || m === "HEAD") && (pathname === "/login" || pathname === "/manifest.json" || pathname === "/icon.svg")) {
+  if (
+    (m === "GET" || m === "HEAD") &&
+    (pathname === "/login" ||
+      pathname === "/manifest.json" ||
+      pathname === "/icon.svg" ||
+      pathname === "/apple-touch-icon.png" ||
+      pathname === "/icon-192.png" ||
+      pathname === "/icon-512.png" ||
+      pathname === "/sw.js")
+  ) {
     return true;
   }
   if (m === "GET" && (pathname === "/auth/status" || pathname === "/auth/pair")) {
