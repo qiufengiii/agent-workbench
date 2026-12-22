@@ -606,6 +606,43 @@ export class SseDeltaBus {
     return client.activeChatIds.has(chatId);
   }
 
+  isClientInterestedInChat(clientId, chatId) {
+    const id = String(clientId || "").trim();
+    const cleanChatId = String(chatId || "").trim();
+    if (!id || !cleanChatId) return false;
+    const client = this._clients.get(id);
+    if (!client) return false;
+    return this._isClientInterestedInChat(client, cleanChatId);
+  }
+
+  /**
+   * Send a single SSE event directly to a specific registered client using the
+   * shared write & backpressure pipeline without affecting other clients.
+   */
+  sendToClient(clientId, eventName, payload, { droppable = false } = {}) {
+    const id = String(clientId || "").trim();
+    const cleanEvent = String(eventName || "").trim();
+    if (!id || !cleanEvent) {
+      return { recipients: 0, bytesSent: 0, frameBytes: 0, dropped: 0 };
+    }
+    const client = this._clients.get(id);
+    if (!client) {
+      return { recipients: 0, bytesSent: 0, frameBytes: 0, dropped: 0 };
+    }
+    const frame = formatSseFrame(cleanEvent, payload);
+    const res = this._writeFrameToTargets([client], frame, {
+      droppable: Boolean(droppable),
+      isLegacy: false,
+    });
+    if (res.recipients > 0) {
+      this._stats.deltaEventsSent++;
+      if (cleanEvent === "turn_stream") {
+        this._stats.turnStreamFramesSent++;
+      }
+    }
+    return res;
+  }
+
   _resolveEquivalentFullBytes(chatId, explicitBytes) {
     const explicit = Number(explicitBytes);
     if (Number.isFinite(explicit) && explicit > 0) {
@@ -735,6 +772,7 @@ export class SseDeltaBus {
     textDelta = "",
     thinkingDelta = "",
     activity = "",
+    startedAt = 0,
     reset = false,
     turnId = "",
     equivalentFullChatBytes = 0,
@@ -748,6 +786,7 @@ export class SseDeltaBus {
     const text = typeof textDelta === "string" ? textDelta : String(textDelta ?? "");
     const thinking = typeof thinkingDelta === "string" ? thinkingDelta : String(thinkingDelta ?? "");
     const act = typeof activity === "string" ? activity : String(activity ?? "");
+    const resolvedStartedAt = Number.isFinite(Number(startedAt)) && Number(startedAt) > 0 ? Number(startedAt) : 0;
     const isReset = Boolean(reset);
 
     if (!text && !thinking && !act && !isReset) {
@@ -777,6 +816,7 @@ export class SseDeltaBus {
         textDelta: text,
         thinkingDelta: thinking,
         activity: act,
+        startedAt: resolvedStartedAt,
         reset: isReset,
         turnId: String(turnId || "").trim(),
         chunks: 1,
@@ -797,6 +837,7 @@ export class SseDeltaBus {
         buf.bufferedBytes += Buffer.byteLength(thinking, "utf8");
       }
       if (act) buf.activity = act;
+      if (resolvedStartedAt > 0) buf.startedAt = resolvedStartedAt;
       if (turnId) buf.turnId = String(turnId).trim();
       if (Number(equivalentFullChatBytes) > buf.equivalentFullChatBytes) {
         buf.equivalentFullChatBytes = Number(equivalentFullChatBytes);
@@ -854,9 +895,11 @@ export class SseDeltaBus {
     const payload = {
       chatId: buf.chatId,
       memberId: buf.memberId,
+      firstSeq: buf.firstSeq,
       seq: buf.seq,
       textDelta: buf.textDelta,
       thinkingDelta: buf.thinkingDelta,
+      ...(buf.startedAt > 0 ? { startedAt: buf.startedAt } : {}),
       ...(buf.activity ? { activity: buf.activity } : {}),
       ...(buf.reset ? { reset: true } : {}),
       ...(buf.turnId ? { turnId: buf.turnId } : {}),

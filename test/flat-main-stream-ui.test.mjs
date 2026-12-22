@@ -4,6 +4,8 @@ import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
 
+import { applyMemberProgress } from "../src/ui/modules/sse-delta-client.js";
+
 const ROOT = path.resolve(import.meta.dirname, "..");
 const appSrc = fs.readFileSync(path.join(ROOT, "src/ui/app.js"), "utf8");
 const stylesCss = fs.readFileSync(path.join(ROOT, "src/ui/styles.css"), "utf8");
@@ -1131,4 +1133,389 @@ test("manual expand state on unified worklog-group survives busy:false before me
   } finally {
     sb.Date.now = realNow;
   }
+});
+
+test("handleSseTurnStreamEvent blocks cold-start and mid-stream seq gaps to prevent group-actions tail leakage, then recovers on snapshot", () => {
+  const { sb, dom } = createLivePatchSandbox();
+  const hydrateCalls = [];
+  sb.ensureChatHydrated = (cid, opts) => {
+    hydrateCalls.push({ cid, opts });
+    return Promise.resolve(null);
+  };
+
+  const mod = {
+    id: "m_mod",
+    role: "moderator",
+    label: "主管理",
+    roleTag: "主管理",
+    runtime: {
+      busy: true,
+      inTurn: true,
+      startedAt: Date.now() - 5000,
+      pendingCount: 0,
+      lastActivity: "正在输出",
+      liveWorkLog: [],
+      liveThinkingText: "",
+      liveStreamingText: "",
+      liveStreamSeq: 0,
+    },
+  };
+  const chat = { id: "c1", members: [mod], timeline: [] };
+  sb.state.chats = [chat];
+
+  const root = dom.document.createElement("div");
+  const pane = dom.document.createElement("div");
+  pane.className = "gc-pane";
+  pane.setAttribute("data-chat-pane-id", "c1");
+  root.appendChild(pane);
+  const slotEl = dom.document.createElement("div");
+  slotEl.setAttribute("data-live-member-slot", "m_mod");
+  pane.appendChild(slotEl);
+  const liveStream = dom.document.createElement("div");
+  liveStream.setAttribute("data-live-stream", "");
+  pane.appendChild(liveStream);
+  sb._visiblePanes = { c1: [{ slotName: "primary", container: root }] };
+  sb.updateLiveAreaForSlot("primary", root, { kind: "chat", id: "c1" });
+
+  // 1. Exact screenshot regression: cold start (liveStreamSeq=0) receives mid-stream tail whose ```group-actions fence was dropped
+  const tailFragment = '/src/models/index.js。\n\n【目标】完成渲染修复"}]}\n```';
+  assert.equal(
+    sb.handleSseTurnStreamEvent({
+      chatId: "c1",
+      memberId: "m_mod",
+      firstSeq: 15,
+      seq: 15,
+      reset: false,
+      textDelta: tailFragment,
+    }),
+    false,
+  );
+  sb.cancelFlatStreamFlush("c1", "m_mod");
+  sb.flushFlatMainStreamForChat("c1", "m_mod");
+
+  assert.equal(mod.runtime._streamGapped, true);
+  assert.equal(mod.runtime.liveStreamSeq, 0, "must not advance liveStreamSeq past missing prefix");
+  assert.equal(mod.runtime.liveStreamingText, "", "must not concatenate orphan tail fragment");
+  assert.equal(hydrateCalls.length, 1);
+  assert.equal(hydrateCalls[0].cid, "c1");
+  assert.equal(hydrateCalls[0].opts?.force, true);
+  const proseBeforeSnap = slotEl.querySelector("[data-live-prose-slot]")?.innerHTML || "";
+  assert.ok(!proseBeforeSnap.includes("/src/models/index.js"), "tail fragment must not leak into DOM prose");
+  assert.ok(!proseBeforeSnap.includes("actions"), "JSON fragment must not leak into DOM prose");
+
+  // Subsequent frame while still gapped stays blocked and never pollutes prose
+  assert.equal(
+    sb.handleSseTurnStreamEvent({
+      chatId: "c1",
+      memberId: "m_mod",
+      firstSeq: 16,
+      seq: 16,
+      reset: false,
+      textDelta: "更多尾块",
+    }),
+    false,
+  );
+  assert.equal(mod.runtime.liveStreamingText, "");
+  assert.equal(mod.runtime.liveStreamSeq, 0);
+  assert.equal(hydrateCalls.length, 2);
+
+  // Authoritative snapshot arrives -> clears gap, renders ONLY normal prose, hides ```group-actions completely
+  const fullPrefix =
+    '已分派修复任务。\n\n```group-actions\n{"actions":[{"type":"handoff","target":"前端","path":"mbti-server';
+  assert.equal(
+    sb.handleSseTurnStreamEvent({
+      chatId: "c1",
+      memberId: "m_mod",
+      firstSeq: 1,
+      seq: 15,
+      textDelta: "",
+      thinkingDelta: "",
+      accumulatedText: fullPrefix + '/src/models/index.js。\n\n【目标】',
+      accumulatedThinking: "完整思考快照",
+      activity: "输出中",
+      reset: true,
+      snapshot: true,
+    }),
+    true,
+  );
+  sb.cancelFlatStreamFlush("c1", "m_mod");
+  sb.flushFlatMainStreamForChat("c1", "m_mod");
+
+  assert.equal(mod.runtime._streamGapped, false);
+  assert.equal(mod.runtime.liveStreamSeq, 15);
+  assert.equal(mod.runtime.liveThinkingText, "完整思考快照");
+  const proseAfterSnap = slotEl.querySelector("[data-live-prose-slot]")?.innerHTML || "";
+  assert.match(proseAfterSnap, /已分派修复任务。/);
+  assert.ok(!proseAfterSnap.includes("group-actions"), "group-actions block must stay hidden");
+  assert.ok(!proseAfterSnap.includes("/src/models/index.js"), "protocol JSON path must stay hidden");
+
+  // Stale snapshot while NOT gapped (seq <= prevSeq) must be ignored without rolling back
+  assert.equal(
+    sb.handleSseTurnStreamEvent({
+      chatId: "c1",
+      memberId: "m_mod",
+      firstSeq: 1,
+      seq: 15,
+      textDelta: "",
+      thinkingDelta: "",
+      accumulatedText: "过期旧快照",
+      accumulatedThinking: "过期思考",
+      reset: true,
+      snapshot: true,
+    }),
+    false,
+  );
+  assert.equal(mod.runtime.liveThinkingText, "完整思考快照");
+  assert.ok(mod.runtime.liveStreamingText.startsWith("已分派修复任务。"));
+
+  // Next contiguous seq=16 delta continues cleanly with protocol block still hidden
+  assert.equal(
+    sb.handleSseTurnStreamEvent({
+      chatId: "c1",
+      memberId: "m_mod",
+      firstSeq: 16,
+      seq: 16,
+      reset: false,
+      textDelta: '完成渲染修复"}]}\n```',
+    }),
+    true,
+  );
+  sb.cancelFlatStreamFlush("c1", "m_mod");
+  sb.flushFlatMainStreamForChat("c1", "m_mod");
+  assert.equal(mod.runtime.liveStreamSeq, 16);
+  const proseAfter16 = slotEl.querySelector("[data-live-prose-slot]")?.innerHTML || "";
+  assert.match(proseAfter16, /已分派修复任务。/);
+  assert.ok(!proseAfter16.includes("/src/models/index.js"));
+  assert.ok(!proseAfter16.includes("完成渲染修复"));
+
+  // 2. Mid-stream backpressure drop scenario: seq=1 ok, then seq=3 (firstSeq=3) skips seq=2
+  sb.clearFlatStreamBuffer(chat, "m_mod");
+  assert.equal(mod.runtime._streamGapped, false);
+  assert.equal(
+    sb.handleSseTurnStreamEvent({
+      chatId: "c1",
+      memberId: "m_mod",
+      firstSeq: 1,
+      seq: 1,
+      reset: true,
+      textDelta: "前半段正常输出。",
+    }),
+    true,
+  );
+  sb.cancelFlatStreamFlush("c1", "m_mod");
+  sb.flushFlatMainStreamForChat("c1", "m_mod");
+
+  const hydratesBeforeDrop = hydrateCalls.length;
+  assert.equal(
+    sb.handleSseTurnStreamEvent({
+      chatId: "c1",
+      memberId: "m_mod",
+      firstSeq: 3,
+      seq: 3,
+      reset: false,
+      textDelta: '/src/models/index.js"}]}\n```',
+    }),
+    false,
+  );
+  sb.cancelFlatStreamFlush("c1", "m_mod");
+  sb.flushFlatMainStreamForChat("c1", "m_mod");
+
+  assert.equal(mod.runtime._streamGapped, true);
+  assert.equal(mod.runtime.liveStreamSeq, 1, "must stay pinned at seq=1 on gap");
+  assert.equal(mod.runtime.liveStreamingText, "前半段正常输出。", "must not append dropped-frame tail");
+  assert.equal(hydrateCalls.length, hydratesBeforeDrop + 1);
+  const proseAfterDrop = slotEl.querySelector("[data-live-prose-slot]")?.innerHTML || "";
+  assert.match(proseAfterDrop, /前半段正常输出。/);
+  assert.ok(!proseAfterDrop.includes("/src/models/index.js"));
+
+  // clearFlatStreamBuffer clears _streamGapped
+  sb.clearFlatStreamBuffer(chat, "m_mod");
+  assert.equal(mod.runtime._streamGapped, false);
+  assert.equal(mod.runtime.liveStreamSeq, 0);
+  assert.equal(mod.runtime.liveStreamingText, "");
+});
+
+test("QA P1 #1: cross-turn startedAt advance resets Turn 1 stale buffers via member_progress or direct turn_stream snapshot", () => {
+  const { sb, dom } = createLivePatchSandbox();
+  const progressChunk = sliceBetween(
+    appSrc,
+    "function handleSseMemberProgressEvent(",
+    "function handleSseMessageAppendedEvent(",
+  );
+  sb.getWorkbenchModules = () => ({ applyMemberProgress });
+  sb.patchSingleCollabSidebarRow = () => true;
+  sb.syncTopbarMembersPill = () => {};
+  sb.syncFailedMessageRetryButtons = () => {};
+  vm.runInContext(progressChunk, sb, { filename: "member-progress.vm.js" });
+
+  const mod = {
+    id: "m_mod",
+    role: "moderator",
+    label: "主管理",
+    roleTag: "主管理",
+    runtime: {
+      busy: true,
+      inTurn: true,
+      startedAt: 1000,
+      pendingCount: 0,
+      lastActivity: "第一轮输出中",
+      liveWorkLog: [],
+      liveThinkingText: "TURN1_THINK",
+      liveStreamingText: "TURN1_STALE",
+      liveStreamSeq: 10,
+      _streamGapped: true,
+    },
+  };
+  const chat = { id: "c1", busy: true, busyCount: 1, members: [mod], timeline: [] };
+  sb.state.chats = [chat];
+
+  const root = dom.document.createElement("div");
+  const pane = dom.document.createElement("div");
+  pane.className = "gc-pane";
+  pane.setAttribute("data-chat-pane-id", "c1");
+  root.appendChild(pane);
+  const slotEl = dom.document.createElement("div");
+  slotEl.setAttribute("data-live-member-slot", "m_mod");
+  pane.appendChild(slotEl);
+  const liveStream = dom.document.createElement("div");
+  liveStream.setAttribute("data-live-stream", "");
+  pane.appendChild(liveStream);
+  sb._visiblePanes = { c1: [{ slotName: "primary", container: root }] };
+  sb.updateLiveAreaForSlot("primary", root, { kind: "chat", id: "c1" });
+
+  // Path A: member_progress(startedAt: 2000) arrives first (missed idle), then Turn 2 snapshot(seq=3) + seq=4
+  assert.equal(
+    sb.handleSseMemberProgressEvent({
+      chatId: "c1",
+      memberId: "m_mod",
+      busy: true,
+      inTurn: true,
+      startedAt: 2000,
+      activity: "第二轮开始",
+    }),
+    true,
+  );
+  assert.equal(mod.runtime.startedAt, 2000);
+  assert.equal(mod.runtime.liveStreamingText, "");
+  assert.equal(mod.runtime.liveThinkingText, "");
+  assert.equal(mod.runtime.liveStreamSeq, 0);
+  assert.equal(mod.runtime._streamGapped, false);
+
+  assert.equal(
+    sb.handleSseTurnStreamEvent({
+      chatId: "c1",
+      memberId: "m_mod",
+      startedAt: 2000,
+      firstSeq: 1,
+      seq: 3,
+      textDelta: "",
+      thinkingDelta: "",
+      accumulatedText: "Turn 2 正文\n\n```group-actions\n{",
+      accumulatedThinking: "Turn 2 思考",
+      reset: true,
+      snapshot: true,
+    }),
+    true,
+  );
+  assert.equal(
+    sb.handleSseTurnStreamEvent({
+      chatId: "c1",
+      memberId: "m_mod",
+      startedAt: 2000,
+      firstSeq: 4,
+      seq: 4,
+      reset: false,
+      textDelta: '"actions":[{"type":"handoff"}]}\n```',
+    }),
+    true,
+  );
+  sb.cancelFlatStreamFlush("c1", "m_mod");
+  sb.flushFlatMainStreamForChat("c1", "m_mod");
+  const proseA = slotEl.querySelector("[data-live-prose-slot]")?.innerHTML || "";
+  assert.match(proseA, /Turn 2 正文/);
+  assert.ok(!proseA.includes("TURN1_STALE"), "Turn 1 stale text must be cleared");
+  assert.ok(!proseA.includes("group-actions") && !proseA.includes("handoff"), "protocol JSON must not leak");
+
+  // Stale Turn 1 delta arriving after Turn 2 started must be ignored
+  assert.equal(
+    sb.handleSseTurnStreamEvent({
+      chatId: "c1",
+      memberId: "m_mod",
+      startedAt: 1000,
+      firstSeq: 11,
+      seq: 11,
+      reset: false,
+      textDelta: "LATE_TURN1",
+    }),
+    false,
+  );
+  assert.ok(!mod.runtime.liveStreamingText.includes("LATE_TURN1"));
+
+  // Path B: NO member_progress before Turn 2 — Turn 1(startedAt:1000, seq:10) receives Turn 2 snapshot(startedAt:2000, seq:3) directly
+  mod.runtime.startedAt = 1000;
+  mod.runtime.liveStreamSeq = 10;
+  mod.runtime.liveStreamingText = "TURN1_STALE";
+  mod.runtime.liveThinkingText = "TURN1_THINK";
+  mod.runtime._streamGapped = false;
+
+  assert.equal(
+    sb.handleSseTurnStreamEvent({
+      chatId: "c1",
+      memberId: "m_mod",
+      startedAt: 2000,
+      firstSeq: 1,
+      seq: 3,
+      textDelta: "",
+      thinkingDelta: "",
+      accumulatedText: "Turn 2 直达正文\n\n```group-actions\n{",
+      accumulatedThinking: "Turn 2 直达思考",
+      reset: true,
+      snapshot: true,
+    }),
+    true,
+  );
+  assert.equal(
+    sb.handleSseTurnStreamEvent({
+      chatId: "c1",
+      memberId: "m_mod",
+      startedAt: 2000,
+      firstSeq: 4,
+      seq: 4,
+      reset: false,
+      textDelta: '"actions":[{"type":"invite_role"}]}\n```',
+    }),
+    true,
+  );
+  sb.cancelFlatStreamFlush("c1", "m_mod");
+  sb.flushFlatMainStreamForChat("c1", "m_mod");
+  assert.equal(mod.runtime.startedAt, 2000);
+  assert.equal(mod.runtime.liveStreamSeq, 4);
+  assert.equal(mod.runtime.liveThinkingText, "Turn 2 直达思考");
+  assert.equal(mod.runtime._streamGapped, false);
+  const proseB = slotEl.querySelector("[data-live-prose-slot]")?.innerHTML || "";
+  assert.match(proseB, /Turn 2 直达正文/);
+  assert.ok(!proseB.includes("TURN1_STALE"));
+  assert.ok(!proseB.includes("group-actions") && !proseB.includes("invite_role"));
+
+  // Path C: handleSseMemberProgressEvent fallback (without WorkbenchModules) also clears Turn 1 buffers on startedAt advance
+  sb.getWorkbenchModules = () => null;
+  mod.runtime.startedAt = 2000;
+  mod.runtime.liveStreamSeq = 12;
+  mod.runtime.liveStreamingText = "TURN2_STALE";
+  mod.runtime.liveThinkingText = "TURN2_THINK";
+  mod.runtime._streamGapped = true;
+  assert.equal(
+    sb.handleSseMemberProgressEvent({
+      chatId: "c1",
+      memberId: "m_mod",
+      busy: true,
+      startedAt: 3000,
+    }),
+    true,
+  );
+  assert.equal(mod.runtime.startedAt, 3000);
+  assert.equal(mod.runtime.liveStreamingText, "");
+  assert.equal(mod.runtime.liveThinkingText, "");
+  assert.equal(mod.runtime.liveStreamSeq, 0);
+  assert.equal(mod.runtime._streamGapped, false);
 });

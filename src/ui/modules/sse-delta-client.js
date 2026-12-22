@@ -112,6 +112,36 @@ export function mergeMemberStreamingRuntime(prevMember, nextMember) {
     : true;
   if (!nextActive) return nextMember;
 
+  const prevStartedAt = Number(prevRt.startedAt || 0);
+  const nextStartedAt = Number(nextRt?.startedAt || 0);
+  if (
+    nextRt &&
+    Number.isFinite(prevStartedAt) &&
+    prevStartedAt > 0 &&
+    Number.isFinite(nextStartedAt) &&
+    nextStartedAt > prevStartedAt
+  ) {
+    return { ...nextMember, runtime: { ...nextRt, _streamGapped: false } };
+  }
+
+  if (prevRt._streamGapped) {
+    if (!nextRt) {
+      const cleaned = { ...prevRt, _streamGapped: true };
+      delete cleaned.liveStreamingText;
+      delete cleaned.liveThinkingText;
+      delete cleaned.liveStreamSeq;
+      delete cleaned.liveWorkLog;
+      return { ...nextMember, runtime: cleaned };
+    }
+    const hasAuthoritativeStreamFields =
+      typeof nextRt.liveStreamingText === "string" &&
+      nextRt.liveStreamSeq !== undefined &&
+      nextRt.liveStreamSeq !== null &&
+      nextRt.liveStreamSeq !== "" &&
+      Number.isFinite(Number(nextRt.liveStreamSeq));
+    return { ...nextMember, runtime: { ...nextRt, _streamGapped: !hasAuthoritativeStreamFields } };
+  }
+
   const prevSeq = Number(prevRt.liveStreamSeq || 0);
   const nextSeq = Number(nextRt?.liveStreamSeq || 0);
   const incomingSeqOlder = prevSeq > 0 && nextSeq < prevSeq;
@@ -129,23 +159,35 @@ export function mergeMemberStreamingRuntime(prevMember, nextMember) {
 
   const prevText = typeof prevRt.liveStreamingText === "string" ? prevRt.liveStreamingText : "";
   const nextText = typeof nextRt?.liveStreamingText === "string" ? nextRt.liveStreamingText : "";
-  if (prevText.length > 0 && (incomingSeqOlder || (!incomingNewerSeq && nextText.length < prevText.length))) {
+  const nextCompletesPrevText =
+    prevText.length > 0 && nextText.length > prevText.length && nextText.endsWith(prevText);
+  if (
+    prevText.length > 0 &&
+    !nextCompletesPrevText &&
+    (incomingSeqOlder || (!incomingNewerSeq && nextText.length < prevText.length))
+  ) {
     ensureMerged().liveStreamingText = prevText;
   }
 
   const prevThink = typeof prevRt.liveThinkingText === "string" ? prevRt.liveThinkingText : "";
   const nextThink = typeof nextRt?.liveThinkingText === "string" ? nextRt.liveThinkingText : "";
-  if (prevThink.length > 0 && (incomingSeqOlder || (!incomingNewerSeq && nextThink.length < prevThink.length))) {
+  const nextCompletesPrevThink =
+    prevThink.length > 0 && nextThink.length > prevThink.length && nextThink.endsWith(prevThink);
+  if (
+    prevThink.length > 0 &&
+    !nextCompletesPrevThink &&
+    (incomingSeqOlder || (!incomingNewerSeq && nextThink.length < prevThink.length))
+  ) {
     ensureMerged().liveThinkingText = prevThink;
   }
 
+  const prevWorkLogLen = Array.isArray(prevRt.liveWorkLog) ? prevRt.liveWorkLog.length : 0;
+  const nextWorkLogLen = Array.isArray(nextRt?.liveWorkLog) ? nextRt.liveWorkLog.length : 0;
+  const nextWorkLogFuller = nextWorkLogLen > prevWorkLogLen;
   if (
-    Array.isArray(prevRt.liveWorkLog) &&
-    prevRt.liveWorkLog.length > 0 &&
-    (!Array.isArray(nextRt?.liveWorkLog) ||
-      nextRt.liveWorkLog.length === 0 ||
-      incomingSeqOlder ||
-      (!incomingNewerSeq && nextRt.liveWorkLog.length < prevRt.liveWorkLog.length))
+    prevWorkLogLen > 0 &&
+    !nextWorkLogFuller &&
+    (nextWorkLogLen === 0 || incomingSeqOlder || (!incomingNewerSeq && nextWorkLogLen < prevWorkLogLen))
   ) {
     ensureMerged().liveWorkLog = prevRt.liveWorkLog;
   }
@@ -591,6 +633,23 @@ export function applyMemberProgress(chat, payload) {
 
   const runtimeSource = isPlainObject(payload.runtime) ? payload.runtime : null;
 
+  const prevStartedAt = Number(rt.startedAt || 0);
+  const rawIncomingStartedAt =
+    runtimeSource && runtimeSource.startedAt !== undefined ? runtimeSource.startedAt : payload.startedAt;
+  const incomingStartedAt = Number(rawIncomingStartedAt || 0);
+  if (
+    Number.isFinite(prevStartedAt) &&
+    prevStartedAt > 0 &&
+    Number.isFinite(incomingStartedAt) &&
+    incomingStartedAt > prevStartedAt
+  ) {
+    rt.liveStreamingText = "";
+    rt.liveThinkingText = "";
+    rt.liveStreamSeq = 0;
+    rt._streamGapped = false;
+    changed = true;
+  }
+
   for (let i = 0; i < RUNTIME_DIRECT_FIELDS.length; i++) {
     const field = RUNTIME_DIRECT_FIELDS[i];
     const nextVal =
@@ -778,6 +837,32 @@ export class StreamStateStore {
       }
     }
 
+    const hasIncomingFirstSeq =
+      payload.firstSeq !== undefined && payload.firstSeq !== null && Number.isFinite(Number(payload.firstSeq));
+    const incomingFirstSeq = hasIncomingFirstSeq ? Number(payload.firstSeq) : 0;
+    const isSnapshot = payload.snapshot === true;
+    const hasAccumText = typeof payload.accumulatedText === "string";
+    const hasAccumThinking = typeof payload.accumulatedThinking === "string";
+    const fullText = hasAccumText ? payload.accumulatedText : typeof payload.text === "string" ? payload.text : null;
+    const fullThinking = hasAccumThinking
+      ? payload.accumulatedThinking
+      : typeof payload.thinking === "string"
+        ? payload.thinking
+        : null;
+    const isFullSnapshot = isSnapshot || fullText !== null;
+
+    const hasFirstSeqGap =
+      hasIncomingFirstSeq &&
+      incomingFirstSeq > 0 &&
+      !isNewTurnRestart &&
+      !isFullSnapshot &&
+      (!existing || !existing._hasSeq || existing.seq === 0
+        ? incomingFirstSeq > 1
+        : incomingFirstSeq > existing.seq + 1);
+    if (hasFirstSeqGap) {
+      return { applied: false, reason: "seq_gap", state: existing ? toPublicStreamRecord(existing) : null };
+    }
+
     const entry = this._getOrCreate(cid, mid, incomingStartedAt || nowTs);
     if (isNewTurnRestart) {
       entry.seq = 0;
@@ -814,22 +899,22 @@ export class StreamStateStore {
           ? payload.delta
           : null;
 
-    if (textDelta !== null) {
+    if (fullText !== null) {
+      entry.text = fullText;
+      if (fullText.length > 0 && !entry.firstTokenAt) {
+        entry.firstTokenAt = nowTs;
+      }
+    } else if (textDelta !== null) {
       entry.text += textDelta;
       if (textDelta.length > 0 && !entry.firstTokenAt) {
         entry.firstTokenAt = nowTs;
       }
-    } else if (typeof payload.text === "string") {
-      entry.text = payload.text;
-      if (payload.text.length > 0 && !entry.firstTokenAt) {
-        entry.firstTokenAt = nowTs;
-      }
     }
 
-    if (thinkingDelta !== null) {
+    if (fullThinking !== null) {
+      entry.thinking = fullThinking;
+    } else if (thinkingDelta !== null) {
       entry.thinking += thinkingDelta;
-    } else if (typeof payload.thinking === "string") {
-      entry.thinking = payload.thinking;
     }
 
     if (typeof payload.activity === "string") {
@@ -843,8 +928,8 @@ export class StreamStateStore {
       payload.active === true ||
       textDelta !== null ||
       thinkingDelta !== null ||
-      typeof payload.text === "string" ||
-      typeof payload.thinking === "string" ||
+      fullText !== null ||
+      fullThinking !== null ||
       typeof payload.activity === "string" ||
       isNewTurnRestart
     ) {

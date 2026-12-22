@@ -8,6 +8,7 @@ import {
   AgySessionPool,
   AgyStreamSession,
   extractAgyResultMeta,
+  readConversationTranscriptWorkLog,
   readTranscriptFinalResponse,
   readTranscriptThinkingByStep,
 } from "../src/agy-pool.mjs";
@@ -762,6 +763,242 @@ test("readTranscriptThinkingByStep incremental readerState and readTranscriptFin
     fs.utimesSync(filePath, bumpedTime, bumpedTime);
     const map3 = readTranscriptThinkingByStep(cid, { brainDirs: [dir], readerState });
     assert.equal(map3.get(22)?.thinking, "第三阶段覆写推理");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("truncated transcript.jsonl never leaks partial content and falls back to transcript_full.jsonl", () => {
+  const dir = makeTempDir("workbench-transcript-truncated-");
+  try {
+    const cid = "conv-trunc-1";
+    const logDir = path.join(dir, cid, ".system_generated", "logs");
+    fs.mkdirSync(logDir, { recursive: true });
+    const compactPath = path.join(logDir, "transcript.jsonl");
+    const fullPath = path.join(logDir, "transcript_full.jsonl");
+
+    const fullBlock = `已完成全部修复。\n${"详情段落。".repeat(8000)}\n\`\`\`group-actions\n[{"type":"handoff","target":"研发"}]\n\`\`\``;
+    const truncatedByField = `已完成全部修复。\n${"截断前".repeat(100)}\n<truncated 24576 bytes>\n[{"type":"handoff","target":"研发"}]\n\`\`\``;
+    const truncatedByMarkerOnly = `正文前半\n<truncated 4096 bytes>\n结尾JSON`;
+
+    fs.writeFileSync(
+      compactPath,
+      [
+        JSON.stringify({
+          step_index: 5,
+          type: "PLANNER_RESPONSE",
+          thinking: "步骤5完整思考",
+          content: truncatedByField,
+          truncated_fields: ["content"],
+        }),
+        JSON.stringify({
+          step_index: 6,
+          type: "PLANNER_RESPONSE",
+          thinking: "步骤6完整思考",
+          content: truncatedByMarkerOnly,
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const readerState = {
+      conversationId: "",
+      filePath: "",
+      ino: 0,
+      mtimeMs: 0,
+      byteOffset: 0,
+      remainder: "",
+      decoder: null,
+      entries: new Map(),
+      responseEntries: new Map(),
+    };
+
+    // 1) Without transcript_full.jsonl: thinking is preserved, truncated content is NEVER stored or returned
+    const thinkMap = readTranscriptThinkingByStep(cid, { brainDirs: [dir], readerState });
+    assert.equal(thinkMap.get(5)?.thinking, "步骤5完整思考");
+    assert.equal(thinkMap.get(6)?.thinking, "步骤6完整思考");
+    assert.equal(readerState.responseEntries.get(5)?.truncated, true);
+    assert.equal(readerState.responseEntries.get(5)?.content, "");
+    assert.equal(readerState.responseEntries.get(6)?.truncated, true);
+    assert.equal(readerState.responseEntries.get(6)?.content, "");
+    assert.equal(readTranscriptFinalResponse(cid, { minStepIndex: 0, brainDirs: [dir] }), "");
+
+    // Verify _mergeTranscriptResponse does NOT push truncated text into deltaAcc when full transcript is absent
+    const fakeAccMissing = {
+      calls: [],
+      markBlockBoundary() {},
+      setSnapshotText(text, opts) {
+        this.calls.push({ text, opts });
+      },
+    };
+    const fakeSession = Object.create(AgyStreamSession.prototype);
+    fakeSession.conversationId = cid;
+    fakeSession.brainDirs = [dir];
+    fakeSession._transcriptReader = readerState;
+
+    fakeSession._mergeTranscriptResponse({ minStepIndex: 0, preTurnMaxStepIndex: -1, deltaAcc: fakeAccMissing }, 5);
+    assert.equal(fakeAccMissing.calls.length, 0);
+
+    // 2) Add transcript_full.jsonl (with >64KB step 5 and complete step 6): both merge & final response recover cleanly
+    const fullStep6 = "完整步骤6内容\n```group-actions\n[{\"type\":\"register_resource\",\"title\":\"ok\"}]\n```";
+    fs.writeFileSync(
+      fullPath,
+      [
+        JSON.stringify({ step_index: 5, type: "PLANNER_RESPONSE", thinking: "步骤5完整思考", content: fullBlock }),
+        JSON.stringify({ step_index: 6, type: "PLANNER_RESPONSE", thinking: "步骤6完整思考", content: fullStep6 }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const fakeAccRecovered = {
+      calls: [],
+      markBlockBoundary() {},
+      setSnapshotText(text, opts) {
+        this.calls.push({ text, opts });
+      },
+    };
+    fakeSession._mergeTranscriptResponse({ minStepIndex: 0, preTurnMaxStepIndex: -1, deltaAcc: fakeAccRecovered }, 5);
+    assert.equal(fakeAccRecovered.calls.length, 1);
+    assert.equal(fakeAccRecovered.calls[0].text, fullBlock);
+    assert.equal(fakeAccRecovered.calls[0].opts.blockId, "step_5");
+
+    // Missing step in compact transcript (step 7 exists only in transcript_full.jsonl) recovers too
+    const fullStep7 = "仅在full中的步骤7完整内容";
+    fs.appendFileSync(
+      fullPath,
+      JSON.stringify({ step_index: 7, type: "PLANNER_RESPONSE", content: fullStep7 }) + "\n",
+      "utf8",
+    );
+    const fakeAccMissingCompact = {
+      calls: [],
+      markBlockBoundary() {},
+      setSnapshotText(text, opts) {
+        this.calls.push({ text, opts });
+      },
+    };
+    fakeSession._mergeTranscriptResponse({ minStepIndex: 0, preTurnMaxStepIndex: -1, deltaAcc: fakeAccMissingCompact }, 7);
+    assert.equal(fakeAccMissingCompact.calls.length, 1);
+    assert.equal(fakeAccMissingCompact.calls[0].text, fullStep7);
+    assert.equal(fakeAccMissingCompact.calls[0].opts.blockId, "step_7");
+
+    // readTranscriptFinalResponse recovers step 6 even when full transcript last row is step 7 (step-index match fallback)
+    assert.equal(readTranscriptFinalResponse(cid, { minStepIndex: 0, brainDirs: [dir] }), fullStep6);
+
+    // When compact transcript's last row is >64KB step 5 (truncated), full transcript last row (step 5) recovers cleanly
+    const cid2 = "conv-trunc-2";
+    const logDir2 = path.join(dir, cid2, ".system_generated", "logs");
+    fs.mkdirSync(logDir2, { recursive: true });
+    fs.writeFileSync(
+      path.join(logDir2, "transcript.jsonl"),
+      JSON.stringify({
+        step_index: 5,
+        type: "PLANNER_RESPONSE",
+        content: truncatedByField,
+        truncated_fields: ["content"],
+      }) + "\n",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(logDir2, "transcript_full.jsonl"),
+      JSON.stringify({
+        step_index: 5,
+        type: "PLANNER_RESPONSE",
+        content: fullBlock,
+      }) + "\n",
+      "utf8",
+    );
+    assert.equal(readTranscriptFinalResponse(cid2, { minStepIndex: 0, brainDirs: [dir] }), fullBlock);
+
+    // When full transcript ALSO marks the step truncated, refuse to leak it
+    const cid3 = "conv-trunc-3";
+    const logDir3 = path.join(dir, cid3, ".system_generated", "logs");
+    fs.mkdirSync(logDir3, { recursive: true });
+    const badRow = JSON.stringify({
+      step_index: 8,
+      type: "PLANNER_RESPONSE",
+      content: truncatedByField,
+      truncated_fields: ["content"],
+    }) + "\n";
+    fs.writeFileSync(path.join(logDir3, "transcript.jsonl"), badRow, "utf8");
+    fs.writeFileSync(path.join(logDir3, "transcript_full.jsonl"), badRow, "utf8");
+    assert.equal(readTranscriptFinalResponse(cid3, { minStepIndex: 0, brainDirs: [dir] }), "");
+
+    // Leading-line, trailing-line, and standalone <truncated N bytes> markers must be detected in all readers
+    const cid4 = "conv-trunc-edges";
+    const logDir4 = path.join(dir, cid4, ".system_generated", "logs");
+    fs.mkdirSync(logDir4, { recursive: true });
+    const leadingTrunc = "<truncated 128 bytes>\n尾部残段";
+    const trailingTrunc = "首部残段\n<truncated 256 bytes>";
+    const standaloneTrunc = "<truncated 64 bytes>";
+    fs.writeFileSync(
+      path.join(logDir4, "transcript.jsonl"),
+      [
+        JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", content: leadingTrunc }),
+        JSON.stringify({ step_index: 2, type: "PLANNER_RESPONSE", content: trailingTrunc }),
+        JSON.stringify({ step_index: 3, type: "PLANNER_RESPONSE", content: standaloneTrunc }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const edgeReader = {
+      conversationId: "",
+      filePath: "",
+      ino: 0,
+      mtimeMs: 0,
+      byteOffset: 0,
+      remainder: "",
+      decoder: null,
+      entries: new Map(),
+      responseEntries: new Map(),
+    };
+    readTranscriptThinkingByStep(cid4, { brainDirs: [dir], readerState: edgeReader });
+    assert.equal(edgeReader.responseEntries.get(1)?.truncated, true);
+    assert.equal(edgeReader.responseEntries.get(1)?.content, "");
+    assert.equal(edgeReader.responseEntries.get(2)?.truncated, true);
+    assert.equal(edgeReader.responseEntries.get(2)?.content, "");
+    assert.equal(edgeReader.responseEntries.get(3)?.truncated, true);
+    assert.equal(edgeReader.responseEntries.get(3)?.content, "");
+    assert.equal(readTranscriptFinalResponse(cid4, { minStepIndex: 0, brainDirs: [dir] }), "");
+    // Without transcript_full.jsonl, readConversationTranscriptWorkLog MUST NOT leak truncated responsePreview
+    const wlNoFull = readConversationTranscriptWorkLog(cid4, { brainDirs: [dir] });
+    assert.equal(wlNoFull.found, true);
+    assert.equal(wlNoFull.turns[0].responsePreview, "");
+
+    // With transcript_full.jsonl (and distinct cid to bypass mtime cache), responsePreview recovers complete text
+    const cid5 = "conv-trunc-worklog-full";
+    const logDir5 = path.join(dir, cid5, ".system_generated", "logs");
+    fs.mkdirSync(logDir5, { recursive: true });
+    const fullPreviewSource = `完整回复开头。${"细节内容".repeat(200)}完整回复结尾`;
+    fs.writeFileSync(
+      path.join(logDir5, "transcript.jsonl"),
+      JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", content: trailingTrunc }) + "\n",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(logDir5, "transcript_full.jsonl"),
+      JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", content: fullPreviewSource }) + "\n",
+      "utf8",
+    );
+    const wlWithFull = readConversationTranscriptWorkLog(cid5, { brainDirs: [dir] });
+    assert.equal(wlWithFull.found, true);
+    assert.equal(wlWithFull.turns[0].responsePreview, fullPreviewSource.slice(0, 600));
+    assert.equal(wlWithFull.turns[0].responsePreview.includes("<truncated"), false);
+
+    // Stripped content="" with truncated_fields:["content"] also recovers from transcript_full.jsonl
+    const cid6 = "conv-trunc-worklog-stripped";
+    const logDir6 = path.join(dir, cid6, ".system_generated", "logs");
+    fs.mkdirSync(logDir6, { recursive: true });
+    fs.writeFileSync(
+      path.join(logDir6, "transcript.jsonl"),
+      JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", content: "", truncated_fields: ["content"] }) + "\n",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(logDir6, "transcript_full.jsonl"),
+      JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", content: "完整恢复文本" }) + "\n",
+      "utf8",
+    );
+    const wlStripped = readConversationTranscriptWorkLog(cid6, { brainDirs: [dir] });
+    assert.equal(wlStripped.turns[0].responsePreview, "完整恢复文本");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -582,6 +582,69 @@ test("StreamStateStore enforces monotonic seq deduplication, out-of-order reject
   assert.equal(store.get("c9", "m9").text, "ok");
 });
 
+test("StreamStateStore supports accumulatedText/accumulatedThinking snapshots and rejects firstSeq gaps", () => {
+  let clock = 2000;
+  const store = new StreamStateStore({ now: () => clock });
+
+  // Cold-start mid-stream frame with firstSeq > 1 is rejected without creating dirty entry
+  const coldGap = store.applyDelta({
+    chatId: "cg",
+    memberId: "mg",
+    firstSeq: 15,
+    seq: 15,
+    textDelta: '/src/models/index.js"}]}\n```',
+  });
+  assert.equal(coldGap.applied, false);
+  assert.equal(coldGap.reason, "seq_gap");
+  assert.equal(coldGap.state, null);
+  assert.equal(store.size, 0);
+
+  // Valid snapshot with empty deltas + accumulatedText/accumulatedThinking overrides cleanly
+  const snap = store.applyDelta({
+    chatId: "cg",
+    memberId: "mg",
+    firstSeq: 1,
+    seq: 15,
+    textDelta: "",
+    thinkingDelta: "",
+    accumulatedText: "完整正文",
+    accumulatedThinking: "完整思考",
+    activity: "输出中",
+    reset: true,
+    snapshot: true,
+  });
+  assert.equal(snap.applied, true);
+  assert.equal(snap.state.seq, 15);
+  assert.equal(snap.state.text, "完整正文");
+  assert.equal(snap.state.thinking, "完整思考");
+  assert.equal(snap.state.firstTokenAt, 2000);
+
+  // Coalesced contiguous range (firstSeq = prevSeq + 1, seq = prevSeq + 2) applies cleanly
+  const coalesced = store.applyDelta({
+    chatId: "cg",
+    memberId: "mg",
+    firstSeq: 16,
+    seq: 17,
+    textDelta: "·追加",
+  });
+  assert.equal(coalesced.applied, true);
+  assert.equal(coalesced.state.seq, 17);
+  assert.equal(coalesced.state.text, "完整正文·追加");
+
+  // Mid-stream gap (firstSeq = 19 > 17 + 1) rejected without mutating text or seq
+  const midGap = store.applyDelta({
+    chatId: "cg",
+    memberId: "mg",
+    firstSeq: 19,
+    seq: 20,
+    textDelta: "丢帧尾块",
+  });
+  assert.equal(midGap.applied, false);
+  assert.equal(midGap.reason, "seq_gap");
+  assert.equal(midGap.state.seq, 17);
+  assert.equal(midGap.state.text, "完整正文·追加");
+});
+
 test("createFocusReporter debounces focus updates and sends zero requests when unchanged", async () => {
   const calls = [];
   const reporter = createFocusReporter({
