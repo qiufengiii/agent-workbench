@@ -6,6 +6,7 @@
  */
 
 const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const STRIPPED_META_KEYS = new Set(["timeline", "_summary", "timelineCount", "checkpointsCount", "needsResync"]);
 const RUNTIME_DIRECT_FIELDS = [
   "busy",
   "inTurn",
@@ -106,7 +107,7 @@ export function applyChatMetaDelta(chat, patch) {
   const keys = Object.keys(patch);
   for (let i = 0; i < keys.length; i++) {
     const key = keys[i];
-    if (key === "timeline" || UNSAFE_KEYS.has(key)) continue;
+    if (STRIPPED_META_KEYS.has(key) || UNSAFE_KEYS.has(key)) continue;
     const nextVal = patch[key];
     if (nextVal === undefined) continue;
     if (shallowEqualValue(chat[key], nextVal)) continue;

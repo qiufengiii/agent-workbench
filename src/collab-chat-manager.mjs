@@ -2601,7 +2601,9 @@ export class CollabChatManager {
     if (chatId) {
       const chat = this._getRawChat(chatId);
       if (chat && this._isChatLive(chat)) {
-        this._emitChatUpdated(chat, { persist: false });
+        const pendingApprovals = this.permissionGuard ? this.permissionGuard.listPending(chat.id) : [];
+        this._emitChatMetaDelta(chat, { pendingApprovals, pendingPermissions: pendingApprovals }, chat.updatedAt);
+        this._emitChatUpdated(chat, { persist: false, deltaCovered: true });
       }
     }
   }
@@ -2908,17 +2910,78 @@ export class CollabChatManager {
   _emitTerminalMemberProgress(chat, member, rt, progressOverride = null) {
     if (!this._isChatLive(chat) || !member) return;
     const progress = progressOverride || this._refreshMemberProgress(chat, member);
+    const key = this._runtimeKey(chat.id, member.id);
+    const pendingQueue = this._queues.get(key) || [];
     this._emit("member_progress", {
       chatId: chat.id,
       memberId: member.id,
       busy: false,
+      inTurn: false,
+      startedAt: 0,
       status: member.status || "idle",
+      currentTask: member.currentTask || "",
       lastActivity: String(rt?.lastActivity || ""),
+      depsWarming: Boolean(rt?.depsWarming),
+      verification: rt?.verification || null,
+      activeBatchId: rt?.activeBatchId || null,
+      pendingCount: pendingQueue.length,
+      pendingJobs: pendingQueue.slice(0, 12).map((j, index) => this._formatQueuedJobForApi(j, index)),
       progress,
       workLog: Array.isArray(rt?.liveWorkLog) ? rt.liveWorkLog : [],
       planSteps: Array.isArray(rt?.planSteps) ? rt.planSteps : [],
       usage: member.lastUsage || null,
+      terminal: true,
+      droppable: false,
       updatedAt: Date.now(),
+    });
+  }
+
+  _emitChatBusyMetaDelta(chat, extraPatch = {}) {
+    if (!this._isChatLive(chat)) return;
+    const meta = this._buildChatMetaPatch(chat);
+    if (!meta) return;
+    this._emitChatMetaDelta(
+      chat,
+      {
+        title: meta.title,
+        status: meta.status,
+        lastMessagePreview: meta.lastMessagePreview,
+        busy: meta.busy,
+        busyCount: meta.busyCount,
+        teamStats: meta.teamStats,
+        members: meta.members,
+        recovery: meta.recovery,
+        ...extraPatch,
+      },
+      chat.updatedAt,
+    );
+  }
+
+  _emitMemberProgressDelta(chat, member, overrides = {}) {
+    if (!this._isChatLive(chat) || !member) return;
+    const key = this._runtimeKey(chat.id, member.id);
+    const rt = this._getRuntime(chat.id, member.id);
+    const pendingQueue = this._queues.get(key) || [];
+    this._emit("member_progress", {
+      chatId: chat.id,
+      memberId: member.id,
+      busy: Boolean(rt.busy),
+      inTurn: Boolean(rt.inTurn),
+      startedAt: Number(rt.startedAt || 0),
+      status: member.status || "idle",
+      currentTask: member.currentTask || "",
+      lastActivity: String(rt.lastActivity || ""),
+      depsWarming: Boolean(rt.depsWarming),
+      verification: rt.verification || null,
+      activeBatchId: rt.activeBatchId || null,
+      pendingCount: pendingQueue.length,
+      pendingJobs: pendingQueue.slice(0, 12).map((j, index) => this._formatQueuedJobForApi(j, index)),
+      progress: rt.progress || null,
+      workLog: Array.isArray(rt.liveWorkLog) ? rt.liveWorkLog : [],
+      planSteps: Array.isArray(rt.planSteps) ? rt.planSteps : [],
+      usage: rt.liveUsage || member.lastUsage || null,
+      updatedAt: Date.now(),
+      ...overrides,
     });
   }
 
@@ -4921,17 +4984,56 @@ export class CollabChatManager {
     return bindings;
   }
 
-  _emitChatUpdated(chat, { persist = true, legacyOnly = false, deltaCovered = false } = {}) {
+  _buildChatMetaPatch(chat) {
+    if (!chat) return null;
+    const meta = this._formatChatForApi(chat, { includeTimeline: false });
+    if (!meta) return null;
+    delete meta.id;
+    delete meta._summary;
+    delete meta.timeline;
+    delete meta.timelineCount;
+    delete meta.checkpointsCount;
+    if (Array.isArray(chat.checkpoints)) meta.checkpoints = chat.checkpoints;
+    if (Array.isArray(chat.resources)) meta.resources = chat.resources;
+    if (Array.isArray(chat.questionHistory)) meta.questionHistory = chat.questionHistory;
+    return meta;
+  }
+
+  _emitChatMetaDelta(chat, patch, updatedAt = undefined) {
+    if (!this._isChatLive(chat) || !patch || typeof patch !== "object") return;
+    const keys = Object.keys(patch).filter((k) => k !== "timeline" && k !== "_summary" && k !== "timelineCount" && k !== "checkpointsCount" && patch[k] !== undefined);
+    if (keys.length === 0) return;
+    const cleanPatch = {};
+    for (const k of keys) cleanPatch[k] = patch[k];
+    this._emit("chat_meta_delta", {
+      chatId: chat.id,
+      patch: cleanPatch,
+      updatedAt: updatedAt !== undefined ? updatedAt : chat.updatedAt,
+    });
+  }
+
+  _emitChatUpdated(
+    chat,
+    { persist = true, legacyOnly = false, deltaCovered = false, metaOnly = true, timelineChanged = false, metaPatch = null } = {},
+  ) {
     if (!this._isChatLive(chat)) return;
     if (persist === "async") {
       this._persistChat(chat, { urgent: false });
     } else if (persist !== false) {
       this._persistChat(chat, { urgent: true });
     }
+    const useMetaOnly = Boolean(!deltaCovered && !legacyOnly && !timelineChanged && metaOnly);
+    if (useMetaOnly) {
+      const patch = metaPatch && typeof metaPatch === "object" ? metaPatch : this._buildChatMetaPatch(chat);
+      if (patch) {
+        this._emitChatMetaDelta(chat, patch, patch.updatedAt ?? chat.updatedAt);
+      }
+    }
     this._emit("chat_updated", {
       chat: this._formatChatForApi(chat),
-      ...(legacyOnly ? { legacyOnly: true } : {}),
+      ...(legacyOnly || useMetaOnly ? { legacyOnly: true } : {}),
       ...(deltaCovered ? { deltaCovered: true } : {}),
+      ...(timelineChanged ? { timelineChanged: true } : {}),
     });
   }
 
@@ -5137,6 +5239,12 @@ export class CollabChatManager {
           ? `（关联外部会话：${chat.linkedSession.sessionTitle || chat.linkedSession.sessionId}）`
           : "") +
         `，群内成员：${chat.members.map((m) => m.label).join("、")}`,
+    });
+
+    const formattedCreated = this._formatChatForApi(chat);
+    this._emit("chat_created", {
+      chat: formattedCreated,
+      summary: this._formatChatForApi(chat, { includeTimeline: false }),
     });
 
     if (promptStr || cleanInitialAttachments.length > 0) {
@@ -5370,7 +5478,8 @@ export class CollabChatManager {
     if (!chat) return null;
     if (chat.unreadCount !== 0) {
       chat.unreadCount = 0;
-      this._emitChatUpdated(chat);
+      this._emitChatMetaDelta(chat, { unreadCount: 0 }, chat.updatedAt);
+      this._emitChatUpdated(chat, { deltaCovered: true });
     }
     return this._formatChatForApi(chat);
   }
@@ -6815,6 +6924,7 @@ export class CollabChatManager {
         text: `已取消「${member.label}」的 ${clearedCount} 条排队消息（当前轮次继续执行）`,
         level: "info",
       });
+      this._emitChatBusyMetaDelta(chat);
     } else {
       this._emitChatUpdated(chat);
     }
@@ -8025,7 +8135,8 @@ export class CollabChatManager {
     // Case 1: MR-bound dev member without prepared worktree on sourceBranch
     if (mrMember?.mr?.sourceBranch && !member.worktreePath) {
       rt.lastActivity = `正在准备 MR !${mrMember.mr.mrId} 代码工作目录 (${mrMember.mr.sourceBranch})...`;
-      this._emitChatUpdated(chat);
+      this._emitMemberProgressDelta(chat, member);
+      this._emitChatUpdated(chat, { deltaCovered: true });
       const wt = await wtMgr.prepareWorktree({
         ownerId: key,
         repoName: mrMember.mr.repoName,
@@ -8069,7 +8180,8 @@ export class CollabChatManager {
         onStateChange: (warming) => {
           rt.depsWarming = warming;
           this._refreshMemberProgress(chat, member);
-          this._emitChatUpdated(chat, { persist: false });
+          this._emitMemberProgressDelta(chat, member);
+          this._emitChatUpdated(chat, { persist: false, deltaCovered: true });
         },
       });
       return;
@@ -8103,7 +8215,8 @@ export class CollabChatManager {
             onStateChange: (warming) => {
               rt.depsWarming = warming;
               this._refreshMemberProgress(chat, member);
-              this._emitChatUpdated(chat, { persist: false });
+              this._emitMemberProgressDelta(chat, member);
+              this._emitChatUpdated(chat, { persist: false, deltaCovered: true });
             },
           });
         }
@@ -8216,7 +8329,8 @@ export class CollabChatManager {
           onStateChange: (warming) => {
             rt.depsWarming = warming;
             this._refreshMemberProgress(chat, member);
-            this._emitChatUpdated(chat, { persist: false });
+            this._emitMemberProgressDelta(chat, member);
+            this._emitChatUpdated(chat, { persist: false, deltaCovered: true });
           },
         });
       }
@@ -8282,7 +8396,8 @@ export class CollabChatManager {
     const rt = member ? this._getRuntime(chat.id, member.id) : null;
     if (rt) {
       rt.lastActivity = `正在准备 MR ${resolvedMrId ? `!${resolvedMrId}` : resolvedBranch} 隔离 Worktree (${resolvedBranch})...`;
-      this._emitChatUpdated(chat);
+      if (member) this._emitMemberProgressDelta(chat, member);
+      this._emitChatUpdated(chat, { deltaCovered: Boolean(member) });
     }
 
     const wt = await wtMgr.prepareWorktree({
@@ -8325,8 +8440,11 @@ export class CollabChatManager {
       onStateChange: (warming) => {
         if (rt) {
           rt.depsWarming = warming;
-          if (member) this._refreshMemberProgress(chat, member);
-          this._emitChatUpdated(chat, { persist: false });
+          if (member) {
+            this._refreshMemberProgress(chat, member);
+            this._emitMemberProgressDelta(chat, member);
+          }
+          this._emitChatUpdated(chat, { persist: false, deltaCovered: Boolean(member) });
         }
       },
     });
@@ -8334,8 +8452,11 @@ export class CollabChatManager {
     if (waitForDeps && wtMgr.isWarming(ownerKey)) {
       if (rt) {
         rt.lastActivity = "等待隔离 Worktree 离线依赖预装完成...";
-        if (member) this._refreshMemberProgress(chat, member);
-        this._emitChatUpdated(chat, { persist: false });
+        if (member) {
+          this._refreshMemberProgress(chat, member);
+          this._emitMemberProgressDelta(chat, member);
+        }
+        this._emitChatUpdated(chat, { persist: false, deltaCovered: Boolean(member) });
       }
       await wtMgr.waitForDepsWarmup(ownerKey, { capMs: Math.max(5000, Number(depsWaitMs || 45000)) });
     }
@@ -8649,7 +8770,19 @@ export class CollabChatManager {
           workLog: [],
         });
         this._refreshMemberProgress(chat, member);
-        this._emitChatUpdated(chat);
+        const turnStartMeta = this._buildChatMetaPatch(chat);
+        this._emitChatMetaDelta(
+          chat,
+          {
+            members: turnStartMeta?.members,
+            teamStats: turnStartMeta?.teamStats,
+            busyCount: turnStartMeta?.busyCount,
+            busy: turnStartMeta?.busy,
+            recovery: turnStartMeta?.recovery,
+          },
+          chat.updatedAt,
+        );
+        this._emitChatUpdated(chat, { deltaCovered: true });
 
         let worktreePrepared = false;
         let checkpointCaptured = false;
@@ -8737,7 +8870,8 @@ export class CollabChatManager {
               if (warmKey) {
                 rt.lastActivity = "等待独立 worktree 离线依赖预装完成...";
                 this._refreshMemberProgress(chat, member);
-                this._emitChatUpdated(chat, { persist: false });
+                this._emitMemberProgressDelta(chat, member);
+                this._emitChatUpdated(chat, { persist: false, deltaCovered: true });
                 await this.deps.worktreeManager.waitForDepsWarmup(warmKey, { capMs: 25000 });
               }
             }
@@ -8990,7 +9124,8 @@ export class CollabChatManager {
                       chat.injectedMemories = chat.injectedMemories.slice(-24);
                     }
                     if (addedAny) {
-                      this._emitChatUpdated(chat, { persist: true });
+                      this._emitChatMetaDelta(chat, { injectedMemories: chat.injectedMemories }, chat.updatedAt);
+                      this._emitChatUpdated(chat, { persist: true, deltaCovered: true });
                     }
                   }
                 } catch (memErr) {
@@ -9505,7 +9640,8 @@ export class CollabChatManager {
               });
               this._persistChat(chat);
               this._refreshMemberProgress(chat, member);
-              this._emitChatUpdated(chat, { persist: false });
+              this._emitMemberProgressDelta(chat, member);
+              this._emitChatUpdated(chat, { persist: false, deltaCovered: true });
               repairPrompt = preCheck.repairPrompt;
               continue;
             }
@@ -9609,6 +9745,7 @@ export class CollabChatManager {
                 actionResults.push(resAct);
               }
               msgEntry.actions = actionResults;
+              const msgUpdatePatch = { actions: actionResults };
               if (hasAutomation) {
                 const tasks = actionResults.filter((r) => r.type === "create_automation");
                 const receipts = tasks.map((task) => `${task.label}：${task.summary}`);
@@ -9616,11 +9753,19 @@ export class CollabChatManager {
                 const allOk = tasks.every((task) => task.ok);
                 if (cleanText && allOk) receipts.unshift(cleanText);
                 msgEntry.text = receipts.join("\n\n");
+                msgUpdatePatch.text = msgEntry.text;
                 if (!allOk && actionNextSteps.length === 0) {
                   delete msgEntry.nextSteps;
+                  msgUpdatePatch.nextSteps = [];
                 }
               }
-              this._emitChatUpdated(chat, { persist: false });
+              this._emit("message_updated", {
+                chatId: chat.id,
+                messageId: msgEntry.id,
+                patch: msgUpdatePatch,
+                updatedAt: chat.updatedAt,
+              });
+              this._emitChatUpdated(chat, { persist: false, deltaCovered: true });
               if (turnCtx.pendingLookupContinuations.length > 0) {
                 const pending = turnCtx.pendingLookupContinuations.splice(0);
                 const combinedPrompt =
@@ -9669,7 +9814,13 @@ export class CollabChatManager {
                   questionCount: promoted.question.questions.length,
                 });
                 msgEntry.actions = actionResults;
-                this._emitChatUpdated(chat, { persist: false });
+                this._emit("message_updated", {
+                  chatId: chat.id,
+                  messageId: msgEntry.id,
+                  patch: { actions: actionResults },
+                  updatedAt: chat.updatedAt,
+                });
+                this._emitChatUpdated(chat, { persist: false, deltaCovered: true });
               } catch (promoteErr) {
                 this.logger.warn?.(
                   `[collab] promote native ask_question failed (${chat.id}/${member.label}): ${promoteErr.message}`,
@@ -9730,7 +9881,8 @@ export class CollabChatManager {
               });
               this._persistChat(chat);
               this._refreshMemberProgress(chat, member);
-              this._emitChatUpdated(chat, { persist: false });
+              this._emitMemberProgressDelta(chat, member);
+              this._emitChatUpdated(chat, { persist: false, deltaCovered: true });
               repairPrompt = finalCheck.repairPrompt;
               continue;
             }
@@ -9739,6 +9891,8 @@ export class CollabChatManager {
             this._clearCheckpointInFlight(chat, member.id);
 
             let needsPostTurnEmit = false;
+            let resourcesChanged = false;
+            let mrRoundChanged = false;
             if (finalCheck.ok) {
               rt.verification = createVerificationState({
                 status: "passed",
@@ -9788,6 +9942,7 @@ export class CollabChatManager {
                   fallbackCwd: this.getEffectiveCwd(chat, member),
                 });
                 if (syncRes?.changed) {
+                  resourcesChanged = true;
                   needsPostTurnEmit = true;
                 }
                 // Once ResourceManager has extracted full test logs into state/resources/,
@@ -9806,6 +9961,7 @@ export class CollabChatManager {
                 if (didHandoffMr) {
                   mrMember.mr.round = Math.max(mrMember.mr.round || 0, Number(job.mrContext.candidateRound || 1));
                   if (job.mrContext.candidateDeepAudit) mrMember.mr.deepAuditMode = true;
+                  mrRoundChanged = true;
                   needsPostTurnEmit = true;
                 }
               }
@@ -9814,8 +9970,16 @@ export class CollabChatManager {
             // Single consolidated durable write for the completed turn (message + actions + cleared checkpoint + synced resources + pruned fullOutput)
             this._persistChat(chat, { urgent: true });
             this._emitTerminalMemberProgress(chat, member, rt, doneProgress);
+            const postTurnExtra = {};
+            if (resourcesChanged) {
+              postTurnExtra.resources = Array.isArray(chat.resources) ? chat.resources : [];
+              if (this.deps.resourceManager?.computeResourceSummary) {
+                postTurnExtra.resourceSummary = this.deps.resourceManager.computeResourceSummary(chat);
+              }
+            }
+            this._emitChatBusyMetaDelta(chat, postTurnExtra);
             if (needsPostTurnEmit) {
-              this._emitChatUpdated(chat, { persist: false });
+              this._emitChatUpdated(chat, { persist: false, deltaCovered: true });
             }
 
             // If a dev member finished without explicit mr_merged action, check if its workLog ran an MR/PR merge command
@@ -9992,6 +10156,7 @@ export class CollabChatManager {
               member.status = "idle";
               this._clearCheckpointInFlight(chat, member.id);
               this._emitTerminalMemberProgress(chat, member, rt, terminalProgress);
+              this._emitChatBusyMetaDelta(chat);
               this._appendTimeline(chat, {
                 kind: "system",
                 sender: { memberId: "system", role: "system", label: "系统", roleTag: "" },
@@ -10073,7 +10238,8 @@ export class CollabChatManager {
                 ].join("\n");
               }
               this._refreshMemberProgress(chat, member);
-              this._emitChatUpdated(chat, { persist: true });
+              this._emitMemberProgressDelta(chat, member);
+              this._emitChatUpdated(chat, { persist: true, deltaCovered: true });
               continue;
             }
 
@@ -10106,7 +10272,8 @@ export class CollabChatManager {
               });
               this._persistChat(chat);
               this._refreshMemberProgress(chat, member);
-              this._emitChatUpdated(chat, { persist: false });
+              this._emitMemberProgressDelta(chat, member);
+              this._emitChatUpdated(chat, { persist: false, deltaCovered: true });
               repairPrompt = errCheck.repairPrompt;
               continue;
             }
@@ -10148,6 +10315,7 @@ export class CollabChatManager {
             member.status = "error";
             this._clearCheckpointInFlight(chat, member.id);
             this._emitTerminalMemberProgress(chat, member, rt, terminalProgress);
+            this._emitChatBusyMetaDelta(chat);
             const retryTriggerText = String(job.originalTriggerPrompt || job.triggerPrompt || "").trim().slice(0, 4000);
             const retryConvId = String(member.conversationId || errConvId || attemptedResumeId || "").trim();
             const retryPlanSteps = normalizePlanSteps(rt.planSteps);
@@ -15456,8 +15624,9 @@ export class CollabChatManager {
     }
     this._persistChat(chat, { urgent: true });
     this._emit("permission_mode_changed", { chatId: chat.id, mode: cleanMode, previousMode });
+    this._emitChatMetaDelta(chat, { permissionMode: cleanMode }, chat.updatedAt);
     const formatted = this._formatChatForApi(chat);
-    this._emit("chat_updated", { chat: formatted });
+    this._emit("chat_updated", { chat: formatted, legacyOnly: true });
     return { ok: true, mode: cleanMode, chat: formatted };
   }
 
@@ -15507,7 +15676,15 @@ export class CollabChatManager {
         allowed: resolved.allowed,
         result: resolved,
       });
-      this._emit("chat_updated", { chat: formatted });
+      this._emitChatMetaDelta(
+        chat,
+        {
+          pendingApprovals: formatted.pendingApprovals,
+          pendingPermissions: formatted.pendingPermissions,
+        },
+        chat.updatedAt,
+      );
+      this._emit("chat_updated", { chat: formatted, legacyOnly: true });
     }
     return { ok: true, resolved, chat: formatted };
   }
@@ -15801,7 +15978,11 @@ export class CollabChatManager {
     });
 
     const formatted = this._formatChatForApi(forkedChat);
-    this._emit("chat_forked", { sourceChatId: sourceChat.id, chat: formatted });
+    this._emit("chat_forked", {
+      sourceChatId: sourceChat.id,
+      chat: formatted,
+      summary: this._formatChatForApi(forkedChat, { includeTimeline: false }),
+    });
     return { ok: true, chat: formatted };
   }
 

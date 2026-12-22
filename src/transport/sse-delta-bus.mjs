@@ -9,8 +9,161 @@
  */
 
 export const DEFAULT_COALESCE_WINDOW_MS = 32;
-export const DEFAULT_MAX_BACKPRESSURE_BYTES = 2 * 1024 * 1024;
+export const DEFAULT_SOFT_BACKPRESSURE_BYTES = 2 * 1024 * 1024;
+export const DEFAULT_MAX_BACKPRESSURE_BYTES = 16 * 1024 * 1024;
+export const DEFAULT_BACKPRESSURE_GRACE_MS = 10_000;
 export const DEFAULT_MAX_COALESCE_BYTES = 64 * 1024;
+
+/**
+ * Shared backpressure controller for SSE response streams.
+ *
+ * Distinguishes transient write bursts (e.g. a single large frame or short burst
+ * above `softBytes` that drains promptly) from genuinely stalled/dead clients
+ * (stuck above `softBytes` for >= `graceMs` without emitting `drain`, or exceeding
+ * the absolute OOM `hardBytes` ceiling).
+ */
+export function createSseBackpressureController({
+  softBytes = DEFAULT_SOFT_BACKPRESSURE_BYTES,
+  hardBytes = DEFAULT_MAX_BACKPRESSURE_BYTES,
+  graceMs = DEFAULT_BACKPRESSURE_GRACE_MS,
+  disconnectOnHard = true,
+  nowFn = () => Date.now(),
+  logger = null,
+  tag = "sse",
+} = {}) {
+  const states = new WeakMap();
+  const resolvedHard = Number.isFinite(Number(hardBytes)) && Number(hardBytes) > 0
+    ? Number(hardBytes)
+    : DEFAULT_MAX_BACKPRESSURE_BYTES;
+  const rawSoft = Number(softBytes);
+  const resolvedSoft =
+    Number.isFinite(rawSoft) && rawSoft > 0 && rawSoft < resolvedHard
+      ? rawSoft
+      : Math.min(DEFAULT_SOFT_BACKPRESSURE_BYTES, Math.floor(resolvedHard * 0.5));
+  const resolvedGrace = Number.isFinite(Number(graceMs)) && Number(graceMs) >= 0
+    ? Number(graceMs)
+    : DEFAULT_BACKPRESSURE_GRACE_MS;
+
+  const getState = (res) => {
+    let st = states.get(res);
+    if (!st) {
+      st = { backpressureSince: 0, drainHandler: null };
+      states.set(res, st);
+    }
+    return st;
+  };
+
+  const clearDrain = (res, st) => {
+    if (!st) return;
+    st.backpressureSince = 0;
+    if (st.drainHandler && res) {
+      const detach = res.off || res.removeListener;
+      if (typeof detach === "function") {
+        try {
+          detach.call(res, "drain", st.drainHandler);
+        } catch {
+          // Ignore detach failure
+        }
+      }
+      st.drainHandler = null;
+    }
+  };
+
+  const armDrain = (res, st, now) => {
+    if (st.backpressureSince === 0) {
+      st.backpressureSince = now;
+    }
+    if (!st.drainHandler && typeof res?.once === "function") {
+      const onDrain = () => {
+        st.drainHandler = null;
+        st.backpressureSince = 0;
+      };
+      st.drainHandler = onDrain;
+      try {
+        res.once("drain", onDrain);
+      } catch {
+        st.drainHandler = null;
+      }
+    }
+  };
+
+  const check = (res, { droppable = false, clientId = "" } = {}) => {
+    if (!res || res.destroyed || res.writableEnded) {
+      clearDrain(res, states.get(res));
+      return { action: "dead", queuedBytes: 0, stalledMs: 0, reason: "stream_closed" };
+    }
+    const now = nowFn();
+    const queuedBytes = Number(res.writableLength || 0);
+    const st = getState(res);
+
+    if (queuedBytes <= resolvedSoft) {
+      if (st.backpressureSince !== 0 || st.drainHandler) {
+        clearDrain(res, st);
+      }
+      return { action: "write", queuedBytes, stalledMs: 0, reason: "" };
+    }
+
+    if (queuedBytes > resolvedHard) {
+      const stalledMs = st.backpressureSince > 0 ? Math.max(0, now - st.backpressureSince) : 0;
+      clearDrain(res, st);
+      if (disconnectOnHard) {
+        return {
+          action: "disconnect",
+          queuedBytes,
+          stalledMs,
+          reason: "hard_backpressure_limit",
+          logMessage: `[${tag}] disconnecting client ${clientId || "unknown"}: reason=hard_backpressure_limit queuedBytes=${queuedBytes} softBytes=${resolvedSoft} hardBytes=${resolvedHard} stalledMs=${stalledMs}`,
+        };
+      }
+      return { action: "drop", queuedBytes, stalledMs, reason: "hard_backpressure_limit", logMessage: "" };
+    }
+
+    // Soft zone: resolvedSoft < queuedBytes <= resolvedHard
+    armDrain(res, st, now);
+    const stalledMs = Math.max(0, now - st.backpressureSince);
+    if (disconnectOnHard && stalledMs >= resolvedGrace) {
+      clearDrain(res, st);
+      return {
+        action: "disconnect",
+        queuedBytes,
+        stalledMs,
+        reason: "sustained_backpressure",
+        logMessage: `[${tag}] disconnecting client ${clientId || "unknown"}: reason=sustained_backpressure queuedBytes=${queuedBytes} softBytes=${resolvedSoft} hardBytes=${resolvedHard} graceMs=${resolvedGrace} stalledMs=${stalledMs}`,
+      };
+    }
+
+    if (droppable) {
+      return { action: "drop", queuedBytes, stalledMs, reason: "soft_backpressure_drop", logMessage: "" };
+    }
+    return { action: "write", queuedBytes, stalledMs, reason: "", logMessage: "" };
+  };
+
+  const afterWrite = (res) => {
+    if (!res || res.destroyed || res.writableEnded) return;
+    const queuedBytes = Number(res.writableLength || 0);
+    if (queuedBytes > resolvedSoft) {
+      armDrain(res, getState(res), nowFn());
+    }
+  };
+
+  const reset = (res) => {
+    const st = states.get(res);
+    if (st) clearDrain(res, st);
+  };
+
+  return {
+    softBytes: resolvedSoft,
+    hardBytes: resolvedHard,
+    graceMs: resolvedGrace,
+    check,
+    afterWrite,
+    reset,
+    isBackpressured(res) {
+      const st = states.get(res);
+      return Boolean(st && st.backpressureSince > 0) || Number(res?.writableLength || 0) > resolvedSoft;
+    },
+  };
+}
 
 function isPlainObject(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -231,6 +384,7 @@ export class SseDeltaBus {
     coalesceWindowMs = DEFAULT_COALESCE_WINDOW_MS,
     maxBackpressureBytes = DEFAULT_MAX_BACKPRESSURE_BYTES,
     softBackpressureBytes = null,
+    backpressureGraceMs = DEFAULT_BACKPRESSURE_GRACE_MS,
     maxCoalesceBytes = DEFAULT_MAX_COALESCE_BYTES,
     disconnectOnHardBackpressure = true,
     nowFn = () => Date.now(),
@@ -246,13 +400,26 @@ export class SseDeltaBus {
     this.softBackpressureBytes =
       Number.isFinite(softBp) && softBp > 0 && softBp < this.maxBackpressureBytes
         ? softBp
-        : Math.floor(this.maxBackpressureBytes * 0.5);
+        : Math.min(DEFAULT_SOFT_BACKPRESSURE_BYTES, Math.floor(this.maxBackpressureBytes * 0.5));
+
+    const graceMs = Number(backpressureGraceMs);
+    this.backpressureGraceMs =
+      Number.isFinite(graceMs) && graceMs >= 0 ? graceMs : DEFAULT_BACKPRESSURE_GRACE_MS;
 
     const maxCoal = Number(maxCoalesceBytes);
     this.maxCoalesceBytes = Number.isFinite(maxCoal) && maxCoal > 0 ? maxCoal : DEFAULT_MAX_COALESCE_BYTES;
     this.disconnectOnHardBackpressure = Boolean(disconnectOnHardBackpressure);
     this._now = typeof nowFn === "function" ? nowFn : () => Date.now();
     this._logger = logger;
+    this._backpressure = createSseBackpressureController({
+      softBytes: this.softBackpressureBytes,
+      hardBytes: this.maxBackpressureBytes,
+      graceMs: this.backpressureGraceMs,
+      disconnectOnHard: this.disconnectOnHardBackpressure,
+      nowFn: this._now,
+      logger: this._logger,
+      tag: "sse-delta-bus",
+    });
 
     this._clients = new Map(); // clientId -> ClientRecord
     this._streamBuffers = new Map(); // `${chatId}\0${memberId}` -> CoalesceEntry
@@ -271,6 +438,8 @@ export class SseDeltaBus {
       legacyEventsSent: 0,
       backpressureDrops: 0,
       backpressureDisconnects: 0,
+      backpressureHardDisconnects: 0,
+      backpressureSustainedDisconnects: 0,
       writeErrors: 0,
     };
   }
@@ -354,6 +523,7 @@ export class SseDeltaBus {
     const record = this._clients.get(id);
     if (!record) return false;
     this._clients.delete(id);
+    this._backpressure.reset(record.res);
     if (record._cleanup && record.res) {
       const detach = record.res.off || record.res.removeListener;
       if (typeof detach === "function") {
@@ -454,29 +624,37 @@ export class SseDeltaBus {
 
     for (const client of targets) {
       const res = client.res;
-      if (!res || res.destroyed || res.writableEnded) {
+      const decision = this._backpressure.check(res, {
+        droppable,
+        clientId: `${client.id}(delta=${client.supportsDelta ? 1 : 0})`,
+      });
+      if (decision.action === "dead") {
         this.unregisterClient(client.id);
         continue;
       }
-
-      const queuedBytes = Number(res.writableLength || 0);
-      if (queuedBytes > this.maxBackpressureBytes) {
+      if (decision.action === "disconnect") {
         this._stats.backpressureDrops++;
+        this._stats.backpressureDisconnects++;
+        if (decision.reason === "hard_backpressure_limit") {
+          this._stats.backpressureHardDisconnects++;
+        } else if (decision.reason === "sustained_backpressure") {
+          this._stats.backpressureSustainedDisconnects++;
+        }
         client.droppedFrames++;
         dropped++;
-        if (this.disconnectOnHardBackpressure) {
-          this._stats.backpressureDisconnects++;
-          this.unregisterClient(client.id);
-          try {
-            res.destroy?.();
-          } catch {
-            // Ignore destroy error
-          }
+        // Unregister and destroy BEFORE logging to prevent re-entrant logger->broadcastSse("log") loops.
+        this.unregisterClient(client.id);
+        try {
+          res.destroy?.();
+        } catch {
+          // Ignore destroy error
+        }
+        if (decision.logMessage) {
+          this._logger?.warn?.(decision.logMessage);
         }
         continue;
       }
-
-      if (droppable && queuedBytes > this.softBackpressureBytes) {
+      if (decision.action === "drop") {
         this._stats.backpressureDrops++;
         client.droppedFrames++;
         dropped++;
@@ -485,6 +663,7 @@ export class SseDeltaBus {
 
       try {
         res.write(frameText);
+        this._backpressure.afterWrite(res);
         recipients++;
         bytesSent += frameBytes;
         client.bytesSent += frameBytes;
@@ -505,6 +684,33 @@ export class SseDeltaBus {
     }
 
     return { recipients, bytesSent, frameBytes, dropped };
+  }
+
+  hasRegisteredResponse(res) {
+    if (!res) return false;
+    for (const client of this._clients.values()) {
+      if (client.res === res) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Write a pre-formatted SSE frame to registered clients using the unified
+   * soft/hard/grace backpressure controller and metrics.
+   */
+  writeRawToAll(frameText, { droppable = false, isLegacy = false, trackBytes = false, filter = null } = {}) {
+    if (this._clients.size === 0) {
+      return { recipients: 0, bytesSent: 0, frameBytes: 0, dropped: 0, handledResponses: new Set() };
+    }
+    const targets = [];
+    const handledResponses = new Set();
+    for (const client of this._clients.values()) {
+      handledResponses.add(client.res);
+      if (typeof filter === "function" && !filter(client)) continue;
+      targets.push(client);
+    }
+    const res = this._writeFrameToTargets(targets, frameText, { droppable, isLegacy, trackBytes });
+    return { ...res, handledResponses };
   }
 
   _accountLegacyEquivalent(chatId, explicitBytes, deltaClientCohortSize) {
@@ -713,15 +919,24 @@ export class SseDeltaBus {
     memberId,
     busy,
     inTurn,
+    startedAt,
     status,
+    currentTask,
     lastActivity,
     activity,
+    depsWarming,
+    verification,
+    activeBatchId,
+    pendingCount,
+    pendingJobs,
     progress,
     workLogPatch,
     workLog,
     planSteps,
     usage,
     updatedAt,
+    terminal = false,
+    droppable,
     equivalentFullChatBytes = 0,
   } = {}) {
     const cleanChatId = String(chatId || "").trim();
@@ -764,9 +979,16 @@ export class SseDeltaBus {
       memberId: cleanMemberId,
       ...(busy !== undefined ? { busy: Boolean(busy) } : {}),
       ...(inTurn !== undefined ? { inTurn: Boolean(inTurn) } : {}),
+      ...(startedAt !== undefined ? { startedAt: Number(startedAt) || 0 } : {}),
       ...(status !== undefined ? { status } : {}),
+      ...(currentTask !== undefined ? { currentTask: String(currentTask ?? "") } : {}),
       ...(lastActivity !== undefined ? { lastActivity: String(lastActivity ?? "") } : {}),
       ...(activity !== undefined ? { activity: String(activity ?? "") } : {}),
+      ...(depsWarming !== undefined ? { depsWarming: Boolean(depsWarming) } : {}),
+      ...(verification !== undefined ? { verification } : {}),
+      ...(activeBatchId !== undefined ? { activeBatchId } : {}),
+      ...(pendingCount !== undefined ? { pendingCount: Number(pendingCount) || 0 } : {}),
+      ...(pendingJobs !== undefined ? { pendingJobs } : {}),
       ...(progress !== undefined ? { progress } : {}),
       ...(resolvedWorkLogPatch !== undefined ? { workLogPatch: resolvedWorkLogPatch } : {}),
       ...(planSteps !== undefined ? { planSteps } : {}),
@@ -774,8 +996,12 @@ export class SseDeltaBus {
       updatedAt: updatedAt ?? this._now(),
     };
 
+    const isDroppable =
+      typeof droppable === "boolean"
+        ? droppable
+        : !(terminal === true || busy === false || inTurn === false);
     const frame = formatSseFrame("member_progress", payload);
-    const res = this._writeFrameToTargets(targets, frame, { droppable: true, isLegacy: false });
+    const res = this._writeFrameToTargets(targets, frame, { droppable: isDroppable, isLegacy: false });
     if (res.recipients > 0) {
       this._stats.deltaEventsSent++;
     }
@@ -898,6 +1124,16 @@ export class SseDeltaBus {
       return { recipients: 0, bytesSent: 0, frameBytes: 0 };
     }
 
+    const STRIP_META_KEYS = new Set([
+      "timeline",
+      "_summary",
+      "timelineCount",
+      "checkpointsCount",
+      "__proto__",
+      "constructor",
+      "prototype",
+    ]);
+
     const equivalentFullChatBytes = rawPayload.equivalentFullChatBytes || 0;
     let sourcePatch = null;
     if (isPlainObject(rawPayload.patch)) {
@@ -910,11 +1146,8 @@ export class SseDeltaBus {
           key === "chatId" ||
           key === "type" ||
           key === "patch" ||
-          key === "timeline" ||
           key === "equivalentFullChatBytes" ||
-          key === "__proto__" ||
-          key === "constructor" ||
-          key === "prototype"
+          STRIP_META_KEYS.has(key)
         ) {
           continue;
         }
@@ -929,12 +1162,7 @@ export class SseDeltaBus {
 
     const safePatch = {};
     for (const key of Object.keys(sourcePatch)) {
-      if (
-        key === "timeline" ||
-        key === "__proto__" ||
-        key === "constructor" ||
-        key === "prototype"
-      ) {
+      if (STRIP_META_KEYS.has(key)) {
         continue;
       }
       if (sourcePatch[key] !== undefined) {
@@ -961,7 +1189,12 @@ export class SseDeltaBus {
     const payload = {
       chatId: cleanChatId,
       patch: safePatch,
-      updatedAt: rawPayload.updatedAt ?? this._now(),
+      updatedAt:
+        rawPayload.updatedAt !== undefined
+          ? rawPayload.updatedAt
+          : safePatch.updatedAt !== undefined
+            ? safePatch.updatedAt
+            : this._now(),
     };
 
     const frame = formatSseFrame("chat_meta_delta", payload);
@@ -974,9 +1207,15 @@ export class SseDeltaBus {
 
   /**
    * Emit a legacy full `chat_updated` payload to non-delta clients (`supportsDelta === false`),
-   * or to all clients when `{ forceAll: true }` (e.g. full resync).
+   * to focused delta clients when `{ includeFocusedDelta: true }`, or to all clients when `{ forceAll: true }`.
+   *
+   * When `{ includeFocusedDelta: true, notifyUnfocusedResync: true }` is set, unfocused delta clients
+   * never receive the full `timeline` and instead receive a tiny `chat_meta_delta` carrying `needsResync: true`.
    */
-  emitLegacyFullChat(chatPayload, { forceAll = false } = {}) {
+  emitLegacyFullChat(
+    chatPayload,
+    { forceAll = false, includeFocusedDelta = false, notifyUnfocusedResync = false } = {},
+  ) {
     if (!chatPayload || typeof chatPayload !== "object") {
       return { recipients: 0, bytesSent: 0, frameBytes: 0 };
     }
@@ -986,27 +1225,58 @@ export class SseDeltaBus {
     const chatId = String(chatObj?.id || "").trim();
 
     const targets = [];
+    const unfocusedDeltaTargets = [];
     for (const client of this._clients.values()) {
       if (forceAll || !client.supportsDelta) {
         targets.push(client);
+      } else if (includeFocusedDelta && chatId && this._isClientInterestedInChat(client, chatId)) {
+        targets.push(client);
+      } else if (includeFocusedDelta && client.supportsDelta) {
+        unfocusedDeltaTargets.push(client);
       }
     }
 
-    if (targets.length === 0) {
-      return { recipients: 0, bytesSent: 0, frameBytes: 0 };
+    let fullRes = { recipients: 0, bytesSent: 0, frameBytes: 0 };
+    if (targets.length > 0) {
+      const frame = formatSseFrame("chat_updated", isAlreadyWrapped ? chatPayload : { chat: chatPayload });
+      const frameBytes = Buffer.byteLength(frame, "utf8");
+      if (chatId && frameBytes > 0) {
+        this._chatFullSizeBytes.set(chatId, frameBytes);
+      }
+      fullRes = this._writeFrameToTargets(targets, frame, { droppable: false, isLegacy: true });
+      if (fullRes.recipients > 0) {
+        this._stats.legacyEventsSent++;
+      }
     }
 
-    const frame = formatSseFrame("chat_updated", isAlreadyWrapped ? chatPayload : { chat: chatPayload });
-    const frameBytes = Buffer.byteLength(frame, "utf8");
-    if (chatId && frameBytes > 0) {
-      this._chatFullSizeBytes.set(chatId, frameBytes);
+    if (unfocusedDeltaTargets.length > 0 && chatId) {
+      const metaPatch = {};
+      if (chatObj.title !== undefined) metaPatch.title = chatObj.title;
+      if (chatObj.status !== undefined) metaPatch.status = chatObj.status;
+      if (chatObj.unreadCount !== undefined) metaPatch.unreadCount = chatObj.unreadCount;
+      if (chatObj.lastMessagePreview !== undefined) metaPatch.lastMessagePreview = chatObj.lastMessagePreview;
+      if (chatObj.updatedAt !== undefined) metaPatch.updatedAt = chatObj.updatedAt;
+      if (chatObj.busy !== undefined) metaPatch.busy = chatObj.busy;
+      if (chatObj.busyCount !== undefined) metaPatch.busyCount = chatObj.busyCount;
+      if (notifyUnfocusedResync) metaPatch.needsResync = true;
+      if (Object.keys(metaPatch).length > 0) {
+        this._accountLegacyEquivalent(chatId, 0, unfocusedDeltaTargets.length);
+        const metaFrame = formatSseFrame("chat_meta_delta", {
+          chatId,
+          patch: metaPatch,
+          updatedAt: chatObj.updatedAt ?? this._now(),
+        });
+        const metaRes = this._writeFrameToTargets(unfocusedDeltaTargets, metaFrame, {
+          droppable: false,
+          isLegacy: false,
+        });
+        if (metaRes.recipients > 0) {
+          this._stats.deltaEventsSent++;
+        }
+      }
     }
 
-    const res = this._writeFrameToTargets(targets, frame, { droppable: false, isLegacy: true });
-    if (res.recipients > 0) {
-      this._stats.legacyEventsSent++;
-    }
-    return res;
+    return fullRes;
   }
 
   /**
@@ -1049,9 +1319,11 @@ export class SseDeltaBus {
 
     let deltaClientCount = 0;
     let legacyClientCount = 0;
+    let backpressureActiveClients = 0;
     for (const client of this._clients.values()) {
       if (client.supportsDelta) deltaClientCount++;
       else legacyClientCount++;
+      if (this._backpressure.isBackpressured(client.res)) backpressureActiveClients++;
     }
 
     return {
@@ -1066,6 +1338,12 @@ export class SseDeltaBus {
       legacyEventsSent: this._stats.legacyEventsSent,
       backpressureDrops: this._stats.backpressureDrops,
       backpressureDisconnects: this._stats.backpressureDisconnects,
+      backpressureHardDisconnects: this._stats.backpressureHardDisconnects,
+      backpressureSustainedDisconnects: this._stats.backpressureSustainedDisconnects,
+      backpressureActiveClients,
+      backpressureSoftBytes: this.softBackpressureBytes,
+      backpressureHardBytes: this.maxBackpressureBytes,
+      backpressureGraceMs: this.backpressureGraceMs,
       writeErrors: this._stats.writeErrors,
       pendingStreamBuffers: this._streamBuffers.size,
       clientCount: this._clients.size,
