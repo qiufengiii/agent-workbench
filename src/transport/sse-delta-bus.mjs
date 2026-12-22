@@ -426,6 +426,7 @@ export class SseDeltaBus {
     this._streamSeqs = new Map(); // `${chatId}\0${memberId}` -> number
     this._lastWorkLogs = new Map(); // `${chatId}\0${memberId}` -> Array
     this._chatFullSizeBytes = new Map(); // chatId -> number (cached full `chat_updated` frame bytes)
+    this._lastMessageUpdatedAt = new Map(); // chatId -> monotonic ms timestamp for message update dirty signals
 
     this._stats = {
       deltaBytesSent: 0,
@@ -1070,8 +1071,19 @@ export class SseDeltaBus {
 
   /**
    * Emit a patch for an existing message (`event: message_updated`).
+   * When `notifyUnfocused` is true, unfocused delta clients receive a lightweight
+   * `chat_meta_delta` carrying `{ lastUpdatedMessageId, lastMessageUpdatedAt }`
+   * so already-hydrated background panes mark their timeline stale without
+   * sending full timeline payloads.
    */
-  emitMessageUpdated({ chatId, messageId, patch, updatedAt, equivalentFullChatBytes = 0 } = {}) {
+  emitMessageUpdated({
+    chatId,
+    messageId,
+    patch,
+    updatedAt,
+    equivalentFullChatBytes = 0,
+    notifyUnfocused = false,
+  } = {}) {
     const cleanChatId = String(chatId || "").trim();
     const cleanMessageId = String(messageId || "").trim();
     if (!cleanChatId || !cleanMessageId || !patch || typeof patch !== "object") {
@@ -1084,27 +1096,59 @@ export class SseDeltaBus {
     }
 
     const targets = [];
+    const unfocusedDeltaTargets = [];
     for (const client of this._clients.values()) {
       if (this._isClientInterestedInChat(client, cleanChatId)) {
         targets.push(client);
+      } else if (notifyUnfocused && client.supportsDelta) {
+        unfocusedDeltaTargets.push(client);
       }
     }
-    if (targets.length === 0) {
+    if (targets.length === 0 && unfocusedDeltaTargets.length === 0) {
       return { recipients: 0, bytesSent: 0, frameBytes: 0 };
     }
 
-    const payload = {
-      chatId: cleanChatId,
-      messageId: cleanMessageId,
-      patch,
-      updatedAt: updatedAt ?? this._now(),
-    };
+    const nowTs = this._now();
+    const resolvedUpdatedAt = updatedAt ?? nowTs;
+    const prevMsgUpdatedAt = this._lastMessageUpdatedAt.get(cleanChatId) || 0;
+    const msgUpdatedAt = Math.max(nowTs, prevMsgUpdatedAt + 1);
+    this._lastMessageUpdatedAt.set(cleanChatId, msgUpdatedAt);
 
-    const frame = formatSseFrame("message_updated", payload);
-    const res = this._writeFrameToTargets(targets, frame, { droppable: false, isLegacy: false });
-    if (res.recipients > 0) {
-      this._stats.deltaEventsSent++;
+    let res = { recipients: 0, bytesSent: 0, frameBytes: 0 };
+    if (targets.length > 0) {
+      const payload = {
+        chatId: cleanChatId,
+        messageId: cleanMessageId,
+        patch,
+        updatedAt: resolvedUpdatedAt,
+        messageUpdatedAt: msgUpdatedAt,
+      };
+
+      const frame = formatSseFrame("message_updated", payload);
+      res = this._writeFrameToTargets(targets, frame, { droppable: false, isLegacy: false });
+      if (res.recipients > 0) {
+        this._stats.deltaEventsSent++;
+      }
     }
+
+    if (unfocusedDeltaTargets.length > 0) {
+      const metaFrame = formatSseFrame("chat_meta_delta", {
+        chatId: cleanChatId,
+        patch: {
+          lastUpdatedMessageId: cleanMessageId,
+          lastMessageUpdatedAt: msgUpdatedAt,
+        },
+        updatedAt: resolvedUpdatedAt,
+      });
+      const metaRes = this._writeFrameToTargets(unfocusedDeltaTargets, metaFrame, {
+        droppable: false,
+        isLegacy: false,
+      });
+      if (metaRes.recipients > 0) {
+        this._stats.deltaEventsSent++;
+      }
+    }
+
     return res;
   }
 
@@ -1172,6 +1216,13 @@ export class SseDeltaBus {
 
     if (Object.keys(safePatch).length === 0) {
       return { recipients: 0, bytesSent: 0, frameBytes: 0 };
+    }
+    const patchMsgUpdatedAt = Number(safePatch.lastMessageUpdatedAt || 0);
+    if (Number.isFinite(patchMsgUpdatedAt) && patchMsgUpdatedAt > 0) {
+      const prev = this._lastMessageUpdatedAt.get(cleanChatId) || 0;
+      if (patchMsgUpdatedAt > prev) {
+        this._lastMessageUpdatedAt.set(cleanChatId, patchMsgUpdatedAt);
+      }
     }
 
     const targets = [];
@@ -1295,6 +1346,7 @@ export class SseDeltaBus {
     const cleanChatId = String(chatId || "").trim();
     if (!cleanChatId) return;
     this._chatFullSizeBytes.delete(cleanChatId);
+    this._lastMessageUpdatedAt.delete(cleanChatId);
     const prefix = `${cleanChatId}\0`;
     for (const [key, buf] of this._streamBuffers.entries()) {
       if (key.startsWith(prefix)) {
@@ -1366,5 +1418,6 @@ export class SseDeltaBus {
     this._streamSeqs.clear();
     this._lastWorkLogs.clear();
     this._chatFullSizeBytes.clear();
+    this._lastMessageUpdatedAt.clear();
   }
 }

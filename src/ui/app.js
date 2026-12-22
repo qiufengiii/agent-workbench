@@ -4496,10 +4496,13 @@ function navigateTo(view, { force = false } = {}) {
       c.unreadCount = 0;
       api(`/api/chats/${encodeURIComponent(c.id)}/read`, { method: "POST" }).catch(() => {});
     }
-    if (c?._summary && typeof ensureChatHydrated === "function") {
-      void ensureChatHydrated(c.id);
+    if ((c?._summary || c?._timelineStale) && typeof ensureChatHydrated === "function") {
+      void ensureChatHydrated(c.id, { force: Boolean(c._timelineStale) });
     }
     scheduleInboxChatSeen(view.id);
+  }
+  if (typeof reportActiveFocusToServer === "function") {
+    reportActiveFocusToServer({ immediate: true });
   }
   renderSidebar();
   renderWorkspace({ force });
@@ -4525,8 +4528,17 @@ function toggleSplitView(nextVal) {
     state.secondaryView = sec;
     state.groupMembersOpen = false;
     (window.AgentWorkbench?.suspend || window.AgentWorkbench?.close)?.();
+    if (sec.kind === "chat") {
+      const secChat = state.chats.find((x) => x.id === sec.id);
+      if ((secChat?._summary || secChat?._timelineStale) && typeof ensureChatHydrated === "function") {
+        void ensureChatHydrated(secChat.id, { force: Boolean(secChat._timelineStale) });
+      }
+    }
   }
   state.splitView = want;
+  if (typeof reportActiveFocusToServer === "function") {
+    reportActiveFocusToServer({ immediate: true });
+  }
   renderSidebar();
   renderWorkspace({ force: true });
 }
@@ -4555,10 +4567,13 @@ function openInSplitView(view) {
       c.unreadCount = 0;
       api(`/api/chats/${encodeURIComponent(c.id)}/read`, { method: "POST" }).catch(() => {});
     }
-    if (c?._summary && typeof ensureChatHydrated === "function") {
-      void ensureChatHydrated(c.id);
+    if ((c?._summary || c?._timelineStale) && typeof ensureChatHydrated === "function") {
+      void ensureChatHydrated(c.id, { force: Boolean(c._timelineStale) });
     }
     scheduleInboxChatSeen(view.id);
+  }
+  if (typeof reportActiveFocusToServer === "function") {
+    reportActiveFocusToServer({ immediate: true });
   }
   renderSidebar();
   renderWorkspace({ force: true });
@@ -7693,6 +7708,13 @@ function updateAutoReplyLiveAreaInPlace(container, chat) {
 function renderSlot(slotName, container, view, { force = false } = {}) {
   if (container?.dataset) container.dataset.slotName = slotName;
   const nextKey = computeViewRenderKey(view);
+  if (view?.kind === "chat" && typeof ensureChatHydrated === "function") {
+    const targetChat = state.chats.find((c) => c.id === view.id);
+    const hydrateErr = typeof _chatHydrateErrors !== "undefined" ? _chatHydrateErrors.get(view.id) || "" : "";
+    if (targetChat && (targetChat._summary || targetChat._timelineStale) && !hydrateErr) {
+      void ensureChatHydrated(targetChat.id, { force: Boolean(targetChat._timelineStale) });
+    }
+  }
   if (!force && state.slotKeys[slotName] === nextKey && container.firstElementChild) {
     updateLiveAreaForSlot(slotName, container, view);
     return;
@@ -7782,12 +7804,12 @@ function renderSlot(slotName, container, view, { force = false } = {}) {
         </div>`;
       return;
     }
-    if (chat._summary && typeof ensureChatHydrated === "function") {
+    if ((chat._summary || chat._timelineStale) && typeof ensureChatHydrated === "function") {
       const hydrateErr = typeof _chatHydrateErrors !== "undefined" ? _chatHydrateErrors.get(chat.id) || "" : "";
       if (!hydrateErr) {
-        void ensureChatHydrated(chat.id);
+        void ensureChatHydrated(chat.id, { force: Boolean(chat._timelineStale) });
       }
-      if (!Array.isArray(chat.timeline) || chat.timeline.length === 0) {
+      if (chat._summary && (!Array.isArray(chat.timeline) || chat.timeline.length === 0)) {
         const isSec = slotName === "secondary";
         container._gcRenderMeta = null;
         container.innerHTML = `
@@ -20347,8 +20369,24 @@ function upsertChatInState(chat, { defer = false } = {}) {
         chat._metaOnly ||
         !Array.isArray(chat.timeline))
     ) {
-      state.chats[idx] = { ...prev, ...chat, _summary: false, timeline: prev.timeline };
+      const merged = { ...prev, ...chat, _summary: false, timeline: prev.timeline };
+      if (chat.members && Array.isArray(prev.members)) {
+        const mods = typeof getWorkbenchModules === "function" ? getWorkbenchModules() : null;
+        if (mods?.mergeMembersPreservingStreaming) {
+          merged.members = mods.mergeMembersPreservingStreaming(prev.members, chat.members);
+        }
+      }
+      if (prev._timelineStale) merged._timelineStale = true;
+      if (prev._timelineDirtyRev) merged._timelineDirtyRev = prev._timelineDirtyRev;
+      if (prev._pendingGapMsgIds) merged._pendingGapMsgIds = prev._pendingGapMsgIds;
+      if (prev._timelineUpdatedDuringFetch) merged._timelineUpdatedDuringFetch = prev._timelineUpdatedDuringFetch;
+      if (prev._lastSeenMessageUpdatedAt) merged._lastSeenMessageUpdatedAt = prev._lastSeenMessageUpdatedAt;
+      if (prev._lastSeenUpdatedMessageId) merged._lastSeenUpdatedMessageId = prev._lastSeenUpdatedMessageId;
+      state.chats[idx] = merged;
     } else {
+      if (prev && typeof preserveChatStreamingState === "function") {
+        preserveChatStreamingState(prev, chat);
+      }
       state.chats[idx] = chat;
     }
   } else {
@@ -21281,8 +21319,212 @@ function openAutoReplySessionStub(sessionId, sessionTitle = "", chatType = "", {
 let autoReplyReloadTimer = null;
 const _chatHydratePromises = new Map();
 const _chatHydrateErrors = new Map();
+const _chatTimelineSelfHealTimers = new Map();
+const _chatRecentMsgUpdates = new Map();
+const CHAT_TIMELINE_SELF_HEAL_DELAY_MS = 60;
+const CHAT_RECENT_UPDATE_TTL_MS = 30_000;
+const CHAT_MAX_PENDING_GAPS = 100;
+const CHAT_MAX_HYDRATE_FOLLOWUPS = 3;
 let _deferredDataPromise = null;
 let _deferredDataLoaded = false;
+
+function hasMessageInTimeline(chat, messageId) {
+  const targetId = String(messageId || "").trim();
+  if (!targetId) return false;
+  const tl = chat?.timeline;
+  if (!Array.isArray(tl) || tl.length === 0) return false;
+  for (let i = tl.length - 1; i >= 0; i--) {
+    const item = tl[i];
+    if (item && item.id !== undefined && item.id !== null && String(item.id) === targetId) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isCleanSummaryMatch(prev, incoming, { requireExactUpdatedAt = false } = {}) {
+  if (!prev || prev._summary || prev._timelineStale || !Array.isArray(prev.timeline)) return false;
+  const prevUpdatedAt = Number(prev.updatedAt || 0);
+  const incUpdatedAt = Number(incoming?.updatedAt || 0);
+  const updatedOk = requireExactUpdatedAt ? prevUpdatedAt === incUpdatedAt : prevUpdatedAt >= incUpdatedAt;
+  if (!updatedOk) return false;
+  const timelineLenMatches =
+    incoming?.timelineCount === undefined || prev.timeline.length === Number(incoming.timelineCount);
+  if (!timelineLenMatches) return false;
+  const previewMsgId = String(incoming?.lastMessageId || incoming?.lastMessagePreview?.id || "").trim();
+  if (previewMsgId && !hasMessageInTimeline(prev, previewMsgId)) return false;
+  return true;
+}
+
+function recordRecentMessageUpdate(chatId, messageId, serverTs = 0) {
+  const cid = String(chatId || "").trim();
+  const mid = String(messageId || "").trim();
+  if (!cid || !mid) return;
+  const now = Date.now();
+  let map = _chatRecentMsgUpdates.get(cid);
+  if (!map) {
+    map = new Map();
+    _chatRecentMsgUpdates.set(cid, map);
+  }
+  const prev = map.get(mid);
+  const numericServerTs = Number(serverTs || 0);
+  map.set(mid, {
+    localTs: now,
+    serverTs: Number.isFinite(numericServerTs) && numericServerTs > 0
+      ? Math.max(numericServerTs, prev?.serverTs || 0)
+      : (prev?.serverTs || 0),
+  });
+  if (map.size > 50) {
+    for (const [k, v] of map.entries()) {
+      if (now - Number(v?.localTs || 0) > CHAT_RECENT_UPDATE_TTL_MS || map.size > 50) {
+        map.delete(k);
+      }
+      if (map.size <= 40) break;
+    }
+  }
+}
+
+function getRecentMessageUpdate(chatId, messageId) {
+  const cid = String(chatId || "").trim();
+  const mid = String(messageId || "").trim();
+  if (!cid || !mid) return null;
+  const map = _chatRecentMsgUpdates.get(cid);
+  if (!map) return null;
+  const entry = map.get(mid);
+  if (!entry) return null;
+  if (Date.now() - Number(entry.localTs || 0) > CHAT_RECENT_UPDATE_TTL_MS) {
+    map.delete(mid);
+    return null;
+  }
+  return entry;
+}
+
+function cancelChatSelfHealTimer(chatId) {
+  const cid = String(chatId || "").trim();
+  if (!cid) return;
+  const timer = _chatTimelineSelfHealTimers.get(cid);
+  if (timer) {
+    clearTimeout(timer);
+    _chatTimelineSelfHealTimers.delete(cid);
+  }
+}
+
+function scheduleChatSelfHeal(chatId, delayMs = CHAT_TIMELINE_SELF_HEAL_DELAY_MS) {
+  const cid = String(chatId || "").trim();
+  if (!cid || _chatTimelineSelfHealTimers.has(cid)) return;
+  const timer = setTimeout(() => {
+    _chatTimelineSelfHealTimers.delete(cid);
+    const localChat = state.chats.find((c) => c.id === cid);
+    if (!localChat || localChat._summary || !localChat._timelineStale) return;
+    if (typeof getVisibleChatPanes === "function" && getVisibleChatPanes(cid).length === 0) return;
+    if (typeof ensureChatHydrated === "function") {
+      void ensureChatHydrated(cid, { force: true });
+    }
+  }, delayMs);
+  _chatTimelineSelfHealTimers.set(cid, timer);
+}
+
+function markChatTimelineGap(chat, messageId = "", { isUpdate = false } = {}) {
+  if (!chat || typeof chat !== "object") return;
+  chat._timelineStale = true;
+  chat._timelineDirtyRev = Number(chat._timelineDirtyRev || 0) + 1;
+  if (isUpdate) {
+    chat._timelineUpdatedDuringFetch = true;
+  }
+  const mid = String(messageId || "").trim();
+  if (mid && !isUpdate) {
+    if (!(chat._pendingGapMsgIds instanceof Set)) {
+      chat._pendingGapMsgIds = new Set();
+    }
+    chat._pendingGapMsgIds.add(mid);
+    if (chat._pendingGapMsgIds.size > CHAT_MAX_PENDING_GAPS) {
+      const oldest = chat._pendingGapMsgIds.values().next().value;
+      chat._pendingGapMsgIds.delete(oldest);
+    }
+    chat._lastExpectedMessageId = mid;
+  }
+}
+
+function clearChatTimelineGap(chat, messageId = "", { isUpdate = false, serverUpdatedAt = 0 } = {}) {
+  if (!chat || typeof chat !== "object") return;
+  const mid = String(messageId || "").trim();
+  if (isUpdate) {
+    const incomingTs = Number(serverUpdatedAt || 0);
+    const seenTs = Number(chat._lastSeenMessageUpdatedAt || 0);
+    if (!incomingTs || incomingTs >= seenTs) {
+      chat._timelineUpdatedDuringFetch = false;
+    }
+  } else if (mid && chat._pendingGapMsgIds instanceof Set) {
+    chat._pendingGapMsgIds.delete(mid);
+  }
+  const hasPendingGaps = chat._pendingGapMsgIds instanceof Set && chat._pendingGapMsgIds.size > 0;
+  if (!hasPendingGaps && !chat._timelineUpdatedDuringFetch) {
+    chat._timelineStale = false;
+    cancelChatSelfHealTimer(chat.id);
+  }
+}
+
+function preserveChatStreamingState(prevChat, nextChat) {
+  if (!prevChat || !nextChat || !Array.isArray(prevChat.members) || !Array.isArray(nextChat.members)) {
+    return;
+  }
+  const mods = typeof getWorkbenchModules === "function" ? getWorkbenchModules() : null;
+  if (mods?.mergeMembersPreservingStreaming) {
+    nextChat.members = mods.mergeMembersPreservingStreaming(prevChat.members, nextChat.members);
+    return;
+  }
+  const prevById = new Map(prevChat.members.filter((m) => m && m.id !== undefined).map((m) => [String(m.id), m]));
+  nextChat.members = nextChat.members.map((nextM) => {
+    if (!nextM || nextM.id === undefined) return nextM;
+    const prevM = prevById.get(String(nextM.id));
+    const prevRt = prevM?.runtime;
+    const nextRt = nextM.runtime;
+    const prevActive = Boolean(prevRt && (prevRt.busy || prevRt.inTurn));
+    const nextActive = nextRt
+      ? nextRt.busy === undefined && nextRt.inTurn === undefined
+        ? true
+        : Boolean(nextRt.busy || nextRt.inTurn)
+      : true;
+    if (!prevActive || !nextActive) return nextM;
+    const prevSeq = Number(prevRt.liveStreamSeq || 0);
+    const nextSeq = Number(nextRt?.liveStreamSeq || 0);
+    const incomingSeqOlder = prevSeq > 0 && nextSeq < prevSeq;
+    const incomingNewerSeq = prevSeq > 0 && nextSeq > prevSeq;
+    const mergedRt = nextRt ? { ...nextRt } : { ...prevRt };
+    if (incomingSeqOlder) mergedRt.liveStreamSeq = prevSeq;
+    const prevText = typeof prevRt.liveStreamingText === "string" ? prevRt.liveStreamingText : "";
+    const nextText = typeof nextRt?.liveStreamingText === "string" ? nextRt.liveStreamingText : "";
+    if (prevText.length > 0 && (incomingSeqOlder || (!incomingNewerSeq && nextText.length < prevText.length))) {
+      mergedRt.liveStreamingText = prevText;
+    }
+    const prevThink = typeof prevRt.liveThinkingText === "string" ? prevRt.liveThinkingText : "";
+    const nextThink = typeof nextRt?.liveThinkingText === "string" ? nextRt.liveThinkingText : "";
+    if (prevThink.length > 0 && (incomingSeqOlder || (!incomingNewerSeq && nextThink.length < prevThink.length))) {
+      mergedRt.liveThinkingText = prevThink;
+    }
+    if (
+      Array.isArray(prevRt.liveWorkLog) &&
+      prevRt.liveWorkLog.length > 0 &&
+      (!Array.isArray(nextRt?.liveWorkLog) ||
+        nextRt.liveWorkLog.length === 0 ||
+        incomingSeqOlder ||
+        (!incomingNewerSeq && nextRt.liveWorkLog.length < prevRt.liveWorkLog.length))
+    ) {
+      mergedRt.liveWorkLog = prevRt.liveWorkLog;
+    }
+    return { ...nextM, runtime: mergedRt };
+  });
+}
+
+function carryForwardChatSyncState(prevChat, nextChat) {
+  if (!prevChat || !nextChat) return;
+  if (Number(prevChat._lastSeenMessageUpdatedAt || 0) > Number(nextChat._lastSeenMessageUpdatedAt || 0)) {
+    nextChat._lastSeenMessageUpdatedAt = prevChat._lastSeenMessageUpdatedAt;
+  }
+  if (prevChat._lastSeenUpdatedMessageId && !nextChat._lastSeenUpdatedMessageId) {
+    nextChat._lastSeenUpdatedMessageId = prevChat._lastSeenUpdatedMessageId;
+  }
+}
 
 const _uiFlushState = {
   rafId: 0,
@@ -21340,18 +21582,24 @@ function scheduleUiFlush({ status = false, sidebar = false, workspace = false, a
   }
 }
 
-async function ensureChatHydrated(chatId, { force = false } = {}) {
+async function ensureChatHydrated(chatId, { force = false, _followUpDepth = 0 } = {}) {
   const cid = String(chatId || "").trim();
   if (!cid) return null;
   const existing = state.chats.find((c) => c.id === cid);
-  if (existing && !existing._summary && !force) return existing;
+  const shouldForce = Boolean(force || existing?._timelineStale);
+  if (existing && !existing._summary && !shouldForce) return existing;
   if (_chatHydratePromises.has(cid)) return _chatHydratePromises.get(cid);
+  const startDirtyRev = Number(existing?._timelineDirtyRev || 0);
+  const wasStale = Boolean(shouldForce && existing && !existing._summary);
+  let needsFollowUp = false;
   _chatHydrateErrors.delete(cid);
   const p = api(`/api/chats/${encodeURIComponent(cid)}`)
     .then((res) => {
       if (res?.chat) {
         const cur = state.chats.find((c) => c.id === cid);
+        const allowOverwrite = Boolean(shouldForce || cur?._timelineStale || cur?._summary);
         if (
+          !allowOverwrite &&
           cur &&
           !cur._summary &&
           (cur.updatedAt || 0) >= (res.chat.updatedAt || 0) &&
@@ -21359,8 +21607,56 @@ async function ensureChatHydrated(chatId, { force = false } = {}) {
         ) {
           return cur;
         }
-        upsertChatInState(res.chat);
-        return res.chat;
+        const nextChat = res.chat;
+        if (cur) {
+          preserveChatStreamingState(cur, nextChat);
+          carryForwardChatSyncState(cur, nextChat);
+        }
+        const curDirtyRev = Number(cur?._timelineDirtyRev || 0);
+        const changedDuringFetch = curDirtyRev > startDirtyRev;
+        if (changedDuringFetch && cur) {
+          const pendingGaps = cur._pendingGapMsgIds instanceof Set ? cur._pendingGapMsgIds : null;
+          const missingGaps = new Set();
+          if (pendingGaps) {
+            for (const gapId of pendingGaps) {
+              if (!hasMessageInTimeline(nextChat, gapId)) {
+                missingGaps.add(gapId);
+              }
+            }
+          }
+          const updatedDuringFetch = Boolean(cur._timelineUpdatedDuringFetch);
+          const caughtUp = missingGaps.size === 0 && !updatedDuringFetch;
+          nextChat._timelineDirtyRev = curDirtyRev;
+          if (caughtUp) {
+            nextChat._timelineStale = false;
+            nextChat._timelineUpdatedDuringFetch = false;
+            nextChat._pendingGapMsgIds = new Set();
+            cancelChatSelfHealTimer(cid);
+          } else {
+            nextChat._timelineStale = true;
+            nextChat._timelineUpdatedDuringFetch = updatedDuringFetch;
+            nextChat._pendingGapMsgIds = missingGaps;
+            if (_followUpDepth < CHAT_MAX_HYDRATE_FOLLOWUPS) {
+              needsFollowUp = true;
+            }
+          }
+        } else {
+          nextChat._timelineStale = false;
+          nextChat._timelineDirtyRev = curDirtyRev;
+          nextChat._timelineUpdatedDuringFetch = false;
+          nextChat._pendingGapMsgIds = new Set();
+          cancelChatSelfHealTimer(cid);
+        }
+        if (wasStale && state.slotKeys) {
+          if (state.activeView?.kind === "chat" && state.activeView.id === cid) {
+            state.slotKeys.primary = "";
+          }
+          if (state.splitView && state.secondaryView?.kind === "chat" && state.secondaryView.id === cid) {
+            state.slotKeys.secondary = "";
+          }
+        }
+        upsertChatInState(nextChat);
+        return nextChat;
       }
       _chatHydrateErrors.set(cid, "未返回有效对话数据");
       renderWorkspace({ force: true });
@@ -21375,6 +21671,9 @@ async function ensureChatHydrated(chatId, { force = false } = {}) {
     })
     .finally(() => {
       _chatHydratePromises.delete(cid);
+      if (needsFollowUp) {
+        void ensureChatHydrated(cid, { force: true, _followUpDepth: _followUpDepth + 1 });
+      }
     });
   _chatHydratePromises.set(cid, p);
   return p;
@@ -21588,8 +21887,11 @@ async function loadInitialData() {
       ...incomingChats.map((incoming) => {
         if (!incoming?._summary) return incoming;
         const prev = prevFullById.get(incoming.id);
-        if (prev && Number(prev.updatedAt || 0) >= Number(incoming.updatedAt || 0)) {
-          return { ...prev, ...incoming, _summary: false, timeline: prev.timeline };
+        if (prev) {
+          if (isCleanSummaryMatch(prev, incoming, { requireExactUpdatedAt: false })) {
+            return { ...prev, ...incoming, _summary: false, _timelineStale: false, timeline: prev.timeline };
+          }
+          return { ...prev, ...incoming, _summary: false, _timelineStale: true, timeline: prev.timeline };
         }
         return incoming;
       }),
@@ -21611,11 +21913,15 @@ async function loadInitialData() {
 
     if (state.activeView?.kind === "chat") {
       const activeChat = state.chats.find((c) => c.id === state.activeView.id);
-      if (activeChat?._summary) void ensureChatHydrated(activeChat.id);
+      if (activeChat?._summary || activeChat?._timelineStale) {
+        void ensureChatHydrated(activeChat.id, { force: Boolean(activeChat._timelineStale) });
+      }
     }
     if (state.splitView && state.secondaryView?.kind === "chat") {
       const secChat = state.chats.find((c) => c.id === state.secondaryView.id);
-      if (secChat?._summary) void ensureChatHydrated(secChat.id);
+      if (secChat?._summary || secChat?._timelineStale) {
+        void ensureChatHydrated(secChat.id, { force: Boolean(secChat._timelineStale) });
+      }
     }
 
     if (state.activeView?.kind === "new" && document.activeElement === document.body && !isMobileTouchDevice()) {
@@ -21700,12 +22006,11 @@ async function refreshStateAfterReconnect({ force = false } = {}) {
         .map((incoming) => {
           if (!incoming?._summary) return incoming;
           const prev = prevFullById.get(incoming.id);
-          if (
-            prev &&
-            (prev.updatedAt || 0) === (incoming.updatedAt || 0) &&
-            (prev.timeline?.length || 0) === (incoming.timelineCount ?? prev.timeline?.length ?? 0)
-          ) {
-            return { ...prev, ...incoming, _summary: false, timeline: prev.timeline };
+          if (prev) {
+            if (isCleanSummaryMatch(prev, incoming, { requireExactUpdatedAt: true })) {
+              return { ...prev, ...incoming, _summary: false, _timelineStale: false, timeline: prev.timeline };
+            }
+            return { ...prev, ...incoming, _summary: false, _timelineStale: true, timeline: prev.timeline };
           }
           return incoming;
         })
@@ -21715,6 +22020,15 @@ async function refreshStateAfterReconnect({ force = false } = {}) {
     for (const hydratedRes of [activeChatRes, secChatRes]) {
       if (hydratedRes?.chat) {
         const idx = state.chats.findIndex((c) => c.id === hydratedRes.chat.id);
+        const prev = idx >= 0 ? state.chats[idx] : null;
+        if (prev) {
+          preserveChatStreamingState(prev, hydratedRes.chat);
+          carryForwardChatSyncState(prev, hydratedRes.chat);
+        }
+        hydratedRes.chat._timelineStale = false;
+        hydratedRes.chat._timelineUpdatedDuringFetch = false;
+        hydratedRes.chat._pendingGapMsgIds = new Set();
+        cancelChatSelfHealTimer(hydratedRes.chat.id);
         if (idx >= 0) state.chats[idx] = hydratedRes.chat;
         else state.chats.unshift(hydratedRes.chat);
       }
@@ -21892,8 +22206,14 @@ function reportActiveFocusToServer({ immediate = false } = {}) {
   const reporter = getFocusReporter();
   if (!reporter) return false;
   const activeChatIds = getVisibleActiveChatIds();
+  const sortedIds = Array.from(
+    new Set(activeChatIds.map((id) => String(id || "").trim()).filter(Boolean)),
+  ).sort();
+  const nextKey = sortedIds.join("\0");
+  const prevReported = typeof reporter.getLastReported === "function" ? reporter.getLastReported() : null;
+  const focusChanged = Array.isArray(prevReported) ? prevReported.join("\0") !== nextKey : false;
   const scheduled = reporter.report(activeChatIds, { clientId: sseClientId });
-  if (immediate) {
+  if (immediate || (scheduled && focusChanged)) {
     void reporter.flush?.();
   }
   return scheduled;
@@ -22599,6 +22919,48 @@ function handleSseMessageAppendedEvent(payload) {
     api(`/api/chats/${encodeURIComponent(cid)}/read`, { method: "POST" }).catch(() => {});
   }
 
+  // Never let a single SSE message replace the loading skeleton of a still-unhydrated summary chat.
+  const isSkeletonLoading = visiblePanes.some(({ container }) =>
+    Boolean(container?.querySelector?.('[data-chat-loading-skeleton="1"]')),
+  );
+  if (localChat._summary || isSkeletonLoading) {
+    const incomingMsg = payload.message;
+    const nextUpdatedAt = Number(effectivePayload.updatedAt || incomingMsg.ts || 0);
+    if (nextUpdatedAt > Number(localChat.updatedAt || 0)) {
+      localChat.updatedAt = nextUpdatedAt;
+    }
+    if (effectivePayload.unreadCount !== undefined) {
+      localChat.unreadCount = effectivePayload.unreadCount;
+    }
+    if (effectivePayload.lastMessagePreview !== undefined) {
+      localChat.lastMessagePreview = effectivePayload.lastMessagePreview;
+    }
+    if (incomingMsg.id !== undefined && incomingMsg.id !== null) {
+      localChat.lastMessageId = String(incomingMsg.id);
+    }
+    if (incomingMsg.ts !== undefined) {
+      localChat.lastMessageUpdatedAt = Number(incomingMsg.ts || 0);
+    }
+    if (typeof markChatTimelineGap === "function") {
+      markChatTimelineGap(localChat, incomingMsg.id);
+    } else {
+      localChat._timelineStale = true;
+    }
+    if (isViewing && typeof ensureChatHydrated === "function") {
+      void ensureChatHydrated(cid, { force: Boolean(!localChat._summary && localChat._timelineStale) });
+    }
+    window.AgentWorkbench?.onChatUpdated?.(localChat);
+    const prevOrder = state.chats.map((c) => c.id).join(",");
+    state.chats.sort(compareCollabChatsDesc);
+    const nextOrder = state.chats.map((c) => c.id).join(",");
+    if (prevOrder !== nextOrder) {
+      renderSidebar();
+    } else if (!patchSingleCollabSidebarRow(localChat)) {
+      renderSidebar();
+    }
+    return true;
+  }
+
   const mods = getWorkbenchModules();
   let res;
   if (mods?.applyMessageAppended) {
@@ -22616,6 +22978,10 @@ function handleSseMessageAppendedEvent(payload) {
     if (effectivePayload.updatedAt) localChat.updatedAt = effectivePayload.updatedAt;
     if (effectivePayload.unreadCount !== undefined) localChat.unreadCount = effectivePayload.unreadCount;
     if (effectivePayload.lastMessagePreview !== undefined) localChat.lastMessagePreview = effectivePayload.lastMessagePreview;
+  }
+
+  if (typeof clearChatTimelineGap === "function") {
+    clearChatTimelineGap(localChat, payload.message.id);
   }
 
   const msg = payload.message;
@@ -22800,6 +23166,23 @@ function handleSseMessageUpdatedEvent(payload) {
       changed = true;
     }
   }
+  const hasTargetMsg =
+    typeof hasMessageInTimeline === "function"
+      ? hasMessageInTimeline(localChat, messageId)
+      : Array.isArray(localChat.timeline) && localChat.timeline.some((m) => m && String(m.id) === messageId);
+  if (!localChat._summary && hasTargetMsg) {
+    const incomingMsgUpdatedAt = Number(payload.messageUpdatedAt || 0);
+    if (typeof recordRecentMessageUpdate === "function") {
+      recordRecentMessageUpdate(cid, messageId, incomingMsgUpdatedAt);
+    }
+    localChat._lastSeenUpdatedMessageId = messageId;
+    if (incomingMsgUpdatedAt > Number(localChat._lastSeenMessageUpdatedAt || 0)) {
+      localChat._lastSeenMessageUpdatedAt = incomingMsgUpdatedAt;
+    }
+    if (typeof clearChatTimelineGap === "function") {
+      clearChatTimelineGap(localChat, messageId, { isUpdate: true, serverUpdatedAt: incomingMsgUpdatedAt });
+    }
+  }
   if (!changed) return false;
 
   const updatedMsg = (localChat.timeline || []).find((m) => m && m.id === messageId);
@@ -22885,12 +23268,15 @@ function scheduleChatsSummarySync() {
             const prev = prevFullById.get(incoming.id);
             if (prev) {
               if (
-                (prev.updatedAt || 0) === (incoming.updatedAt || 0) &&
-                (prev.timeline?.length || 0) === (incoming.timelineCount ?? prev.timeline?.length ?? 0)
+                typeof isCleanSummaryMatch === "function"
+                  ? isCleanSummaryMatch(prev, incoming, { requireExactUpdatedAt: true })
+                  : !prev._timelineStale &&
+                    (prev.updatedAt || 0) === (incoming.updatedAt || 0) &&
+                    (prev.timeline?.length || 0) === (incoming.timelineCount ?? prev.timeline?.length ?? 0)
               ) {
-                return { ...prev, ...incoming, _summary: false, timeline: prev.timeline };
+                return { ...prev, ...incoming, _summary: false, _timelineStale: false, timeline: prev.timeline };
               }
-              return prev;
+              return { ...prev, ...incoming, _summary: false, _timelineStale: true, timeline: prev.timeline };
             }
             return incoming;
           })
@@ -22962,6 +23348,9 @@ function handleSseChatMetaDeltaEvent(payload) {
 
   const patch = rawPatch;
   const needsResync = Boolean(patch.needsResync);
+  const incomingLastMsgId = String(patch.lastMessageId || patch.lastMessagePreview?.id || "").trim();
+  const incomingLastUpdatedMsgId = String(patch.lastUpdatedMessageId || "").trim();
+  const incomingLastMsgUpdatedAt = Number(patch.lastMessageUpdatedAt || 0);
   delete patch.chatId;
   delete patch.timeline;
   delete patch._summary;
@@ -22978,27 +23367,92 @@ function handleSseChatMetaDeltaEvent(payload) {
     api(`/api/chats/${encodeURIComponent(cid)}/read`, { method: "POST" }).catch(() => {});
   }
 
+  const prevSeenMsgUpdatedAt = Number(localChat._lastSeenMessageUpdatedAt || 0);
+  const prevSeenUpdatedMsgId = String(localChat._lastSeenUpdatedMessageId || "");
+  const isMsgAlreadyInTimeline = incomingLastMsgId
+    ? typeof hasMessageInTimeline === "function"
+      ? hasMessageInTimeline(localChat, incomingLastMsgId)
+      : Array.isArray(localChat.timeline) &&
+        localChat.timeline.some((m) => m && m.id !== undefined && String(m.id) === incomingLastMsgId)
+    : true;
+  const hasNewMessageSignal = Boolean(!localChat._summary && incomingLastMsgId && !isMsgAlreadyInTimeline);
+  const hasMsgUpdateSignal = Boolean(
+    !localChat._summary &&
+      incomingLastUpdatedMsgId &&
+      (incomingLastMsgUpdatedAt > prevSeenMsgUpdatedAt || incomingLastUpdatedMsgId !== prevSeenUpdatedMsgId),
+  );
+  const hasTimestampOnlyUpdateSignal = Boolean(
+    !localChat._summary &&
+      !incomingLastMsgId &&
+      !incomingLastUpdatedMsgId &&
+      incomingLastMsgUpdatedAt > 0 &&
+      incomingLastMsgUpdatedAt > prevSeenMsgUpdatedAt,
+  );
+  const recentUpdate =
+    hasMsgUpdateSignal && typeof getRecentMessageUpdate === "function"
+      ? getRecentMessageUpdate(cid, incomingLastUpdatedMsgId)
+      : null;
+  const alreadyAppliedUpdate = Boolean(
+    recentUpdate &&
+      ((incomingLastMsgUpdatedAt > 0 && recentUpdate.serverTs >= incomingLastMsgUpdatedAt) ||
+        (incomingLastMsgUpdatedAt <= 0 && Date.now() - Number(recentUpdate.localTs || 0) < 3000)),
+  );
+  if (hasMsgUpdateSignal || hasTimestampOnlyUpdateSignal) {
+    if (incomingLastUpdatedMsgId) {
+      localChat._lastSeenUpdatedMessageId = incomingLastUpdatedMsgId;
+    }
+    if (incomingLastMsgUpdatedAt > prevSeenMsgUpdatedAt) {
+      localChat._lastSeenMessageUpdatedAt = incomingLastMsgUpdatedAt;
+    }
+  }
+
   const mods = getWorkbenchModules();
   const changed = mods?.applyChatMetaDelta ? mods.applyChatMetaDelta(localChat, patch) : (() => {
     let dirty = false;
     for (const [k, v] of Object.entries(patch)) {
       if (k === "timeline" || k === "_summary" || k === "timelineCount" || k === "checkpointsCount" || v === undefined) continue;
-      if (localChat[k] !== v) {
-        localChat[k] = v;
+      let nextVal = v;
+      if (k === "members" && Array.isArray(nextVal) && Array.isArray(localChat.members)) {
+        const tmpNext = { members: nextVal };
+        if (typeof preserveChatStreamingState === "function") {
+          preserveChatStreamingState(localChat, tmpNext);
+          nextVal = tmpNext.members;
+        }
+      }
+      if (localChat[k] !== nextVal) {
+        localChat[k] = nextVal;
         dirty = true;
       }
     }
     return dirty;
   })();
 
+  let markedTimelineStale = false;
   if (needsResync) {
     if (visiblePanes.length > 0 && typeof ensureChatHydrated === "function") {
+      localChat._timelineStale = true;
+      markedTimelineStale = true;
       void ensureChatHydrated(cid, { force: true });
     } else if (visiblePanes.length === 0) {
+      localChat._timelineStale = true;
       localChat._summary = true;
+      markedTimelineStale = true;
+    }
+  } else if (hasNewMessageSignal || (hasMsgUpdateSignal && !alreadyAppliedUpdate) || hasTimestampOnlyUpdateSignal) {
+    const isUpdateGap = Boolean((hasMsgUpdateSignal && !alreadyAppliedUpdate) || hasTimestampOnlyUpdateSignal);
+    if (typeof markChatTimelineGap === "function") {
+      if (hasNewMessageSignal) markChatTimelineGap(localChat, incomingLastMsgId, { isUpdate: false });
+      if (isUpdateGap) markChatTimelineGap(localChat, incomingLastUpdatedMsgId, { isUpdate: true });
+    } else {
+      localChat._timelineStale = true;
+    }
+    markedTimelineStale = true;
+    if (visiblePanes.length > 0 && typeof scheduleChatSelfHeal === "function") {
+      scheduleChatSelfHeal(cid);
     }
   }
-  if (!changed && !needsResync) return false;
+
+  if (!changed && !needsResync && !markedTimelineStale) return false;
 
   const hasStructuralPatchKey =
     patch.pinned !== undefined ||
@@ -23134,37 +23588,49 @@ function connectSse() {
         getFocusReporter()?.reset?.();
         reportActiveFocusToServer({ immediate: true });
       }
-    } catch {}
+    } catch (err) {
+      console.warn("[sse] sse_hello handler error:", err);
+    }
   });
 
   es.addEventListener("turn_stream", (ev) => {
     try {
       handleSseTurnStreamEvent(JSON.parse(ev.data));
-    } catch {}
+    } catch (err) {
+      console.warn("[sse] turn_stream handler error:", err);
+    }
   });
 
   es.addEventListener("member_progress", (ev) => {
     try {
       handleSseMemberProgressEvent(JSON.parse(ev.data));
-    } catch {}
+    } catch (err) {
+      console.warn("[sse] member_progress handler error:", err);
+    }
   });
 
   es.addEventListener("message_appended", (ev) => {
     try {
       handleSseMessageAppendedEvent(JSON.parse(ev.data));
-    } catch {}
+    } catch (err) {
+      console.warn("[sse] message_appended handler error:", err);
+    }
   });
 
   es.addEventListener("message_updated", (ev) => {
     try {
       handleSseMessageUpdatedEvent(JSON.parse(ev.data));
-    } catch {}
+    } catch (err) {
+      console.warn("[sse] message_updated handler error:", err);
+    }
   });
 
   es.addEventListener("chat_meta_delta", (ev) => {
     try {
       handleSseChatMetaDeltaEvent(JSON.parse(ev.data));
-    } catch {}
+    } catch (err) {
+      console.warn("[sse] chat_meta_delta handler error:", err);
+    }
   });
 
   es.onerror = () => {
@@ -23196,7 +23662,9 @@ function connectSse() {
         state.status?.workbenchActivity?.nativeDisplayState,
       );
       scheduleUiFlush({ status: true });
-    } catch {}
+    } catch (err) {
+      console.warn("[sse] status handler error:", err);
+    }
   });
 
   es.addEventListener("workspaces_updated", (ev) => {
@@ -23208,7 +23676,9 @@ function connectSse() {
           ? payload
           : null;
       if (list) applyWorkspacesFromServer(list);
-    } catch {}
+    } catch (err) {
+      console.warn("[sse] workspaces_updated handler error:", err);
+    }
   });
 
   es.addEventListener("chat_created", (ev) => {
@@ -23218,7 +23688,9 @@ function connectSse() {
       if (!chat || !chat.id) return;
       upsertChatInState(chat, { defer: true });
       window.WorkbenchInboxPanel?.handleEvent?.({ type: "chat_updated", chatId: chat.id, chat });
-    } catch {}
+    } catch (err) {
+      console.warn("[sse] chat_created handler error:", err);
+    }
   });
 
   es.addEventListener("chat_updated", (ev) => {
@@ -23262,7 +23734,9 @@ function connectSse() {
         }
       }
       window.WorkbenchInboxPanel?.handleEvent?.({ type: "chat_updated", chatId: chat.id, chat });
-    } catch {}
+    } catch (err) {
+      console.warn("[sse] chat_updated handler error:", err);
+    }
   });
 
   es.addEventListener("context_compacting", (ev) => {
@@ -23284,7 +23758,9 @@ function connectSse() {
       if (state.splitView && state.secondaryView?.kind === "chat" && state.secondaryView.id === cid) {
         syncContextMeterForContainer(document.getElementById("secondaryPane"), localChat);
       }
-    } catch {}
+    } catch (err) {
+      console.warn("[sse] context_compacting handler error:", err);
+    }
   });
 
   es.addEventListener("context_compacted", (ev) => {
@@ -23312,14 +23788,18 @@ function connectSse() {
           syncContextMeterForContainer(document.getElementById("secondaryPane"), targetChat);
         }
       }
-    } catch {}
+    } catch (err) {
+      console.warn("[sse] context_compacted handler error:", err);
+    }
   });
 
   es.addEventListener("chat_removed", (ev) => {
     try {
       const payload = JSON.parse(ev.data);
       removeChatFromLocalState(payload.chatId);
-    } catch {}
+    } catch (err) {
+      console.warn("[sse] chat_removed handler error:", err);
+    }
   });
 
   es.addEventListener("audit", (ev) => {
@@ -23363,19 +23843,25 @@ function connectSse() {
       if (patchRes.needsReload) {
         scheduleAutoReplyChatsReload();
       }
-    } catch {}
+    } catch (err) {
+      console.warn("[sse] audit handler error:", err);
+    }
   });
 
   es.addEventListener("log", (ev) => {
     try {
       appendLog(JSON.parse(ev.data));
-    } catch {}
+    } catch (err) {
+      console.warn("[sse] log handler error:", err);
+    }
   });
 
   es.addEventListener("preview_server", (ev) => {
     try {
       window.AgentWorkbench?.onPreviewServerEvent?.(JSON.parse(ev.data));
-    } catch {}
+    } catch (err) {
+      console.warn("[sse] preview_server handler error:", err);
+    }
   });
 
   es.addEventListener("resource_updated", (ev) => {
@@ -23396,7 +23882,9 @@ function connectSse() {
       }
       window.AgentWorkbench?.onResourceUpdatedEvent?.(payload);
       if (targetChat) syncChatWorkbenchBadgeInDom(targetChat);
-    } catch {}
+    } catch (err) {
+      console.warn("[sse] resource_updated handler error:", err);
+    }
   });
 
   es.addEventListener("browser_cmd", (ev) => {
@@ -23404,19 +23892,25 @@ function connectSse() {
       // Never let a mobile/remote non-native browser steal desktop WKWebView automation commands
       if (!isNativeDesktopApp() && isRemoteOrMobileClient()) return;
       void window.AgentWorkbench?.handleBrowserCommand?.(JSON.parse(ev.data));
-    } catch {}
+    } catch (err) {
+      console.warn("[sse] browser_cmd handler error:", err);
+    }
   });
 
   es.addEventListener("browser_telemetry", (ev) => {
     try {
       window.AgentWorkbench?.onBrowserTelemetryEvent?.(JSON.parse(ev.data));
-    } catch {}
+    } catch (err) {
+      console.warn("[sse] browser_telemetry handler error:", err);
+    }
   });
 
   es.addEventListener("browser_native_activity", (ev) => {
     try {
       window.AgentWorkbench?.onNativeBrowserActivityEvent?.(JSON.parse(ev.data));
-    } catch {}
+    } catch (err) {
+      console.warn("[sse] browser_native_activity handler error:", err);
+    }
   });
 
   es.addEventListener("browser_watch_updated", (ev) => {
@@ -23439,19 +23933,25 @@ function connectSse() {
           syncLocalChatCachedWatches(cid, latest);
         }
       }
-    } catch {}
+    } catch (err) {
+      console.warn("[sse] browser_watch_updated handler error:", err);
+    }
   });
 
   es.addEventListener("memory_updated", (ev) => {
     try {
       window.WorkbenchMemoryPanel?.onMemoryUpdatedEvent?.(JSON.parse(ev.data));
-    } catch {}
+    } catch (err) {
+      console.warn("[sse] memory_updated handler error:", err);
+    }
   });
 
   es.addEventListener("memory_distill_status", (ev) => {
     try {
       window.WorkbenchMemoryPanel?.onDistillStatusEvent?.(JSON.parse(ev.data));
-    } catch {}
+    } catch (err) {
+      console.warn("[sse] memory_distill_status handler error:", err);
+    }
   });
 
   // Terminal PTY live stream events
@@ -23459,7 +23959,9 @@ function connectSse() {
     try {
       const data = JSON.parse(ev.data);
       window.WorkbenchTerminalTab?.handleEvent?.({ type, ...data });
-    } catch {}
+    } catch (err) {
+      console.warn(`[sse] ${type} handler error:`, err);
+    }
   };
   es.addEventListener("terminal_output", forwardTerminalEvent("terminal_output"));
   es.addEventListener("terminal_exit", forwardTerminalEvent("terminal_exit"));
@@ -23506,7 +24008,9 @@ function connectSse() {
       } else if (type === "automation_run_failed" || type === "automation_failed") {
         window.WorkbenchInboxPanel?.handleEvent?.({ type, ...data });
       }
-    } catch {}
+    } catch (err) {
+      console.warn(`[sse] ${type} handler error:`, err);
+    }
   };
   for (const autoEvType of [
     "automation_created",
@@ -23535,7 +24039,9 @@ function connectSse() {
         const panelBadge = resolveInboxBadgeCount(null);
         if (panelBadge !== null) syncSidebarInboxBadge(panelBadge);
       }
-    } catch {}
+    } catch (err) {
+      console.warn(`[sse] ${type} handler error:`, err);
+    }
   };
   es.addEventListener("inbox_updated", forwardInboxEvent("inbox_updated"));
   es.addEventListener("inbox_snapshot", forwardInboxEvent("inbox_snapshot"));
@@ -23588,7 +24094,9 @@ function connectSse() {
         ]);
       }
       window.WorkbenchInboxPanel?.handleEvent?.({ type, ...data });
-    } catch {}
+    } catch (err) {
+      console.warn(`[sse] ${type} handler error:`, err);
+    }
   };
   for (const permEvType of [
     "permission_requested",
@@ -23603,7 +24111,9 @@ function connectSse() {
     try {
       const payload = JSON.parse(ev.data);
       window.WorkbenchLockedUse?.applyStatus?.(payload);
-    } catch {}
+    } catch (err) {
+      console.warn("[sse] locked_use_updated handler error:", err);
+    }
   });
 
   es.addEventListener("desktop_notify", (ev) => {
@@ -23647,7 +24157,9 @@ function connectSse() {
           } catch {}
         };
       }
-    } catch {}
+    } catch (err) {
+      console.warn("[sse] desktop_notify handler error:", err);
+    }
   });
 }
 

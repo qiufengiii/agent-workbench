@@ -92,6 +92,95 @@ function findIndexFromTail(arr, predicate) {
 }
 
 /**
+ * Preserve client-side active streaming buffers when replacing a member object
+ * from a coarser server snapshot (`chat_meta_delta` or REST hydrate).
+ * Only retains local buffers while both local and incoming states indicate the
+ * member is still active (`busy` / `inTurn`).
+ */
+export function mergeMemberStreamingRuntime(prevMember, nextMember) {
+  if (!prevMember || !nextMember || typeof prevMember !== "object" || typeof nextMember !== "object") {
+    return nextMember;
+  }
+  const prevRt = prevMember.runtime && typeof prevMember.runtime === "object" ? prevMember.runtime : null;
+  const nextRt = nextMember.runtime && typeof nextMember.runtime === "object" ? nextMember.runtime : null;
+  const prevActive = Boolean(prevRt && (prevRt.busy || prevRt.inTurn));
+  if (!prevActive) return nextMember;
+  const nextActive = nextRt
+    ? nextRt.busy === undefined && nextRt.inTurn === undefined
+      ? true
+      : Boolean(nextRt.busy || nextRt.inTurn)
+    : true;
+  if (!nextActive) return nextMember;
+
+  const prevSeq = Number(prevRt.liveStreamSeq || 0);
+  const nextSeq = Number(nextRt?.liveStreamSeq || 0);
+  const incomingSeqOlder = prevSeq > 0 && nextSeq < prevSeq;
+  const incomingNewerSeq = prevSeq > 0 && nextSeq > prevSeq;
+
+  let mergedRt = nextRt ? null : { ...prevRt };
+  const ensureMerged = () => {
+    if (!mergedRt) mergedRt = { ...nextRt };
+    return mergedRt;
+  };
+
+  if (incomingSeqOlder) {
+    ensureMerged().liveStreamSeq = prevSeq;
+  }
+
+  const prevText = typeof prevRt.liveStreamingText === "string" ? prevRt.liveStreamingText : "";
+  const nextText = typeof nextRt?.liveStreamingText === "string" ? nextRt.liveStreamingText : "";
+  if (prevText.length > 0 && (incomingSeqOlder || (!incomingNewerSeq && nextText.length < prevText.length))) {
+    ensureMerged().liveStreamingText = prevText;
+  }
+
+  const prevThink = typeof prevRt.liveThinkingText === "string" ? prevRt.liveThinkingText : "";
+  const nextThink = typeof nextRt?.liveThinkingText === "string" ? nextRt.liveThinkingText : "";
+  if (prevThink.length > 0 && (incomingSeqOlder || (!incomingNewerSeq && nextThink.length < prevThink.length))) {
+    ensureMerged().liveThinkingText = prevThink;
+  }
+
+  if (
+    Array.isArray(prevRt.liveWorkLog) &&
+    prevRt.liveWorkLog.length > 0 &&
+    (!Array.isArray(nextRt?.liveWorkLog) ||
+      nextRt.liveWorkLog.length === 0 ||
+      incomingSeqOlder ||
+      (!incomingNewerSeq && nextRt.liveWorkLog.length < prevRt.liveWorkLog.length))
+  ) {
+    ensureMerged().liveWorkLog = prevRt.liveWorkLog;
+  }
+
+  if (!mergedRt) return nextMember;
+  return { ...nextMember, runtime: mergedRt };
+}
+
+/**
+ * Merge incoming `members` array against local `prevMembers`, preserving active
+ * in-flight streaming runtime fields for matching member IDs.
+ */
+export function mergeMembersPreservingStreaming(prevMembers, nextMembers) {
+  if (!Array.isArray(nextMembers)) return nextMembers;
+  if (!Array.isArray(prevMembers) || prevMembers.length === 0) return nextMembers;
+  const prevById = new Map();
+  for (let i = 0; i < prevMembers.length; i++) {
+    const m = prevMembers[i];
+    if (m && m.id !== undefined && m.id !== null) {
+      prevById.set(String(m.id), m);
+    }
+  }
+  let anyMerged = false;
+  const out = nextMembers.map((nextMember) => {
+    if (!nextMember || nextMember.id === undefined || nextMember.id === null) return nextMember;
+    const prevMember = prevById.get(String(nextMember.id));
+    if (!prevMember) return nextMember;
+    const merged = mergeMemberStreamingRuntime(prevMember, nextMember);
+    if (merged !== nextMember) anyMerged = true;
+    return merged;
+  });
+  return anyMerged ? out : nextMembers;
+}
+
+/**
  * In-place minimal update for top-level chat metadata.
  * Never modifies or clones `chat.timeline`.
  *
@@ -108,8 +197,11 @@ export function applyChatMetaDelta(chat, patch) {
   for (let i = 0; i < keys.length; i++) {
     const key = keys[i];
     if (STRIPPED_META_KEYS.has(key) || UNSAFE_KEYS.has(key)) continue;
-    const nextVal = patch[key];
+    let nextVal = patch[key];
     if (nextVal === undefined) continue;
+    if (key === "members" && Array.isArray(nextVal) && Array.isArray(chat.members)) {
+      nextVal = mergeMembersPreservingStreaming(chat.members, nextVal);
+    }
     if (shallowEqualValue(chat[key], nextVal)) continue;
     chat[key] = nextVal;
     changed = true;
@@ -1044,6 +1136,8 @@ if (typeof window !== "undefined") {
     applyMessageUpdated,
     applyMemberProgress,
     applyWorkLogPatch,
+    mergeMemberStreamingRuntime,
+    mergeMembersPreservingStreaming,
     StreamStateStore,
     createFocusReporter,
     dispatchSseDeltaEvent,
