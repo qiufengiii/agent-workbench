@@ -336,6 +336,7 @@ function createIsolationHarness({
   const docListeners = new Map();
   const createdForegroundIframes = [];
   const windowOpenCalls = [];
+  const toasts = [];
   let closeSplitViewCalls = 0;
 
   const body = createMockElement("body");
@@ -381,10 +382,12 @@ function createIsolationHarness({
         }
 
         const urlMatch = s.match(/data-wb-browser-url[^>]*value="([^"]*)"/i);
+        const urlPlaceholderMatch = s.match(/data-wb-browser-url[^>]*placeholder="([^"]*)"/i);
         const urlInput = createMockElement("input", elementOpts);
         urlInput.classList.add("wb-browser-url");
         urlInput.setAttribute("data-wb-browser-url", "");
         urlInput.value = urlMatch ? urlMatch[1] : "";
+        if (urlPlaceholderMatch) urlInput.setAttribute("placeholder", urlPlaceholderMatch[1]);
         bodyEl.appendChild(urlInput);
 
         const dropBtn = createMockElement("button", elementOpts);
@@ -679,8 +682,54 @@ function createIsolationHarness({
 
       // Omnibox launcher
       if (s.includes("data-wb-omni-list")) {
+        const omniInput = createMockElement("input", elementOpts);
+        omniInput.classList.add("wb-omnibox-input");
+        omniInput.setAttribute("data-wb-omnibox", "");
+        const omniValMatch = s.match(/data-wb-omnibox[^>]*value="([^"]*)"/i);
+        omniInput.value = omniValMatch ? omniValMatch[1] : "";
+        const omniPhMatch = s.match(/data-wb-omnibox[^>]*placeholder="([^"]*)"/i);
+        if (omniPhMatch) omniInput.setAttribute("placeholder", omniPhMatch[1]);
+        omniInput.focus = () => {
+          omniInput._focused = true;
+        };
+        bodyEl.appendChild(omniInput);
+
+        const clearBtn = createMockElement("button", elementOpts);
+        clearBtn.classList.add("wb-omnibox-clear");
+        const clearTag = s.match(/<button[^>]*data-wb-omni-clear[^>]*>/i)?.[0] || "";
+        if (/\bhidden\b/.test(clearTag)) clearBtn.classList.add("hidden");
+        clearBtn.setAttribute("data-wb-omni-clear", "");
+        bodyEl.appendChild(clearBtn);
+
         const omniList = createMockElement("div", elementOpts);
         omniList.setAttribute("data-wb-omni-list", "");
+        let _omniListHtml = "";
+        Object.defineProperty(omniList, "innerHTML", {
+          get() {
+            return _omniListHtml;
+          },
+          set(val) {
+            _omniListHtml = String(val ?? "");
+            omniList.children.length = 0;
+            const itemRe = /<button[^>]*data-omni-idx="(\d+)"[^>]*>([\s\S]*?)<\/button>/gi;
+            let im;
+            while ((im = itemRe.exec(_omniListHtml))) {
+              const btn = createMockElement("button", elementOpts);
+              btn.classList.add("wb-launcher-item");
+              if (/\bactive\b/.test(im[0].match(/^<button[^>]*class="([^"]*)"/i)?.[1] || "")) {
+                btn.classList.add("active");
+              }
+              btn.setAttribute("data-omni-idx", im[1]);
+              const titleMatch = im[2].match(/class="wb-launcher-item-title">([^<]*)</i);
+              const subMatch = im[2].match(/class="wb-launcher-item-sub">([^<]*)</i);
+              btn.textContent = titleMatch ? titleMatch[1] : "";
+              if (subMatch) btn.setAttribute("data-mock-sub", subMatch[1]);
+              omniList.appendChild(btn);
+            }
+          },
+        });
+        const initListMatch = s.match(/data-wb-omni-list>([\s\S]*?)<\/div>\s*<\/div>\s*$/i);
+        if (initListMatch) omniList.innerHTML = initListMatch[1];
         bodyEl.appendChild(omniList);
       }
 
@@ -891,7 +940,9 @@ function createIsolationHarness({
     fmtTime: () => "12:00:00",
     fmtShortAgo: () => "刚刚",
     shortDirLabel: (p) => String(p || "").split("/").pop() || String(p || ""),
-    showToast() {},
+    showToast(msg, isErr = false) {
+      toasts.push({ msg: String(msg ?? ""), isErr: Boolean(isErr) });
+    },
     closeSplitViewForWorkbench() {
       closeSplitViewCalls++;
       bridge.state.splitView = false;
@@ -955,6 +1006,7 @@ function createIsolationHarness({
     apiCalls,
     createdForegroundIframes,
     windowOpenCalls,
+    toasts,
     getSlotEl,
     getTabsEl,
     getBodyEl,
@@ -1897,7 +1949,7 @@ test("Static contract: app.js drag regions support multi-slot, workbench.css def
   assert.match(swiftSrc, /bwvIdx < mainIdx[\s\S]*?container\.addSubview\(bwv, positioned: \.above, relativeTo: mainWV\)/);
 });
 
-test("Slim tabbar & '+' quick-add dropdown: 2 top-level actions, native WKWebView avoidance, Escape/outside close, and compatibility attributes", async () => {
+test("Slim tabbar & '+' button: 2 top-level actions, direct new launcher tab, resets stale omnibox state, and removes add dropdown", async () => {
   const h = createIsolationHarness({ native: true, activeChatId: "chat_a" });
   h.wb.openTab("chat_a", { kind: "browser", url: "https://slim-tabbar.example/app", title: "App" });
   await waitMs(25);
@@ -1905,48 +1957,55 @@ test("Slim tabbar & '+' quick-add dropdown: 2 top-level actions, native WKWebVie
   const slotA = h.getSlotEl("chat_a");
   const actionsEl = slotA.querySelector(".wb-tabbar-actions");
   assert.ok(actionsEl, "Tabbar must render .wb-tabbar-actions");
-  assert.equal(actionsEl.children.length, 2, "Tabbar actions must slim down to exactly 2 top-level controls (+ wrap & hide button)");
+  assert.equal(actionsEl.children.length, 2, "Tabbar actions must contain exactly 2 top-level controls (+ button & hide button)");
 
   const addBtn = actionsEl.querySelector("[data-wb-tabbar-add-btn]");
   const addMenu = actionsEl.querySelector("[data-wb-tabbar-add-menu]");
   const hideBtn = actionsEl.querySelector("[data-wb-hide-panel]");
-  assert.ok(addBtn && addMenu && hideBtn);
-  assert.equal(addMenu.classList.contains("wb-browser-dropdown"), true, "'+' menu must carry .wb-browser-dropdown for native WKWebView avoidance");
-  assert.equal(addMenu.classList.contains("hidden"), true, "'+' menu starts closed");
+  assert.ok(addBtn && hideBtn, "Tabbar must render addBtn and hideBtn");
+  assert.equal(addMenu, null, "Tabbar '+' dropdown menu must be removed");
+  assert.equal(addBtn.hasAttribute("data-wb-new-tab"), true, "addBtn must carry data-wb-new-tab");
+  assert.equal(addBtn.hasAttribute("aria-haspopup"), false, "addBtn must not have aria-haspopup");
+  assert.equal(addBtn.hasAttribute("aria-expanded"), false, "addBtn must not have aria-expanded");
+  assert.equal(addBtn.getAttribute("title"), "新建标签页");
+  assert.equal(addBtn.getAttribute("aria-label"), "新建标签页");
 
-  // All expected quick-add compatibility selectors are inside the '+' menu
-  for (const attr of ["data-wb-new-browser-tab", "data-wb-open-terminal", "data-wb-open-files", "data-wb-open-review", "data-wb-new-tab"]) {
-    assert.ok(addMenu.querySelector(`[${attr}]`), `'+' menu must expose [${attr}]`);
+  for (const attr of ["data-wb-new-browser-tab", "data-wb-open-terminal", "data-wb-open-files", "data-wb-open-review"]) {
+    assert.equal(actionsEl.querySelector(`[${attr}]`), null, `Removed dropdown item [${attr}] must not exist in tabbar actions`);
   }
 
-  // Opening '+' menu hides native WKWebView immediately
-  const beforeOpen = h.nativeMessages.length;
+  // Seed stale omnibox state and open a browser dropdown before clicking '+'
+  const cs = h.wb._automation.getChatState("chat_a");
+  cs.omniboxQuery = "stale query";
+  cs.omniboxFiles = [{ name: "old.js", relPath: "src/old.js", path: "/tmp/old.js" }];
+  cs.omniboxSearching = true;
+  cs.omniboxActiveIdx = 2;
+  cs.omniboxTimer = setTimeout(() => {}, 5000);
+  const browserTab = cs.tabs.find((t) => t.kind === "browser");
+  const pane = h.wb._automation.getBrowserTabPane("chat_a", browserTab.id).paneEl;
+  const moreMenu = pane.querySelector("[data-wb-browser-more-menu]");
+  moreMenu.classList.remove("hidden");
+
+  // Clicking '+' directly opens and activates an independent launcher tab, closes open dropdowns, clears omnibox state, and focuses input
   addBtn.dispatchEvent({ type: "click", stopPropagation() {} });
-  assert.equal(addMenu.classList.contains("hidden"), false);
-  assert.equal(addBtn.getAttribute("aria-expanded"), "true");
-  assert.ok(
-    h.nativeMessages.slice(beforeOpen).some((m) => m.action === "syncBounds" && m.visible === false),
-    "Opening '+' dropdown over native browser must hide WKWebView",
-  );
+  assert.equal(moreMenu.classList.contains("hidden"), true, "Clicking '+' must close open slot dropdowns");
+  assert.equal(cs.omniboxQuery, "", "Clicking '+' must clear stale omniboxQuery");
+  assert.equal(cs.omniboxFiles.length, 0, "Clicking '+' must clear stale omniboxFiles");
+  assert.equal(cs.omniboxSearching, false, "Clicking '+' must clear stale omniboxSearching");
+  assert.equal(cs.omniboxActiveIdx, 0, "Clicking '+' must reset omniboxActiveIdx");
 
-  // Pressing Escape closes '+' menu and restores native WKWebView visibility
-  const beforeEsc = h.nativeMessages.length;
-  h.dispatchDocEvent("keydown", { key: "Escape" });
-  assert.equal(addMenu.classList.contains("hidden"), true);
-  assert.equal(addBtn.getAttribute("aria-expanded"), "false");
-  assert.ok(
-    h.nativeMessages.slice(beforeEsc).some((m) => m.action === "syncBounds" && m.visible === true),
-    "Closing '+' dropdown via Escape must restore WKWebView",
-  );
+  const activeTab1 = cs.tabs.find((t) => t.id === cs.activeTabId);
+  assert.equal(activeTab1?.kind, "launcher", "Clicking '+' must open and activate a launcher tab");
+  assert.equal(activeTab1?.title, "新标签页");
+  const omniInput1 = slotA.querySelector("[data-wb-omnibox]");
+  assert.ok(omniInput1, "New launcher tab must render [data-wb-omnibox]");
+  assert.equal(omniInput1._focused, true, "Clicking '+' must focus the new tab omnibox input");
 
-  // Clicking menu items opens corresponding tabs and closes menu
+  // Clicking '+' again opens another independent launcher tab (replaceLauncher: false)
   addBtn.dispatchEvent({ type: "click", stopPropagation() {} });
-  addMenu.querySelector("[data-wb-open-files]").dispatchEvent({ type: "click" });
-  assert.equal(addMenu.classList.contains("hidden"), true);
-  assert.ok(h.wb._automation.getChatState("chat_a").tabs.some((t) => t.kind === "files"));
-
-  addMenu.querySelector("[data-wb-open-review]").dispatchEvent({ type: "click" });
-  assert.ok(h.wb._automation.getChatState("chat_a").tabs.some((t) => t.kind === "review"));
+  const launcherTabs = cs.tabs.filter((t) => t.kind === "launcher");
+  assert.equal(launcherTabs.length, 2, "Clicking '+' twice must create 2 independent launcher tabs");
+  assert.equal(cs.activeTabId, launcherTabs[1].id, "Second launcher tab must become active");
 });
 
 test("Slim browser top-right toolbar: 2 pure icon buttons, '···' menu with native avoidance, 6px error dot, live server count & bg sync sync", async () => {
@@ -2120,19 +2179,13 @@ test("Calm Monochrome CSS contract: flat 7px tabs, overflow:visible tabbar, 6px 
   assert.match(wbCss, /\.wb-overview-card\s*\{[^}]*width:\s*200px;/s);
   assert.doesNotMatch(wbCss, /border-left:\s*[2-9]px\s+solid/i, "No colored/thick left rails allowed");
 
-  // Cascade regression guard: right-aligned dropdowns must override .wb-browser-dropdown (left: 0) via higher specificity AND later source order
+  // Cascade regression guard: removed tabbar '+' menu dead styles must stay gone, while right-aligned '···' dropdown overrides .wb-browser-dropdown (left: 0)
   const baseIdx = wbCss.indexOf(".wb-browser-dropdown {");
-  const addMenuIdx = wbCss.indexOf(".wb-browser-dropdown.wb-tabbar-add-menu {");
   const moreMenuIdx = wbCss.indexOf(".wb-browser-dropdown.wb-browser-more-menu {");
   assert.ok(baseIdx >= 0, ".wb-browser-dropdown base rule must exist");
-  assert.ok(addMenuIdx > baseIdx, ".wb-browser-dropdown.wb-tabbar-add-menu must come after .wb-browser-dropdown to prevent left:0 override");
+  assert.equal(wbCss.includes(".wb-tabbar-add-menu"), false, "Removed .wb-tabbar-add-menu dead CSS must not remain");
+  assert.equal(wbCss.includes(".wb-tabbar-add-wrap"), false, "Removed .wb-tabbar-add-wrap dead CSS must not remain");
   assert.ok(moreMenuIdx > baseIdx, ".wb-browser-dropdown.wb-browser-more-menu must come after .wb-browser-dropdown");
-  assert.doesNotMatch(wbCss, /(?:^|\n)\.wb-tabbar-add-menu\s*\{/, "Must not define standalone low-specificity .wb-tabbar-add-menu");
-  assert.match(
-    wbCss,
-    /\.wb-browser-dropdown\.wb-tabbar-add-menu\s*\{[^}]*left:\s*auto;[^}]*right:\s*0;[^}]*z-index:\s*60;/s,
-    "Tabbar '+' menu must enforce left:auto, right:0, z-index:60",
-  );
   assert.match(
     wbCss,
     /\.wb-browser-dropdown\.wb-browser-more-menu\s*\{[^}]*left:\s*auto;[^}]*right:\s*0;[^}]*z-index:\s*60;/s,
@@ -2337,7 +2390,7 @@ test("Web fallback UX & capabilities: IME Enter guard, back/forward/reload sync,
   // 1. Blank browser tab in Web mode shows updated same-origin proxy hint & inspect tooltip
   h.wb.openTab("chat_a", { kind: "browser", title: "浏览器" });
   const emptyHtml = h.getActiveBodyHtml("chat_a");
-  assert.match(emptyHtml, /已通过同源代理支持浏览网页/);
+  assert.match(emptyHtml, /输入网址、搜索或启动预览服务/);
   const blankInspectBtn = h.getSlotEl("chat_a").querySelector("[data-wb-browser-inspect]");
   assert.equal(blankInspectBtn.disabled, true);
   assert.match(blankInspectBtn.title, /同源代理/);
@@ -2475,8 +2528,8 @@ test("Web fallback UX & capabilities: IME Enter guard, back/forward/reload sync,
   assert.equal(bgDomAck?.body?.result?.nodes, 12);
 });
 
-test("Multi-tab switching × new UI & generic proxy intersections: closes '+'/'···'/URL dropdowns on switch, isolates proxy newTab/nav/scroll across tabs without reload, and keeps keyed renderTabBar + '···' bg sync menu coherent", async () => {
-  // ---- 1. Switching tabs closes '+' / '···' / URL dropdowns and resets aria-expanded ----
+test("Multi-tab switching × new UI & generic proxy intersections: closes '···'/URL dropdowns on switch, isolates proxy newTab/nav/scroll across tabs without reload, and keeps keyed renderTabBar + '···' bg sync menu coherent", async () => {
+  // ---- 1. Switching tabs closes '···' / URL dropdowns and resets aria-expanded ----
   const h1 = createIsolationHarness({ native: true, activeChatId: "chat_a" });
   h1.wb.openTab("chat_a", { kind: "browser", url: "https://one.example/home", title: "Tab One" });
   h1.wb.openTab("chat_a", { kind: "browser", url: "https://two.example/home", title: "Tab Two", newTab: true });
@@ -2485,32 +2538,20 @@ test("Multi-tab switching × new UI & generic proxy intersections: closes '+'/'�
   const [t1, t2] = cs1.tabs;
   const slot1 = h1.getSlotEl("chat_a");
   const tabsEl1 = slot1.querySelector("[data-wb-tabs]");
-  const addBtn1 = slot1.querySelector("[data-wb-tabbar-add-btn]");
-  const addMenu1 = slot1.querySelector("[data-wb-tabbar-add-menu]");
+  assert.equal(slot1.querySelector("[data-wb-tabbar-add-menu]"), null, "Tabbar '+' dropdown must not exist");
   const pane2 = h1.wb._automation.getBrowserTabPane("chat_a", t2.id).paneEl;
   const moreBtn2 = pane2.querySelector("[data-wb-browser-more-btn]");
   const moreMenu2 = pane2.querySelector("[data-wb-browser-more-menu]");
   const dropBtn2 = pane2.querySelector("[data-wb-url-drop-btn]");
   const drop2 = pane2.querySelector("[data-wb-url-dropdown]");
 
-  // Open '+' menu then switch to t1 -> '+' menu closes & aria-expanded resets
-  addBtn1.dispatchEvent({ type: "click", stopPropagation() {} });
-  assert.equal(addMenu1.classList.contains("hidden"), false);
-  assert.equal(addBtn1.getAttribute("aria-expanded"), "true");
-  tabsEl1.querySelector(`[data-wb-tab="${t1.id}"]`).dispatchEvent({ type: "click", target: { closest: () => null } });
-  await waitMs(20);
-  assert.equal(cs1.activeTabId, t1.id);
-  assert.equal(addMenu1.classList.contains("hidden"), true, "Switching tab must close '+' dropdown");
-  assert.equal(addBtn1.getAttribute("aria-expanded"), "false");
-
-  // Switch back to t2, open '···' menu then switch to t1 -> '···' menu closes
-  tabsEl1.querySelector(`[data-wb-tab="${t2.id}"]`).dispatchEvent({ type: "click", target: { closest: () => null } });
-  await waitMs(20);
+  // Open '···' menu then switch to t1 -> '···' menu closes & aria-expanded resets
   moreBtn2.dispatchEvent({ type: "click", stopPropagation() {} });
   assert.equal(moreMenu2.classList.contains("hidden"), false);
   assert.equal(moreBtn2.getAttribute("aria-expanded"), "true");
   tabsEl1.querySelector(`[data-wb-tab="${t1.id}"]`).dispatchEvent({ type: "click", target: { closest: () => null } });
   await waitMs(20);
+  assert.equal(cs1.activeTabId, t1.id);
   assert.equal(moreMenu2.classList.contains("hidden"), true, "Switching tab must close '···' menu");
   assert.equal(moreBtn2.getAttribute("aria-expanded"), "false");
 
@@ -4841,4 +4882,272 @@ test("QA overlay & freeze-frame regressions: P1-1 snapshot URL clear, P1-4 unbou
     deliveredToServer: true,
   });
   assert.equal(fgBt.freezeFrame, null, "P2-1: legacy bg navState B->A must NOT resurrect stale A frame");
+});
+
+test("URL detection & Google search helpers: looksLikeUrl, buildGoogleSearchUrl, resolveBrowserInputUrl boundary matrix", () => {
+  const h = createIsolationHarness({ native: false, activeChatId: "chat_a" });
+  const { looksLikeUrl, buildGoogleSearchUrl, resolveBrowserInputUrl, normalizeNavUrl } = h.wb._test;
+
+  assert.equal(typeof looksLikeUrl, "function");
+  assert.equal(typeof buildGoogleSearchUrl, "function");
+  assert.equal(typeof resolveBrowserInputUrl, "function");
+
+  // Valid URLs / hosts / loopback / IPv4 / IPv6 / punycode
+  for (const u of [
+    "https://example.com",
+    "http://example.com/path?q=1#top",
+    "example.com",
+    "sub.domain.co.uk/docs",
+    "other.localhost:5173/docs",
+    "localhost",
+    "localhost:3000",
+    "localhost:3000/app?x=1#h",
+    "127.0.0.1:8080/health",
+    "0.0.0.0:9000",
+    "[::1]",
+    "[::1]:5173/path",
+    "192.168.1.1",
+    "10.0.0.1:8080/api",
+    "xn--fsqu00a.xn--0zwm56d",
+    "docs.rs/tokio",
+  ]) {
+    assert.equal(looksLikeUrl(u), true, `Expected looksLikeUrl(${JSON.stringify(u)}) to be true`);
+  }
+
+  // Non-URLs: whitespace, version numbers, invalid IPv4, source filenames, search queries, invalid explicit scheme
+  for (const q of [
+    "",
+    "   ",
+    "https://",
+    "https://exa mple.com",
+    "hello\tworld",
+    "hello\nworld",
+    "3.14",
+    "v2.0",
+    "python3.12",
+    "1.2.3",
+    "999.999.999.999",
+    "a.b",
+    "foo-.com",
+    "workbench.js",
+    "package.json",
+    "README.md",
+    "localhost:99999",
+    "openai api",
+    "中文搜索",
+    "site:github.com react",
+    "filetype:pdf",
+    "define:closure",
+    "error: connection refused",
+    "javascript: what is closure",
+  ]) {
+    assert.equal(looksLikeUrl(q), false, `Expected looksLikeUrl(${JSON.stringify(q)}) to be false`);
+  }
+
+  assert.equal(buildGoogleSearchUrl(""), "");
+  assert.equal(buildGoogleSearchUrl("   "), "");
+  assert.equal(buildGoogleSearchUrl("openai api"), "https://www.google.com/search?q=openai%20api");
+  assert.equal(
+    buildGoogleSearchUrl("site:github.com react"),
+    "https://www.google.com/search?q=site%3Agithub.com%20react",
+  );
+
+  // resolveBrowserInputUrl: loopback query/hash keeps http://
+  for (const [input, expected] of [
+    ["localhost:3000?x=1", "http://localhost:3000/?x=1"],
+    ["localhost:3000#h", "http://localhost:3000/#h"],
+    ["localhost?x=1", "http://localhost/?x=1"],
+    ["127.0.0.1:8080?a=1", "http://127.0.0.1:8080/?a=1"],
+    ["0.0.0.0:9000#h", "http://0.0.0.0:9000/#h"],
+    ["[::1]:5173?x=1", "http://[::1]:5173/?x=1"],
+    ["[::1]:5173#h", "http://[::1]:5173/#h"],
+  ]) {
+    assert.equal(looksLikeUrl(input), true, `Expected looksLikeUrl(${JSON.stringify(input)}) to be true`);
+    assert.equal(normalizeNavUrl(input), expected, `Expected normalizeNavUrl(${JSON.stringify(input)}) to keep http://`);
+    assert.equal(resolveBrowserInputUrl(input), expected, `Expected resolveBrowserInputUrl(${JSON.stringify(input)}) to keep http://`);
+  }
+
+  // Common non-TLD source/config/data/archive filenames route to Google search
+  for (const filename of ["app.vue", "config.toml", "error.log", "data.csv", "schema.sql", "main.cpp", "a.zip"]) {
+    assert.equal(looksLikeUrl(filename), false, `Expected looksLikeUrl(${JSON.stringify(filename)}) to be false`);
+    assert.equal(
+      resolveBrowserInputUrl(filename),
+      `https://www.google.com/search?q=${encodeURIComponent(filename)}`,
+      `Expected resolveBrowserInputUrl(${JSON.stringify(filename)}) to use Google search`,
+    );
+  }
+
+  // resolveBrowserInputUrl: valid URL -> normalized URL, query -> Google search, dangerous schemes / control whitespace -> ""
+  assert.equal(resolveBrowserInputUrl(""), "");
+  assert.equal(resolveBrowserInputUrl("example.com"), "https://example.com/");
+  assert.equal(resolveBrowserInputUrl("localhost:3000/app"), "http://localhost:3000/app");
+  assert.equal(resolveBrowserInputUrl("v2.0"), "https://www.google.com/search?q=v2.0");
+  assert.equal(resolveBrowserInputUrl("workbench.js"), "https://www.google.com/search?q=workbench.js");
+  assert.equal(resolveBrowserInputUrl("中文搜索"), `https://www.google.com/search?q=${encodeURIComponent("中文搜索")}`);
+  assert.equal(
+    resolveBrowserInputUrl("site:github.com react"),
+    "https://www.google.com/search?q=site%3Agithub.com%20react",
+  );
+  assert.equal(
+    resolveBrowserInputUrl("filetype:pdf"),
+    "https://www.google.com/search?q=filetype%3Apdf",
+  );
+  assert.equal(
+    resolveBrowserInputUrl("define:closure"),
+    "https://www.google.com/search?q=define%3Aclosure",
+  );
+  assert.equal(
+    resolveBrowserInputUrl("error: connection refused"),
+    "https://www.google.com/search?q=error%3A%20connection%20refused",
+  );
+  assert.equal(
+    resolveBrowserInputUrl("javascript: what is closure"),
+    "https://www.google.com/search?q=javascript%3A%20what%20is%20closure",
+  );
+
+  for (const blocked of [
+    "javascript:alert(1)",
+    "JavaScript:void(0)",
+    "data:text/html,<script>alert(1)</script>",
+    "file:///etc/passwd",
+    "vbscript:msgbox(1)",
+    "blob:https://example.com/uuid",
+    "about:blank",
+    "foo\nbar",
+    "foo\tbar",
+  ]) {
+    assert.equal(resolveBrowserInputUrl(blocked), "", `Expected ${JSON.stringify(blocked)} to be blocked`);
+  }
+});
+
+test("Browser address bar & launcher Omnibox: non-URL defaults to Google search, URLs open directly, tools remain selectable, IME & dangerous schemes guarded", async () => {
+  const h = createIsolationHarness({ native: false, activeChatId: "chat_a" });
+
+  // 1. Blank browser tab copy & address bar Enter -> Google search
+  h.wb.openTab("chat_a", { kind: "browser", title: "浏览器" });
+  const cs = h.wb._automation.getChatState("chat_a");
+  const browserTab = cs.tabs[0];
+  const pane = h.wb._automation.getBrowserTabPane("chat_a", browserTab.id).paneEl;
+  const urlInput = pane.querySelector("[data-wb-browser-url]");
+  assert.equal(urlInput.getAttribute("placeholder"), "搜索 Google 或输入网址...");
+  assert.match(h.getActiveBodyHtml("chat_a"), /输入网址、搜索或启动预览服务/);
+
+  // Dangerous scheme in address bar shows toast and does not navigate
+  urlInput.value = "javascript:alert(1)";
+  urlInput.dispatchEvent({ type: "keydown", key: "Enter", preventDefault() {} });
+  assert.equal(browserTab.url, "");
+  assert.ok(
+    h.toasts.some((t) => t.isErr && t.msg.includes("仅支持有效的 http:// 或 https:// 网址")),
+    "Dangerous scheme in address bar must show validation toast",
+  );
+
+  // Non-URL in address bar navigates to Google search with "<query> - Google" tab title
+  urlInput.value = "node test runner";
+  urlInput.dispatchEvent({ type: "keydown", key: "Enter", preventDefault() {} });
+  assert.equal(browserTab.url, "https://www.google.com/search?q=node%20test%20runner");
+  assert.equal(browserTab.title, "node test runner - Google");
+
+  // 2. Launcher Omnibox: placeholder, default Google search at index 0, IME guard, tool selection, direct URL, dangerous scheme toast
+  const slotA = h.getSlotEl("chat_a");
+  const addBtn = slotA.querySelector("[data-wb-tabbar-add-btn]");
+  addBtn.dispatchEvent({ type: "click", stopPropagation() {} });
+  const omniInput = slotA.querySelector("[data-wb-omnibox]");
+  const omniList = slotA.querySelector("[data-wb-omni-list]");
+  assert.equal(omniInput.getAttribute("placeholder"), "输入网址、Google 搜索，或检索文件与工具...");
+
+  // Non-URL query inserts Google search as index 0 (default active)
+  omniInput.value = "终端";
+  omniInput.dispatchEvent({ type: "input" });
+  const itemsAfterQuery = omniList.querySelectorAll("[data-omni-idx]");
+  assert.ok(itemsAfterQuery.length >= 2, "Matching query must include Google search plus matching tool command");
+  assert.equal(itemsAfterQuery[0].textContent, "使用 Google 搜索 “终端”");
+  assert.equal(itemsAfterQuery[0].classList.contains("active"), true);
+  assert.equal(itemsAfterQuery[1].textContent, "终端");
+
+  // IME composing Enter must NOT submit
+  const tabsCountBeforeIme = cs.tabs.length;
+  omniInput.dispatchEvent({ type: "keydown", key: "Enter", isComposing: true, preventDefault() {} });
+  omniInput.dispatchEvent({ type: "keydown", key: "Enter", keyCode: 229, preventDefault() {} });
+  assert.equal(cs.tabs.length, tabsCountBeforeIme, "IME composing Enter must not navigate");
+  assert.equal(cs.tabs.find((t) => t.id === cs.activeTabId)?.kind, "launcher");
+
+  // ArrowDown selects matching tool ("终端"), Enter opens terminal & clears omnibox state
+  omniInput.dispatchEvent({ type: "keydown", key: "ArrowDown", preventDefault() {} });
+  omniInput.dispatchEvent({ type: "keydown", key: "Enter", preventDefault() {} });
+  assert.equal(cs.tabs.find((t) => t.id === cs.activeTabId)?.kind, "terminal");
+  assert.equal(cs.omniboxQuery, "");
+  assert.equal(cs.omniboxFiles.length, 0);
+  assert.equal(cs.omniboxSearching, false);
+  assert.equal(cs.omniboxActiveIdx, 0);
+
+  // New launcher tab: non-URL Enter defaults to Google search and clears omnibox state
+  addBtn.dispatchEvent({ type: "click", stopPropagation() {} });
+  const omniInput2 = slotA.querySelector("[data-wb-omnibox]");
+  omniInput2.value = "v2.0 release";
+  omniInput2.dispatchEvent({ type: "keydown", key: "Enter", preventDefault() {} });
+  const searchTab = cs.tabs.find((t) => t.id === cs.activeTabId);
+  assert.equal(searchTab?.kind, "browser");
+  assert.equal(searchTab?.url, "https://www.google.com/search?q=v2.0%20release");
+  assert.equal(searchTab?.title, "v2.0 release - Google");
+  assert.equal(cs.omniboxQuery, "");
+  assert.equal(cs.omniboxActiveIdx, 0);
+
+  // New launcher tab: direct URL opens directly without Google search
+  addBtn.dispatchEvent({ type: "click", stopPropagation() {} });
+  const omniInput3 = slotA.querySelector("[data-wb-omnibox]");
+  omniInput3.value = "example.com/docs";
+  omniInput3.dispatchEvent({ type: "keydown", key: "Enter", preventDefault() {} });
+  const directTab = cs.tabs.find((t) => t.id === cs.activeTabId);
+  assert.equal(directTab?.kind, "browser");
+  assert.equal(directTab?.url, "https://example.com/docs");
+  assert.equal(cs.omniboxQuery, "");
+
+  // New launcher tab: dangerous scheme shows toast and stays on launcher
+  addBtn.dispatchEvent({ type: "click", stopPropagation() {} });
+  const omniInput4 = slotA.querySelector("[data-wb-omnibox]");
+  const toastLenBefore = h.toasts.length;
+  omniInput4.value = "javascript:alert(1)";
+  omniInput4.dispatchEvent({ type: "keydown", key: "Enter", preventDefault() {} });
+  assert.equal(cs.tabs.find((t) => t.id === cs.activeTabId)?.kind, "launcher");
+  assert.ok(
+    h.toasts.slice(toastLenBefore).some((t) => t.isErr && t.msg.includes("仅支持有效的 http:// 或 https:// 网址")),
+    "Dangerous scheme in Omnibox must show validation toast",
+  );
+  clearTimeout(cs.omniboxTimer);
+
+  // 3. Regression: URL-shaped input must NOT short-circuit ArrowDown selection of matching resources
+  const hRes = createIsolationHarness({
+    native: false,
+    activeChatId: "chat_a",
+    chats: [
+      {
+        id: "chat_a",
+        title: "对话 A",
+        resources: [{ id: "res_docs", kind: "browser", title: "Example Docs", url: "https://example.com/docs" }],
+        previewServers: [],
+        members: [],
+      },
+    ],
+  });
+  hRes.wb.openTab("chat_a", { kind: "launcher", title: "新标签页" });
+  const csRes = hRes.wb._automation.getChatState("chat_a");
+  const slotRes = hRes.getSlotEl("chat_a");
+  const addBtnRes = slotRes.querySelector("[data-wb-tabbar-add-btn]");
+  const omniRes1 = slotRes.querySelector("[data-wb-omnibox]");
+  omniRes1.value = "example.com";
+  omniRes1.dispatchEvent({ type: "input" });
+  const resItems = slotRes.querySelector("[data-wb-omni-list]").querySelectorAll("[data-omni-idx]");
+  assert.equal(resItems[0].textContent, "在浏览器打开 https://example.com/");
+  assert.equal(resItems[1].textContent, "Example Docs");
+  omniRes1.dispatchEvent({ type: "keydown", key: "ArrowDown", preventDefault() {} });
+  omniRes1.dispatchEvent({ type: "keydown", key: "Enter", preventDefault() {} });
+  assert.equal(csRes.tabs.find((t) => t.id === csRes.activeTabId)?.url, "https://example.com/docs");
+
+  addBtnRes.dispatchEvent({ type: "click", stopPropagation() {} });
+  const omniRes2 = slotRes.querySelector("[data-wb-omnibox]");
+  omniRes2.value = "example.com";
+  omniRes2.dispatchEvent({ type: "input" });
+  omniRes2.dispatchEvent({ type: "keydown", key: "Enter", preventDefault() {} });
+  assert.equal(csRes.tabs.find((t) => t.id === csRes.activeTabId)?.url, "https://example.com/");
+  clearTimeout(csRes.omniboxTimer);
 });

@@ -1710,16 +1710,64 @@
   function looksLikeUrl(raw) {
     const s = String(raw || "").trim();
     if (!s || /\s/.test(s)) return false;
-    if (/^https?:\/\//i.test(s)) return true;
-    if (/^(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?(\/.*)?$/i.test(s)) return true;
-    if (/^[a-z0-9-]+(\.[a-z0-9-]+)+(:\d+)?(\/.*)?$/i.test(s)) {
-      const ext = s.split("/")[0].split(".").pop().toLowerCase();
+    if (/^https?:\/\//i.test(s)) return Boolean(normalizeNavUrl(s));
+    if (/^(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(:\d+)?([/?#].*)?$/i.test(s)) {
+      return Boolean(normalizeNavUrl(s));
+    }
+    const ipv4Match = s.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(:\d+)?([/?#].*)?$/);
+    if (ipv4Match) {
+      const octets = ipv4Match.slice(1, 5).map(Number);
+      if (!octets.every((n) => n >= 0 && n <= 255)) return false;
+      return Boolean(normalizeNavUrl(s));
+    }
+    const hostMatch = s.match(/^([a-z0-9-]+(?:\.[a-z0-9-]+)+)(:\d+)?([/?#].*)?$/i);
+    if (hostMatch) {
+      const labels = hostMatch[1].split(".");
+      if (labels.some((lbl) => !lbl || lbl.length > 63 || lbl.startsWith("-") || lbl.endsWith("-"))) {
+        return false;
+      }
+      const tld = labels[labels.length - 1].toLowerCase();
+      if (!/^[a-z]{2,}$/.test(tld) && !/^xn--[a-z0-9-]{2,}$/.test(tld)) {
+        return false;
+      }
+      const hasPort = Boolean(hostMatch[2]);
+      const hasSuffix = Boolean(hostMatch[3]);
       // Don't mistake source filenames like app.js or styles.css for domains
-      const codeExts = new Set(["js", "mjs", "cjs", "ts", "tsx", "jsx", "css", "scss", "html", "json", "md", "mdx", "py", "go", "rs", "swift", "java", "sh", "yml", "yaml", "txt", "png", "jpg", "svg", "pdf"]);
-      if (!s.includes("/") && !s.includes(":") && codeExts.has(ext)) return false;
-      return true;
+      const codeExts = new Set([
+        "js", "mjs", "cjs", "ts", "tsx", "jsx", "css", "scss", "html", "json", "md", "mdx", "py", "go", "rs", "swift",
+        "java", "sh", "yml", "yaml", "txt", "png", "jpg", "svg", "pdf",
+        "vue", "svelte", "toml", "ini", "env", "log", "csv", "sql", "c", "cpp", "h", "hpp", "cs", "rb", "php", "kt",
+        "dart", "lock", "zip", "tar", "gz", "xml", "wasm", "test", "spec",
+      ]);
+      if (!hasPort && !hasSuffix && codeExts.has(tld)) return false;
+      return Boolean(normalizeNavUrl(s));
     }
     return false;
+  }
+
+  function buildGoogleSearchUrl(query) {
+    const q = String(query || "").trim();
+    if (!q) return "";
+    return `https://www.google.com/search?q=${encodeURIComponent(q)}`;
+  }
+
+  function resolveBrowserInput(raw) {
+    const s = String(raw || "").trim();
+    if (!s || /[\r\n\t]/.test(s)) return { url: "", isSearch: false, query: "" };
+    // Block dangerous URI schemes without blocking normal search queries like "javascript: what is closure"
+    if (!/\s/.test(s) && /^(javascript|vbscript|data|file|blob|about):/i.test(s)) {
+      return { url: "", isSearch: false, query: "" };
+    }
+    if (looksLikeUrl(s)) {
+      const navUrl = normalizeNavUrl(s);
+      if (navUrl) return { url: navUrl, isSearch: false, query: "" };
+    }
+    const searchUrl = buildGoogleSearchUrl(s);
+    return { url: searchUrl, isSearch: Boolean(searchUrl), query: searchUrl ? s : "" };
+  }
+
+  function resolveBrowserInputUrl(raw) {
+    return resolveBrowserInput(raw).url;
   }
 
   function normalizeNavUrl(raw) {
@@ -1730,7 +1778,7 @@
     let candidate = s;
     if (/^https?:\/\//i.test(s)) {
       candidate = s;
-    } else if (/^(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(:\d+)?(\/.*)?$/i.test(s)) {
+    } else if (/^(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(:\d+)?([/?#].*)?$/i.test(s)) {
       candidate = `http://${s}`;
     } else if (/^[a-z0-9-]+(\.[a-z0-9-]+)+:\d+(?:[/?#]|$)/i.test(s)) {
       candidate = /^[^:]+\.localhost:/i.test(s) ? `http://${s}` : `https://${s}`;
@@ -2236,7 +2284,6 @@
     if (!slotEl || typeof slotEl.querySelectorAll !== "function") return false;
     let closedBrowserOverlay = false;
     const menuSelectors = [
-      "[data-wb-tabbar-add-menu]:not(.hidden)",
       "[data-wb-url-dropdown]:not(.hidden)",
       "[data-wb-browser-more-menu]:not(.hidden)",
       "[data-wb-softlock-menu]:not(.hidden)",
@@ -2249,9 +2296,6 @@
         m.classList?.add?.("hidden");
         if (m.classList?.contains?.("wb-browser-dropdown")) closedBrowserOverlay = true;
       });
-    }
-    if (!exceptEl || !exceptEl.hasAttribute?.("data-wb-tabbar-add-menu")) {
-      slotEl.querySelector?.("[data-wb-tabbar-add-btn]")?.setAttribute?.("aria-expanded", "false");
     }
     if (!exceptEl || !exceptEl.hasAttribute?.("data-wb-browser-more-menu")) {
       (slotEl.querySelectorAll("[data-wb-browser-more-btn]") || []).forEach((btn) =>
@@ -5573,113 +5617,20 @@
     const actionsEl = document.createElement("div");
     actionsEl.classList.add("wb-tabbar-actions");
 
-    const addWrap = document.createElement("div");
-    addWrap.classList.add("wb-tabbar-add-wrap");
-
-    const addMenu = document.createElement("div");
-    addMenu.classList.add("wb-browser-dropdown", "wb-tabbar-add-menu", "hidden");
-    addMenu.setAttribute("data-wb-tabbar-add-menu", "");
-    addMenu.setAttribute("role", "menu");
-
     const addBtn = createSlotActionBtn({
       classes: ["icon-btn", "wb-tabbar-add-btn"],
-      attrs: { "data-wb-tabbar-add-btn": "", "aria-haspopup": "menu", "aria-expanded": "false" },
-      title: "新建标签或工具",
-      ariaLabel: "新建标签或工具",
+      attrs: { "data-wb-tabbar-add-btn": "", "data-wb-new-tab": "" },
+      title: "新建标签页",
+      ariaLabel: "新建标签页",
       html: WB_SVG.plus,
       onClick: (ev) => {
         ev?.stopPropagation?.();
-        const willOpen = addMenu.classList.contains("hidden");
-        closeSlotDropdowns(cid, { exceptEl: willOpen ? addMenu : null, syncBounds: false });
-        addMenu.classList.toggle("hidden", !willOpen);
-        addBtn.setAttribute("aria-expanded", String(willOpen));
-        syncNativeBrowserBounds({ force: true });
-      },
-    });
-
-    const closeAddMenu = () => {
-      const wasOpen = !addMenu.classList.contains("hidden");
-      addMenu.classList.add("hidden");
-      addBtn.setAttribute("aria-expanded", "false");
-      return wasOpen;
-    };
-
-    const newBrowserBtn = createSlotActionBtn({
-      classes: ["wb-ov-menu-item"],
-      attrs: { "data-wb-new-browser-tab": "", role: "menuitem" },
-      title: "新建浏览器标签",
-      ariaLabel: "新建浏览器标签",
-      html: `${WB_SVG.browser}<span>新建浏览器标签</span>`,
-      onClick: () => {
-        closeAddMenu();
-        openWorkbenchTab(
-          cid,
-          { kind: "browser", title: "浏览器", newTab: true },
-          { replaceLauncher: false },
-        );
-      },
-    });
-
-    const openTermBtn = createSlotActionBtn({
-      classes: ["wb-ov-menu-item"],
-      attrs: { "data-wb-open-terminal": "", role: "menuitem" },
-      title: "打开内置终端",
-      ariaLabel: "打开内置终端",
-      html: `${WB_SVG.terminal}<span>终端</span>`,
-      onClick: () => {
-        closeAddMenu();
-        openWorkbenchTab(cid, { kind: "terminal", title: "终端" });
-      },
-    });
-
-    const openFilesBtn = createSlotActionBtn({
-      classes: ["wb-ov-menu-item"],
-      attrs: { "data-wb-open-files": "", role: "menuitem" },
-      title: "文件",
-      ariaLabel: "文件",
-      html: `${WB_SVG.files}<span>文件</span>`,
-      onClick: () => {
-        closeAddMenu();
-        openWorkbenchTab(cid, { kind: "files", title: "文件" });
-      },
-    });
-
-    const openReviewBtn = createSlotActionBtn({
-      classes: ["wb-ov-menu-item"],
-      attrs: { "data-wb-open-review": "", role: "menuitem" },
-      title: "变更评审",
-      ariaLabel: "变更评审",
-      html: `${WB_SVG.review}<span>变更评审</span>`,
-      onClick: () => {
-        closeAddMenu();
-        openWorkbenchTab(cid, { kind: "review", title: "变更评审" });
-      },
-    });
-
-    const addMenuDivider = document.createElement("div");
-    addMenuDivider.classList.add("wb-browser-dropdown-divider");
-
-    const newTabBtn = createSlotActionBtn({
-      classes: ["wb-ov-menu-item"],
-      attrs: { "data-wb-new-tab": "", role: "menuitem" },
-      title: "新建标签页",
-      ariaLabel: "新建标签页",
-      html: `${WB_SVG.search}<span>新标签页</span>`,
-      onClick: () => {
-        closeAddMenu();
+        closeSlotDropdowns(cid, { syncBounds: false });
+        clearOmniboxState(cid);
         openWorkbenchTab(cid, { kind: "launcher", title: "新标签页" }, { replaceLauncher: false });
+        wb.chatSlots.get(cid)?.nonBrowserStageEl?.querySelector?.("[data-wb-omnibox]")?.focus?.();
       },
     });
-
-    addMenu.appendChild(newBrowserBtn);
-    addMenu.appendChild(openTermBtn);
-    addMenu.appendChild(openFilesBtn);
-    addMenu.appendChild(openReviewBtn);
-    addMenu.appendChild(addMenuDivider);
-    addMenu.appendChild(newTabBtn);
-
-    addWrap.appendChild(addBtn);
-    addWrap.appendChild(addMenu);
 
     const hidePanelBtn = createSlotActionBtn({
       classes: ["icon-btn", "wb-hide-panel-btn"],
@@ -5690,7 +5641,7 @@
       onClick: () => hideWorkbench(cid),
     });
 
-    actionsEl.appendChild(addWrap);
+    actionsEl.appendChild(addBtn);
     actionsEl.appendChild(hidePanelBtn);
 
     tabbarEl.appendChild(mobileBackBtn);
@@ -6742,13 +6693,27 @@
     if (q) {
       if (looksLikeUrl(q)) {
         const navUrl = normalizeNavUrl(q);
-        items.push({
-          type: "url",
-          icon: WB_SVG.browser,
-          title: `在浏览器打开 ${navUrl}`,
-          sub: "内置浏览器预览",
-          url: navUrl,
-        });
+        if (navUrl) {
+          items.push({
+            type: "url",
+            icon: WB_SVG.browser,
+            title: `在浏览器打开 ${navUrl}`,
+            sub: "内置浏览器预览",
+            url: navUrl,
+          });
+        }
+      } else {
+        const searchUrl = resolveBrowserInputUrl(q);
+        if (searchUrl) {
+          items.push({
+            type: "search",
+            icon: WB_SVG.search,
+            title: `使用 Google 搜索 “${q}”`,
+            sub: "Google 搜索 · 在内置浏览器打开",
+            url: searchUrl,
+            tabTitle: `${q} - Google`,
+          });
+        }
       }
       const cmds = [
         { kind: "review", icon: WB_SVG.review, title: "变更评审", sub: "工作区与目标分支差异", keywords: "review diff git" },
@@ -6820,10 +6785,26 @@
     ];
   }
 
+  function clearOmniboxState(chatId) {
+    const cs = wb.chatStates.get(chatId);
+    if (!cs) return;
+    clearTimeout(cs.omniboxTimer);
+    cs.omniboxTimer = null;
+    cs.omniboxQuery = "";
+    cs.omniboxFiles = [];
+    cs.omniboxSearching = false;
+    cs.omniboxActiveIdx = 0;
+  }
+
   function executeOmniboxItem(chatId, item) {
     if (!item) return;
-    if (item.type === "url") {
-      openWorkbenchTab(chatId, { kind: "browser", url: item.url, title: shortUrlTitle(item.url), fromLauncher: true });
+    if (item.type === "url" || item.type === "search") {
+      openWorkbenchTab(chatId, {
+        kind: "browser",
+        url: item.url,
+        title: item.tabTitle || shortUrlTitle(item.url),
+        fromLauncher: true,
+      });
     } else if (item.type === "cmd") {
       openWorkbenchTab(chatId, { kind: item.kind, title: defaultTabTitle({ kind: item.kind }), fromLauncher: true });
     } else if (item.type === "resource") {
@@ -6831,6 +6812,7 @@
     } else if (item.type === "file") {
       openWorkbenchTab(chatId, { kind: "file", path: item.path, title: item.title });
     }
+    clearOmniboxState(chatId);
   }
 
   function renderLauncherBody(chat, cs, bodyEl) {
@@ -6910,7 +6892,7 @@
         <div class="wb-omnibox-row">
           <div class="wb-omnibox-wrap">
             <span class="wb-omnibox-icon">${WB_SVG.search}</span>
-            <input type="text" class="wb-omnibox-input" data-wb-omnibox value="${esc(cs.omniboxQuery)}" placeholder="搜索文件、资源或输入网址..." autocomplete="off" spellcheck="false" />
+            <input type="text" class="wb-omnibox-input" data-wb-omnibox value="${esc(cs.omniboxQuery)}" placeholder="输入网址、Google 搜索，或检索文件与工具..." autocomplete="off" spellcheck="false" />
             <button type="button" class="wb-omnibox-clear ${cs.omniboxQuery ? "" : "hidden"}" data-wb-omni-clear title="清空">${WB_SVG.close}</button>
           </div>
           <button type="button" class="icon-btn" data-wb-omni-menu-btn title="快捷操作" aria-label="快捷操作">${WB_SVG.dots}</button>
@@ -6961,7 +6943,7 @@
 
     const triggerFileSearch = (q) => {
       clearTimeout(cs.omniboxTimer);
-      if (!q.trim() || looksLikeUrl(q)) {
+      if (!q.trim() || looksLikeUrl(q) || !resolveBrowserInputUrl(q)) {
         cs.omniboxFiles = [];
         cs.omniboxSearching = false;
         refreshList();
@@ -7008,14 +6990,21 @@
           refreshList();
         }
       } else if (ev.key === "Enter") {
+        if (ev.isComposing || ev.keyCode === 229) return;
         ev.preventDefault();
         const q = input.value.trim();
-        if (looksLikeUrl(q)) {
-          openWorkbenchTab(chat.id, { kind: "browser", url: normalizeNavUrl(q), title: shortUrlTitle(normalizeNavUrl(q)), fromLauncher: true });
+        if (input.value !== cs.omniboxQuery) {
+          cs.omniboxQuery = input.value;
+          cs.omniboxActiveIdx = 0;
+        }
+        const nextItems = buildOmniboxItems(chat, cs);
+        if (cs.omniboxActiveIdx >= nextItems.length) cs.omniboxActiveIdx = 0;
+        if (nextItems[cs.omniboxActiveIdx]) {
+          executeOmniboxItem(chat.id, nextItems[cs.omniboxActiveIdx]);
           return;
         }
-        if (curItems[cs.omniboxActiveIdx]) {
-          executeOmniboxItem(chat.id, curItems[cs.omniboxActiveIdx]);
+        if (q && !resolveBrowserInputUrl(q)) {
+          B.showToast("仅支持有效的 http:// 或 https:// 网址", true);
         }
       } else if (ev.key === "Escape" && input.value) {
         ev.stopPropagation();
@@ -10866,7 +10855,7 @@
         <div class="wb-scroll" data-wb-browser-empty="1">
           <div class="wb-native-stage-placeholder" style="padding:18px 12px 14px;">
             <span style="color:var(--text-secondary);">${WB_SVG.browser}</span>
-            <strong style="color:var(--text);font-size:13px;">输入网址或启动预览服务</strong>
+            <strong style="color:var(--text);font-size:13px;">输入网址、搜索或启动预览服务</strong>
           </div>
           ${renderPreviewServersBoxHtml(chat, cs)}
         </div>`;
@@ -10919,7 +10908,7 @@
           </div>
 
           <div class="wb-browser-url-wrap">
-            <input type="text" class="wb-browser-url" data-wb-browser-url value="${esc(displayedUrl)}" placeholder="${esc(boundUrl || "输入网址...")}" spellcheck="false" />
+            <input type="text" class="wb-browser-url" data-wb-browser-url value="${esc(displayedUrl)}" placeholder="${esc(boundUrl || "搜索 Google 或输入网址...")}" spellcheck="false" />
             <button type="button" class="wb-browser-url-drop-btn" data-wb-url-drop-btn title="本对话域名、本地服务与会话链接" aria-label="快捷链接">${WB_SVG.chevDown}</button>
             <div class="wb-browser-dropdown hidden" data-wb-url-dropdown>
               ${
@@ -11157,11 +11146,13 @@
     };
 
     const navigateToUrl = (raw) => {
-      const next = normalizeNavUrl(raw);
+      const resolved = resolveBrowserInput(raw);
+      const next = resolved.url;
       if (!next) {
         if (String(raw || "").trim()) B.showToast("仅支持有效的 http:// 或 https:// 网址", true);
         return;
       }
+      const targetTitle = resolved.isSearch ? `${resolved.query} - Google` : shortUrlTitle(next);
       dropdown?.classList.add("hidden");
       closeMoreMenu({ syncBounds: false });
       closeSoftLockMenu({ syncBounds: false });
@@ -11173,7 +11164,7 @@
         const sent = activePaneEntry?.remoteStage?.sendNav?.("goto", next);
         bt.serversDrawerOpen = false;
         tab.url = next;
-        tab.title = normalizeStandardTabTitle("browser", shortUrlTitle(next));
+        tab.title = normalizeStandardTabTitle("browser", targetTitle);
         if (isViewingBackground(b) && bt.boundBgTabId) {
           upsertLocalBgTab(
             cs,
@@ -11205,7 +11196,7 @@
           { makeActive: !cs.browserShared.activeBgTabId, touch: true },
         );
         tab.url = next;
-        tab.title = normalizeStandardTabTitle("browser", shortUrlTitle(next));
+        tab.title = normalizeStandardTabTitle("browser", targetTitle);
         if (native) {
           clearBrowserTabFreezeFrame(bt);
           if (bt.nativeHideReason === "overlay") {
@@ -11223,7 +11214,7 @@
           bgEntry.iframe.src = iframeInfo.src;
           sendNavStateTelemetry(
             chat.id,
-            { url: next, title: shortUrlTitle(next), loading: true },
+            { url: next, title: targetTitle, loading: true },
             { source: "background", tabId: bgTid },
           );
         }
@@ -11261,14 +11252,14 @@
       bt.serversDrawerOpen = false;
       bt.navNonce++;
       tab.url = next;
-      tab.title = normalizeStandardTabTitle("browser", shortUrlTitle(next));
+      tab.title = normalizeStandardTabTitle("browser", targetTitle);
       if (native) {
         navigateNativeIfNeeded(chat.id, next, { force: true, tabId: tab.id });
       } else {
         syncWebBgIframeBounds(chat.id);
         sendNavStateTelemetry(
           chat.id,
-          { url: next, title: shortUrlTitle(next), loading: true },
+          { url: next, title: targetTitle, loading: true },
           { source: "foreground", tabId: tab.id },
         );
       }
@@ -13558,13 +13549,6 @@
         let closedBrowserOverlay = false;
         activeSlotEl.querySelectorAll("[data-wb-omni-menu]:not(.hidden)").forEach((m) => {
           if (!hit("[data-wb-omni-menu],[data-wb-omni-menu-btn]")) m.classList.add("hidden");
-        });
-        activeSlotEl.querySelectorAll("[data-wb-tabbar-add-menu]:not(.hidden)").forEach((m) => {
-          if (!hit("[data-wb-tabbar-add-menu],[data-wb-tabbar-add-btn]")) {
-            m.classList.add("hidden");
-            activeSlotEl.querySelector("[data-wb-tabbar-add-btn]")?.setAttribute("aria-expanded", "false");
-            closedBrowserOverlay = true;
-          }
         });
         activeSlotEl.querySelectorAll("[data-wb-browser-more-menu]:not(.hidden)").forEach((m) => {
           if (!hit("[data-wb-browser-more-menu],[data-wb-browser-more-btn]")) {
@@ -16857,6 +16841,9 @@
       decodeBrowserProxyUrl,
       isProxiedBrowserSrc,
       buildIframeSrcForUrl,
+      looksLikeUrl,
+      buildGoogleSearchUrl,
+      resolveBrowserInputUrl,
       normalizeNavUrl,
       rectsIntersectWithMargin,
       hasIntersectingElement,
