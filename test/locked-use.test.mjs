@@ -978,7 +978,7 @@ test("admin-server REST /api/locked-use/* routes, auth enforcement, config push,
   }
 });
 
-test("RemoteBrowserStage shows locked-use unlock button only when enabled & ready, and reconnects after unlock", async () => {
+test("RemoteBrowserStage auto-unlocks on screen_locked when enabled & ready, and stays minimal when disabled", async () => {
   const lockedUsePanel = loadUmdModule("src/ui/locked-use-panel.js");
   assert.equal(lockedUsePanel.formatStatusLabel({ enabled: false }).text, "未启用");
   assert.equal(lockedUsePanel.formatStatusLabel({ enabled: true, lockedUseActive: true }).text, "受控解锁运行中");
@@ -1079,18 +1079,19 @@ test("RemoteBrowserStage shows locked-use unlock button only when enabled & read
     autoConnect: false,
   });
 
-  // Disabled -> no locked_use_unlock button
+  // Disabled -> minimal lock screen, no manual authorization button, no auto-unlock
   inst.setStatus("screen_locked");
+  const titleEl = host.querySelector("[data-rbs-overlay-title]");
+  const detailEl = host.querySelector("[data-rbs-overlay-detail]");
   const actionsEl = host.querySelector("[data-rbs-overlay-actions]");
+  assert.equal(titleEl.textContent, "Mac 已锁屏");
+  assert.ok(detailEl.classList.contains("hidden"));
   assert.doesNotMatch(actionsEl.innerHTML, /locked_use_unlock/);
+  assert.match(actionsEl.innerHTML, /网页代理/);
+  assert.equal(unlockCalls, 0);
 
-  // Enabled & ready -> renders calm primary button
+  // Enabled & ready -> auto-unlocks immediately without requiring user click and reconnects WS
   inst.updateLockedUseStatus({ enabled: true, ready: true, nativeConnected: true });
-  assert.match(actionsEl.innerHTML, /data-rbs-action="locked_use_unlock"/);
-  assert.match(actionsEl.innerHTML, /受控解锁并连接/);
-
-  // Clicking unlock calls requestUnlock and reconnects WS
-  actionsEl.dispatchClick("locked_use_unlock");
   await waitForCondition(() => unlockCalls === 1 && wsConnects === 1, { timeoutMs: 2000 });
   inst.destroy();
 });
@@ -1129,6 +1130,9 @@ test("locked-use-panel surfaces backend lastError in .lu-error-bar and bounds ti
   assert.match(mountEl.innerHTML, /value="15"/);
   assert.match(mountEl.innerHTML, /class="lu-error-bar"[^>]*>票据已过期，请重试</);
   assert.doesNotMatch(mountEl.innerHTML, /class="lu-error-bar hidden"/);
+  assert.doesNotMatch(mountEl.innerHTML, /lu-boundary-note/);
+  assert.doesNotMatch(mountEl.innerHTML, /toggle-desc/);
+  assert.doesNotMatch(mountEl.innerHTML, /login\.keychain-db 已锁定/);
 
   panel.applyStatus({
     enabled: true,
@@ -1138,6 +1142,69 @@ test("locked-use-panel surfaces backend lastError in .lu-error-bar and bounds ti
     config: { enabled: true, ticketTtlSeconds: 10 },
   });
   assert.match(mountEl.innerHTML, /class="lu-error-bar hidden"/);
+  assert.match(bannerEl.innerHTML, /Mac 已解锁/);
+  assert.match(bannerEl.innerHTML, />回锁</);
+  assert.doesNotMatch(bannerEl.innerHTML, /login\.keychain-db/);
+  assert.doesNotMatch(bannerEl.innerHTML, /活跃租约/);
+});
+
+test("locked-use-panel clears stale state.error when lockedUseActive becomes true and forwards auto flag on requestUnlock", async () => {
+  const mountEl = { innerHTML: "" };
+  const bannerEl = {
+    innerHTML: "",
+    classes: new Set(["hidden"]),
+    classList: {
+      toggle(cls, force) {
+        const next = force === undefined ? !this.classes.has(cls) : Boolean(force);
+        if (next) this.classes.add(cls);
+        else this.classes.delete(cls);
+      },
+    },
+  };
+  bannerEl.classList.classes = bannerEl.classes;
+  const sentBodies = [];
+  const fakeDoc = {
+    readyState: "complete",
+    getElementById: (id) =>
+      id === "lockedUseSettingsMount" ? mountEl : id === "lockedUseActiveBanner" ? bannerEl : null,
+    addEventListener() {},
+    querySelector: () => null,
+  };
+  const panel = loadUmdModule("src/ui/locked-use-panel.js", {
+    document: fakeDoc,
+    fetch: async (url, init = {}) => {
+      if (url === "/api/locked-use/relock") {
+        return { ok: false, status: 500, json: async () => ({ ok: false, error: "历史回锁失败" }) };
+      }
+      if (url === "/api/locked-use/unlock") {
+        sentBodies.push(JSON.parse(init.body));
+        return { ok: true, status: 200, json: async () => ({ ok: true, status: { enabled: true, lockedUseActive: true, lastError: "" } }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    },
+  });
+
+  // Trigger stale state.error via failed relock
+  await panel.requestRelock("manual_test");
+  assert.match(mountEl.innerHTML, /class="lu-error-bar"[^>]*>历史回锁失败</);
+
+  // applyStatus with lockedUseActive=true and empty lastError clears stale state.error
+  panel.applyStatus({ enabled: true, nativeConnected: true, lockedUseActive: true, lastError: "" });
+  assert.match(mountEl.innerHTML, /class="lu-error-bar hidden"/);
+
+  // Re-create stale error, then clear via applySummary
+  await panel.requestRelock("manual_test");
+  assert.match(mountEl.innerHTML, /class="lu-error-bar"[^>]*>历史回锁失败</);
+  panel.applySummary({ lockedUseActive: true, lastError: "" });
+  assert.match(mountEl.innerHTML, /class="lu-error-bar hidden"/);
+
+  // requestUnlock forwards auto:true and auto:false verbatim
+  await panel.requestUnlock({ source: "remote_browser", reason: "auto", auto: true });
+  await panel.requestUnlock({ source: "remote_browser", reason: "manual", auto: false });
+  assert.deepEqual(sentBodies, [
+    { source: "remote_browser", reason: "auto", auto: true },
+    { source: "remote_browser", reason: "manual", auto: false },
+  ]);
 });
 
 test("LockedUseManager resolves preflight.sh across [dataDir, repoRoot] (deduped) and exposes native socketPath", async () => {
@@ -1385,6 +1452,15 @@ test("locked-use-panel syncs root banner classes and measured CSS height variabl
   assert.equal(cssVars.get("--sse-banner-height"), "0px");
   assert.equal(cssVars.get("--lu-banner-height"), "0px");
   assert.equal(cssVars.get("--top-banner-height"), "0px");
+
+  // 7. CSS display:none (e.g. mobile full-screen workbench open) zeroes --lu-banner-height even without .hidden
+  fakeWin.getComputedStyle = (el) => ({ display: el === luEl ? "none" : "flex" });
+  panel.applyStatus({ enabled: true, lockedUseActive: true, activeLeaseCount: 1 });
+  flushRaf();
+  assert.equal(rootEl.classList.contains("has-lu-banner"), false);
+  assert.equal(rootEl.classList.contains("has-top-banner"), false);
+  assert.equal(cssVars.get("--lu-banner-height"), "0px");
+  assert.equal(cssVars.get("--top-banner-height"), "0px");
 });
 
 test("CSS and app.js top-banner offset contracts avoid overlap, double safe-area, and macOS traffic-light collision", () => {
@@ -1409,6 +1485,15 @@ test("CSS and app.js top-banner offset contracts avoid overlap, double safe-area
   assert.match(luCss, /html\.has-sse-banner\s+\.lu-active-banner\s*\{[^}]*padding-top:\s*6px;/s);
   assert.match(luCss, /html\.native-mac-titlebar:not\(\.native-mac-fullscreen\):not\(\.has-sse-banner\)\s+\.lu-active-banner\s*\{[^}]*min-height:\s*var\(--topbar-height,\s*48px\);/s);
   assert.match(luCss, /@media\s*\(max-width:\s*960px\)\s*\{[\s\S]*?html\.has-top-banner\s+\.wb-shell\s*\{[^}]*top:\s*calc\(var\(--app-offset-top,\s*0px\)\s*\+\s*var\(--top-banner-height,\s*0px\)\);/s);
+  assert.match(luCss, /@media\s*\(max-width:\s*900px\)\s*\{[\s\S]*?html:has\(#workbenchPane:not\(\.hidden\)\)\s+\.lu-active-banner\s*\{[^}]*display:\s*none\s*!important;/s);
+
+  // Calm Monochrome redlines for locked-use-panel.css
+  assert.ok(!/border-left\s*:\s*[2-9]px\s+solid/i.test(luCss));
+  assert.ok(!/border(?:-[a-z]+)?\s*:[^;]*dashed/i.test(luCss));
+  assert.ok(!/@keyframes\s+[a-z0-9_-]*(spin|pulse|glow)/i.test(luCss));
+  assert.ok(!/animation\s*:[^;]*(spin|pulse|glow)/i.test(luCss));
+  assert.match(luCss, /html\.dark\s+\.lu-active-banner/);
+  assert.doesNotMatch(luCss, /\.lu-boundary-note\b/, "dead .lu-boundary-note CSS must be removed");
 
   // mobile.css: ONLY .sse-reconnect-banner keeps direct env(safe-area-inset-top, 0px); all pushed chrome uses var(--top-safe-area, 0px)
   const directSafeTopMatches = mobileCss.match(/env\(safe-area-inset-top,\s*0px\)/g) || [];

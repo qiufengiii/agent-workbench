@@ -808,7 +808,7 @@ export class LockedUseManager extends EventEmitter {
           ok: false,
           statusCode: 403,
           code: "LOCKED_USE_DISABLED",
-          error: "Locked Use 未开启，请先在设置中显式启用",
+          error: "Locked Use 未启用",
         };
       }
 
@@ -863,7 +863,7 @@ export class LockedUseManager extends EventEmitter {
       }
 
       if (!this._wsServer || typeof this._wsServer.sendLockedUseCommand !== "function") {
-        const err = "Mac 原生客户端未连接，无法执行受控解锁操作";
+        const err = "Mac 原生客户端未连接";
         this._lastError = err;
         this._emitUpdate({ force: true });
         return {
@@ -1013,7 +1013,7 @@ export class LockedUseManager extends EventEmitter {
       const cleanReason = String(reason || "manual_relock").trim().slice(0, 200);
 
       if (!this._wsServer || typeof this._wsServer.sendLockedUseCommand !== "function" || !this._isNativeConnected()) {
-        const errMsg = "Mac 原生客户端未连接，已清理本机活跃租约但无法发送回锁指令";
+        const errMsg = "Mac 原生客户端未连接，已清理本地租约";
         this._lastError = errMsg;
         const status = this._emitUpdate({ force: true });
         return {

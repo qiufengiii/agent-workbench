@@ -47,6 +47,8 @@ const MAX_AUTO_LOCK_MINUTES = 1440;
 const DEFAULT_LOCKED_USE_TIMEOUT_MS = 15_000;
 const MIN_LOCKED_USE_TIMEOUT_MS = 100;
 const MAX_LOCKED_USE_TIMEOUT_MS = 120_000;
+const VIEWER_AUTO_UNLOCK_THROTTLE_MS = 1_500;
+const VIEWER_LEASE_RENEW_THROTTLE_MS = 30_000;
 
 const ALLOWED_TARGETS = new Set(["foreground", "background"]);
 const ALLOWED_INPUT_MODES = new Set(["appkit", "cgevent"]);
@@ -251,8 +253,17 @@ function mergeNativeLockedUseState(current, incoming, now = Date.now()) {
           ? ""
           : String(src.error)
         : undefined;
-  if (errText !== undefined && next.lastError !== errText) {
-    next.lastError = errText;
+  const hasExplicitNonEmptyError =
+    (typeof src.lastError === "string" && src.lastError.trim().length > 0) ||
+    (typeof src.error === "string" && src.error.trim().length > 0);
+  if (errText !== undefined) {
+    const normalizedErr = next.lockedUseActive === true && !hasExplicitNonEmptyError ? "" : errText;
+    if (next.lastError !== normalizedErr) {
+      next.lastError = normalizedErr;
+      changed = true;
+    }
+  } else if (next.lockedUseActive === true && !hasExplicitNonEmptyError && next.lastError !== "") {
+    next.lastError = "";
     changed = true;
   }
 
@@ -511,6 +522,8 @@ export function createBrowserStreamWsServer({
   let nativeDisplayState = null;
   let nativeLockedUseState = null;
   let lastLockedUseConfig = null;
+  let manualLockActive = false;
+  let manualLockSawLocked = false;
   const pendingLockedUseRequests = new Map(); // requestId -> { resolve, timer }
   let droppedFrames = 0;
   let forwardedFrames = 0;
@@ -537,6 +550,68 @@ export function createBrowserStreamWsServer({
     } catch (err) {
       logger?.warn?.(`[browser-stream-ws] onViewerChange error: ${err?.message || err}`);
     }
+  };
+
+  const updateManualLockStateFromNative = (prevScreenLocked = false) => {
+    if (!nativeDisplayState) return;
+    if (prevScreenLocked && nativeDisplayState.screenLocked === false && activeViewer && !activeViewer.ws.closed) {
+      activeViewer.lastAutoUnlockNotifyAt = 0;
+    }
+    if (!manualLockActive) return;
+    if (nativeDisplayState.screenLocked === true && nativeDisplayState.lockedUseActive !== true) {
+      manualLockSawLocked = true;
+      return;
+    }
+    if (manualLockSawLocked && nativeDisplayState.screenLocked === false) {
+      manualLockActive = false;
+      manualLockSawLocked = false;
+    }
+  };
+
+  const clearManualLockSuppression = () => {
+    manualLockActive = false;
+    manualLockSawLocked = false;
+  };
+
+  const markManualLockMac = (viewer = null) => {
+    manualLockActive = true;
+    manualLockSawLocked = Boolean(
+      nativeDisplayState?.screenLocked === true && nativeDisplayState?.lockedUseActive !== true,
+    );
+    const targetViewer = viewer && !viewer.ws.closed ? viewer : null;
+    if (targetViewer) {
+      targetViewer.lastAutoUnlockNotifyAt = 0;
+      targetViewer.lastLeaseRenewNotifyAt = 0;
+    }
+    notifyViewerChange({
+      active: false,
+      reason: "lock_mac",
+      streamId: targetViewer ? targetViewer.streamId : "",
+      chatId: targetViewer ? targetViewer.chatId : "",
+    });
+  };
+
+  const maybeNotifyViewerActive = (viewer, type) => {
+    if (!viewer || viewer.ws.closed || viewer !== activeViewer) return;
+    if (manualLockActive) return;
+    if (!isNativeConnected() || !nativeDisplayState) return;
+    const needsUnlock = nativeDisplayState.screenLocked === true;
+    const needsRenew = nativeDisplayState.lockedUseActive === true;
+    if (!needsUnlock && !needsRenew) return;
+    const now = Date.now();
+    if (needsUnlock) {
+      if (now - viewer.lastAutoUnlockNotifyAt < VIEWER_AUTO_UNLOCK_THROTTLE_MS) return;
+      viewer.lastAutoUnlockNotifyAt = now;
+    } else {
+      if (now - viewer.lastLeaseRenewNotifyAt < VIEWER_LEASE_RENEW_THROTTLE_MS) return;
+      viewer.lastLeaseRenewNotifyAt = now;
+    }
+    notifyViewerChange({
+      active: true,
+      reason: `viewer_${type}`,
+      streamId: viewer.streamId,
+      chatId: viewer.chatId,
+    });
   };
 
   const settleAllPendingLockedUseRequests = (code, error) => {
@@ -707,6 +782,7 @@ export function createBrowserStreamWsServer({
     }
 
     if (type === "hello" || type === "display_state") {
+      const prevScreenLocked = Boolean(nativeDisplayState?.screenLocked);
       const merged = mergeNativeDisplayState(nativeDisplayState, msg);
       nativeDisplayState = merged.state;
       let luChanged = false;
@@ -715,6 +791,7 @@ export function createBrowserStreamWsServer({
         nativeLockedUseState = mergedLu.state;
         luChanged = mergedLu.changed;
       }
+      updateManualLockStateFromNative(prevScreenLocked);
       if (type === "hello" && lastLockedUseConfig) {
         sendToNative({ type: "locked_use_config", ...lastLockedUseConfig });
       }
@@ -741,8 +818,10 @@ export function createBrowserStreamWsServer({
         ...(msg.screenLocked !== undefined ? { screenLocked: msg.screenLocked } : {}),
         ...(msg.displayAsleep !== undefined ? { displayAsleep: msg.displayAsleep } : {}),
       };
+      const prevScreenLocked = Boolean(nativeDisplayState?.screenLocked);
       const mergedDs = mergeNativeDisplayState(nativeDisplayState, dsPatch);
       nativeDisplayState = mergedDs.state;
+      updateManualLockStateFromNative(prevScreenLocked);
       notifyLockedUseStateChange();
       notifyStateChange();
       if (activeViewer && !activeViewer.ws.closed) {
@@ -768,11 +847,20 @@ export function createBrowserStreamWsServer({
             : {}),
           ...(msg.screenLocked !== undefined ? { screenLocked: msg.screenLocked } : {}),
         };
+        const prevScreenLocked = Boolean(nativeDisplayState?.screenLocked);
         if (Object.keys(dsPatch).length > 0) {
           nativeDisplayState = mergeNativeDisplayState(nativeDisplayState, dsPatch).state;
         }
+        if (msg.ok && (msg.lockedUseActive === true || msg.active === true)) {
+          manualLockActive = false;
+          manualLockSawLocked = false;
+        }
+        updateManualLockStateFromNative(prevScreenLocked);
         notifyLockedUseStateChange();
         notifyStateChange();
+      } else if (msg.ok && (msg.lockedUseActive === true || msg.active === true)) {
+        manualLockActive = false;
+        manualLockSawLocked = false;
       }
       const requestId = typeof msg.requestId === "string" ? msg.requestId.trim() : "";
       if (requestId && pendingLockedUseRequests.has(requestId)) {
@@ -790,8 +878,10 @@ export function createBrowserStreamWsServer({
 
     if (type === "status") {
       if (hasAnyDisplayStateField(msg)) {
+        const prevScreenLocked = Boolean(nativeDisplayState?.screenLocked);
         const merged = mergeNativeDisplayState(nativeDisplayState, msg);
         nativeDisplayState = merged.state;
+        updateManualLockStateFromNative(prevScreenLocked);
         notifyStateChange();
       }
       if (!activeViewer || activeViewer.ws.closed) return;
@@ -892,12 +982,15 @@ export function createBrowserStreamWsServer({
         });
         return;
       }
-      sendToNative({
+      const sent = sendToNative({
         type: "soft_lock",
         streamId: viewer.streamId,
         chatId: viewer.chatId,
         ...validated.command,
       });
+      if (sent && validated.command.action === "lock_mac") {
+        markManualLockMac(viewer);
+      }
       return;
     }
 
@@ -907,12 +1000,14 @@ export function createBrowserStreamWsServer({
 
     if (type === "start") {
       touchViewerActivity(viewer);
+      maybeNotifyViewerActive(viewer, type);
       startStreamForViewer(viewer, msg);
       return;
     }
 
     if (type === "resume") {
       touchViewerActivity(viewer);
+      maybeNotifyViewerActive(viewer, type);
       viewer.paused = false;
       const resumePayload = {
         type: "resume",
@@ -947,6 +1042,7 @@ export function createBrowserStreamWsServer({
       const button = String(msg.button || "left").trim().toLowerCase() === "right" ? "right" : "left";
       const clicks = Number(msg.clicks) === 2 ? 2 : 1;
       touchViewerActivity(viewer);
+      maybeNotifyViewerActive(viewer, type);
       sendToNative({
         type: "tap",
         streamId: viewer.streamId,
@@ -971,6 +1067,7 @@ export function createBrowserStreamWsServer({
       const deltaX = clampNumber(msg.deltaX ?? 0, -MAX_SCROLL_DELTA, MAX_SCROLL_DELTA, 0);
       const deltaY = clampNumber(msg.deltaY ?? 0, -MAX_SCROLL_DELTA, MAX_SCROLL_DELTA, 0);
       touchViewerActivity(viewer);
+      maybeNotifyViewerActive(viewer, type);
       sendToNative({
         type: "scroll",
         streamId: viewer.streamId,
@@ -997,6 +1094,7 @@ export function createBrowserStreamWsServer({
         return;
       }
       touchViewerActivity(viewer);
+      maybeNotifyViewerActive(viewer, type);
       sendToNative({
         type: "insert_text",
         streamId: viewer.streamId,
@@ -1013,6 +1111,7 @@ export function createBrowserStreamWsServer({
         return;
       }
       touchViewerActivity(viewer);
+      maybeNotifyViewerActive(viewer, type);
       sendToNative({
         type: "key",
         streamId: viewer.streamId,
@@ -1055,6 +1154,7 @@ export function createBrowserStreamWsServer({
         payloadOut.url = parsedUrl.toString();
       }
       touchViewerActivity(viewer);
+      maybeNotifyViewerActive(viewer, type);
       sendToNative(payloadOut);
     }
   };
@@ -1160,6 +1260,8 @@ export function createBrowserStreamWsServer({
         nativeConn = null;
         nativeDisplayState = null;
         nativeLockedUseState = null;
+        manualLockActive = false;
+        manualLockSawLocked = false;
         settleAllPendingLockedUseRequests(
           "NATIVE_STREAM_OFFLINE",
           "Mac 原生客户端已断开，受控解锁操作已中止",
@@ -1310,6 +1412,9 @@ export function createBrowserStreamWsServer({
     const tabId = normalizeTabId(urlObj.searchParams.get("tabId"), null);
     const streamId = `bstream_${now}_${crypto.randomBytes(6).toString("hex")}`;
 
+    manualLockActive = false;
+    manualLockSawLocked = false;
+
     const viewer = {
       streamId,
       chatId,
@@ -1317,6 +1422,8 @@ export function createBrowserStreamWsServer({
       tabId,
       startedAt: now,
       lastActivityAt: now,
+      lastAutoUnlockNotifyAt: 0,
+      lastLeaseRenewNotifyAt: isNativeConnected() && nativeDisplayState?.lockedUseActive === true ? now : 0,
       started: false,
       paused: false,
       activeStartParams: null,
@@ -1479,6 +1586,9 @@ export function createBrowserStreamWsServer({
         error: "Mac 原生客户端连接已中断，无法执行隐私遮罩操作",
       };
     }
+    if (validated.command.action === "lock_mac") {
+      markManualLockMac(activeViewer && !activeViewer.ws.closed ? activeViewer : null);
+    }
     return {
       ok: true,
       command: validated.command,
@@ -1567,6 +1677,8 @@ export function createBrowserStreamWsServer({
           error: "Mac 原生客户端连接已中断，无法执行受控解锁操作",
           requestId,
         });
+      } else if (type === "locked_use_relock") {
+        markManualLockMac(activeViewer && !activeViewer.ws.closed ? activeViewer : null);
       }
     });
   };
@@ -1591,6 +1703,8 @@ export function createBrowserStreamWsServer({
     if (!isNativeConnected() || !nativeDisplayState) return null;
     return { ...nativeDisplayState };
   };
+
+  const isAutoUnlockSuppressed = () => manualLockActive;
 
   const getStats = () => ({
     nativeConnected: isNativeConnected(),
@@ -1619,6 +1733,8 @@ export function createBrowserStreamWsServer({
       nativeConn = null;
       nativeDisplayState = null;
       nativeLockedUseState = null;
+      manualLockActive = false;
+      manualLockSawLocked = false;
       settleAllPendingLockedUseRequests(
         "NATIVE_STREAM_OFFLINE",
         "服务正在关闭，受控解锁操作已中止",
@@ -1640,6 +1756,8 @@ export function createBrowserStreamWsServer({
     getActiveSessionSummary,
     getNativeDisplayState,
     getLockedUseState,
+    isAutoUnlockSuppressed,
+    clearManualLockSuppression,
     sendSoftLockCommand,
     sendLockedUseCommand,
     pushLockedUseConfig,

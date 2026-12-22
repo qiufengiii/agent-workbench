@@ -2645,6 +2645,9 @@ html.dark .wb-browser-more-btn.active {
   background: var(--topbar-active);
   color: var(--text);
 }
+.wb-browser-actions > .wb-btn.hidden {
+  display: none !important;
+}
 .wb-browser-actions > .wb-btn:disabled {
   opacity: 0.3;
   cursor: not-allowed;
@@ -2821,8 +2824,13 @@ html.dark .wb-browser-dropdown {
   left: auto;
   right: 0;
   width: 196px;
-  max-height: 300px;
+  max-height: 380px;
   z-index: 60;
+}
+.wb-browser-more-remote-group.hidden,
+.wb-browser-more-input-group.hidden,
+.wb-browser-dropdown-divider.hidden {
+  display: none !important;
 }
 .wb-more-item {
   gap: 8px;
