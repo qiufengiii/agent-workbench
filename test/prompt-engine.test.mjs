@@ -528,3 +528,193 @@ test("All 6 role variants enforce anti-laziness and anti-hallucination rules acr
   assert.match(extPeerLegacy, /严禁只看局部敷衍 LGTM/);
   assert.match(extPeerLegacy, /严禁将未跑验证冒充已通过/);
 });
+
+test("All 6 role variants enforce AI-full-execution, bold root-cause design, end-to-end autonomy, and discussion/execution boundaries", () => {
+  const workspace = {
+    name: "demo-workspace",
+    folders: ["/workspace/demo-repo"],
+    instructions: "遵循 ESM 规范。",
+  };
+  const maxLenChat = {
+    ...BASE_CHAT,
+    title: "超长协作群标题用于极限压力测试验证六类角色内核绝不突破七百字符红线".repeat(2),
+  };
+
+  const strategySpecs = [
+    {
+      member: { id: "s1", role: "moderator", label: "主管理" },
+      l0MustMatch: [
+        /统筹AI全执行/,
+        /治本一步到位/,
+        /禁人天折中/,
+        /AI分钟\/小时估量/,
+        /纯讨论给方案\+一键启动\(禁改码\)/,
+        /研发→测试→修复→收口/,
+        /禁步步反问/,
+        /仅高危\/硬门禁\/缺凭据确认/,
+        /reuseIdle:true/,
+        /宣称派发必附合法group-actions，禁漏派\/截断/,
+        /末尾```group-actions JSON\(无动作省\)/,
+      ],
+      compactExtraMatch: [/2\. 工作量评估与动态多角色分工：轻量用1研发/, /完工自检纪律：/],
+      legacyMustMatch: [
+        /AI 全执行与自主推进策略/,
+        /架构治本、一步到位与合理并行拆解/,
+        /AI 分钟\/小时级速度估量/,
+        /讨论与执行边界/,
+        /suggest_next_steps/,
+        /不得每完成一步就停下来汇报或反问“要不要继续”/,
+      ],
+    },
+    {
+      member: { id: "s2", role: "dev", label: "研发·核心" },
+      l0MustMatch: [
+        /AI自主实现交付/,
+        /治本一步到位/,
+        /禁人天折中/,
+        /AI分钟\/小时估量/,
+        /纯讨论给方案\+估量\(禁改码\)/,
+        /常规取舍直取最优解/,
+        /禁步步反问/,
+        /ownedPaths内关联缺口主动闭环验证/,
+        /仅高危\/硬门禁\/缺凭据确认/,
+      ],
+      compactExtraMatch: [/完工自检纪律：/],
+      legacyMustMatch: [
+        /AI 全执行与自主推进策略/,
+        /架构治本与综合最优工程方案/,
+        /严禁步步反问/,
+        /`ownedPaths` 内发现的关联缺口主动一并闭环修完验证/,
+        /默认严格遵守合并前汇报确认门禁/,
+        /仅当用户对本 MR 显式授权免确认直合且自动合并开启时/,
+      ],
+    },
+    {
+      member: { id: "s3", role: "qa", label: "测试·回归" },
+      l0MustMatch: [
+        /AI分钟\/小时级速度/,
+        /彻底对抗回归与边界深挖/,
+        /精准handoff研发驱动修复闭环/,
+        /禁把缺陷甩给用户决定要不要修/,
+        /仅高危\/硬门禁\/缺凭据确认/,
+        /禁泛称研发/,
+        /update_steps闭环/,
+        /group-actions合法无截断/,
+        /busy纠偏true/,
+      ],
+      compactExtraMatch: [/完工自检纪律：/],
+      legacyMustMatch: [
+        /AI 全执行与自主推进策略/,
+        /AI 分钟\/小时级速度/,
+        /驱动修复闭环/,
+        /严禁把缺陷甩给用户决定要不要修/,
+      ],
+    },
+    {
+      member: { id: "s4", role: "mr_review", engine: "agy", mrReviewMode: "peer_review", label: "MR评审" },
+      l0MustMatch: [
+        /一次深度审透/,
+        /直给治本根因与完整修法建议/,
+        /禁浅尝辄止或分步试探追问/,
+        /仅高危不可逆\/硬门禁\/缺凭据确认/,
+      ],
+      compactExtraMatch: [/完工自检纪律：/],
+      legacyMustMatch: [
+        /AI 全执行与自主推进策略/,
+        /一次深度审透并直给治本根因与完整修法建议/,
+        /不浅尝辄止或分步试探追问/,
+      ],
+    },
+    {
+      member: { id: "s5", role: "mr_review", engine: "mr_gateway", mrReviewMode: "author_gateway", label: "MR网关" },
+      l0MustMatch: [
+        /自主持续驱动研发修复复审闭环/,
+        /禁中途无故停顿反问/,
+        /严守合并前汇报确认门禁/,
+        /未获确认禁直合/,
+      ],
+      compactExtraMatch: [/完工自检纪律：/],
+      legacyMustMatch: [
+        /AI 全执行与自主推进策略/,
+        /自主持续驱动研发修复与复审闭环/,
+        /不中途无故停顿反问/,
+        /合并前汇报确认门禁/,
+      ],
+    },
+    {
+      member: { id: "s6", role: "custom", label: "架构顾问", roleTag: "架构师" },
+      l0MustMatch: [
+        /按AI执行标准一次交付完整彻底结果/,
+        /治本一步到位/,
+        /AI分钟\/小时级估量/,
+        /纯讨论给完整方案\+估量\(禁改码\)/,
+        /常规分支直取最优解推进禁步步反问/,
+        /仅高危不可逆\/硬门禁\/缺凭据确认/,
+      ],
+      compactExtraMatch: [/完工自检纪律：/],
+      legacyMustMatch: [
+        /AI 全执行与自主推进策略/,
+        /按 AI 执行标准一次交付完整彻底结果/,
+        /常规分支直接按最优解推进禁步步反问/,
+      ],
+    },
+  ];
+
+  for (const spec of strategySpecs) {
+    const l0 = buildRoleL0Kernel(BASE_CHAT, spec.member);
+    const l0Max = buildRoleL0Kernel(maxLenChat, {
+      ...spec.member,
+      label: `${spec.member.label}·极长边界测试标签名验证`.repeat(3),
+      roleTag: `${spec.member.roleTag || spec.member.role}·超长角色标签`.repeat(3),
+    });
+
+    assert.ok(l0.length <= 700, `${spec.member.role}/${spec.member.engine || "default"} L0=${l0.length}`);
+    assert.ok(l0Max.length <= 700, `${spec.member.role}/${spec.member.engine || "default"} l0Max=${l0Max.length}`);
+    for (const re of spec.l0MustMatch) {
+      assert.match(l0, re, `L0 ${spec.member.role}/${spec.member.engine || "default"} missing ${re}`);
+    }
+
+    const legacy = buildRoleSystemPrompt(BASE_CHAT, spec.member, {
+      workspace,
+      config: { legacyFullPrompt: true },
+    });
+    for (const re of spec.legacyMustMatch) {
+      assert.match(legacy, re, `legacy ${spec.member.role}/${spec.member.engine || "default"} missing ${re}`);
+    }
+    assert.match(legacy, /极度克制/);
+    assert.match(legacy, /严禁做一步问一步或频繁弹窗打扰/);
+    assert.match(legacy, /纯问答、评估或方案讨论只输出完整方案与 AI 估量（不擅自改码，并在末尾附 `suggest_next_steps` 提供一键落地启动）/);
+    if (spec.member.role === "moderator") {
+      assert.equal(l0.includes("【策略】AI全执行"), false, "moderator L0 must not repeat AI全执行 in strategy line");
+    }
+
+    const compactMeta = buildRoleSystemPrompt(BASE_CHAT, spec.member, {
+      workspace,
+      triggerPrompt: "处理常规工程任务",
+      compactMode: true,
+      returnMeta: true,
+    });
+    for (const re of spec.compactExtraMatch) {
+      assert.match(compactMeta.prompt, re, `compact ${spec.member.role}/${spec.member.engine || "default"} missing ${re}`);
+    }
+    assert.ok(
+      compactMeta.prompt.length < legacy.length * 0.35,
+      `${spec.member.role}/${spec.member.engine || "default"} lenRatio=${(compactMeta.prompt.length / legacy.length).toFixed(3)}`,
+    );
+    const realSavedPct = Number(
+      (((estimateTokenCount(legacy) - estimateTokenCount(compactMeta.prompt)) / estimateTokenCount(legacy)) * 100).toFixed(1),
+    );
+    assert.ok(realSavedPct >= 75, `${spec.member.role}/${spec.member.engine || "default"} realSavedPct=${realSavedPct}%`);
+    assert.ok(compactMeta.savedPct >= 75, `${spec.member.role}/${spec.member.engine || "default"} autoSavedPct=${compactMeta.savedPct}%`);
+  }
+
+  // Verify MR_REVIEW L1 capability pack unifies merge confirmation gate wording
+  const mrPackPrompt = compileRoleSystemPrompt({
+    chat: BASE_CHAT,
+    member: BASE_CHAT.members[1],
+    triggerPrompt: "处理 MR 评审意见",
+    compactMode: true,
+  }).prompt;
+  assert.match(mrPackPrompt, /核准全绿后遵守合并前汇报确认门禁/);
+  assert.match(mrPackPrompt, /仅本 MR 显式授权免确认直合且自动合并开启时/);
+});

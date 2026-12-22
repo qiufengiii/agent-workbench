@@ -1086,3 +1086,27 @@ test("10. Persisted member.injectedCapabilityPacks prevents L1 re-injection acro
   assert.ok(modAfterCompact.injectedCapabilityPacks.includes("browser"));
   assert.ok(modAfterCompact.injectedCapabilityPacks.includes("memory_tools"));
 });
+
+test("12. Compact compatibility replacements and legacy protocolBlock enforce AI-autonomy and extreme ask_user_question restraint", () => {
+  const chat = {
+    id: "chat_autonomy_wiring",
+    title: "自主推进策略接线测试",
+    defaultCwd: "/workspace/demo",
+    previewDomain: "autonomy.localhost",
+  };
+  const mod = { id: "m_mod", role: "moderator", label: "主管理", roleTag: "主管理" };
+  const dev = { id: "m_dev", role: "dev", label: "研发·核心", roleTag: "研发" };
+
+  const compactMod = buildRoleSystemPrompt(chat, mod, { triggerPrompt: "实现一个新功能", compactMode: true });
+  assert.match(compactMod, /2\. 工作量评估与动态多角色分工：轻量用1研发/);
+  assert.match(compactMod, /完工自检纪律：/);
+  assert.match(compactMod, /AI全执行/);
+  assert.match(compactMod, /禁步步反问/);
+
+  const legacyDev = buildRoleSystemPrompt(chat, dev, { config: { legacyFullPrompt: true } });
+  assert.match(legacyDev, /AI 全执行与自主推进策略/);
+  assert.match(legacyDev, /极度克制/);
+  assert.match(legacyDev, /不可逆高危外部操作、显式硬门禁确认、或确实缺失外部凭据\/人工交互/);
+  assert.match(legacyDev, /严禁做一步问一步或频繁弹窗打扰/);
+  assert.match(legacyDev, /执行中途严禁借按钮停顿/);
+});
