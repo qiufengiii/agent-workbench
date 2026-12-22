@@ -3522,6 +3522,18 @@ function createMultiTabWorkbenchHarness({
       dropdown.appendChild(newBlankBtn);
     }
 
+    const moreBtn = mkEl("button");
+    moreBtn.classList.add("wb-btn", "wb-browser-more-btn");
+    moreBtn.setAttribute("data-wb-browser-more-btn", "");
+    const moreMenu = mkEl("div");
+    moreMenu.classList.add("wb-browser-dropdown", "wb-browser-more-menu", "hidden");
+    moreMenu.setAttribute("data-wb-browser-more-menu", "");
+    if (s.includes("data-wb-more-new-browser-tab")) {
+      const moreNewBtn = mkEl("button");
+      moreNewBtn.setAttribute("data-wb-more-new-browser-tab", "");
+      moreMenu.appendChild(moreNewBtn);
+    }
+
     const bgPill = mkEl("button");
     bgPill.setAttribute("data-wb-bg-pill", "");
     bgPill.setAttribute("data-wb-sync-bg", "");
@@ -3643,6 +3655,8 @@ function createMultiTabWorkbenchHarness({
       bgPill,
       agentBusyBar,
       inspectBtn,
+      moreBtn,
+      moreMenu,
       devtoolsBtn,
       snapBtn,
       serversBtn,
@@ -3950,14 +3964,14 @@ test("Multi-browser-tabs (Native): independent tabs, open rules, tabId bridge pr
   assert.equal(bt1.url, "https://tab-one.example/home", "Tab 1 URL must remain completely unaffected");
   assert.equal(cs.browser.url, "https://tab-two.example/docs", "cs.browser facade must proxy to currently active Tab 2");
 
-  // Clicking tabbar [data-wb-new-browser-tab] button creates a clean blank Tab 3 (autoSyncBg=false, bgPill hidden while idle)
+  // Clicking browser '···' menu [data-wb-more-new-browser-tab] creates a clean blank Tab 3 (autoSyncBg=false, bgPill hidden while idle)
   const slot = h.wb._automation.getChatSlot("chat_mt_native");
-  const newBrowserBtn = slot.tabbarEl.querySelector("[data-wb-new-browser-tab]");
-  assert.ok(newBrowserBtn, "Tabbar actions must expose [data-wb-new-browser-tab] button");
-  assert.equal(newBrowserBtn.getAttribute("title"), "新建浏览器标签");
-  newBrowserBtn.dispatchEvent({ type: "click" });
+  const pane2ForMore = h.wb._automation.getBrowserTabPane("chat_mt_native", tab2.id)?.paneEl;
+  const moreNewBrowserBtn = pane2ForMore.querySelector("[data-wb-more-new-browser-tab]");
+  assert.ok(moreNewBrowserBtn, "Browser '···' menu must expose [data-wb-more-new-browser-tab] button");
+  moreNewBrowserBtn.dispatchEvent({ type: "click" });
   const browserTabsAfter3 = cs.tabs.filter((t) => t.kind === "browser");
-  assert.equal(browserTabsAfter3.length, 3, "Clicking [data-wb-new-browser-tab] must open a 3rd independent blank browser tab");
+  assert.equal(browserTabsAfter3.length, 3, "Clicking [data-wb-more-new-browser-tab] must open a 3rd independent blank browser tab");
   const tab3 = browserTabsAfter3[2];
   const bt3 = h.wb._automation.getBrowserTabState("chat_mt_native", tab3.id);
   assert.equal(bt3.url, "");
@@ -4008,6 +4022,17 @@ test("Multi-browser-tabs (Native): independent tabs, open rules, tabId bridge pr
     assert.equal(h.wb._automation.getBrowserTabState("chat_mt_native", extra.id), null);
   }
   assert.equal(cs.tabs.filter((t) => t.kind === "browser").length, 3);
+
+  // Clicking tabbar '+' button directly opens a new launcher ("新标签页") tab without adding browser tabs
+  const addTabBtn = slot.tabbarEl.querySelector("[data-wb-tabbar-add-btn]");
+  assert.ok(addTabBtn, "Tabbar actions must expose [data-wb-tabbar-add-btn]");
+  assert.equal(slot.tabbarEl.querySelector("[data-wb-tabbar-add-menu]"), null, "Tabbar must not render removed '+' dropdown menu");
+  addTabBtn.dispatchEvent({ type: "click", stopPropagation() {} });
+  const launcherTab = cs.tabs.find((t) => t.id === cs.activeTabId);
+  assert.equal(launcherTab?.kind, "launcher", "Clicking [data-wb-tabbar-add-btn] must open a launcher tab");
+  assert.equal(launcherTab?.title, "新标签页");
+  assert.equal(cs.tabs.filter((t) => t.kind === "browser").length, 3);
+  h.wb._automation.closeTab("chat_mt_native", launcherTab.id);
 
   // 3. Per-tab independent state (devtools, serversDrawerOpen, history, inspectMode) & tabId in all native messages
   h.wb.openTab("chat_mt_native", { kind: "browser", url: "https://tab-one.example/home" }); // focus tab1

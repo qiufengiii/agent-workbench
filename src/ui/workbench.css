@@ -1076,12 +1076,6 @@ html.dark .wb-tab-bg-dot {
   border-left: none;
 }
 
-.wb-tabbar-add-wrap {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-}
-
 .wb-body {
   flex: 1;
   min-height: 0;
@@ -2811,14 +2805,6 @@ html.dark .wb-browser-dropdown {
 }
 .wb-browser-dropdown.hidden {
   display: none !important;
-}
-.wb-browser-dropdown.wb-tabbar-add-menu {
-  left: auto;
-  right: 0;
-  top: calc(100% + 5px);
-  width: 168px;
-  max-height: 280px;
-  z-index: 60;
 }
 .wb-browser-dropdown.wb-browser-more-menu {
   left: auto;
