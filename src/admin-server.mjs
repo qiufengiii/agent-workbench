@@ -49,6 +49,7 @@ import {
   normalizeLockedUseConfig,
   validateLockedUseConfigPatch,
 } from "./locked-use-manager.mjs";
+import { createWebPushManager } from "./web-push-manager.mjs";
 import { ensureSocketErrorGuard, writeHttpRejection } from "./ws-codec.mjs";
 import {
   stageFile as gitStageFile,
@@ -2222,6 +2223,9 @@ export function createAdminServer(options = {}) {
       .trim()
       .slice(0, maxLen);
 
+  const stateDirPath = path.join(rootDir, "state");
+  let webPushManager = null;
+
   const notifyDesktop = ({ title = "", subtitle = "", body = "", chatId = "", itemId = "" } = {}) => {
     const safeItemId = String(itemId || "").trim();
     const id = safeItemId || `notif-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
@@ -2237,6 +2241,20 @@ export function createAdminServer(options = {}) {
       itemId: safeItemId || id,
       ts: Date.now(),
     };
+    if (options.webPushEnabled !== false && webPushManager && typeof webPushManager.notify === "function") {
+      const hasSubscribers =
+        typeof webPushManager.getSubscriptionCount === "function"
+          ? webPushManager.getSubscriptionCount() > 0
+          : true;
+      if (hasSubscribers) {
+        const pushUrl = payload.chatId ? `/?chatId=${encodeURIComponent(payload.chatId)}` : "/";
+        void Promise.resolve()
+          .then(() => webPushManager.notify({ ...payload, url: pushUrl }))
+          .catch((err) => {
+            logger.warn?.(`[web-push] async notify failed: ${err?.message || err}`);
+          });
+      }
+    }
     if (nativeBrowserClients.size > 0) {
       broadcastNativeSse("desktop_notify", payload);
       logger.log?.(
@@ -2340,6 +2358,22 @@ export function createAdminServer(options = {}) {
   let rawConfig = options.initialConfig
     ? { ...options.initialConfig }
     : loadOrBootstrapConfig({ configPath, codeDir, mode: profile.mode });
+
+  const resolvedWebPushSubject = [
+    options.webPushSubject,
+    envSource.WORKBENCH_VAPID_SUBJECT,
+    rawConfig?.webPush?.subject,
+  ].find((cand) => cand !== undefined && cand !== null && String(cand).trim() !== "");
+
+  webPushManager =
+    options.webPushManager ||
+    createWebPushManager({
+      stateDir: stateDirPath,
+      logger,
+      fetchImpl: options.webPushFetchImpl,
+      dnsLookupImpl: options.webPushDnsLookupImpl,
+      subject: resolvedWebPushSubject !== undefined ? String(resolvedWebPushSubject).trim() : undefined,
+    });
 
   const normalizeRemoteCfg = (raw) => normalizeRemoteAccessConfig(raw, { isDev: profile.isDev });
   const normalizeCollabCfg = (raw) => {
@@ -2600,7 +2634,6 @@ export function createAdminServer(options = {}) {
   };
 
   const initialPreviewConfig = extractPreviewConfig(rawConfig);
-  const stateDirPath = path.join(rootDir, "state");
 
   let inboxBroadcastTimer = null;
   let emitInboxNowRef = () => {};
@@ -7979,6 +8012,101 @@ export function createAdminServer(options = {}) {
       return sendJson(res, 200, { ok: true, revokedCount });
     }
 
+    if (method === "GET" && pathname === "/api/push/config") {
+      const cfg = webPushManager.getPublicConfig();
+      return sendJson(res, 200, {
+        ok: true,
+        enabled: true,
+        publicKey: cfg.vapidPublicKey,
+        ...cfg,
+      });
+    }
+
+    if (method === "POST" && pathname === "/api/push/subscribe") {
+      const body = await readJsonBody(req);
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return sendJson(res, 400, { ok: false, error: "Request body must be a JSON object" });
+      }
+      const nested =
+        body.subscription && typeof body.subscription === "object" && !Array.isArray(body.subscription)
+          ? body.subscription
+          : null;
+      const endpoint = nested ? nested.endpoint : body.endpoint;
+      const keys = nested ? nested.keys : body.keys;
+      const deviceLabel = body.deviceLabel ?? body.deviceName ?? "";
+      const userAgent =
+        body.userAgent !== undefined && body.userAgent !== null && String(body.userAgent).trim() !== ""
+          ? String(body.userAgent)
+          : String(req.headers["user-agent"] || "");
+      try {
+        const subscription = webPushManager.subscribe({
+          endpoint,
+          keys,
+          deviceLabel,
+          userAgent,
+        });
+        const cfg = webPushManager.getPublicConfig();
+        return sendJson(res, 200, {
+          ok: true,
+          subscription,
+          ...cfg,
+        });
+      } catch (err) {
+        return sendJson(res, 400, {
+          ok: false,
+          error: err?.message || "Invalid push subscription",
+          code: err?.code || "INVALID_PUSH_SUBSCRIPTION",
+        });
+      }
+    }
+
+    if (method === "POST" && pathname === "/api/push/unsubscribe") {
+      const body = await readJsonBody(req);
+      if (body && (typeof body !== "object" || Array.isArray(body))) {
+        return sendJson(res, 400, { ok: false, error: "Request body must be a JSON object" });
+      }
+      const nested =
+        body?.subscription && typeof body.subscription === "object" && !Array.isArray(body.subscription)
+          ? body.subscription
+          : null;
+      const id = body?.id;
+      const endpoint = body?.endpoint ?? nested?.endpoint;
+      const result = webPushManager.unsubscribe({ id, endpoint });
+      const cfg = webPushManager.getPublicConfig();
+      return sendJson(res, 200, {
+        ok: true,
+        removed: result.removed,
+        ...cfg,
+      });
+    }
+
+    if (method === "POST" && pathname === "/api/push/test") {
+      const body = await readJsonBody(req);
+      if (body && (typeof body !== "object" || Array.isArray(body))) {
+        return sendJson(res, 400, { ok: false, error: "Request body must be a JSON object" });
+      }
+      const chatId = String(body?.chatId || "").trim();
+      const testUrl =
+        body?.url !== undefined
+          ? body.url
+          : chatId
+            ? `/?chatId=${encodeURIComponent(chatId)}`
+            : "/";
+      const result = await webPushManager.sendTest({
+        id: body?.id,
+        endpoint: body?.endpoint,
+        title: body?.title,
+        subtitle: body?.subtitle,
+        body: body?.body,
+        chatId,
+        url: testUrl,
+      });
+      return sendJson(res, 200, {
+        ok: true,
+        ...result,
+      });
+    }
+
     const chatDistillMatch = pathname.match(/^\/api\/chats\/([^/]+)\/distill-memory$/);
     if (method === "POST" && chatDistillMatch) {
       const chatId = decodeURIComponent(chatDistillMatch[1]);
@@ -8427,6 +8555,8 @@ export function createAdminServer(options = {}) {
     { name: "remote-browser-stage.js", attr: "src", re: /src="\/remote-browser-stage\.js(?:\?[^"]*)?"/ },
     { name: "locked-use-panel.css", attr: "href", re: /href="\/locked-use-panel\.css(?:\?[^"]*)?"/ },
     { name: "locked-use-panel.js", attr: "src", re: /src="\/locked-use-panel\.js(?:\?[^"]*)?"/ },
+    { name: "pwa-push.css", attr: "href", re: /href="\/pwa-push\.css(?:\?[^"]*)?"/ },
+    { name: "pwa-push.js", attr: "src", re: /src="\/pwa-push\.js(?:\?[^"]*)?"/ },
     { name: "global-search.css", attr: "href", re: /href="\/global-search\.css(?:\?[^"]*)?"/ },
     { name: "global-search.js", attr: "src", re: /src="\/global-search\.js(?:\?[^"]*)?"/ },
     { name: "chat-ref-picker.css", attr: "href", re: /href="\/chat-ref-picker\.css(?:\?[^"]*)?"/ },
@@ -8469,7 +8599,7 @@ export function createAdminServer(options = {}) {
     { name: "modules/perf-hud.js", attr: "src", re: /src="\/modules\/perf-hud\.js(?:\?[^"]*)?"/ },
   ];
 
-  const sendCachedStaticAsset = async (req, res, asset, { cacheControl = "no-cache" } = {}) => {
+  const sendCachedStaticAsset = async (req, res, asset, { cacheControl = "no-cache", extraHeaders = null } = {}) => {
     const method = String(req?.method || "GET").toUpperCase();
     const compressible = COMPRESSIBLE_MIME_RE.test(asset.contentType) && asset.raw.length >= STATIC_COMPRESS_MIN_BYTES;
     const baseHeaders = {
@@ -8477,6 +8607,7 @@ export function createAdminServer(options = {}) {
       "Cache-Control": cacheControl,
       ETag: asset.etag,
       ...(compressible ? { Vary: "Accept-Encoding" } : {}),
+      ...(extraHeaders && typeof extraHeaders === "object" ? extraHeaders : {}),
     };
 
     if (matchesIfNoneMatch(req, asset.etag)) {
@@ -8617,10 +8748,17 @@ export function createAdminServer(options = {}) {
       return;
     }
 
+    const isServiceWorker = relPath === "/sw.js";
     const verParam = urlObj.searchParams.get("v");
-    const isImmutableVersioned = Boolean(verParam && verParam === String(Math.floor(asset.mtimeMs)));
-    const cacheControl = isImmutableVersioned ? "private, max-age=31536000, immutable" : "no-cache";
-    await sendCachedStaticAsset(req, res, asset, { cacheControl });
+    const isImmutableVersioned =
+      !isServiceWorker && Boolean(verParam && verParam === String(Math.floor(asset.mtimeMs)));
+    const cacheControl = isServiceWorker
+      ? "no-cache"
+      : isImmutableVersioned
+        ? "private, max-age=31536000, immutable"
+        : "no-cache";
+    const extraHeaders = isServiceWorker ? { "Service-Worker-Allowed": "/" } : null;
+    await sendCachedStaticAsset(req, res, asset, { cacheControl, extraHeaders });
   };
 
   const handleAuthRoute = async (req, res, urlObj, auth, reqOpts = {}) => {
@@ -9210,6 +9348,7 @@ export function createAdminServer(options = {}) {
     terminalWsServer,
     browserStreamWsServer,
     lockedUseManager,
+    webPushManager,
     automationStore,
     automationRunner,
     extensionsManager,

@@ -20846,6 +20846,7 @@ function switchSettingsTab(tab) {
   if (tab === "remote") {
     void loadAuthStatus();
     void loadRemoteInfo();
+    window.WorkbenchPwaPush?.onOpenTab?.();
     window.WorkbenchLockedUse?.onOpenTab?.();
   }
 }
@@ -21614,6 +21615,8 @@ async function loadInitialData() {
     if (state.activeView?.kind === "new" && document.activeElement === document.body && !isMobileTouchDevice()) {
       document.querySelector("#primaryPane [data-composer-input]")?.focus();
     }
+
+    window.WorkbenchPwaPush?.consumeInitialDeepLink?.();
 
     // Stage 2 (Non-Blocking Deferred): config, models, audit history, and logs (hidden Settings modal data)
     void ensureDeferredInitialData();
@@ -25267,6 +25270,14 @@ window.WorkbenchSelectionComment?.init?.({
     syncComposerSendStateForDraft(draftKey);
   },
 });
+window.WorkbenchPwaPush?.init?.({
+  mountEl: document.getElementById("pwaPushSettingsMount"),
+  api,
+  showToast,
+  onNavigateChat: (cid) => navigateToReferencedChat(cid),
+  onOpenInbox: () => openInboxPage({ force: true }),
+});
+window.WorkbenchPwaPush?.registerServiceWorker?.();
 void loadPluginUiManifest();
 loadInitialData();
 connectSse();

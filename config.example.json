@@ -192,5 +192,8 @@
     "ticketTtlSeconds": 10,
     "relockOnTaskFinish": true,
     "virtualDisplayFallback": false
+  },
+  "webPush": {
+    "subject": ""
   }
 }

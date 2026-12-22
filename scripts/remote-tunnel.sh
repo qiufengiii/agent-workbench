@@ -34,6 +34,9 @@ LOCAL_TUNNEL_PORT="${WORKBENCH_LOCAL_TUNNEL_PORT:-}"
 LOCAL_ADMIN_PORT="${WORKBENCH_LOCAL_ADMIN_PORT:-}"
 PUBLIC_BASE_URL="${WORKBENCH_PUBLIC_BASE_URL:-}"
 LOCAL_STATE_DIR="${WORKBENCH_LOCAL_STATE_DIR:-}"
+REMOTE_TLS_CERT="${WORKBENCH_REMOTE_TLS_CERT:-}"
+REMOTE_TLS_KEY="${WORKBENCH_REMOTE_TLS_KEY:-}"
+REMOTE_SCHEME="http"
 RECLAIM_STALE="${WORKBENCH_RECLAIM_STALE:-1}"
 LAUNCH_AGENTS_DIR="${WORKBENCH_LAUNCH_AGENTS_DIR:-$HOME/Library/LaunchAgents}"
 
@@ -92,11 +95,13 @@ Options (can appear before or after command):
                                 (isolates local pid/log as remote-tunnel-<profile>.*)
       --remote-mode <node|nginx> Remote reverse-proxy mode (default: node; use nginx when remote uses Nginx)
       --public-host <ip|host>   Public/LAN entry host (env: WORKBENCH_REMOTE_PUBLIC_HOST)
-      --public-base-url <url>   Public entry base URL (default: http://<public-host>:<remote-listen-port>)
-      --remote-listen-port <p>  Remote forwarder HTTP listen port (release: 18765, dev: 18766)
+      --public-base-url <url>   Public entry base URL (default: http(s)://<public-host>:<remote-listen-port>)
+      --remote-listen-port <p>  Remote forwarder HTTP/HTTPS listen port (release: 18765, dev: 18766)
       --remote-tunnel-port <p>  Remote loopback SSH reverse-forward port (release: 18769, dev: 18770)
       --local-tunnel-port <p>   Local Mac force-auth tunnel port (release: 18767, dev: 18768)
       --local-admin-port <p>    Local Mac admin API port (release: 18765, dev: 18766)
+      --tls-cert <path>         Optional remote TLS certificate PEM path (env: WORKBENCH_REMOTE_TLS_CERT)
+      --tls-key <path>          Optional remote TLS private key PEM path (env: WORKBENCH_REMOTE_TLS_KEY)
       --remote-dir <dir>        Remote forwarder dir (default: ~/agent-workbench-forwarder)
       --node-bin <path>         Explicit remote Node >= 22 binary path (env: WORKBENCH_REMOTE_NODE)
       --no-reclaim-stale        Disable automatic remote stale sshd port reclamation when
@@ -232,6 +237,16 @@ parse_args() {
         LOCAL_ADMIN_PORT="$2"
         shift 2
         ;;
+      --tls-cert)
+        [ "$#" -ge 2 ] || die "Missing value for $1"
+        REMOTE_TLS_CERT="$2"
+        shift 2
+        ;;
+      --tls-key)
+        [ "$#" -ge 2 ] || die "Missing value for $1"
+        REMOTE_TLS_KEY="$2"
+        shift 2
+        ;;
       --remote-dir)
         [ "$#" -ge 2 ] || die "Missing value for $1"
         REMOTE_DIR="$2"
@@ -302,11 +317,20 @@ parse_args() {
     : "${LOCAL_STATE_DIR:=$LOCAL_ROOT/state}"
   fi
 
+  if { [ -n "$REMOTE_TLS_CERT" ] && [ -z "$REMOTE_TLS_KEY" ]; } || { [ -z "$REMOTE_TLS_CERT" ] && [ -n "$REMOTE_TLS_KEY" ]; }; then
+    die "Both --tls-cert (WORKBENCH_REMOTE_TLS_CERT) and --tls-key (WORKBENCH_REMOTE_TLS_KEY) must be provided together"
+  fi
+  if [ -n "$REMOTE_TLS_CERT" ] && [ -n "$REMOTE_TLS_KEY" ]; then
+    REMOTE_SCHEME="https"
+  else
+    REMOTE_SCHEME="http"
+  fi
+
   if [ -z "$PUBLIC_BASE_URL" ]; then
     if [ -n "$REMOTE_PUBLIC_HOST" ]; then
-      PUBLIC_BASE_URL="http://${REMOTE_PUBLIC_HOST}:${REMOTE_LISTEN_PORT}"
+      PUBLIC_BASE_URL="${REMOTE_SCHEME}://${REMOTE_PUBLIC_HOST}:${REMOTE_LISTEN_PORT}"
     elif [ -n "$SSH_HOST" ]; then
-      PUBLIC_BASE_URL="http://${SSH_HOST}:${REMOTE_LISTEN_PORT}"
+      PUBLIC_BASE_URL="${REMOTE_SCHEME}://${SSH_HOST}:${REMOTE_LISTEN_PORT}"
     fi
   fi
   PUBLIC_BASE_URL="${PUBLIC_BASE_URL%/}"
@@ -553,7 +577,11 @@ REMOTE_LIB
 }
 
 remote_forwarder_is_healthy() {
-  run_ssh "curl -sf --noproxy '*' --max-time 3 'http://127.0.0.1:${REMOTE_LISTEN_PORT}/__forwarder_health' >/dev/null 2>&1" </dev/null
+  local curl_flags="-sf"
+  if [ "$REMOTE_SCHEME" = "https" ]; then
+    curl_flags="-skf"
+  fi
+  run_ssh "curl ${curl_flags} --noproxy '*' --max-time 3 '${REMOTE_SCHEME}://127.0.0.1:${REMOTE_LISTEN_PORT}/__forwarder_health' >/dev/null 2>&1" </dev/null
 }
 
 cmd_setup_remote() {
@@ -584,6 +612,9 @@ cmd_setup_remote() {
     printf 'LISTEN_PORT=%q\n' "$REMOTE_LISTEN_PORT"
     printf 'TARGET_PORT=%q\n' "$REMOTE_TUNNEL_PORT"
     printf 'REQ_NODE_BIN=%q\n' "$REMOTE_NODE_BIN"
+    printf 'TLS_CERT=%q\n' "$REMOTE_TLS_CERT"
+    printf 'TLS_KEY=%q\n' "$REMOTE_TLS_KEY"
+    printf 'SCHEME=%q\n' "$REMOTE_SCHEME"
     cat <<'REMOTE_START'
 mkdir -p "$REMOTE_DIR/state"
 NODE_BIN="$(resolve_remote_node22 "$REQ_NODE_BIN")"
@@ -601,27 +632,32 @@ if [ -n "$OCCUPIER" ]; then
   exit 1
 fi
 
-printf '\n===== [remote-tunnel] starting forwarder (%s) 0.0.0.0:%s -> 127.0.0.1:%s node=%s =====\n' \
-  "$(date -Iseconds 2>/dev/null || date)" "$LISTEN_PORT" "$TARGET_PORT" "$("$NODE_BIN" -v 2>/dev/null || echo unknown)" >> "$LOG_FILE"
+printf '\n===== [remote-tunnel] starting forwarder (%s) 0.0.0.0:%s -> 127.0.0.1:%s scheme=%s node=%s =====\n' \
+  "$(date -Iseconds 2>/dev/null || date)" "$LISTEN_PORT" "$TARGET_PORT" "$SCHEME" "$("$NODE_BIN" -v 2>/dev/null || echo unknown)" >> "$LOG_FILE"
+
+FWD_ARGS=(
+  "$REMOTE_DIR/remote-forwarder.mjs"
+  --listen-host 0.0.0.0
+  --listen-port "$LISTEN_PORT"
+  --target-host 127.0.0.1
+  --target-port "$TARGET_PORT"
+  --pid-file "$PID_FILE"
+)
+if [ -n "$TLS_CERT" ] && [ -n "$TLS_KEY" ]; then
+  FWD_ARGS+=(--tls-cert "$TLS_CERT" --tls-key "$TLS_KEY")
+fi
 
 if command -v setsid >/dev/null 2>&1; then
-  setsid nohup "$NODE_BIN" "$REMOTE_DIR/remote-forwarder.mjs" \
-    --listen-host 0.0.0.0 \
-    --listen-port "$LISTEN_PORT" \
-    --target-host 127.0.0.1 \
-    --target-port "$TARGET_PORT" \
-    --pid-file "$PID_FILE" \
-    </dev/null >> "$LOG_FILE" 2>&1 &
+  setsid nohup "$NODE_BIN" "${FWD_ARGS[@]}" </dev/null >> "$LOG_FILE" 2>&1 &
 else
-  nohup "$NODE_BIN" "$REMOTE_DIR/remote-forwarder.mjs" \
-    --listen-host 0.0.0.0 \
-    --listen-port "$LISTEN_PORT" \
-    --target-host 127.0.0.1 \
-    --target-port "$TARGET_PORT" \
-    --pid-file "$PID_FILE" \
-    </dev/null >> "$LOG_FILE" 2>&1 &
+  nohup "$NODE_BIN" "${FWD_ARGS[@]}" </dev/null >> "$LOG_FILE" 2>&1 &
 fi
 LAUNCH_PID=$!
+
+CURL_FLAGS="-sf"
+if [ "$SCHEME" = "https" ]; then
+  CURL_FLAGS="-skf"
+fi
 
 HEALTH_JSON=""
 i=0
@@ -631,7 +667,7 @@ while [ "$i" -lt 25 ]; do
     tail -n 30 "$LOG_FILE" >&2 || true
     exit 1
   fi
-  HEALTH_JSON="$(curl -sf --noproxy '*' --max-time 2 "http://127.0.0.1:${LISTEN_PORT}/__forwarder_health" 2>/dev/null || true)"
+  HEALTH_JSON="$(curl ${CURL_FLAGS} --noproxy '*' --max-time 2 "${SCHEME}://127.0.0.1:${LISTEN_PORT}/__forwarder_health" 2>/dev/null || true)"
   if [ -n "$HEALTH_JSON" ]; then
     break
   fi
@@ -653,7 +689,7 @@ printf '[remote] Forwarder ready!\n'
 printf '[remote]   PID      : %s\n' "$(tr -d '[:space:]' < "$PID_FILE")"
 printf '[remote]   Node     : %s (%s)\n' "$("$NODE_BIN" -v)" "$NODE_BIN"
 printf '[remote]   Health   : %s\n' "$HEALTH_JSON"
-[ -n "$PRIMARY_IP" ] && printf '[remote]   LAN URL  : http://%s:%s\n' "$PRIMARY_IP" "$LISTEN_PORT"
+[ -n "$PRIMARY_IP" ] && printf '[remote]   LAN URL  : %s://%s:%s\n' "$SCHEME" "$PRIMARY_IP" "$LISTEN_PORT"
 [ -n "$PROXY_URL" ] && printf '[remote]   Proxy URL: %s\n' "$PROXY_URL"
 REMOTE_START
   } | run_ssh 'bash -s'
@@ -1103,6 +1139,9 @@ append_supervisor_args() {
   if [ -n "$PUBLIC_BASE_URL" ]; then
     SUP_ARGS+=(--public-base-url "$PUBLIC_BASE_URL")
   fi
+  if [ -n "$REMOTE_TLS_CERT" ] && [ -n "$REMOTE_TLS_KEY" ]; then
+    SUP_ARGS+=(--tls-cert "$REMOTE_TLS_CERT" --tls-key "$REMOTE_TLS_KEY")
+  fi
   if [ -n "$TUNNEL_NAME" ]; then
     SUP_ARGS+=(--name "$TUNNEL_NAME")
   fi
@@ -1332,9 +1371,13 @@ cmd_supervise() {
 }
 
 check_remote_forwarder_before_start() {
+  local curl_flags="-sf"
+  if [ "$REMOTE_SCHEME" = "https" ]; then
+    curl_flags="-skf"
+  fi
   if [ "$REMOTE_MODE" = "nginx" ]; then
     local nginx_health
-    nginx_health="$(run_ssh "curl -sf --noproxy '*' --max-time 3 'http://127.0.0.1:${REMOTE_LISTEN_PORT}/__forwarder_health' 2>/dev/null || true" </dev/null)"
+    nginx_health="$(run_ssh "curl ${curl_flags} --noproxy '*' --max-time 3 '${REMOTE_SCHEME}://127.0.0.1:${REMOTE_LISTEN_PORT}/__forwarder_health' 2>/dev/null || true" </dev/null)"
     if printf '%s' "$nginx_health" | grep -q '"ok":true'; then
       log "Remote Nginx forwarder healthy on $SSH_HOST:${REMOTE_LISTEN_PORT}"
     else
@@ -1408,14 +1451,18 @@ wait_for_tunnel_health() {
         die "Tunnel supervisor exited unexpectedly. Check log: $LOCAL_LOG_FILE"
       fi
     fi
+    local curl_flags="-sf"
+    if [ "$REMOTE_SCHEME" = "https" ]; then
+      curl_flags="-skf"
+    fi
     if [ "$REMOTE_MODE" = "nginx" ]; then
-      health_json="$(run_ssh "curl -sf --noproxy '*' --max-time 2 'http://127.0.0.1:${REMOTE_LISTEN_PORT}/auth/status' 2>/dev/null || true" </dev/null)"
+      health_json="$(run_ssh "curl ${curl_flags} --noproxy '*' --max-time 2 '${REMOTE_SCHEME}://127.0.0.1:${REMOTE_LISTEN_PORT}/auth/status' 2>/dev/null || true" </dev/null)"
       if printf '%s' "$health_json" | grep -q '"authRequired":true'; then
         connected="1"
         break
       fi
     else
-      health_json="$(run_ssh "curl -sf --noproxy '*' --max-time 2 'http://127.0.0.1:${REMOTE_LISTEN_PORT}/__forwarder_health' 2>/dev/null || true" </dev/null)"
+      health_json="$(run_ssh "curl ${curl_flags} --noproxy '*' --max-time 2 '${REMOTE_SCHEME}://127.0.0.1:${REMOTE_LISTEN_PORT}/__forwarder_health' 2>/dev/null || true" </dev/null)"
       if printf '%s' "$health_json" | grep -q '"tunnelConnected":true'; then
         connected="1"
         break
@@ -1760,9 +1807,14 @@ cmd_status() {
     printf 'REMOTE_DIR_RAW=%q\n' "$REMOTE_DIR"
     printf 'LISTEN_PORT=%q\n' "$REMOTE_LISTEN_PORT"
     printf 'REMOTE_MODE=%q\n' "$REMOTE_MODE"
+    printf 'SCHEME=%q\n' "$REMOTE_SCHEME"
     cat <<'REMOTE_STAT'
 REMOTE_DIR="$(expand_remote_dir "$REMOTE_DIR_RAW")"
-HEALTH="$(curl -sS --noproxy '*' --max-time 3 "http://127.0.0.1:${LISTEN_PORT}/__forwarder_health" 2>/dev/null || true)"
+CURL_FLAGS="-sS"
+if [ "$SCHEME" = "https" ]; then
+  CURL_FLAGS="-skS"
+fi
+HEALTH="$(curl ${CURL_FLAGS} --noproxy '*' --max-time 3 "${SCHEME}://127.0.0.1:${LISTEN_PORT}/__forwarder_health" 2>/dev/null || true)"
 if [ "$REMOTE_MODE" = "nginx" ]; then
   if printf '%s' "$HEALTH" | grep -q '"ok":true'; then
     printf 'Remote Forwarder : RUNNING (mode=nginx, port=%s)\n' "$LISTEN_PORT"
@@ -1800,7 +1852,7 @@ REMOTE_STAT
   if [ -n "$PUBLIC_BASE_URL" ]; then
     entry_probe_url="${PUBLIC_BASE_URL}/auth/status"
   elif [ -n "$REMOTE_PUBLIC_HOST" ]; then
-    entry_probe_url="http://${REMOTE_PUBLIC_HOST}:${REMOTE_LISTEN_PORT}/auth/status"
+    entry_probe_url="${REMOTE_SCHEME}://${REMOTE_PUBLIC_HOST}:${REMOTE_LISTEN_PORT}/auth/status"
   fi
   if [ -n "$entry_probe_url" ]; then
     public_auth="$(curl -skS --noproxy '*' --max-time 4 "$entry_probe_url" 2>/dev/null || true)"
