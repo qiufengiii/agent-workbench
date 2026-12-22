@@ -12,9 +12,10 @@ export const NEXT_STEPS_ACTION_PROMPT =
 
 export const NEXT_STEPS_GUIDANCE_PROMPT = [
   "【下一步建议按钮（suggest_next_steps）】",
-  "- 在回答问题、产出方案、排查定位或完成阶段性任务时，主动在回复末尾的 ```group-actions JSON 数组中附带 1~3 条高价值、点击即可直接执行的 `suggest_next_steps` 建议按钮（最多 4 条），避免泛泛而谈或重复已完成动作。",
+  "- 仅在两类场景附带 1~3 条高价值、点击即可直接执行的 `suggest_next_steps` 建议按钮（最多 4 条）：① **纯问答、评估或方案讨论**（未要求立即改码时，提供一键落地启动指令）；② **整项任务端到端彻底收口后**（提供可选延伸或优化动作），避免泛泛而谈或重复已完成动作。",
+  "- **执行中途严禁借按钮停顿**：当任务明确要求落地/改码/修复/实现且尚需继续研发、测试、修复或验收时，必须直接派发或 `handoff` 自主推进，**严禁**输出 `suggest_next_steps` 停下来让用户一步步点下一步。",
   "- 每条建议的 `label` 保持简短克制（建议 6~18 字、不超过 36 字，不带 `→`/`✓`/编号等装饰符号），`prompt` 为点击后可直接发给对应 Agent 执行的具体指令；如需交由群内特定角色执行，可填写 `target`（精确角色名，不带 `@`）。",
-  "- 当本轮正在发起 `ask_user_question` 等待用户确认，或处于中间静默 `handoff` 交接流转（尚无需用户决策/触发）时，可省略 `suggest_next_steps`。",
+  "- 当本轮正在发起 `ask_user_question` 等待高危/硬门禁/凭据确认，或处于执行中间流转（`handoff` / `allocate_roles`）时，请省略 `suggest_next_steps`。",
 ].join("\n");
 
 const MEANINGFUL_CHAR_RE = /[\p{L}\p{N}]/u;

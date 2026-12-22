@@ -34,6 +34,15 @@ test("exported constants and prompt templates follow contract", () => {
   assert.match(NEXT_STEPS_GUIDANCE_PROMPT, /handoff/);
 });
 
+test("NEXT_STEPS_GUIDANCE_PROMPT restricts buttons to discussion or end-to-end completion and forbids mid-task pausing", () => {
+  assert.match(NEXT_STEPS_GUIDANCE_PROMPT, /纯问答、评估或方案讨论/);
+  assert.match(NEXT_STEPS_GUIDANCE_PROMPT, /一键落地启动指令/);
+  assert.match(NEXT_STEPS_GUIDANCE_PROMPT, /整项任务端到端彻底收口后/);
+  assert.match(NEXT_STEPS_GUIDANCE_PROMPT, /执行中途严禁借按钮停顿/);
+  assert.match(NEXT_STEPS_GUIDANCE_PROMPT, /严禁.*suggest_next_steps.*停下来让用户一步步点下一步/);
+  assert.match(NEXT_STEPS_GUIDANCE_PROMPT, /allocate_roles/);
+});
+
 test("normalizeNextSteps supports plain strings, alias fields, backfill, and target cleanup", () => {
   const items = normalizeNextSteps([
     "运行单元测试",

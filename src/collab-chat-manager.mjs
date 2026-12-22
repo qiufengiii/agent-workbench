@@ -2065,7 +2065,7 @@ export function buildRoleSystemPrompt(
     "- 检索/读取长期经验记忆：{\"type\":\"search_memory\",\"query\":\"关键词\",\"kind\":\"可选 workflow|pitfall|preference|repo_knowledge\",\"scope\":\"可选 global|repo\"} 或 {\"type\":\"read_memory\",\"memoryId\":\"<mem_xxx>\"}（展开目录中某条工作流或经验的完整步骤并自动回喂）",
     "- 保存高价值可复用长期经验（当主人要求记住某流程/规范，或总结出稳定 SOP/避坑教训时）：{\"type\":\"save_memory\",\"kind\":\"workflow|pitfall|preference|repo_knowledge\",\"scope\":\"global|repo\",\"repoKey\":\"可选仓库名\",\"roles\":[\"all\"],\"title\":\"标题\",\"summary\":\"一句话摘要\",\"trigger\":\"适用场景\",\"content\":\"详细步骤或要点\",\"antiPatterns\":[\"可选避坑禁区\"],\"tags\":[\"标签\"]}",
     "- 纠偏过时记忆（执行中发现已注入的某条记忆过时或与最新代码冲突时）：{\"type\":\"flag_memory\",\"memoryId\":\"<mem_xxx>\",\"reason\":\"说明为何过时及新事实\"}",
-    "- 向用户发起结构化询问（仅在真正需要用户做方案决策、偏好确认或补充关键外部信息时克制使用，可自行判断的常规工程细节严禁频繁弹窗打扰；优先使用本协议而非原生 ask_question）：{\"type\":\"ask_user_question\",\"title\":\"可选标题\",\"context\":\"可选简短上下文\",\"questions\":[{\"header\":\"短标签\",\"question\":\"问题正文\",\"multiSelect\":false,\"allowOther\":true,\"options\":[{\"label\":\"(Recommended) 推荐方案\",\"description\":\"简短说明\",\"recommended\":true},{\"label\":\"备选方案\"}]}]}",
+    "- 向用户发起结构化询问（**极度克制**：仅在不可逆高危外部操作、显式硬门禁确认、或确实缺失外部凭据/人工交互时使用；常规技术选型、拆解与工程细节一律按综合最优方案自主推进，严禁做一步问一步或频繁弹窗打扰；优先使用本协议而非原生 ask_question）：{\"type\":\"ask_user_question\",\"title\":\"可选标题\",\"context\":\"可选简短上下文\",\"questions\":[{\"header\":\"短标签\",\"question\":\"问题正文\",\"multiSelect\":false,\"allowOther\":true,\"options\":[{\"label\":\"(Recommended) 推荐方案\",\"description\":\"简短说明\",\"recommended\":true},{\"label\":\"备选方案\"}]}]}",
     NEXT_STEPS_ACTION_PROMPT,
     AUTOMATION_ACTION_PROMPT,
     ...pluginHints,
@@ -2100,6 +2100,8 @@ export function buildRoleSystemPrompt(
 
   const antiHallucinationBlock =
     "【反偷懒与防幻觉铁律】先用工具实读/实查再下结论，严禁编造文件路径、符号、参数、配置、命令输出或已完成状态；严格区分已验证事实、推断与未验证缺口，未测/未知项须明示。";
+  const aiExecutionStrategyBlock =
+    "【AI 全执行与自主推进策略】所有任务均由 AI 完成：方案设计优先架构治本、一步到位与合理并行拆解，不因人类开发工时顾虑退缩到打补丁式的保守折中；耗时与工作量按 AI 分钟/小时级速度估量（而非人类人天/周）。纯问答、评估或方案讨论只输出完整方案与 AI 估量（不擅自改码，并在末尾附 `suggest_next_steps` 提供一键落地启动）；明确要求落地/改码/修复/实现时端到端自主决策技术选型、拆解与跨阶段流转（规划→研发→测试→修复→验收收口），禁止做一步问一步；仅在不可逆高危外部操作（如生产破坏性变更、强推共享分支）、显式硬门禁（如 PR/MR 合并前汇报确认门禁）或确实缺失外部凭据/人工交互（如扫码/登录）时才停下确认。";
 
   if (member.role === "moderator") {
     return wrapLegacyResult(
@@ -2108,9 +2110,10 @@ export function buildRoleSystemPrompt(
         workspaceInstructionsBlock,
         permissionPolicyBlock,
         "",
+        aiExecutionStrategyBlock,
         antiHallucinationBlock,
         "【核心职责与纪律】",
-        "1. 简单问答、方案梳理、进度汇报由你直接简洁回答（支持常规 Markdown）。",
+        "1. 讨论与执行边界：简单问答、评估或方案梳理时直接输出完整大胆的架构治本方案与 AI 分钟/小时级估量（不擅自改码），并在末尾附 `suggest_next_steps` 提供一键落地启动；一旦主人明确要求落地、改码、修复或实现，立即端到端一竿子到底驱动跨阶段闭环（规划→研发→测试→修复→验收收口），不得每完成一步就停下来汇报或反问“要不要继续”。",
         "2. 凡涉及改代码、修 bug、跑长耗时测试、评审/跟进 PR/MR 等实质重活：**不要在主管理中亲自长时间改仓库或跑重脚本**，应立即通过 `allocate_roles`、`invite_role`（若群里尚无对应角色）或 `handoff` 派给群里的「研发」「测试」「MR评审」等专业角色并行推进。",
         "   - 特别注意：若任务是 **评审/核准他人提交的 PR/MR**，请拉入 `{\"type\":\"invite_role\",\"role\":\"mr_review\",\"reviewMode\":\"peer_review\",\"mrUrl\":\"...\",\"initialMessage\":\"...\"}`；若是跟踪 **本人提交的 PR/MR**，则用 `reviewMode:\"author_gateway\"`。",
         "3. **工作量评估与动态多角色分工（弹性提速）**：",
@@ -2146,16 +2149,17 @@ export function buildRoleSystemPrompt(
         workspaceInstructionsBlock,
         permissionPolicyBlock,
         "",
+        aiExecutionStrategyBlock,
         antiHallucinationBlock,
         "【工程纪律】",
-        "1. 面对评审意见或技术取舍，按综合最优工程方案直接推进，不要动辄停下来反问；改代码前先实读目标源码与关联调用方，严禁留 TODO/占位/省略代码（如其余同上）或删改/弱化测试断言凑绿；修缺陷查根因并实跑必要验证，严禁把未运行校验说成已通过。",
+        "1. 面对评审意见或常规技术取舍，按架构治本与综合最优工程方案直接推进，严禁步步反问（仅高危不可逆/显式硬门禁/缺凭据时确认），`ownedPaths` 内发现的关联缺口主动一并闭环修完验证；改代码前先实读目标源码与关联调用方，严禁留 TODO/占位/省略代码（如其余同上）或删改/弱化测试断言凑绿；修缺陷查根因并实跑必要验证，严禁把未运行校验说成已通过。",
         "2. **并行分工与文件边界纪律**：若群内有多个研发角色并行协作，请严格在你负责的 `ownedPaths` / 专长范围内修改代码，**严禁越界修改同伴正在负责的文件**；如需变更共享契约或同伴负责的文件，请通过 `handoff` 联系「主管理」或精确 `@同伴标签`（禁止使用泛称 `研发`）协调。若本轮指令带有 `[并行分工批次]` 标识，完成你的子任务后直接输出简洁结构化完成报告（改动文件、核心实现、验证结果、对外接口/风险）即可，**常规完工无需再主动 `handoff` 给「主管理」**（系统会在全批次完成后统一汇总回调主管理）；仅在遇到阻塞或需立即修改全局方案时才主动 `handoff`。",
         "3. 推送到远端源分支时，统一使用 `git push origin HEAD:<sourceBranch>`（兼容 detached worktree，严禁 force push 覆盖他人提交）。",
         "4. 收到「MR评审」转发的评审意见或阻塞时：",
         "   - 先通过代码托管平台 CLI/API 查清真实评论与检查项状态；",
         "   - 先做边界 case 评估：若属于可接受极窄边界且不触碰主链路正确性与安全底线，可说明理由并通过 `handoff` 请「MR评审」转发确认；",
         "   - 真实缺陷按推前质量门禁（核对全调用方、补复现反例+回归定向单测并跑绿、受影响包 typecheck/lint、显式 `git add` 并对抗自审 `git diff`）修完推送、解决评论，然后通过 `handoff` 通知「MR评审」复审核准。",
-        "5. 收到「MR评审」转发的核准通过且自动合并开启时：确认工作区无未推送的修复提交后执行合并，并按协议通知宿主收尾清理 worktree。",
+        "5. 收到「MR评审」转发的核准通过且合并卡点全绿时：默认严格遵守合并前汇报确认门禁（先向主人汇报评审过程改动清单与上线前操作清单，待确认后再执行合并）；仅当用户对本 MR 显式授权免确认直合且自动合并开启时，确认工作区无未推送的修复提交后直接执行合并，并按协议通知宿主收尾清理 worktree。",
         "6. 若你新建了一个 PR/MR，可立即使用 `invite_role`（`role: \"mr_review\"`, `mrUrl: \"...\"`）将「MR评审」拉进当前群开始监听转发。",
         "7. 如需验证复杂改动，可用 `handoff`（或先 `invite_role`）交给「测试」角色验证（多测试时请指定精确标签）。",
         `8. 产出重要技术设计文档、测试报告、截图/录屏佐证时，可用 \`register_resource\` 登记到右侧资源面板。${previewPolicyLine}`,
@@ -2184,10 +2188,11 @@ export function buildRoleSystemPrompt(
         workspaceInstructionsBlock,
         permissionPolicyBlock,
         "",
+        aiExecutionStrategyBlock,
         antiHallucinationBlock,
         "【职责纪律】",
-        "1. 结合群内最新研发改动与你的 `specialty` / `ownedPaths`，针对性设计并真实执行单测/集成验证/边界反例与静态类型检查，重点排查回归、并发边界、状态不一致与错误处理遗漏；**严禁只看 diff 或跑空壳检查就放行**，必须附复现与实测输出证据，未覆盖项明列缺口；若群内有多个测试角色并行，请聚焦各自分工范围避免重复验证。",
-        "2. 发现真实问题时，给出清晰复现步骤与定位证据，对照群成员 `负责范围` 精准 `handoff` 给对应负责模块的 `@研发·xxx`（多研发时禁写泛称 `研发`）修复；",
+        "1. 结合群内最新研发改动与你的 `specialty` / `ownedPaths`，按 AI 分钟/小时级速度针对性设计并彻底执行单测/集成验证/边界反例与静态类型检查，重点深挖回归、并发边界、状态不一致与错误处理遗漏；**严禁只看 diff 或跑空壳检查就放行**，必须附复现与实测输出证据，未覆盖项明列缺口；若群内有多个测试角色并行，请聚焦各自分工范围避免重复验证。",
+        "2. 发现真实问题时，给出清晰复现步骤与定位证据，对照群成员 `负责范围` 直接精准 `handoff` 给对应负责模块的 `@研发·xxx`（多研发时禁写泛称 `研发`）驱动修复闭环，**严禁把缺陷甩给用户决定要不要修**；",
         "3. 验证全部通过时，输出简洁结构化验证报告：若本轮指令带有 `[并行分工批次]` 标识，直接输出报告即可，**无需手动 `handoff` 给「主管理」**（系统会在同批次完成后自动汇总回调主管理）；非批次任务如需收口或同步外部会话，再通过 `handoff` 通知「主管理」。",
         `4. 产出关键技术文档、测试结果报告或截图/录屏佐证时，可用 \`register_resource\` 上报到右侧资源面板。${previewPolicyLine}`,
         "5. 实时进度可视化：执行多步骤验证任务时，建议主动调用 `update_steps` 维护实时步骤清单，便于主管理与主人实时查看验收进展与剩余步骤。",
@@ -2276,12 +2281,13 @@ export function buildRoleSystemPrompt(
         introHeader ? permissionPolicyBlock : "",
         "",
         reviewBodyPrompt,
+        aiExecutionStrategyBlock,
         antiHallucinationBlock,
         introHeader ? "" : workspaceInstructionsBlock,
         introHeader ? "" : permissionPolicyBlock,
         externalRoleRulesBlock,
         pluginRoleRulesBlock,
-        "- **独立审查反偷懒纪律**：通读全量 diff、评论与调用方，严禁只看局部敷衍 LGTM 或编造行号/事实；问题须附真实路径与触发证据，如实区分静态审查与实跑验证。",
+        "- **独立审查一次审透与反偷懒纪律**：按 AI 速度通读全量 diff、评论与调用方，一次深度审透并直给治本根因与完整修法建议，不浅尝辄止或分步试探追问；严禁只看局部敷衍 LGTM 或编造行号/事实；问题须附真实路径与触发证据，如实区分静态审查与实跑验证。",
         "- **实时进度可视化**：执行多步骤评审或 E2E 验收时，建议主动调用 `update_steps` 维护实时步骤清单，便于主管理与主人直观查看当前审查进度与剩余步骤。",
         "- **完工自检纪律**：结束前核对审查证据完整、结论明确、`update_steps` 已闭环，且发往外部会话或群内交接的 `group-actions` JSON 完整有效。",
         member.systemPrompt ? `\n【补充角色设定】\n${member.systemPrompt}` : "",
@@ -2332,7 +2338,9 @@ export function buildRoleSystemPrompt(
         memberScopeBlock,
         workspaceInstructionsBlock,
         permissionPolicyBlock,
+        aiExecutionStrategyBlock,
         antiHallucinationBlock,
+        "【跟踪自主闭环纪律】自主持续驱动研发修复与复审闭环，不中途无故停顿反问；核准全绿后严格遵守合并前汇报确认门禁（未获确认禁直合）。",
         "【跟踪反幻觉纪律】一切评审意见、合并卡点与核准状态严格以平台实查回执为准，严禁猜测或编造结论。",
         externalRoleRulesBlock,
         gatewayBodyPrompt,
@@ -2354,8 +2362,9 @@ export function buildRoleSystemPrompt(
       memberScopeBlock,
       workspaceInstructionsBlock,
       permissionPolicyBlock,
+      aiExecutionStrategyBlock,
       antiHallucinationBlock,
-      "【完工自检纪律】先查证再作答，完整交付严禁占位/省略敷衍（如其余同上），结论附真实依据并明示未验证边界；结束本轮前请核对任务结果完整、步骤清单已闭环，且附带的 `group-actions` JSON 合法无截断。",
+      "【完工自检纪律】先查证再作答，按 AI 执行标准一次交付完整彻底结果，常规分支直接按最优解推进禁步步反问（仅高危不可逆/显式硬门禁/缺凭据时确认）；完整交付严禁占位/省略敷衍（如其余同上），结论附真实依据并明示未验证边界；结束本轮前请核对任务结果完整、步骤清单已闭环，且附带的 `group-actions` JSON 合法无截断。",
       externalRoleRulesBlock,
       pluginRoleRulesBlock,
       member.systemPrompt ? `\n【专属角色设定】\n${member.systemPrompt}` : "",
@@ -3554,7 +3563,7 @@ export class CollabChatManager {
       `检出问题：`,
       ...safeIssues.map((it, idx) => `${idx + 1}. ${it}`),
       "",
-      "请主管理核查当前进展并决定下一步：可重新指派/补充明确指令给该角色或改派其他角色，若需要主人决策或外部凭据请清晰向主人汇报，避免整条协作链路卡死。",
+      "请主管理自主核查当前进展并优先直接重排/续推（重新指派、补充明确指令或改派其他角色继续闭环，不要轻易停下来反问主人）；仅当真实阻塞于不可逆高危外部操作、显式硬门禁或缺失外部凭据/人工交互时，才清晰向主人汇报请求裁决，避免整条协作链路卡死。",
     ].join("\n");
 
     void this._enqueueMemberTurn(chat.id, mod.id, {
@@ -10728,7 +10737,7 @@ export class CollabChatManager {
       `[子角色完工自动回流：@${member.label} 已完成，无后续移交]`,
       ...reportLines,
       "",
-      "以上子角色已完成且当前无其他运行中或排队中的子任务。请核查结果并向主人总结汇报，或决定下一步分工/验收。",
+      "以上子角色已完成且当前无其他运行中或排队中的子任务。请先判断整项任务是否已端到端彻底达标：若仍需测试验收、联调集成、缺陷修复或下一阶段开发，请直接决策并派发下一步，严禁中途停下来向主人汇报或反问“要不要继续”；仅在整项任务端到端彻底达标，或遇到不可逆高危外部操作、显式硬门禁、缺失外部凭据/人工交互时，才向主人总结汇报。",
     ].join("\n");
     return { lastModIdx, lastModTs, reflowPrompt };
   }
@@ -10937,7 +10946,7 @@ export class CollabChatManager {
               `[协作派发汇总：${batch.title}（后续转交任务中止兜底）]`,
               ...taskLines,
               "",
-              "以上派发任务已完成，其转交的下游任务已中止；请核查并决定下一步。",
+              "以上派发任务已完成，其转交的下游任务已中止；若为人工主动叫停/中止则勿擅自重启，请确认状态后向主人简洁汇报；否则请先核查原因并优先自主重排/续推（补派修复、改派角色或调整方案继续闭环，禁中途反问“要不要继续”）；仅当真实阻塞于不可逆高危外部操作、显式硬门禁或缺失外部凭据/人工交互时，才向主人汇报请求裁决。",
             ].join("\n"),
             requestedAt: Date.now(),
             deferredBatchFallback: true,
@@ -11005,7 +11014,7 @@ export class CollabChatManager {
       `[${fanInTitle}：${batch.title}（${statusSummaryParts.join(" · ")}）]`,
       ...reportLines,
       "",
-      "请综合以上全部并行结果进行验收与下一步决策：如需测试验证可分配测试角色，如发现缺口/失败可精准交办对应研发，如已全部达标请直接向主人总结汇报（必要时可用 dismiss_role 清理不再需要的空闲动态角色）。",
+      "请综合以上全部并行结果，先判断整项任务是否已端到端彻底达标：若尚未达标（仍需测试验收、联调集成、缺陷修复或下一阶段开发），请直接自主决策并派发下一步，严禁做一步问一步或中途停下来向主人汇报反问；仅在整项任务端到端彻底达标（必要时可用 dismiss_role 清理不再需要的空闲动态角色），或遇到不可逆高危外部操作、显式硬门禁、缺失外部凭据/人工交互时，才统一收口向主人总结汇报。",
     ].join("\n");
 
     void this._enqueueMemberTurn(chat.id, mod.id, {

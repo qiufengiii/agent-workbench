@@ -6330,3 +6330,112 @@ test("R2 regression (A-D): dedup skips Stage2 retry, partial repair preserves ca
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Runtime callback prompts drive end-to-end autonomy without mid-task owner interruptions", async () => {
+  const dir = makeTempDir("wb-autonomy-callbacks-");
+  const modPrompts = [];
+  let devCalls = 0;
+
+  const sessionFactory = ({ role, memberId }) => ({
+    alive: true,
+    conversationId: `conv-${memberId}`,
+    async sendTurn(prompt) {
+      if (role === "moderator") {
+        modPrompts.push(prompt);
+        return { conversation_id: `conv-${memberId}`, response: "主管理已处理回调。", workLog: [] };
+      }
+      devCalls += 1;
+      return { conversation_id: `conv-${memberId}`, response: `研发执行 #${devCalls} 完成`, workLog: [] };
+    },
+    close() {},
+    async closeAndWait() {},
+  });
+
+  const mgr = new CollabChatManager({
+    rootDir: dir,
+    sessionFactory,
+    config: { zombieSweepIntervalMs: 0, verifyMaxAttempts: 0 },
+    logger: { log() {}, warn() {}, error() {} },
+  });
+
+  try {
+    const chat = mgr.createChat({ title: "自主回流回调测试", defaultCwd: dir, initialRoles: ["dev"] });
+    const rawChat = mgr.getRawChat(chat.id);
+    const mod = rawChat.members.find((m) => m.role === "moderator");
+    const dev = rawChat.members.find((m) => m.role === "dev");
+
+    // 1. _buildAutoReflowContext
+    const reflow = mgr._buildAutoReflowContext(rawChat, dev, mod);
+    assert.match(reflow.reflowPrompt, /先判断整项任务是否已端到端彻底达标/);
+    assert.match(reflow.reflowPrompt, /严禁中途停下来向主人汇报或反问“要不要继续”/);
+    assert.match(reflow.reflowPrompt, /不可逆高危外部操作、显式硬门禁、缺失外部凭据\/人工交互/);
+
+    // 2. _escalateVerificationFailureToModerator
+    const escalated = mgr._escalateVerificationFailureToModerator(rawChat, dev, {
+      issues: ["单测未跑通"],
+      verification: { attempts: 1, maxAttempts: 2 },
+    });
+    assert.equal(escalated, true);
+    await waitFor(() => modPrompts.some((p) => p.includes("系统完工自检升级")));
+    const escalationPrompt = modPrompts.find((p) => p.includes("系统完工自检升级"));
+    assert.match(escalationPrompt, /优先直接重排\/续推/);
+    assert.match(escalationPrompt, /不要轻易停下来反问主人/);
+    assert.match(escalationPrompt, /不可逆高危外部操作、显式硬门禁或缺失外部凭据\/人工交互/);
+
+    // 3. _finalizeBatch (standard fanInPrompt)
+    const fanInBatch = {
+      id: "batch_fanin_test",
+      title: "端到端并行批次",
+      status: "running",
+      notifyOnAllDone: true,
+      autoDispatchBatch: false,
+      tasks: [
+        { taskId: "t1", memberId: dev.id, memberLabel: dev.label, role: "dev", status: "done", resultSnippet: "后端完成" },
+      ],
+    };
+    mgr._finalizeBatch(rawChat, fanInBatch);
+    await waitFor(() => modPrompts.some((p) => p.includes("并行分工批次汇总：端到端并行批次")));
+    const fanInPrompt = modPrompts.find((p) => p.includes("并行分工批次汇总：端到端并行批次"));
+    assert.match(fanInPrompt, /先判断整项任务是否已端到端彻底达标/);
+    assert.match(fanInPrompt, /严禁做一步问一步或中途停下来向主人汇报反问/);
+    assert.match(fanInPrompt, /不可逆高危外部操作、显式硬门禁、缺失外部凭据\/人工交互/);
+
+    // 4. _finalizeBatch (autoDispatchBatch deferredBatchFallback when handed off to active worker)
+    const devKey = mgr._runtimeKey(rawChat.id, dev.id);
+    mgr._runtimes.set(devKey, { busy: true, inTurn: true });
+    try {
+      const fallbackBatch = {
+        id: "batch_fallback_test",
+        title: "下游中止兜底批次",
+        status: "running",
+        notifyOnAllDone: true,
+        autoDispatchBatch: true,
+        tasks: [
+          {
+            taskId: "t2",
+            memberId: dev.id,
+            memberLabel: dev.label,
+            role: "dev",
+            status: "done",
+            deferredReflow: false,
+            handedOffToWorker: true,
+            resultSnippet: "已交接下游",
+          },
+        ],
+      };
+      mgr._finalizeBatch(rawChat, fallbackBatch);
+      const pending = mgr._pendingAutoReflows.get(rawChat.id);
+      assert.ok(pending);
+      assert.match(pending.reflowPrompt, /若为人工主动叫停\/中止则勿擅自重启/);
+      assert.match(pending.reflowPrompt, /优先自主重排\/续推/);
+      assert.match(pending.reflowPrompt, /禁中途反问“要不要继续”/);
+      assert.match(pending.reflowPrompt, /不可逆高危外部操作、显式硬门禁或缺失外部凭据\/人工交互/);
+    } finally {
+      mgr._runtimes.delete(devKey);
+      mgr._pendingAutoReflows.delete(rawChat.id);
+    }
+  } finally {
+    await mgr.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
