@@ -20338,8 +20338,15 @@ function upsertChatInState(chat, { defer = false } = {}) {
   const idx = state.chats.findIndex((c) => c.id === chat.id);
   if (idx >= 0) {
     const prev = state.chats[idx];
-    // Never overwrite an already-hydrated chat with a stale summary of identical updatedAt
-    if (chat._summary && prev && !prev._summary && (prev.updatedAt || 0) === (chat.updatedAt || 0)) {
+    // Never overwrite an already-hydrated chat with a stale summary or a metadata-only object missing timeline
+    if (
+      prev &&
+      !prev._summary &&
+      Array.isArray(prev.timeline) &&
+      ((chat._summary && (prev.updatedAt || 0) === (chat.updatedAt || 0)) ||
+        chat._metaOnly ||
+        !Array.isArray(chat.timeline))
+    ) {
       state.chats[idx] = { ...prev, ...chat, _summary: false, timeline: prev.timeline };
     } else {
       state.chats[idx] = chat;
@@ -22562,6 +22569,12 @@ function handleSseMemberProgressEvent(payload) {
     if (typeof syncContextMeterForContainer === "function") {
       syncContextMeterForContainer(container, localChat);
     }
+    if (typeof syncTopbarMembersPill === "function") {
+      syncTopbarMembersPill(container, localChat);
+    }
+    if ((becameIdle || becameBusy) && typeof syncFailedMessageRetryButtons === "function") {
+      syncFailedMessageRetryButtons(container, localChat);
+    }
   }
   window.AgentWorkbench?.onChatUpdated?.(localChat);
   patchSingleCollabSidebarRow(localChat);
@@ -22849,16 +22862,112 @@ function handleSseMessageUpdatedEvent(payload) {
   return true;
 }
 
+let _chatsSummarySyncTimer = null;
+let _chatsSummarySyncInFlight = false;
+
+function scheduleChatsSummarySync() {
+  if (authRedirecting || pageUnloading) return;
+  if (_chatsSummarySyncTimer || _chatsSummarySyncInFlight) return;
+  _chatsSummarySyncTimer = setTimeout(() => {
+    _chatsSummarySyncTimer = null;
+    if (_chatsSummarySyncInFlight || authRedirecting || pageUnloading) return;
+    _chatsSummarySyncInFlight = true;
+    void api("/api/chats?summary=1")
+      .then((ch) => {
+        if (!Array.isArray(ch?.chats)) return;
+        const prevFullById = new Map();
+        for (const prev of state.chats) {
+          if (prev && !prev._summary) prevFullById.set(prev.id, prev);
+        }
+        state.chats = ch.chats
+          .map((incoming) => {
+            if (!incoming?._summary) return incoming;
+            const prev = prevFullById.get(incoming.id);
+            if (prev) {
+              if (
+                (prev.updatedAt || 0) === (incoming.updatedAt || 0) &&
+                (prev.timeline?.length || 0) === (incoming.timelineCount ?? prev.timeline?.length ?? 0)
+              ) {
+                return { ...prev, ...incoming, _summary: false, timeline: prev.timeline };
+              }
+              return prev;
+            }
+            return incoming;
+          })
+          .sort(compareCollabChatsDesc);
+        if (ch.summary) state.collabSummary = ch.summary;
+        if (typeof scheduleUiFlush === "function") {
+          scheduleUiFlush({ sidebar: true });
+        } else {
+          renderSidebar();
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        _chatsSummarySyncInFlight = false;
+      });
+  }, 300);
+}
+
 function handleSseChatMetaDeltaEvent(payload) {
   if (!payload || typeof payload !== "object") return false;
   const cid = String(payload.chatId || "").trim();
   if (!cid) return false;
-  const localChat = state.chats.find((c) => c.id === cid);
-  if (!localChat) return false;
+  const rawPatch = payload.patch && typeof payload.patch === "object" ? { ...payload.patch } : { ...payload };
+  let localChat = state.chats.find((c) => c.id === cid);
+  if (!localChat) {
+    const hasEnoughMeta = Boolean(rawPatch.title || Array.isArray(rawPatch.members) || rawPatch.status);
+    if (hasEnoughMeta) {
+      const placeholder = {
+        id: cid,
+        _summary: true,
+        timeline: [],
+        timelineCount: 0,
+        title: String(rawPatch.title || "协作对话"),
+        status: String(rawPatch.status || "active"),
+        unreadCount: Number(rawPatch.unreadCount || 0),
+        members: Array.isArray(rawPatch.members) ? rawPatch.members : [],
+        createdAt: Number(rawPatch.createdAt || payload.updatedAt || Date.now()),
+        updatedAt: Number(rawPatch.updatedAt || payload.updatedAt || Date.now()),
+      };
+      const mods = getWorkbenchModules();
+      const safeInit = { ...rawPatch };
+      delete safeInit.chatId;
+      delete safeInit.timeline;
+      delete safeInit._summary;
+      delete safeInit.timelineCount;
+      delete safeInit.checkpointsCount;
+      delete safeInit.needsResync;
+      if (mods?.applyChatMetaDelta) {
+        mods.applyChatMetaDelta(placeholder, safeInit);
+      } else {
+        for (const [k, v] of Object.entries(safeInit)) {
+          if (v !== undefined) placeholder[k] = v;
+        }
+      }
+      state.chats.unshift(placeholder);
+      state.chats.sort(compareCollabChatsDesc);
+      if (typeof scheduleUiFlush === "function") {
+        scheduleUiFlush({ sidebar: true });
+      } else {
+        renderSidebar();
+      }
+      return true;
+    }
+    if (typeof scheduleChatsSummarySync === "function") {
+      scheduleChatsSummarySync();
+    }
+    return false;
+  }
 
-  const patch = payload.patch && typeof payload.patch === "object" ? { ...payload.patch } : { ...payload };
+  const patch = rawPatch;
+  const needsResync = Boolean(patch.needsResync);
   delete patch.chatId;
   delete patch.timeline;
+  delete patch._summary;
+  delete patch.timelineCount;
+  delete patch.checkpointsCount;
+  delete patch.needsResync;
   if (payload.updatedAt !== undefined && patch.updatedAt === undefined) {
     patch.updatedAt = payload.updatedAt;
   }
@@ -22873,7 +22982,7 @@ function handleSseChatMetaDeltaEvent(payload) {
   const changed = mods?.applyChatMetaDelta ? mods.applyChatMetaDelta(localChat, patch) : (() => {
     let dirty = false;
     for (const [k, v] of Object.entries(patch)) {
-      if (k === "timeline" || v === undefined) continue;
+      if (k === "timeline" || k === "_summary" || k === "timelineCount" || k === "checkpointsCount" || v === undefined) continue;
       if (localChat[k] !== v) {
         localChat[k] = v;
         dirty = true;
@@ -22881,8 +22990,37 @@ function handleSseChatMetaDeltaEvent(payload) {
     }
     return dirty;
   })();
-  if (!changed) return false;
 
+  if (needsResync) {
+    if (visiblePanes.length > 0 && typeof ensureChatHydrated === "function") {
+      void ensureChatHydrated(cid, { force: true });
+    } else if (visiblePanes.length === 0) {
+      localChat._summary = true;
+    }
+  }
+  if (!changed && !needsResync) return false;
+
+  const hasStructuralPatchKey =
+    patch.pinned !== undefined ||
+    patch.pinnedAt !== undefined ||
+    patch.status !== undefined ||
+    patch.workspaceId !== undefined ||
+    patch.defaultCwd !== undefined ||
+    patch.permissionMode !== undefined ||
+    patch.scaling !== undefined ||
+    patch.teamStats !== undefined ||
+    patch.activeDispatch !== undefined ||
+    patch.recovery !== undefined ||
+    patch.linkedSession !== undefined ||
+    patch.worktree !== undefined ||
+    patch.checkpoints !== undefined ||
+    patch.injectedMemories !== undefined ||
+    patch.pendingQuestions !== undefined ||
+    patch.pendingPermissions !== undefined ||
+    patch.pendingApprovals !== undefined ||
+    patch.members !== undefined;
+
+  let shouldScheduleWorkspace = false;
   for (const { slotName, container } of visiblePanes) {
     if (patch.title !== undefined) {
       const titleEl = container.querySelector(".topbar-title, [data-rename-chat]");
@@ -22899,13 +23037,37 @@ function handleSseChatMetaDeltaEvent(payload) {
       syncTopbarMembersPill(container, localChat);
     }
     if (
-      patch.pinned === undefined &&
-      patch.status === undefined &&
-      patch.workspaceId === undefined &&
-      patch.defaultCwd === undefined &&
-      patch.permissionMode === undefined
+      (patch.pendingPermissions !== undefined || patch.pendingApprovals !== undefined) &&
+      typeof syncPermissionDockForContainer === "function"
     ) {
-      state.slotKeys[slotName] = computeViewRenderKey({ kind: "chat", id: cid });
+      syncPermissionDockForContainer(container, localChat);
+    }
+    if (patch.pendingQuestions !== undefined && typeof window.WorkbenchAskUserQuestion?.syncHost === "function") {
+      window.WorkbenchAskUserQuestion.syncHost(container, localChat, {
+        api,
+        showToast: typeof showToast === "function" ? showToast : () => {},
+        onChatUpdated: (updatedChat) => {
+          if (updatedChat && updatedChat.id) upsertChatInState(updatedChat);
+        },
+      });
+    }
+    if (
+      (patch.resources !== undefined || patch.previewServers !== undefined || patch.resourceSummary !== undefined) &&
+      typeof syncChatWorkbenchBadgeInDom === "function"
+    ) {
+      syncChatWorkbenchBadgeInDom(localChat);
+    }
+    if (
+      (patch.members !== undefined || patch.activeDispatch !== undefined || patch.recovery !== undefined) &&
+      typeof updateLiveAreaForSlot === "function"
+    ) {
+      updateLiveAreaForSlot(slotName, container, { kind: "chat", id: cid });
+    }
+    const nextSlotKey = computeViewRenderKey({ kind: "chat", id: cid });
+    if (hasStructuralPatchKey && state.slotKeys[slotName] && state.slotKeys[slotName] !== nextSlotKey) {
+      shouldScheduleWorkspace = true;
+    } else if (!hasStructuralPatchKey) {
+      state.slotKeys[slotName] = nextSlotKey;
     }
   }
   window.AgentWorkbench?.onChatUpdated?.(localChat);
@@ -22913,7 +23075,11 @@ function handleSseChatMetaDeltaEvent(payload) {
   const prevOrder = state.chats.map((c) => c.id).join(",");
   state.chats.sort(compareCollabChatsDesc);
   const nextOrder = state.chats.map((c) => c.id).join(",");
-  if (prevOrder !== nextOrder || patch.pinned !== undefined || patch.status !== undefined || patch.workspaceId !== undefined) {
+  const shouldRenderSidebar =
+    prevOrder !== nextOrder || patch.pinned !== undefined || patch.status !== undefined || patch.workspaceId !== undefined;
+  if (shouldScheduleWorkspace && typeof scheduleUiFlush === "function") {
+    scheduleUiFlush({ sidebar: shouldRenderSidebar, workspace: true });
+  } else if (shouldRenderSidebar) {
     renderSidebar();
   } else if (!patchSingleCollabSidebarRow(localChat)) {
     renderSidebar();
@@ -23042,6 +23208,16 @@ function connectSse() {
           ? payload
           : null;
       if (list) applyWorkspacesFromServer(list);
+    } catch {}
+  });
+
+  es.addEventListener("chat_created", (ev) => {
+    try {
+      const payload = JSON.parse(ev.data);
+      const chat = payload?.chat;
+      if (!chat || !chat.id) return;
+      upsertChatInState(chat, { defer: true });
+      window.WorkbenchInboxPanel?.handleEvent?.({ type: "chat_updated", chatId: chat.id, chat });
     } catch {}
   });
 

@@ -65,7 +65,13 @@ import { exportChatToMarkdown, exportChatToHtml } from "./chat-exporter.mjs";
 import { PermissionGuard, PERMISSION_MODES, normalizePermissionMode } from "./permission-guard.mjs";
 import { summarizeAskUserQuestion } from "./ask-user-question.mjs";
 import { CheckpointManager } from "./checkpoint-manager.mjs";
-import { SseDeltaBus } from "./transport/sse-delta-bus.mjs";
+import {
+  DEFAULT_BACKPRESSURE_GRACE_MS,
+  DEFAULT_MAX_BACKPRESSURE_BYTES,
+  DEFAULT_SOFT_BACKPRESSURE_BYTES,
+  SseDeltaBus,
+  createSseBackpressureController,
+} from "./transport/sse-delta-bus.mjs";
 import { AsyncCheckpointScheduler } from "./transport/async-checkpoint.mjs";
 import { PerfMetricsCollector } from "./transport/perf-metrics.mjs";
 import { SessionPoolManager } from "./runtime/session-pool-manager.mjs";
@@ -293,7 +299,11 @@ const COMPRESS_MIN_BYTES = 1024;
 const STATIC_COMPRESS_MIN_BYTES = 512;
 const STATIC_CACHE_MAX_ENTRIES = 96;
 const PROXY_SCRIPT_CACHE_MAX = 32;
-const SSE_MAX_BACKPRESSURE_BYTES = 2 * 1024 * 1024;
+const SSE_SOFT_BACKPRESSURE_BYTES = DEFAULT_SOFT_BACKPRESSURE_BYTES;
+const SSE_MAX_BACKPRESSURE_BYTES = DEFAULT_MAX_BACKPRESSURE_BYTES;
+const SSE_BACKPRESSURE_GRACE_MS = DEFAULT_BACKPRESSURE_GRACE_MS;
+const STATUS_BROADCAST_MIN_INTERVAL_MS = 500;
+const SSE_DROPPABLE_EVENTS = new Set(["status", "log", "browser_telemetry"]);
 const COMPRESSIBLE_MIME_RE = /^(?:text\/|application\/(?:javascript|json|manifest\+json|xml)|image\/svg\+xml)/i;
 
 function negotiateEncoding(req) {
@@ -2182,37 +2192,73 @@ export function createAdminServer(options = {}) {
   let workspacesRev = 0;
   let auditRev = 0;
 
-  const writeToSseClients = (clients, payload) => {
+  let sseDeltaBusRef = null;
+  let sseBackpressureFallback = createSseBackpressureController({
+    softBytes: SSE_SOFT_BACKPRESSURE_BYTES,
+    hardBytes: SSE_MAX_BACKPRESSURE_BYTES,
+    graceMs: SSE_BACKPRESSURE_GRACE_MS,
+    logger: null,
+    tag: "admin-sse",
+  });
+
+  const writeToSseClients = (clients, payload, { droppable = false } = {}) => {
     if (clients.size === 0) return;
+    let handledResponses = null;
+    if (clients === sseClients && sseDeltaBusRef) {
+      const writeRes = sseDeltaBusRef.writeRawToAll(payload, { droppable, trackBytes: false });
+      handledResponses = writeRes.handledResponses;
+    }
     for (const res of clients) {
-      if (res.destroyed || res.writableEnded || res.writableLength > SSE_MAX_BACKPRESSURE_BYTES) {
+      if (handledResponses && handledResponses.has(res)) continue;
+      const decision = sseBackpressureFallback.check(res, {
+        droppable,
+        clientId: res._sseClientId || "native",
+      });
+      if (decision.action === "dead") {
         clients.delete(res);
+        continue;
+      }
+      if (decision.action === "disconnect") {
+        clients.delete(res);
+        sseBackpressureFallback.reset(res);
         try {
           res.destroy();
         } catch {}
+        if (decision.logMessage) {
+          logger?.warn?.(decision.logMessage);
+        }
+        continue;
+      }
+      if (decision.action === "drop") {
         continue;
       }
       try {
         res.write(payload);
+        sseBackpressureFallback.afterWrite(res);
       } catch {
+        sseBackpressureFallback.reset(res);
         clients.delete(res);
       }
     }
   };
 
-  const broadcastSseRaw = (payload) => writeToSseClients(sseClients, payload);
-  const broadcastNativeSseRaw = (payload) => writeToSseClients(nativeBrowserClients, payload);
+  const broadcastSseRaw = (payload, opts) => writeToSseClients(sseClients, payload, opts);
+  const broadcastNativeSseRaw = (payload, opts) => writeToSseClients(nativeBrowserClients, payload, opts);
 
-  const broadcastSse = (eventName, data) => {
+  const broadcastSse = (eventName, data, opts = null) => {
     if (sseClients.size === 0) return;
     const payload = `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
-    broadcastSseRaw(payload);
+    const droppable =
+      opts && typeof opts.droppable === "boolean" ? opts.droppable : SSE_DROPPABLE_EVENTS.has(eventName);
+    broadcastSseRaw(payload, { droppable });
   };
 
-  const broadcastNativeSse = (eventName, data) => {
+  const broadcastNativeSse = (eventName, data, opts = null) => {
     if (nativeBrowserClients.size === 0) return;
     const payload = `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
-    broadcastNativeSseRaw(payload);
+    const droppable =
+      opts && typeof opts.droppable === "boolean" ? opts.droppable : SSE_DROPPABLE_EVENTS.has(eventName);
+    broadcastNativeSseRaw(payload, { droppable });
   };
 
   const cleanNotifyText = (value, maxLen) =>
@@ -2686,11 +2732,96 @@ export function createAdminServer(options = {}) {
     options.sseDeltaBus ||
     new SseDeltaBus({
       coalesceWindowMs: rawConfig.sse?.coalesceWindowMs ?? 32,
-      maxBackpressureBytes: SSE_MAX_BACKPRESSURE_BYTES,
+      softBackpressureBytes: rawConfig.sse?.softBackpressureBytes ?? SSE_SOFT_BACKPRESSURE_BYTES,
+      maxBackpressureBytes: rawConfig.sse?.maxBackpressureBytes ?? SSE_MAX_BACKPRESSURE_BYTES,
+      backpressureGraceMs: rawConfig.sse?.backpressureGraceMs ?? SSE_BACKPRESSURE_GRACE_MS,
       logger,
     });
+  sseDeltaBusRef = sseDeltaBus;
+  sseBackpressureFallback = createSseBackpressureController({
+    softBytes: sseDeltaBus.softBackpressureBytes ?? SSE_SOFT_BACKPRESSURE_BYTES,
+    hardBytes: sseDeltaBus.maxBackpressureBytes ?? SSE_MAX_BACKPRESSURE_BYTES,
+    graceMs: sseDeltaBus.backpressureGraceMs ?? SSE_BACKPRESSURE_GRACE_MS,
+    logger,
+    tag: "admin-sse",
+  });
 
-  const broadcastChatUpdated = (chat, { legacyOnly = false } = {}) => {
+  const toChatSummaryForDelta = (chat, explicitSummary = null) => {
+    if (explicitSummary && typeof explicitSummary === "object") {
+      return {
+        ...explicitSummary,
+        _summary: true,
+        timeline: [],
+        timelineCount:
+          explicitSummary.timelineCount !== undefined
+            ? explicitSummary.timelineCount
+            : Array.isArray(chat?.timeline)
+              ? chat.timeline.length
+              : 0,
+      };
+    }
+    if (!chat || typeof chat !== "object") return null;
+    const {
+      timeline: _timeline,
+      resources: _resources,
+      questionHistory: _questionHistory,
+      ...rest
+    } = chat;
+    return {
+      ...rest,
+      _summary: true,
+      timeline: [],
+      timelineCount: Array.isArray(chat.timeline) ? chat.timeline.length : Number(chat.timelineCount || 0),
+    };
+  };
+
+  const broadcastChatCreated = (chat, explicitSummary = null) => {
+    if (!chat || typeof chat !== "object") return;
+    const chatId = String(chat.id || "").trim();
+    const busStats = sseDeltaBus.getStats();
+    if (busStats.clientCount === 0) {
+      if (sseClients.size > 0) {
+        broadcastSse("chat_updated", { chat });
+      }
+      return;
+    }
+    if (chatId) {
+      sseDeltaBus.setChatFullSizeEstimate(chatId, chat);
+    }
+    if (busStats.legacyClientCount > 0) {
+      sseDeltaBus.emitLegacyFullChat(chat, { forceAll: false });
+    }
+    if (busStats.deltaClientCount > 0) {
+      const summary = toChatSummaryForDelta(chat, explicitSummary);
+      if (summary) {
+        const frame = `event: chat_created\ndata: ${JSON.stringify({ chat: summary })}\n\n`;
+        sseDeltaBus.writeRawToAll(frame, {
+          droppable: false,
+          isLegacy: false,
+          trackBytes: true,
+          filter: (c) => c.supportsDelta,
+        });
+      }
+    }
+  };
+
+  const stripChatMetaForDelta = (chat) => {
+    if (!chat || typeof chat !== "object") return null;
+    const {
+      id: _id,
+      timeline: _timeline,
+      _summary: _omitSummary,
+      timelineCount: _omitTimelineCount,
+      checkpointsCount: _omitCheckpointsCount,
+      ...rest
+    } = chat;
+    return rest;
+  };
+
+  const broadcastChatUpdated = (
+    chat,
+    { legacyOnly = false, metaOnly = false, timelineChanged = false } = {},
+  ) => {
     if (!chat || typeof chat !== "object") return;
     const chatId = String(chat.id || "").trim();
     const busStats = sseDeltaBus.getStats();
@@ -2708,7 +2839,25 @@ export function createAdminServer(options = {}) {
       }
       return;
     }
-    sseDeltaBus.emitLegacyFullChat(chat, { forceAll: true });
+    if (metaOnly) {
+      if (busStats.legacyClientCount > 0) {
+        sseDeltaBus.emitLegacyFullChat(chat, { forceAll: false });
+      } else if (chatId) {
+        sseDeltaBus.setChatFullSizeEstimate(chatId, chat);
+      }
+      if (busStats.deltaClientCount > 0 && chatId) {
+        const patch = stripChatMetaForDelta(chat);
+        if (patch && Object.keys(patch).length > 0) {
+          sseDeltaBus.emitChatMetaDelta({ chatId, patch, updatedAt: chat.updatedAt });
+        }
+      }
+      return;
+    }
+    sseDeltaBus.emitLegacyFullChat(chat, {
+      forceAll: false,
+      includeFocusedDelta: true,
+      notifyUnfocusedResync: Boolean(timelineChanged),
+    });
   };
 
   const perfMetrics =
@@ -3067,7 +3216,16 @@ export function createAdminServer(options = {}) {
               } else {
                 collabChats._persistState?.();
               }
-              broadcastChatUpdated(formatted);
+              sseDeltaBus.emitChatMetaDelta({
+                chatId: payload.chatId,
+                patch: {
+                  previewServers: formatted.previewServers,
+                  resourceSummary: formatted.resourceSummary,
+                  resources: formatted.resources,
+                },
+                updatedAt: formatted.updatedAt,
+              });
+              broadcastChatUpdated(formatted, { legacyOnly: true });
             }
           }
           return;
@@ -3083,7 +3241,16 @@ export function createAdminServer(options = {}) {
               } else {
                 collabChats._persistState?.();
               }
-              broadcastChatUpdated(formatted);
+              sseDeltaBus.emitChatMetaDelta({
+                chatId: payload.chatId,
+                patch: {
+                  resources: formatted.resources,
+                  resourceSummary: formatted.resourceSummary,
+                  previewServers: formatted.previewServers,
+                },
+                updatedAt: formatted.updatedAt,
+              });
+              broadcastChatUpdated(formatted, { legacyOnly: true });
             }
           }
         }
@@ -4165,6 +4332,13 @@ export function createAdminServer(options = {}) {
 
   let lastBroadcastStatusJson = "";
   let statusBroadcastTimer = null;
+  let lastStatusEmitAt = 0;
+  const statusMinIntervalMs = Math.max(
+    100,
+    Number.isFinite(Number(options.statusMinIntervalMs ?? rawConfig.sse?.statusMinIntervalMs))
+      ? Number(options.statusMinIntervalMs ?? rawConfig.sse?.statusMinIntervalMs)
+      : STATUS_BROADCAST_MIN_INTERVAL_MS,
+  );
 
   const emitStatusNow = (customStatus = null) => {
     if (statusBroadcastTimer) {
@@ -4176,16 +4350,20 @@ export function createAdminServer(options = {}) {
     const json = JSON.stringify(statusObj);
     if (json === lastBroadcastStatusJson) return;
     lastBroadcastStatusJson = json;
-    broadcastSseRaw(`event: status\ndata: ${json}\n\n`);
+    lastStatusEmitAt = Date.now();
+    broadcastSseRaw(`event: status\ndata: ${json}\n\n`, { droppable: true });
   };
 
   const scheduleStatusBroadcast = () => {
     if (sseClients.size === 0) return;
     if (statusBroadcastTimer) return;
+    const elapsed = Date.now() - lastStatusEmitAt;
+    const delayMs =
+      elapsed >= statusMinIntervalMs ? 120 : Math.max(120, statusMinIntervalMs - elapsed);
     statusBroadcastTimer = setTimeout(() => {
       statusBroadcastTimer = null;
       emitStatusNow();
-    }, 100);
+    }, delayMs);
     statusBroadcastTimer.unref?.();
   };
   scheduleStatusBroadcastRef = scheduleStatusBroadcast;
@@ -4193,10 +4371,10 @@ export function createAdminServer(options = {}) {
   // Single shared heartbeat timer for all SSE clients (replaces N per-client intervals)
   const ssePingTimer = setInterval(() => {
     if (sseClients.size > 0) {
-      broadcastSseRaw(": ping\n\n");
+      broadcastSseRaw(": ping\n\n", { droppable: true });
     }
     if (nativeBrowserClients.size > 0) {
-      broadcastNativeSseRaw(": ping\n\n");
+      broadcastNativeSseRaw(": ping\n\n", { droppable: true });
     }
   }, 15000);
   ssePingTimer.unref?.();
@@ -4258,7 +4436,21 @@ export function createAdminServer(options = {}) {
           ev.reason === "member_progress" ||
           ev.reason === "chat_meta_delta",
       );
-      broadcastChatUpdated(ev.chat, { legacyOnly: isLegacyOnly });
+      broadcastChatUpdated(ev.chat, {
+        legacyOnly: isLegacyOnly,
+        metaOnly: Boolean(!isLegacyOnly && ev.metaOnly),
+        timelineChanged: Boolean(ev.timelineChanged),
+      });
+      scheduleInboxBroadcast();
+    } else if (ev.type === "chat_created" || ev.type === "chat_forked") {
+      if (ev.chat) {
+        broadcastChatCreated(ev.chat, ev.summary || null);
+      }
+      scheduleInboxBroadcast();
+    } else if (ev.type === "chat_rewound") {
+      if (ev.chat) {
+        broadcastChatUpdated(ev.chat, { timelineChanged: true });
+      }
       scheduleInboxBroadcast();
     } else if (ev.type === "chat_removed") {
       terminalManager.closeChatTerminals?.(ev.chatId);
@@ -4305,11 +4497,42 @@ export function createAdminServer(options = {}) {
       broadcastPermissionSse(ev);
     } else if (ev.type === "permission_mode_changed") {
       broadcastSse(ev.type, ev);
+    } else if (ev.type === "context_compacted") {
+      if (sseDeltaBus.getStats().clientCount === 0) {
+        broadcastSse(ev.type, ev);
+      } else {
+        const legacyFrame = `event: context_compacted\ndata: ${JSON.stringify(ev)}\n\n`;
+        sseDeltaBus.writeRawToAll(legacyFrame, {
+          droppable: false,
+          isLegacy: true,
+          trackBytes: true,
+          filter: (c) => !c.supportsDelta,
+        });
+        const { chat: compactedChat, ...deltaEv } = ev;
+        const deltaFrame = `event: context_compacted\ndata: ${JSON.stringify(deltaEv)}\n\n`;
+        sseDeltaBus.writeRawToAll(deltaFrame, {
+          droppable: false,
+          isLegacy: false,
+          trackBytes: true,
+          filter: (c) => c.supportsDelta,
+        });
+        if (compactedChat && compactedChat.id) {
+          sseDeltaBus.emitChatMetaDelta({
+            chatId: compactedChat.id,
+            patch: {
+              compacting: Boolean(compactedChat.compacting),
+              compactingMode: compactedChat.compactingMode || "",
+              usage: compactedChat.usage ?? null,
+              members: compactedChat.members,
+            },
+            updatedAt: compactedChat.updatedAt,
+          });
+        }
+      }
     } else if (
       ev.type === "checkpoint_created" ||
       ev.type === "context_usage" ||
-      ev.type === "context_compacting" ||
-      ev.type === "context_compacted"
+      ev.type === "context_compacting"
     ) {
       broadcastSse(ev.type, ev);
     }
@@ -4347,9 +4570,23 @@ export function createAdminServer(options = {}) {
     scheduleStatusBroadcast();
   });
 
+  let lastCriticalBridgeStatusSig = "";
   bridge.onStatusChange((status) => {
     auditRev++;
-    emitStatusNow(getCombinedStatus(status));
+    const nextCriticalSig = JSON.stringify({
+      running: Boolean(status?.running),
+      paused: Boolean(status?.paused),
+      connected: Boolean(status?.connected),
+      lastError: status?.lastError || "",
+      activeChannels: Array.isArray(status?.activeChannels) ? status.activeChannels : [],
+      dryRun: Boolean(status?.dryRun),
+    });
+    if (nextCriticalSig !== lastCriticalBridgeStatusSig) {
+      lastCriticalBridgeStatusSig = nextCriticalSig;
+      emitStatusNow(getCombinedStatus(status));
+    } else {
+      scheduleStatusBroadcast();
+    }
     if (status.connected && sessionTitleMap.size === 0) {
       refreshChannelSessions().catch(() => {});
     }
@@ -4547,6 +4784,7 @@ export function createAdminServer(options = {}) {
         if (cleaned) return;
         cleaned = true;
         sseClients.delete(res);
+        sseBackpressureFallback.reset(res);
         if (sseDeltaBus._clients?.get(clientId)?.res === res) {
           sseDeltaBus.unregisterClient(clientId);
         }
@@ -6448,7 +6686,14 @@ export function createAdminServer(options = {}) {
         }
         chatsRev++;
         updatedChat = collabChats.getChat(chatId);
-        if (updatedChat) broadcastChatUpdated(updatedChat);
+        if (updatedChat) {
+          sseDeltaBus.emitChatMetaDelta({
+            chatId,
+            patch: { permissionMode: normalizedMode },
+            updatedAt: updatedChat.updatedAt,
+          });
+          broadcastChatUpdated(updatedChat, { legacyOnly: true });
+        }
       }
       return sendJson(res, 200, {
         ok: true,
@@ -6534,7 +6779,7 @@ export function createAdminServer(options = {}) {
           }
           chatsRev++;
           const formatted = collabChats.getChat(chatId);
-          if (formatted) broadcastChatUpdated(formatted);
+          if (formatted) broadcastChatUpdated(formatted, { timelineChanged: true });
         } else if (scope === "chat") {
           return sendJson(res, 404, { ok: false, error: `Message not found: ${targetMessageId}` });
         }
@@ -6587,7 +6832,7 @@ export function createAdminServer(options = {}) {
         chatsRev++;
       }
       const finalChat = collabChats.getChat(created.id) || created;
-      broadcastChatUpdated(finalChat);
+      broadcastChatCreated(finalChat);
       return sendJson(res, 201, {
         ok: true,
         chat: finalChat,
