@@ -5039,10 +5039,10 @@ export class CollabChatManager {
 
   _appendTimeline(chat, entry, { incrementUnread = false, persist = true } = {}) {
     const item = {
+      ...entry,
       id: entry.id || this._nextId("msg"),
       ts: entry.ts || Date.now(),
       kind: entry.kind || "member",
-      ...entry,
     };
     if (!this._isChatLive(chat)) return item;
     chat.timeline.push(item);
@@ -5073,6 +5073,8 @@ export class CollabChatManager {
         updatedAt: chat.updatedAt,
         unreadCount: chat.unreadCount || 0,
         lastMessagePreview,
+        lastMessageId: item.id,
+        lastMessageUpdatedAt: item.ts,
         status: chat.status,
         title: chat.title,
       },
@@ -9764,6 +9766,7 @@ export class CollabChatManager {
                 messageId: msgEntry.id,
                 patch: msgUpdatePatch,
                 updatedAt: chat.updatedAt,
+                notifyUnfocused: true,
               });
               this._emitChatUpdated(chat, { persist: false, deltaCovered: true });
               if (turnCtx.pendingLookupContinuations.length > 0) {
@@ -9819,6 +9822,7 @@ export class CollabChatManager {
                   messageId: msgEntry.id,
                   patch: { actions: actionResults },
                   updatedAt: chat.updatedAt,
+                  notifyUnfocused: true,
                 });
                 this._emitChatUpdated(chat, { persist: false, deltaCovered: true });
               } catch (promoteErr) {
