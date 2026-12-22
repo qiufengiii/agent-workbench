@@ -2984,6 +2984,28 @@ html.dark .wb-browser-helper-bar.is-error {
   font-size: 12.2px;
 }
 
+.wb-native-stage-placeholder.has-freeze-frame {
+  padding: 0;
+  gap: 0;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.wb-native-freeze-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: left top;
+  display: block;
+  pointer-events: none;
+  user-select: none;
+}
+
+.wb-native-stage-label.hidden {
+  display: none;
+}
+
 /* Non-intrusive Background Automation Pill & Inline Foreground Busy Pill (Zero Viewport Layout Shift) */
 .wb-browser-bar .wb-bg-pill {
   height: 26px;

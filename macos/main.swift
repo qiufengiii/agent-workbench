@@ -2108,6 +2108,8 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     private var lastBrowserVisible = false
     private var lastDisplayedSlotSource: BrowserSlotSource = .foreground
     private var isWorkbenchResizing = false
+    private var overlayFreezeGen: Int = 0
+    private var overlayFreezeTimeoutItem: DispatchWorkItem? = nil
 
     private var isRunning = false
     private var isPaused = false
@@ -4575,6 +4577,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     private func teardownBrowserWebView() {
+        cancelPendingOverlayFreeze()
         setForegroundBrowsersPassThrough(false)
         closeAllPopupWindows()
         let fgKeys = Array(browserSlots.keys)
@@ -4645,7 +4648,14 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         }
     }
 
+    private func cancelPendingOverlayFreeze() {
+        overlayFreezeGen += 1
+        overlayFreezeTimeoutItem?.cancel()
+        overlayFreezeTimeoutItem = nil
+    }
+
     private func hideBrowserWebView(disableInspect: Bool) {
+        cancelPendingOverlayFreeze()
         lastBrowserVisible = false
         for slot in browserSlots.values {
             hideSlotWebView(slot, disableInspect: disableInspect)
@@ -4795,6 +4805,33 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         let visible = boolValue(dict["visible"])
         lastBrowserVisible = visible
         if !visible {
+            let targetSlot: BrowserChatSlot? = {
+                if displaySlot == .background {
+                    let lookupBgTabId = resolvedUIBackgroundTabId(from: dict, chatId: normActiveChat, preferDisplayed: true)
+                    if let candidate = existingSlot(chatId: normActiveChat, tabId: lookupBgTabId, source: .background),
+                       !candidate.webView.isHidden {
+                        return candidate
+                    }
+                } else {
+                    let lookupFgTabId = !tabId.isEmpty ? tabId : (chatChanged ? "" : prevBrowserTabId)
+                    if let candidate = existingSlot(chatId: normActiveChat, tabId: lookupFgTabId, source: .foreground),
+                       !candidate.webView.isHidden {
+                        return candidate
+                    }
+                    if !prevBrowserTabId.isEmpty && prevBrowserTabId != lookupFgTabId,
+                       let candidate = existingSlot(chatId: prevChatId, tabId: prevBrowserTabId, source: .foreground),
+                       !candidate.webView.isHidden {
+                        return candidate
+                    }
+                }
+                if prevDisplayedSlotSource == .background {
+                    return automationSlots.values.first(where: { !$0.webView.isHidden })
+                        ?? browserSlots.values.first(where: { !$0.webView.isHidden })
+                }
+                return browserSlots.values.first(where: { !$0.webView.isHidden })
+                    ?? automationSlots.values.first(where: { !$0.webView.isHidden })
+            }()
+
             if canRecordForegroundTab {
                 activeBrowserTabId = tabId
                 if displaySlot == .foreground,
@@ -4806,9 +4843,149 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 activeBrowserTabId = ""
             }
             displayedBackgroundTabId = ""
-            hideBrowserWebView(disableInspect: false)
+
+            let hideReason = ((dict["hideReason"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            let hasCaptureFreezeField = dict["captureFreezeFrame"] != nil && !(dict["captureFreezeFrame"] is NSNull)
+            let wantFreeze = hasCaptureFreezeField
+                ? boolValue(dict["captureFreezeFrame"])
+                : (hideReason == "overlay")
+
+            // If a freeze-frame capture/eval is already in flight for the same overlay target,
+            // do not let a force-resend with explicit captureFreezeFrame:false cancel it or reset its timer.
+            if !wantFreeze
+                && hideReason == "overlay"
+                && !chatChanged
+                && (tabId.isEmpty || prevBrowserTabId.isEmpty || tabId == prevBrowserTabId)
+                && overlayFreezeTimeoutItem != nil {
+                return
+            }
+
+            cancelPendingOverlayFreeze()
+            let gen = overlayFreezeGen
+
+            guard wantFreeze,
+                  !isScreenLocked,
+                  !isDisplayAsleep,
+                  let slot = targetSlot,
+                  slot.webView.bounds.width >= 20,
+                  slot.webView.bounds.height >= 20,
+                  let currentURL = slot.webView.url else {
+                hideBrowserWebView(disableInspect: false)
+                return
+            }
+
+            let bwv = slot.webView
+            let freezeChatId = slot.chatId
+            let normSlotChatId = normalizedChatId(slot.chatId)
+            let freezeDisplaySlot = slot.source.rawValue
+            let freezeBgTabId = slot.source == .background ? slot.tabId : ""
+            let freezeFrontendTabId: String = {
+                if slot.source == .foreground {
+                    if !slot.tabId.isEmpty {
+                        return slot.tabId
+                    }
+                    if !tabId.isEmpty && normSlotChatId == normActiveChat {
+                        return tabId
+                    }
+                    if normSlotChatId == prevChatId && !prevBrowserTabId.isEmpty {
+                        return prevBrowserTabId
+                    }
+                    return (lastActiveForegroundTabIdByChat[slot.chatId] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                if !tabId.isEmpty && normSlotChatId == normActiveChat && !isBackgroundTabIdentifier(tabId, chatId: slot.chatId) {
+                    return tabId
+                }
+                if normSlotChatId == prevChatId && !prevBrowserTabId.isEmpty && !isBackgroundTabIdentifier(prevBrowserTabId, chatId: slot.chatId) {
+                    return prevBrowserTabId
+                }
+                let remembered = (lastActiveForegroundTabIdByChat[slot.chatId] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !remembered.isEmpty && !isBackgroundTabIdentifier(remembered, chatId: slot.chatId) {
+                    return remembered
+                }
+                return ""
+            }()
+            let freezeURL = currentURL.absoluteString
+            let fallbackWidth = Int(round(bwv.bounds.width))
+            let fallbackHeight = Int(round(bwv.bounds.height))
+
+            let cfg = WKSnapshotConfiguration()
+            cfg.afterScreenUpdates = false
+            cfg.snapshotWidth = NSNumber(value: Int(min(max(bwv.bounds.width, 320), 1600)))
+
+            let armFreezeTimeout: () -> Void = { [weak self] in
+                guard let self = self,
+                      self.overlayFreezeGen == gen,
+                      !self.lastBrowserVisible else {
+                    return
+                }
+                self.overlayFreezeTimeoutItem?.cancel()
+                let item = DispatchWorkItem { [weak self] in
+                    guard let self = self,
+                          self.overlayFreezeGen == gen,
+                          !self.lastBrowserVisible else {
+                        return
+                    }
+                    self.overlayFreezeTimeoutItem = nil
+                    self.hideBrowserWebView(disableInspect: false)
+                }
+                self.overlayFreezeTimeoutItem = item
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(120), execute: item)
+            }
+            armFreezeTimeout()
+
+            bwv.takeSnapshot(with: cfg) { [weak self, weak bwv] image, _ in
+                DispatchQueue.main.async {
+                    guard let self = self,
+                          self.overlayFreezeGen == gen,
+                          !self.lastBrowserVisible else {
+                        return
+                    }
+
+                    guard let bwv = bwv,
+                          bwv.superview != nil,
+                          let image = image,
+                          let dataUrl = self.encodeFreezeFrameDataURL(image) else {
+                        self.overlayFreezeTimeoutItem?.cancel()
+                        self.overlayFreezeTimeoutItem = nil
+                        self.hideBrowserWebView(disableInspect: false)
+                        return
+                    }
+
+                    var proposedRect = CGRect(origin: .zero, size: image.size)
+                    let cgImage = image.cgImage(forProposedRect: &proposedRect, context: nil, hints: nil)
+                    let width = cgImage?.width ?? Int(round(image.size.width))
+                    let height = cgImage?.height ?? Int(round(image.size.height))
+                    let freezePayload: [String: Any] = [
+                        "type": "freezeFrame",
+                        "chatId": freezeChatId,
+                        "tabId": freezeFrontendTabId,
+                        "bgTabId": freezeBgTabId,
+                        "displaySlot": freezeDisplaySlot,
+                        "url": freezeURL,
+                        "dataUrl": dataUrl,
+                        "width": width > 0 ? width : fallbackWidth,
+                        "height": height > 0 ? height : fallbackHeight,
+                    ]
+                    // Renew the timeout guard through JS evaluateJavaScript completion so a stalled main WebView never strands the browser visible.
+                    armFreezeTimeout()
+                    self.dispatchNativeBrowserEvent(freezePayload) { [weak self] in
+                        guard let self = self,
+                              self.overlayFreezeGen == gen,
+                              !self.lastBrowserVisible else {
+                            return
+                        }
+                        self.overlayFreezeTimeoutItem?.cancel()
+                        self.overlayFreezeTimeoutItem = nil
+                        self.hideBrowserWebView(disableInspect: false)
+                    }
+                }
+            }
             return
         }
+
+        cancelPendingOverlayFreeze()
 
         var adoptedOrphanSlot: BrowserChatSlot? = nil
         if canRecordForegroundTab {
@@ -6817,6 +6994,27 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         return pngData.base64EncodedString()
     }
 
+    private func encodeFreezeFrameDataURL(_ image: NSImage) -> String? {
+        var proposedRect = CGRect(origin: .zero, size: image.size)
+        if let cgImage = image.cgImage(forProposedRect: &proposedRect, context: nil, hints: nil),
+           let encoded = RemoteViewportFrameCodec.encodeJPEG(from: cgImage, quality: 0.82) {
+            return "data:image/jpeg;base64,\(encoded.data.base64EncodedString())"
+        }
+        if let tiff = image.tiffRepresentation,
+           let rep = NSBitmapImageRep(data: tiff) {
+            if let jpegData = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.82]) {
+                return "data:image/jpeg;base64,\(jpegData.base64EncodedString())"
+            }
+            if let pngData = rep.representation(using: .png, properties: [:]) {
+                return "data:image/png;base64,\(pngData.base64EncodedString())"
+            }
+        }
+        if let png = pngBase64(from: image) {
+            return "data:image/png;base64,\(png)"
+        }
+        return nil
+    }
+
     private func emitBrowserNavState(
         for slot: BrowserChatSlot,
         urlOverride: String? = nil,
@@ -6906,24 +7104,43 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         dispatchNativeBrowserEvent(ev)
     }
 
-    private func dispatchNativeBrowserEvent(_ payload: [String: Any]) {
-        guard let wv = webView else { return }
+    private func dispatchNativeBrowserEvent(_ payload: [String: Any], completion: (() -> Void)? = nil) {
+        let invokeCompletion: () -> Void = {
+            guard let completion = completion else { return }
+            if Thread.isMainThread {
+                completion()
+            } else {
+                DispatchQueue.main.async(execute: completion)
+            }
+        }
+        guard let wv = webView else {
+            invokeCompletion()
+            return
+        }
         let safePayload = sanitizeForJSON(payload)
         guard JSONSerialization.isValidJSONObject(safePayload),
               let data = try? JSONSerialization.data(withJSONObject: safePayload, options: []),
               var jsonString = String(data: data, encoding: .utf8) else {
+            invokeCompletion()
             return
         }
         jsonString = jsonString
             .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
             .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
         let js = "window.__workbenchNativeBrowserEvent && window.__workbenchNativeBrowserEvent(\(jsonString));"
-        if Thread.isMainThread {
-            wv.evaluateJavaScript(js, completionHandler: nil)
-        } else {
-            DispatchQueue.main.async {
+        let runEval: () -> Void = {
+            if let completion = completion {
+                wv.evaluateJavaScript(js) { _, _ in
+                    DispatchQueue.main.async(execute: completion)
+                }
+            } else {
                 wv.evaluateJavaScript(js, completionHandler: nil)
             }
+        }
+        if Thread.isMainThread {
+            runEval()
+        } else {
+            DispatchQueue.main.async(execute: runEval)
         }
     }
 
