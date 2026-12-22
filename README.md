@@ -25,6 +25,16 @@ A zero-dependency (pure Node.js 22+) **multi-agent collaborative desktop workben
 
 ### 5. Secure Remote Access & Tunneling (`src/remote-auth.mjs`, `scripts/remote-tunnel.sh`)
 - Keeps loopback desktop access seamless while protecting remote connections with password authentication, configurable session TTLs, optional TLS, and reverse-tunnel forwarding.
+- `scripts/remote-tunnel.sh` supports automatic safe reclamation of stale half-open remote `sshd` listeners on `remote port forwarding failed` (only after `/auth/status` probe fails/times out, never touching `sshd` master daemons, current SSH session ancestors, or non-`sshd` services; disable with `--no-reclaim-stale` or `WORKBENCH_RECLAIM_STALE=0`).
+- macOS auto-start via LaunchAgent (isolated per `--name <profile>` and `--dev`, running `_supervise` in the foreground with `RunAtLoad=true` and `KeepAlive=true`):
+
+  ```bash
+  ./scripts/remote-tunnel.sh -t my-jump-host install-autostart [--name <profile>] [--dev]
+  ./scripts/remote-tunnel.sh autostart-status [--name <profile>] [--dev]
+  ./scripts/remote-tunnel.sh uninstall-autostart [--name <profile>] [--dev]
+  ```
+
+- On relay hosts, configure `/etc/ssh/sshd_config.d/99-workbench-keepalive.conf` with `ClientAliveInterval 15`, `ClientAliveCountMax 3`, and `TCPKeepAlive yes` (validate with `sshd -t` before reloading `sshd`) so dropped connections release reverse-forward ports promptly.
 
 ### 6. Multi-Provider CLI Runtime & Warm Session Pool (`src/provider-adapter.mjs`, `src/agy-pool.mjs`)
 - Supports multiple local coding agent CLIs out of the box—including **Antigravity (`agy`)**, **Claude Code (`claude`)**, and **Codex CLI (`codex`)**.

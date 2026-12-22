@@ -34,6 +34,8 @@ LOCAL_TUNNEL_PORT="${WORKBENCH_LOCAL_TUNNEL_PORT:-}"
 LOCAL_ADMIN_PORT="${WORKBENCH_LOCAL_ADMIN_PORT:-}"
 PUBLIC_BASE_URL="${WORKBENCH_PUBLIC_BASE_URL:-}"
 LOCAL_STATE_DIR="${WORKBENCH_LOCAL_STATE_DIR:-}"
+RECLAIM_STALE="${WORKBENCH_RECLAIM_STALE:-1}"
+LAUNCH_AGENTS_DIR="${WORKBENCH_LAUNCH_AGENTS_DIR:-$HOME/Library/LaunchAgents}"
 
 STOP_ALL="0"
 LOGS_REMOTE="0"
@@ -58,10 +60,19 @@ Commands:
                   on the SSH host and start/restart it detached using Node >= 22.
   start           Ensure remote forwarder is running (auto-runs setup-remote if needed),
                   then start the detached auto-reconnecting reverse SSH tunnel on this Mac.
-  stop            Stop the local Mac tunnel supervisor (--all also stops remote forwarder).
+                  If a LaunchAgent is already loaded for this profile, manages it via launchctl.
+  stop            Stop the local Mac tunnel supervisor (unloads LaunchAgent if loaded,
+                  preserving the plist; --all also stops remote forwarder).
   restart         Restart the local Mac tunnel supervisor (--all also re-deploys forwarder).
-  status          Check local tunnel PID, Mac ports, remote /__forwarder_health, and
+  status          Check local tunnel PID, LaunchAgent state, Mac ports, remote health, and
                   end-to-end http://<entry>:<port>/auth/status.
+  install-autostart
+                  Install and activate a macOS LaunchAgent running `_supervise` in the foreground
+                  (RunAtLoad=true, KeepAlive=true). Smoothly replaces any ad-hoc supervisor.
+  uninstall-autostart
+                  Unload and remove the macOS LaunchAgent plist for this profile (--name/--dev).
+  autostart-status
+                  Show LaunchAgent label, plist path, and launchd running state for this profile.
   logs            Show local tunnel supervisor log (pass --remote for remote forwarder log).
   set-password    Set/update remote access password on local Mac admin server
                   (POST http://127.0.0.1:<LOCAL_ADMIN_PORT>/api/remote/password; reads
@@ -88,6 +99,8 @@ Options (can appear before or after command):
       --local-admin-port <p>    Local Mac admin API port (release: 18765, dev: 18766)
       --remote-dir <dir>        Remote forwarder dir (default: ~/agent-workbench-forwarder)
       --node-bin <path>         Explicit remote Node >= 22 binary path (env: WORKBENCH_REMOTE_NODE)
+      --no-reclaim-stale        Disable automatic remote stale sshd port reclamation when
+                                "remote port forwarding failed" occurs (env: WORKBENCH_RECLAIM_STALE=0)
       --all                     With `stop` / `restart`: also stop/re-deploy remote forwarder
       --remote                  With `logs`: show remote forwarder log instead of local tunnel log
   -n, --lines <N>               Number of lines for `logs` (default: 80)
@@ -99,6 +112,8 @@ Options (can appear before or after command):
 Examples:
   ./scripts/remote-tunnel.sh -t my-jump-host setup-remote
   ./scripts/remote-tunnel.sh -t my-jump-host start
+  ./scripts/remote-tunnel.sh -t my-jump-host install-autostart
+  ./scripts/remote-tunnel.sh autostart-status
   ./scripts/remote-tunnel.sh -t my-jump-host status
   ./scripts/remote-tunnel.sh pair --save-qr /tmp/workbench-pair.svg
   ./scripts/remote-tunnel.sh -t my-jump-host stop --all
@@ -161,7 +176,7 @@ run_ssh() {
 parse_args() {
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      setup-remote|start|stop|restart|status|logs|set-password|pair|help|_supervise)
+      setup-remote|start|stop|restart|status|install-autostart|uninstall-autostart|autostart-status|logs|set-password|pair|help|_supervise)
         if [ -n "$COMMAND" ]; then
           die "Unexpected extra command: $1 (already got $COMMAND)"
         fi
@@ -226,6 +241,10 @@ parse_args() {
         [ "$#" -ge 2 ] || die "Missing value for $1"
         REMOTE_NODE_BIN="$2"
         shift 2
+        ;;
+      --no-reclaim-stale)
+        RECLAIM_STALE="0"
+        shift
         ;;
       --all)
         STOP_ALL="1"
@@ -304,6 +323,10 @@ parse_args() {
     node|nginx) ;;
     *) die "Invalid --remote-mode: $REMOTE_MODE (expected node or nginx)" ;;
   esac
+  case "$RECLAIM_STALE" in
+    0|1) ;;
+    *) die "Invalid WORKBENCH_RECLAIM_STALE (expected 0 or 1): $RECLAIM_STALE" ;;
+  esac
   if [ -n "$TUNNEL_NAME" ]; then
     case "$TUNNEL_NAME" in
       *[!A-Za-z0-9_-]*) die "Invalid --name (allowed: A-Za-z0-9_-): $TUNNEL_NAME" ;;
@@ -316,6 +339,15 @@ parse_args() {
     LOCAL_SSH_PID_FILE="$LOCAL_STATE_DIR/remote-tunnel-ssh.pid"
     LOCAL_LOG_FILE="$LOCAL_STATE_DIR/remote-tunnel.log"
   fi
+
+  LAUNCH_AGENT_LABEL="local.agent.workbench.remote-tunnel"
+  if [ -n "$TUNNEL_NAME" ]; then
+    LAUNCH_AGENT_LABEL="${LAUNCH_AGENT_LABEL}.${TUNNEL_NAME}"
+  fi
+  if [ "$DEV_MODE" = "1" ]; then
+    LAUNCH_AGENT_LABEL="${LAUNCH_AGENT_LABEL}.dev"
+  fi
+  LAUNCH_AGENT_PLIST="${LAUNCH_AGENTS_DIR}/${LAUNCH_AGENT_LABEL}.plist"
 }
 
 local_pid_matches() {
@@ -627,6 +659,529 @@ REMOTE_START
   } | run_ssh 'bash -s'
 }
 
+emit_remote_reclaim_helpers() {
+  cat <<'REMOTE_RECLAIM_LIB'
+collect_protected_pids() {
+  local protected=" "
+  local cur="$$"
+  local hops=0
+  local next_ppid=""
+  while [ -n "$cur" ] && [ "$hops" -lt 32 ]; do
+    case "$cur" in
+      *[!0-9]*) break ;;
+    esac
+    [ "$cur" -le 1 ] && break
+    case "$protected" in
+      *" $cur "*) break ;;
+    esac
+    protected="${protected}${cur} "
+    next_ppid="$(ps -p "$cur" -o ppid= 2>/dev/null | tr -d '[:space:]' || true)"
+    [ -n "$next_ppid" ] || break
+    cur="$next_ppid"
+    hops=$((hops + 1))
+  done
+
+  local pidfile mp
+  for pidfile in /run/sshd.pid /var/run/sshd.pid; do
+    if [ -r "$pidfile" ]; then
+      mp="$(tr -d '[:space:]' < "$pidfile" 2>/dev/null || true)"
+      case "$mp" in
+        ''|*[!0-9]*) ;;
+        *) protected="${protected}${mp} " ;;
+      esac
+    fi
+  done
+  printf '%s' "$protected"
+}
+
+is_pid_protected() {
+  local pid="$1"
+  local protected="$2"
+  case "$protected" in
+    *" $pid "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+parse_ss_listen_pids() {
+  local port="$1"
+  awk -v p=":${port}" '
+    $1 == "LISTEN" || $0 ~ /[[:space:]]LISTEN[[:space:]]/ {
+      if (index($0, p " ") > 0 || index($0, p "\t") > 0) {
+        s = $0
+        while (match(s, /pid=[0-9]+/)) {
+          tok = substr(s, RSTART + 4, RLENGTH - 4)
+          print tok
+          s = substr(s, RSTART + RLENGTH)
+        }
+      }
+    }
+  ' | sort -u
+}
+
+reclaim_find_port_pids() {
+  local port="$1"
+  local use_sudo="$2"
+  local prefix=""
+  if [ "$use_sudo" = "1" ]; then
+    prefix="sudo -n"
+  fi
+  local pids=""
+  if command -v ss >/dev/null 2>&1; then
+    pids="$($prefix ss -tlnp "sport = :$port" 2>/dev/null | parse_ss_listen_pids "$port" || true)"
+    if [ -n "$pids" ]; then
+      printf '%s\n' "$pids"
+      return 0
+    fi
+  fi
+  if command -v lsof >/dev/null 2>&1; then
+    pids="$($prefix lsof -nP -iTCP:"$port" -sTCP:LISTEN -t 2>/dev/null | tr -d ' ' | grep -E '^[0-9]+$' | sort -u || true)"
+    if [ -n "$pids" ]; then
+      printf '%s\n' "$pids"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+port_is_listening_without_pid() {
+  local port="$1"
+  if command -v ss >/dev/null 2>&1; then
+    if ss -tln "sport = :$port" 2>/dev/null | awk -v p=":${port}" '($1 == "LISTEN" || $0 ~ /[[:space:]]LISTEN[[:space:]]/) && (index($0, p " ") > 0 || index($0, p "\t") > 0) { found=1 } END { exit(found ? 0 : 1) }'; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+ps_field_for_pid() {
+  local pid="$1"
+  local field="$2"
+  local use_sudo="$3"
+  local out=""
+  out="$(ps -p "$pid" -o "${field}=" 2>/dev/null || true)"
+  if [ -z "$out" ] && [ "$use_sudo" = "1" ] && command -v sudo >/dev/null 2>&1; then
+    out="$(sudo -n ps -p "$pid" -o "${field}=" 2>/dev/null || true)"
+  fi
+  printf '%s' "$out"
+}
+
+is_safe_sshd_session_child() {
+  local pid="$1"
+  local protected="$2"
+  local orig_uid="$3"
+  local orig_user="$4"
+  local use_sudo="$5"
+
+  case "$pid" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  if [ "$pid" -le 1 ]; then
+    printf '[remote] REFUSE: pid=%s is not a valid user session process.\n' "$pid" >&2
+    return 1
+  fi
+  if is_pid_protected "$pid" "$protected"; then
+    printf '[remote] REFUSE: pid=%s is protected (current SSH session chain or sshd master daemon).\n' "$pid" >&2
+    return 1
+  fi
+
+  local comm args ppid target_user
+  comm="$(ps_field_for_pid "$pid" "comm" "$use_sudo" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+  args="$(ps_field_for_pid "$pid" "args" "$use_sudo" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+  ppid="$(ps_field_for_pid "$pid" "ppid" "$use_sudo" | tr -d '[:space:]')"
+  target_user="$(ps_field_for_pid "$pid" "user" "$use_sudo" | tr -d '[:space:]')"
+
+  if [ -z "$comm" ] || [ -z "$args" ] || [ -z "$ppid" ]; then
+    printf '[remote] REFUSE: unable to inspect pid=%s via ps.\n' "$pid" >&2
+    return 1
+  fi
+
+  # Must strictly be an sshd (or OpenSSH 9.8+ sshd-session) binary / process name
+  case "$comm" in
+    sshd|*/sshd|sshd-session|*/sshd-session) ;;
+    *)
+      printf '[remote] REFUSE: pid=%s is not sshd (comm=%s, args=%s).\n' "$pid" "$comm" "$args" >&2
+      return 1
+      ;;
+  esac
+
+  # Must be a session child (never master daemon or privsep listener)
+  case "$ppid" in
+    ''|*[!0-9]*)
+      printf '[remote] REFUSE: pid=%s has invalid ppid=%s.\n' "$pid" "$ppid" >&2
+      return 1
+      ;;
+  esac
+  if [ "$ppid" -le 1 ]; then
+    printf '[remote] REFUSE: pid=%s has ppid=%s (master daemon).\n' "$pid" "$ppid" >&2
+    return 1
+  fi
+
+  case "$args" in
+    sshd:\ *|sshd-session:\ *) ;;
+    *)
+      printf '[remote] REFUSE: pid=%s args do not match sshd session child (%s).\n' "$pid" "$args" >&2
+      return 1
+      ;;
+  esac
+  if printf '%s' "$args" | grep -Eq '(\[listener\]|\[accepted\]|\[net\]|\[priv\]|/usr/sbin/sshd|(^|[[:space:]])-D([[:space:]]|$))'; then
+    printf '[remote] REFUSE: pid=%s looks like sshd daemon/privsep (%s).\n' "$pid" "$args" >&2
+    return 1
+  fi
+
+  # Parent must also be sshd / sshd-session (master or [priv] monitor)
+  local parent_comm
+  parent_comm="$(ps_field_for_pid "$ppid" "comm" "$use_sudo" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+  case "$parent_comm" in
+    sshd|*/sshd|sshd-session|*/sshd-session) ;;
+    *)
+      printf '[remote] REFUSE: pid=%s parent pid=%s is not sshd (comm=%s).\n' "$pid" "$ppid" "$parent_comm" >&2
+      return 1
+      ;;
+  esac
+
+  # When SSH user is non-root, refuse to kill another user's sshd session even if sudo is available
+  if [ "$orig_uid" -ne 0 ] && [ -n "$target_user" ] && [ "$target_user" != "$orig_user" ]; then
+    printf '[remote] REFUSE: pid=%s belongs to user=%s (current SSH user=%s).\n' "$pid" "$target_user" "$orig_user" >&2
+    return 1
+  fi
+
+  return 0
+}
+
+pid_alive_maybe_sudo() {
+  local pid="$1"
+  local use_sudo="$2"
+  if kill -0 "$pid" 2>/dev/null; then
+    return 0
+  fi
+  if [ "$use_sudo" = "1" ] && command -v sudo >/dev/null 2>&1; then
+    sudo -n kill -0 "$pid" 2>/dev/null
+    return $?
+  fi
+  return 1
+}
+
+send_signal_maybe_sudo() {
+  local sig="$1"
+  local pid="$2"
+  local use_sudo="$3"
+  if kill "-$sig" "$pid" 2>/dev/null; then
+    return 0
+  fi
+  if [ "$use_sudo" = "1" ] && command -v sudo >/dev/null 2>&1; then
+    sudo -n kill "-$sig" "$pid" 2>/dev/null
+    return $?
+  fi
+  return 1
+}
+
+reclaim_stale_port() {
+  local port="$1"
+  case "$port" in
+    ''|*[!0-9]*)
+      printf '[remote] WARN: invalid tunnel port for stale reclaim: %s\n' "$port" >&2
+      return 11
+      ;;
+  esac
+
+  if ! command -v curl >/dev/null 2>&1; then
+    printf '[remote] WARN: curl not found on remote host; refusing to reclaim port %s blindly.\n' "$port" >&2
+    return 11
+  fi
+
+  # Step 1: Liveness probe FIRST. Never kill a healthy responding tunnel.
+  local probe_out=""
+  local probe_rc=0
+  probe_out="$(curl -sS --noproxy '*' --max-time 3 -w $'\n%{http_code}' "http://127.0.0.1:${port}/auth/status" 2>&1)" || probe_rc=$?
+  if [ "$probe_rc" -eq 0 ]; then
+    local http_code body
+    http_code="$(printf '%s\n' "$probe_out" | tail -n 1 | tr -d '[:space:]')"
+    body="$(printf '%s\n' "$probe_out" | sed '$d')"
+    case "$http_code" in
+      [1-5][0-9][0-9])
+        if printf '%s' "$body" | grep -Eq '("authRequired"|"ok")'; then
+          printf '[remote] WARN: 127.0.0.1:%s/auth/status responded HTTP %s with active JSON; refusing to kill healthy tunnel.\n' "$port" "$http_code" >&2
+        else
+          printf '[remote] WARN: 127.0.0.1:%s/auth/status responded HTTP %s; refusing to kill active listener.\n' "$port" "$http_code" >&2
+        fi
+        return 10
+        ;;
+      *)
+        printf '[remote] WARN: 127.0.0.1:%s/auth/status returned ambiguous HTTP code=%s; refusing to kill.\n' "$port" "${http_code:-empty}" >&2
+        return 11
+        ;;
+    esac
+  fi
+
+  printf '[remote] Liveness probe failed/timed out on 127.0.0.1:%s/auth/status (curl exit=%s); checking listener PID...\n' "$port" "$probe_rc"
+
+  # Step 2: Locate listening PID(s) on the remote tunnel port
+  if ! command -v ss >/dev/null 2>&1 && ! command -v lsof >/dev/null 2>&1; then
+    printf '[remote] WARN: neither ss nor lsof available on remote host; cannot inspect port %s.\n' "$port" >&2
+    return 11
+  fi
+
+  local orig_uid orig_user
+  orig_uid="$(id -u)"
+  orig_user="$(id -un)"
+
+  local use_sudo="0"
+  local raw_pids=""
+  raw_pids="$(reclaim_find_port_pids "$port" "0" || true)"
+  if [ -z "$raw_pids" ] && [ "$orig_uid" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
+    use_sudo="1"
+    raw_pids="$(reclaim_find_port_pids "$port" "1" || true)"
+  fi
+
+  if [ -z "$raw_pids" ]; then
+    if port_is_listening_without_pid "$port"; then
+      printf '[remote] WARN: port %s is LISTEN but owning PID is hidden/inaccessible (insufficient privileges or container /proc restriction); skipping kill.\n' "$port" >&2
+      return 11
+    fi
+    printf '[remote] Port %s appears to have no listener anymore.\n' "$port"
+    return 12
+  fi
+
+  # Step 3: Strict sshd session-child verification
+  local protected
+  protected="$(collect_protected_pids)"
+  local target_pids=""
+  local p
+  for p in $raw_pids; do
+    if is_safe_sshd_session_child "$p" "$protected" "$orig_uid" "$orig_user" "$use_sudo"; then
+      target_pids="${target_pids}${p} "
+    else
+      printf '[remote] WARN: refusing to reclaim port %s because pid=%s failed safety checks.\n' "$port" "$p" >&2
+      return 11
+    fi
+  done
+
+  if [ -z "$target_pids" ]; then
+    printf '[remote] WARN: no eligible stale sshd PID found for port %s.\n' "$port" >&2
+    return 11
+  fi
+
+  # Step 4: Graceful TERM -> wait -> KILL fallback
+  local reclaimed_any="0"
+  local killed_ok="1"
+  for p in $target_pids; do
+    printf '[remote] Reclaiming stale sshd session (pid=%s, port=%s) via SIGTERM...\n' "$p" "$port"
+    if ! send_signal_maybe_sudo "TERM" "$p" "$use_sudo"; then
+      if pid_alive_maybe_sudo "$p" "$use_sudo"; then
+        printf '[remote] WARN: failed to send SIGTERM to pid=%s (insufficient privileges?).\n' "$p" >&2
+        killed_ok="0"
+        continue
+      fi
+    fi
+
+    local i=0
+    while [ "$i" -lt 15 ]; do
+      if ! pid_alive_maybe_sudo "$p" "$use_sudo"; then
+        break
+      fi
+      sleep 0.2
+      i=$((i + 1))
+    done
+
+    if pid_alive_maybe_sudo "$p" "$use_sudo"; then
+      printf '[remote] Stale sshd pid=%s still alive after SIGTERM; sending SIGKILL...\n' "$p"
+      if ! send_signal_maybe_sudo "KILL" "$p" "$use_sudo"; then
+        if pid_alive_maybe_sudo "$p" "$use_sudo"; then
+          printf '[remote] WARN: failed to send SIGKILL to pid=%s.\n' "$p" >&2
+          killed_ok="0"
+          continue
+        fi
+      fi
+      local j=0
+      while [ "$j" -lt 10 ]; do
+        if ! pid_alive_maybe_sudo "$p" "$use_sudo"; then
+          break
+        fi
+        sleep 0.2
+        j=$((j + 1))
+      done
+    fi
+
+    if pid_alive_maybe_sudo "$p" "$use_sudo"; then
+      printf '[remote] WARN: stale sshd pid=%s did not exit after SIGKILL.\n' "$p" >&2
+      killed_ok="0"
+    else
+      printf '[remote] Reclaimed stale sshd pid=%s (port=%s).\n' "$p" "$port"
+      reclaimed_any="1"
+    fi
+  done
+
+  if [ "$reclaimed_any" = "1" ] && [ "$killed_ok" = "1" ]; then
+    return 0
+  fi
+  return 11
+}
+REMOTE_RECLAIM_LIB
+}
+
+reclaim_stale_remote_port() {
+  require_ssh_host
+  local reclaim_rc=0
+  {
+    printf 'set -euo pipefail\n'
+    emit_remote_reclaim_helpers
+    printf 'reclaim_stale_port %q\n' "$REMOTE_TUNNEL_PORT"
+  } | run_ssh 'bash -s' || reclaim_rc=$?
+  return "$reclaim_rc"
+}
+
+xml_escape() {
+  local s="$1"
+  local sq="'"
+  s="${s//&/&amp;}"
+  s="${s//</&lt;}"
+  s="${s//>/&gt;}"
+  s="${s//\"/&quot;}"
+  s="${s//$sq/&apos;}"
+  printf '%s' "$s"
+}
+
+launchd_domain() {
+  printf 'gui/%s' "$(id -u)"
+}
+
+launchd_target() {
+  printf '%s/%s' "$(launchd_domain)" "$LAUNCH_AGENT_LABEL"
+}
+
+is_launch_agent_loaded() {
+  command -v launchctl >/dev/null 2>&1 || return 1
+  launchctl print "$(launchd_target)" >/dev/null 2>&1
+}
+
+launch_agent_pid_from_print() {
+  command -v launchctl >/dev/null 2>&1 || return 1
+  launchctl print "$(launchd_target)" 2>/dev/null | awk '/^[[:space:]]*pid = [0-9]+/ { print $3; exit }' || true
+}
+
+launch_agent_state_from_print() {
+  command -v launchctl >/dev/null 2>&1 || return 1
+  launchctl print "$(launchd_target)" 2>/dev/null | awk -F' = ' '/^[[:space:]]*state = / { print $2; exit }' || true
+}
+
+build_launch_agent_path_env() {
+  local node_dir=""
+  if command -v node >/dev/null 2>&1; then
+    node_dir="$(cd "$(dirname "$(command -v node)")" 2>/dev/null && pwd || true)"
+  fi
+  local result=""
+  local part
+  for part in "$node_dir" "/opt/homebrew/bin" "/usr/local/bin" "/usr/bin" "/bin" "/usr/sbin" "/sbin"; do
+    [ -n "$part" ] || continue
+    case ":${result}:" in
+      *":${part}:"*) continue ;;
+    esac
+    if [ -z "$result" ]; then
+      result="$part"
+    else
+      result="${result}:${part}"
+    fi
+  done
+  printf '%s' "$result"
+}
+
+append_supervisor_args() {
+  SUP_ARGS=(
+    "$SCRIPT_PATH" _supervise
+    --target "$SSH_HOST"
+    --remote-mode "$REMOTE_MODE"
+    --remote-listen-port "$REMOTE_LISTEN_PORT"
+    --remote-tunnel-port "$REMOTE_TUNNEL_PORT"
+    --local-tunnel-port "$LOCAL_TUNNEL_PORT"
+    --local-admin-port "$LOCAL_ADMIN_PORT"
+    --remote-dir "$REMOTE_DIR"
+  )
+  if [ -n "$REMOTE_PUBLIC_HOST" ]; then
+    SUP_ARGS+=(--public-host "$REMOTE_PUBLIC_HOST")
+  fi
+  if [ -n "$PUBLIC_BASE_URL" ]; then
+    SUP_ARGS+=(--public-base-url "$PUBLIC_BASE_URL")
+  fi
+  if [ -n "$TUNNEL_NAME" ]; then
+    SUP_ARGS+=(--name "$TUNNEL_NAME")
+  fi
+  if [ "$DEV_MODE" = "1" ]; then
+    SUP_ARGS+=(--dev)
+  fi
+  if [ "$RECLAIM_STALE" = "0" ]; then
+    SUP_ARGS+=(--no-reclaim-stale)
+  fi
+}
+
+build_launch_agent_plist() {
+  local path_env
+  path_env="$(build_launch_agent_path_env)"
+  local SUP_ARGS=()
+  append_supervisor_args
+
+  printf '<?xml version="1.0" encoding="UTF-8"?>\n'
+  printf '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+  printf '<plist version="1.0">\n'
+  printf '<dict>\n'
+  printf '  <key>Label</key>\n'
+  printf '  <string>%s</string>\n' "$(xml_escape "$LAUNCH_AGENT_LABEL")"
+  printf '  <key>ProgramArguments</key>\n'
+  printf '  <array>\n'
+  printf '    <string>/bin/bash</string>\n'
+  local arg
+  for arg in "${SUP_ARGS[@]}"; do
+    printf '    <string>%s</string>\n' "$(xml_escape "$arg")"
+  done
+  printf '  </array>\n'
+  printf '  <key>WorkingDirectory</key>\n'
+  printf '  <string>%s</string>\n' "$(xml_escape "$LOCAL_ROOT")"
+  printf '  <key>EnvironmentVariables</key>\n'
+  printf '  <dict>\n'
+  printf '    <key>PATH</key>\n'
+  printf '    <string>%s</string>\n' "$(xml_escape "$path_env")"
+  printf '    <key>HOME</key>\n'
+  printf '    <string>%s</string>\n' "$(xml_escape "$HOME")"
+  printf '    <key>WORKBENCH_LOCAL_STATE_DIR</key>\n'
+  printf '    <string>%s</string>\n' "$(xml_escape "$LOCAL_STATE_DIR")"
+  printf '    <key>WORKBENCH_RECLAIM_STALE</key>\n'
+  printf '    <string>%s</string>\n' "$(xml_escape "$RECLAIM_STALE")"
+  if [ -n "${WORKBENCH_SSH_OPTS:-}" ]; then
+    printf '    <key>WORKBENCH_SSH_OPTS</key>\n'
+    printf '    <string>%s</string>\n' "$(xml_escape "$WORKBENCH_SSH_OPTS")"
+  fi
+  printf '  </dict>\n'
+  printf '  <key>RunAtLoad</key>\n'
+  printf '  <true/>\n'
+  printf '  <key>KeepAlive</key>\n'
+  printf '  <true/>\n'
+  printf '  <key>ThrottleInterval</key>\n'
+  printf '  <integer>5</integer>\n'
+  printf '  <key>StandardOutPath</key>\n'
+  printf '  <string>%s</string>\n' "$(xml_escape "$LOCAL_LOG_FILE")"
+  printf '  <key>StandardErrorPath</key>\n'
+  printf '  <string>%s</string>\n' "$(xml_escape "$LOCAL_LOG_FILE")"
+  printf '</dict>\n'
+  printf '</plist>\n'
+}
+
+flush_ssh_stderr_file() {
+  local err_file="$1"
+  [ -n "$err_file" ] && [ -s "$err_file" ] || return 0
+  local sz
+  sz="$(wc -c < "$err_file" 2>/dev/null | tr -d '[:space:]' || echo 0)"
+  case "$sz" in
+    ''|*[!0-9]*) sz=0 ;;
+  esac
+  if [ "$sz" -le 262144 ]; then
+    cat "$err_file" >&2 || true
+  else
+    head -c 4096 "$err_file" >&2 || true
+    printf '\n[supervisor] ... (truncated %s bytes of ssh stderr) ...\n' "$((sz - 69632))" >&2
+    tail -c 65536 "$err_file" >&2 || true
+  fi
+}
+
 cmd_supervise() {
   require_ssh_host
   mkdir -p "$LOCAL_STATE_DIR"
@@ -635,6 +1190,7 @@ cmd_supervise() {
   local stop_requested="0"
   local ssh_pid=""
   local sleep_pid=""
+  local attempt_err=""
 
   cleanup_supervisor() {
     stop_requested="1"
@@ -644,6 +1200,11 @@ cmd_supervise() {
     if [ -n "$ssh_pid" ] && kill -0 "$ssh_pid" 2>/dev/null; then
       kill -TERM "$ssh_pid" 2>/dev/null || true
       wait "$ssh_pid" 2>/dev/null || true
+    fi
+    if [ -n "$attempt_err" ]; then
+      flush_ssh_stderr_file "$attempt_err"
+      rm -f "$attempt_err" 2>/dev/null || true
+      attempt_err=""
     fi
     rm -f "$LOCAL_SSH_PID_FILE" 2>/dev/null || true
     if [ -f "$LOCAL_PID_FILE" ] && [ "$(tr -d '[:space:]' < "$LOCAL_PID_FILE" 2>/dev/null || true)" = "$$" ]; then
@@ -657,14 +1218,15 @@ cmd_supervise() {
 
   local backoff=2
   local max_backoff=30
+  local last_reclaim_ts=0
   local extra_opts=()
   if [ -n "${WORKBENCH_SSH_OPTS:-}" ]; then
     # shellcheck disable=SC2206
     extra_opts=(${WORKBENCH_SSH_OPTS})
   fi
 
-  printf '[%s] [supervisor] started (pid=%s) %s remote 127.0.0.1:%s -> local 127.0.0.1:%s\n' \
-    "$(date '+%Y-%m-%d %H:%M:%S')" "$$" "$SSH_HOST" "$REMOTE_TUNNEL_PORT" "$LOCAL_TUNNEL_PORT"
+  printf '[%s] [supervisor] started (pid=%s) %s remote 127.0.0.1:%s -> local 127.0.0.1:%s (reclaim_stale=%s)\n' \
+    "$(date '+%Y-%m-%d %H:%M:%S')" "$$" "$SSH_HOST" "$REMOTE_TUNNEL_PORT" "$LOCAL_TUNNEL_PORT" "$RECLAIM_STALE"
 
   while [ "$stop_requested" = "0" ]; do
     local start_ts
@@ -672,6 +1234,7 @@ cmd_supervise() {
     printf '[%s] [supervisor] connecting reverse SSH tunnel -> %s (-R 127.0.0.1:%s:127.0.0.1:%s)\n' \
       "$(date '+%Y-%m-%d %H:%M:%S')" "$SSH_HOST" "$REMOTE_TUNNEL_PORT" "$LOCAL_TUNNEL_PORT"
 
+    attempt_err="$(mktemp "$LOCAL_STATE_DIR/.ssh-err.XXXXXX" 2>/dev/null || mktemp "${TMPDIR:-/tmp}/remote-tunnel-ssh-err.XXXXXX")"
     local rc=0
     if [ "${#extra_opts[@]}" -gt 0 ]; then
       ssh -N -T \
@@ -682,7 +1245,7 @@ cmd_supervise() {
         -o ServerAliveCountMax=3 \
         "${extra_opts[@]}" \
         -R "127.0.0.1:${REMOTE_TUNNEL_PORT}:127.0.0.1:${LOCAL_TUNNEL_PORT}" \
-        "$SSH_HOST" &
+        "$SSH_HOST" 2>"$attempt_err" &
     else
       ssh -N -T \
         -o BatchMode=yes \
@@ -691,7 +1254,7 @@ cmd_supervise() {
         -o ServerAliveInterval=15 \
         -o ServerAliveCountMax=3 \
         -R "127.0.0.1:${REMOTE_TUNNEL_PORT}:127.0.0.1:${LOCAL_TUNNEL_PORT}" \
-        "$SSH_HOST" &
+        "$SSH_HOST" 2>"$attempt_err" &
     fi
     ssh_pid=$!
     printf '%s\n' "$ssh_pid" > "$LOCAL_SSH_PID_FILE"
@@ -699,6 +1262,16 @@ cmd_supervise() {
     wait "$ssh_pid" || rc=$?
     ssh_pid=""
     rm -f "$LOCAL_SSH_PID_FILE" 2>/dev/null || true
+
+    local saw_fwd_failed="0"
+    if [ -s "$attempt_err" ]; then
+      if grep -qi 'remote port forwarding failed' "$attempt_err" 2>/dev/null; then
+        saw_fwd_failed="1"
+      fi
+      flush_ssh_stderr_file "$attempt_err"
+    fi
+    rm -f "$attempt_err" 2>/dev/null || true
+    attempt_err=""
 
     if [ "$stop_requested" = "1" ]; then
       break
@@ -711,10 +1284,39 @@ cmd_supervise() {
       backoff=2
     fi
 
-    printf '[%s] [supervisor] tunnel exited (code=%s, uptime=%ss); reconnecting in %ss...\n' \
-      "$(date '+%Y-%m-%d %H:%M:%S')" "$rc" "$elapsed" "$backoff"
+    local sleep_for="$backoff"
+    local next_backoff=$((backoff * 2))
+    if [ "$next_backoff" -gt "$max_backoff" ]; then
+      next_backoff="$max_backoff"
+    fi
 
-    sleep "$backoff" &
+    if [ "$saw_fwd_failed" = "1" ] && [ "$RECLAIM_STALE" = "1" ]; then
+      local since_reclaim=$((now_ts - last_reclaim_ts))
+      if [ "$last_reclaim_ts" -eq 0 ] || [ "$since_reclaim" -ge 5 ]; then
+        printf '[%s] [supervisor] detected remote port forwarding failed on :%s; running safe stale port reclaim...\n' \
+          "$(date '+%Y-%m-%d %H:%M:%S')" "$REMOTE_TUNNEL_PORT"
+        local reclaim_rc=0
+        reclaim_stale_remote_port || reclaim_rc=$?
+        last_reclaim_ts="$(date +%s)"
+        if [ "$reclaim_rc" -eq 0 ] || [ "$reclaim_rc" -eq 12 ]; then
+          printf '[%s] [supervisor] stale port check resolved (rc=%s); retrying tunnel immediately in 1s...\n' \
+            "$(date '+%Y-%m-%d %H:%M:%S')" "$reclaim_rc"
+          sleep_for=1
+          next_backoff=2
+        else
+          printf '[%s] [supervisor] stale port reclaim skipped/refused (rc=%s); keeping backoff.\n' \
+            "$(date '+%Y-%m-%d %H:%M:%S')" "$reclaim_rc"
+        fi
+      else
+        printf '[%s] [supervisor] remote port forwarding failed again within %ss of last reclaim; backing off %ss.\n' \
+          "$(date '+%Y-%m-%d %H:%M:%S')" "$since_reclaim" "$sleep_for"
+      fi
+    fi
+
+    printf '[%s] [supervisor] tunnel exited (code=%s, uptime=%ss); reconnecting in %ss...\n' \
+      "$(date '+%Y-%m-%d %H:%M:%S')" "$rc" "$elapsed" "$sleep_for"
+
+    sleep "$sleep_for" &
     sleep_pid=$!
     wait "$sleep_pid" 2>/dev/null || true
     sleep_pid=""
@@ -723,32 +1325,13 @@ cmd_supervise() {
       break
     fi
 
-    backoff=$((backoff * 2))
-    if [ "$backoff" -gt "$max_backoff" ]; then
-      backoff="$max_backoff"
-    fi
+    backoff="$next_backoff"
   done
 
   cleanup_supervisor
 }
 
-cmd_start() {
-  require_ssh_host
-  require_local_cmd ssh
-  require_local_cmd node
-  mkdir -p "$LOCAL_STATE_DIR"
-
-  if [ -f "$LOCAL_PID_FILE" ]; then
-    local existing_pid
-    existing_pid="$(tr -d '[:space:]' < "$LOCAL_PID_FILE" 2>/dev/null || true)"
-    if local_pid_matches "$existing_pid" "_supervise"; then
-      log "Local tunnel supervisor is already running (pid=$existing_pid). Use 'restart' or 'status'."
-      return 0
-    fi
-    rm -f "$LOCAL_PID_FILE" "$LOCAL_SSH_PID_FILE" 2>/dev/null || true
-  fi
-
-  # Ensure remote stateless forwarder is running
+check_remote_forwarder_before_start() {
   if [ "$REMOTE_MODE" = "nginx" ]; then
     local nginx_health
     nginx_health="$(run_ssh "curl -sf --noproxy '*' --max-time 3 'http://127.0.0.1:${REMOTE_LISTEN_PORT}/__forwarder_health' 2>/dev/null || true" </dev/null)"
@@ -763,108 +1346,19 @@ cmd_start() {
     log "Remote forwarder not running on $SSH_HOST:${REMOTE_LISTEN_PORT}; running setup-remote..."
     cmd_setup_remote
   fi
+}
 
-  # Non-fatal advisory if Mac force-auth tunnel port isn't open yet
+warn_if_local_tunnel_port_closed() {
   if command -v lsof >/dev/null 2>&1; then
     if ! lsof -nP -iTCP:"$LOCAL_TUNNEL_PORT" -sTCP:LISTEN >/dev/null 2>&1; then
       warn "Local Mac tunnel port 127.0.0.1:${LOCAL_TUNNEL_PORT} is not listening yet."
       warn "Enable remoteAccess.enabled=true & tunnelPort=${LOCAL_TUNNEL_PORT} in agent-workbench so incoming requests succeed."
     fi
   fi
-
-  log "Starting detached reverse SSH tunnel supervisor (remote 127.0.0.1:${REMOTE_TUNNEL_PORT} -> Mac 127.0.0.1:${LOCAL_TUNNEL_PORT})..."
-
-  # Spawn supervisor in its own session (setsid via Node detached:true) so closing parent terminal never kills it.
-  local sup_args=(
-    "$SCRIPT_PATH" _supervise
-    --target "$SSH_HOST"
-    --remote-mode "$REMOTE_MODE"
-    --remote-listen-port "$REMOTE_LISTEN_PORT"
-    --remote-tunnel-port "$REMOTE_TUNNEL_PORT"
-    --local-tunnel-port "$LOCAL_TUNNEL_PORT"
-    --local-admin-port "$LOCAL_ADMIN_PORT"
-    --remote-dir "$REMOTE_DIR"
-  )
-  if [ -n "$REMOTE_PUBLIC_HOST" ]; then
-    sup_args+=(--public-host "$REMOTE_PUBLIC_HOST")
-  fi
-  if [ -n "$PUBLIC_BASE_URL" ]; then
-    sup_args+=(--public-base-url "$PUBLIC_BASE_URL")
-  fi
-  if [ -n "$TUNNEL_NAME" ]; then
-    sup_args+=(--name "$TUNNEL_NAME")
-  fi
-  if [ "$DEV_MODE" = "1" ]; then
-    sup_args+=(--dev)
-  fi
-
-  WORKBENCH_LOCAL_STATE_DIR="$LOCAL_STATE_DIR" \
-  WORKBENCH_TUNNEL_LOG="$LOCAL_LOG_FILE" \
-    node --input-type=module -e '
-import fs from "node:fs";
-import { spawn } from "node:child_process";
-const logPath = process.env.WORKBENCH_TUNNEL_LOG;
-const args = process.argv.slice(1);
-const fd = fs.openSync(logPath, "a");
-const child = spawn("/bin/bash", args, {
-  detached: true,
-  stdio: ["ignore", fd, fd],
-  env: process.env,
-});
-child.unref();
-fs.closeSync(fd);
-console.log(child.pid);
-' "${sup_args[@]}" >/dev/null
-
-  # Wait up to 8s for supervisor + reverse tunnel health
-  local i=0
-  local connected="0"
-  local health_json=""
-  while [ "$i" -lt 20 ]; do
-    sleep 0.4
-    if [ -f "$LOCAL_PID_FILE" ]; then
-      local spid
-      spid="$(tr -d '[:space:]' < "$LOCAL_PID_FILE" 2>/dev/null || true)"
-      if ! local_pid_matches "$spid" "_supervise"; then
-        die "Tunnel supervisor exited unexpectedly. Check log: $LOCAL_LOG_FILE"
-      fi
-    fi
-    if [ "$REMOTE_MODE" = "nginx" ]; then
-      health_json="$(run_ssh "curl -sf --noproxy '*' --max-time 2 'http://127.0.0.1:${REMOTE_LISTEN_PORT}/auth/status' 2>/dev/null || true" </dev/null)"
-      if printf '%s' "$health_json" | grep -q '"authRequired":true'; then
-        connected="1"
-        break
-      fi
-    else
-      health_json="$(run_ssh "curl -sf --noproxy '*' --max-time 2 'http://127.0.0.1:${REMOTE_LISTEN_PORT}/__forwarder_health' 2>/dev/null || true" </dev/null)"
-      if printf '%s' "$health_json" | grep -q '"tunnelConnected":true'; then
-        connected="1"
-        break
-      fi
-    fi
-    i=$((i + 1))
-  done
-
-  local sup_pid ssh_pid
-  sup_pid="$(tr -d '[:space:]' < "$LOCAL_PID_FILE" 2>/dev/null || echo unknown)"
-  ssh_pid="$(tr -d '[:space:]' < "$LOCAL_SSH_PID_FILE" 2>/dev/null || echo pending)"
-
-  log "Tunnel supervisor started (supervisor pid=$sup_pid, ssh pid=$ssh_pid)"
-  log "  Mode        : $([ "$DEV_MODE" = "1" ] && echo DEV || echo RELEASE)"
-  log "  Entry URL   : $PUBLIC_BASE_URL"
-  log "  Tunnel Path : ${SSH_HOST}:127.0.0.1:${REMOTE_TUNNEL_PORT} -> Mac 127.0.0.1:${LOCAL_TUNNEL_PORT}"
-  log "  Log File    : $LOCAL_LOG_FILE"
-  if [ "$connected" = "1" ]; then
-    log "  Health      : $health_json"
-  else
-    warn "Tunnel supervisor is running, but /__forwarder_health has not reported tunnelConnected=true yet: ${health_json:-none}"
-    warn "Inspect logs with: ./scripts/remote-tunnel.sh$([ "$DEV_MODE" = "1" ] && echo " --dev") logs"
-  fi
 }
 
-cmd_stop() {
+stop_local_supervisor_processes() {
   local stopped_any="0"
-
   if [ -f "$LOCAL_PID_FILE" ]; then
     local spid
     spid="$(tr -d '[:space:]' < "$LOCAL_PID_FILE" 2>/dev/null || true)"
@@ -896,6 +1390,254 @@ cmd_stop() {
     rm -f "$LOCAL_SSH_PID_FILE" 2>/dev/null || true
   fi
 
+  [ "$stopped_any" = "1" ]
+}
+
+wait_for_tunnel_health() {
+  local max_checks="${1:-35}"
+  local check_pid="${2:-1}"
+  local i=0
+  local connected="0"
+  local health_json=""
+  while [ "$i" -lt "$max_checks" ]; do
+    sleep 0.4
+    if [ "$check_pid" = "1" ] && [ -f "$LOCAL_PID_FILE" ]; then
+      local spid
+      spid="$(tr -d '[:space:]' < "$LOCAL_PID_FILE" 2>/dev/null || true)"
+      if [ -n "$spid" ] && ! local_pid_matches "$spid" "_supervise"; then
+        die "Tunnel supervisor exited unexpectedly. Check log: $LOCAL_LOG_FILE"
+      fi
+    fi
+    if [ "$REMOTE_MODE" = "nginx" ]; then
+      health_json="$(run_ssh "curl -sf --noproxy '*' --max-time 2 'http://127.0.0.1:${REMOTE_LISTEN_PORT}/auth/status' 2>/dev/null || true" </dev/null)"
+      if printf '%s' "$health_json" | grep -q '"authRequired":true'; then
+        connected="1"
+        break
+      fi
+    else
+      health_json="$(run_ssh "curl -sf --noproxy '*' --max-time 2 'http://127.0.0.1:${REMOTE_LISTEN_PORT}/__forwarder_health' 2>/dev/null || true" </dev/null)"
+      if printf '%s' "$health_json" | grep -q '"tunnelConnected":true'; then
+        connected="1"
+        break
+      fi
+    fi
+    i=$((i + 1))
+  done
+
+  local sup_pid ssh_pid
+  sup_pid="$(tr -d '[:space:]' < "$LOCAL_PID_FILE" 2>/dev/null || echo unknown)"
+  ssh_pid="$(tr -d '[:space:]' < "$LOCAL_SSH_PID_FILE" 2>/dev/null || echo pending)"
+
+  log "Tunnel supervisor started (supervisor pid=$sup_pid, ssh pid=$ssh_pid)"
+  log "  Mode        : $([ "$DEV_MODE" = "1" ] && echo DEV || echo RELEASE)"
+  log "  Entry URL   : $PUBLIC_BASE_URL"
+  log "  Tunnel Path : ${SSH_HOST}:127.0.0.1:${REMOTE_TUNNEL_PORT} -> Mac 127.0.0.1:${LOCAL_TUNNEL_PORT}"
+  log "  Log File    : $LOCAL_LOG_FILE"
+  if [ "$connected" = "1" ]; then
+    log "  Health      : $health_json"
+  else
+    warn "Tunnel supervisor is running, but health check has not reported ready yet: ${health_json:-none}"
+    warn "Inspect logs with: ./scripts/remote-tunnel.sh$([ "$DEV_MODE" = "1" ] && echo " --dev")$([ -n "$TUNNEL_NAME" ] && printf ' --name %s' "$TUNNEL_NAME") logs"
+  fi
+}
+
+cmd_start() {
+  require_ssh_host
+  require_local_cmd ssh
+  require_local_cmd node
+  mkdir -p "$LOCAL_STATE_DIR"
+
+  if is_launch_agent_loaded; then
+    local la_pid
+    la_pid="$(launch_agent_pid_from_print || true)"
+    if [ -n "$la_pid" ]; then
+      log "LaunchAgent $LAUNCH_AGENT_LABEL is already running (pid=$la_pid). Use 'restart' or 'status'."
+      return 0
+    fi
+    check_remote_forwarder_before_start
+    warn_if_local_tunnel_port_closed
+    log "Kickstarting loaded LaunchAgent $LAUNCH_AGENT_LABEL ..."
+    launchctl kickstart "$(launchd_target)"
+    wait_for_tunnel_health 35 0
+    return 0
+  fi
+
+  if [ -f "$LOCAL_PID_FILE" ]; then
+    local existing_pid
+    existing_pid="$(tr -d '[:space:]' < "$LOCAL_PID_FILE" 2>/dev/null || true)"
+    if local_pid_matches "$existing_pid" "_supervise"; then
+      log "Local tunnel supervisor is already running (pid=$existing_pid). Use 'restart' or 'status'."
+      return 0
+    fi
+    rm -f "$LOCAL_PID_FILE" "$LOCAL_SSH_PID_FILE" 2>/dev/null || true
+  fi
+
+  if [ -f "$LAUNCH_AGENT_PLIST" ]; then
+    warn "LaunchAgent plist exists ($LAUNCH_AGENT_PLIST) but is not loaded; starting detached supervisor. Run 'install-autostart' to manage via launchd."
+  fi
+
+  check_remote_forwarder_before_start
+  warn_if_local_tunnel_port_closed
+
+  log "Starting detached reverse SSH tunnel supervisor (remote 127.0.0.1:${REMOTE_TUNNEL_PORT} -> Mac 127.0.0.1:${LOCAL_TUNNEL_PORT})..."
+
+  local SUP_ARGS=()
+  append_supervisor_args
+
+  WORKBENCH_LOCAL_STATE_DIR="$LOCAL_STATE_DIR" \
+  WORKBENCH_RECLAIM_STALE="$RECLAIM_STALE" \
+  WORKBENCH_TUNNEL_LOG="$LOCAL_LOG_FILE" \
+    node --input-type=module -e '
+import fs from "node:fs";
+import { spawn } from "node:child_process";
+const logPath = process.env.WORKBENCH_TUNNEL_LOG;
+const args = process.argv.slice(1);
+const fd = fs.openSync(logPath, "a");
+const child = spawn("/bin/bash", args, {
+  detached: true,
+  stdio: ["ignore", fd, fd],
+  env: process.env,
+});
+child.unref();
+fs.closeSync(fd);
+console.log(child.pid);
+' "${SUP_ARGS[@]}" >/dev/null
+
+  wait_for_tunnel_health 35 1
+}
+
+cmd_install_autostart() {
+  require_ssh_host
+  require_local_cmd ssh
+  require_local_cmd node
+  require_local_cmd launchctl
+  mkdir -p "$LOCAL_STATE_DIR" "$LAUNCH_AGENTS_DIR"
+
+  check_remote_forwarder_before_start
+  warn_if_local_tunnel_port_closed
+
+  if is_launch_agent_loaded; then
+    log "Unloading existing LaunchAgent $LAUNCH_AGENT_LABEL ..."
+    launchctl bootout "$(launchd_target)" >/dev/null 2>&1 || true
+    local j=0
+    while [ "$j" -lt 25 ]; do
+      is_launch_agent_loaded || break
+      sleep 0.2
+      j=$((j + 1))
+    done
+  fi
+
+  if stop_local_supervisor_processes; then
+    log "Replaced existing ad-hoc local tunnel supervisor."
+    sleep 0.3
+  fi
+
+  local tmp_plist="${LAUNCH_AGENT_PLIST}.tmp.$$"
+  build_launch_agent_plist > "$tmp_plist"
+  chmod 644 "$tmp_plist"
+  if command -v plutil >/dev/null 2>&1; then
+    if ! plutil -lint "$tmp_plist" >/dev/null 2>&1; then
+      plutil -lint "$tmp_plist" >&2 || true
+      rm -f "$tmp_plist" 2>/dev/null || true
+      die "Generated LaunchAgent plist failed plutil -lint validation."
+    fi
+  fi
+  mv -f "$tmp_plist" "$LAUNCH_AGENT_PLIST"
+
+  launchctl enable "$(launchd_target)" >/dev/null 2>&1 || true
+  launchctl bootstrap "$(launchd_domain)" "$LAUNCH_AGENT_PLIST"
+
+  log "Installed and activated LaunchAgent:"
+  log "  Label : $LAUNCH_AGENT_LABEL"
+  log "  Plist : $LAUNCH_AGENT_PLIST"
+  log "  Log   : $LOCAL_LOG_FILE"
+
+  wait_for_tunnel_health 35 0
+}
+
+cmd_uninstall_autostart() {
+  require_local_cmd launchctl
+  local removed="0"
+
+  if is_launch_agent_loaded; then
+    log "Unloading LaunchAgent $LAUNCH_AGENT_LABEL ..."
+    launchctl bootout "$(launchd_target)" >/dev/null 2>&1 || true
+    local j=0
+    while [ "$j" -lt 25 ]; do
+      is_launch_agent_loaded || break
+      sleep 0.2
+      j=$((j + 1))
+    done
+    removed="1"
+  fi
+
+  if [ -f "$LAUNCH_AGENT_PLIST" ]; then
+    rm -f "$LAUNCH_AGENT_PLIST"
+    log "Removed plist: $LAUNCH_AGENT_PLIST"
+    removed="1"
+  fi
+
+  stop_local_supervisor_processes >/dev/null 2>&1 || true
+
+  if [ "$removed" = "0" ]; then
+    log "LaunchAgent $LAUNCH_AGENT_LABEL was not installed."
+  else
+    log "LaunchAgent $LAUNCH_AGENT_LABEL uninstalled."
+  fi
+}
+
+cmd_autostart_status() {
+  local mode_label="RELEASE"
+  [ "$DEV_MODE" = "1" ] && mode_label="DEV"
+
+  local installed="no"
+  [ -f "$LAUNCH_AGENT_PLIST" ] && installed="yes"
+
+  local loaded="no"
+  local state="unloaded"
+  local pid=""
+  if command -v launchctl >/dev/null 2>&1; then
+    if is_launch_agent_loaded; then
+      loaded="yes"
+      state="$(launch_agent_state_from_print || true)"
+      pid="$(launch_agent_pid_from_print || true)"
+      [ -n "$state" ] || state="loaded"
+    fi
+  else
+    state="launchctl unavailable"
+  fi
+
+  printf '=== Remote Tunnel LaunchAgent Status (%s) ===\n' "$mode_label"
+  printf 'Profile    : %s\n' "${TUNNEL_NAME:-default}"
+  printf 'Label      : %s\n' "$LAUNCH_AGENT_LABEL"
+  printf 'Plist      : %s (%s)\n' "$LAUNCH_AGENT_PLIST" "$([ "$installed" = "yes" ] && echo present || echo missing)"
+  printf 'Loaded     : %s\n' "$loaded"
+  printf 'State      : %s\n' "$state"
+  printf 'PID        : %s\n' "${pid:-none}"
+  printf 'Log File   : %s\n' "$LOCAL_LOG_FILE"
+
+  [ "$installed" = "yes" ] && [ "$loaded" = "yes" ] && [ -n "$pid" ]
+}
+
+cmd_stop() {
+  local stopped_any="0"
+
+  if is_launch_agent_loaded; then
+    log "Unloading LaunchAgent $LAUNCH_AGENT_LABEL (plist preserved for next login; run 'uninstall-autostart' to remove)..."
+    launchctl bootout "$(launchd_target)" >/dev/null 2>&1 || true
+    local j=0
+    while [ "$j" -lt 25 ]; do
+      is_launch_agent_loaded || break
+      sleep 0.2
+      j=$((j + 1))
+    done
+    stopped_any="1"
+  fi
+
+  if stop_local_supervisor_processes; then
+    stopped_any="1"
+  fi
+
   if [ "$stopped_any" = "0" ]; then
     log "Local tunnel supervisor was not running."
   else
@@ -923,9 +1665,18 @@ REMOTE_STOP
 cmd_restart() {
   require_ssh_host
   local want_all="$STOP_ALL"
+  if is_launch_agent_loaded; then
+    if [ "$want_all" = "1" ] && [ "$REMOTE_MODE" != "nginx" ]; then
+      cmd_setup_remote
+    fi
+    log "Restarting LaunchAgent $LAUNCH_AGENT_LABEL via launchctl kickstart -k ..."
+    launchctl kickstart -k "$(launchd_target)"
+    wait_for_tunnel_health 35 0
+    return 0
+  fi
   STOP_ALL="$want_all"
   cmd_stop
-  if [ "$want_all" = "1" ]; then
+  if [ "$want_all" = "1" ] && [ "$REMOTE_MODE" != "nginx" ]; then
     cmd_setup_remote
   fi
   cmd_start
@@ -986,14 +1737,43 @@ cmd_status() {
     fi
   fi
 
+  if command -v launchctl >/dev/null 2>&1; then
+    if is_launch_agent_loaded; then
+      local la_state la_pid
+      la_state="$(launch_agent_state_from_print || true)"
+      la_pid="$(launch_agent_pid_from_print || true)"
+      printf 'LaunchAgent      : LOADED (label=%s, state=%s, pid=%s)\n' \
+        "$LAUNCH_AGENT_LABEL" "${la_state:-loaded}" "${la_pid:-none}"
+    elif [ -f "$LAUNCH_AGENT_PLIST" ]; then
+      printf 'LaunchAgent      : NOT LOADED (label=%s, plist=%s)\n' "$LAUNCH_AGENT_LABEL" "$LAUNCH_AGENT_PLIST"
+    else
+      printf 'LaunchAgent      : NOT INSTALLED (label=%s)\n' "$LAUNCH_AGENT_LABEL"
+    fi
+  else
+    printf 'LaunchAgent      : UNAVAILABLE (no launchctl)\n'
+  fi
+
   local remote_status_ok="1"
   {
     printf 'set -euo pipefail\n'
     emit_remote_helpers
     printf 'REMOTE_DIR_RAW=%q\n' "$REMOTE_DIR"
     printf 'LISTEN_PORT=%q\n' "$REMOTE_LISTEN_PORT"
+    printf 'REMOTE_MODE=%q\n' "$REMOTE_MODE"
     cat <<'REMOTE_STAT'
 REMOTE_DIR="$(expand_remote_dir "$REMOTE_DIR_RAW")"
+HEALTH="$(curl -sS --noproxy '*' --max-time 3 "http://127.0.0.1:${LISTEN_PORT}/__forwarder_health" 2>/dev/null || true)"
+if [ "$REMOTE_MODE" = "nginx" ]; then
+  if printf '%s' "$HEALTH" | grep -q '"ok":true'; then
+    printf 'Remote Forwarder : RUNNING (mode=nginx, port=%s)\n' "$LISTEN_PORT"
+    printf 'Remote Health    : %s\n' "$HEALTH"
+    exit 0
+  else
+    printf 'Remote Forwarder : STOPPED (mode=nginx, port=%s)\n' "$LISTEN_PORT"
+    printf 'Remote Health    : %s\n' "${HEALTH:-UNREACHABLE}"
+    exit 1
+  fi
+fi
 PID_FILE="$REMOTE_DIR/state/forwarder-${LISTEN_PORT}.pid"
 PID=""
 ALIVE="no"
@@ -1010,7 +1790,6 @@ else
 fi
 PROXY_URL="$(detect_reverse_proxy_url "$LISTEN_PORT" || true)"
 [ -n "$PROXY_URL" ] && printf 'Proxy HTTPS      : %s\n' "$PROXY_URL"
-HEALTH="$(curl -sS --noproxy '*' --max-time 3 "http://127.0.0.1:${LISTEN_PORT}/__forwarder_health" 2>/dev/null || true)"
 printf 'Remote Health    : %s\n' "${HEALTH:-UNREACHABLE}"
 [ "$ALIVE" = "yes" ] && [ -n "$HEALTH" ]
 REMOTE_STAT
@@ -1024,7 +1803,7 @@ REMOTE_STAT
     entry_probe_url="http://${REMOTE_PUBLIC_HOST}:${REMOTE_LISTEN_PORT}/auth/status"
   fi
   if [ -n "$entry_probe_url" ]; then
-    public_auth="$(curl -sS --noproxy '*' --max-time 4 "$entry_probe_url" 2>/dev/null || true)"
+    public_auth="$(curl -skS --noproxy '*' --max-time 4 "$entry_probe_url" 2>/dev/null || true)"
   fi
   printf 'Entry /auth/status: %s\n' "${public_auth:-UNREACHABLE}"
 
@@ -1175,11 +1954,14 @@ main() {
   parse_args "$@"
   case "$COMMAND" in
     setup-remote) cmd_setup_remote ;;
-    start)        cmd_start ;;
-    stop)         cmd_stop ;;
-    restart)      cmd_restart ;;
-    status)       cmd_status ;;
-    logs)         cmd_logs ;;
+    start)               cmd_start ;;
+    stop)                cmd_stop ;;
+    restart)             cmd_restart ;;
+    status)              cmd_status ;;
+    install-autostart)   cmd_install_autostart ;;
+    uninstall-autostart) cmd_uninstall_autostart ;;
+    autostart-status)    cmd_autostart_status ;;
+    logs)                cmd_logs ;;
     set-password) cmd_set_password ;;
     pair)         cmd_pair ;;
     _supervise)   cmd_supervise ;;
