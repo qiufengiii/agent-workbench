@@ -526,3 +526,112 @@ test("Wave 4 P0-1/P1-3/P1-6 regressions: flat chat_meta_delta, member_progress l
 
   bus.dispose();
 });
+
+test("turn_stream firstSeq tracking, flushTurnStream(chatId), isClientInterestedInChat, and sendToClient", () => {
+  const focusedA = createMockSseResponse();
+  const focusedB = createMockSseResponse();
+  const slowA = createMockSseResponse({ writableLength: 700 }); // between soft(500) and hard(2000)
+  const wildcard = createMockSseResponse();
+  const legacy = createMockSseResponse();
+
+  const bpBus = new SseDeltaBus({
+    coalesceWindowMs: 60,
+    softBackpressureBytes: 500,
+    maxBackpressureBytes: 2000,
+  });
+  bpBus.registerClient("a", focusedA, { activeChatIds: ["chat_a"], supportsDelta: true });
+  bpBus.registerClient("b", focusedB, { activeChatIds: ["chat_b"], supportsDelta: true });
+  bpBus.registerClient("slow_a", slowA, { activeChatIds: ["chat_a"], supportsDelta: true });
+  bpBus.registerClient("wild", wildcard, { supportsDelta: true });
+  bpBus.registerClient("legacy", legacy, { supportsDelta: false });
+
+  assert.equal(bpBus.isClientInterestedInChat("a", "chat_a"), true);
+  assert.equal(bpBus.isClientInterestedInChat("a", "chat_b"), false);
+  assert.equal(bpBus.isClientInterestedInChat("wild", "chat_b"), true);
+  assert.equal(bpBus.isClientInterestedInChat("legacy", "chat_a"), false);
+  assert.equal(bpBus.isClientInterestedInChat("missing", "chat_a"), false);
+
+  // Single non-coalesced chunk -> firstSeq === seq
+  bpBus.emitTurnStream({ chatId: "chat_a", memberId: "mod", seq: 1, textDelta: "```group-actions\n", reset: true });
+  bpBus.flushTurnStream("chat_a", "mod");
+  const singleEv = focusedA.getEvents()[0];
+  assert.equal(singleEv.event, "turn_stream");
+  assert.equal(singleEv.data.firstSeq, 1);
+  assert.equal(singleEv.data.seq, 1);
+  assert.equal(singleEv.data.reset, true);
+
+  // Coalesced chunks across two members in chat_a + one member in chat_b
+  bpBus.emitTurnStream({ chatId: "chat_a", memberId: "mod", seq: 2, textDelta: "[{" });
+  bpBus.emitTurnStream({ chatId: "chat_a", memberId: "mod", seq: 3, textDelta: "\"type\":" });
+  bpBus.emitTurnStream({ chatId: "chat_a", memberId: "mod", seq: 4, textDelta: "\"handoff\"}]" });
+  bpBus.emitTurnStream({ chatId: "chat_a", memberId: "dev", seq: 10, textDelta: "dev-chunk" });
+  bpBus.emitTurnStream({ chatId: "chat_b", memberId: "mod_b", seq: 1, textDelta: "stay-buffered" });
+
+  // flushTurnStream(chatId) without memberId flushes ALL members in chat_a, leaves chat_b buffered
+  const flushRes = bpBus.flushTurnStream("chat_a");
+  assert.equal(flushRes.flushedFrames, 2);
+  assert.equal(bpBus.getStats().pendingStreamBuffers, 1);
+
+  const aEvents = focusedA.getEvents();
+  const coalescedMod = aEvents.find((e) => e.data.memberId === "mod" && e.data.seq === 4);
+  assert.ok(coalescedMod);
+  assert.equal(coalescedMod.data.firstSeq, 2);
+  assert.equal(coalescedMod.data.seq, 4);
+  assert.equal(coalescedMod.data.coalesced, 3);
+  assert.equal(coalescedMod.data.textDelta, "[{\"type\":\"handoff\"}]");
+
+  const singleDev = aEvents.find((e) => e.data.memberId === "dev");
+  assert.ok(singleDev);
+  assert.equal(singleDev.data.firstSeq, 10);
+  assert.equal(singleDev.data.seq, 10);
+  assert.equal(focusedB.getEvents().length, 0);
+
+  // sendToClient targets only the named client and respects droppable backpressure
+  const sentSnapshot = bpBus.sendToClient(
+    "slow_a",
+    "turn_stream",
+    { chatId: "chat_a", memberId: "mod", firstSeq: 1, seq: 4, snapshot: true, reset: true },
+    { droppable: false },
+  );
+  assert.equal(sentSnapshot.recipients, 1);
+  assert.equal(slowA.getEvents().length, 1);
+  assert.equal(slowA.getEvents()[0].data.snapshot, true);
+  assert.equal(focusedB.getEvents().length, 0);
+
+  const droppedRes = bpBus.sendToClient(
+    "slow_a",
+    "turn_stream",
+    { chatId: "chat_a", memberId: "mod", firstSeq: 5, seq: 5, textDelta: "drop-me" },
+    { droppable: true },
+  );
+  assert.equal(droppedRes.recipients, 0);
+  assert.equal(droppedRes.dropped, 1);
+  assert.equal(slowA.getEvents().length, 1);
+
+  const missingRes = bpBus.sendToClient("missing", "turn_stream", { chatId: "chat_a" });
+  assert.equal(missingRes.recipients, 0);
+
+  // startedAt propagation on single, coalesced, and reset frames (omitted when 0/unset)
+  const ts1 = 1797930001000;
+  const ts2 = 1797930009000;
+  const beforeNoTs = focusedB.getEvents().length;
+  bpBus.emitTurnStream({ chatId: "chat_b", memberId: "m_ts", seq: 1, textDelta: "no-ts" });
+  bpBus.flushTurnStream("chat_b");
+  const noTsEv = focusedB.getEvents()[beforeNoTs];
+  assert.equal("startedAt" in noTsEv.data, false);
+
+  bpBus.emitTurnStream({ chatId: "chat_b", memberId: "m_ts", seq: 2, textDelta: "a-", startedAt: ts1 });
+  bpBus.emitTurnStream({ chatId: "chat_b", memberId: "m_ts", seq: 3, textDelta: "b", startedAt: ts1 });
+  bpBus.emitTurnStream({ chatId: "chat_b", memberId: "m_ts", seq: 1, textDelta: "fresh", reset: true, startedAt: ts2 });
+  bpBus.flushTurnStream("chat_b");
+  const bEvents = focusedB.getEvents();
+  const coalTsEv = bEvents.find((e) => e.data.seq === 3 && e.data.textDelta === "a-b");
+  const resetTsEv = bEvents.find((e) => e.data.reset === true && e.data.textDelta === "fresh");
+  assert.ok(coalTsEv && resetTsEv);
+  assert.equal(coalTsEv.data.firstSeq, 2);
+  assert.equal(coalTsEv.data.startedAt, ts1);
+  assert.equal(resetTsEv.data.firstSeq, 1);
+  assert.equal(resetTsEv.data.startedAt, ts2);
+
+  bpBus.dispose();
+});

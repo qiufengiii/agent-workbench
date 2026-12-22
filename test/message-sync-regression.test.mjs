@@ -803,3 +803,386 @@ test("Scenario 6 & 7 & 8: skeleton guard, in-flight dirtyRev follow-up hydrate, 
   assert.ok(listenerSection.includes('console.warn("[sse] message_appended handler error:"'));
   assert.ok(listenerSection.includes('console.warn("[sse] chat_meta_delta handler error:"'));
 });
+
+test("Scenario 9: mergeMemberStreamingRuntime & preserveChatStreamingState fallback recover from _streamGapped, prefix completion, and fuller liveWorkLog", () => {
+  const shortLocalWl = [{ id: "wl_1", verb: "Read", state: "done" }];
+  const fullerServerWl = [
+    { id: "wl_1", verb: "Read", state: "done" },
+    { id: "wl_2", verb: "Edit", state: "done" },
+    { id: "wl_3", verb: "Test", state: "running" },
+  ];
+
+  // 9a) _streamGapped=true must drop ALL gapped local buffers and adopt nextRt unconditionally (clearing _streamGapped=false)
+  const gappedPrev = {
+    id: "mod_1",
+    runtime: {
+      busy: true,
+      inTurn: true,
+      _streamGapped: true,
+      liveStreamSeq: 15,
+      liveStreamingText: '/src/models/index.js"}]}\n```',
+      liveThinkingText: "残缺思考",
+      liveWorkLog: fullerServerWl,
+    },
+  };
+  const completeNext = {
+    id: "mod_1",
+    runtime: {
+      busy: true,
+      inTurn: true,
+      liveStreamSeq: 10,
+      liveStreamingText: '完整前缀\n```group-actions\n{"path":"/src/models/index.js"}]}\n```',
+      liveThinkingText: "完整思考",
+      liveWorkLog: shortLocalWl,
+    },
+  };
+  const mergedGapped = mergeMemberStreamingRuntime(gappedPrev, completeNext);
+  assert.equal(mergedGapped.runtime._streamGapped, false);
+  assert.equal(mergedGapped.runtime.liveStreamSeq, 10);
+  assert.equal(mergedGapped.runtime.liveStreamingText, completeNext.runtime.liveStreamingText);
+  assert.equal(mergedGapped.runtime.liveThinkingText, "完整思考");
+  assert.deepEqual(mergedGapped.runtime.liveWorkLog, shortLocalWl);
+
+  // Sparse runtime (no liveStreamingText / liveStreamSeq) drops gapped buffers but MUST keep _streamGapped: true until authoritative snapshot arrives
+  const sparseNext = { id: "mod_1", runtime: { busy: true, inTurn: true } };
+  const mergedSparse = mergeMemberStreamingRuntime(gappedPrev, sparseNext);
+  assert.equal(mergedSparse.runtime._streamGapped, true);
+  assert.equal(mergedSparse.runtime.liveStreamingText, undefined);
+  assert.equal(mergedSparse.runtime.liveThinkingText, undefined);
+  assert.equal(mergedSparse.runtime.liveStreamSeq, undefined);
+  assert.equal(mergedSparse.runtime.liveWorkLog, undefined);
+
+  // Authoritative snapshot arriving after sparse runtime clears _streamGapped: false and restores complete text
+  const recoveredFromSparse = mergeMemberStreamingRuntime(mergedSparse, completeNext);
+  assert.equal(recoveredFromSparse.runtime._streamGapped, false);
+  assert.equal(recoveredFromSparse.runtime.liveStreamSeq, 10);
+  assert.equal(recoveredFromSparse.runtime.liveStreamingText, completeNext.runtime.liveStreamingText);
+  assert.equal(recoveredFromSparse.runtime.liveThinkingText, "完整思考");
+
+  // Missing runtime (nextRt === null) while gapped also drops gapped buffers and keeps _streamGapped: true + busy/inTurn
+  const mergedNoRt = mergeMemberStreamingRuntime(gappedPrev, { id: "mod_1" });
+  assert.equal(mergedNoRt.runtime._streamGapped, true);
+  assert.equal(mergedNoRt.runtime.busy, true);
+  assert.equal(mergedNoRt.runtime.inTurn, true);
+  assert.equal(mergedNoRt.runtime.liveStreamingText, undefined);
+  assert.equal(mergedNoRt.runtime.liveThinkingText, undefined);
+  assert.equal(mergedNoRt.runtime.liveStreamSeq, undefined);
+  assert.equal(mergedNoRt.runtime.liveWorkLog, undefined);
+
+  // 9b) Without _streamGapped: prefix completion (nextText.endsWith(prevText)) must win even when incomingSeqOlder
+  const truncatedPrev = {
+    id: "mod_1",
+    runtime: {
+      busy: true,
+      inTurn: true,
+      liveStreamSeq: 15,
+      liveStreamingText: "后半段尾串",
+      liveThinkingText: "后半段思考",
+      liveWorkLog: shortLocalWl,
+    },
+  };
+  const prefixCompletedNext = {
+    id: "mod_1",
+    runtime: {
+      busy: true,
+      inTurn: true,
+      liveStreamSeq: 0,
+      liveStreamingText: "完整前缀 + 后半段尾串",
+      liveThinkingText: "完整思考前缀 + 后半段思考",
+      liveWorkLog: fullerServerWl,
+    },
+  };
+  const mergedCompleted = mergeMemberStreamingRuntime(truncatedPrev, prefixCompletedNext);
+  assert.equal(mergedCompleted.runtime.liveStreamingText, "完整前缀 + 后半段尾串");
+  assert.equal(mergedCompleted.runtime.liveThinkingText, "完整思考前缀 + 后半段思考");
+  // 9c) Fuller liveWorkLog wins even when incomingSeqOlder
+  assert.deepEqual(mergedCompleted.runtime.liveWorkLog, fullerServerWl);
+
+  // 9d) Verify preserveChatStreamingState fallback in app.js matches mergeMemberStreamingRuntime when WorkbenchModules is absent
+  const preserveChunk = sliceBetween(
+    APP_SRC,
+    "function preserveChatStreamingState(prevChat, nextChat) {",
+    "function carryForwardChatSyncState(",
+  );
+  const fbSandbox = { getWorkbenchModules: () => null, Map, Array, Number, Boolean, String };
+  vm.createContext(fbSandbox);
+  vm.runInContext(preserveChunk, fbSandbox);
+
+  const nextChatGappedSparse = { members: [structuredClone(sparseNext)] };
+  fbSandbox.preserveChatStreamingState({ members: [structuredClone(gappedPrev)] }, nextChatGappedSparse);
+  assert.equal(nextChatGappedSparse.members[0].runtime._streamGapped, true);
+  assert.equal(nextChatGappedSparse.members[0].runtime.liveStreamingText, undefined);
+  assert.equal(nextChatGappedSparse.members[0].runtime.liveStreamSeq, undefined);
+
+  const nextChatRecovered = { members: [structuredClone(completeNext)] };
+  fbSandbox.preserveChatStreamingState({ members: nextChatGappedSparse.members }, nextChatRecovered);
+  assert.equal(nextChatRecovered.members[0].runtime._streamGapped, false);
+  assert.equal(nextChatRecovered.members[0].runtime.liveStreamSeq, 10);
+  assert.equal(nextChatRecovered.members[0].runtime.liveStreamingText, completeNext.runtime.liveStreamingText);
+
+  const nextChatNoRt = { members: [{ id: "mod_1" }] };
+  fbSandbox.preserveChatStreamingState({ members: [structuredClone(gappedPrev)] }, nextChatNoRt);
+  assert.equal(nextChatNoRt.members[0].runtime._streamGapped, true);
+  assert.equal(nextChatNoRt.members[0].runtime.busy, true);
+  assert.equal(nextChatNoRt.members[0].runtime.liveStreamingText, undefined);
+  assert.equal(nextChatNoRt.members[0].runtime.liveStreamSeq, undefined);
+
+  const nextChatGapped = { members: [structuredClone(completeNext)] };
+  fbSandbox.preserveChatStreamingState({ members: [structuredClone(gappedPrev)] }, nextChatGapped);
+  assert.equal(nextChatGapped.members[0].runtime._streamGapped, false);
+  assert.equal(nextChatGapped.members[0].runtime.liveStreamSeq, 10);
+  assert.equal(nextChatGapped.members[0].runtime.liveStreamingText, completeNext.runtime.liveStreamingText);
+  assert.deepEqual(nextChatGapped.members[0].runtime.liveWorkLog, shortLocalWl);
+
+  const nextChatCompleted = { members: [structuredClone(prefixCompletedNext)] };
+  fbSandbox.preserveChatStreamingState({ members: [structuredClone(truncatedPrev)] }, nextChatCompleted);
+  assert.equal(nextChatCompleted.members[0].runtime.liveStreamingText, "完整前缀 + 后半段尾串");
+  assert.equal(nextChatCompleted.members[0].runtime.liveThinkingText, "完整思考前缀 + 后半段思考");
+  assert.deepEqual(nextChatCompleted.members[0].runtime.liveWorkLog, fullerServerWl);
+});
+
+test("Scenario 10: focus switch hydrates busy non-summary chats without sseClientId, and falls back when /api/events/focus fails or returns updated:false", async () => {
+  let focusMode = "updated_false";
+  const h = createSyncHarness({
+    apiImpl: async (url) => {
+      if (url === "/api/events/focus") {
+        if (focusMode === "throw") throw new Error("network down");
+        if (focusMode === "updated_false") return { ok: true, updated: false };
+        return { ok: true, updated: true };
+      }
+      if (url.startsWith("/api/chats/")) {
+        const cid = url.slice("/api/chats/".length);
+        return {
+          chat: {
+            id: cid,
+            title: `Hydrated ${cid}`,
+            _summary: false,
+            busy: true,
+            updatedAt: 2000,
+            timeline: [{ id: "m1", text: "ok", ts: 1000 }],
+            members: [{ id: "mod", role: "moderator", runtime: { busy: true, inTurn: true, liveStreamSeq: 2, liveStreamingText: "完整流" } }],
+          },
+        };
+      }
+      return { ok: true };
+    },
+  });
+
+  h.sandbox.state.chats = [
+    {
+      id: "chat_busy_a",
+      title: "Busy A",
+      _summary: false,
+      busy: true,
+      updatedAt: 1000,
+      timeline: [{ id: "m1", text: "old", ts: 1000 }],
+      members: [{ id: "mod_a", role: "moderator", runtime: { busy: true, inTurn: true } }],
+    },
+    {
+      id: "chat_busy_b",
+      title: "Busy B",
+      _summary: false,
+      busy: false,
+      updatedAt: 1000,
+      timeline: [{ id: "m2", text: "old", ts: 1000 }],
+      members: [{ id: "mod_b", role: "moderator", runtime: { busy: false, inTurn: true } }],
+    },
+  ];
+
+  // 10a) !sseClientId -> navigateTo / openInSplitView / toggleSplitView hydrate busy non-summary chats
+  vm.runInContext('sseClientId = ""', h.sandbox);
+  h.sandbox.navigateTo({ kind: "chat", id: "chat_busy_a" });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(h.calls.api.filter((c) => c.url === "/api/events/focus").length, 0);
+  assert.equal(h.calls.api.filter((c) => c.url === "/api/chats/chat_busy_a").length, 1);
+
+  h.sandbox.openInSplitView({ kind: "chat", id: "chat_busy_b" });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(h.calls.api.filter((c) => c.url === "/api/events/focus").length, 0);
+  assert.equal(h.calls.api.filter((c) => c.url === "/api/chats/chat_busy_b").length, 1);
+
+  h.sandbox.toggleSplitView(false);
+  h.sandbox.toggleSplitView(true);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(h.calls.api.filter((c) => c.url === "/api/events/focus").length, 0);
+  assert.equal(h.calls.api.filter((c) => c.url === "/api/chats/chat_busy_b").length, 2);
+
+  // 10b) With sseClientId set, POST /api/events/focus returning { updated: false } triggers hydrate fallback for visible busy chat
+  h.sandbox.toggleSplitView(false);
+  vm.runInContext('sseClientId = "cli_focus_1"', h.sandbox);
+  h.sandbox.getFocusReporter().reset();
+  focusMode = "updated_false";
+  h.sandbox.navigateTo({ kind: "chat", id: "chat_busy_a" });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(h.calls.api.filter((c) => c.url === "/api/events/focus").length, 1);
+  assert.equal(h.calls.api.filter((c) => c.url === "/api/chats/chat_busy_a").length, 2);
+
+  // 10c) POST /api/events/focus throwing triggers hydrate fallback for visible busy chat
+  h.sandbox.getFocusReporter().reset();
+  focusMode = "throw";
+  h.sandbox.navigateTo({ kind: "chat", id: "chat_busy_b" });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(h.calls.api.filter((c) => c.url === "/api/events/focus").length, 2);
+  assert.equal(h.calls.api.filter((c) => c.url === "/api/chats/chat_busy_b").length, 3);
+});
+
+test("Scenario 11: QA P1 #1 cross-turn startedAt advance wins in merge/preserve, and QA P2 #3 keeps _streamGapped until BOTH liveStreamingText and finite liveStreamSeq exist", () => {
+  const turn1 = {
+    id: "mod_1",
+    role: "moderator",
+    runtime: {
+      busy: true,
+      inTurn: true,
+      startedAt: 1000,
+      liveStreamSeq: 10,
+      liveStreamingText: "TURN1",
+      liveThinkingText: "TURN1_THINK",
+      liveWorkLog: [{ id: "old_wl", verb: "Read", state: "done" }],
+      _streamGapped: true,
+    },
+  };
+  const turn2 = {
+    id: "mod_1",
+    role: "moderator",
+    runtime: {
+      busy: true,
+      inTurn: true,
+      startedAt: 2000,
+      liveStreamSeq: 3,
+      liveStreamingText: "TURN2",
+      liveThinkingText: "TURN2_THINK",
+      liveWorkLog: [{ id: "new_wl", verb: "Edit", state: "running" }],
+    },
+  };
+
+  // P1 #1 via mergeMemberStreamingRuntime (both when Turn 1 is gapped and when not gapped)
+  const mergedNewTurn = mergeMemberStreamingRuntime(turn1, turn2);
+  assert.equal(mergedNewTurn.runtime.startedAt, 2000);
+  assert.equal(mergedNewTurn.runtime.liveStreamSeq, 3);
+  assert.equal(mergedNewTurn.runtime.liveStreamingText, "TURN2");
+  assert.equal(mergedNewTurn.runtime.liveThinkingText, "TURN2_THINK");
+  assert.equal(mergedNewTurn.runtime._streamGapped, false);
+  assert.deepEqual(mergedNewTurn.runtime.liveWorkLog, turn2.runtime.liveWorkLog);
+
+  const turn1Ungapped = { ...turn1, runtime: { ...turn1.runtime, _streamGapped: false } };
+  const mergedUngappedNewTurn = mergeMemberStreamingRuntime(turn1Ungapped, turn2);
+  assert.equal(mergedUngappedNewTurn.runtime.startedAt, 2000);
+  assert.equal(mergedUngappedNewTurn.runtime.liveStreamSeq, 3);
+  assert.equal(mergedUngappedNewTurn.runtime.liveStreamingText, "TURN2");
+  assert.equal(mergedUngappedNewTurn.runtime._streamGapped, false);
+
+  // New turn with no stream fields yet drops ALL Turn 1 buffers and clears _streamGapped
+  const turn2Bare = { id: "mod_1", role: "moderator", runtime: { busy: true, inTurn: true, startedAt: 2000 } };
+  const mergedBareNewTurn = mergeMemberStreamingRuntime(turn1Ungapped, turn2Bare);
+  assert.equal(mergedBareNewTurn.runtime.startedAt, 2000);
+  assert.equal(mergedBareNewTurn.runtime.liveStreamingText, undefined);
+  assert.equal(mergedBareNewTurn.runtime.liveStreamSeq, undefined);
+  assert.equal(mergedBareNewTurn.runtime.liveWorkLog, undefined);
+  assert.equal(mergedBareNewTurn.runtime._streamGapped, false);
+
+  // P2 #3: partial stream fields MUST keep _streamGapped: true (&& instead of ||)
+  const gappedSameTurn = {
+    id: "mod_1",
+    role: "moderator",
+    runtime: {
+      busy: true,
+      inTurn: true,
+      startedAt: 1000,
+      liveStreamSeq: 14,
+      liveStreamingText: "GAPPED_TAIL",
+      liveThinkingText: "GAPPED_THINK",
+      liveWorkLog: [{ id: "g1" }],
+      _streamGapped: true,
+    },
+  };
+  const seqOnly = { id: "mod_1", role: "moderator", runtime: { busy: true, inTurn: true, startedAt: 1000, liveStreamSeq: 15 } };
+  const textOnly = { id: "mod_1", role: "moderator", runtime: { busy: true, inTurn: true, startedAt: 1000, liveStreamingText: "ONLY_TEXT" } };
+  const emptySeq = { id: "mod_1", role: "moderator", runtime: { busy: true, inTurn: true, startedAt: 1000, liveStreamingText: "ONLY_TEXT", liveStreamSeq: "" } };
+  const nanSeq = { id: "mod_1", role: "moderator", runtime: { busy: true, inTurn: true, startedAt: 1000, liveStreamingText: "ONLY_TEXT", liveStreamSeq: Number.NaN } };
+  const fullSnap = { id: "mod_1", role: "moderator", runtime: { busy: true, inTurn: true, startedAt: 1000, liveStreamingText: "FULL_TEXT", liveStreamSeq: 15 } };
+
+  const mergedSeqOnly = mergeMemberStreamingRuntime(gappedSameTurn, seqOnly);
+  assert.equal(mergedSeqOnly.runtime._streamGapped, true);
+  assert.equal(mergedSeqOnly.runtime.liveStreamingText, undefined);
+  assert.equal(mergedSeqOnly.runtime.liveStreamSeq, 15);
+
+  const mergedTextOnly = mergeMemberStreamingRuntime(gappedSameTurn, textOnly);
+  assert.equal(mergedTextOnly.runtime._streamGapped, true);
+  assert.equal(mergedTextOnly.runtime.liveStreamSeq, undefined);
+
+  assert.equal(mergeMemberStreamingRuntime(gappedSameTurn, emptySeq).runtime._streamGapped, true);
+  assert.equal(mergeMemberStreamingRuntime(gappedSameTurn, nanSeq).runtime._streamGapped, true);
+
+  // Verify subsequent seq:16 incremental delta is STILL blocked by _streamGapped after seqOnly merge!
+  const streamChunk = sliceBetween(
+    APP_SRC,
+    "function handleSseTurnStreamEvent(",
+    "function handleSseMemberProgressEvent(",
+  );
+  const hydrateCalls = [];
+  const streamSb = {
+    state: { chats: [{ id: "c_gap", members: [mergedSeqOnly] }] },
+    ensureChatHydrated: (cid, opts) => hydrateCalls.push({ cid, opts }),
+    cancelFlatStreamFlush: () => {},
+    scheduleFlatStreamFlush: () => {},
+    Number,
+    String,
+    Boolean,
+  };
+  vm.createContext(streamSb);
+  vm.runInContext(streamChunk, streamSb);
+  assert.equal(
+    streamSb.handleSseTurnStreamEvent({
+      chatId: "c_gap",
+      memberId: "mod_1",
+      startedAt: 1000,
+      firstSeq: 16,
+      seq: 16,
+      reset: false,
+      textDelta: '/src/models/index.js"}]}\n```',
+    }),
+    false,
+  );
+  assert.equal(mergedSeqOnly.runtime._streamGapped, true);
+  assert.equal(mergedSeqOnly.runtime.liveStreamingText, undefined);
+  assert.equal(hydrateCalls.length, 1);
+
+  // Only when BOTH liveStreamingText (string) AND finite liveStreamSeq arrive does _streamGapped clear to false
+  const recovered = mergeMemberStreamingRuntime(mergedSeqOnly, fullSnap);
+  assert.equal(recovered.runtime._streamGapped, false);
+  assert.equal(recovered.runtime.liveStreamingText, "FULL_TEXT");
+  assert.equal(recovered.runtime.liveStreamSeq, 15);
+
+  // Verify preserveChatStreamingState fallback mirrors P1 #1 and P2 #3 identically
+  const preserveChunk = sliceBetween(
+    APP_SRC,
+    "function preserveChatStreamingState(prevChat, nextChat) {",
+    "function carryForwardChatSyncState(",
+  );
+  const fbSandbox = { getWorkbenchModules: () => null, Map, Array, Number, Boolean, String };
+  vm.createContext(fbSandbox);
+  vm.runInContext(preserveChunk, fbSandbox);
+
+  const nextChatTurn2 = { members: [structuredClone(turn2)] };
+  fbSandbox.preserveChatStreamingState({ members: [structuredClone(turn1Ungapped)] }, nextChatTurn2);
+  assert.equal(nextChatTurn2.members[0].runtime.startedAt, 2000);
+  assert.equal(nextChatTurn2.members[0].runtime.liveStreamSeq, 3);
+  assert.equal(nextChatTurn2.members[0].runtime.liveStreamingText, "TURN2");
+  assert.equal(nextChatTurn2.members[0].runtime._streamGapped, false);
+
+  const nextChatSeqOnly = { members: [structuredClone(seqOnly)] };
+  fbSandbox.preserveChatStreamingState({ members: [structuredClone(gappedSameTurn)] }, nextChatSeqOnly);
+  assert.equal(nextChatSeqOnly.members[0].runtime._streamGapped, true);
+  assert.equal(nextChatSeqOnly.members[0].runtime.liveStreamingText, undefined);
+
+  const nextChatTextOnly = { members: [structuredClone(textOnly)] };
+  fbSandbox.preserveChatStreamingState({ members: [structuredClone(gappedSameTurn)] }, nextChatTextOnly);
+  assert.equal(nextChatTextOnly.members[0].runtime._streamGapped, true);
+  assert.equal(nextChatTextOnly.members[0].runtime.liveStreamSeq, undefined);
+
+  const nextChatFull = { members: [structuredClone(fullSnap)] };
+  fbSandbox.preserveChatStreamingState({ members: nextChatSeqOnly.members }, nextChatFull);
+  assert.equal(nextChatFull.members[0].runtime._streamGapped, false);
+  assert.equal(nextChatFull.members[0].runtime.liveStreamingText, "FULL_TEXT");
+  assert.equal(nextChatFull.members[0].runtime.liveStreamSeq, 15);
+});

@@ -4496,8 +4496,15 @@ function navigateTo(view, { force = false } = {}) {
       c.unreadCount = 0;
       api(`/api/chats/${encodeURIComponent(c.id)}/read`, { method: "POST" }).catch(() => {});
     }
-    if ((c?._summary || c?._timelineStale) && typeof ensureChatHydrated === "function") {
-      void ensureChatHydrated(c.id, { force: Boolean(c._timelineStale) });
+    const shouldHydrateStale = Boolean(c?._summary || c?._timelineStale);
+    const shouldHydrateActiveWithoutSse = Boolean(
+      c &&
+        !c._summary &&
+        !sseClientId &&
+        (c.busy || (Array.isArray(c.members) && c.members.some((m) => m?.runtime?.busy || m?.runtime?.inTurn))),
+    );
+    if ((shouldHydrateStale || shouldHydrateActiveWithoutSse) && typeof ensureChatHydrated === "function") {
+      void ensureChatHydrated(c.id, { force: Boolean(c._timelineStale || shouldHydrateActiveWithoutSse) });
     }
     scheduleInboxChatSeen(view.id);
   }
@@ -4530,8 +4537,18 @@ function toggleSplitView(nextVal) {
     (window.AgentWorkbench?.suspend || window.AgentWorkbench?.close)?.();
     if (sec.kind === "chat") {
       const secChat = state.chats.find((x) => x.id === sec.id);
-      if ((secChat?._summary || secChat?._timelineStale) && typeof ensureChatHydrated === "function") {
-        void ensureChatHydrated(secChat.id, { force: Boolean(secChat._timelineStale) });
+      const shouldHydrateSecStale = Boolean(secChat?._summary || secChat?._timelineStale);
+      const shouldHydrateSecActiveWithoutSse = Boolean(
+        secChat &&
+          !secChat._summary &&
+          !sseClientId &&
+          (secChat.busy ||
+            (Array.isArray(secChat.members) && secChat.members.some((m) => m?.runtime?.busy || m?.runtime?.inTurn))),
+      );
+      if ((shouldHydrateSecStale || shouldHydrateSecActiveWithoutSse) && typeof ensureChatHydrated === "function") {
+        void ensureChatHydrated(secChat.id, {
+          force: Boolean(secChat._timelineStale || shouldHydrateSecActiveWithoutSse),
+        });
       }
     }
   }
@@ -4567,8 +4584,15 @@ function openInSplitView(view) {
       c.unreadCount = 0;
       api(`/api/chats/${encodeURIComponent(c.id)}/read`, { method: "POST" }).catch(() => {});
     }
-    if ((c?._summary || c?._timelineStale) && typeof ensureChatHydrated === "function") {
-      void ensureChatHydrated(c.id, { force: Boolean(c._timelineStale) });
+    const shouldHydrateStale = Boolean(c?._summary || c?._timelineStale);
+    const shouldHydrateActiveWithoutSse = Boolean(
+      c &&
+        !c._summary &&
+        !sseClientId &&
+        (c.busy || (Array.isArray(c.members) && c.members.some((m) => m?.runtime?.busy || m?.runtime?.inTurn))),
+    );
+    if ((shouldHydrateStale || shouldHydrateActiveWithoutSse) && typeof ensureChatHydrated === "function") {
+      void ensureChatHydrated(c.id, { force: Boolean(c._timelineStale || shouldHydrateActiveWithoutSse) });
     }
     scheduleInboxChatSeen(view.id);
   }
@@ -21487,32 +21511,77 @@ function preserveChatStreamingState(prevChat, nextChat) {
         : Boolean(nextRt.busy || nextRt.inTurn)
       : true;
     if (!prevActive || !nextActive) return nextM;
+    const prevStartedAt = Number(prevRt.startedAt || 0);
+    const nextStartedAt = Number(nextRt?.startedAt || 0);
+    if (
+      nextRt &&
+      Number.isFinite(prevStartedAt) &&
+      prevStartedAt > 0 &&
+      Number.isFinite(nextStartedAt) &&
+      nextStartedAt > prevStartedAt
+    ) {
+      return { ...nextM, runtime: { ...nextRt, _streamGapped: false } };
+    }
+    if (prevRt._streamGapped) {
+      if (!nextRt) {
+        const cleaned = { ...prevRt, _streamGapped: true };
+        delete cleaned.liveStreamingText;
+        delete cleaned.liveThinkingText;
+        delete cleaned.liveStreamSeq;
+        delete cleaned.liveWorkLog;
+        return { ...nextM, runtime: cleaned };
+      }
+      const hasAuthoritativeStreamFields =
+        typeof nextRt.liveStreamingText === "string" &&
+        nextRt.liveStreamSeq !== undefined &&
+        nextRt.liveStreamSeq !== null &&
+        nextRt.liveStreamSeq !== "" &&
+        Number.isFinite(Number(nextRt.liveStreamSeq));
+      return { ...nextM, runtime: { ...nextRt, _streamGapped: !hasAuthoritativeStreamFields } };
+    }
     const prevSeq = Number(prevRt.liveStreamSeq || 0);
     const nextSeq = Number(nextRt?.liveStreamSeq || 0);
     const incomingSeqOlder = prevSeq > 0 && nextSeq < prevSeq;
     const incomingNewerSeq = prevSeq > 0 && nextSeq > prevSeq;
-    const mergedRt = nextRt ? { ...nextRt } : { ...prevRt };
-    if (incomingSeqOlder) mergedRt.liveStreamSeq = prevSeq;
+    let mergedRt = nextRt ? null : { ...prevRt };
+    const ensureMerged = () => {
+      if (!mergedRt) mergedRt = { ...nextRt };
+      return mergedRt;
+    };
+    if (incomingSeqOlder) ensureMerged().liveStreamSeq = prevSeq;
     const prevText = typeof prevRt.liveStreamingText === "string" ? prevRt.liveStreamingText : "";
     const nextText = typeof nextRt?.liveStreamingText === "string" ? nextRt.liveStreamingText : "";
-    if (prevText.length > 0 && (incomingSeqOlder || (!incomingNewerSeq && nextText.length < prevText.length))) {
-      mergedRt.liveStreamingText = prevText;
+    const nextCompletesPrevText =
+      prevText.length > 0 && nextText.length > prevText.length && nextText.endsWith(prevText);
+    if (
+      prevText.length > 0 &&
+      !nextCompletesPrevText &&
+      (incomingSeqOlder || (!incomingNewerSeq && nextText.length < prevText.length))
+    ) {
+      ensureMerged().liveStreamingText = prevText;
     }
     const prevThink = typeof prevRt.liveThinkingText === "string" ? prevRt.liveThinkingText : "";
     const nextThink = typeof nextRt?.liveThinkingText === "string" ? nextRt.liveThinkingText : "";
-    if (prevThink.length > 0 && (incomingSeqOlder || (!incomingNewerSeq && nextThink.length < prevThink.length))) {
-      mergedRt.liveThinkingText = prevThink;
-    }
+    const nextCompletesPrevThink =
+      prevThink.length > 0 && nextThink.length > prevThink.length && nextThink.endsWith(prevThink);
     if (
-      Array.isArray(prevRt.liveWorkLog) &&
-      prevRt.liveWorkLog.length > 0 &&
-      (!Array.isArray(nextRt?.liveWorkLog) ||
-        nextRt.liveWorkLog.length === 0 ||
-        incomingSeqOlder ||
-        (!incomingNewerSeq && nextRt.liveWorkLog.length < prevRt.liveWorkLog.length))
+      prevThink.length > 0 &&
+      !nextCompletesPrevThink &&
+      (incomingSeqOlder || (!incomingNewerSeq && nextThink.length < prevThink.length))
     ) {
-      mergedRt.liveWorkLog = prevRt.liveWorkLog;
+      ensureMerged().liveThinkingText = prevThink;
     }
+    const prevWorkLogLen = Array.isArray(prevRt.liveWorkLog) ? prevRt.liveWorkLog.length : 0;
+    const nextWorkLogLen = Array.isArray(nextRt?.liveWorkLog) ? nextRt.liveWorkLog.length : 0;
+    const nextWorkLogFuller = nextWorkLogLen > prevWorkLogLen;
+    if (
+      prevWorkLogLen > 0 &&
+      !nextWorkLogFuller &&
+      (nextWorkLogLen === 0 || incomingSeqOlder || (!incomingNewerSeq && nextWorkLogLen < prevWorkLogLen))
+    ) {
+      ensureMerged().liveWorkLog = prevRt.liveWorkLog;
+    }
+    if (!mergedRt) return nextM;
     return { ...nextM, runtime: mergedRt };
   });
 }
@@ -22129,6 +22198,23 @@ function getVisibleActiveChatIds() {
   return ids;
 }
 
+function hydrateBusyChatsOnFocusFallback(activeChatIds) {
+  if (typeof ensureChatHydrated !== "function") return;
+  const visibleIds = new Set(getVisibleActiveChatIds());
+  const list = Array.isArray(activeChatIds) ? activeChatIds : [];
+  for (let i = 0; i < list.length; i++) {
+    const targetId = String(list[i] || "").trim();
+    if (!targetId || !visibleIds.has(targetId)) continue;
+    const c = state.chats.find((x) => x && x.id === targetId);
+    const isBusy = Boolean(
+      c && (c.busy || (Array.isArray(c.members) && c.members.some((m) => m?.runtime?.busy || m?.runtime?.inTurn))),
+    );
+    if (isBusy) {
+      void ensureChatHydrated(targetId, { force: true });
+    }
+  }
+}
+
 function getFocusReporter() {
   const mods = getWorkbenchModules();
   if (_focusReporter && !_focusReporter._isFallback) {
@@ -22137,13 +22223,24 @@ function getFocusReporter() {
   const postFocusFn = async (body) => {
     const cid = String(body?.clientId || sseClientId || "").trim();
     if (!cid) return null;
-    return api("/api/events/focus", {
-      method: "POST",
-      body: JSON.stringify({
-        clientId: cid,
-        activeChatIds: Array.isArray(body?.activeChatIds) ? body.activeChatIds : [],
-      }),
-    });
+    const activeChatIds = Array.isArray(body?.activeChatIds) ? body.activeChatIds : [];
+    let res = null;
+    try {
+      res = await api("/api/events/focus", {
+        method: "POST",
+        body: JSON.stringify({
+          clientId: cid,
+          activeChatIds,
+        }),
+      });
+    } catch (err) {
+      hydrateBusyChatsOnFocusFallback(activeChatIds);
+      throw err;
+    }
+    if (res?.updated === false) {
+      hydrateBusyChatsOnFocusFallback(activeChatIds);
+    }
+    return res;
   };
   if (mods?.createFocusReporter) {
     _focusReporter?.dispose?.();
@@ -22660,6 +22757,7 @@ function clearFlatStreamBuffer(chat, memberId) {
     member.runtime.liveStreamingText = "";
     member.runtime.liveThinkingText = "";
     member.runtime.liveStreamSeq = 0;
+    member.runtime._streamGapped = false;
   }
 }
 
@@ -22800,38 +22898,89 @@ function handleSseTurnStreamEvent(payload) {
   const rt = member.runtime;
   if (!rt.busy && !rt.inTurn) return false;
 
-  const seq = Number(payload.seq || 0);
-  const prevSeq = Number(rt.liveStreamSeq || 0);
+  const rawSeq = Number(payload.seq);
+  const seq = Number.isFinite(rawSeq) && rawSeq > 0 ? rawSeq : 0;
+  const rawPrevSeq = Number(rt.liveStreamSeq || 0);
+  const rawIncomingStartedAt = Number(payload.startedAt);
+  const incomingStartedAt = Number.isFinite(rawIncomingStartedAt) && rawIncomingStartedAt > 0 ? rawIncomingStartedAt : 0;
+  const rawPrevStartedAt = Number(rt.startedAt);
+  const prevStartedAt = Number.isFinite(rawPrevStartedAt) && rawPrevStartedAt > 0 ? rawPrevStartedAt : 0;
+  const isNewTurn = incomingStartedAt > 0 && prevStartedAt > 0 && incomingStartedAt > prevStartedAt;
+  const isStaleTurn = incomingStartedAt > 0 && prevStartedAt > 0 && incomingStartedAt < prevStartedAt;
+  if (isStaleTurn) {
+    return false;
+  }
+  const prevSeq = isNewTurn ? 0 : rawPrevSeq;
   const isReset = payload.reset === true;
+  const isSnapshot = payload.snapshot === true;
+  const hasAccumText = typeof payload.accumulatedText === "string";
+  const hasAccumThinking = typeof payload.accumulatedThinking === "string";
+
+  if (isSnapshot) {
+    if (!isNewTurn && !rt._streamGapped && seq > 0 && prevSeq > 0 && seq <= prevSeq) {
+      return false;
+    }
+  } else if (!isNewTurn && !isReset && seq > 0 && prevSeq > 0 && seq <= prevSeq) {
+    return false;
+  }
+
+  if (isNewTurn) {
+    cancelFlatStreamFlush(cid, mid);
+    if (typeof _pendingLiveFlatThinkOpen !== "undefined") _pendingLiveFlatThinkOpen.delete(`${cid}:${mid}`);
+    rt.liveStreamingText = "";
+    rt.liveThinkingText = "";
+    rt.liveStreamSeq = 0;
+    rt._streamGapped = false;
+    rt.startedAt = incomingStartedAt;
+  } else if (incomingStartedAt > 0 && prevStartedAt === 0) {
+    rt.startedAt = incomingStartedAt;
+  }
+
+  if (!isReset && !hasAccumText) {
+    const rawFirstSeq = Number(payload.firstSeq);
+    const incomingFirstSeq = Number.isFinite(rawFirstSeq) && rawFirstSeq > 0 ? rawFirstSeq : 0;
+    const hasGap =
+      Boolean(rt._streamGapped) ||
+      (prevSeq === 0 && (incomingFirstSeq > 1 || (incomingFirstSeq === 0 && seq > 1))) ||
+      (prevSeq > 0 && incomingFirstSeq > 0 && incomingFirstSeq > prevSeq + 1);
+    if (hasGap) {
+      rt._streamGapped = true;
+      if (typeof ensureChatHydrated === "function") {
+        void ensureChatHydrated(cid, { force: true });
+      }
+      return false;
+    }
+  }
+
   if (isReset) {
     cancelFlatStreamFlush(cid, mid);
     if (typeof _pendingLiveFlatThinkOpen !== "undefined") _pendingLiveFlatThinkOpen.delete(`${cid}:${mid}`);
     rt.liveStreamingText = "";
     rt.liveThinkingText = "";
     rt.liveStreamSeq = 0;
-  } else if (seq > 0 && prevSeq > 0 && seq <= prevSeq) {
-    return false;
   }
+  rt._streamGapped = false;
   if (seq > 0) rt.liveStreamSeq = seq;
 
   const textDelta = typeof payload.textDelta === "string" ? payload.textDelta : "";
   const thinkingDelta = typeof payload.thinkingDelta === "string" ? payload.thinkingDelta : "";
-  const hasAccumText = typeof payload.accumulatedText === "string";
   if (hasAccumText) {
     rt.liveStreamingText = payload.accumulatedText;
   } else if (textDelta) {
     rt.liveStreamingText = `${rt.liveStreamingText || ""}${textDelta}`;
   }
-  if (thinkingDelta) {
+  if (hasAccumThinking) {
+    rt.liveThinkingText = payload.accumulatedThinking;
+  } else if (thinkingDelta) {
     rt.liveThinkingText = `${rt.liveThinkingText || ""}${thinkingDelta}`;
   }
   if (typeof payload.activity === "string" && payload.activity) {
     rt.lastActivity = payload.activity;
   }
 
-  if (textDelta || hasAccumText || thinkingDelta || isReset) {
+  if (textDelta || hasAccumText || thinkingDelta || hasAccumThinking || isReset) {
     scheduleFlatStreamFlush(cid, mid, {
-      hasThinking: Boolean(thinkingDelta || isReset),
+      hasThinking: Boolean(thinkingDelta || hasAccumThinking || isReset),
       hasText: Boolean(textDelta || hasAccumText || isReset),
     });
   }
@@ -22844,20 +22993,35 @@ function handleSseMemberProgressEvent(payload) {
   if (!cid) return false;
   const localChat = state.chats.find((c) => c.id === cid);
   if (!localChat) return false;
-  const prevBusy = Boolean(
-    payload.memberId
-      ? localChat.members?.find((m) => m && m.id === payload.memberId)?.runtime?.busy
-      : false,
-  );
+  const targetMemberBefore = payload.memberId
+    ? localChat.members?.find((m) => m && m.id === payload.memberId)
+    : null;
+  const prevBusy = Boolean(targetMemberBefore?.runtime?.busy);
+  const prevStartedAt = Number(targetMemberBefore?.runtime?.startedAt || 0);
 
   const mods = getWorkbenchModules();
   let changed = false;
   if (mods?.applyMemberProgress) {
     changed = mods.applyMemberProgress(localChat, payload);
   } else {
-    const member = (localChat.members || []).find((m) => m && m.id === payload.memberId);
+    const member = targetMemberBefore;
     if (member) {
       if (!member.runtime) member.runtime = { liveWorkLog: [] };
+      const rawNextStartedAt =
+        payload.runtime?.startedAt !== undefined ? payload.runtime.startedAt : payload.startedAt;
+      const nextStartedAt = Number(rawNextStartedAt || 0);
+      if (
+        Number.isFinite(prevStartedAt) &&
+        prevStartedAt > 0 &&
+        Number.isFinite(nextStartedAt) &&
+        nextStartedAt > prevStartedAt
+      ) {
+        member.runtime.liveStreamingText = "";
+        member.runtime.liveThinkingText = "";
+        member.runtime.liveStreamSeq = 0;
+        member.runtime._streamGapped = false;
+      }
+      if (rawNextStartedAt !== undefined) member.runtime.startedAt = rawNextStartedAt;
       if (payload.busy !== undefined) member.runtime.busy = Boolean(payload.busy);
       if (payload.progress !== undefined) member.runtime.progress = payload.progress;
       if (payload.activity !== undefined) member.runtime.lastActivity = payload.activity;
@@ -22870,10 +23034,19 @@ function handleSseMemberProgressEvent(payload) {
   }
   if (!changed) return false;
 
+  const updatedStartedAt = Number(targetMemberBefore?.runtime?.startedAt || 0);
+  const enteredNewTurn =
+    Number.isFinite(prevStartedAt) &&
+    prevStartedAt > 0 &&
+    Number.isFinite(updatedStartedAt) &&
+    updatedStartedAt > prevStartedAt;
   const becameIdle = payload.busy === false || payload.runtime?.busy === false;
   const becameBusy = !prevBusy && (payload.busy === true || payload.runtime?.busy === true);
-  if (becameBusy && payload.memberId && typeof _pendingLiveFlatThinkOpen !== "undefined") {
+  if ((becameBusy || enteredNewTurn) && payload.memberId && typeof _pendingLiveFlatThinkOpen !== "undefined") {
     _pendingLiveFlatThinkOpen.delete(`${cid}:${payload.memberId}`);
+  }
+  if (enteredNewTurn && payload.memberId && typeof cancelFlatStreamFlush === "function") {
+    cancelFlatStreamFlush(cid, payload.memberId);
   }
   if (becameIdle && payload.memberId && typeof clearFlatStreamBuffer === "function") {
     clearFlatStreamBuffer(localChat, payload.memberId);

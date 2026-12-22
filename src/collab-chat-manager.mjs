@@ -4889,6 +4889,26 @@ export class CollabChatManager {
     return this._getRawChat(chatId);
   }
 
+  /**
+   * Return lightweight runtime snapshots for currently live (`busy || inTurn`) members
+   * in a chat without cloning or serializing `chat.timeline`.
+   */
+  getLiveMembersForFocusSync(chatId) {
+    const chat = this._getRawChat(chatId);
+    if (!chat || !Array.isArray(chat.members) || chat.members.length === 0) return [];
+    const roleOrdinals = new Map();
+    const out = [];
+    for (const m of chat.members) {
+      if (!m || !m.id) continue;
+      const nextOrdinal = (roleOrdinals.get(m.role) || 0) + 1;
+      roleOrdinals.set(m.role, nextOrdinal);
+      const rt = this._runtimes.get(this._runtimeKey(chat.id, m.id));
+      if (!rt || (!rt.busy && !rt.inTurn)) continue;
+      out.push(this._formatMemberForApi(chat, m, nextOrdinal));
+    }
+    return out;
+  }
+
   getRawActiveChats() {
     return this.state.chats.filter((c) => c && c.status !== "archived");
   }
@@ -9266,35 +9286,49 @@ export class CollabChatManager {
               if (p?.summary) rt.lastActivity = p.summary;
 
               // Real-time text/thinking token streaming delta (immediate emit, no full-chat serialization)
-              const textDelta = typeof p?.textDelta === "string" ? p.textDelta : "";
+              const rawTextDelta = typeof p?.textDelta === "string" ? p.textDelta : "";
               const thinkingDelta = typeof p?.thinkingDelta === "string" ? p.thinkingDelta : "";
+              const isReset = Boolean(p?.reset);
+              if (isReset) {
+                rt.liveStreamingText = "";
+                rt.liveThinkingText = "";
+                rt.liveStreamSeq = 0;
+              }
+              const prevStreamingText = String(rt.liveStreamingText || "");
+              let effectiveTextDelta = rawTextDelta;
+              if (!effectiveTextDelta && typeof p?.accumulatedText === "string") {
+                if (
+                  p.accumulatedText.length > prevStreamingText.length &&
+                  p.accumulatedText.startsWith(prevStreamingText)
+                ) {
+                  effectiveTextDelta = p.accumulatedText.slice(prevStreamingText.length);
+                }
+              }
               if (typeof p?.accumulatedText === "string") {
                 rt.liveStreamingText = p.accumulatedText;
-              } else if (textDelta) {
-                rt.liveStreamingText = `${rt.liveStreamingText || ""}${textDelta}`;
+              } else if (effectiveTextDelta) {
+                rt.liveStreamingText = `${rt.liveStreamingText || ""}${effectiveTextDelta}`;
               }
               if (thinkingDelta) {
                 rt.liveThinkingText = `${rt.liveThinkingText || ""}${thinkingDelta}`;
               }
-              if (textDelta || thinkingDelta) {
+              if (effectiveTextDelta || thinkingDelta) {
                 if (!turnTelemetry.firstTokenAt) {
                   turnTelemetry.firstTokenAt = Date.now();
                 }
                 const prevSeq = Number(rt.liveStreamSeq || 0);
-                const nextSeq =
-                  Number.isFinite(Number(p?.streamSeq)) && Number(p.streamSeq) > 0
-                    ? Number(p.streamSeq)
-                    : prevSeq + 1;
-                const isFirstStreamFrame = prevSeq === 0;
+                const isFirstStreamFrame = prevSeq === 0 || isReset;
+                const nextSeq = isReset ? 1 : prevSeq + 1;
                 rt.liveStreamSeq = nextSeq;
                 this._emit("turn_stream", {
                   chatId: chat.id,
                   memberId: member.id,
                   seq: nextSeq,
-                  textDelta,
+                  textDelta: effectiveTextDelta,
                   thinkingDelta,
+                  startedAt: Number(rt.startedAt || 0),
                   activity: rt.lastActivity || "",
-                  reset: Boolean(isFirstStreamFrame || p?.reset),
+                  reset: isFirstStreamFrame,
                 });
               }
 

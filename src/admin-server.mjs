@@ -4772,6 +4772,78 @@ export function createAdminServer(options = {}) {
       });
     }
 
+    const pushFocusLiveSnapshotsToClient = (targetClientId, chatIds) => {
+      if (
+        !targetClientId ||
+        !Array.isArray(chatIds) ||
+        chatIds.length === 0 ||
+        typeof collabChats.getLiveMembersForFocusSync !== "function"
+      ) {
+        return;
+      }
+      for (const cid of chatIds) {
+        const liveMembers = collabChats.getLiveMembersForFocusSync(cid);
+        if (!Array.isArray(liveMembers) || liveMembers.length === 0) continue;
+        const nowTs = Date.now();
+        for (const member of liveMembers) {
+          if (!member || !member.id) continue;
+          const rt = member.runtime || {};
+          const liveWorkLog = Array.isArray(rt.liveWorkLog) ? rt.liveWorkLog : [];
+          const lastActivity = String(rt.lastActivity || "");
+          const startedAt = Number(rt.startedAt || 0);
+          sseDeltaBus.sendToClient(
+            targetClientId,
+            "member_progress",
+            {
+              chatId: cid,
+              memberId: member.id,
+              busy: Boolean(rt.busy),
+              inTurn: Boolean(rt.inTurn),
+              startedAt,
+              status: member.status || "",
+              currentTask: member.currentTask || "",
+              activity: lastActivity,
+              lastActivity,
+              progress: rt.progress || null,
+              diffStats: rt.diffStats || null,
+              pendingCount: Number(rt.pendingCount || 0),
+              pendingJobs: Array.isArray(rt.pendingJobs) ? rt.pendingJobs : [],
+              usage: rt.usage || null,
+              workLogPatch: { op: "replace", items: liveWorkLog },
+              updatedAt: nowTs,
+            },
+            { droppable: false },
+          );
+          const role = String(member.role || "").trim();
+          const liveStreamSeq = Number(rt.liveStreamSeq || 0);
+          const liveStreamingText = String(rt.liveStreamingText || "");
+          const liveThinkingText = String(rt.liveThinkingText || "");
+          if ((!role || role === "moderator") && (liveStreamSeq > 0 || liveStreamingText || liveThinkingText)) {
+            sseDeltaBus.sendToClient(
+              targetClientId,
+              "turn_stream",
+              {
+                chatId: cid,
+                memberId: member.id,
+                firstSeq: 1,
+                seq: liveStreamSeq,
+                textDelta: "",
+                thinkingDelta: "",
+                accumulatedText: liveStreamingText,
+                accumulatedThinking: liveThinkingText,
+                startedAt,
+                activity: lastActivity,
+                reset: true,
+                snapshot: true,
+                updatedAt: nowTs,
+              },
+              { droppable: false },
+            );
+          }
+        }
+      }
+    };
+
     if (method === "GET" && pathname === "/api/events") {
       const deltaParam = String(urlObj.searchParams.get("delta") || "").trim().toLowerCase();
       const supportsDelta = deltaParam === "1" || deltaParam === "true";
@@ -4810,7 +4882,16 @@ export function createAdminServer(options = {}) {
       }
 
       sseClients.add(res);
+      const hasExplicitActiveChats =
+        supportsDelta && activeChatIds.length > 0 && !activeChatIds.includes("*");
+      const uniqueInitChats = hasExplicitActiveChats ? Array.from(new Set(activeChatIds)) : [];
+      for (const cid of uniqueInitChats) {
+        sseDeltaBus.flushTurnStream(cid);
+      }
       sseDeltaBus.registerClient(clientId, res, { activeChatIds, supportsDelta });
+      if (hasExplicitActiveChats) {
+        pushFocusLiveSnapshotsToClient(clientId, uniqueInitChats);
+      }
 
       let cleaned = false;
       const cleanup = () => {
@@ -4849,7 +4930,25 @@ export function createAdminServer(options = {}) {
       } else {
         return sendJson(res, 400, { ok: false, error: "activeChatIds must be an array of strings" });
       }
+      const focusClient = sseDeltaBus._clients?.get(clientId) || null;
+      const newlyFocusedChatIds = [];
+      if (focusClient?.supportsDelta && Array.isArray(focusArg) && !focusArg.includes("*")) {
+        const seenFocus = new Set();
+        for (const cid of focusArg) {
+          if (!cid || seenFocus.has(cid)) continue;
+          seenFocus.add(cid);
+          if (!focusClient.focusDeclared || !sseDeltaBus.isClientInterestedInChat(clientId, cid)) {
+            newlyFocusedChatIds.push(cid);
+          }
+        }
+      }
+      for (const cid of newlyFocusedChatIds) {
+        sseDeltaBus.flushTurnStream(cid);
+      }
       const updated = sseDeltaBus.setClientFocus(clientId, focusArg);
+      if (updated && newlyFocusedChatIds.length > 0) {
+        pushFocusLiveSnapshotsToClient(clientId, newlyFocusedChatIds);
+      }
       return sendJson(res, 200, {
         ok: true,
         clientId,

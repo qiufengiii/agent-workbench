@@ -418,6 +418,25 @@ const _worklogTranscriptCache = new Map();
 const _thinkingReaderCache = new Map();
 const _usageReaderCache = new Map();
 const _finalResponseRowCache = new Map();
+const _fullResponseReaderCache = new Map();
+const TRANSCRIPT_TRUNCATED_MARKER_RE = /(?:^|\r?\n)<truncated \d+ bytes>(?:\r?\n|$)/;
+
+function isTranscriptContentTruncated(obj, content = obj?.content) {
+  if (obj && Array.isArray(obj.truncated_fields) && obj.truncated_fields.includes("content")) {
+    return true;
+  }
+  return typeof content === "string" && TRANSCRIPT_TRUNCATED_MARKER_RE.test(content);
+}
+
+function findSiblingFullTranscriptPath(transcriptPath) {
+  if (!transcriptPath) return "";
+  const fullPath = path.join(path.dirname(transcriptPath), "transcript_full.jsonl");
+  try {
+    return fs.existsSync(fullPath) ? fullPath : "";
+  } catch {
+    return "";
+  }
+}
 
 const DEFAULT_CONTEXT_WINDOW_MAX = 200_000;
 const GEMINI_CONTEXT_WINDOW_MAX = 1_000_000;
@@ -1007,7 +1026,7 @@ function parseThinkingLine(line, outMap, responseMap = null) {
   if (obj.type !== "PLANNER_RESPONSE") return;
   const idx = Number(obj.step_index ?? -1);
   if (idx < 0) return;
-  if (typeof obj.thinking === "string" && obj.thinking.trim()) {
+  if (outMap instanceof Map && typeof obj.thinking === "string" && obj.thinking.trim()) {
     outMap.set(idx, {
       stepIndex: idx,
       thinking: obj.thinking.trim(),
@@ -1015,19 +1034,61 @@ function parseThinkingLine(line, outMap, responseMap = null) {
       createdAt: obj.created_at || "",
     });
   }
-  if (
-    responseMap instanceof Map &&
-    typeof obj.content === "string" &&
-    obj.content.trim() &&
-    (!Array.isArray(obj.tool_calls) || obj.tool_calls.length === 0)
-  ) {
-    responseMap.set(idx, {
-      stepIndex: idx,
-      content: obj.content,
-      model: obj.model || "",
-      createdAt: obj.created_at || "",
-    });
+  if (responseMap instanceof Map && (!Array.isArray(obj.tool_calls) || obj.tool_calls.length === 0)) {
+    const contentTruncated = isTranscriptContentTruncated(obj);
+    if (contentTruncated) {
+      responseMap.set(idx, {
+        stepIndex: idx,
+        content: "",
+        truncated: true,
+        model: obj.model || "",
+        createdAt: obj.created_at || "",
+      });
+    } else if (typeof obj.content === "string" && obj.content.trim()) {
+      responseMap.set(idx, {
+        stepIndex: idx,
+        content: obj.content,
+        truncated: false,
+        model: obj.model || "",
+        createdAt: obj.created_at || "",
+      });
+    }
   }
+}
+
+function readFullTranscriptResponseByStep(transcriptPath, stepIdx) {
+  if (!Number.isFinite(stepIdx) || stepIdx < 0) return null;
+  const fullPath = findSiblingFullTranscriptPath(transcriptPath);
+  if (!fullPath) return null;
+
+  let state = _fullResponseReaderCache.get(fullPath);
+  if (!state) {
+    state = {
+      filePath: fullPath,
+      ino: 0,
+      mtimeMs: 0,
+      byteOffset: 0,
+      remainder: "",
+      decoder: new StringDecoder("utf8"),
+      entries: null,
+      responseEntries: new Map(),
+    };
+  }
+  lruSet(_fullResponseReaderCache, fullPath, state, MAX_WORKLOG_CACHE);
+
+  try {
+    readNewTranscriptBytes(state, fullPath);
+  } catch {
+    state.filePath = "";
+    _fullResponseReaderCache.delete(fullPath);
+    return null;
+  }
+
+  const rec = state.responseEntries.get(stepIdx);
+  if (!rec || rec.truncated || !rec.content || isTranscriptContentTruncated(null, rec.content)) {
+    return null;
+  }
+  return rec;
 }
 
 function readNewTranscriptBytes(state, filePath) {
@@ -1053,7 +1114,7 @@ function readNewTranscriptBytes(state, filePath) {
       state.byteOffset = 0;
       state.remainder = "";
       state.decoder = new StringDecoder("utf8");
-      state.entries.clear();
+      state.entries?.clear?.();
       state.responseEntries?.clear?.();
     }
     const delta = stat.size - state.byteOffset;
@@ -1131,7 +1192,7 @@ export function readTranscriptThinkingByStep(
       state.byteOffset = 0;
       state.remainder = "";
       state.decoder = new StringDecoder("utf8");
-      state.entries.clear();
+      state.entries?.clear?.();
       state.responseEntries?.clear?.();
     }
   } else {
@@ -1242,7 +1303,7 @@ function readNewTranscriptUsageBytes(state, filePath) {
       state.byteOffset = 0;
       state.remainder = "";
       state.decoder = new StringDecoder("utf8");
-      state.entries.clear();
+      state.entries?.clear?.();
       state.responseEntries?.clear?.();
     }
     const delta = stat.size - state.byteOffset;
@@ -1316,7 +1377,7 @@ export function readTranscriptUsageByStep(
       state.byteOffset = 0;
       state.remainder = "";
       state.decoder = new StringDecoder("utf8");
-      state.entries.clear();
+      state.entries?.clear?.();
       state.responseEntries?.clear?.();
     }
   } else {
@@ -1390,76 +1451,107 @@ function parseLastTranscriptRowFromText(raw) {
   return { parsed: false, row: null };
 }
 
+function readLastTranscriptRowFromFile(filePath) {
+  const stat = fs.statSync(filePath);
+  if (stat.size <= 0) return null;
+  const cached = _finalResponseRowCache.get(filePath);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size && cached.ino === stat.ino) {
+    lruSet(_finalResponseRowCache, filePath, cached, MAX_WORKLOG_CACHE);
+    return cached.row;
+  }
+
+  let parsedTail = { parsed: false, row: null };
+  const TAIL_BYTES = 65536;
+  let fd;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const readLen = Math.min(stat.size, TAIL_BYTES);
+    const offset = stat.size - readLen;
+    const buf = Buffer.allocUnsafe(readLen);
+    let totalRead = 0;
+    while (totalRead < readLen) {
+      const n = fs.readSync(fd, buf, totalRead, readLen - totalRead, offset + totalRead);
+      if (n <= 0) break;
+      totalRead += n;
+    }
+    let tailText = (totalRead === readLen ? buf : buf.subarray(0, totalRead)).toString("utf8");
+    if (offset > 0) {
+      const firstNl = tailText.indexOf("\n");
+      tailText = firstNl >= 0 ? tailText.slice(firstNl + 1) : "";
+    }
+    if (tailText.trim()) {
+      parsedTail = parseLastTranscriptRowFromText(tailText);
+    }
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close error
+      }
+    }
+  }
+
+  // Fallback to full read only if the final JSONL line exceeded 64KB and could not be parsed from the tail
+  let lastRow = parsedTail.row;
+  if (!parsedTail.parsed && stat.size > TAIL_BYTES) {
+    const raw = fs.readFileSync(filePath, "utf8");
+    lastRow = parseLastTranscriptRowFromText(raw).row;
+  }
+  lruSet(
+    _finalResponseRowCache,
+    filePath,
+    { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino, row: lastRow },
+    MAX_WORKLOG_CACHE,
+  );
+  return lastRow;
+}
+
+function isCompletedPlannerResponseRow(row) {
+  return Boolean(
+    row &&
+      row.type === "PLANNER_RESPONSE" &&
+      (!Array.isArray(row.tool_calls) || row.tool_calls.length === 0),
+  );
+}
+
 export function readTranscriptFinalResponse(conversationId, { minStepIndex = 0, brainDirs = DEFAULT_BRAIN_DIRS } = {}) {
   const filePath = findTranscriptPath(conversationId, brainDirs);
   if (!filePath) return "";
   try {
-    const stat = fs.statSync(filePath);
-    if (stat.size <= 0) return "";
-    const cached = _finalResponseRowCache.get(filePath);
-    let lastRow = null;
-    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size && cached.ino === stat.ino) {
-      lruSet(_finalResponseRowCache, filePath, cached, MAX_WORKLOG_CACHE);
-      lastRow = cached.row;
-    } else {
-      let parsedTail = { parsed: false, row: null };
-      const TAIL_BYTES = 65536;
-      let fd;
-      try {
-        fd = fs.openSync(filePath, "r");
-        const readLen = Math.min(stat.size, TAIL_BYTES);
-        const offset = stat.size - readLen;
-        const buf = Buffer.allocUnsafe(readLen);
-        let totalRead = 0;
-        while (totalRead < readLen) {
-          const n = fs.readSync(fd, buf, totalRead, readLen - totalRead, offset + totalRead);
-          if (n <= 0) break;
-          totalRead += n;
-        }
-        let tailText = (totalRead === readLen ? buf : buf.subarray(0, totalRead)).toString("utf8");
-        if (offset > 0) {
-          const firstNl = tailText.indexOf("\n");
-          tailText = firstNl >= 0 ? tailText.slice(firstNl + 1) : "";
-        }
-        if (tailText.trim()) {
-          parsedTail = parseLastTranscriptRowFromText(tailText);
-        }
-      } finally {
-        if (fd !== undefined) {
-          try {
-            fs.closeSync(fd);
-          } catch {
-            // Ignore close error
-          }
-        }
-      }
-
-      // Fallback to full read only if the final JSONL line exceeded 64KB and could not be parsed from the tail
-      lastRow = parsedTail.row;
-      if (!parsedTail.parsed && stat.size > TAIL_BYTES) {
-        const raw = fs.readFileSync(filePath, "utf8");
-        lastRow = parseLastTranscriptRowFromText(raw).row;
-      }
-      lruSet(
-        _finalResponseRowCache,
-        filePath,
-        { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino, row: lastRow },
-        MAX_WORKLOG_CACHE,
-      );
-    }
-
+    const lastRow = readLastTranscriptRowFromFile(filePath);
     if (lastRow && Number(lastRow.step_index ?? -1) < minStepIndex) {
       return "";
     }
 
     // Only recover when the very last step of this turn is a completed PLANNER_RESPONSE with final content (no trailing tool calls)
-    if (
-      lastRow &&
-      lastRow.type === "PLANNER_RESPONSE" &&
-      (!Array.isArray(lastRow.tool_calls) || lastRow.tool_calls.length === 0) &&
-      typeof lastRow.content === "string" &&
-      lastRow.content.trim()
-    ) {
+    if (!isCompletedPlannerResponseRow(lastRow)) {
+      return "";
+    }
+
+    if (isTranscriptContentTruncated(lastRow)) {
+      const targetStepIdx = Number(lastRow.step_index ?? -1);
+      const fullPath = findSiblingFullTranscriptPath(filePath);
+      if (fullPath) {
+        const fullLastRow = readLastTranscriptRowFromFile(fullPath);
+        if (
+          isCompletedPlannerResponseRow(fullLastRow) &&
+          Number(fullLastRow.step_index ?? -1) === targetStepIdx &&
+          !isTranscriptContentTruncated(fullLastRow) &&
+          typeof fullLastRow.content === "string" &&
+          fullLastRow.content.trim()
+        ) {
+          return fullLastRow.content.trim();
+        }
+        const fullRec = readFullTranscriptResponseByStep(filePath, targetStepIdx);
+        if (fullRec?.content?.trim()) {
+          return fullRec.content.trim();
+        }
+      }
+      return "";
+    }
+
+    if (typeof lastRow.content === "string" && lastRow.content.trim()) {
       return lastRow.content.trim();
     }
   } catch {
@@ -1572,7 +1664,12 @@ export function readConversationTranscriptWorkLog(conversationId, { brainDirs = 
             pendingTools.push(entry);
           }
         }
-        if (typeof row.content === "string" && row.content.trim()) {
+        if (isTranscriptContentTruncated(row)) {
+          const fullRec = readFullTranscriptResponseByStep(filePath, Number(row.step_index ?? -1));
+          if (fullRec?.content?.trim()) {
+            current.responsePreview = fullRec.content.trim().slice(0, 600);
+          }
+        } else if (typeof row.content === "string" && row.content.trim()) {
           current.responsePreview = row.content.trim().slice(0, 600);
         }
       } else if (row.type === "GENERIC" && pendingTools.length > 0) {
@@ -2514,13 +2611,25 @@ export class AgyStreamSession {
     } catch {
       return;
     }
+    const transcriptPath =
+      this._transcriptReader.conversationId === this.conversationId && this._transcriptReader.filePath
+        ? this._transcriptReader.filePath
+        : findTranscriptPath(this.conversationId, this.brainDirs);
     const respMap = this._transcriptReader.responseEntries;
-    if (!(respMap instanceof Map) || respMap.size === 0) return;
+    const hasExplicitStep = Number.isFinite(stepIdx) && stepIdx >= minIdx && stepIdx > preMax;
 
     let bestRec = null;
-    if (Number.isFinite(stepIdx) && stepIdx >= minIdx && stepIdx > preMax && respMap.has(stepIdx)) {
-      bestRec = respMap.get(stepIdx);
-    } else {
+    if (hasExplicitStep) {
+      if (respMap instanceof Map && respMap.has(stepIdx)) {
+        bestRec = respMap.get(stepIdx);
+      } else {
+        const explicitFullRec = readFullTranscriptResponseByStep(transcriptPath, stepIdx);
+        if (explicitFullRec) {
+          bestRec = explicitFullRec;
+        }
+      }
+    }
+    if (!bestRec && respMap instanceof Map && respMap.size > 0) {
       let maxIdx = -Infinity;
       for (const [idx, rec] of respMap) {
         if (idx >= minIdx && idx > preMax && idx >= maxIdx) {
@@ -2529,12 +2638,27 @@ export class AgyStreamSession {
         }
       }
     }
-    if (bestRec?.content) {
+
+    let resolvedContent =
+      bestRec && !bestRec.truncated && bestRec.content && !isTranscriptContentTruncated(null, bestRec.content)
+        ? bestRec.content
+        : "";
+    let resolvedStepIdx = bestRec ? bestRec.stepIndex : -1;
+
+    if (!resolvedContent && bestRec && bestRec.stepIndex >= 0) {
+      const fullRec = readFullTranscriptResponseByStep(transcriptPath, bestRec.stepIndex);
+      if (fullRec) {
+        resolvedContent = fullRec.content;
+        resolvedStepIdx = fullRec.stepIndex;
+      }
+    }
+
+    if (resolvedContent) {
       if (pending.sawToolSinceLastText) {
         pending.deltaAcc.markBlockBoundary("\n\n");
         pending.sawToolSinceLastText = false;
       }
-      pending.deltaAcc.setSnapshotText(bestRec.content, { blockId: `step_${bestRec.stepIndex}` });
+      pending.deltaAcc.setSnapshotText(resolvedContent, { blockId: `step_${resolvedStepIdx}` });
     }
   }
 

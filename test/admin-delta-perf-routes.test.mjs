@@ -718,3 +718,323 @@ test("Wave 4 P0-2/P0-1/P1-3: deltaCovered chat_updated skips ?delta=1 clients, u
     `expected >90% SSE savings, got ${perf.json.sse.bandwidthSavedPct}%`,
   );
 });
+
+test("POST /api/events/focus backfills member_progress and moderator turn_stream snapshot without disturbing other clients", async (t) => {
+  const dataDir = makeTempDir("wb-admin-focus-sync-");
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+
+  const admin = createAdminServer({
+    rootDir: dataDir,
+    port: 0,
+    autoStartBridge: false,
+    autoStartMrPolling: false,
+    takeOverStandalone: false,
+    notifyMacOs: false,
+    disableAutomationAutoStart: true,
+    chatSessionFactory: makeFakeSessionFactory(),
+  });
+  const { host, port } = await admin.start();
+  t.after(async () => {
+    await admin.stop();
+  });
+  const base = `http://${host}:${port}`;
+
+  const chat = admin.collabChats.createChat({
+    title: "焦点切换补发快照测试",
+    defaultCwd: dataDir,
+    initialRoles: ["dev"],
+  });
+  const quietChat = admin.collabChats.createChat({
+    title: "无在途成员对话",
+    defaultCwd: dataDir,
+  });
+  const modMember = chat.members.find((m) => m.role === "moderator");
+  const devMember = chat.members.find((m) => m.role === "dev");
+
+  const ctrlA = new AbortController();
+  const ctrlB = new AbortController();
+  const ctrlLegacy = new AbortController();
+  t.after(() => {
+    ctrlA.abort();
+    ctrlB.abort();
+    ctrlLegacy.abort();
+  });
+
+  const deltaA = await openSseStream(`${base}/api/events?delta=1&clientId=cli_a&chats=${chat.id}`, ctrlA.signal);
+  const deltaB = await openSseStream(`${base}/api/events?delta=1&clientId=cli_b&chats=${quietChat.id}`, ctrlB.signal);
+  const legacy = await openSseStream(`${base}/api/events?clientId=cli_leg`, ctrlLegacy.signal);
+  await Promise.all([
+    deltaA.waitFor((evs) => evs.some((e) => e.event === "sse_hello")),
+    deltaB.waitFor((evs) => evs.some((e) => e.event === "sse_hello")),
+    legacy.waitFor((evs) => evs.some((e) => e.event === "status")),
+  ]);
+
+  // Seed live runtime state for both moderator and dev (simulate missed chunks 1..3 containing ```group-actions fence)
+  const chunk1 = "已完成排查，准备交接。\n```group-actions\n";
+  const chunk2 = '[{"type":"handoff",';
+  const chunk3 = '"target":"研发"}]';
+  const chunk4 = "\n```";
+  const startedAt = Date.now() - 3000;
+
+  const modRt = admin.collabChats._getRuntime(chat.id, modMember.id);
+  modRt.busy = true;
+  modRt.inTurn = true;
+  modRt.startedAt = startedAt;
+  modRt.lastActivity = "正在生成回复";
+  modRt.liveWorkLog = [{ id: "wl_mod_1", kind: "tool", toolName: "read_file", state: "done" }];
+  modRt.liveStreamingText = chunk1 + chunk2 + chunk3;
+  modRt.liveThinkingText = "先核对协议围栏完整性";
+  modRt.liveStreamSeq = 3;
+  modRt.usage = { inputTokens: 120, outputTokens: 45 };
+
+  const devRt = admin.collabChats._getRuntime(chat.id, devMember.id);
+  devRt.busy = true;
+  devRt.inTurn = true;
+  devRt.startedAt = startedAt + 500;
+  devRt.lastActivity = "研发执行单测中";
+  devRt.liveWorkLog = [{ id: "wl_dev_1", kind: "tool", toolName: "run_command", state: "running" }];
+  devRt.liveStreamingText = "worker-private-stream";
+  devRt.liveStreamSeq = 2;
+
+  // Verify getLiveMembersForFocusSync skips timeline serialization
+  const rawChat = admin.collabChats.getRawChat(chat.id);
+  const origTimeline = rawChat.timeline;
+  const origFormatChat = admin.collabChats._formatChatForApi;
+  let formatChatCalled = false;
+  admin.collabChats._formatChatForApi = (...args) => {
+    formatChatCalled = true;
+    return origFormatChat.apply(admin.collabChats, args);
+  };
+  const liveSnapshot = admin.collabChats.getLiveMembersForFocusSync(chat.id);
+  admin.collabChats._formatChatForApi = origFormatChat;
+  assert.equal(formatChatCalled, false);
+  assert.equal(liveSnapshot.length, 2);
+  assert.equal(rawChat.timeline, origTimeline);
+
+  // Flush chunks 1..2 to deltaA, keep chunk 3 buffered in sseDeltaBus to test pre-focus flushTurnStream ordering
+  admin.collabChats._emit("turn_stream", { chatId: chat.id, memberId: modMember.id, seq: 1, textDelta: chunk1, reset: true });
+  admin.collabChats._emit("turn_stream", { chatId: chat.id, memberId: modMember.id, seq: 2, textDelta: chunk2 });
+  admin.sseDeltaBus.flushTurnStream(chat.id);
+  await deltaA.waitFor((evs) => evs.some((e) => e.event === "turn_stream" && e.data.seq === 2));
+  assert.equal(deltaB.events.some((e) => e.event === "turn_stream"), false);
+
+  admin.collabChats._emit("turn_stream", { chatId: chat.id, memberId: modMember.id, seq: 3, textDelta: chunk3 });
+
+  // deltaB switches focus into chat.id
+  const focusRes = await reqJson(base, "/api/events/focus", {
+    method: "POST",
+    body: { clientId: "cli_b", activeChatIds: [chat.id] },
+  });
+  assert.equal(focusRes.status, 200);
+  assert.deepEqual(focusRes.json, {
+    ok: true,
+    clientId: "cli_b",
+    activeChatIds: [chat.id],
+    updated: true,
+  });
+
+  await Promise.all([
+    deltaA.waitFor((evs) => evs.some((e) => e.event === "turn_stream" && e.data.seq === 3)),
+    deltaB.waitFor(
+      (evs) =>
+        evs.filter((e) => e.event === "member_progress" && e.data.chatId === chat.id).length >= 2 &&
+        evs.some((e) => e.event === "turn_stream" && e.data.snapshot === true),
+    ),
+  ]);
+
+  // Verify deltaB received member_progress before turn_stream snapshot, with replace workLogPatch
+  const modProgIdx = deltaB.events.findIndex((e) => e.event === "member_progress" && e.data.memberId === modMember.id);
+  const devProgIdx = deltaB.events.findIndex((e) => e.event === "member_progress" && e.data.memberId === devMember.id);
+  const snapIdx = deltaB.events.findIndex((e) => e.event === "turn_stream" && e.data.snapshot === true);
+  assert.ok(modProgIdx >= 0 && devProgIdx >= 0 && snapIdx > modProgIdx);
+
+  const modProg = deltaB.events[modProgIdx].data;
+  assert.equal(modProg.busy, true);
+  assert.equal(modProg.inTurn, true);
+  assert.equal(modProg.startedAt, startedAt);
+  assert.equal(modProg.activity, "正在生成回复");
+  assert.equal(modProg.lastActivity, "正在生成回复");
+  assert.deepEqual(modProg.workLogPatch, { op: "replace", items: modRt.liveWorkLog });
+  assert.ok("progress" in modProg && "diffStats" in modProg && "pendingCount" in modProg && "pendingJobs" in modProg && "usage" in modProg);
+
+  // Only moderator gets turn_stream snapshot; dev does NOT
+  const snapEvents = deltaB.events.filter((e) => e.event === "turn_stream");
+  assert.equal(snapEvents.length, 1);
+  assert.equal(snapEvents[0].data.memberId, modMember.id);
+  assert.equal(snapEvents[0].data.firstSeq, 1);
+  assert.equal(snapEvents[0].data.seq, 3);
+  assert.equal(snapEvents[0].data.textDelta, "");
+  assert.equal(snapEvents[0].data.thinkingDelta, "");
+  assert.equal(snapEvents[0].data.accumulatedText, chunk1 + chunk2 + chunk3);
+  assert.equal(snapEvents[0].data.accumulatedThinking, "先核对协议围栏完整性");
+  assert.equal(snapEvents[0].data.startedAt, startedAt);
+  assert.equal(snapEvents[0].data.activity, "正在生成回复");
+  assert.equal(snapEvents[0].data.reset, true);
+  assert.equal(snapEvents[0].data.snapshot, true);
+
+  // deltaA received flushed chunk 3 with firstSeq=3 and NEVER received deltaB's snapshot
+  const aChunk3 = deltaA.events.find((e) => e.event === "turn_stream" && e.data.seq === 3);
+  assert.ok(aChunk3);
+  assert.equal(aChunk3.data.firstSeq, 3);
+  assert.equal(aChunk3.data.textDelta, chunk3);
+  assert.equal(deltaA.events.some((e) => e.event === "turn_stream" && e.data.snapshot === true), false);
+
+  // Next incremental chunk 4 arrives on BOTH deltaA and deltaB with firstSeq === snapshot.seq + 1
+  modRt.liveStreamingText += chunk4;
+  modRt.liveStreamSeq = 4;
+  admin.collabChats._emit("turn_stream", { chatId: chat.id, memberId: modMember.id, seq: 4, textDelta: chunk4 });
+  await Promise.all([
+    deltaA.waitFor((evs) => evs.some((e) => e.event === "turn_stream" && e.data.seq === 4)),
+    deltaB.waitFor((evs) => evs.some((e) => e.event === "turn_stream" && e.data.seq === 4)),
+  ]);
+  const bChunk4 = deltaB.events.find((e) => e.event === "turn_stream" && e.data.seq === 4);
+  assert.equal(bChunk4.data.firstSeq, 4);
+  assert.equal(bChunk4.data.textDelta, chunk4);
+
+  // Repeating focus on already-focused chat emits no duplicate snapshot
+  const prevBCount = deltaB.events.length;
+  await reqJson(base, "/api/events/focus", {
+    method: "POST",
+    body: { clientId: "cli_b", activeChatIds: [chat.id] },
+  });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(deltaB.events.length, prevBCount);
+
+  // Legacy client calling focus must NOT receive delta frames
+  await reqJson(base, "/api/events/focus", {
+    method: "POST",
+    body: { clientId: "cli_leg", activeChatIds: [chat.id] },
+  });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(legacy.events.some((e) => e.event === "member_progress" || e.event === "turn_stream"), false);
+
+  // Focusing chat with no live members sends no extra frames
+  const prevCountQuiet = deltaB.events.length;
+  await reqJson(base, "/api/events/focus", {
+    method: "POST",
+    body: { clientId: "cli_b", activeChatIds: [quietChat.id] },
+  });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(deltaB.events.length, prevCountQuiet);
+});
+
+test("SSE wildcard-to-explicit focus and direct ?chats= connect both backfill live snapshots with startedAt", async (t) => {
+  const dataDir = makeTempDir("wb-admin-init-focus-sync-");
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+
+  const admin = createAdminServer({
+    rootDir: dataDir,
+    port: 0,
+    autoStartBridge: false,
+    autoStartMrPolling: false,
+    takeOverStandalone: false,
+    notifyMacOs: false,
+    disableAutomationAutoStart: true,
+    chatSessionFactory: makeFakeSessionFactory(),
+  });
+  const { host, port } = await admin.start();
+  t.after(async () => {
+    await admin.stop();
+  });
+  const base = `http://${host}:${port}`;
+
+  const chat = admin.collabChats.createChat({
+    title: "建连与wildcard收敛补发测试",
+    defaultCwd: dataDir,
+  });
+  const modMember = chat.members.find((m) => m.role === "moderator");
+  const startedAt = Date.now() - 2500;
+  const modRt = admin.collabChats._getRuntime(chat.id, modMember.id);
+  modRt.busy = true;
+  modRt.inTurn = true;
+  modRt.startedAt = startedAt;
+  modRt.lastActivity = "正在输出协议块";
+  modRt.liveWorkLog = [{ id: "wl_1", kind: "tool", toolName: "read_file", state: "done" }];
+  modRt.liveStreamingText = "准备交接\n```group-actions\n[{\"type\":\"handoff\",";
+  modRt.liveThinkingText = "校验完整围栏";
+  modRt.liveStreamSeq = 2;
+
+  const ctrlWild = new AbortController();
+  const ctrlDirect = new AbortController();
+  t.after(() => {
+    ctrlWild.abort();
+    ctrlDirect.abort();
+  });
+
+  // 1) Match real app.js flow: connect wildcard (?delta=1, no chats=), then POST /api/events/focus
+  const wildStream = await openSseStream(`${base}/api/events?delta=1&clientId=cli_wild`, ctrlWild.signal);
+  await wildStream.waitFor((evs) => evs.some((e) => e.event === "sse_hello") && evs.some((e) => e.event === "status"));
+  assert.equal(wildStream.events.some((e) => e.event === "turn_stream"), false);
+
+  const focusRes = await reqJson(base, "/api/events/focus", {
+    method: "POST",
+    body: { clientId: "cli_wild", activeChatIds: [chat.id] },
+  });
+  assert.equal(focusRes.status, 200);
+  await wildStream.waitFor(
+    (evs) =>
+      evs.some((e) => e.event === "member_progress" && e.data.chatId === chat.id) &&
+      evs.some((e) => e.event === "turn_stream" && e.data.snapshot === true),
+  );
+  const wildSnap = wildStream.events.find((e) => e.event === "turn_stream" && e.data.snapshot === true);
+  assert.equal(wildSnap.data.firstSeq, 1);
+  assert.equal(wildSnap.data.seq, 2);
+  assert.equal(wildSnap.data.startedAt, startedAt);
+  assert.equal(wildSnap.data.accumulatedText, modRt.liveStreamingText);
+  assert.equal(wildSnap.data.accumulatedThinking, "校验完整围栏");
+  assert.equal(wildSnap.data.reset, true);
+
+  // Repeating same focus after focusDeclared=true sends no duplicate snapshot
+  const wildCountAfterFirst = wildStream.events.length;
+  await reqJson(base, "/api/events/focus", {
+    method: "POST",
+    body: { clientId: "cli_wild", activeChatIds: [chat.id] },
+  });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(wildStream.events.length, wildCountAfterFirst);
+
+  // 2) Buffer chunk 3 right before a fresh direct connect with ?delta=1&chats=<chatId>
+  const chunk3 = "\"target\":\"研发\"}]";
+  modRt.liveStreamingText += chunk3;
+  modRt.liveStreamSeq = 3;
+  admin.collabChats._emit("turn_stream", {
+    chatId: chat.id,
+    memberId: modMember.id,
+    seq: 3,
+    textDelta: chunk3,
+    startedAt,
+  });
+
+  const directStream = await openSseStream(
+    `${base}/api/events?delta=1&clientId=cli_direct&chats=${encodeURIComponent(chat.id)}`,
+    ctrlDirect.signal,
+  );
+  await Promise.all([
+    wildStream.waitFor((evs) => evs.some((e) => e.event === "turn_stream" && e.data.seq === 3 && !e.data.snapshot)),
+    directStream.waitFor(
+      (evs) =>
+        evs.some((e) => e.event === "sse_hello") &&
+        evs.some((e) => e.event === "status") &&
+        evs.some((e) => e.event === "member_progress" && e.data.chatId === chat.id) &&
+        evs.some((e) => e.event === "turn_stream" && e.data.snapshot === true),
+    ),
+  ]);
+
+  const directStatusIdx = directStream.events.findIndex((e) => e.event === "status");
+  const directProgIdx = directStream.events.findIndex((e) => e.event === "member_progress" && e.data.chatId === chat.id);
+  const directSnapIdx = directStream.events.findIndex((e) => e.event === "turn_stream" && e.data.snapshot === true);
+  assert.ok(directStatusIdx >= 0 && directProgIdx > directStatusIdx && directSnapIdx > directProgIdx);
+
+  const directSnap = directStream.events[directSnapIdx].data;
+  assert.equal(directSnap.firstSeq, 1);
+  assert.equal(directSnap.seq, 3);
+  assert.equal(directSnap.startedAt, startedAt);
+  assert.equal(directSnap.accumulatedText, modRt.liveStreamingText);
+  assert.equal(directSnap.reset, true);
+  assert.equal(directSnap.snapshot, true);
+
+  // Wild client received flushed chunk 3 with startedAt and NO snapshot meant for cli_direct
+  const wildChunk3 = wildStream.events.find((e) => e.event === "turn_stream" && e.data.seq === 3 && !e.data.snapshot);
+  assert.equal(wildChunk3.data.startedAt, startedAt);
+  assert.equal(wildStream.events.filter((e) => e.event === "turn_stream" && e.data.snapshot === true).length, 1);
+});

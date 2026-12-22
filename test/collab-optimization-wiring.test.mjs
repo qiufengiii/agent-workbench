@@ -1110,3 +1110,203 @@ test("12. Compact compatibility replacements and legacy protocolBlock enforce AI
   assert.match(legacyDev, /严禁做一步问一步或频繁弹窗打扰/);
   assert.match(legacyDev, /执行中途严禁借按钮停顿/);
 });
+
+test("13. turn_stream emits strictly contiguous seq even when tool/empty progress callbacks advance p.streamSeq", async (t) => {
+  const tmpDir = makeTempDir();
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  let capturedLiveStreamSeqDuringTurn = 0;
+  let capturedResetSeqDuringTurn = 0;
+  let modRef = null;
+  let mgrRef = null;
+  let chatId = "";
+
+  const sessionFactory = createFakeSessionFactory(async ({ turnOpts }) => {
+    const rt = mgrRef._getRuntime(chatId, modRef.id);
+    // Tool call before any text advances p.streamSeq to 1 with empty text/thinking deltas
+    turnOpts.onProgress?.({
+      summary: "执行 read_file",
+      streamSeq: 1,
+      workLog: [{ id: "w1", kind: "tool", verb: "Read", target: "a.mjs", state: "done" }],
+    });
+    // First text chunk arrives with jumped p.streamSeq = 2
+    turnOpts.onProgress?.({
+      summary: "正在输出第一段",
+      textDelta: "第一段",
+      streamSeq: 2,
+      accumulatedText: "第一段",
+      workLog: [{ id: "w1", kind: "tool", verb: "Read", target: "a.mjs", state: "done" }],
+    });
+    // Intermediate tool/empty progress callback advances p.streamSeq to 3 without text/thinking
+    turnOpts.onProgress?.({
+      summary: "执行 edit_file",
+      streamSeq: 3,
+      workLog: [
+        { id: "w1", kind: "tool", verb: "Read", target: "a.mjs", state: "done" },
+        { id: "w2", kind: "tool", verb: "Edit", target: "a.mjs", state: "done" },
+      ],
+    });
+    // Second text chunk arrives with jumped p.streamSeq = 4
+    turnOpts.onProgress?.({
+      summary: "正在输出第二段",
+      textDelta: "第二段",
+      streamSeq: 4,
+      accumulatedText: "第一段第二段",
+      workLog: [
+        { id: "w1", kind: "tool", verb: "Read", target: "a.mjs", state: "done" },
+        { id: "w2", kind: "tool", verb: "Edit", target: "a.mjs", state: "done" },
+      ],
+    });
+    capturedLiveStreamSeqDuringTurn = rt.liveStreamSeq;
+
+    // Explicit p.reset restarts transport seq back to 1
+    turnOpts.onProgress?.({
+      summary: "重置后重新输出",
+      textDelta: "新段",
+      streamSeq: 99,
+      accumulatedText: "新段",
+      reset: true,
+    });
+    capturedResetSeqDuringTurn = rt.liveStreamSeq;
+
+    return {
+      conversation_id: "conv_contiguous_seq",
+      response: "新段",
+      workLog: [],
+    };
+  });
+
+  const mgr = new CollabChatManager({
+    rootDir: tmpDir,
+    sessionFactory,
+    logger: makeSilentLogger(),
+    config: { zombieSweepIntervalMs: 0 },
+  });
+  mgrRef = mgr;
+  t.after(() => mgr.stop());
+
+  const events = [];
+  mgr.onEvent((ev) => events.push(ev));
+
+  const chat = mgr.createChat({ title: "turn_stream连续序号回归", defaultCwd: tmpDir });
+  chatId = chat.id;
+  modRef = chat.members.find((m) => m.role === "moderator");
+
+  await mgr.sendOwnerMessage(chat.id, "运行回归");
+
+  const streamEvents = events.filter((e) => e.type === "turn_stream" && e.chatId === chat.id);
+  assert.equal(streamEvents.length, 3);
+  assert.equal(streamEvents[0].seq, 1);
+  assert.equal(streamEvents[0].reset, true);
+  assert.equal(streamEvents[0].textDelta, "第一段");
+
+  assert.equal(streamEvents[1].seq, 2);
+  assert.equal(streamEvents[1].reset, false);
+  assert.equal(streamEvents[1].textDelta, "第二段");
+  assert.equal(capturedLiveStreamSeqDuringTurn, 2);
+
+  assert.equal(streamEvents[2].seq, 1);
+  assert.equal(streamEvents[2].reset, true);
+  assert.equal(streamEvents[2].textDelta, "新段");
+  assert.equal(capturedResetSeqDuringTurn, 1);
+  assert.ok(streamEvents.every((e) => typeof e.startedAt === "number" && e.startedAt > 0));
+});
+
+test("14. handleTurnProgress carries startedAt, clears state on empty reset, and derives delta from accumulatedText prefix", async (t) => {
+  const tmpDir = makeTempDir();
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  let capturedStartedAt = 0;
+  let stateAfterEmptyReset = null;
+  let modRef = null;
+  let mgrRef = null;
+  let chatId = "";
+
+  const sessionFactory = createFakeSessionFactory(async ({ turnOpts }) => {
+    const rt = mgrRef._getRuntime(chatId, modRef.id);
+    capturedStartedAt = rt.startedAt;
+
+    // 1) Initial text + thinking chunk
+    turnOpts.onProgress?.({
+      summary: "首段",
+      textDelta: "Hello",
+      thinkingDelta: "plan",
+      accumulatedText: "Hello",
+    });
+    // 2) Pure accumulatedText strictly extending prior prefix (empty textDelta) -> derives " world"
+    turnOpts.onProgress?.({
+      summary: "补前缀",
+      textDelta: "",
+      accumulatedText: "Hello world",
+    });
+    // 3) Same-length accumulatedText and non-prefix accumulatedText -> must NOT emit turn_stream
+    turnOpts.onProgress?.({
+      summary: "同长跳过",
+      textDelta: "",
+      accumulatedText: "Hello world",
+    });
+    turnOpts.onProgress?.({
+      summary: "非前缀跳过",
+      textDelta: "",
+      accumulatedText: "CompletelyDifferent",
+    });
+    // 4) Empty reset clears liveStreamingText, liveThinkingText, and liveStreamSeq without emitting
+    turnOpts.onProgress?.({
+      summary: "空重置",
+      textDelta: "",
+      thinkingDelta: "",
+      reset: true,
+    });
+    stateAfterEmptyReset = {
+      text: rt.liveStreamingText,
+      thinking: rt.liveThinkingText,
+      seq: rt.liveStreamSeq,
+    };
+    // 5) Reset with pure accumulatedText derives full prefix and restarts seq at 1
+    turnOpts.onProgress?.({
+      summary: "带累计文本重置",
+      textDelta: "",
+      thinkingDelta: "",
+      accumulatedText: "重开前缀",
+      reset: true,
+    });
+    return { conversation_id: "conv_reset_edge", response: "重开前缀", workLog: [] };
+  });
+
+  const mgr = new CollabChatManager({
+    rootDir: tmpDir,
+    sessionFactory,
+    logger: makeSilentLogger(),
+    config: { zombieSweepIntervalMs: 0 },
+  });
+  mgrRef = mgr;
+  t.after(() => mgr.stop());
+
+  const events = [];
+  mgr.onEvent((ev) => events.push(ev));
+
+  const chat = mgr.createChat({ title: "reset与accumulatedText边界回归", defaultCwd: tmpDir });
+  chatId = chat.id;
+  modRef = chat.members.find((m) => m.role === "moderator");
+
+  await mgr.sendOwnerMessage(chat.id, "验证边界");
+
+  assert.deepEqual(stateAfterEmptyReset, { text: "", thinking: "", seq: 0 });
+  const streamEvents = events.filter((e) => e.type === "turn_stream" && e.chatId === chat.id);
+  assert.equal(streamEvents.length, 3);
+
+  assert.equal(streamEvents[0].seq, 1);
+  assert.equal(streamEvents[0].reset, true);
+  assert.equal(streamEvents[0].textDelta, "Hello");
+  assert.equal(streamEvents[0].startedAt, capturedStartedAt);
+
+  assert.equal(streamEvents[1].seq, 2);
+  assert.equal(streamEvents[1].reset, false);
+  assert.equal(streamEvents[1].textDelta, " world");
+  assert.equal(streamEvents[1].startedAt, capturedStartedAt);
+
+  assert.equal(streamEvents[2].seq, 1);
+  assert.equal(streamEvents[2].reset, true);
+  assert.equal(streamEvents[2].textDelta, "重开前缀");
+  assert.equal(streamEvents[2].startedAt, capturedStartedAt);
+});
