@@ -462,7 +462,7 @@
       <div class="lu-section" data-lu-section>
         <div class="lu-head">
           <div class="lu-head-left">
-            <h3>锁屏受控运行（Locked Use）</h3>
+            <h3>Locked Use</h3>
             <span class="lu-status-inline">
               <span class="lu-status-dot ${esc(label.dotClass)}" aria-hidden="true"></span>
               <span>${esc(label.text)}</span>
@@ -585,7 +585,7 @@
           </div>
 
           <div class="lu-save-row" style="margin-top:10px;">
-            <span class="lu-dirty-hint">${state.dirty ? "未保存" : "已同步"}</span>
+            <span class="lu-dirty-hint">${state.dirty ? "未保存" : ""}</span>
             <button type="button" class="btn btn-primary btn-sm" data-lu-save${state.saving ? " disabled" : ""}>${state.saving ? "保存中..." : "保存设置"}</button>
           </div>
         </div>
@@ -596,7 +596,6 @@
             <span class="lu-commands-summary-hint">sudo 手动执行</span>
           </summary>
           <div class="lu-commands-body">
-            <div class="lu-commands-note">仅限本机终端手动执行</div>
             ${commands
               .map(
                 (cmd) => `

@@ -368,7 +368,7 @@
       (s) => `${s.name} ${s.description} ${s.source} ${s.path}`,
     );
     if (list.length === 0) {
-      return `<div class="empty-state">未扫描到匹配的 Skills（已扫描 ~/.gemini、~/.codex、~/.agents 及项目 .agents/skills）</div>`;
+      return `<div class="empty-state">未找到匹配的 Skills</div>`;
     }
     return `<div class="ext-list">
       ${list
@@ -406,7 +406,7 @@
       (r) => `${r.name} ${r.title} ${r.description} ${r.trigger} ${r.path}`,
     );
     if (list.length === 0) {
-      return `<div class="empty-state">未扫描到匹配的 Rules（AGENTS.md / CLAUDE.md / rules/*.md）</div>`;
+      return `<div class="empty-state">未找到匹配的 Rules</div>`;
     }
     return `<div class="ext-list">
       ${list
@@ -445,7 +445,7 @@
       (m) => `${m.name} ${m.command} ${m.url} ${m.source} ${(m.args || []).join(" ")}`,
     );
     if (list.length === 0) {
-      return `<div class="empty-state">未扫描到匹配的 MCP Servers 配置</div>`;
+      return `<div class="empty-state">未找到匹配的 MCP Servers</div>`;
     }
     return `<div class="ext-list">
       ${list
@@ -509,7 +509,7 @@
       (h) => `${h.event} ${h.matcher} ${h.command} ${h.source} ${h.path}`,
     );
     if (list.length === 0) {
-      return `<div class="empty-state">未在 settings.json 中发现匹配的 Hooks 配置</div>`;
+      return `<div class="empty-state">未找到匹配的 Hooks</div>`;
     }
     return `<div class="ext-list">
       ${list
@@ -547,7 +547,7 @@
       (t) => `${t.cmd} ${t.title} ${t.desc} ${t.prompt} ${t.scope}`,
     );
     if (list.length === 0) {
-      return `<div class="empty-state">${state.data.templates.length === 0 ? "暂无自定义命令模板，点击右上角「新建模板」创建高频快捷指令" : "没有匹配的命令模板"}</div>`;
+      return `<div class="empty-state">${state.data.templates.length === 0 ? "暂无命令模板" : "无匹配模板"}</div>`;
     }
     return `<div class="ext-list">
       ${list
@@ -606,14 +606,14 @@
           </div>
           ${
             d.redacted
-              ? `<div class="ext-banner-warn">该配置包含敏感字段，已自动脱敏展示，请通过卡片开关调整状态。</div>`
+              ? `<div class="ext-banner-warn">敏感字段已脱敏</div>`
               : ""
           }
           ${d.error ? `<div class="ext-banner-err">${esc(d.error)}</div>` : ""}
           <div class="ext-drawer-body">
             ${
               d.loading
-                ? `<div class="empty-state">读取文件中…</div>`
+                ? `<div class="empty-state">加载中…</div>`
                 : d.mode === "edit" && d.writable
                   ? `<textarea id="extFileEditor" class="ext-file-editor">${esc(d.content)}</textarea>`
                   : `<pre class="ext-file-preview">${esc(d.content)}</pre>`
@@ -642,14 +642,14 @@
       <div class="ext-overlay" data-ext-tpl-backdrop>
         <div class="ext-modal" role="dialog" aria-modal="true" aria-label="${isNew ? "新建命令模板" : "编辑命令模板"}">
           <div class="ext-modal-head">
-            <h3>${isNew ? "新建自定义 Slash 命令模板" : `编辑命令模板 · ${esc(form.cmd)}`}</h3>
+            <h3>${isNew ? "新建命令模板" : `编辑命令模板 · ${esc(form.cmd)}`}</h3>
             <button type="button" class="btn btn-ghost btn-xs" data-ext-tpl-close>关闭</button>
           </div>
           <div class="ext-modal-body">
             ${error ? `<div class="ext-banner-err">${esc(error)}</div>` : ""}
             <div class="form-row-3">
               <div class="field-group">
-                <label class="field-label" for="extTplCmd">命令名（如 /review）</label>
+                <label class="field-label" for="extTplCmd">命令名</label>
                 <input id="extTplCmd" type="text" class="input ext-mono" placeholder="/review" value="${esc(form.cmd)}" />
               </div>
               <div class="field-group">
@@ -666,12 +666,12 @@
               </div>
             </div>
             <div class="field-group">
-              <label class="field-label" for="extTplDesc">简短说明（可选）</label>
-              <input id="extTplDesc" type="text" class="input" placeholder="用于在命令补全列表展示用途" value="${esc(form.desc)}" />
+              <label class="field-label" for="extTplDesc">说明</label>
+              <input id="extTplDesc" type="text" class="input" placeholder="命令用途" value="${esc(form.desc)}" />
             </div>
             <div class="field-group">
-              <label class="field-label" for="extTplPrompt">Prompt 模板内容（必填）</label>
-              <textarea id="extTplPrompt" class="textarea" rows="6" placeholder="输入可复用的提示词模板，可使用 {{selection}} 或具体步骤说明">${esc(form.prompt)}</textarea>
+              <label class="field-label" for="extTplPrompt">Prompt</label>
+              <textarea id="extTplPrompt" class="textarea" rows="6" placeholder="支持 {{selection}}">${esc(form.prompt)}</textarea>
             </div>
           </div>
           <div class="ext-modal-foot">
@@ -694,7 +694,7 @@
 
   function renderActiveTabContent() {
     if (state.loading && !state.data.skills.length && !state.data.rules.length && !state.data.mcpServers.length) {
-      return `<div class="empty-state">正在扫描扩展与配置…</div>`;
+      return `<div class="empty-state">扫描中…</div>`;
     }
     if (state.activeTab === "skills") return renderSkillsTab();
     if (state.activeTab === "rules") return renderRulesTab();
@@ -751,7 +751,7 @@
                   </select>`
                 : ""
             }
-            <input id="extSearchInput" type="search" class="input ext-search" placeholder="搜索名称、路径、命令或说明…" value="${esc(state.search)}" />
+            <input id="extSearchInput" type="search" class="input ext-search" placeholder="搜索扩展…" value="${esc(state.search)}" />
           </div>
         </div>
 

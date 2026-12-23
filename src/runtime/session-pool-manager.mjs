@@ -1,5 +1,6 @@
 import path from "node:path";
 import { performance } from "node:perf_hooks";
+import { ConversationLeaseError, ConversationLeaseGuard } from "./agy-isolation.mjs";
 
 const DEFAULT_COLD_START_ESTIMATE_MS = Object.freeze({
   agy: 4500,
@@ -113,6 +114,9 @@ export class SessionPoolManager {
     factories = null,
     defaultFactory = null,
     coldStartEstimateMs = null,
+    leaseGuard = null,
+    leaseWaitTimeoutMs = 30_000,
+    failOnLeaseConflict = false,
     nowFn = () => Date.now(),
   } = {}) {
     this.maxWarmSessions = Math.max(1, Number(maxWarmSessions) || 8);
@@ -158,6 +162,11 @@ export class SessionPoolManager {
     this._inFlightPrewarmByKey = new Map();
     this._inFlightTotalSpawns = 0;
     this._replenishTimers = new Set();
+    this._leaseGuard = leaseGuard || new ConversationLeaseGuard({ now: this._now });
+    this._leaseWaitTimeoutMs = Number.isFinite(Number(leaseWaitTimeoutMs)) ? Math.max(0, Number(leaseWaitTimeoutMs)) : 30_000;
+    this._failOnLeaseConflict = Boolean(failOnLeaseConflict);
+    this._sessionLeases = new WeakMap();
+    this._leaseWaiters = new Map();
     this._closed = false;
 
     this._stats = {
@@ -270,8 +279,48 @@ export class SessionPoolManager {
       if (!session._closedByCaller) removedAsZombie = true;
     }
 
+    this._releaseSessionLease(session);
+
     if (removedAsZombie) {
       this._stats.zombieCleanups += 1;
+    }
+  }
+
+  _notifyLeaseReleased(leaseKey) {
+    const waiters = this._leaseWaiters.get(leaseKey);
+    if (!waiters || waiters.length === 0) return;
+    this._leaseWaiters.delete(leaseKey);
+    for (const wake of waiters) wake();
+  }
+
+  _releaseSessionLease(session) {
+    const entry = this._sessionLeases.get(session);
+    if (!entry) return;
+    this._sessionLeases.delete(session);
+    entry.lease.release();
+    this._notifyLeaseReleased(entry.leaseKey);
+  }
+
+  async _acquireConversationLease(leaseKey, ownerId) {
+    const waitMs = this._failOnLeaseConflict ? 0 : this._leaseWaitTimeoutMs;
+    const deadline = Date.now() + waitMs;
+    while (true) {
+      if (this._closed) throw new Error("SessionPoolManager is shut down");
+      try {
+        return this._leaseGuard.acquire(leaseKey, { ownerId, role: "session-pool" });
+      } catch (err) {
+        if (!(err instanceof ConversationLeaseError) || waitMs <= 0 || Date.now() >= deadline) throw err;
+        await new Promise((resolve) => {
+          const remaining = Math.max(1, Math.min(50, deadline - Date.now()));
+          let done = false;
+          const finish = () => { if (done) return; done = true; clearTimeout(t); resolve(); };
+          const t = setTimeout(finish, remaining);
+          t.unref?.();
+          const list = this._leaseWaiters.get(leaseKey) || [];
+          list.push(finish);
+          this._leaseWaiters.set(leaseKey, list);
+        });
+      }
     }
   }
 
@@ -555,96 +604,112 @@ export class SessionPoolManager {
     const profileKey = fullProfile.profileKey || buildProfileKey(fullProfile);
     const cleanResumeId = String(resumeConversationId || "").trim();
     const pStats = this._getProviderStats(resolvedProvider);
+    const leaseKey = cleanResumeId ? `${resolvedProvider}:${cleanResumeId}` : "";
+    const lease = leaseKey
+      ? await this._acquireConversationLease(leaseKey, `pool:${this._now()}:${Math.random().toString(36).slice(2, 8)}`)
+      : null;
 
-    // 1. Warm LRU hit for resumed conversation
-    if (cleanResumeId) {
-      const warmKey = buildWarmKey(resolvedProvider, cleanResumeId, profileKey);
-      const cached = this._warmPool.get(warmKey);
-      if (cached) {
-        this._warmPool.delete(warmKey);
-        if (isSessionHealthy(cached.session)) {
-          const meta = this._sessionMeta.get(cached.session);
-          if (meta) meta.warmKey = "";
-          this._checkedOut.add(cached.session);
-          const savedMs = this._getColdStartEstimateMs(resolvedProvider, 1);
-          this._stats.warmHits += 1;
+    try {
+      if (this._closed) throw new Error("SessionPoolManager is shut down");
+
+      // 1. Warm LRU hit for resumed conversation
+      if (cleanResumeId) {
+        const warmKey = buildWarmKey(resolvedProvider, cleanResumeId, profileKey);
+        const cached = this._warmPool.get(warmKey);
+        if (cached) {
+          this._warmPool.delete(warmKey);
+          if (isSessionHealthy(cached.session)) {
+            const meta = this._sessionMeta.get(cached.session);
+            if (meta) meta.warmKey = "";
+            this._checkedOut.add(cached.session);
+            if (lease) this._sessionLeases.set(cached.session, { lease, leaseKey });
+            const savedMs = this._getColdStartEstimateMs(resolvedProvider, 1);
+            this._stats.warmHits += 1;
+            this._stats.savedColdStartMs += savedMs;
+            pStats.warmHits += 1;
+            pStats.savedColdStartMs += savedMs;
+            const acquireMs = Math.round((performance.now() - t0) * 1000) / 1000;
+            return { session: cached.session, hitType: "warm", acquireMs, profileKey };
+          }
+          safeCloseSession(cached.session);
+          this._stats.zombieCleanups += 1;
+        }
+      }
+
+      // 2. Profile-Keyed Standby hit for new conversation (no resumeConversationId)
+      if (!cleanResumeId) {
+        const standbyList = this._cleanStandbyList(profileKey);
+        if (standbyList.length > 0) {
+          // Prefer an already-ready standby; otherwise take the oldest warming standby
+          let pickIdx = standbyList.findIndex((item) => item.session.ready === true);
+          if (pickIdx < 0) pickIdx = 0;
+          const [picked] = standbyList.splice(pickIdx, 1);
+          if (standbyList.length === 0) {
+            this._standbyPool.delete(profileKey);
+          }
+          this._checkedOut.add(picked.session);
+          const savedMs = this._getColdStartEstimateMs(resolvedProvider, picked.session.ready ? 1 : 0.5);
+          this._stats.standbyHits += 1;
           this._stats.savedColdStartMs += savedMs;
-          pStats.warmHits += 1;
+          pStats.standbyHits += 1;
           pStats.savedColdStartMs += savedMs;
+          this._scheduleReplenish(profileKey);
           const acquireMs = Math.round((performance.now() - t0) * 1000) / 1000;
-          return { session: cached.session, hitType: "warm", acquireMs, profileKey };
+          return { session: picked.session, hitType: "standby", acquireMs, profileKey };
         }
-        safeCloseSession(cached.session);
-        this._stats.zombieCleanups += 1;
       }
-    }
 
-    // 2. Profile-Keyed Standby hit for new conversation (no resumeConversationId)
-    if (!cleanResumeId) {
-      const standbyList = this._cleanStandbyList(profileKey);
-      if (standbyList.length > 0) {
-        // Prefer an already-ready standby; otherwise take the oldest warming standby
-        let pickIdx = standbyList.findIndex((item) => item.session.ready === true);
-        if (pickIdx < 0) pickIdx = 0;
-        const [picked] = standbyList.splice(pickIdx, 1);
-        if (standbyList.length === 0) {
-          this._standbyPool.delete(profileKey);
-        }
-        this._checkedOut.add(picked.session);
-        const savedMs = this._getColdStartEstimateMs(resolvedProvider, picked.session.ready ? 1 : 0.5);
-        this._stats.standbyHits += 1;
-        this._stats.savedColdStartMs += savedMs;
-        pStats.standbyHits += 1;
-        pStats.savedColdStartMs += savedMs;
-        this._scheduleReplenish(profileKey);
-        const acquireMs = Math.round((performance.now() - t0) * 1000) / 1000;
-        return { session: picked.session, hitType: "standby", acquireMs, profileKey };
+      // 3. Cold spawn
+      const factory = this._resolveFactory(resolvedProvider, sessionFactory);
+      if (!factory) {
+        throw new Error(`No sessionFactory provided for provider '${resolvedProvider}'`);
       }
+
+      // Make room under maxTotalProcesses by evicting idle standbys/warm sessions before spawning
+      while (this._getEffectiveProcessCount() >= this.maxTotalProcesses) {
+        if (this._evictOneIdleStandby(profileKey)) continue;
+        if (this._evictOneLruWarm()) continue;
+        if (this._evictOneIdleStandby("")) continue;
+        break;
+      }
+
+      const session = await factory({
+        ...fullProfile,
+        provider: resolvedProvider,
+        profileKey,
+        resumeConversationId: cleanResumeId,
+        isStandby: false,
+      });
+
+      if (this._closed) {
+        safeCloseSession(session, { immediate: true });
+        throw new Error("SessionPoolManager shut down during cold acquire");
+      }
+
+      const meta = {
+        provider: resolvedProvider,
+        profileKey,
+        conversationId: cleanResumeId || String(session?.conversationId || ""),
+        warmKey: "",
+        createdAt: this._now(),
+        exitWatched: false,
+      };
+      this._sessionMeta.set(session, meta);
+      this._watchSessionExit(session);
+      this._checkedOut.add(session);
+      if (lease) this._sessionLeases.set(session, { lease, leaseKey });
+
+      this._stats.coldSpawns += 1;
+      pStats.coldSpawns += 1;
+      const acquireMs = Math.round((performance.now() - t0) * 1000) / 1000;
+      return { session, hitType: "cold", acquireMs, profileKey };
+    } catch (err) {
+      if (lease) {
+        lease.release();
+        this._notifyLeaseReleased(leaseKey);
+      }
+      throw err;
     }
-
-    // 3. Cold spawn
-    const factory = this._resolveFactory(resolvedProvider, sessionFactory);
-    if (!factory) {
-      throw new Error(`No sessionFactory provided for provider '${resolvedProvider}'`);
-    }
-
-    // Make room under maxTotalProcesses by evicting idle standbys/warm sessions before spawning
-    while (this._getEffectiveProcessCount() >= this.maxTotalProcesses) {
-      if (this._evictOneIdleStandby(profileKey)) continue;
-      if (this._evictOneLruWarm()) continue;
-      if (this._evictOneIdleStandby("")) continue;
-      break;
-    }
-
-    const session = await factory({
-      ...fullProfile,
-      provider: resolvedProvider,
-      profileKey,
-      resumeConversationId: cleanResumeId,
-      isStandby: false,
-    });
-
-    if (this._closed) {
-      safeCloseSession(session, { immediate: true });
-      throw new Error("SessionPoolManager shut down during cold acquire");
-    }
-
-    const meta = {
-      provider: resolvedProvider,
-      profileKey,
-      conversationId: cleanResumeId || String(session?.conversationId || ""),
-      warmKey: "",
-      createdAt: this._now(),
-      exitWatched: false,
-    };
-    this._sessionMeta.set(session, meta);
-    this._watchSessionExit(session);
-    this._checkedOut.add(session);
-
-    this._stats.coldSpawns += 1;
-    pStats.coldSpawns += 1;
-    const acquireMs = Math.round((performance.now() - t0) * 1000) / 1000;
-    return { session, hitType: "cold", acquireMs, profileKey };
   }
 
   /**
@@ -654,6 +719,10 @@ export class SessionPoolManager {
     if (!session || typeof session !== "object") {
       return { pooled: false, reason: "invalid_session" };
     }
+    const finalize = (result) => {
+      this._releaseSessionLease(session);
+      return result;
+    };
 
     this._checkedOut.delete(session);
     const meta = this._sessionMeta.get(session);
@@ -663,7 +732,7 @@ export class SessionPoolManager {
 
     if (this._closed) {
       safeCloseSession(session, { immediate: true });
-      return { pooled: false, reason: "pool_closed" };
+      return finalize({ pooled: false, reason: "pool_closed" });
     }
 
     const canReuse =
@@ -673,7 +742,7 @@ export class SessionPoolManager {
 
     if (!canReuse) {
       safeCloseSession(session);
-      return { pooled: false, reason: reusable === false ? "not_reusable" : "unhealthy_or_non_persistent" };
+      return finalize({ pooled: false, reason: reusable === false ? "not_reusable" : "unhealthy_or_non_persistent" });
     }
 
     // If unused and no conversationId yet, return to standby pool if room permits
@@ -695,15 +764,15 @@ export class SessionPoolManager {
         this._watchSessionExit(session);
         list.push({ session, provider: resolvedProvider, profileKey: resolvedProfileKey, createdAt });
         this._standbyPool.set(resolvedProfileKey, list);
-        return { pooled: true, pool: "standby", profileKey: resolvedProfileKey };
+        return finalize({ pooled: true, pool: "standby", profileKey: resolvedProfileKey });
       }
       safeCloseSession(session);
-      return { pooled: false, reason: "standby_full" };
+      return finalize({ pooled: false, reason: "standby_full" });
     }
 
     if (!resolvedConvId || !resolvedProfileKey) {
       safeCloseSession(session);
-      return { pooled: false, reason: "missing_index_key" };
+      return finalize({ pooled: false, reason: "missing_index_key" });
     }
 
     const warmKey = buildWarmKey(resolvedProvider, resolvedConvId, resolvedProfileKey);
@@ -742,7 +811,7 @@ export class SessionPoolManager {
     });
 
     this._enforceLimits({ preferKeepProfileKey: resolvedProfileKey });
-    return { pooled: true, pool: "warm", warmKey };
+    return finalize({ pooled: true, pool: "warm", warmKey });
   }
 
   /**
@@ -908,6 +977,13 @@ export class SessionPoolManager {
     }
     this._checkedOut.clear();
     this._profileConfigs.clear();
+
+    for (const session of toClose) {
+      this._releaseSessionLease(session);
+    }
+    for (const key of Array.from(this._leaseWaiters.keys())) {
+      this._notifyLeaseReleased(key);
+    }
 
     await Promise.allSettled(
       [...toClose].map((session) => safeCloseSessionAndWait(session, { immediate, waitMs })),

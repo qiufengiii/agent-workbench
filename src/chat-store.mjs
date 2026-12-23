@@ -55,6 +55,8 @@ function indexEntryEquals(a, b) {
     Number(a.createdAt || 0) === Number(b.createdAt || 0) &&
     String(a.previewDomain || "") === String(b.previewDomain || "") &&
     String(a.defaultCwd || "") === String(b.defaultCwd || "") &&
+    String(a.projectId || "") === String(b.projectId || "") &&
+    String(a.projectLabel || "") === String(b.projectLabel || "") &&
     String(a.workspaceId || "") === String(b.workspaceId || "") &&
     Number(a.memberCount || 0) === Number(b.memberCount || 0) &&
     Number(a.messageCount || 0) === Number(b.messageCount || 0) &&
@@ -130,6 +132,8 @@ export function buildChatIndexEntry(chat, fileName = "") {
   );
   const rawPermMode = String(chat?.permissionMode || "").trim();
   const permissionMode = ["readonly", "safe_auto", "full_auto"].includes(rawPermMode) ? rawPermMode : "";
+  const projectId = String(chat?.projectId || "").trim();
+  const projectLabel = String(chat?.projectLabel || "").trim();
   const forkedFromChatId = String(chat?.forkedFrom?.chatId || chat?.forkedFromChatId || "").trim();
   const isAutomation = Boolean(chat?.isAutomation || chat?.automationMeta?.taskId);
   return {
@@ -140,6 +144,8 @@ export function buildChatIndexEntry(chat, fileName = "") {
     createdAt: Number(chat?.createdAt || 0),
     previewDomain: String(chat?.previewDomain || ""),
     defaultCwd: String(chat?.defaultCwd || ""),
+    ...(projectId ? { projectId } : {}),
+    ...(projectLabel ? { projectLabel } : {}),
     ...(workspaceId ? { workspaceId } : {}),
     ...(pinned ? { pinned: true, pinnedAt } : {}),
     ...(hasCheckpoint ? { hasCheckpoint: true } : {}),

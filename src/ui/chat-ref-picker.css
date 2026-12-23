@@ -987,14 +987,8 @@ html.dark .t3-msg-att-chat-ref-icon {
 /* ==========================================================================
    @ Mention Popover Extensions (Phase 2 integration into .gc-mention-popover)
    ========================================================================== */
-.new-chat-composer-container .gc-mention-popover {
-  top: calc(100% + 8px);
-  bottom: auto;
-  width: min(420px, 100%);
-}
-
 .gc-mention-popover:has(.gc-mention-option-chatref) {
-  width: min(410px, 100%);
+  width: min(440px, 100%);
 }
 
 .gc-mention-section-head {

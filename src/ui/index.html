@@ -74,6 +74,9 @@
   <link rel="stylesheet" href="/remote-browser-stage.css" />
   <link rel="stylesheet" href="/locked-use-panel.css" />
   <link rel="stylesheet" href="/pwa-push.css" />
+  <link rel="stylesheet" href="/usage-panel.css" />
+  <link rel="stylesheet" href="/hooks-panel.css" />
+  <link rel="stylesheet" href="/composer-pro.css" />
   <link rel="stylesheet" href="/mobile.css" />
   <script type="module" src="/modules/bootstrap.js"></script>
 </head>
@@ -129,6 +132,12 @@
           <span class="sidebar-new-chat-label">定时任务</span>
           <span class="sidebar-plugin-pill is-stopped hidden" id="sidebarAutomationsPill" aria-hidden="true"></span>
         </button>
+        <button type="button" class="sidebar-new-chat-btn sidebar-usage-btn" id="btnOpenUsageView" title="用量与配额 · 查看 Token 趋势、热力图、燃烧率与高消耗会话">
+          <span class="sidebar-new-chat-icon" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M18 20V10M12 20V4M6 20v-6"/></svg>
+          </span>
+          <span class="sidebar-new-chat-label">用量与配额</span>
+        </button>
         <div id="pluginNavSlot" class="plugin-nav-slot hidden" aria-label="插件导航"></div>
         <button type="button" class="sidebar-search-trigger" id="btnOpenGlobalSearch" title="全局搜索对话标题或内容 (⌘K)">
           <span class="sidebar-new-chat-icon" aria-hidden="true">
@@ -149,6 +158,7 @@
               <span class="cat-title">协作对话</span>
               <span class="cat-count" id="catCountCollab">0</span>
             </button>
+            <button class="cat-filter-btn" id="btnToggleProjectGrouping" title="切换按主仓库项目归组或平铺显示">平铺</button>
             <button class="cat-filter-btn" id="btnToggleArchivedChats" title="切换是否显示已归档协作对话">活跃</button>
             <button class="cat-add-btn" id="btnNewWorkspace" title="新建工作区" aria-label="新建工作区">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><line x1="12" y1="11" x2="12" y2="17"/><line x1="9" y1="14" x2="15" y2="14"/></svg>
@@ -257,7 +267,7 @@
           <!-- Settings Sub-Tab 1: Rules & Config -->
           <section class="settings-panel active" id="settings-panel-config">
             <div class="settings-toolbar">
-              <span class="muted" id="configToolbarHint">保存后直接写入 config.json 并实时热生效</span>
+              <span class="muted" id="configToolbarHint"></span>
               <div class="header-actions">
                 <button class="btn btn-ghost btn-sm" id="btnToggleRawJson">原始 JSON</button>
                 <button class="btn btn-secondary btn-sm" id="btnReloadConfig">重新读取</button>
@@ -270,12 +280,9 @@
               <div class="section-block">
                 <h3>思考过程展示</h3>
                 <div class="toggle-grid">
-                  <label class="toggle-row">
+                  <label class="toggle-row" title="关闭时折叠为单行胶囊，开启后展开命令输出与 Diff">
                     <input type="checkbox" id="prefExpandTraces" />
-                    <div>
-                      <div class="toggle-title">默认展开思考过程与工具调用明细</div>
-                      <div class="toggle-desc">关闭时思考链与工具调用以紧凑单行胶囊展示；开启后默认展开命令行输出与 Diff 明细</div>
-                    </div>
+                    <span class="toggle-title">默认展开思考过程与工具调用明细</span>
                   </label>
                 </div>
               </div>
@@ -285,7 +292,6 @@
                 <div class="section-head cli-providers-head">
                   <div class="cli-providers-head-text">
                     <h3>本地 CLI 引擎与模型</h3>
-                    <p class="cli-providers-desc">自动检测本机已安装的 CLI 工具，一键接入本地模型目录并在对话中切换使用</p>
                   </div>
                   <button type="button" class="btn btn-secondary btn-xs" id="btnDetectCliProviders">重新检测</button>
                 </div>
@@ -296,40 +302,25 @@
               <div class="section-block">
                 <h3>会话范围与防回环</h3>
                 <div class="toggle-grid">
-                  <label class="toggle-row">
+                  <label class="toggle-row" title="关闭后仅处理下方白名单会话">
                     <input type="checkbox" id="cfgAllowAll" />
-                    <div>
-                      <div class="toggle-title">允许全部会话（真人私聊 + 群聊 @我）</div>
-                      <div class="toggle-desc">关闭后仅处理下方白名单会话</div>
-                    </div>
+                    <span class="toggle-title">允许全部会话（真人私聊 + 群聊 @我）</span>
                   </label>
-                  <label class="toggle-row">
+                  <label class="toggle-row" title="群聊 @我 仅回复 MR 评审与代码/功能咨询，跳过需求派发等消息；私聊不受影响">
                     <input type="checkbox" id="cfgGroupOnlyMrReview" />
-                    <div>
-                      <div class="toggle-title">群聊 @我 仅回复 MR 评审与代码/功能问题咨询（私聊保持原状）</div>
-                      <div class="toggle-desc">开启后群聊中识别到 @我 时仅自动回复 MR 评审和代码/功能问题咨询相关消息，需求派发等其余内容直接跳过；私聊保持原有规则</div>
-                    </div>
+                    <span class="toggle-title">群聊 @我 仅回复 MR 评审与代码/功能问题咨询（私聊保持原状）</span>
                   </label>
-                  <label class="toggle-row">
+                  <label class="toggle-row" title="不直接回发机器人/服务号/其他 Agent，可配合快速筛选改为拉起协作群">
                     <input type="checkbox" id="cfgIgnoreBots" />
-                    <div>
-                      <div class="toggle-title">禁止机器人直接自动回复（防互 @ 死循环）</div>
-                      <div class="toggle-desc">开启后不直接向机器人/服务号/其他 Agent 回发通道消息；配合下方「机器人消息快速筛选」改为按需拉起协作群聊</div>
-                    </div>
+                    <span class="toggle-title">禁止机器人直接自动回复（防互 @ 死循环）</span>
                   </label>
-                  <label class="toggle-row">
+                  <label class="toggle-row" title="在 0_&lt;myUserId&gt; 自聊窗口触发回复">
                     <input type="checkbox" id="cfgAllowSelfChat" />
-                    <div>
-                      <div class="toggle-title">允许自己单聊触发</div>
-                      <div class="toggle-desc">在 0_&lt;myUserId&gt; 窗口给自己发消息触发回复</div>
-                    </div>
+                    <span class="toggle-title">允许自己单聊触发</span>
                   </label>
-                  <label class="toggle-row">
+                  <label class="toggle-row" title="建议关闭，避免群公告误触发">
                     <input type="checkbox" id="cfgTriggerAtAll" />
-                    <div>
-                      <div class="toggle-title">响应群聊 @所有人</div>
-                      <div class="toggle-desc">建议关闭，避免群公告误触发</div>
-                    </div>
+                    <span class="toggle-title">响应群聊 @所有人</span>
                   </label>
                 </div>
 
@@ -350,12 +341,9 @@
               <div class="section-block">
                 <h3>本人消息保护</h3>
                 <div class="toggle-grid">
-                  <label class="toggle-row">
+                  <label class="toggle-row" title="引用本人发言或冷却期内默认不抢答，仅回复 Agent 代发或显式委托">
                     <input type="checkbox" id="cfgHumanGuardEnabled" />
-                    <div>
-                      <div class="toggle-title">启用本人消息保护</div>
-                      <div class="toggle-desc">引用本人发言或冷却期内默认不抢答，仅回复 Agent 代发或显式委托消息</div>
-                    </div>
+                    <span class="toggle-title">启用本人消息保护</span>
                   </label>
                 </div>
                 <div class="form-row-2" style="margin-top: 12px;">
@@ -384,54 +372,33 @@
               <div class="section-block">
                 <h3>主题门控与快速模型分析</h3>
                 <div class="toggle-grid">
-                  <label class="toggle-row">
+                  <label class="toggle-row" title="置顶群 @我 结合上下文由快速模型判断，绕过关键词正则">
                     <input type="checkbox" id="cfgPinnedTriageEnabled" />
-                    <div>
-                      <div class="toggle-title">置顶群聊用快速模型分析是否回复</div>
-                      <div class="toggle-desc">外部通道置顶群 @我 消息结合近期上下文由快速模型判断，绕过关键词正则</div>
-                    </div>
+                    <span class="toggle-title">置顶群聊用快速模型分析是否回复</span>
                   </label>
-                  <label class="toggle-row">
+                  <label class="toggle-row" title="私聊过冷却期后由快速模型判断是否代回，跳过寒暄/私事">
                     <input type="checkbox" id="cfgDmTriageEnabled" />
-                    <div>
-                      <div class="toggle-title">私聊也用快速模型分析是否回复</div>
-                      <div class="toggle-desc">真人私聊通过本人冷却保护后由快速模型判断是否需代回（跳过纯寒暄/私事）</div>
-                    </div>
+                    <span class="toggle-title">私聊也用快速模型分析是否回复</span>
                   </label>
-                  <label class="toggle-row">
+                  <label class="toggle-row" title="由快速模型筛选机器人消息，自动复用或新建协作群">
                     <input type="checkbox" id="cfgBotTriageEnabled" />
-                    <div>
-                      <div class="toggle-title">机器人消息用快速模型筛选并拉起协作群聊</div>
-                      <div class="toggle-desc">不再一刀切屏蔽机器人：群聊 @我 或机器人私聊由快速模型判断是否适合接收，并自动决定复用已有协作群或新建协作群</div>
-                    </div>
+                    <span class="toggle-title">机器人消息用快速模型筛选并拉起协作群聊</span>
                   </label>
-                  <label class="toggle-row">
+                  <label class="toggle-row" title="默认关闭，先在群内核查待确认，避免互 @ 循环">
                     <input type="checkbox" id="cfgBotTriageAutoReply" />
-                    <div>
-                      <div class="toggle-title">机器人拉起的协作群收口后自动回发外部通道</div>
-                      <div class="toggle-desc">默认关闭（先在协作群内分析核查等待主人确认，避免机器人互 @ 死循环）</div>
-                    </div>
+                    <span class="toggle-title">机器人拉起的协作群收口后自动回发外部通道</span>
                   </label>
-                  <label class="toggle-row">
+                  <label class="toggle-row" title="非置顶群及快速模型异常回退时按下方正则过滤">
                     <input type="checkbox" id="cfgTopicEnabled" />
-                    <div>
-                      <div class="toggle-title">非置顶群启用 0ms 主题关键词门控</div>
-                      <div class="toggle-desc">非置顶群（及快速模型关闭/异常回退时）按下方正则过滤</div>
-                    </div>
+                    <span class="toggle-title">非置顶群启用 0ms 主题关键词门控</span>
                   </label>
-                  <label class="toggle-row">
+                  <label class="toggle-row" title="快速模型超时或出错时降级到正则判断">
                     <input type="checkbox" id="cfgPinnedTriageFallback" />
-                    <div>
-                      <div class="toggle-title">快速模型异常时回退到主题门控</div>
-                      <div class="toggle-desc">模型超时或出错时自动降级到正则判断，不漏掉重要 MR 或协作消息</div>
-                    </div>
+                    <span class="toggle-title">快速模型异常时回退到主题门控</span>
                   </label>
-                  <label class="toggle-row">
+                  <label class="toggle-row" title="窗口期内同发送者延续话题无需重复关键词">
                     <input type="checkbox" id="cfgTopicFollowup" />
-                    <div>
-                      <div class="toggle-title">放行活跃线程的同发送者追问</div>
-                      <div class="toggle-desc">非置顶群窗口期内延续同一话题无需重复关键词</div>
-                    </div>
+                    <span class="toggle-title">放行活跃线程的同发送者追问</span>
                   </label>
                 </div>
                 <div class="muted" id="pinnedGroupsBadge" style="margin-top: 8px; font-size: 11.5px;">正在同步通道置顶群列表...</div>
@@ -446,15 +413,15 @@
                   </div>
                 </div>
                 <div class="field-group" style="margin-top: 10px;">
-                  <label class="field-label">快速分析自定义判断标准（可选，留空使用默认研发协作规则）</label>
+                  <label class="field-label" title="可选，留空使用默认研发协作规则">快速分析自定义判断标准</label>
                   <textarea id="cfgPinnedTriageCriteria" class="textarea" rows="2" placeholder="留空默认：置顶群 @我 与真人私聊中的技术/协作/排查请求回复，纯寒暄/致谢/私事闲聊不回"></textarea>
                 </div>
                 <div class="field-group" style="margin-top: 10px;">
-                  <label class="field-label">机器人快速筛选自定义标准（可选，留空使用默认研发/评审协作规则）</label>
+                  <label class="field-label" title="可选，留空使用默认研发/评审协作规则">机器人快速筛选自定义标准</label>
                   <textarea id="cfgBotTriageCriteria" class="textarea" rows="2" placeholder="留空默认：接收向本人发起的 MR 评审/故障排查/技术协作请求并自动复用或新建协作群，过滤纯通知/离线回执/行政审批"></textarea>
                 </div>
                 <div class="field-group" style="margin-top: 10px;">
-                  <label class="field-label">非置顶群主题匹配正则（大小写不敏感，每行一条）</label>
+                  <label class="field-label" title="大小写不敏感，每行一条">非置顶群主题匹配正则</label>
                   <textarea id="cfgTopicPatterns" class="textarea mono" rows="4"></textarea>
                 </div>
               </div>
@@ -507,33 +474,21 @@
                 </div>
 
                 <div class="toggle-grid" style="margin-top: 12px;">
-                  <label class="toggle-row">
+                  <label class="toggle-row" title="高置信度追问与新话题 0ms 秒判">
                     <input type="checkbox" id="cfgFastHeuristic" />
-                    <div>
-                      <div class="toggle-title">L2 本地启发式快速路由</div>
-                      <div class="toggle-desc">高置信度追问与新话题 0ms 秒判</div>
-                    </div>
+                    <span class="toggle-title">L2 本地启发式快速路由</span>
                   </label>
-                  <label class="toggle-row">
+                  <label class="toggle-row" title="消除进程冷启动并复用 Prompt Cache">
                     <input type="checkbox" id="cfgWarmPool" />
-                    <div>
-                      <div class="toggle-title">常驻 stream-json 预热池</div>
-                      <div class="toggle-desc">消除进程冷启动并复用 Prompt Cache</div>
-                    </div>
+                    <span class="toggle-title">常驻 stream-json 预热池</span>
                   </label>
-                  <label class="toggle-row">
+                  <label class="toggle-row" title="自动引用触发回复的原消息">
                     <input type="checkbox" id="cfgQuoteGroup" />
-                    <div>
-                      <div class="toggle-title">群聊引用回复</div>
-                      <div class="toggle-desc">自动引用触发该次回复的原消息</div>
-                    </div>
+                    <span class="toggle-title">群聊引用回复</span>
                   </label>
-                  <label class="toggle-row">
+                  <label class="toggle-row" title="普通 IM 个人号建议关闭（自动转纯文本）">
                     <input type="checkbox" id="cfgReplyMarkdown" />
-                    <div>
-                      <div class="toggle-title">通道 Markdown 格式</div>
-                      <div class="toggle-desc">普通 IM 个人号建议保持关闭（自动转纯文本）</div>
-                    </div>
+                    <span class="toggle-title">通道 Markdown 格式</span>
                   </label>
                 </div>
 
@@ -568,33 +523,21 @@
                   </div>
                 </div>
                 <div class="toggle-grid" style="margin-top: 12px;">
-                  <label class="toggle-row">
+                  <label class="toggle-row" title="自动挂入对应协作群，或新建协作群并拉入 MR 评审与研发">
                     <input type="checkbox" id="cfgMrAutoAttachDispatcher" />
-                    <div>
-                      <div class="toggle-title">自动接管「项目管理」分派的本人 MR</div>
-                      <div class="toggle-desc">智能挂入对应协作群，或自动新建协作群并拉入 MR 评审 + 研发</div>
-                    </div>
+                    <span class="toggle-title">自动接管「项目管理」分派的本人 MR</span>
                   </label>
-                  <label class="toggle-row">
+                  <label class="toggle-row" title="默认关闭，由项目管理自动分派">
                     <input type="checkbox" id="cfgMrAutoRequestInitial" />
-                    <div>
-                      <div class="toggle-title">绑定 MR 时手动发首次提审</div>
-                      <div class="toggle-desc">默认关闭，由项目管理自动分派</div>
-                    </div>
+                    <span class="toggle-title">绑定 MR 时手动发首次提审</span>
                   </label>
-                  <label class="toggle-row">
+                  <label class="toggle-row" title="卡点全过时转发核准并 @研发 合并">
                     <input type="checkbox" id="cfgMrAutoMerge" />
-                    <div>
-                      <div class="toggle-title">核准后自动通知研发合并</div>
-                      <div class="toggle-desc">卡点全过时由 MR 评审转发核准结果并 @研发 执行合并</div>
-                    </div>
+                    <span class="toggle-title">核准后自动通知研发合并</span>
                   </label>
-                  <label class="toggle-row">
+                  <label class="toggle-row" title="触发桌面通知与私聊汇总">
                     <input type="checkbox" id="cfgMrNotifySelfDm" />
-                    <div>
-                      <div class="toggle-title">合入或异常时发送个人简报</div>
-                      <div class="toggle-desc">同步触发桌面通知与私聊结果汇总</div>
-                    </div>
+                    <span class="toggle-title">合入或异常时发送个人简报</span>
                   </label>
                 </div>
                 <div class="form-row-2" style="margin-top: 12px;">
@@ -627,19 +570,13 @@
                   </div>
                 </div>
                 <div class="toggle-grid" style="margin-top: 12px;">
-                  <label class="toggle-row">
+                  <label class="toggle-row" title="按工作量动态拉起多研发/测试并行，按上限回收复用">
                     <input type="checkbox" id="cfgDynamicScalingEnabled" checked />
-                    <div>
-                      <div class="toggle-title">允许主管理按工作量动态分配多研发 / 多测试</div>
-                      <div class="toggle-desc">开启后主管理可按模块与工作量自动拉起多名研发或测试并行分工，并按上限护栏回收复用</div>
-                    </div>
+                    <span class="toggle-title">允许主管理按工作量动态分配多研发 / 多测试</span>
                   </label>
-                  <label class="toggle-row">
+                  <label class="toggle-row" title="异常关闭或重启后按检查点自动恢复中断任务">
                     <input type="checkbox" id="cfgCollabAutoResumeOnStartup" checked />
-                    <div>
-                      <div class="toggle-title">App 关闭/重启后自动断点续传恢复对话</div>
-                      <div class="toggle-desc">应用异常关闭或重启后，自动按最近检查点恢复被中断的协作对话与未完成角色任务</div>
-                    </div>
+                    <span class="toggle-title">App 关闭/重启后自动断点续传恢复对话</span>
                   </label>
                 </div>
                 <div class="form-row-2" style="margin-top: 12px;">
@@ -667,40 +604,25 @@
               <div class="config-section">
                 <div class="config-section-title">长期记忆与经验提炼</div>
                 <div class="toggle-grid">
-                  <label class="toggle-row">
+                  <label class="toggle-row" title="按仓库与相关性注入历史经验，并支持增量提炼">
                     <input type="checkbox" id="cfgMemoryEnabled" checked />
-                    <div>
-                      <div class="toggle-title">启用长期经验记忆（工作流 / 避坑 / 偏好 / 仓库约定）</div>
-                      <div class="toggle-desc">自动按仓库与相关性注入历史沉淀的高价值经验，并支持在对话里程碑增量提炼</div>
-                    </div>
+                    <span class="toggle-title">启用长期经验记忆（工作流 / 避坑 / 偏好 / 仓库约定）</span>
                   </label>
-                  <label class="toggle-row">
+                  <label class="toggle-row" title="归档时后台异步提取可复用流程与教训">
                     <input type="checkbox" id="cfgMemoryAutoArchive" checked />
-                    <div>
-                      <div class="toggle-title">归档协作对话时自动提炼增量经验</div>
-                      <div class="toggle-desc">对话切换为归档状态时，后台异步提取未扫描消息中的可复用流程与教训</div>
-                    </div>
+                    <span class="toggle-title">归档协作对话时自动提炼增量经验</span>
                   </label>
-                  <label class="toggle-row">
+                  <label class="toggle-row" title="MR 合入后自动沉淀评审踩坑教训">
                     <input type="checkbox" id="cfgMemoryAutoMrMerged" checked />
-                    <div>
-                      <div class="toggle-title">MR 合入闭环后自动提炼经验</div>
-                      <div class="toggle-desc">MR 合并完成时自动沉淀评审中暴露的真实踩坑教训与修复模式</div>
-                    </div>
+                    <span class="toggle-title">MR 合入闭环后自动提炼经验</span>
                   </label>
-                  <label class="toggle-row">
+                  <label class="toggle-row" title="默认关闭防碎片噪音；开启后达消息阈值时防抖提炼">
                     <input type="checkbox" id="cfgMemoryAutoBatchDone" />
-                    <div>
-                      <div class="toggle-title">并行批次完成或回发通道收口后自动提炼</div>
-                      <div class="toggle-desc">默认关闭以防中间态碎片噪音；开启后在新增有效消息达阈值时后台防抖提炼</div>
-                    </div>
+                    <span class="toggle-title">并行批次完成或回发通道收口后自动提炼</span>
                   </label>
-                  <label class="toggle-row">
+                  <label class="toggle-row" title="默认关闭以保响应速度；开启后仅注入全局偏好与工作流（≤1000 字符）">
                     <input type="checkbox" id="cfgMemoryInjectAutoReply" />
-                    <div>
-                      <div class="toggle-title">在自动回复新对话中也注入全局偏好记忆</div>
-                      <div class="toggle-desc">默认关闭以保护 3~7s 极速回复；开启后仅注入全局偏好与通用工作流（上限 1000 字符）</div>
-                    </div>
+                    <span class="toggle-title">在自动回复新对话中也注入全局偏好记忆</span>
                   </label>
                 </div>
                 <div class="form-row-3" style="margin-top: 12px;">
@@ -737,14 +659,12 @@
                 </div>
                 <div class="form-row-2" style="margin-top: 12px;">
                   <div class="field-group">
-                    <label class="field-label">最低相关性门槛（0–3）</label>
+                    <label class="field-label" title="词法相关度低于此值时不注入，防无关记忆噪音">最低相关性门槛（0–3）</label>
                     <input type="number" id="cfgMemoryMinRelevanceScore" class="input" min="0" max="3" step="0.05" placeholder="0.55" />
-                    <div class="muted" style="margin-top: 4px; font-size: 11.5px;">普通记忆词法相关度低于此值时不注入，防无关记忆噪音</div>
                   </div>
                   <div class="field-group">
-                    <label class="field-label">工作流目录索引上限（0–20）</label>
+                    <label class="field-label" title="附带展示的未直接命中工作流索引条数上限，默认 3">工作流目录索引上限（0–20）</label>
                     <input type="number" id="cfgMemoryMaxWorkflowIndex" class="input" min="0" max="20" placeholder="3" />
-                    <div class="muted" style="margin-top: 4px; font-size: 11.5px;">附带展示的未直接命中工作流索引条数上限，默认 3</div>
                   </div>
                 </div>
               </div>
@@ -767,12 +687,13 @@
             <div id="extensionsPanelRoot">
               <div class="empty-state">点击加载扩展与能力中心...</div>
             </div>
+            <div id="hooksPanelRoot" class="hooks-panel-settings-slot"></div>
           </section>
 
           <!-- Settings Sub-Tab: Remote Access & Mobile -->
           <section class="settings-panel" id="settings-panel-remote">
             <div class="settings-toolbar">
-              <span class="muted">配置局域网 / 内网穿透远程访问、手机扫码登录与活跃会话管理</span>
+              <span class="muted"></span>
               <div class="header-actions">
                 <button type="button" class="btn btn-secondary btn-sm" id="btnRefreshRemoteInfo">刷新状态</button>
               </div>
@@ -794,34 +715,25 @@
             </div>
 
             <div class="remote-restart-banner hidden" id="remoteRestartBanner">
-              主监听地址或 TLS 配置已保存，但当前 HTTP 管理服务仍监听旧地址。请重启整个客户端（退出并重新打开，或执行 <code>npm run release:restart</code>）使其生效；仅点击“重启桥接”只重启外部通道监听，不会重绑端口。
+              监听地址或 TLS 已保存，请重启客户端或执行 <code>npm run release:restart</code> 生效。
             </div>
 
             <div class="remote-logout-bar hidden" id="remoteLogoutBar">
-              <div>
-                <div style="font-size:12.6px;font-weight:600;color:var(--red-fg);">当前正通过远程会话访问</div>
-                <div class="muted" style="font-size:11.5px;">退出登录将立即注销本设备 Cookie 会话并返回登录页</div>
-              </div>
-              <button type="button" class="btn btn-danger btn-sm" id="btnRemoteLogout">退出当前登录</button>
+              <div style="font-size:12.6px;font-weight:600;color:var(--red-fg);">当前正通过远程会话访问</div>
+              <button type="button" class="btn btn-danger btn-sm" id="btnRemoteLogout" title="注销本设备 Cookie 会话并返回登录页">退出当前登录</button>
             </div>
 
             <!-- Remote Access Config -->
             <div class="section-block">
               <h3>基础访问设置</h3>
               <div class="toggle-grid">
-                <label class="toggle-row">
+                <label class="toggle-row" title="允许局域网/内网设备通过密码或二维码访问">
                   <input type="checkbox" id="cfgRemoteEnabled" />
-                  <div>
-                    <div class="toggle-title">启用远程访问与移动端登录</div>
-                    <div class="toggle-desc">开启后允许局域网或内网设备通过密码 / 二维码安全访问工作台</div>
-                  </div>
+                  <span class="toggle-title">启用远程访问与移动端登录</span>
                 </label>
-                <label class="toggle-row">
+                <label class="toggle-row" title="仅本机直连（无代理头）免登录，远程仍强制鉴权">
                   <input type="checkbox" id="cfgRemoteAllowLoopback" checked />
-                  <div>
-                    <div class="toggle-title">允许本机回环免密访问</div>
-                    <div class="toggle-desc">仅 127.0.0.1 / localhost 直连（无代理头）免登录，远程设备仍强制鉴权</div>
-                  </div>
+                  <span class="toggle-title">允许本机回环免密访问</span>
                 </label>
               </div>
               <div class="form-row-2" style="margin-top: 12px;">
@@ -853,7 +765,7 @@
             <div class="section-block">
               <h3>访问密码</h3>
               <div class="field-group">
-                <label class="field-label" for="remotePasswordInput">设置或更新远程访问密码（至少 6 位，采用 scrypt 加盐哈希存储）</label>
+                <label class="field-label" for="remotePasswordInput" title="至少 6 位，采用 scrypt 加盐哈希存储">新密码（至少 6 位）</label>
                 <div class="remote-inline-row">
                   <input type="password" id="remotePasswordInput" class="input" autocomplete="new-password" placeholder="输入新密码（至少 6 位）" />
                   <button type="button" class="btn btn-secondary btn-sm" id="btnSaveRemotePassword">设置密码</button>
@@ -867,18 +779,14 @@
                 <h3>局域网访问地址与手机扫码登录</h3>
                 <button type="button" class="btn btn-primary btn-sm" id="btnGenerateRemotePair">生成手机扫码登录码</button>
               </div>
-              <div class="muted" style="font-size:11.5px;margin-bottom:10px;">
-                手机与宿主机处于同一局域网或内网时，选择下方地址一键复制，或生成 3 分钟一次性扫码登录二维码：
-              </div>
               <div id="remoteLanList" class="remote-lan-list">
                 <div class="empty-state">正在读取局域网地址...</div>
               </div>
 
               <div id="remotePairResult" class="remote-pair-box hidden">
-                <div class="remote-pair-qr" id="remotePairQrBox" aria-label="手机扫码登录二维码"></div>
+                <div class="remote-pair-qr" id="remotePairQrBox" aria-label="手机扫码登录二维码" title="一次性有效，扫码后立即失效"></div>
                 <div class="remote-pair-info">
                   <div class="remote-pair-countdown" id="remotePairCountdown">有效剩余 --:--</div>
-                  <div class="muted" style="font-size:11.8px;">使用手机相机或浏览器扫描二维码，一次性自动完成鉴权并进入工作台（扫码后立即失效）。</div>
                   <div class="remote-pair-url-box" id="remotePairUrlText"></div>
                   <div class="header-actions">
                     <button type="button" class="btn btn-secondary btn-xs" id="btnCopyPairUrl">复制配对链接</button>
@@ -909,7 +817,7 @@
           <!-- Settings Sub-Tab 2: Monitoring & Logs -->
           <section class="settings-panel" id="settings-panel-monitor">
             <div class="settings-toolbar">
-              <span class="muted">通道连接状态、预热池与实时服务日志</span>
+              <span class="muted"></span>
               <div class="header-actions">
                 <button class="btn btn-secondary btn-sm" id="btnRestart">重启桥接</button>
                 <button class="btn btn-secondary btn-sm" id="btnStartStop">停止服务</button>
@@ -987,10 +895,10 @@
 
             <div class="audit-modal-grid">
               <div class="audit-list" id="auditList">
-                <div class="empty-state">等待实时通道消息进入...</div>
+                <div class="empty-state">暂无消息</div>
               </div>
               <div class="audit-detail" id="auditDetail">
-                <div class="empty-state">选择左侧消息查看路由详情、原始 JSON 或手动派发</div>
+                <div class="empty-state">选择左侧消息查看详情</div>
               </div>
             </div>
           </section>
@@ -1019,7 +927,7 @@
         <div class="invite-quota-hint hidden" id="inviteRoleQuotaHint"></div>
 
         <div class="field-group">
-          <label class="field-label">群内称呼（可选，留空按分工或序号自动命名；请勿含空格或括号）</label>
+          <label class="field-label" title="可选，留空按分工或序号自动命名；勿含空格或括号">群内称呼</label>
           <input type="text" id="inviteRoleLabel" class="input" placeholder="留空默认：研发 / 研发·前端 / 测试-2 / MR评审" />
         </div>
 
@@ -1055,12 +963,9 @@
             <datalist id="inviteRoleModelSuggestions"></datalist>
             <div class="invite-model-hint hidden" id="inviteRoleModelHint"></div>
           </div>
-          <label class="toggle-row" id="inviteIsolateWorktreeWrap">
+          <label class="toggle-row" id="inviteIsolateWorktreeWrap" title="默认关闭（共享工作区并按负责路径隔离）；仅需独立分支时开启">
             <input type="checkbox" id="inviteRoleIsolateWorktree" />
-            <div>
-              <div class="toggle-title">分配独立 Git Worktree</div>
-              <div class="toggle-desc">默认关闭（同群多研发/测试共享工作区并按负责路径隔离修改）；仅在需要独立分支或实验隔离时开启</div>
-            </div>
+            <span class="toggle-title">分配独立 Git Worktree</span>
           </label>
           <div class="field-group hidden" id="inviteCustomPromptWrap">
             <label class="field-label">自定义角色职责提示词</label>
@@ -1077,12 +982,12 @@
           <div class="field-group">
             <label class="field-label">MR 评审模式</label>
             <select id="inviteMrMode" class="input">
-              <option value="peer_review">评审他人 MR（AI 评审员：拉 Diff 审查、打开 MR 页面以本人身份核准、回复群里）</option>
-              <option value="author_gateway">跟踪我的 MR（代码评审网关：转发评审意见给研发、跟进合并）</option>
+              <option value="peer_review">评审他人 MR（审查 Diff、核准并回复）</option>
+              <option value="author_gateway">跟踪我的 MR（转发意见、跟进合并）</option>
             </select>
           </div>
           <div class="field-group">
-            <label class="field-label" id="inviteMrUrlLabel">MR 链接（评审他人 MR 时可选，也可在首条指令中说明）</label>
+            <label class="field-label" id="inviteMrUrlLabel">MR 链接（可选）</label>
             <input type="text" id="inviteMrUrl" class="input mono" placeholder="https://git.example.com/org/repo/-/merge_requests/123" />
           </div>
           <div id="inviteMrGatewayOnlyFields" class="hidden">
@@ -1101,19 +1006,13 @@
               </div>
             </div>
             <div class="toggle-grid">
-              <label class="toggle-row">
+              <label class="toggle-row" title="卡点全过时转发核准并 @研发 合并">
                 <input type="checkbox" id="inviteMrAutoMerge" checked />
-                <div>
-                  <div class="toggle-title">核准自动通知研发合并</div>
-                  <div class="toggle-desc">卡点全过时由 MR 评审转发核准并 @研发 执行合并</div>
-                </div>
+                <span class="toggle-title">核准自动通知研发合并</span>
               </label>
-              <label class="toggle-row">
+              <label class="toggle-row" title="默认关闭，等待项目管理机器人自动分派">
                 <input type="checkbox" id="inviteMrRequestInitial" />
-                <div>
-                  <div class="toggle-title">手动发首次提审</div>
-                  <div class="toggle-desc">默认关闭，等待项目管理机器人自动分派</div>
-                </div>
+                <span class="toggle-title">手动发首次提审</span>
               </label>
             </div>
           </div>
@@ -1145,15 +1044,12 @@
           <input type="text" id="sendChannelSessionId" class="input mono" placeholder="group_xxxx 或 user_xxxx" />
         </div>
         <div class="field-group">
-          <label class="field-label">发送正文（自动转为干净纯文本，无 Markdown 符号）</label>
+          <label class="field-label" title="自动转为纯文本，去除 Markdown 符号">发送正文</label>
           <textarea id="sendChannelText" class="textarea" rows="5" placeholder="输入要发回给对方/群里的最终排查结果或处理结论..."></textarea>
         </div>
-        <label class="toggle-row hidden" id="sendChannelMentionRow">
+        <label class="toggle-row hidden" id="sendChannelMentionRow" title="群聊中 @ 对应人员/机器人并引用原触发消息">
           <input type="checkbox" id="sendChannelMentionSender" />
-          <div>
-            <div class="toggle-title" id="sendChannelMentionLabel">同时 @ 并引用最近触发者</div>
-            <div class="toggle-desc">在群聊中精准 @ 对应人员或机器人并引用原触发消息</div>
-          </div>
+          <span class="toggle-title" id="sendChannelMentionLabel">同时 @ 并引用最近触发者</span>
         </label>
       </div>
       <footer class="modal-footer">
@@ -1198,7 +1094,6 @@
         </button>
       </header>
       <div class="modal-body modal-form-body">
-        <div class="delivery-hint">检测到以下目标角色正在处理中，请由发送方确认是<strong>立即打断当前轮次</strong>还是<strong>排队等待本轮完成</strong>：</div>
         <div id="sendDeliveryTargets" class="delivery-target-list"></div>
         <div class="field-group">
           <label class="field-label">本次待发送消息</label>
@@ -1229,7 +1124,6 @@
         </button>
       </header>
       <div class="modal-body modal-form-body">
-        <div class="delivery-hint">可对单个角色执行「人工打断」「立即切入排队」或「仅清空排队」，避免误停其他并行角色。</div>
         <div id="manualInterruptList" class="delivery-target-list"></div>
       </div>
       <footer class="modal-footer delivery-modal-footer">
@@ -1298,19 +1192,18 @@
             </button>
           </div>
 
-          <div class="ws-folder-list" id="wsModalFolderList"></div>
+          <div class="ws-folder-list" id="wsModalFolderList" title="首个文件夹为新建对话默认工作目录，可随时切换"></div>
 
           <div class="ws-manual-add-row">
             <input type="text" id="wsFolderManualInput" class="input mono" placeholder="手动粘贴目录绝对路径（支持逗号或换行一次添加多个，回车添加）" autocomplete="off" />
             <button type="button" class="btn btn-secondary btn-sm" id="btnWsAddManualFolders">添加</button>
           </div>
-          <div class="ws-modal-hint">首个文件夹将作为在此工作区新建对话时的默认工作目录；可在新建或对话中随时切换该工作区内的任意目录。</div>
         </div>
 
         <div class="ws-defaults-section">
           <div class="ws-defaults-section-title">工作区默认策略与指令（可选）</div>
           <div class="field-group">
-            <label class="field-label" for="wsModalInstructions">工作区默认指令（自动注入该工作区下全部协作对话上下文）</label>
+            <label class="field-label" for="wsModalInstructions" title="自动注入该工作区下全部协作对话上下文">工作区默认指令</label>
             <textarea id="wsModalInstructions" class="textarea" rows="3" placeholder="例如：本项目禁止引入第三方 npm 依赖；提交前只运行定向单测；遵守 AGENTS.md 规范..."></textarea>
           </div>
           <div class="form-row-2">
@@ -1368,7 +1261,7 @@
   <div class="modal-backdrop hidden" id="rewindModal">
     <div class="modal-sheet modal-md" role="dialog" aria-modal="true" aria-labelledby="rewindModalTitle">
       <header class="modal-header">
-        <h2 class="modal-title" id="rewindModalTitle">回滚历史快照 (/rewind)</h2>
+        <h2 class="modal-title" id="rewindModalTitle" title="还原目标快照文件，不改写 Git 历史，回滚前自动备份快照">回滚历史快照 (/rewind)</h2>
         <div class="inline-actions">
           <button type="button" class="btn btn-ghost btn-xs" id="btnRefreshRewindList">刷新</button>
           <button type="button" class="icon-btn" data-close-modal="rewindModal" aria-label="关闭">
@@ -1377,9 +1270,6 @@
         </div>
       </header>
       <div class="modal-body modal-form-body">
-        <div class="rewind-modal-hint">
-          回滚会通过隔离索引还原目标快照时的工作区文件，<strong>不改写 Git 分支历史</strong>，且回滚前会自动拍摄一次兜底快照以便随时撤销回滚。
-        </div>
         <div id="rewindCheckpointList" class="rewind-checkpoint-list">
           <div class="empty-state">正在加载历史快照...</div>
         </div>
@@ -1417,6 +1307,12 @@
   <script src="/next-steps.js"></script>
   <script src="/sidebar-context-menu.js"></script>
   <script src="/selection-comment.js"></script>
+  <script src="/usage-charts.js"></script>
+  <script src="/usage-panel.js"></script>
+  <script src="/hooks-panel.js"></script>
+  <script src="/project-group-helper.js"></script>
+  <script src="/composer-pro.js"></script>
+  <script src="/composer-snippets.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

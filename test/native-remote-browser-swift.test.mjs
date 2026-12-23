@@ -71,12 +71,27 @@ function parseBuildShSwiftcArgs(buildShSource) {
       i += 1; // skip output binary path
       continue;
     }
-    if (tok.includes("main.swift")) {
+    if (tok.includes("main.swift") || tok.includes("SWIFT_SOURCES")) {
       continue;
     }
     flags.push(tok.replace(/^["']|["']$/g, ""));
   }
   return flags;
+}
+
+function resolveBuildShSwiftSources() {
+  const sources = [MAIN_SWIFT_PATH];
+  const sourcesDir = path.join(ROOT, "macos", "sources");
+  if (fs.existsSync(sourcesDir) && fs.statSync(sourcesDir).isDirectory()) {
+    const extra = fs
+      .readdirSync(sourcesDir, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && entry.name.endsWith(".swift"))
+      .map((entry) => entry.name)
+      .sort()
+      .map((name) => path.join(sourcesDir, name));
+    sources.push(...extra);
+  }
+  return sources;
 }
 
 test("macos/build.sh links IOKit framework alongside Cocoa/WebKit/Security/AVFoundation/Speech", () => {
@@ -1229,7 +1244,8 @@ test(
   () => {
     const buildSrc = fs.readFileSync(BUILD_SH_PATH, "utf8");
     const swiftcFlags = parseBuildShSwiftcArgs(buildSrc);
-    execFileSync("xcrun", ["swiftc", "-typecheck", ...swiftcFlags, MAIN_SWIFT_PATH], {
+    const swiftSources = resolveBuildShSwiftSources();
+    execFileSync("xcrun", ["swiftc", "-typecheck", ...swiftcFlags, ...swiftSources], {
       cwd: ROOT,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],

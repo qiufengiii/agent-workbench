@@ -402,7 +402,7 @@
       metaParts.push(typeMeta.label);
       if (chatTitle && chatTitle !== titleText) metaParts.push(chatTitle);
       const memberLabel = String(item.meta?.memberLabel || "").trim();
-      if (memberLabel) metaParts.push(`来自 @${memberLabel}`);
+      if (memberLabel) metaParts.push(`@${memberLabel}`);
       const qCount = Number(item.meta?.questionCount || 0);
       if (qCount > 1) metaParts.push(`共 ${qCount} 题`);
       previewText = buildQuestionPreviewText(item, titleText);
@@ -458,8 +458,8 @@
           class="inbox-dismiss-btn"
           data-inbox-dismiss="${esc(item.id)}"
           ${isDismissing ? "disabled" : ""}
-          title="忽略该事项"
-          aria-label="忽略该事项">${isDismissing ? "处理中…" : "忽略"}</button>`;
+          title="忽略"
+          aria-label="忽略">${isDismissing ? "处理中…" : "忽略"}</button>`;
     }
 
     return `
@@ -509,7 +509,7 @@
       return `
         ${undoHtml}
         <div class="inbox-empty">
-          <div class="inbox-empty-text">正在加载待处理事项…</div>
+          <div class="inbox-empty-text">加载中…</div>
         </div>`;
     }
 
@@ -554,7 +554,7 @@
             class="inbox-header-action"
             data-inbox-dismiss-batch
             ${state.batchDismissing ? "disabled" : ""}
-            title="忽略当前可清理的提醒（跳过待回答与待审批）">
+            title="忽略可清理的提醒">
             ${state.batchDismissing ? "清理中…" : "清空已读/提醒"}
           </button>`
         : "";
@@ -574,8 +574,8 @@
               class="inbox-refresh-btn${state.loading ? " is-loading" : ""}"
               data-inbox-refresh
               ${state.loading ? "disabled" : ""}
-              title="刷新待处理列表"
-              aria-label="刷新待处理列表">
+              title="刷新"
+              aria-label="刷新">
               <span class="inbox-refresh-icon" aria-hidden="true">${SVG.refresh}</span>
               <span>${state.loading ? "刷新中…" : "刷新"}</span>
             </button>

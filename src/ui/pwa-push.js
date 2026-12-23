@@ -457,19 +457,16 @@
     if (env.needsHttps) {
       return `
         <div class="pp-guide">
-          <div class="pp-guide-title">当前为非受信任 HTTP 地址，浏览器无法启用 Web Push</div>
-          <div class="pp-guide-text">请通过受信任 HTTPS 访问（例如免费 mkcert、Cloudflare Tunnel 或 Tailscale）后再开启本机推送。</div>
+          <div class="pp-guide-title">需要受信任的 HTTPS 连接</div>
+          <div class="pp-guide-text">请改用 HTTPS（mkcert、Cloudflare Tunnel 或 Tailscale）后开启推送。</div>
         </div>
       `;
     }
     if (env.isIosBrowser) {
       return `
         <div class="pp-guide">
-          <div class="pp-guide-title">iPhone / iPad 需从主屏幕图标打开才能接收推送</div>
-          <ol class="pp-guide-steps">
-            <li>点底部分享按钮，选择「添加到主屏幕」</li>
-            <li>回到桌面从「Workbench」图标打开，再回来开启本机推送</li>
-          </ol>
+          <div class="pp-guide-title">需从主屏幕打开</div>
+          <div class="pp-guide-text">点分享 → 「添加到主屏幕」，再从桌面图标打开后开启。</div>
         </div>
       `;
     }
@@ -477,15 +474,15 @@
       return `
         <div class="pp-guide">
           <div class="pp-guide-title">系统通知权限已被拦截</div>
-          <div class="pp-guide-text">请在浏览器或系统通知设置中重新允许此站点发送通知，然后重试开启。</div>
+          <div class="pp-guide-text">请在浏览器或系统设置中允许通知后重试。</div>
         </div>
       `;
     }
     if (!env.supported) {
       return `
         <div class="pp-guide">
-          <div class="pp-guide-title">当前浏览器不支持 Web Push 通知</div>
-          <div class="pp-guide-text">请使用新版 Safari（iOS 16.4+ 主屏应用）、Chrome 或 Edge 访问。</div>
+          <div class="pp-guide-title">当前浏览器不支持 Web Push</div>
+          <div class="pp-guide-text">请使用 Safari（iOS 16.4+ 主屏）、Chrome 或 Edge。</div>
         </div>
       `;
     }
@@ -493,7 +490,7 @@
       return `
         <div class="pp-guide">
           <div class="pp-guide-title">服务端尚未启用 Web Push</div>
-          <div class="pp-guide-text">未读取到 VAPID 公钥，请确认服务端已完成推送服务配置后点击刷新。</div>
+          <div class="pp-guide-text">缺少 VAPID 公钥，配置后刷新。</div>
         </div>
       `;
     }
@@ -517,7 +514,7 @@
 
     const listHtml =
       state.subscriptions.length === 0
-        ? `<div class="pp-empty-row">${state.loading && !state.loadedOnce ? "正在读取订阅设备..." : "暂无已订阅设备"}</div>`
+        ? `<div class="pp-empty-row">${state.loading && !state.loadedOnce ? "加载中..." : "暂无已订阅设备"}</div>`
         : state.subscriptions
             .map((item, idx) => {
               const isCurrent = isCurrentSubscription(item);
@@ -585,7 +582,7 @@
           </div>
         </div>
 
-        ${localPendingSync ? `<div class="pp-notice-bar" role="status">本机浏览器已有推送订阅但尚未登记到服务端，点击「开启本机推送」即可同步。</div>` : ""}
+        ${localPendingSync ? `<div class="pp-notice-bar" role="status">本机订阅未同步，点「开启本机推送」登记。</div>` : ""}
         ${guidanceHtml}
 
         <div>

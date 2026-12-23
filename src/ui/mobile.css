@@ -1064,14 +1064,14 @@ html.dark .remote-lan-row.is-selected {
     flex: 1;
     width: 100%;
     min-height: 0;
-    padding: 18px 12px calc(16px + env(safe-area-inset-bottom, 0px));
-    overflow-y: auto;
+    padding: 14px 12px max(12px, env(safe-area-inset-bottom, 0px));
+    overflow: hidden;
   }
-
   .new-chat-stage {
+    flex: 1; min-height: 0;
     width: 100%;
-    margin: auto 0;
-    gap: 18px;
+    margin: 0;
+    gap: 12px;
   }
 
   .new-chat-title {
@@ -2658,5 +2658,21 @@ html.dark .remote-lan-row.is-selected {
     height: 24px;
   }
 }
+
+@media (max-width: 680px) {
+  .cp-quick-bar {
+    gap: 4px;
+    padding: 5px 8px;
+  }
+  .cp-token-est {
+    margin-left: 0;
+    width: 100%;
+    text-align: right;
+  }
+  .cp-toolbar-links {
+    flex-wrap: wrap;
+  }
+}
+
 
 
