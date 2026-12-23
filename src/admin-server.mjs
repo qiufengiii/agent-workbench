@@ -47,8 +47,8 @@ import { createBrowserStreamWsServer } from "./browser-stream-ws.mjs";
 import {
   LockedUseManager,
   normalizeLockedUseConfig,
-  validateLockedUseConfigPatch,
 } from "./locked-use-manager.mjs";
+import { handleLockedUseRoute } from "./locked-use-routes.mjs";
 import { createWebPushManager } from "./web-push-manager.mjs";
 import { ensureSocketErrorGuard, writeHttpRejection } from "./ws-codec.mjs";
 import {
@@ -3086,7 +3086,12 @@ export function createAdminServer(options = {}) {
   const ensureRemoteBrowserLockedUseLease = async (reason = "remote_browser_command") => {
     const luCfg = lockedUseManager.getConfig();
     if (!luCfg.enabled || !luCfg.autoUnlockForRemoteBrowser) return null;
-    if (browserStreamWsServer?.isAutoUnlockSuppressed?.()) return null;
+    if (
+      browserStreamWsServer?.isAutoUnlockSuppressed?.() ||
+      lockedUseManager.isInHumanTakeoverCooldown?.()
+    ) {
+      return null;
+    }
     const ds = browserStreamWsServer?.getNativeDisplayState?.();
     const luStatus = lockedUseManager.getStatus();
     const hasExisting = luStatus.activeLeases.some(
@@ -3106,16 +3111,26 @@ export function createAdminServer(options = {}) {
       reason,
       ttlMinutes: luCfg.idleRelockMinutes,
     });
-    if (acq.ok) {
+    if (acq.ok && acq.leased !== false) {
       scheduleRemoteBrowserCmdLeaseRelease();
     }
     return acq;
   };
 
-  const syncRemoteBrowserStreamLease = async ({ active, chatId = "", reason = "" } = {}) => {
+  const syncRemoteBrowserStreamLease = async ({
+    active,
+    chatId = "",
+    reason = "",
+    relockReason = "",
+  } = {}) => {
     if (!active) {
       if (reason === "lock_mac") {
         clearRemoteBrowserCmdIdleTimer();
+        const cooldownReason =
+          typeof relockReason === "string" && relockReason.trim()
+            ? relockReason.trim()
+            : "lock_mac";
+        lockedUseManager.activateHumanTakeoverCooldown?.(cooldownReason);
         await Promise.all([
           lockedUseManager
             .releaseLease(REMOTE_BROWSER_STREAM_LEASE_ID, { reason: "lock_mac" })
@@ -3135,7 +3150,12 @@ export function createAdminServer(options = {}) {
     }
     const luCfg = lockedUseManager.getConfig();
     if (!luCfg.enabled || !luCfg.autoUnlockForRemoteBrowser) return;
-    if (browserStreamWsServer?.isAutoUnlockSuppressed?.()) return;
+    if (
+      browserStreamWsServer?.isAutoUnlockSuppressed?.() ||
+      lockedUseManager.isInHumanTakeoverCooldown?.()
+    ) {
+      return;
+    }
     const ds = browserStreamWsServer?.getNativeDisplayState?.();
     const luStatus = lockedUseManager.getStatus();
     const hasExisting = luStatus.activeLeases.some(
@@ -3162,14 +3182,20 @@ export function createAdminServer(options = {}) {
     let automationLeaseId = "";
     const luCfg = lockedUseManager.getConfig();
     const ds = browserStreamWsServer?.getNativeDisplayState?.();
-    if (luCfg.enabled && luCfg.autoUnlockForAutomations && ds?.screenLocked === true) {
+    if (
+      luCfg.enabled &&
+      luCfg.autoUnlockForAutomations &&
+      ds?.screenLocked === true &&
+      !lockedUseManager.isInHumanTakeoverCooldown?.() &&
+      !browserStreamWsServer?.isAutoUnlockSuppressed?.()
+    ) {
       const acq = await lockedUseManager
         .acquireLease({
           source: "automation",
           reason: `定时任务: ${task?.name || task?.id || "自动化任务"}`,
         })
         .catch(() => ({ ok: false }));
-      if (acq?.ok && acq.leaseId) {
+      if (acq?.ok && acq.leased !== false && acq.leaseId) {
         automationLeaseId = acq.leaseId;
       }
     }
@@ -6953,14 +6979,20 @@ export function createAdminServer(options = {}) {
         if (isAuthenticatedRemoteChat) {
           const luCfg = lockedUseManager.getConfig();
           const ds = browserStreamWsServer?.getNativeDisplayState?.();
-          if (luCfg.enabled && luCfg.autoUnlockForRemoteChat && ds?.screenLocked === true) {
+          if (
+            luCfg.enabled &&
+            luCfg.autoUnlockForRemoteChat &&
+            ds?.screenLocked === true &&
+            !lockedUseManager.isInHumanTakeoverCooldown?.() &&
+            !browserStreamWsServer?.isAutoUnlockSuppressed?.()
+          ) {
             const acq = await lockedUseManager
               .acquireLease({
                 source: "remote_chat",
                 reason: `远程对话: ${chatId}`,
               })
               .catch(() => ({ ok: false }));
-            if (acq?.ok && acq.leaseId) {
+            if (acq?.ok && acq.leased !== false && acq.leaseId) {
               remoteChatLeaseId = acq.leaseId;
             }
           }
@@ -8519,112 +8551,22 @@ export function createAdminServer(options = {}) {
       }
     }
 
-    if (method === "GET" && pathname === "/api/locked-use/status") {
-      return sendJson(res, 200, {
-        ok: true,
-        status: lockedUseManager.getStatus(),
-      });
-    }
-
-    if (method === "PUT" && pathname === "/api/locked-use/config") {
-      const body = await readJsonBody(req);
-      const validated = validateLockedUseConfigPatch(body, rawConfig.lockedUse || {});
-      if (!validated.ok) {
-        return sendJson(res, 400, { ok: false, error: validated.error });
-      }
-      await saveAndReloadConfig({ ...rawConfig, lockedUse: validated.config });
-      return sendJson(res, 200, {
-        ok: true,
-        config: validated.config,
-        status: lockedUseManager.getStatus(),
-      });
-    }
-
-    if (method === "POST" && pathname === "/api/locked-use/preflight") {
-      const preflight = await lockedUseManager.runPreflight();
-      return sendJson(res, 200, {
-        ok: true,
-        preflight,
-        status: lockedUseManager.getStatus(),
-      });
-    }
-
-    if (method === "POST" && pathname === "/api/locked-use/unlock") {
-      const body = await readJsonBody(req);
-      const luCfg = lockedUseManager.getConfig();
-      if (!luCfg.enabled) {
-        return sendJson(res, 403, {
-          ok: false,
-          code: "LOCKED_USE_DISABLED",
-          error: "Locked Use 未启用",
-        });
-      }
-      const isAuto = body?.auto === true;
-      const source =
-        typeof body?.source === "string" && body.source.trim() ? body.source.trim() : "manual";
-      if (isAuto && source === "remote_browser") {
-        if (!luCfg.autoUnlockForRemoteBrowser) {
-          return sendJson(res, 403, {
-            ok: false,
-            code: "AUTO_UNLOCK_DISABLED",
-            error: "远程浏览器自动解锁已关闭",
-            status: lockedUseManager.getStatus(),
-          });
-        }
-        if (browserStreamWsServer?.isAutoUnlockSuppressed?.()) {
-          return sendJson(res, 409, {
-            ok: false,
-            code: "AUTO_UNLOCK_SUPPRESSED",
-            error: "已手动锁定 Mac",
-            status: lockedUseManager.getStatus(),
-          });
-        }
-      }
-      if (!isAuto) {
-        browserStreamWsServer?.clearManualLockSuppression?.();
-      }
-      const outcome = await lockedUseManager.acquireLease({
-        leaseId: typeof body?.leaseId === "string" ? body.leaseId : "",
-        source,
-        reason: typeof body?.reason === "string" ? body.reason : "手动受控解锁",
-        ttlMinutes: body?.ttlMinutes,
-      });
-      if (!outcome.ok) {
-        return sendJson(res, outcome.statusCode || 503, {
-          ok: false,
-          code: outcome.code || "LOCKED_USE_FAILED",
-          error: outcome.error || "受控解锁失败",
-          status: lockedUseManager.getStatus(),
-        });
-      }
-      return sendJson(res, 200, {
-        ok: true,
-        leaseId: outcome.leaseId,
-        reused: Boolean(outcome.reused),
-        activeLeaseCount: outcome.activeLeaseCount,
-        status: outcome.status || lockedUseManager.getStatus(),
-      });
-    }
-
-    if (method === "POST" && pathname === "/api/locked-use/release") {
-      const body = await readJsonBody(req);
-      const outcome = await lockedUseManager.releaseLease(
-        typeof body?.leaseId === "string" ? body.leaseId : "",
-        {
-          relockNow: Boolean(body?.relockNow),
-          reason: typeof body?.reason === "string" ? body.reason : "manual_release",
-        },
-      );
-      return sendJson(res, outcome.ok ? 200 : outcome.statusCode || 500, outcome);
-    }
-
-    if (method === "POST" && pathname === "/api/locked-use/relock") {
-      const body = await readJsonBody(req);
-      clearRemoteBrowserCmdIdleTimer();
-      const outcome = await lockedUseManager.forceRelock(
-        typeof body?.reason === "string" && body.reason.trim() ? body.reason.trim() : "manual_relock",
-      );
-      return sendJson(res, outcome.ok ? 200 : outcome.statusCode || 503, outcome);
+    if (
+      await handleLockedUseRoute({
+        req,
+        res,
+        method,
+        pathname,
+        readJsonBody,
+        sendJson,
+        lockedUseManager,
+        getRawConfig: () => rawConfig,
+        saveAndReloadConfig,
+        getBrowserStreamWsServer: () => browserStreamWsServer,
+        clearRemoteBrowserCmdIdleTimer,
+      })
+    ) {
+      return;
     }
 
     if (method === "GET" && pathname === "/api/remote/info") {

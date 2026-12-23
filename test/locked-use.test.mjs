@@ -14,6 +14,7 @@ import {
   LockedUseManager,
   defaultGetMacConsoleSessionInfo,
   fallbackLockWithVerification,
+  isHumanTakeoverRelockReason,
   normalizeLockedUseConfig,
   validateLockedUseConfigPatch,
 } from "../src/locked-use-manager.mjs";
@@ -2272,6 +2273,284 @@ test("QA regressions: acquireLease does not race with unlocking stale-marker rec
       assert.equal(relManualFail.relocked, true);
       assert.equal(fallbackCalls, 3);
       assert.equal(fs.existsSync(markerPath), false);
+    } finally {
+      mgr.dispose();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("humanTakeoverCooldownSeconds config, isHumanTakeoverRelockReason, cooldown gate, _opQueue race, expiry, and already_unlocked", async () => {
+  // 1. Config normalization & validation
+  assert.equal(DEFAULT_LOCKED_USE_CONFIG.humanTakeoverCooldownSeconds, 60);
+  assert.equal(normalizeLockedUseConfig({ humanTakeoverCooldownSeconds: -5 }).humanTakeoverCooldownSeconds, 0);
+  assert.equal(normalizeLockedUseConfig({ humanTakeoverCooldownSeconds: 999 }).humanTakeoverCooldownSeconds, 600);
+  assert.equal(normalizeLockedUseConfig({ humanTakeoverCooldownSeconds: 0 }).humanTakeoverCooldownSeconds, 0);
+  assert.equal(validateLockedUseConfigPatch({ humanTakeoverCooldownSeconds: -1 }).ok, false);
+  assert.equal(validateLockedUseConfigPatch({ humanTakeoverCooldownSeconds: 601 }).ok, false);
+  assert.equal(validateLockedUseConfigPatch({ humanTakeoverCooldownSeconds: 0 }).ok, true);
+  assert.equal(validateLockedUseConfigPatch({ humanTakeoverCooldownSeconds: 600 }).ok, true);
+  assert.equal(validateLockedUseConfigPatch({ humanTakeoverCooldownSeconds: 90 }).config.humanTakeoverCooldownSeconds, 90);
+
+  // 2. Pure reason classifier
+  for (const r of [
+    "physical_input_10",
+    "physical_mouse_moved",
+    "  PHYSICAL_KEYBOARD  ",
+    "manual_relock",
+    "lock_mac",
+    "remote_soft_lock_command",
+    "remote_locked_use_relock",
+  ]) {
+    assert.equal(isHumanTakeoverRelockReason(r), true, `expected human takeover reason: ${r}`);
+  }
+  for (const r of [
+    "",
+    null,
+    "remote_browser_idle",
+    "lease_expired",
+    "max_session_timeout_5m",
+    "idle_relock_timeout_300s",
+    "viewer_closed",
+    "automation_finished",
+    "app_ctl_stop",
+    "server_shutdown",
+    "startup_recovery_stale_marker",
+    "backend_ws_disconnected",
+    "config_disabled",
+    "emergency",
+    "manual_test",
+  ]) {
+    assert.equal(isHumanTakeoverRelockReason(r), false, `expected system relock reason: ${r}`);
+  }
+
+  // 3. Cooldown gate, native sync, non-extending heartbeats, expiry, manual bypass, and already_unlocked
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-lu-cooldown-"));
+  const markerPath = path.join(tmpDir, "state", "locked-use-active.json");
+  try {
+    let nowMs = 1_700_000_000_000;
+    let screenLocked = true;
+    let lockedUseActive = false;
+    let phase = "idle";
+    let lastRelockReason = "";
+    let nativeCooldownUntil = null;
+    let nativeCooldownReason = "";
+    let nativeInCooldown = null;
+    let unlockMode = "normal"; // "normal" | "already_unlocked"
+    let gateRelease = null;
+    const sent = [];
+
+    const mockWs = {
+      isNativeConnected: () => true,
+      getNativeDisplayState: () => ({ screenLocked, lockedUseActive, stateReported: true, updatedAt: nowMs }),
+      getLockedUseState: () => ({
+        active: lockedUseActive,
+        lockedUseActive,
+        state: phase,
+        lastRelockReason,
+        cooldownUntil: nativeCooldownUntil,
+        cooldownReason: nativeCooldownReason,
+        inHumanTakeoverCooldown: nativeInCooldown,
+        updatedAt: nowMs,
+      }),
+      pushLockedUseConfig: () => true,
+      sendLockedUseCommand: async (payload) => {
+        sent.push(payload);
+        if (payload.type === "locked_use_unlock") {
+          if (gateRelease) {
+            await gateRelease;
+          }
+          if (unlockMode === "already_unlocked") {
+            screenLocked = false;
+            lockedUseActive = false;
+            phase = "idle";
+            return { ok: true, code: "already_unlocked", screenLocked: false, lockedUseActive: false, state: "idle" };
+          }
+          screenLocked = false;
+          lockedUseActive = true;
+          phase = "active";
+          return { ok: true, screenLocked: false, lockedUseActive: true, state: "active" };
+        }
+        if (payload.type === "locked_use_relock") {
+          screenLocked = true;
+          lockedUseActive = false;
+          phase = "idle";
+          lastRelockReason = payload.reason;
+          return { ok: true, screenLocked: true, lockedUseActive: false, state: "idle" };
+        }
+        if (payload.type === "locked_use_release") {
+          if (payload.relockNow) {
+            screenLocked = true;
+            lockedUseActive = false;
+            phase = "idle";
+            lastRelockReason = payload.reason;
+          }
+          return { ok: true, screenLocked, lockedUseActive, state: phase };
+        }
+        return { ok: true };
+      },
+    };
+
+    const mgr = new LockedUseManager({
+      config: { enabled: true, humanTakeoverCooldownSeconds: 60 },
+      dataDir: tmpDir,
+      wsServer: mockWs,
+      now: () => nowMs,
+    });
+
+    try {
+      // 3a. physical_input_10 without native cooldownUntil activates local 60s cooldown
+      lastRelockReason = "physical_input_10";
+      mgr.handleNativeStateUpdate();
+      assert.equal(mgr.isInHumanTakeoverCooldown(), true);
+      assert.equal(mgr.getStatus().cooldownUntil, nowMs + 60_000);
+      assert.equal(mgr.getStatus().cooldownRemainingMs, 60_000);
+      assert.equal(mgr.getStatus().cooldownReason, "physical_input_10");
+      assert.equal(mgr.getStatusSummary().inHumanTakeoverCooldown, true);
+      assert.equal(mgr.getStatusSummary().cooldownUntil, nowMs + 60_000);
+      assert.equal(mgr.getStatusSummary().cooldownReason, "physical_input_10");
+
+      // All automatic sources rejected with 409 HUMAN_TAKEOVER_COOLDOWN and zero unlock commands
+      for (const src of ["remote_browser", "automation", "remote_chat"]) {
+        const denied = await mgr.acquireLease({ source: src, reason: `auto ${src}` });
+        assert.equal(denied.ok, false);
+        assert.equal(denied.statusCode, 409);
+        assert.equal(denied.code, "HUMAN_TAKEOVER_COOLDOWN");
+        assert.equal(denied.cooldownUntil, nowMs + 60_000);
+        assert.equal(denied.cooldownReason, "physical_input_10");
+      }
+      assert.equal(sent.filter((m) => m.type === "locked_use_unlock").length, 0);
+      assert.equal(mgr.getStatus().activeLeaseCount, 0);
+      assert.equal(fs.existsSync(markerPath), false);
+
+      // Heartbeat 10s later with same physical_input_10 must NOT extend cooldown
+      nowMs += 10_000;
+      mgr.handleNativeStateUpdate();
+      assert.equal(mgr.getStatus().cooldownUntil, 1_700_000_060_000);
+      assert.equal(mgr.getStatus().cooldownRemainingMs, 50_000);
+
+      // Native cooldownUntil later than local extends monotonically (never regresses)
+      nativeCooldownUntil = nowMs + 75_000;
+      nativeCooldownReason = "physical_mouse_moved";
+      nativeInCooldown = true;
+      mgr.handleNativeStateUpdate();
+      assert.equal(mgr.getStatus().cooldownUntil, nowMs + 75_000);
+      nativeCooldownUntil = nowMs + 5_000;
+      mgr.handleNativeStateUpdate();
+      assert.equal(mgr.getStatus().cooldownUntil, nowMs + 75_000);
+
+      // Explicit manual unlock breaks through cooldown and passes allowDuringCooldown: true
+      const manualRes = await mgr.acquireLease({ source: "manual", reason: "user override" });
+      assert.equal(manualRes.ok, true);
+      assert.equal(mgr.isInHumanTakeoverCooldown(), false);
+      const lastUnlockMsg = sent.filter((m) => m.type === "locked_use_unlock").at(-1);
+      assert.equal(lastUnlockMsg.allowDuringCooldown, true);
+      await mgr.releaseLease(manualRes.leaseId, { relockNow: true, reason: "remote_browser_idle" });
+
+      // 3b. System auto-relock reasons do NOT trigger cooldown
+      nativeCooldownUntil = null;
+      nativeCooldownReason = "";
+      nativeInCooldown = null;
+      for (const sysReason of ["remote_browser_idle", "lease_expired", "max_session_timeout_5m"]) {
+        screenLocked = true;
+        lockedUseActive = false;
+        phase = "idle";
+        lastRelockReason = sysReason;
+        mgr.handleNativeStateUpdate();
+        assert.equal(mgr.isInHumanTakeoverCooldown(), false, `system reason must not trigger cooldown: ${sysReason}`);
+      }
+      const autoAfterSys = await mgr.acquireLease({ source: "automation", reason: "scheduled" });
+      assert.equal(autoAfterSys.ok, true);
+      await mgr.releaseLease(autoAfterSys.leaseId, { relockNow: true, reason: "automation_finished" });
+
+      // 3c. Cooldown natural expiry restores auto-unlock (stale lastRelockReason must not re-arm)
+      lastRelockReason = "physical_mouse_moved";
+      mgr.handleNativeStateUpdate();
+      assert.equal(mgr.isInHumanTakeoverCooldown(), true);
+      nowMs += 60_001;
+      mgr.handleNativeStateUpdate();
+      assert.equal(mgr.isInHumanTakeoverCooldown(), false);
+      const autoAfterExpiry = await mgr.acquireLease({ source: "remote_browser", reason: "post cooldown" });
+      assert.equal(autoAfterExpiry.ok, true);
+      await mgr.releaseLease(autoAfterExpiry.leaseId, { relockNow: true, reason: "remote_browser_idle" });
+
+      // 3d. User manually unlocks desktop -> clears cooldown immediately
+      lastRelockReason = "physical_input_10";
+      mgr.handleNativeStateUpdate();
+      assert.equal(mgr.isInHumanTakeoverCooldown(), true);
+      screenLocked = false;
+      lockedUseActive = false;
+      phase = "idle";
+      mgr.handleNativeStateUpdate();
+      assert.equal(mgr.isInHumanTakeoverCooldown(), false);
+
+      // 3e. Synchronous forceRelock("manual_relock") blocks already-queued eval inside _opQueue
+      screenLocked = true;
+      lockedUseActive = false;
+      phase = "idle";
+      lastRelockReason = "";
+      let unblockQueue;
+      gateRelease = new Promise((resolve) => {
+        unblockQueue = resolve;
+      });
+      const unlocksBeforeRace = sent.filter((m) => m.type === "locked_use_unlock").length;
+      const inFlight = mgr.acquireLease({ leaseId: "busy", source: "manual", reason: "hold queue" });
+      await waitForCondition(() => sent.filter((m) => m.type === "locked_use_unlock").length === unlocksBeforeRace + 1);
+      const queuedEval = mgr.acquireLease({ leaseId: "eval_after", source: "remote_browser", reason: "eval" });
+      const relockPromise = mgr.forceRelock("manual_relock");
+      // Must be active SYNCHRONOUSLY before _opQueue advances!
+      assert.equal(mgr.isInHumanTakeoverCooldown(), true);
+      assert.equal(mgr.getStatus().cooldownReason, "manual_relock");
+      gateRelease = null;
+      unblockQueue();
+      const [busyRes, evalRes, relockRes] = await Promise.all([inFlight, queuedEval, relockPromise]);
+      assert.equal(busyRes.ok, true);
+      assert.equal(evalRes.ok, false);
+      assert.equal(evalRes.statusCode, 409);
+      assert.equal(evalRes.code, "HUMAN_TAKEOVER_COOLDOWN");
+      assert.equal(relockRes.ok, true);
+      assert.equal(
+        sent.filter((m) => m.type === "locked_use_unlock").length,
+        unlocksBeforeRace + 1,
+        "queued eval behind busy op must be blocked by synchronous manual_relock cooldown",
+      );
+
+      // 3f. Native already_unlocked creates NO lease, NO marker, and clears cooldown
+      screenLocked = true;
+      lockedUseActive = false;
+      phase = "idle";
+      unlockMode = "already_unlocked";
+      const alreadyRes = await mgr.acquireLease({
+        leaseId: "should_not_exist",
+        source: "remote_browser",
+        allowDuringCooldown: true,
+      });
+      assert.equal(alreadyRes.ok, true);
+      assert.equal(alreadyRes.leased, false);
+      assert.equal(alreadyRes.alreadyUnlockedByUser, true);
+      assert.equal(alreadyRes.leaseId, "");
+      assert.equal(alreadyRes.reused, false);
+      assert.equal(alreadyRes.activeLeaseCount, 0);
+      assert.equal(mgr.getStatus().activeLeaseCount, 0);
+      assert.equal(mgr.isInHumanTakeoverCooldown(), false);
+      assert.equal(fs.existsSync(markerPath), false);
+
+      // 3g. humanTakeoverCooldownSeconds: 0 clears active cooldown and disables automatic activation
+      mgr.activateHumanTakeoverCooldown("manual_relock");
+      assert.equal(mgr.isInHumanTakeoverCooldown(), true);
+      mgr.applyConfig({ humanTakeoverCooldownSeconds: 0 });
+      assert.equal(mgr.isInHumanTakeoverCooldown(), false);
+      assert.equal(mgr.getStatus().cooldownUntil, null);
+      assert.equal(mgr.getStatus().cooldownReason, "");
+      screenLocked = true;
+      lockedUseActive = false;
+      phase = "idle";
+      lastRelockReason = "physical_input_10";
+      mgr.handleNativeStateUpdate();
+      assert.equal(mgr.isInHumanTakeoverCooldown(), false);
+      await mgr.forceRelock("manual_relock");
+      assert.equal(mgr.isInHumanTakeoverCooldown(), false);
     } finally {
       mgr.dispose();
     }
