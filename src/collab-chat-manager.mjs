@@ -46,13 +46,15 @@ import {
   normalizeChatRefAttachment,
   searchReferenceableChats,
 } from "./chat-reference.mjs";
-import { DEFAULT_MEMORY_CONFIG, normalizeMemoryConfig } from "./memory-store.mjs";
+import { normalizeMemoryConfig } from "./memory-store.mjs";
+import { formatMemoryLookupResultForPrompt, resolveChatRepoKey, retrieveMemories } from "./memory-retriever.mjs";
 import {
-  buildRetrievalQueryFromChat,
-  formatMemoryLookupResultForPrompt,
-  resolveChatRepoKey,
-  retrieveMemories,
-} from "./memory-retriever.mjs";
+  MAX_INJECTED_MEMORIES_LOG,
+  handleSaveMemoryWithDedupe,
+  normalizeInjectedMemoryIds,
+  runTurnMemoryRecall,
+  seedMemberInjectedMemoryIds,
+} from "./memory/turn-memory-injector.mjs";
 import {
   formatAskUserAnswerText,
   generateAskUserQuestionId,
@@ -2475,6 +2477,7 @@ export class CollabChatManager {
     // - Ring-buffer performance & token telemetry collector
     this._injectedCapabilityPacks = new Map(); // key -> Set<string>
     this._injectedCapabilityPackConvIds = new Map(); // key -> conversationId
+    this._injectedMemoryIds = new Map(); // key -> Set<string>
     this._pooledSessionMeta = new WeakMap(); // session -> { provider, profileKey }
     this._contextDelta = new ContextDeltaTracker();
     this.sessionPoolManager = this._hasExplicitSessionPool
@@ -2973,15 +2976,61 @@ export class CollabChatManager {
     }
   }
 
+  _getMemberInjectedMemoryIds(key, member = null, chat = null) {
+    let idSet = this._injectedMemoryIds.get(key);
+    if (!idSet) {
+      idSet = new Set();
+      this._injectedMemoryIds.set(key, idSet);
+    }
+    const seeded = seedMemberInjectedMemoryIds(member, chat);
+    for (const id of seeded) idSet.add(id);
+    if (member && typeof member === "object" && !Array.isArray(member.injectedMemoryIds) && idSet.size > 0) {
+      member.injectedMemoryIds = Array.from(idSet);
+    }
+    return idSet;
+  }
+
+  _recordMemberInjectedMemoryIds(chat, key, member, ids = [], { persist = false } = {}) {
+    const idSet = this._getMemberInjectedMemoryIds(key, member, chat);
+    let changed = false;
+    for (const id of normalizeInjectedMemoryIds(ids)) {
+      if (!idSet.has(id)) { idSet.add(id); changed = true; }
+    }
+    if (member && typeof member === "object") {
+      const next = Array.from(idSet);
+      const prev = Array.isArray(member.injectedMemoryIds) ? member.injectedMemoryIds : null;
+      if (!prev || prev.length !== next.length || prev.some((x, i) => x !== next[i])) {
+        member.injectedMemoryIds = next;
+        changed = true;
+      }
+    }
+    if (changed && persist && chat) this._persistChat(chat, { urgent: false, debounceMs: 80 });
+    return idSet;
+  }
+
+  _restoreMemberInjectedMemoryIds(key, member, snapshot) {
+    if (Array.isArray(snapshot)) {
+      const norm = normalizeInjectedMemoryIds(snapshot);
+      if (norm.length > 0) this._injectedMemoryIds.set(key, new Set(norm));
+      else this._injectedMemoryIds.delete(key);
+      if (member && typeof member === "object") member.injectedMemoryIds = norm;
+    } else {
+      this._injectedMemoryIds.delete(key);
+      if (member && typeof member === "object") delete member.injectedMemoryIds;
+    }
+  }
+
   _resetMemberPromptState(key, member = null) {
     if (key) {
       this._primed.delete(key);
       this._injectedCapabilityPacks.delete(key);
       this._injectedCapabilityPackConvIds.delete(key);
+      this._injectedMemoryIds.delete(key);
       this._contextDelta.reset(key);
     }
     if (member && typeof member === "object") {
       member.injectedCapabilityPacks = [];
+      member.injectedMemoryIds = [];
     }
   }
 
@@ -4062,6 +4111,9 @@ export class CollabChatManager {
             ...(Array.isArray(m.injectedCapabilityPacks)
               ? { injectedCapabilityPacks: normalizeInjectedCapabilityPacks(m.injectedCapabilityPacks) }
               : {}),
+            ...(Array.isArray(m.injectedMemoryIds)
+              ? { injectedMemoryIds: normalizeInjectedMemoryIds(m.injectedMemoryIds) }
+              : {}),
             conversationId: nextConvId,
             specialty: normalizeSpecialty(m.specialty),
             ownedPaths: normalizeOwnedPaths(m.ownedPaths),
@@ -4240,7 +4292,7 @@ export class CollabChatManager {
       resources: Array.isArray(c.resources) ? c.resources : [],
       pendingQuestions: isArchived ? [] : this._normalizePendingQuestionsList(id, c.pendingQuestions),
       questionHistory: Array.isArray(c.questionHistory) ? c.questionHistory.slice(-MAX_QUESTION_HISTORY) : [],
-      injectedMemories: Array.isArray(c.injectedMemories) ? c.injectedMemories.slice(-24) : [],
+      injectedMemories: Array.isArray(c.injectedMemories) ? c.injectedMemories.slice(-MAX_INJECTED_MEMORIES_LOG) : [],
     };
   }
 
@@ -4561,6 +4613,7 @@ export class CollabChatManager {
       cumulativeUsage: null,
       compactedSummary: "",
       injectedCapabilityPacks: [],
+      injectedMemoryIds: [],
       status: "idle",
       createdAt: Date.now(),
     };
@@ -5887,6 +5940,7 @@ export class CollabChatManager {
       cumulativeUsage: null,
       compactedSummary: "",
       injectedCapabilityPacks: [],
+      injectedMemoryIds: [],
       status: "idle",
       createdAt: Date.now(),
     };
@@ -6508,6 +6562,7 @@ export class CollabChatManager {
       cumulativeUsage: null,
       compactedSummary: "",
       injectedCapabilityPacks: [],
+      injectedMemoryIds: [],
       status: "idle",
       createdAt: Date.now(),
       ...(peerMr ? { peerMr } : {}),
@@ -7310,6 +7365,7 @@ export class CollabChatManager {
     member.cumulativeUsage = null;
     member.compactedSummary = "";
     member.injectedCapabilityPacks = [];
+    member.injectedMemoryIds = [];
     this._settleRunningBatchTasksForMember(chat, memberId, "aborted", "重置角色上下文");
     this._appendTimeline(chat, {
       kind: "system",
@@ -8944,6 +9000,7 @@ export class CollabChatManager {
       attachments = [],
       mentionedMembers = [],
       tierClassificationPrompt = "",
+      skipIncrementalMemoryRecall = false,
       deferDrain = false,
     } = {},
   ) {
@@ -9014,6 +9071,7 @@ export class CollabChatManager {
         attachments: Array.isArray(attachments) ? attachments : [],
         mentionedMembers: Array.isArray(mentionedMembers) ? mentionedMembers : [],
         tierClassificationPrompt: String(tierClassificationPrompt || ""),
+        skipIncrementalMemoryRecall: Boolean(skipIncrementalMemoryRecall),
         queuedAt: resolvedQueuedAt,
         snippet: cleanOriginalPrompt.replace(/\s+/g, " ").trim().slice(0, 300),
         resolve,
@@ -9155,6 +9213,7 @@ export class CollabChatManager {
           promptEstimatedTokens: null,
           promptLegacyTokens: null,
           snapshotTokens: null,
+          memoryRecall: null,
           recorded: false,
         };
         const recordTurnTelemetry = ({ failed = false } = {}) => {
@@ -9198,6 +9257,11 @@ export class CollabChatManager {
           let turnSessionReusable = false;
           let packsBeforeTurn = undefined;
           let packsUpdatedInTurn = false;
+          let memIdsBeforeTurn = undefined;
+          let memIdsUpdatedInTurn = false;
+          let injectedMemoriesBeforeTurn = undefined;
+          let memLogUpdatedInTurn = false;
+          let wasPrimedBeforeTurn = false;
           try {
             if (this._stopping || this._stopped) {
               rt.busy = false;
@@ -9392,7 +9456,9 @@ export class CollabChatManager {
               if (trackedConvId && trackedConvId !== attemptedResumeId) {
                 this._injectedCapabilityPacks.delete(key);
                 this._injectedCapabilityPackConvIds.delete(key);
+                this._injectedMemoryIds.delete(key);
                 delete member.injectedCapabilityPacks;
+                member.injectedMemoryIds = [];
               }
             }
             let session = null;
@@ -9421,70 +9487,39 @@ export class CollabChatManager {
                 rawCfg?.collab?.legacyFullPrompt === true ||
                 this._config.legacyFullPrompt === true,
             );
-            const wasPrimedBeforeTurn = this._primed.has(key);
+            wasPrimedBeforeTurn = this._primed.has(key);
             const promptParts = [];
 
-            packsBeforeTurn = Array.isArray(member.injectedCapabilityPacks)
-              ? [...member.injectedCapabilityPacks]
-              : undefined;
+            packsBeforeTurn = Array.isArray(member.injectedCapabilityPacks) ? [...member.injectedCapabilityPacks] : undefined;
+            memIdsBeforeTurn = Array.isArray(member.injectedMemoryIds) ? [...member.injectedMemoryIds] : undefined;
+            injectedMemoriesBeforeTurn = Array.isArray(chat.injectedMemories) ? chat.injectedMemories.map((m) => ({ ...m })) : undefined;
+            memLogUpdatedInTurn = false;
             const isLegacyUntrackedResume =
               !isExternalProvider && Boolean(attemptedResumeId) && !Array.isArray(member.injectedCapabilityPacks);
+            const emitMemoryDeltaIfNeeded = (res) => {
+              if (res?.newlyInjectedIds?.length > 0) {
+                this._recordMemberInjectedMemoryIds(chat, key, member, res.newlyInjectedIds, { persist: true });
+                memIdsUpdatedInTurn = true;
+              }
+              if (res?.addedLogEntries) {
+                memLogUpdatedInTurn = true;
+                this._emitChatMetaDelta(chat, { injectedMemories: chat.injectedMemories }, chat.updatedAt);
+                this._emitChatUpdated(chat, { persist: true, deltaCovered: true });
+              }
+            };
 
             if (!wasPrimedBeforeTurn) {
-              let retrievedMemoryPayload = null;
-              if (this.deps.memoryStore && this._memoryConfig?.enabled !== false) {
-                try {
-                  const repoMap = rawCfg?.mrReview?.repoMap || {};
-                  const repoKey = resolveChatRepoKey(chat, { member, repoMap });
-                  const retrievalQuery = buildRetrievalQueryFromChat(chat, effectiveTriggerText);
-                  const retrieved = retrieveMemories(this.deps.memoryStore, {
-                    query: retrievalQuery,
-                    repoKey,
-                    role: member.role,
-                    maxItems:
-                      this._memoryConfig?.maxInjectedMemories ?? DEFAULT_MEMORY_CONFIG.maxInjectedMemories,
-                    maxWorkflowIndex:
-                      this._memoryConfig?.maxInjectedWorkflowIndex ??
-                      DEFAULT_MEMORY_CONFIG.maxInjectedWorkflowIndex,
-                    maxChars:
-                      this._memoryConfig?.maxInjectedChars ?? DEFAULT_MEMORY_CONFIG.maxInjectedChars,
-                    minRelevanceScore:
-                      this._memoryConfig?.minRelevanceScore ?? DEFAULT_MEMORY_CONFIG.minRelevanceScore,
-                    mode: "collab",
-                  });
-                  retrievedMemoryPayload = retrieved;
-                  if (retrieved.promptText) {
-                    this.deps.memoryStore.recordHits(retrieved.injectedIds);
-                    chat.injectedMemories = Array.isArray(chat.injectedMemories) ? chat.injectedMemories : [];
-                    const existingMap = new Map(chat.injectedMemories.map((m) => [m.id, m]));
-                    let addedAny = false;
-                    for (const mem of retrieved.selected) {
-                      if (!existingMap.has(mem.id)) {
-                        chat.injectedMemories.push({
-                          id: mem.id,
-                          kind: mem.kind,
-                          scope: mem.scope,
-                          repoKey: mem.repoKey || "",
-                          title: mem.title,
-                          summary: mem.summary,
-                          memberLabel: member.label,
-                          injectedAt: Date.now(),
-                        });
-                        existingMap.set(mem.id, true);
-                        addedAny = true;
-                      }
-                    }
-                    if (chat.injectedMemories.length > 24) {
-                      chat.injectedMemories = chat.injectedMemories.slice(-24);
-                    }
-                    if (addedAny) {
-                      this._emitChatMetaDelta(chat, { injectedMemories: chat.injectedMemories }, chat.updatedAt);
-                      this._emitChatUpdated(chat, { persist: true, deltaCovered: true });
-                    }
-                  }
-                } catch (memErr) {
-                  this.logger.warn?.(`[collab] memory retrieval failed for ${member.label}: ${memErr.message}`);
-                }
+              let memRes = null;
+              try {
+                memRes = runTurnMemoryRecall({
+                  memoryStore: this.deps.memoryStore, memoryConfig: this._memoryConfig, rawConfig: rawCfg,
+                  chat, member, effectiveTriggerText, wasPrimedBeforeTurn: false,
+                  memberInjectedIds: this._getMemberInjectedMemoryIds(key, member, chat), logger: this.logger,
+                });
+                turnTelemetry.memoryRecall = memRes.diagnostics;
+                emitMemoryDeltaIfNeeded(memRes);
+              } catch (memErr) {
+                this.logger.warn?.(`[collab] memory retrieval failed for ${member.label}: ${memErr.message}`);
               }
 
               const packSet = this._getMemberInjectedCapabilityPacks(key, member);
@@ -9494,23 +9529,15 @@ export class CollabChatManager {
                 config: rawCfg,
                 triggerPrompt: effectiveTriggerText,
                 activeWatches: activeBrowserWatches,
-                retrievedMemories: retrievedMemoryPayload,
+                retrievedMemories: memRes?.retrieved || null,
                 injectedPacks: packSet,
                 compactMode: !legacyFullPrompt,
                 returnMeta: true,
               });
               // Record immediately so self-check retries or restart + --resume never duplicate L1 packs.
-              this._recordMemberInjectedCapabilityPacks(
-                chat,
-                key,
-                member,
-                compiledPrompt.newlyInjectedPacks || [],
-                { persist: true },
-              );
+              this._recordMemberInjectedCapabilityPacks(chat, key, member, compiledPrompt.newlyInjectedPacks || [], { persist: true });
               packsUpdatedInTurn = true;
-              if (attemptedResumeId) {
-                this._injectedCapabilityPackConvIds.set(key, attemptedResumeId);
-              }
+              if (attemptedResumeId) this._injectedCapabilityPackConvIds.set(key, attemptedResumeId);
               turnTelemetry.promptEstimatedTokens = compiledPrompt.estimatedTokens;
               turnTelemetry.promptLegacyTokens = compiledPrompt.legacyBaselineTokens;
 
@@ -9518,46 +9545,43 @@ export class CollabChatManager {
               if (member.compactedSummary) {
                 promptParts.push(`【上阶段上下文压缩交接摘要（/compact）】\n${member.compactedSummary}`);
               }
-              if (retrievedMemoryPayload?.promptText) {
-                promptParts.push(retrievedMemoryPayload.promptText);
-              }
+              if (memRes?.promptText) promptParts.push(memRes.promptText);
             } else {
+              let incMemRes = null;
+              try {
+                incMemRes = runTurnMemoryRecall({
+                  memoryStore: this.deps.memoryStore, memoryConfig: this._memoryConfig, rawConfig: rawCfg,
+                  chat, member, effectiveTriggerText, wasPrimedBeforeTurn: true,
+                  isVerificationRetry: verifyAttempts > 0, isResumeFallback: Boolean(resumeFallbackPrompt),
+                  skipIncrementalRecall: Boolean(job.skipIncrementalMemoryRecall),
+                  memberInjectedIds: this._getMemberInjectedMemoryIds(key, member, chat), logger: this.logger,
+                });
+                turnTelemetry.memoryRecall = incMemRes.diagnostics;
+                emitMemoryDeltaIfNeeded(incMemRes);
+              } catch (memErr) {
+                this.logger.warn?.(`[collab] incremental memory retrieval failed for ${member.label}: ${memErr.message}`);
+              }
+              if (incMemRes?.promptText) promptParts.push(incMemRes.promptText);
+
               const packSet = this._getMemberInjectedCapabilityPacks(key, member);
               const incCap = compileIncrementalCapabilityPrompt({
-                chat,
-                member,
-                workspace,
-                triggerPrompt: effectiveTriggerText,
-                activeWatches: activeBrowserWatches,
-                retrievedMemories: null,
-                injectedPacks: packSet,
+                chat, member, workspace, triggerPrompt: effectiveTriggerText,
+                activeWatches: activeBrowserWatches, retrievedMemories: incMemRes?.retrieved || null, injectedPacks: packSet,
               });
               if (incCap.prompt) {
                 promptParts.push(incCap.prompt);
-                this._recordMemberInjectedCapabilityPacks(
-                  chat,
-                  key,
-                  member,
-                  incCap.newlyInjectedPacks || [],
-                  { persist: true },
-                );
+                this._recordMemberInjectedCapabilityPacks(chat, key, member, incCap.newlyInjectedPacks || [], { persist: true });
                 packsUpdatedInTurn = true;
                 turnTelemetry.promptEstimatedTokens = estimateTokenCount(incCap.prompt);
               }
               if (isLegacyUntrackedResume) {
-                // Resumed sessions from older builds (predating member.injectedCapabilityPacks)
-                // may predate the App scheduling protocol; backfill once without clearing tracked packs.
-                if (!packSet.has("automation")) {
-                  promptParts.push(AUTOMATION_ACTION_PROMPT);
-                  this._recordMemberInjectedCapabilityPacks(chat, key, member, ["automation"], { persist: true });
-                } else {
-                  this._recordMemberInjectedCapabilityPacks(chat, key, member, [], { persist: true });
-                }
+                // Resumed sessions from older builds may predate the App scheduling protocol; backfill once.
+                const backfill = packSet.has("automation") ? [] : ["automation"];
+                if (backfill.length > 0) promptParts.push(AUTOMATION_ACTION_PROMPT);
+                this._recordMemberInjectedCapabilityPacks(chat, key, member, backfill, { persist: true });
                 packsUpdatedInTurn = true;
               }
-              if (attemptedResumeId) {
-                this._injectedCapabilityPackConvIds.set(key, attemptedResumeId);
-              }
+              if (attemptedResumeId) this._injectedCapabilityPackConvIds.set(key, attemptedResumeId);
             }
 
             // 4. Hash-Diff incremental chat context snapshot (skips redundant static blocks on follow-up turns)
@@ -10149,6 +10173,7 @@ export class CollabChatManager {
                   fromLabel: combinedFromLabel,
                   ownerEntryId: msgEntry.id,
                   isAutoHandoff: true,
+                  skipIncrementalMemoryRecall: true,
                   interrupt: false,
                 }).catch((err) => {
                   this.logger.error?.(
@@ -10468,10 +10493,18 @@ export class CollabChatManager {
             if (errConvId) {
               this._recordMemberConversationId(chat, member, errConvId);
             }
-            // If a cold un-primed turn failed before establishing any server conversation,
-            // restore tracked packs so the next fresh turn still injects required L1 packs.
-            if (packsUpdatedInTurn && !String(member.conversationId || "").trim() && !this._primed.has(key)) {
-              this._restoreMemberInjectedCapabilityPacks(key, member, packsBeforeTurn);
+            // Roll back packs on cold failure (no convId) and roll back injectedMemoryIds + chat.injectedMemories
+            // on ANY pre-first-token failure (cold w/ or w/o persisted convId, or warm incremental) so retries re-inject cleanly.
+            const isColdUnprimedFail = !String(member.conversationId || "").trim() && !this._primed.has(key);
+            const isPreTokenMemFail = memIdsUpdatedInTurn && !turnTelemetry.firstTokenAt;
+            if (isColdUnprimedFail && packsUpdatedInTurn) this._restoreMemberInjectedCapabilityPacks(key, member, packsBeforeTurn);
+            if (isPreTokenMemFail || (isColdUnprimedFail && memIdsUpdatedInTurn)) {
+              this._restoreMemberInjectedMemoryIds(key, member, memIdsBeforeTurn);
+              if (memLogUpdatedInTurn) {
+                chat.injectedMemories = Array.isArray(injectedMemoriesBeforeTurn) ? injectedMemoriesBeforeTurn.map((m) => ({ ...m })) : [];
+                if (this._isChatLive(chat)) this._emitChatMetaDelta(chat, { injectedMemories: chat.injectedMemories }, chat.updatedAt);
+              }
+              if (this._isChatLive(chat)) this._emitChatUpdated(chat, { persist: true, deltaCovered: true });
             }
             const capturedWorkLog =
               Array.isArray(err?.workLog) && err.workLog.length
@@ -11750,6 +11783,7 @@ export class CollabChatManager {
         fromLabel,
         ownerEntryId: sourceEntry.id,
         isAutoHandoff: true,
+        skipIncrementalMemoryRecall: true,
         interrupt: false,
       }).catch((err) => {
         this.logger.error?.(`[collab] ${logTag} continuation failed for ${actor.label}: ${err.message}`);
@@ -12582,16 +12616,14 @@ export class CollabChatManager {
           const memoryId = String(action.memoryId || action.id || "").trim();
           if (!memoryId) throw new Error("read_memory 缺少 memoryId");
           const mem = store.getMemory(memoryId);
-          if (mem) store.recordHits([mem.id]);
-          const followUpPrompt = formatMemoryLookupResultForPrompt({
-            mode: "read",
-            memory: mem,
-          });
+          if (mem) {
+            store.recordHits([mem.id]);
+            this._recordMemberInjectedMemoryIds(chat, this._runtimeKey(chat.id, actor.id), actor, [mem.id], { persist: true });
+          }
+          const followUpPrompt = formatMemoryLookupResultForPrompt({ mode: "read", memory: mem });
           queueLookupContinuation(followUpPrompt, "长期记忆详情", "read_memory");
           return {
-            ...base,
-            ok: Boolean(mem),
-            continuationEnqueued: true,
+            ...base, ok: Boolean(mem), continuationEnqueued: true,
             label: mem ? `已读取长期记忆「${mem.title}」` : `未找到记忆 ${memoryId}`,
             summary: mem ? `${mem.kind} · ${mem.scope === "repo" ? mem.repoKey : "全局"}` : "已通知角色继续",
           };
@@ -12600,68 +12632,22 @@ export class CollabChatManager {
         case "save_memory": {
           const store = this.deps.memoryStore;
           if (!store) throw new Error("长期记忆库未启用");
-          const rawCfg = this.deps.getRawConfig?.() || {};
-          const repoMap = rawCfg?.mrReview?.repoMap || {};
-          const defaultRepoKey = resolveChatRepoKey(chat, { member: actor, repoMap });
-          const desiredScope = String(action.scope || (defaultRepoKey && action.kind !== "preference" ? "repo" : "global")).trim();
-          const memStatus = this._memoryConfig?.activationMode === "review_all" ? "pending" : "active";
-          const evidence = {
-            chatId: chat.id,
-            chatTitle: chat.title || "",
-            messageIds: sourceEntry?.id ? [sourceEntry.id] : [],
-            capturedAt: Date.now(),
-            reason: `由「${actor.label}」在对话中主动保存`,
-          };
-
-          const targetId = String(action.targetId || "").trim();
-          if (targetId && store.getMemory(targetId)) {
-            const res = store.updateMemory(
-              targetId,
-              {
-                kind: action.kind,
-                scope: desiredScope,
-                repoKey: desiredScope === "repo" ? action.repoKey || defaultRepoKey : "",
-                roles: action.roles,
-                title: action.title,
-                summary: action.summary,
-                trigger: action.trigger,
-                content: action.content,
-                antiPatterns: action.antiPatterns,
-                tags: action.tags,
-                confidence: action.confidence ?? 0.92,
-              },
-              { appendEvidence: evidence, bumpVersion: true },
-            );
-            return {
-              ...base,
-              ok: true,
-              label: `已更新长期记忆「${res.memory.title}」`,
-              summary: `v${res.memory.version} · ${res.memory.scope === "repo" ? res.memory.repoKey : "全局"}`,
-              memoryId: res.memory.id,
-            };
+          const res = handleSaveMemoryWithDedupe({
+            memoryStore: store, action, chat, actor, sourceEntry,
+            memoryConfig: this._memoryConfig, rawConfig: this.deps.getRawConfig?.() || {},
+          });
+          if (res.memory?.id) {
+            this._recordMemberInjectedMemoryIds(chat, this._runtimeKey(chat.id, actor.id), actor, [res.memory.id], { persist: true });
           }
-
-          const res = store.createMemory(
-            {
-              kind: action.kind || "workflow",
-              scope: desiredScope,
-              repoKey: desiredScope === "repo" ? action.repoKey || defaultRepoKey : "",
-              roles: action.roles || ["all"],
-              title: action.title,
-              summary: action.summary,
-              trigger: action.trigger,
-              content: action.content,
-              antiPatterns: action.antiPatterns || [],
-              tags: action.tags || [],
-              confidence: action.confidence ?? 0.92,
-              status: memStatus,
-            },
-            { sourceType: "agent_explicit", evidence },
-          );
+          const scopeLabel = res.memory.scope === "repo" ? res.memory.repoKey : "全局";
+          if (res.mode === "updated") {
+            return { ...base, ok: true, label: `已更新长期记忆「${res.memory.title}」`, summary: `v${res.memory.version} · ${scopeLabel}`, memoryId: res.memory.id };
+          }
+          if (res.mode === "merged") {
+            return { ...base, ok: true, label: `已融合更新同类记忆「${res.memory.title}」`, summary: `复用 ${res.matchedId} · v${res.memory.version} · ${scopeLabel}`, memoryId: res.memory.id, merged: true };
+          }
           return {
-            ...base,
-            ok: true,
-            label: `已沉淀长期记忆「${res.memory.title}」`,
+            ...base, ok: true, label: `已沉淀长期记忆「${res.memory.title}」`,
             summary: `${res.memory.status === "pending" ? "待审核" : "已生效"} · ${res.memory.kind}${res.redactedCount ? ` · 已自动脱敏 ${res.redactedCount} 处` : ""}`,
             memoryId: res.memory.id,
           };
@@ -16330,6 +16316,7 @@ export class CollabChatManager {
       cumulativeUsage: null,
       compactedSummary: "",
       injectedCapabilityPacks: [],
+      injectedMemoryIds: [],
       conversationId: "",
       status: "idle",
     }));
@@ -16696,6 +16683,7 @@ export class CollabChatManager {
         member.cumulativeUsage = null;
         member.compactedSummary = summary;
         member.injectedCapabilityPacks = [];
+        member.injectedMemoryIds = [];
         this._resetMemberPromptState(key, member);
         member.status = "idle";
         const curRt = this._runtimes.get(key);

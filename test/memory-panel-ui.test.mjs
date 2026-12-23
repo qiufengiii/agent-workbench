@@ -624,11 +624,14 @@ test("Calm Monochrome rendering uses compact middot metadata line without stacke
     id: "chat_9",
     injectedMemories: [
       { id: "mem_1", kind: "preference", scope: "global", title: "极简风格", summary: "保持克制", memberLabel: "研发" },
+      { id: "mem_2", kind: "workflow", scope: "global", title: "新建对话流程", summary: "POST /api/chats", memberLabel: "主管理", recallMode: "incremental" },
     ],
   });
-  assert.equal(injectedTitle.textContent, "本对话已注入的长期记忆（1 条）");
+  assert.equal(injectedTitle.textContent, "本对话已注入的长期记忆（2 条）");
   assert.equal(injectedList.querySelector(".mem-card-badges"), null);
-  assert.equal(injectedList.querySelector(".mem-meta-line").textContent.trim(), "偏好口径 · 全局 · 注入给 研发");
+  const injectedMetas = injectedList.querySelectorAll(".mem-meta-line").map((el) => el.textContent.trim());
+  assert.equal(injectedMetas[0], "偏好口径 · 全局 · 注入给 研发");
+  assert.equal(injectedMetas[1], "工作流 · 全局 · 注入给 主管理 · 本轮增量召回");
   assert.deepEqual(modalCalls[modalCalls.length - 1], { action: "openModal", id: "injectedMemoriesModal" });
 });
 

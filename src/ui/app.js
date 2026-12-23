@@ -20530,8 +20530,8 @@ function fillConfigForm(cfg) {
   setVal("cfgMemoryDistillModel", mem.distillModel ?? "gemini-2.5-flash");
   setVal("cfgMemoryIdleMinutes", mem.autoDistillOnIdleMinutes ?? 0);
   setVal("cfgMemoryMaxInjected", mem.maxInjectedMemories ?? 4);
-  setVal("cfgMemoryMaxWorkflowIndex", mem.maxInjectedWorkflowIndex ?? 3);
-  setVal("cfgMemoryMaxChars", mem.maxInjectedChars ?? 1800);
+  setVal("cfgMemoryMaxWorkflowIndex", mem.maxInjectedWorkflowIndex ?? 8);
+  setVal("cfgMemoryMaxChars", mem.maxInjectedChars ?? 2400);
   setVal("cfgMemoryMinDelta", mem.minDeltaMessages ?? 8);
   setVal("cfgMemoryMinRelevanceScore", mem.minRelevanceScore ?? 0.55);
 
@@ -20675,8 +20675,8 @@ function readConfigFromForm() {
     distillModel: document.getElementById("cfgMemoryDistillModel")?.value?.trim() || "gemini-2.5-flash",
     autoDistillOnIdleMinutes: clampInt(document.getElementById("cfgMemoryIdleMinutes")?.value, 0, 0, 1440),
     maxInjectedMemories: clampInt(document.getElementById("cfgMemoryMaxInjected")?.value, 4, 1, 15),
-    maxInjectedWorkflowIndex: clampInt(document.getElementById("cfgMemoryMaxWorkflowIndex")?.value, 3, 0, 20),
-    maxInjectedChars: clampInt(document.getElementById("cfgMemoryMaxChars")?.value, 1800, 400, 12000),
+    maxInjectedWorkflowIndex: clampInt(document.getElementById("cfgMemoryMaxWorkflowIndex")?.value, 8, 0, 20),
+    maxInjectedChars: clampInt(document.getElementById("cfgMemoryMaxChars")?.value, 2400, 400, 12000),
     minDeltaMessages: clampInt(document.getElementById("cfgMemoryMinDelta")?.value, 8, 2, 50),
     minRelevanceScore: clampFloat(document.getElementById("cfgMemoryMinRelevanceScore")?.value, 0.55, 0, 3),
   };

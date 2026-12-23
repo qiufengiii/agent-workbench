@@ -442,7 +442,7 @@ test("Wave 2 inbox badgeCount priority, silent /api/inbox/seen auto-decay, deskt
   assert.match(html, /<input type="checkbox" id="cfgMemoryAutoBatchDone"\s*\/>/);
   assert.ok(html.includes("默认关闭以防中间态碎片噪音"), "index.html should explain cfgMemoryAutoBatchDone default off");
   assert.match(html, /id="cfgMemoryMaxInjected"[^>]*placeholder="4"/);
-  assert.match(html, /id="cfgMemoryMaxChars"[^>]*placeholder="1800"/);
+  assert.match(html, /id="cfgMemoryMaxChars"[^>]*placeholder="2400"/);
   assert.match(html, /id="cfgMemoryMinDelta"[^>]*placeholder="8"/);
   assert.match(
     html,
@@ -452,20 +452,20 @@ test("Wave 2 inbox badgeCount priority, silent /api/inbox/seen auto-decay, deskt
     html.includes("普通记忆词法相关度低于此值时不注入，防无关记忆噪音"),
     "index.html should render relevance threshold hint",
   );
-  assert.match(html, /id="cfgMemoryMaxWorkflowIndex"[^>]*placeholder="3"/);
+  assert.match(html, /id="cfgMemoryMaxWorkflowIndex"[^>]*placeholder="8"/);
 
   // 2. app.js: memory config fill & save defaults + minRelevanceScore & maxInjectedWorkflowIndex
   for (const token of [
     'setChecked("cfgMemoryAutoBatchDone", mem.autoDistillOnBatchDone ?? false)',
     'setVal("cfgMemoryMaxInjected", mem.maxInjectedMemories ?? 4)',
-    'setVal("cfgMemoryMaxWorkflowIndex", mem.maxInjectedWorkflowIndex ?? 3)',
-    'setVal("cfgMemoryMaxChars", mem.maxInjectedChars ?? 1800)',
+    'setVal("cfgMemoryMaxWorkflowIndex", mem.maxInjectedWorkflowIndex ?? 8)',
+    'setVal("cfgMemoryMaxChars", mem.maxInjectedChars ?? 2400)',
     'setVal("cfgMemoryMinDelta", mem.minDeltaMessages ?? 8)',
     'setVal("cfgMemoryMinRelevanceScore", mem.minRelevanceScore ?? 0.55)',
     'autoDistillOnBatchDone: document.getElementById("cfgMemoryAutoBatchDone")?.checked ?? false',
     'maxInjectedMemories: clampInt(document.getElementById("cfgMemoryMaxInjected")?.value, 4, 1, 15)',
-    'maxInjectedWorkflowIndex: clampInt(document.getElementById("cfgMemoryMaxWorkflowIndex")?.value, 3, 0, 20)',
-    'maxInjectedChars: clampInt(document.getElementById("cfgMemoryMaxChars")?.value, 1800, 400, 12000)',
+    'maxInjectedWorkflowIndex: clampInt(document.getElementById("cfgMemoryMaxWorkflowIndex")?.value, 8, 0, 20)',
+    'maxInjectedChars: clampInt(document.getElementById("cfgMemoryMaxChars")?.value, 2400, 400, 12000)',
     'minDeltaMessages: clampInt(document.getElementById("cfgMemoryMinDelta")?.value, 8, 2, 50)',
     'minRelevanceScore: clampFloat(document.getElementById("cfgMemoryMinRelevanceScore")?.value, 0.55, 0, 3)',
     "if (s.inbox && typeof s.inbox === \"object\")",

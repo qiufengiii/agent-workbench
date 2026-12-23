@@ -8,16 +8,12 @@ import {
   normalizeMemoryConfig,
   normalizeRepoKey,
 } from "./memory-store.mjs";
-import {
-  computeTokenSetMetrics,
-  extractFilteredTokenSet,
-  resolveChatRepoKey,
-} from "./memory-retriever.mjs";
+import { resolveChatRepoKey } from "./memory-retriever.mjs";
+import { findDuplicateMemoryEntry } from "./memory/memory-dedupe.mjs";
 
 const MAX_OPERATIONS_PER_PASS = 2;
 const MAX_CATALOG_MEMORIES = 80;
 const DEFAULT_DISTILL_MAX_CHARS = 12000;
-const CREATE_DEDUPE_JACCARD_THRESHOLD = 0.6;
 const INCREMENTAL_PATCH_PREFIX_RE = /^\s*(?:补充|在原有(?:口径|约定|基础)上补充)[：:]/;
 const AUTOMATED_TASK_TITLE_RE = /^\s*\[定时任务\]/;
 const OWNER_CORRECTION_RE =
@@ -147,67 +143,6 @@ function truncateInline(text, maxLen = 80) {
   const clean = String(text || "").replace(/\s+/g, " ").trim();
   if (clean.length <= maxLen) return clean;
   return `${clean.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
-}
-
-function normalizeTitleForDedupe(title) {
-  return String(title || "")
-    .toLowerCase()
-    .replace(/[\s\p{P}\p{S}]+/gu, "")
-    .trim();
-}
-
-function isDuplicateCreateCandidate(payload, existingEntries = []) {
-  const targetScope = String(payload.scope || "global").toLowerCase();
-  const targetRepo = String(payload.repoKey || "").toLowerCase();
-  const candNormTitle = normalizeTitleForDedupe(payload.title);
-  const candSummary = String(payload.summary || "").trim() || String(payload.content || "").split("\n")[0] || "";
-  const candTitleTokens = extractFilteredTokenSet(payload.title || "");
-  const candCombinedTokens = extractFilteredTokenSet(`${payload.title || ""} ${candSummary}`);
-
-  for (const existing of existingEntries) {
-    if (!existing) continue;
-    if (existing.status !== "active" && existing.status !== "pending") continue;
-    if (String(existing.scope || "").toLowerCase() !== targetScope) continue;
-    if (targetScope === "repo" && String(existing.repoKey || "").toLowerCase() !== targetRepo) continue;
-
-    // 1. Normalized title exact/containment overlap
-    const existNormTitle = normalizeTitleForDedupe(existing.title);
-    if (candNormTitle && existNormTitle) {
-      if (candNormTitle === existNormTitle) {
-        return { duplicate: true, matchedId: existing.id, reason: "exact_title" };
-      }
-      const minLen = Math.min(candNormTitle.length, existNormTitle.length);
-      const maxLen = Math.max(candNormTitle.length, existNormTitle.length);
-      if (
-        minLen >= 6 &&
-        maxLen > 0 &&
-        minLen / maxLen >= 0.65 &&
-        (candNormTitle.includes(existNormTitle) || existNormTitle.includes(candNormTitle))
-      ) {
-        return { duplicate: true, matchedId: existing.id, reason: "title_containment" };
-      }
-    }
-
-    // 2. Title token Jaccard
-    const existTitleTokens = extractFilteredTokenSet(existing.title || "");
-    const titleMetrics = computeTokenSetMetrics(candTitleTokens, existTitleTokens);
-    if (titleMetrics.intersection >= 2 && titleMetrics.jaccard >= 0.72) {
-      return { duplicate: true, matchedId: existing.id, reason: `title_jaccard(${titleMetrics.jaccard.toFixed(2)})` };
-    }
-
-    // 3. Combined title + summary lexical Jaccard >= 0.60
-    const existCombinedTokens = extractFilteredTokenSet(`${existing.title || ""} ${existing.summary || ""}`);
-    const combinedMetrics = computeTokenSetMetrics(candCombinedTokens, existCombinedTokens);
-    if (combinedMetrics.intersection >= 2 && combinedMetrics.jaccard >= CREATE_DEDUPE_JACCARD_THRESHOLD) {
-      return {
-        duplicate: true,
-        matchedId: existing.id,
-        reason: `combined_jaccard(${combinedMetrics.jaccard.toFixed(2)})`,
-      };
-    }
-  }
-
-  return { duplicate: false, matchedId: "", reason: "" };
 }
 
 function resolveOperationTargetId(op, refToId) {
@@ -962,7 +897,7 @@ export class MemoryDistiller {
                 continue;
               }
               // Code-level hard lexical deduplication against same-scope active/pending memories
-              const dupCheck = isDuplicateCreateCandidate(payload, this.memoryStore.getIndexEntries());
+              const dupCheck = findDuplicateMemoryEntry(payload, this.memoryStore.getIndexEntries());
               if (dupCheck.duplicate) {
                 this.logger?.info?.(
                   `[memory-distiller] skipped duplicate create "${payload.title}" matching ${dupCheck.matchedId} (${dupCheck.reason})`,
