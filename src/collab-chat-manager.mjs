@@ -78,6 +78,18 @@ import {
   estimateTokenCount,
 } from "./collab/prompt-engine.mjs";
 import { ContextDeltaTracker } from "./collab/context-delta.mjs";
+import {
+  buildAllocateDedupResult,
+  checkAllocateRolesSpawnCap,
+  dedupeAllocateRolesActions,
+  extractAllocateRolesMeta,
+  findDuplicateAllocationRecord,
+  prepareAllocateRolesItems,
+  resolveAllocateRolesPlan,
+  selectLeastLoadedMember,
+  selectReusableIdleMember,
+  storeSourceEntryAllocationRecord,
+} from "./collab/allocate-roles-helper.mjs";
 import { classifyTaskTier, resolveTieredModelConfig } from "./collab/fast-routing.mjs";
 import { SessionPoolManager, buildProfileKey } from "./runtime/session-pool-manager.mjs";
 import { AsyncCheckpointScheduler } from "./transport/async-checkpoint.mjs";
@@ -1571,14 +1583,20 @@ function scanBalancedJsonRange(text, startIdx) {
   return null;
 }
 
-function collectValidActionsFromParsed(parsed, actions, parseErrors) {
+function collectValidActionsFromParsed(parsed, actions, parseErrors, actionBlockIndices = null, blockIndex = 0) {
+  const pushValid = (valid) => {
+    for (const item of valid) {
+      actions.push(item);
+      if (actionBlockIndices) actionBlockIndices.push(blockIndex);
+    }
+  };
   if (Array.isArray(parsed)) {
     const valid = parsed.filter((a) => a && typeof a === "object" && typeof a.type === "string" && a.type.trim());
     if (parsed.length > 0 && valid.length === 0) {
       parseErrors.push("group-actions JSON 数组中的条目缺少有效的 type 字段");
       return;
     }
-    actions.push(...valid);
+    pushValid(valid);
     return;
   }
   if (parsed && typeof parsed === "object" && Array.isArray(parsed.actions)) {
@@ -1589,11 +1607,11 @@ function collectValidActionsFromParsed(parsed, actions, parseErrors) {
       parseErrors.push("group-actions actions 数组中的条目缺少有效的 type 字段");
       return;
     }
-    actions.push(...valid);
+    pushValid(valid);
     return;
   }
   if (parsed && typeof parsed === "object" && typeof parsed.type === "string" && parsed.type.trim()) {
-    actions.push(parsed);
+    pushValid([parsed]);
     return;
   }
   parseErrors.push("group-actions JSON 必须是包含 type 字段的对象或数组");
@@ -1618,9 +1636,11 @@ export function extractGroupActionsFromText(text) {
   if (!raw.trim()) return { cleanText: "", actions: [], parseErrors: [], hadActionFence: false };
 
   const actions = [];
+  const actionBlockIndices = [];
   const parseErrors = [];
   const removeRanges = [];
   let hadActionFence = false;
+  let nextBlockIndex = 0;
   let cursor = 0;
 
   // Match only line-start fenced openings (up to 3 leading spaces/tabs) so inline
@@ -1663,7 +1683,7 @@ export function extractGroupActionsFromText(text) {
         }
       }
       if (parsed !== undefined) {
-        collectValidActionsFromParsed(parsed, actions, parseErrors);
+        collectValidActionsFromParsed(parsed, actions, parseErrors, actionBlockIndices, nextBlockIndex++);
       }
 
       removeRanges.push([fenceStart, blockEnd]);
@@ -1698,7 +1718,7 @@ export function extractGroupActionsFromText(text) {
     } else {
       try {
         const parsed = parseJsonFromLlmText(inner);
-        collectValidActionsFromParsed(parsed, actions, parseErrors);
+        collectValidActionsFromParsed(parsed, actions, parseErrors, actionBlockIndices, nextBlockIndex++);
       } catch (err) {
         parseErrors.push(
           !lastCloseMatch
@@ -1724,7 +1744,13 @@ export function extractGroupActionsFromText(text) {
     cleanText = parts.join("").replace(/\n{3,}/g, "\n\n").trim();
   }
 
-  return { cleanText, actions, parseErrors, hadActionFence };
+  const dedupedActions = dedupeAllocateRolesActions(actions, actionBlockIndices, {
+    sanitizeLabel: sanitizeMemberLabel,
+    normalizeSpecialty,
+    normalizeOwnedPaths,
+    normalizeProvider: normalizeProviderId,
+  });
+  return { cleanText, actions: dedupedActions, parseErrors, hadActionFence };
 }
 
 const AUTOMATION_ACTION_PROMPT = [
@@ -5986,63 +6012,52 @@ export class CollabChatManager {
     return { allowed: true, code: "", reason: "" };
   }
 
-  _findReusableIdleMember(chat, { role, label = "", specialty = "", cwd = "", provider = "", excludeIds = null } = {}) {
-    const excluded = excludeIds instanceof Set ? excludeIds : new Set();
-    const cleanLabel = sanitizeMemberLabel(label).toLowerCase();
-    const cleanSpec = normalizeSpecialty(specialty).toLowerCase();
-    const cleanCwd = String(cwd || "").trim();
-    const cleanProvider = String(provider || "").trim().toLowerCase();
-
-    const candidates = (chat.members || []).filter(
-      (m) =>
-        m.role === role &&
-        m.engine === "agy" &&
-        !excluded.has(m.id) &&
-        (!cleanProvider || normalizeProviderId(m.provider) === cleanProvider) &&
-        this._isMemberIdle(chat.id, m.id),
-    );
-    if (candidates.length === 0) return null;
-
-    const scored = candidates
-      .map((m) => {
-        let score = 0;
-        const mLabel = String(m.label || "").toLowerCase();
-        const mSpec = normalizeSpecialty(m.specialty).toLowerCase();
-        const mCwd = this.getEffectiveCwd(chat, m);
-        if (cleanCwd && mCwd && path.resolve(cleanCwd) !== path.resolve(mCwd)) {
-          // If a specific different cwd is requested and member already has a bound cwd/worktree, penalize strongly
-          if (m.worktreePath || m.cwd) return { m, score: -100 };
-        } else if (cleanCwd && mCwd && path.resolve(cleanCwd) === path.resolve(mCwd)) {
-          score += 5;
-        }
-        if (cleanLabel && mLabel === cleanLabel) score += 50;
-        if (cleanSpec && mSpec && mSpec === cleanSpec) score += 40;
-        else if (cleanSpec && mSpec && (mSpec.includes(cleanSpec) || cleanSpec.includes(mSpec))) score += 20;
-        else if (!mSpec) score += 10; // Generic idle member is easy to re-specialize
-        return { m, score };
-      })
-      .filter((x) => x.score >= 0)
-      .sort((a, b) => b.score - a.score || (a.m.createdAt || 0) - (b.m.createdAt || 0));
-
-    return scored[0]?.m || null;
+  _findReusableIdleMember(
+    chat,
+    { role, label = "", specialty = "", ownedPaths = [], cwd = "", provider = "", excludeIds = null } = {},
+  ) {
+    return selectReusableIdleMember(chat.members, {
+      role,
+      label,
+      specialty,
+      ownedPaths,
+      cwd,
+      provider,
+      excludeIds,
+      isMemberIdle: (memberId) => this._isMemberIdle(chat.id, memberId),
+      getMemberCwd: (m) => this.getEffectiveCwd(chat, m),
+      sanitizeLabel: sanitizeMemberLabel,
+      normalizeSpecialty,
+      normalizeProvider: normalizeProviderId,
+    });
   }
 
-  _findLeastLoadedMember(chat, { role, cwd = "", extraLoad = null } = {}) {
-    const cleanCwd = String(cwd || "").trim();
-    const candidates = (chat.members || []).filter((m) => m.role === role && m.engine === "agy");
-    if (candidates.length === 0) return null;
-    const scored = candidates.map((m, idx) => {
-      const key = this._runtimeKey(chat.id, m.id);
-      const rt = this._runtimes.get(key);
-      const qLen = (this._queues.get(key) || []).length;
-      const extra = extraLoad instanceof Map ? Number(extraLoad.get(m.id) || 0) : 0;
-      const load = (rt?.busy || rt?.inTurn ? 1 : 0) + qLen + extra;
-      const mCwd = this.getEffectiveCwd(chat, m);
-      const cwdMismatch = cleanCwd && mCwd && path.resolve(cleanCwd) !== path.resolve(mCwd) ? 1 : 0;
-      return { m, load, cwdMismatch, idx };
+  _getMemberLoad(chatId, memberId) {
+    const key = this._runtimeKey(chatId, memberId);
+    const rt = this._runtimes.get(key);
+    const qLen = (this._queues.get(key) || []).length;
+    return (rt?.busy || rt?.inTurn ? 1 : 0) + qLen;
+  }
+
+  _findLeastLoadedMember(
+    chat,
+    { role, label = "", specialty = "", ownedPaths = [], cwd = "", provider = "", extraLoad = null, excludeIds = null } = {},
+  ) {
+    return selectLeastLoadedMember(chat.members, {
+      role,
+      label,
+      specialty,
+      ownedPaths,
+      cwd,
+      provider,
+      extraLoad,
+      excludeIds,
+      getMemberCwd: (m) => this.getEffectiveCwd(chat, m),
+      getMemberLoad: (m) => this._getMemberLoad(chat.id, m.id),
+      sanitizeLabel: sanitizeMemberLabel,
+      normalizeSpecialty,
+      normalizeProvider: normalizeProviderId,
     });
-    scored.sort((a, b) => a.cwdMismatch - b.cwdMismatch || a.load - b.load || a.idx - b.idx);
-    return scored[0]?.m || null;
   }
 
   async inviteMember(
@@ -6086,6 +6101,7 @@ export class CollabChatManager {
         role,
         label: spec.label || spec.name || "",
         specialty,
+        ownedPaths,
         cwd: spec.cwd || "",
         provider: spec.provider || "",
       });
@@ -9138,6 +9154,7 @@ export class CollabChatManager {
         let lastCapturedWorkLog = [];
         const carriedDeferred = member.role === "moderator" ? [] : null;
         const carriedHandoffTargets = new Set();
+        const carriedAllocatedBatches = [];
 
         member.status = "running";
         if (job.batchTaskSummary) {
@@ -10124,6 +10141,7 @@ export class CollabChatManager {
             const actionResults = [];
             const turnCtx = {
               handoffTargets: carriedHandoffTargets,
+              allocatedBatches: carriedAllocatedBatches,
               askedUserQuestion: false,
               ownerEntry,
               mode: job.modeOverride || member.mode,
@@ -11471,120 +11489,93 @@ export class CollabChatManager {
     const effScaling = this._getEffectiveScaling(chat);
 
     const workersInput = rawWorkers.slice(0, 12);
+    const metaOpts = {
+      sanitizeLabel: sanitizeMemberLabel,
+      normalizeSpecialty,
+      normalizeOwnedPaths,
+      normalizeProvider: normalizeProviderId,
+    };
+    const candidateMeta = extractAllocateRolesMeta(action, metaOpts);
+    const turnRecords = turnCtx
+      ? Array.isArray(turnCtx.allocatedBatches) ? turnCtx.allocatedBatches : (turnCtx.allocatedBatches = [])
+      : null;
+    if (!this._sourceEntryAllocatedBatches) this._sourceEntryAllocatedBatches = new Map();
+    const sourceKey = sourceEntry?.id ? `${chat.id}:${sourceEntry.id}` : "";
+    const sourceRecords = sourceKey ? this._sourceEntryAllocatedBatches.get(sourceKey) || [] : [];
+    const earlyDup =
+      findDuplicateAllocationRecord(turnRecords, candidateMeta) ||
+      findDuplicateAllocationRecord(sourceRecords, candidateMeta);
+    if (earlyDup) return buildAllocateDedupResult(earlyDup, { planTitle, reason });
 
-    const claimedIds = new Set();
-    const extraLoad = new Map();
-    const allocations = [];
-    const capNotes = [];
-    const skippedNotes = [];
+    const { items, skippedNotes } = prepareAllocateRolesItems(workersInput, {
+      roleTemplates: ROLE_TEMPLATES,
+      normalizeSpecialty,
+      normalizeOwnedPaths,
+      normalizeCurrentTask,
+    });
     const now = Date.now();
+    const plan = resolveAllocateRolesPlan(chat.members, items, {
+      checkSpawnCap: (role, pending) => checkAllocateRolesSpawnCap(chat.members, role, effScaling, pending),
+      isMemberIdle: (memberId) => this._isMemberIdle(chat.id, memberId),
+      getMemberCwd: (m) => this.getEffectiveCwd(chat, m),
+      getMemberLoad: (m) => this._getMemberLoad(chat.id, m.id),
+      ...metaOpts,
+    });
+    const capNotes = plan.capNotes;
+    skippedNotes.push(...plan.skippedNotes);
 
-    for (const raw of workersInput) {
-      if (!raw || typeof raw !== "object") continue;
-      const role = ROLE_TEMPLATES[raw.role] ? raw.role : "dev";
-      if (role === "moderator" || role === "mr_review") {
-        skippedNotes.push(`跳过不支持动态批量分配的角色类型: ${role}`);
-        continue;
-      }
+    const lateDup =
+      findDuplicateAllocationRecord(turnRecords, candidateMeta, { targetMemberIds: plan.existingMemberIds }) ||
+      findDuplicateAllocationRecord(sourceRecords, candidateMeta, { targetMemberIds: plan.existingMemberIds });
+    if (lateDup) return buildAllocateDedupResult(lateDup, { planTitle, reason });
 
-      const specialty = normalizeSpecialty(raw.specialty || raw.focus);
-      const ownedPaths = normalizeOwnedPaths(raw.ownedPaths);
-      const taskText = firstNonEmptyString(
-        raw.task,
-        raw.initialMessage,
-        raw.message,
-        raw.prompt,
-        raw.instructions,
-        raw.instruction,
-        raw.description,
-      );
-      if (!taskText) {
-        const missingDesc = String(raw.label || raw.name || specialty || ROLE_TEMPLATES[role]?.label || role).trim();
-        skippedNotes.push(`未启动「${missingDesc}」（缺少 workers[].task 字段）`);
-        continue;
-      }
-      const taskSummary = normalizeCurrentTask(raw.taskSummary || raw.currentTask || taskText);
-      const cwd = String(raw.cwd || "").trim();
-      const model = String(raw.model || "").trim();
-      const effort = raw.effort || "";
-      const modeOpt = raw.mode || "";
-      const isolateWorktree = Boolean(raw.isolateWorktree);
-      const reuseIdle = raw.reuseIdle !== false;
-
-      let member = null;
-      let allocMode = "";
-
-      if (reuseIdle) {
-        const idleMember = this._findReusableIdleMember(chat, {
+    const allocations = [];
+    const spawnedByVirtualId = new Map();
+    for (const entry of plan.planned) {
+      const { item, mode: allocMode, wasClaimedBefore } = entry;
+      const { raw, role, specialty, ownedPaths, taskText, taskSummary, cwd, isolateWorktree } = item;
+      let member = entry.member;
+      if (allocMode === "spawned") {
+        const realMember = this._addAgyMemberSync(chat, {
           role,
-          label: raw.label || raw.name || "",
+          label: item.label,
           specialty,
+          ownedPaths,
+          currentTask: taskSummary,
           cwd,
-          provider: raw.provider || "",
-          excludeIds: claimedIds,
+          model: String(raw.model || "").trim(),
+          effort: raw.effort || "",
+          mode: raw.mode || "",
+          provider: item.provider,
+          permissionMode: raw.permissionMode || "",
+          systemPrompt: raw.systemPrompt || "",
+          isolateWorktree,
+          dynamic: true,
+          allocatedBy: "moderator",
+          allocationReason: reason,
         });
-        if (idleMember) {
-          member = idleMember;
-          allocMode = "reused";
-          claimedIds.add(member.id);
+        spawnedByVirtualId.set(member.id, realMember);
+        member = realMember;
+      } else {
+        if (member?.isVirtual) member = spawnedByVirtualId.get(member.id) || null;
+        if (!member) continue;
+        if (allocMode === "reused") {
           if (specialty) member.specialty = specialty;
           if (ownedPaths.length > 0) member.ownedPaths = ownedPaths;
           if (taskSummary) member.currentTask = taskSummary;
           if (reason) member.allocationReason = reason;
           if (raw.isolateWorktree !== undefined) member.isolateWorktree = isolateWorktree;
+        } else if (allocMode === "cap_queued" && !wasClaimedBefore && this._isMemberIdle(chat.id, member.id)) {
+          if (specialty && !member.specialty) member.specialty = specialty;
+          if (ownedPaths.length > 0 && (!Array.isArray(member.ownedPaths) || member.ownedPaths.length === 0)) {
+            member.ownedPaths = ownedPaths;
+          }
+          if (taskSummary && !member.currentTask) member.currentTask = taskSummary;
         }
       }
 
-      if (!member) {
-        const capCheck = this._checkRoleSpawnCap(chat, role, { bypassCap: false, isAllocateRoles: true });
-        if (capCheck.allowed) {
-          member = this._addAgyMemberSync(chat, {
-            role,
-            label: raw.label || raw.name || "",
-            specialty,
-            ownedPaths,
-            currentTask: taskSummary,
-            cwd,
-            model,
-            effort,
-            mode: modeOpt,
-            provider: raw.provider || "",
-            permissionMode: raw.permissionMode || "",
-            systemPrompt: raw.systemPrompt || "",
-            isolateWorktree,
-            dynamic: true,
-            allocatedBy: "moderator",
-            allocationReason: reason,
-          });
-          allocMode = "spawned";
-          claimedIds.add(member.id);
-        } else {
-          if (capCheck.reason && !capNotes.includes(capCheck.reason)) {
-            capNotes.push(capCheck.reason);
-          }
-          const fallbackMember = this._findLeastLoadedMember(chat, { role, cwd, extraLoad });
-          if (fallbackMember) {
-            member = fallbackMember;
-            allocMode = "cap_queued";
-            if (!claimedIds.has(member.id) && this._isMemberIdle(chat.id, member.id)) {
-              if (specialty && !member.specialty) member.specialty = specialty;
-              if (ownedPaths.length > 0 && member.ownedPaths.length === 0) member.ownedPaths = ownedPaths;
-              if (taskSummary && !member.currentTask) member.currentTask = taskSummary;
-            }
-            claimedIds.add(member.id);
-          } else {
-            const roleLabel = ROLE_TEMPLATES[role]?.label || role;
-            const skipMsg = `群内暂无可用${roleLabel}`;
-            if (!skippedNotes.includes(skipMsg)) skippedNotes.push(skipMsg);
-            continue;
-          }
-        }
-      }
-
-      extraLoad.set(member.id, (extraLoad.get(member.id) || 0) + 1);
-      const taskId = taskText ? this._nextId("task") : "";
       allocations.push({
-        taskId,
+        taskId: this._nextId("task"),
         member,
         memberId: member.id,
         label: member.label,
@@ -11649,6 +11640,14 @@ export class CollabChatManager {
       };
       chat.activeDispatch = batch;
       this._activeBatches.set(batchId, { chatId: chat.id, batch });
+      const allocRecord = {
+        ...candidateMeta,
+        batchId,
+        planTitle,
+        memberIds: [...new Set(dispatched.map((a) => a.memberId))],
+      };
+      if (turnRecords) turnRecords.push(allocRecord);
+      if (sourceKey) storeSourceEntryAllocationRecord(this._sourceEntryAllocatedBatches, sourceKey, allocRecord);
     }
 
     chat.updatedAt = Date.now();
