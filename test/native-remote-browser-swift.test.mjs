@@ -660,6 +660,569 @@ print("SWIFT_LOCKED_USE_REQ_OK")
   }
 });
 
+test("macos/main.swift hardens Locked Use auto-relock across exit, signals, retries, late tickets, WS disconnect, and exitSoftLock", () => {
+  const swiftSrc = fs.readFileSync(MAIN_SWIFT_PATH, "utf8");
+
+  // 0. SystemScreenLock helpers & fallback on non-zero SACLockScreenImmediate return
+  const systemLockBlock = extractBalancedBlock(swiftSrc, "private enum SystemScreenLock");
+  assert.match(systemLockBlock, /static func currentSessionUUID\(\) -> String\?/);
+  assert.match(systemLockBlock, /CGSSessionUniqueSessionUUID/);
+  assert.match(systemLockBlock, /static func invokeSACLockScreenImmediate\(\) -> Bool/);
+  assert.match(systemLockBlock, /return fn\(\) == 0/);
+  assert.match(systemLockBlock, /static func triggerDisplaySleepFallback\(\)/);
+  assert.match(systemLockBlock, /if invokeSACLockScreenImmediate\(\) \{\s*return\s*\}\s*triggerDisplaySleepFallback\(\)/);
+
+  // 1. Exit & SIGTERM/SIGINT mandatory relock + early startup recovery
+  const appLaunchBlock = extractBalancedBlock(
+    swiftSrc,
+    "func applicationDidFinishLaunching(_ notification: Notification)",
+  );
+  assert.match(appLaunchBlock, /_ = ensureLockScreenGuardian\(\)/);
+  assert.match(appLaunchBlock, /setupTerminationSignalHandlers\(\)/);
+
+  const appTerminateBlock = extractBalancedBlock(
+    swiftSrc,
+    "func applicationWillTerminate(_ notification: Notification)",
+  );
+  const shutdownIdx = appTerminateBlock.indexOf('lockScreenGuardian?.shutdown(reason: "app_will_terminate")');
+  const curtainExitIdx = appTerminateBlock.indexOf("softLockCurtainController?.exit(notify: false)");
+  assert.ok(shutdownIdx >= 0, "applicationWillTerminate must call lockScreenGuardian?.shutdown");
+  assert.ok(curtainExitIdx > shutdownIdx, "guardian shutdown must precede curtain exit on termination");
+  assert.match(appTerminateBlock, /if softLockCurtainController\?\.mode != \.lockedUse/);
+  assert.match(appTerminateBlock, /cancelTerminationSignalHandlers\(\)/);
+
+  const signalSetupBlock = extractBalancedBlock(swiftSrc, "private func setupTerminationSignalHandlers()");
+  assert.match(signalSetupBlock, /\[SIGTERM, SIGINT\]/);
+  assert.match(signalSetupBlock, /signal\(sig, SIG_IGN\)/);
+  assert.match(signalSetupBlock, /DispatchSource\.makeSignalSource\(signal: sig, queue: terminationSignalQueue\)/);
+
+  const signalHandleBlock = extractBalancedBlock(
+    swiftSrc,
+    "private func handleTerminationSignal(_ sig: Int32, guardian: LockScreenGuardian?)",
+  );
+  assert.match(signalHandleBlock, /guardian\.emergencyRelockForTermination\(reason: reason\)/);
+  assert.match(signalHandleBlock, /Darwin\._exit\(128 \+ sig\)/);
+
+  const softLockBlock = extractBalancedBlock(swiftSrc, "private final class SoftLockCurtainController");
+  assert.match(
+    softLockBlock,
+    /NSApplication\.willTerminateNotification[\s\S]*?guard let self = self, self\.mode != \.lockedUse else \{ return \}/,
+  );
+
+  // 2. Persistent active marker store & relock policy contracts
+  const markerStoreBlock = extractBalancedBlock(swiftSrc, "internal enum LockedUseActiveMarkerStore");
+  assert.match(markerStoreBlock, /static let fileName = "locked-use-active\.json"/);
+  assert.match(markerStoreBlock, /Darwin\.rename\(tmpPath, path\)/);
+  for (const key of [
+    '"v": marker.v',
+    '"active": marker.active',
+    '"source": marker.source',
+    '"leaseId": marker.leaseId',
+    '"reason": marker.reason',
+    '"sessionUuid": marker.sessionUuid',
+    '"pid": marker.pid',
+    '"ticketConsumed": marker.ticketConsumed',
+    '"unlockedAt":',
+    '"updatedAt": marker.updatedAt',
+  ]) {
+    assert.ok(markerStoreBlock.includes(key), `LockedUseActiveMarkerStore missing field: ${key}`);
+  }
+
+  const guardianBlock = extractBalancedBlock(swiftSrc, "private final class LockScreenGuardian");
+  assert.match(guardianBlock, /private let stateDir: String/);
+  assert.match(guardianBlock, /LockedUseActiveMarkerStore\.markerPath\(stateDir: stateDir\)/);
+  assert.match(guardianBlock, /performStartupRecoveryIfNeeded\(\)/);
+  assert.match(guardianBlock, /relock\(reason: "startup_recovery_stale_marker", requestId: nil\)/);
+  assert.match(guardianBlock, /func emergencyRelockForTermination\(/);
+  assert.match(guardianBlock, /func needsMandatoryRelockForShutdown\(\) -> Bool/);
+  assert.match(guardianBlock, /state == \.active \|\| state == \.relocking \|\| \(curtainController\.isActive && curtainController\.mode == \.lockedUse\)/);
+
+  const statePayloadBlock = extractBalancedBlock(
+    guardianBlock,
+    "func statePayload(forceKeychainRefresh: Bool = false) -> [String: Any]",
+  );
+  assert.match(statePayloadBlock, /"sessionUuid": sessionUuid/);
+  assert.match(statePayloadBlock, /"ticketConsumed": ticketConsumed/);
+  assert.match(statePayloadBlock, /SystemScreenLock\.currentSessionUUID\(\) \?\? ""/);
+  assert.match(statePayloadBlock, /currentTicketConsumedStatus\(\)/);
+
+  const emitResultBlock = extractBalancedBlock(
+    guardianBlock,
+    "private func emitResult(requestId: String, ok: Bool, code: String, error: String?)",
+  );
+  assert.match(emitResultBlock, /"sessionUuid": SystemScreenLock\.currentSessionUUID\(\) \?\? ""/);
+  assert.match(emitResultBlock, /"ticketConsumed": currentTicketConsumedStatus\(\)/);
+
+  const guardianShutdownBlock = extractBalancedBlock(guardianBlock, 'func shutdown(reason: String = "shutdown")');
+  assert.match(guardianShutdownBlock, /emergencyRelockForTermination\(reason: reason\)/);
+  assert.match(guardianShutdownBlock, /if !mustPreserveCurtainAndMarker/);
+
+  // 3. Relock verification & retry loop (keep curtain/marker until confirmed locked)
+  const relockBlock = extractBalancedBlock(guardianBlock, "func relock(reason: String, requestId: String?)");
+  assert.doesNotMatch(relockBlock, /curtainController\.exit\(/);
+  assert.doesNotMatch(relockBlock, /removeActiveMarker\(/);
+  assert.match(relockBlock, /state = \.relocking/);
+  assert.match(relockBlock, /scheduleRelockVerificationLoop\(relockGen: relockGen, reason: reason\)/);
+
+  const verifyLoopBlock = extractBalancedBlock(
+    guardianBlock,
+    "private func scheduleRelockVerificationLoop(relockGen: UInt64, reason: String)",
+  );
+  assert.match(verifyLoopBlock, /SystemScreenLock\.isSessionScreenLocked\(\) == true/);
+  assert.match(verifyLoopBlock, /finalizeRelockSuccess\(relockGen: relockGen, reason: reason\)/);
+  assert.match(verifyLoopBlock, /SystemScreenLock\.invokeSACLockScreenImmediate\(\)/);
+  assert.match(verifyLoopBlock, /SystemScreenLock\.triggerDisplaySleepFallback\(\)/);
+  assert.match(verifyLoopBlock, /handleRelockVerificationFailed\(relockGen: relockGen, reason: reason\)/);
+
+  const finalizeBlock = extractBalancedBlock(
+    guardianBlock,
+    "private func finalizeRelockSuccess(relockGen: UInt64, reason: String)",
+  );
+  assert.match(finalizeBlock, /removeActiveMarker\(\)/);
+  assert.match(finalizeBlock, /curtainController\.exit\(notify: false\)/);
+  assert.match(finalizeBlock, /state = \.idle/);
+  assert.match(finalizeBlock, /code: "relocked"/);
+
+  const failedRelockBlock = extractBalancedBlock(
+    guardianBlock,
+    "private func handleRelockVerificationFailed(relockGen: UInt64, reason: String)",
+  );
+  assert.doesNotMatch(failedRelockBlock, /removeActiveMarker\(/);
+  assert.doesNotMatch(failedRelockBlock, /curtainController\.exit\(/);
+  assert.match(failedRelockBlock, /state = \.error/);
+  assert.match(failedRelockBlock, /code: "relock_verification_failed"/);
+
+  const screenLockedBlock = extractBalancedBlock(guardianBlock, "func handleScreenLocked()");
+  assert.match(screenLockedBlock, /if currentState == \.relocking/);
+  assert.match(screenLockedBlock, /verifiedLocked = \(SystemScreenLock\.isSessionScreenLocked\(\) == true\)/);
+  assert.match(screenLockedBlock, /hadMarker = hasActiveRecoveryMarkerForCurrentSession\(\)/);
+  assert.match(screenLockedBlock, /removeActiveMarker\(\)/);
+
+  // 4. 5s unlock timeout & late ticket consumption race closure
+  const brokerBlock = extractBalancedBlock(swiftSrc, "private final class LockedUseTicketBroker");
+  assert.match(brokerBlock, /private var lastConsumedTicketId: String\?/);
+  assert.match(brokerBlock, /private var lastConsumedTicketAtUptime: TimeInterval\?/);
+  assert.match(brokerBlock, /func revokeTicketsAndCheckConsumed\(ticketId: String\?, reason: String\) -> Bool/);
+  assert.match(brokerBlock, /func clearLastConsumedTicketIfMatches\(ticketId: String\?\)/);
+  assert.match(brokerBlock, /func hasRecentlyConsumedTicket\(withinSeconds window: TimeInterval\) -> Bool/);
+  const brokerHandleClientBlock = extractBalancedBlock(brokerBlock, "private func handleClient(_ clientFd: Int32)");
+  assert.match(brokerHandleClientBlock, /!enabled \|\| activeTicket\?\.ticketId != decision\.ticketId/);
+  assert.match(brokerHandleClientBlock, /finalAllow = false/);
+
+  const requestUnlockBlock = extractBalancedBlock(guardianBlock, "private func requestUnlock(");
+  assert.match(requestUnlockBlock, /persistActiveMarker\([\s\S]*?ticketConsumed: false/);
+  assert.match(requestUnlockBlock, /LockedUseRelockPolicy\.shouldRejectUnlockWhileUnlocked\(/);
+  assert.match(requestUnlockBlock, /code: "relock_required"/);
+  assert.match(requestUnlockBlock, /lastRelockFailed: lastRelockFailed/);
+
+  const preAllowBlock = extractBalancedBlock(guardianBlock, "private func raiseCurtainBeforeTicketAllow()");
+  assert.match(preAllowBlock, /_consumedTicketForGeneration = capturedGen/);
+  assert.match(preAllowBlock, /_lastConsumedTicketAtUptime = ProcessInfo\.processInfo\.systemUptime/);
+  assert.match(preAllowBlock, /persistActiveMarker\([\s\S]*?ticketConsumed: true/);
+  assert.match(preAllowBlock, /relock\(reason: "late_unlock_after_timeout", requestId: nil\)/);
+
+  const failUnlockBlock = extractBalancedBlock(
+    guardianBlock,
+    "private func failUnlock(generation: UInt64, code: String, error: String)",
+  );
+  assert.match(failUnlockBlock, /broker\.revokeTicketsAndCheckConsumed\(/);
+  assert.match(failUnlockBlock, /LockedUseRelockPolicy\.shouldForceRelockOnFailUnlock\(/);
+  assert.match(failUnlockBlock, /relock\(reason: "late_unlock_after_timeout", requestId: nil\)/);
+
+  const screenUnlockedBlock = extractBalancedBlock(guardianBlock, "func handleScreenUnlocked()");
+  assert.match(screenUnlockedBlock, /if currentState == \.relocking/);
+  assert.match(screenUnlockedBlock, /LockedUseRelockPolicy\.shouldForceRelockOnLateUnlock\(/);
+  assert.match(screenUnlockedBlock, /relock\(reason: "late_unlock_after_consumed_ticket", requestId: nil\)/);
+
+  // 5. Backend WS disconnect 15s grace auto-relock
+  const streamCtrlBlock = extractBalancedBlock(
+    swiftSrc,
+    "private final class RemoteViewportStreamController: NSObject, URLSessionWebSocketDelegate",
+  );
+  assert.match(streamCtrlBlock, /private let onConnectionStateChanged: \(_ connected: Bool\) -> Void/);
+  assert.match(streamCtrlBlock, /private var lastNotifiedConnected: Bool\?/);
+  assert.match(streamCtrlBlock, /notifyConnectionStateChanged\(true\)/);
+  assert.match(streamCtrlBlock, /notifyConnectionStateChanged\(false\)/);
+
+  const wsHandlerBlock = extractBalancedBlock(guardianBlock, "func handleBackendConnectionChanged(connected: Bool)");
+  assert.match(wsHandlerBlock, /cancelWsDisconnectRelockTimer\(\)/);
+  assert.match(wsHandlerBlock, /scheduleWsDisconnectRelockTimerIfNeeded\(\)/);
+  assert.match(guardianBlock, /wsDisconnectRelockGraceSeconds: TimeInterval = LockedUseRelockPolicy\.wsDisconnectRelockGraceSeconds/);
+  assert.match(guardianBlock, /relock\(reason: "backend_ws_disconnected", requestId: nil\)/);
+
+  assert.match(
+    swiftSrc,
+    /stateDir: stateDir,[\s\S]*?onConnectionStateChanged: \{ \[weak self\] connected in\s*self\?\.lockScreenGuardian\?\.handleBackendConnectionChanged\(connected: connected\)\s*\}/,
+  );
+
+  // 6. Block exitSoftLock (and enterSoftLock downgrade) during locked_use
+  const exitSoftLockBlock = extractBalancedBlock(swiftSrc, "private func exitSoftLock()");
+  assert.match(exitSoftLockBlock, /softLockCurtainController\?\.mode == \.lockedUse \|\| lockScreenGuardian\?\.isLockedUseActive == true/);
+  assert.match(exitSoftLockBlock, /return/);
+
+  const enterSoftLockBlock = extractBalancedBlock(
+    swiftSrc,
+    "private func enterSoftLock(style: String, autoLockMinutes: Int?)",
+  );
+  assert.match(enterSoftLockBlock, /softLockCurtainController\?\.mode == \.lockedUse \|\| lockScreenGuardian\?\.isLockedUseActive == true/);
+  assert.match(enterSoftLockBlock, /return/);
+});
+
+test(
+  "Swift runtime checks: LockedUseActiveMarkerStore atomic contract & LockedUseRelockPolicy",
+  { skip: process.platform !== "darwin" },
+  () => {
+    const swiftSrc = fs.readFileSync(MAIN_SWIFT_PATH, "utf8");
+    const markerStructSrc = extractBalancedBlock(swiftSrc, "internal struct LockedUseActiveMarker: Equatable");
+    const decisionEnumSrc = extractBalancedBlock(swiftSrc, "internal enum LockedUseStartupRecoveryDecision: Equatable");
+    const markerStoreSrc = extractBalancedBlock(swiftSrc, "internal enum LockedUseActiveMarkerStore");
+    const relockPolicySrc = extractBalancedBlock(swiftSrc, "internal enum LockedUseRelockPolicy");
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-swift-locked-use-relock-"));
+    const harnessPath = path.join(tmpDir, "relock_policy_check.swift");
+    const stateDirLiteral = JSON.stringify(path.join(tmpDir, "state"));
+
+    const harnessSwift = `
+import Darwin
+import Foundation
+
+${markerStructSrc}
+
+${decisionEnumSrc}
+
+${markerStoreSrc}
+
+${relockPolicySrc}
+
+func expectEqual<T: Equatable>(_ actual: T, _ expected: T, _ label: String) {
+    if actual != expected {
+        fputs("FAIL [\\(label)]: expected=\\(String(describing: expected)) actual=\\(String(describing: actual))\\n", stderr)
+        exit(1)
+    }
+}
+
+func expectTrue(_ cond: Bool, _ label: String) {
+    if !cond {
+        fputs("FAIL [\\(label)]\\n", stderr)
+        exit(1)
+    }
+}
+
+// 1. Atomic write & JSON schema contract
+let stateDir = ${stateDirLiteral}
+let markerPath = LockedUseActiveMarkerStore.markerPath(stateDir: stateDir)
+expectTrue(markerPath.hasSuffix("/state/locked-use-active.json"), "marker path suffix")
+
+let unconsumed = LockedUseActiveMarker(
+    v: 1,
+    active: true,
+    source: "native",
+    leaseId: "lease-1",
+    reason: "remote_browser",
+    sessionUuid: "UUID-AAA",
+    pid: 12345,
+    ticketConsumed: false,
+    unlockedAt: nil,
+    updatedAt: 1766211000000
+)
+expectTrue(LockedUseActiveMarkerStore.writeAtomic(unconsumed, to: markerPath), "atomic write unconsumed")
+let rawData = try! Data(contentsOf: URL(fileURLWithPath: markerPath))
+let rawObj = try! JSONSerialization.jsonObject(with: rawData, options: []) as! [String: Any]
+expectEqual(rawObj.keys.count, 10, "exact 10 JSON fields")
+expectEqual(rawObj["v"] as? Int, 1, "v == 1")
+expectEqual(rawObj["active"] as? Bool, true, "active == true")
+expectEqual(rawObj["source"] as? String, "native", "source == native")
+expectEqual(rawObj["leaseId"] as? String, "lease-1", "leaseId")
+expectEqual(rawObj["reason"] as? String, "remote_browser", "reason")
+expectEqual(rawObj["sessionUuid"] as? String, "UUID-AAA", "sessionUuid")
+expectEqual(rawObj["pid"] as? Int, 12345, "pid")
+expectEqual(rawObj["ticketConsumed"] as? Bool, false, "ticketConsumed == false")
+expectTrue(rawObj["unlockedAt"] is NSNull, "unlockedAt == null")
+expectEqual((rawObj["updatedAt"] as? NSNumber)?.int64Value, 1766211000000, "updatedAt")
+expectEqual(LockedUseActiveMarkerStore.read(at: markerPath), unconsumed, "roundtrip unconsumed")
+
+// Ensure no leftover tmp files
+let dirFiles = try! FileManager.default.contentsOfDirectory(atPath: stateDir)
+expectEqual(dirFiles, ["locked-use-active.json"], "no leftover tmp files")
+
+// Atomic overwrite with ticketConsumed=true & unlockedAt set
+let consumed = LockedUseActiveMarker(
+    v: 1,
+    active: true,
+    source: "native",
+    leaseId: "lease-1",
+    reason: "remote_browser",
+    sessionUuid: "UUID-AAA",
+    pid: 12345,
+    ticketConsumed: true,
+    unlockedAt: 1766211001234,
+    updatedAt: 1766211001234
+)
+expectTrue(LockedUseActiveMarkerStore.writeAtomic(consumed, to: markerPath), "atomic overwrite consumed")
+expectEqual(LockedUseActiveMarkerStore.read(at: markerPath), consumed, "roundtrip consumed")
+
+// Strict boolean rejection (active: 1 must be rejected)
+let badBoolPath = (stateDir as NSString).appendingPathComponent("bad-bool.json")
+try! Data(#"{"v":1,"active":1,"source":"native"}"#.utf8).write(to: URL(fileURLWithPath: badBoolPath))
+expectTrue(LockedUseActiveMarkerStore.read(at: badBoolPath) == nil, "numeric active rejected")
+
+// Remove idempotency
+expectTrue(LockedUseActiveMarkerStore.remove(at: markerPath), "remove existing marker")
+expectTrue(LockedUseActiveMarkerStore.remove(at: markerPath), "remove missing marker idempotent")
+expectTrue(LockedUseActiveMarkerStore.read(at: markerPath) == nil, "read removed marker nil")
+
+// 2. Startup recovery decisions
+expectEqual(
+    LockedUseActiveMarkerStore.evaluateStartupRecovery(marker: nil, isScreenLocked: false, currentSessionUuid: "UUID-AAA"),
+    .ignore,
+    "no marker -> ignore"
+)
+expectEqual(
+    LockedUseActiveMarkerStore.evaluateStartupRecovery(marker: consumed, isScreenLocked: true, currentSessionUuid: "UUID-AAA"),
+    .clearLockedMarker,
+    "locked -> clear marker"
+)
+expectEqual(
+    LockedUseActiveMarkerStore.evaluateStartupRecovery(marker: consumed, isScreenLocked: false, currentSessionUuid: "UUID-AAA"),
+    .relockCurrentSession,
+    "unlocked same session -> relock"
+)
+expectEqual(
+    LockedUseActiveMarkerStore.evaluateStartupRecovery(marker: consumed, isScreenLocked: nil, currentSessionUuid: "UUID-AAA"),
+    .relockCurrentSession,
+    "unknown lock state same session -> fail-closed relock"
+)
+expectEqual(
+    LockedUseActiveMarkerStore.evaluateStartupRecovery(marker: consumed, isScreenLocked: false, currentSessionUuid: "UUID-BBB"),
+    .clearDifferentSessionMarker,
+    "unlocked different session -> clear without false relock"
+)
+let emptyUuidMarker = LockedUseActiveMarker(
+    v: 1, active: true, source: "native", leaseId: "l", reason: "r",
+    sessionUuid: "", pid: 1, ticketConsumed: true, unlockedAt: nil, updatedAt: 1
+)
+expectEqual(
+    LockedUseActiveMarkerStore.evaluateStartupRecovery(marker: emptyUuidMarker, isScreenLocked: false, currentSessionUuid: "UUID-BBB"),
+    .relockCurrentSession,
+    "empty marker sessionUuid -> relock"
+)
+expectEqual(
+    LockedUseActiveMarkerStore.evaluateStartupRecovery(marker: consumed, isScreenLocked: false, currentSessionUuid: nil),
+    .relockCurrentSession,
+    "nil current sessionUuid -> conservative relock"
+)
+
+// 3. Policy constants & decision predicates
+expectEqual(LockedUseRelockPolicy.relockVerifyDelaysSeconds, [0.25, 0.75, 1.50, 2.50], "verify delays")
+expectEqual(LockedUseRelockPolicy.wsDisconnectRelockGraceSeconds, 15.0, "ws grace 15s")
+expectEqual(LockedUseRelockPolicy.lateConsumedTicketGraceSeconds, 15.0, "late ticket grace 15s")
+expectEqual(LockedUseRelockPolicy.terminationRelockTimeoutSeconds, 1.2, "termination timeout 1.2s")
+
+expectEqual(
+    LockedUseRelockPolicy.shouldRejectUnlockWhileUnlocked(
+        stateRaw: "idle",
+        hasLockedUseCurtain: false,
+        hasActiveMarker: false,
+        hasUnreconciledConsumedTicket: false,
+        lastRelockFailed: false
+    ),
+    false,
+    "clean manual unlock in idle -> allow already_unlocked"
+)
+expectEqual(
+    LockedUseRelockPolicy.shouldRejectUnlockWhileUnlocked(
+        stateRaw: "error",
+        hasLockedUseCurtain: false,
+        hasActiveMarker: false,
+        hasUnreconciledConsumedTicket: false,
+        lastRelockFailed: false
+    ),
+    false,
+    "clean unconsumed error after manual unlock -> allow already_unlocked"
+)
+expectEqual(
+    LockedUseRelockPolicy.shouldRejectUnlockWhileUnlocked(
+        stateRaw: "error",
+        hasLockedUseCurtain: true,
+        hasActiveMarker: true,
+        hasUnreconciledConsumedTicket: false,
+        lastRelockFailed: true
+    ),
+    true,
+    "relock_verification_failed with curtain/marker -> reject relock_required"
+)
+expectEqual(
+    LockedUseRelockPolicy.shouldRejectUnlockWhileUnlocked(
+        stateRaw: "error",
+        hasLockedUseCurtain: false,
+        hasActiveMarker: false,
+        hasUnreconciledConsumedTicket: false,
+        lastRelockFailed: true
+    ),
+    true,
+    "error with lastRelockFailed -> reject relock_required"
+)
+expectEqual(
+    LockedUseRelockPolicy.shouldRejectUnlockWhileUnlocked(
+        stateRaw: "idle",
+        hasLockedUseCurtain: false,
+        hasActiveMarker: true,
+        hasUnreconciledConsumedTicket: false,
+        lastRelockFailed: false
+    ),
+    true,
+    "idle with stale active marker -> reject relock_required"
+)
+expectEqual(
+    LockedUseRelockPolicy.shouldRejectUnlockWhileUnlocked(
+        stateRaw: "idle",
+        hasLockedUseCurtain: false,
+        hasActiveMarker: false,
+        hasUnreconciledConsumedTicket: true,
+        lastRelockFailed: false
+    ),
+    true,
+    "idle with unreconciled consumed ticket -> reject relock_required"
+)
+expectEqual(
+    LockedUseRelockPolicy.shouldRejectUnlockWhileUnlocked(
+        stateRaw: "active",
+        hasLockedUseCurtain: true,
+        hasActiveMarker: true,
+        hasUnreconciledConsumedTicket: false,
+        lastRelockFailed: false
+    ),
+    false,
+    "active state handled by already_active branch"
+)
+
+expectEqual(
+    LockedUseRelockPolicy.shouldForceRelockOnFailUnlock(brokerConsumed: false, hookConsumed: false, markerConsumed: false, isScreenLocked: true),
+    false,
+    "unconsumed + confirmed locked -> safe to fail"
+)
+expectEqual(
+    LockedUseRelockPolicy.shouldForceRelockOnFailUnlock(brokerConsumed: true, hookConsumed: false, markerConsumed: false, isScreenLocked: true),
+    true,
+    "broker consumed -> force relock"
+)
+expectEqual(
+    LockedUseRelockPolicy.shouldForceRelockOnFailUnlock(brokerConsumed: false, hookConsumed: true, markerConsumed: false, isScreenLocked: true),
+    true,
+    "hook consumed -> force relock"
+)
+expectEqual(
+    LockedUseRelockPolicy.shouldForceRelockOnFailUnlock(brokerConsumed: false, hookConsumed: false, markerConsumed: true, isScreenLocked: true),
+    true,
+    "marker consumed -> force relock"
+)
+expectEqual(
+    LockedUseRelockPolicy.shouldForceRelockOnFailUnlock(brokerConsumed: false, hookConsumed: false, markerConsumed: false, isScreenLocked: false),
+    true,
+    "unlocked -> force relock"
+)
+expectEqual(
+    LockedUseRelockPolicy.shouldForceRelockOnFailUnlock(brokerConsumed: false, hookConsumed: false, markerConsumed: false, isScreenLocked: nil),
+    true,
+    "unknown lock state -> force relock"
+)
+
+expectEqual(
+    LockedUseRelockPolicy.shouldForceRelockOnLateUnlock(stateRaw: "idle", lastConsumedAtUptime: nil, brokerRecentlyConsumed: false, markerConsumedForCurrentSession: false, nowUptime: 100.0),
+    false,
+    "manual unlock in idle -> do not relock"
+)
+expectEqual(
+    LockedUseRelockPolicy.shouldForceRelockOnLateUnlock(stateRaw: "error", lastConsumedAtUptime: 90.0, brokerRecentlyConsumed: false, markerConsumedForCurrentSession: false, nowUptime: 100.0),
+    true,
+    "late unlock 10s after consumed ticket -> relock"
+)
+expectEqual(
+    LockedUseRelockPolicy.shouldForceRelockOnLateUnlock(stateRaw: "idle", lastConsumedAtUptime: 80.0, brokerRecentlyConsumed: false, markerConsumedForCurrentSession: false, nowUptime: 100.0),
+    false,
+    "unlock 20s after consumed ticket -> do not relock"
+)
+expectEqual(
+    LockedUseRelockPolicy.shouldForceRelockOnLateUnlock(stateRaw: "idle", lastConsumedAtUptime: nil, brokerRecentlyConsumed: true, markerConsumedForCurrentSession: false, nowUptime: 100.0),
+    true,
+    "broker recently consumed -> relock"
+)
+expectEqual(
+    LockedUseRelockPolicy.shouldForceRelockOnLateUnlock(stateRaw: "idle", lastConsumedAtUptime: nil, brokerRecentlyConsumed: false, markerConsumedForCurrentSession: true, nowUptime: 100.0),
+    true,
+    "marker consumed -> relock"
+)
+expectEqual(
+    LockedUseRelockPolicy.shouldForceRelockOnLateUnlock(stateRaw: "active", lastConsumedAtUptime: 99.0, brokerRecentlyConsumed: true, markerConsumedForCurrentSession: true, nowUptime: 100.0),
+    false,
+    "already active -> handled normally"
+)
+
+// 4. Blocking emergency relock loop (simulated clocks, never locks host)
+do {
+    var primaryCalls = 0
+    var fallbackCalls = 0
+    let ok = LockedUseRelockPolicy.performBlockingEmergencyRelock(
+        timeoutSeconds: 1.2,
+        now: { 0.0 },
+        sleep: { _ in },
+        isScreenLocked: { true },
+        invokePrimaryLock: { primaryCalls += 1; return true },
+        invokeFallbackSleep: { fallbackCalls += 1 }
+    )
+    expectEqual(ok, true, "already locked returns true")
+    expectEqual(primaryCalls, 0, "already locked does not call primary")
+    expectEqual(fallbackCalls, 0, "already locked does not call fallback")
+}
+do {
+    var t: TimeInterval = 0.0
+    var primaryCalls = 0
+    var fallbackCalls = 0
+    let ok = LockedUseRelockPolicy.performBlockingEmergencyRelock(
+        timeoutSeconds: 1.2,
+        pollIntervalSeconds: 0.05,
+        now: { t },
+        sleep: { d in t += d },
+        isScreenLocked: { t >= 0.35 },
+        invokePrimaryLock: { primaryCalls += 1; return true },
+        invokeFallbackSleep: { fallbackCalls += 1 }
+    )
+    expectEqual(ok, true, "succeeds after retry at 0.30s")
+    expectEqual(primaryCalls, 2, "primary called at t=0 and retry t>=0.30")
+    expectEqual(fallbackCalls, 0, "fallback not needed when primary locks")
+}
+do {
+    var t: TimeInterval = 0.0
+    var primaryCalls = 0
+    var fallbackCalls = 0
+    let ok = LockedUseRelockPolicy.performBlockingEmergencyRelock(
+        timeoutSeconds: 1.2,
+        pollIntervalSeconds: 0.05,
+        now: { t },
+        sleep: { d in t += d },
+        isScreenLocked: { false },
+        invokePrimaryLock: { primaryCalls += 1; return false },
+        invokeFallbackSleep: { fallbackCalls += 1 }
+    )
+    expectEqual(ok, false, "never locked returns false after budget")
+    expectTrue(primaryCalls >= 3, "primary retried multiple times")
+    expectTrue(fallbackCalls >= 3, "fallback displaysleepnow triggered on failure and retries")
+    expectTrue(t >= 1.2, "ran full 1.2s deadline")
+}
+
+print("SWIFT_LOCKED_USE_RELOCK_POLICIES_OK")
+`;
+
+    fs.writeFileSync(harnessPath, harnessSwift, "utf8");
+    try {
+      const out = execFileSync("swift", [harnessPath], { encoding: "utf8", timeout: 30000 });
+      assert.match(out, /SWIFT_LOCKED_USE_RELOCK_POLICIES_OK/);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  },
+);
+
 test(
   "xcrun swiftc -typecheck passes with 0 errors using exact macos/build.sh compiler flags",
   { skip: process.platform !== "darwin" },

@@ -326,6 +326,8 @@ test("stream connecting while lockedUseActive (unlocked by remote_browser_cmd) a
     host: "127.0.0.1",
     disableLocalPlugins: true,
     remoteBrowserLockedUseIdleMs: 120,
+    lockedUseFallbackSystemLock: async () => ({ ok: true, method: "mock", screenLocked: true }),
+    lockedUseCheckScreenLocked: () => true,
     browserStreamOptions: { autoStartDelayMs: 0 },
   });
 
@@ -540,6 +542,8 @@ test("connected viewer sending resume/tap after screen lock directly auto-unlock
     port: 0,
     host: "127.0.0.1",
     disableLocalPlugins: true,
+    lockedUseFallbackSystemLock: async () => ({ ok: true, method: "mock", screenLocked: true }),
+    lockedUseCheckScreenLocked: () => true,
     browserStreamOptions: { autoStartDelayMs: 0 },
   });
 
@@ -626,6 +630,8 @@ test("soft_lock(lock_mac) releases leases and prevents accidental re-unlock unti
     host: "127.0.0.1",
     disableLocalPlugins: true,
     remoteBrowserLockedUseIdleMs: 5000,
+    lockedUseFallbackSystemLock: async () => ({ ok: true, method: "mock", screenLocked: true }),
+    lockedUseCheckScreenLocked: () => true,
     browserStreamOptions: { autoStartDelayMs: 0 },
   });
 
@@ -823,6 +829,8 @@ test("POST /api/locked-use/relock sets suppression, clears cmd idle timer, block
     host: "127.0.0.1",
     disableLocalPlugins: true,
     remoteBrowserLockedUseIdleMs: 120,
+    lockedUseFallbackSystemLock: async () => ({ ok: true, method: "mock", screenLocked: true }),
+    lockedUseCheckScreenLocked: () => true,
     browserStreamOptions: { autoStartDelayMs: 0 },
   });
 
@@ -958,6 +966,8 @@ test("POST /api/locked-use/unlock blocks auto:true when autoUnlockForRemoteBrows
     port: 0,
     host: "127.0.0.1",
     disableLocalPlugins: true,
+    lockedUseFallbackSystemLock: async () => ({ ok: true, method: "mock", screenLocked: true }),
+    lockedUseCheckScreenLocked: () => true,
     browserStreamOptions: { autoStartDelayMs: 0 },
   });
 

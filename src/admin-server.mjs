@@ -2995,6 +2995,11 @@ export function createAdminServer(options = {}) {
       config: rawConfig.lockedUse || {},
       repoRoot: codeDir,
       dataDir: rootDir,
+      stateDir: options.lockedUseStateDir || stateDirPath,
+      markerPath: options.lockedUseMarkerPath || "",
+      fallbackSystemLockFn: options.lockedUseFallbackSystemLock || null,
+      checkScreenLockedFn: options.lockedUseCheckScreenLocked || null,
+      nativeDisconnectRelockGraceMs: options.lockedUseNativeDisconnectRelockGraceMs,
       runPreflightFn: options.runLockedUsePreflight || null,
       platform: options.lockedUsePlatform || process.platform,
       now: options.now,
@@ -9580,6 +9585,13 @@ export function createAdminServer(options = {}) {
     if (autoStartMrPolling || (rawConfig.mrReview?.enabled && autoStartBridge)) {
       codeReviewGateway?.startPolling?.();
     }
+    if (typeof lockedUseManager.recoverStaleMarkerIfNeeded === "function") {
+      await lockedUseManager
+        .recoverStaleMarkerIfNeeded({ reason: "server_startup_stale_marker" })
+        .catch((err) => {
+          logger.warn(`[admin] startup locked-use stale marker recovery failed: ${err?.message || err}`);
+        });
+    }
     memoryDistiller.startIdleSweep(() => collabChats.getRawActiveChats());
     collabChats.startAutoRecovery();
     if (!options.disableAutomationAutoStart) {
@@ -9614,6 +9626,44 @@ export function createAdminServer(options = {}) {
       automationRunner.stop?.();
     }
     clearRemoteBrowserCmdIdleTimer();
+    const luStatus = lockedUseManager.getStatus?.() || {};
+    const rawNativeLu = browserStreamWsServer?.getLockedUseState?.();
+    const needsShutdownRelock =
+      typeof lockedUseManager.needsRelockOnShutdown === "function"
+        ? lockedUseManager.needsRelockOnShutdown()
+        : Boolean(
+            luStatus.lockedUseActive ||
+              luStatus.activeLeaseCount > 0 ||
+              luStatus.curtainActive ||
+              luStatus.state === "unlocking" ||
+              luStatus.state === "relocking" ||
+              luStatus.persistedMarkerActive ||
+              rawNativeLu?.state === "unlocking" ||
+              rawNativeLu?.state === "relocking",
+          );
+    if (needsShutdownRelock) {
+      const shutdownTimeoutMs = Math.max(
+        100,
+        Number(options.lockedUseShutdownRelockTimeoutMs) || 3000,
+      );
+      const cmdTimeoutMs = Math.max(100, Math.min(2000, shutdownTimeoutMs));
+      let shutdownTimer = null;
+      try {
+        await Promise.race([
+          lockedUseManager
+            .forceRelock("server_shutdown", { timeoutMs: cmdTimeoutMs })
+            .catch((err) => {
+              logger?.warn?.(`[admin] shutdown forceRelock failed: ${err?.message || err}`);
+            }),
+          new Promise((resolve) => {
+            shutdownTimer = setTimeout(resolve, shutdownTimeoutMs);
+            shutdownTimer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (shutdownTimer) clearTimeout(shutdownTimer);
+      }
+    }
     lockedUseManager.dispose();
     terminalWsServer.closeAll?.();
     browserStreamWsServer?.closeAll?.();
