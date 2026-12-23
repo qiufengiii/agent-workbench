@@ -81,6 +81,7 @@ import { SessionPoolManager, buildProfileKey } from "./runtime/session-pool-mana
 import { AsyncCheckpointScheduler } from "./transport/async-checkpoint.mjs";
 import { PerfMetricsCollector } from "./transport/perf-metrics.mjs";
 import { computeWorkLogPatch } from "./transport/sse-delta-bus.mjs";
+import { createTurnUsageDeltaTracker, resolveLedgerTurnMetrics } from "./usage/index.mjs";
 
 export const ACTIVE_MR_STATUSES = new Set(["queued", "preparing", "reviewing", "fixing", "merging"]);
 
@@ -652,86 +653,46 @@ function hasGitDirInAncestors(dirPath) {
 
 export function normalizeUsageSnapshot(raw, fallbackModel = "", fallbackContextWindowMax = 0) {
   if (!raw || typeof raw !== "object") return null;
-  const fallbackCtx = Math.max(0, Math.round(Number(fallbackContextWindowMax || 0)) || 0);
-  const rawReliable =
-    raw.contextUsageReliable !== undefined
-      ? raw.contextUsageReliable
-      : raw.context_usage_reliable !== undefined
-        ? raw.context_usage_reliable
-        : undefined;
-  const hasCanonical =
-    raw.inputTokens !== undefined ||
-    raw.outputTokens !== undefined ||
-    raw.totalTokens !== undefined ||
-    raw.contextTokens !== undefined ||
-    raw.cachedTokens !== undefined;
+  const toUInt = (v) => Math.max(0, Math.round(Number(v || 0)) || 0);
+  const fallbackCtx = toUInt(fallbackContextWindowMax);
+  const rawReliable = raw.contextUsageReliable !== undefined ? raw.contextUsageReliable : raw.context_usage_reliable;
+  const hasCanonical = raw.inputTokens !== undefined || raw.outputTokens !== undefined || raw.totalTokens !== undefined || raw.contextTokens !== undefined || raw.cachedTokens !== undefined;
+  const rawStep = raw.stepUsage && typeof raw.stepUsage === "object" ? raw.stepUsage : null;
+  const rawCached = toUInt(raw.cachedTokens);
+  const rawCacheWrite = toUInt(raw.cacheWriteTokens ?? raw.cache_creation_tokens);
+  const rawThinking = toUInt(raw.thinkingTokens ?? raw.reasoningTokens);
   const base = hasCanonical
     ? {
-        inputTokens: Math.max(0, Math.round(Number(raw.inputTokens || 0)) || 0),
-        outputTokens: Math.max(0, Math.round(Number(raw.outputTokens || 0)) || 0),
-        cachedTokens: Math.max(0, Math.round(Number(raw.cachedTokens || 0)) || 0),
-        thinkingTokens: Math.max(0, Math.round(Number(raw.thinkingTokens || 0)) || 0),
-        totalTokens: Math.max(0, Math.round(Number(raw.totalTokens || 0)) || 0),
-        contextTokens: Math.max(0, Math.round(Number(raw.contextTokens || 0)) || 0),
-        contextWindowMax: Math.max(0, Math.round(Number(raw.contextWindowMax || 0)) || 0),
-        durationMs: Math.max(0, Math.round(Number(raw.durationMs || 0)) || 0),
-        model: String(raw.model || fallbackModel || "").trim(),
-        contextUsageReliable: rawReliable !== false,
+        inputTokens: toUInt(raw.inputTokens), outputTokens: toUInt(raw.outputTokens), cachedTokens: rawCached,
+        cacheWriteTokens: rawCacheWrite,
+        cacheReadTokens: raw.cacheReadTokens !== undefined && raw.cacheReadTokens !== null ? toUInt(raw.cacheReadTokens) : Math.max(0, rawCached - rawCacheWrite),
+        thinkingTokens: rawThinking, reasoningTokens: toUInt(raw.reasoningTokens ?? rawThinking),
+        totalTokens: toUInt(raw.totalTokens), contextTokens: toUInt(raw.contextTokens),
+        contextWindowMax: toUInt(raw.contextWindowMax), durationMs: toUInt(raw.durationMs),
+        model: String(raw.model || fallbackModel || "").trim(), contextUsageReliable: rawReliable !== false,
+        resultIsCumulative: Boolean(raw.resultIsCumulative),
+        ...(rawStep ? { stepUsage: { inputTokens: toUInt(rawStep.inputTokens), outputTokens: toUInt(rawStep.outputTokens), reasoningTokens: toUInt(rawStep.reasoningTokens ?? rawStep.thinkingTokens), cacheWriteTokens: toUInt(rawStep.cacheWriteTokens), cacheReadTokens: toUInt(rawStep.cacheReadTokens) } } : {}),
       }
-    : extractTurnUsage(
-        raw,
-        [],
-        fallbackModel,
-        fallbackCtx > 0 ? { contextWindowMax: fallbackCtx } : null,
-      );
+    : extractTurnUsage(raw, [], fallbackModel, fallbackCtx > 0 ? { contextWindowMax: fallbackCtx } : null);
   if (!base) return null;
-  const totalTokens =
-    base.totalTokens > 0
-      ? base.totalTokens
-      : base.inputTokens + base.outputTokens + base.thinkingTokens;
-  let contextUsageReliable =
-    rawReliable !== undefined ? rawReliable !== false : base.contextUsageReliable !== false;
+  const totalTokens = base.totalTokens > 0 ? base.totalTokens : base.inputTokens + base.outputTokens + base.thinkingTokens;
+  let contextUsageReliable = rawReliable !== undefined ? rawReliable !== false : base.contextUsageReliable !== false;
   // Never backfill contextTokens from cumulative inputTokens/totalTokens when contextUsageReliable === false
-  const contextTokens = contextUsageReliable
-    ? base.contextTokens > 0
-      ? base.contextTokens
-      : base.inputTokens || totalTokens
-    : base.contextTokens;
-  const contextWindowMax =
-    base.contextWindowMax > 0
-      ? base.contextWindowMax
-      : fallbackCtx > 0
-        ? fallbackCtx
-        : resolveContextWindowMax(base.model || fallbackModel);
-  if (contextWindowMax > 0 && contextTokens > contextWindowMax * AUTO_COMPACT_CONTEXT_SANITY_MULTIPLIER) {
-    contextUsageReliable = false;
-  }
-  const explicitPct =
-    raw.contextUsagePct !== undefined && Number.isFinite(Number(raw.contextUsagePct))
-      ? Number(raw.contextUsagePct)
-      : base.contextUsagePct !== undefined && Number.isFinite(Number(base.contextUsagePct))
-        ? Number(base.contextUsagePct)
-        : null;
-  const rawPct =
-    contextTokens <= 0
-      ? 0
-      : explicitPct !== null
-        ? explicitPct
-        : contextWindowMax > 0
-          ? (contextTokens / contextWindowMax) * 100
-          : 0;
+  const contextTokens = contextUsageReliable ? (base.contextTokens > 0 ? base.contextTokens : base.inputTokens || totalTokens) : base.contextTokens;
+  const contextWindowMax = base.contextWindowMax > 0 ? base.contextWindowMax : fallbackCtx > 0 ? fallbackCtx : resolveContextWindowMax(base.model || fallbackModel);
+  if (contextWindowMax > 0 && contextTokens > contextWindowMax * AUTO_COMPACT_CONTEXT_SANITY_MULTIPLIER) contextUsageReliable = false;
+  const explicitPct = raw.contextUsagePct !== undefined && Number.isFinite(Number(raw.contextUsagePct)) ? Number(raw.contextUsagePct) : base.contextUsagePct !== undefined && Number.isFinite(Number(base.contextUsagePct)) ? Number(base.contextUsagePct) : null;
+  const rawPct = contextTokens <= 0 ? 0 : explicitPct !== null ? explicitPct : contextWindowMax > 0 ? (contextTokens / contextWindowMax) * 100 : 0;
   const contextUsagePct = Math.min(100, Math.max(0, Math.round(rawPct * 10) / 10));
+  const outCacheWrite = toUInt(base.cacheWriteTokens);
+  const outCacheRead = base.cacheReadTokens !== undefined && base.cacheReadTokens !== null ? toUInt(base.cacheReadTokens) : Math.max(0, toUInt(base.cachedTokens) - outCacheWrite);
   return {
-    inputTokens: base.inputTokens,
-    outputTokens: base.outputTokens,
-    cachedTokens: base.cachedTokens,
-    thinkingTokens: base.thinkingTokens,
-    totalTokens,
-    contextTokens,
-    contextWindowMax,
-    contextUsagePct,
-    contextUsageReliable,
-    durationMs: base.durationMs,
+    inputTokens: base.inputTokens, outputTokens: base.outputTokens, cachedTokens: base.cachedTokens,
+    cacheReadTokens: outCacheRead, cacheWriteTokens: outCacheWrite,
+    thinkingTokens: base.thinkingTokens, reasoningTokens: toUInt(base.reasoningTokens ?? base.thinkingTokens),
+    totalTokens, contextTokens, contextWindowMax, contextUsagePct, contextUsageReliable, durationMs: base.durationMs,
+    ...(base.resultIsCumulative ? { resultIsCumulative: true } : {}),
+    ...(base.stepUsage ? { stepUsage: base.stepUsage } : {}),
     ...(base.model ? { model: base.model } : {}),
   };
 }
@@ -2502,6 +2463,7 @@ export class CollabChatManager {
     this.providerRegistry = this.deps.providerRegistry || defaultProviderRegistry;
     this.deps.providerRegistry = this.providerRegistry;
     this.usageLedger = this.deps.usageLedger || null;
+    this._usageDeltaTracker = createTurnUsageDeltaTracker();
     this.quotaCollector = this.deps.quotaCollector || null;
     this.standardHooks = this.deps.standardHooks || null;
     this.deliveryJournal = this.deps.deliveryJournal || null;
@@ -2652,55 +2614,34 @@ export class CollabChatManager {
     return out;
   }
 
-  _recordTurnOutcome({
-    chat,
-    member,
-    turnId = "",
-    provider = "",
-    model = "",
-    usage = null,
-    compacted = false,
-    recached = false,
-    durationMs = 0,
-    status = "completed",
-    errorMessage = "",
-  } = {}) {
+  _recordTurnOutcome({ chat, member, turnId = "", provider = "", model = "", conversationId = "", usage = null, compacted = false, recached = false, durationMs = 0, status = "completed", errorMessage = "" } = {}) {
     const resolvedProvider = normalizeProviderId(provider || member?.provider);
     const resolvedModel = String(model || "").trim();
     const resolvedTurnId = String(turnId || "").trim() || `turn_${this._now()}`;
+    const resolvedConvId = String(conversationId || member?.conversationId || "").trim();
     const hasUsageTokens = Boolean(
-      usage &&
-        (Number(usage.inputTokens || 0) > 0 ||
-          Number(usage.outputTokens || 0) > 0 ||
-          Number(usage.thinkingTokens || usage.reasoningTokens || 0) > 0 ||
-          Number(usage.cacheWriteTokens || 0) > 0 ||
-          Number(usage.cachedTokens || usage.cacheReadTokens || 0) > 0),
+      usage && (Number(usage.inputTokens || 0) > 0 || Number(usage.outputTokens || 0) > 0 || Number(usage.thinkingTokens || usage.reasoningTokens || 0) > 0 || Number(usage.cacheWriteTokens || 0) > 0 || Number(usage.cachedTokens || usage.cacheReadTokens || 0) > 0),
     );
     if (this.usageLedger && typeof this.usageLedger.recordTurnUsage === "function" && hasUsageTokens) {
       try {
-        this.usageLedger.recordTurnUsage({
-          eventKey: `${chat?.id || ""}:${member?.id || ""}:${resolvedTurnId}`,
-          ts: this._now(),
-          chatId: chat?.id || "",
-          chatTitle: chat?.title || "",
-          projectId: chat?.projectId || "",
-          memberId: member?.id || "",
-          memberLabel: member?.label || member?.role || "",
-          role: member?.role || "custom",
-          provider: resolvedProvider,
-          model: resolvedModel,
-          turnId: resolvedTurnId,
-          inputTokens: Number(usage.inputTokens || 0),
-          outputTokens: Number(usage.outputTokens || 0),
-          reasoningTokens: Number(usage.thinkingTokens ?? usage.reasoningTokens ?? 0),
-          cacheWriteTokens: Number(usage.cacheWriteTokens || 0),
-          cacheReadTokens: Number(usage.cachedTokens ?? usage.cacheReadTokens ?? 0),
-          contextTokens: Number(usage.contextTokens || 0),
-          contextWindowMax: Number(usage.contextWindowMax || 0),
-          compacted: Boolean(compacted),
-          recached: Boolean(recached),
-          durationMs: Math.max(0, Number(durationMs || usage.durationMs || 0)),
+        const ts = this._now();
+        const metrics = resolveLedgerTurnMetrics(this._usageDeltaTracker, {
+          chatId: chat?.id || "", memberId: member?.id || "", conversationId: resolvedConvId,
+          usage, compacted: Boolean(compacted), recached: Boolean(recached), ts,
         });
+        const hasDeltaTokens = !metrics.skip && (metrics.inputTokens > 0 || metrics.outputTokens > 0 || metrics.reasoningTokens > 0 || metrics.cacheWriteTokens > 0 || metrics.cacheReadTokens > 0);
+        if (hasDeltaTokens) {
+          this.usageLedger.recordTurnUsage({
+            eventKey: `${chat?.id || ""}:${member?.id || ""}:${resolvedTurnId}`, ts,
+            chatId: chat?.id || "", chatTitle: chat?.title || "", projectId: chat?.projectId || "",
+            memberId: member?.id || "", memberLabel: member?.label || member?.role || "", role: member?.role || "custom",
+            provider: resolvedProvider, model: resolvedModel, turnId: resolvedTurnId,
+            inputTokens: metrics.inputTokens, outputTokens: metrics.outputTokens, reasoningTokens: metrics.reasoningTokens,
+            cacheWriteTokens: metrics.cacheWriteTokens, cacheReadTokens: metrics.cacheReadTokens,
+            contextTokens: Number(usage.contextTokens || 0), contextWindowMax: Number(usage.contextWindowMax || 0),
+            compacted: Boolean(compacted), recached: metrics.recached, durationMs: Math.max(0, Number(durationMs || usage.durationMs || 0)),
+          });
+        }
       } catch {
         // Usage accounting must never break turn lifecycle
       }

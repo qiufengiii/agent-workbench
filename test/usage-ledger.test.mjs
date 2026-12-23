@@ -9,10 +9,13 @@ import {
   PUBLIC_MODEL_PRICING,
   computeRecacheCostUsd,
   createPricingCatalog,
+  createTurnUsageDeltaTracker,
   createUsageLedger,
   estimateTokenCost,
   getModelDisplayName,
   normalizeModelId,
+  repairCumulativeLedgerEntries,
+  resolveLedgerTurnMetrics,
   resolveModelPricing,
 } from "../src/usage/index.mjs";
 
@@ -335,4 +338,234 @@ test("usage-ledger querySummary and queryChatDetail aggregate series, filters, h
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("pricing-catalog applies public model-family fallback prices while keeping unknown models unpriced", () => {
+  const g4 = resolveModelPricing("gemini-4-pro");
+  assert.equal(g4.priced, true);
+  assert.equal(g4.fallbackPriced, true);
+  assert.equal(g4.id, "gemini-4-pro");
+  assert.equal(g4.displayName, "Gemini 4 Pro");
+  assert.equal(g4.inputPer1M, 1.25);
+  assert.equal(g4.outputPer1M, 10.0);
+  assert.equal(g4.reasoningPer1M, 10.0);
+  assert.equal(g4.cacheWritePer1M, 1.25);
+  assert.equal(g4.cacheReadPer1M, 0.3125);
+
+  const g3Flash = resolveModelPricing("google/gemini-3-flash-preview");
+  assert.equal(g3Flash.priced, true);
+  assert.equal(g3Flash.fallbackPriced, true);
+  assert.equal(g3Flash.inputPer1M, 0.3);
+  assert.equal(g3Flash.outputPer1M, 2.5);
+
+  const g3Lite = resolveModelPricing("gemini-3-flash-lite");
+  assert.equal(g3Lite.priced, true);
+  assert.equal(g3Lite.fallbackPriced, true);
+  assert.equal(g3Lite.inputPer1M, 0.1);
+
+  const opus5 = resolveModelPricing("claude-opus-5");
+  assert.equal(opus5.priced, true);
+  assert.equal(opus5.fallbackPriced, true);
+  assert.equal(opus5.inputPer1M, 15.0);
+  assert.equal(opus5.outputPer1M, 75.0);
+
+  const haiku5 = resolveModelPricing("claude-haiku-5");
+  assert.equal(haiku5.priced, true);
+  assert.equal(haiku5.fallbackPriced, true);
+  assert.equal(haiku5.inputPer1M, 1.0);
+
+  const sonnet5 = resolveModelPricing("claude-sonnet-5");
+  assert.equal(sonnet5.priced, true);
+  assert.equal(sonnet5.fallbackPriced, true);
+  assert.equal(sonnet5.inputPer1M, 3.0);
+
+  const gpt6Mini = resolveModelPricing("gpt-6-mini");
+  assert.equal(gpt6Mini.priced, true);
+  assert.equal(gpt6Mini.fallbackPriced, true);
+  assert.equal(gpt6Mini.inputPer1M, 0.25);
+  assert.equal(gpt6Mini.outputPer1M, 2.0);
+
+  const gpt6Nano = resolveModelPricing("gpt-6-nano");
+  assert.equal(gpt6Nano.priced, true);
+  assert.equal(gpt6Nano.fallbackPriced, true);
+  assert.equal(gpt6Nano.inputPer1M, 0.05);
+
+  const o1 = resolveModelPricing("o1");
+  assert.equal(o1.priced, true);
+  assert.equal(o1.fallbackPriced, true);
+  assert.equal(o1.inputPer1M, 1.25);
+
+  const dsR1 = resolveModelPricing("deepseek-r1-0528");
+  assert.equal(dsR1.priced, true);
+  assert.equal(dsR1.fallbackPriced, true);
+  assert.equal(dsR1.inputPer1M, 0.55);
+
+  const dsV4 = resolveModelPricing("deepseek-v4");
+  assert.equal(dsV4.priced, true);
+  assert.equal(dsV4.fallbackPriced, true);
+  assert.equal(dsV4.inputPer1M, 0.27);
+
+  for (const rawUnknown of ["acme-unknown-model", "unknown", ""]) {
+    const res = resolveModelPricing(rawUnknown);
+    assert.equal(res.priced, false);
+    assert.equal(res.fallbackPriced, undefined);
+    assert.equal(res.inputPer1M, 0);
+    assert.equal(res.outputPer1M, 0);
+    assert.equal(res.cacheReadPer1M, 0);
+  }
+});
+
+test("usage-turn-delta handles step preference, cumulative diffs, cold-snapshot skip, and 5m TTL recache detection", () => {
+  const tracker = createTurnUsageDeltaTracker();
+  const t0 = Date.parse("2026-12-23T10:00:00.000Z");
+
+  // 1. Cold huge cumulative snapshot with no stepUsage -> skip and record watermark
+  const cold = resolveLedgerTurnMetrics(tracker, {
+    chatId: "c1",
+    memberId: "m1",
+    conversationId: "conv-a",
+    ts: t0,
+    usage: { resultIsCumulative: true, inputTokens: 600_000, outputTokens: 40_000, cacheReadTokens: 12_000_000, contextTokens: 120_000 },
+  });
+  assert.equal(cold.skip, true);
+  assert.equal(cold.reason, "cold_cumulative_snapshot");
+
+  // 2. Subsequent cumulative 0-step snapshot -> exact non-negative delta
+  const d1 = resolveLedgerTurnMetrics(tracker, {
+    chatId: "c1",
+    memberId: "m1",
+    conversationId: "conv-a",
+    ts: t0 + 60_000,
+    usage: { resultIsCumulative: true, inputTokens: 610_000, outputTokens: 41_500, cacheReadTokens: 12_150_000, contextTokens: 130_000 },
+  });
+  assert.equal(d1.skip, false);
+  assert.equal(d1.source, "delta");
+  assert.equal(d1.inputTokens, 10_000);
+  assert.equal(d1.outputTokens, 1_500);
+  assert.equal(d1.cacheReadTokens, 150_000);
+  assert.equal(d1.recached, false);
+
+  // 3. Cumulative snapshot with stepUsage uses stepUsage directly and updates watermark for next 0-step diff
+  const s1 = resolveLedgerTurnMetrics(tracker, {
+    chatId: "c1",
+    memberId: "m1",
+    conversationId: "conv-a",
+    ts: t0 + 120_000,
+    usage: {
+      resultIsCumulative: true,
+      inputTokens: 625_000,
+      outputTokens: 43_000,
+      cacheReadTokens: 12_300_000,
+      contextTokens: 140_000,
+      stepUsage: { inputTokens: 14_000, outputTokens: 1_200, reasoningTokens: 300, cacheWriteTokens: 0, cacheReadTokens: 120_000 },
+    },
+  });
+  assert.equal(s1.source, "step");
+  assert.equal(s1.inputTokens, 14_000);
+  assert.equal(s1.reasoningTokens, 300);
+  assert.equal(s1.recached, false);
+
+  // 4. Duplicate cumulative snapshot -> zero delta skipped
+  const dup = resolveLedgerTurnMetrics(tracker, {
+    chatId: "c1",
+    memberId: "m1",
+    conversationId: "conv-a",
+    ts: t0 + 130_000,
+    usage: { resultIsCumulative: true, inputTokens: 625_000, outputTokens: 43_000, cacheReadTokens: 12_300_000 },
+  });
+  assert.equal(dup.skip, true);
+  assert.equal(dup.reason, "zero_cumulative_delta");
+
+  // 5. After 5m TTL gap with prev context >= 10k, uncached input >= 5k and hit rate < 0.75 -> recached: true
+  const expired = resolveLedgerTurnMetrics(tracker, {
+    chatId: "c1",
+    memberId: "m1",
+    conversationId: "conv-a",
+    ts: t0 + 120_000 + 5 * 60_000,
+    usage: { inputTokens: 40_000, outputTokens: 1_000, cacheReadTokens: 60_000, contextTokens: 100_000 },
+  });
+  assert.equal(expired.source, "raw");
+  assert.equal(expired.recached, true);
+
+  // 6. High hit rate (>= 0.75) after 5m gap stays recached: false
+  const stillWarm = resolveLedgerTurnMetrics(tracker, {
+    chatId: "c1",
+    memberId: "m1",
+    conversationId: "conv-a",
+    ts: t0 + 120_000 + 12 * 60_000,
+    usage: { inputTokens: 10_000, outputTokens: 1_000, cacheReadTokens: 90_000, contextTokens: 100_000 },
+  });
+  assert.equal(stillWarm.recached, false);
+
+  // 7. Explicit recached, compacted, and cacheWriteTokens > 0 each force recached: true
+  assert.equal(resolveLedgerTurnMetrics(tracker, { chatId: "c2", memberId: "m1", usage: { inputTokens: 100 }, recached: true }).recached, true);
+  assert.equal(resolveLedgerTurnMetrics(tracker, { chatId: "c3", memberId: "m1", usage: { inputTokens: 100 }, compacted: true }).recached, true);
+  assert.equal(resolveLedgerTurnMetrics(tracker, { chatId: "c4", memberId: "m1", usage: { inputTokens: 100, cacheWriteTokens: 50 } }).recached, true);
+});
+
+test("repairCumulativeLedgerEntries converts monotonic cumulative snapshots to deltas and skips cold snapshots", () => {
+  const input = [
+    { eventKey: "n1", ts: 1000, chatId: "c1", memberId: "m1", provider: "claude", inputTokens: 1_200, outputTokens: 300, cacheReadTokens: 20_000, cacheWriteTokens: 0, reasoningTokens: 0 },
+    { eventKey: "cold", ts: 2000, chatId: "c1", memberId: "m1", provider: "agy", inputTokens: 340_000, outputTokens: 60_000, reasoningTokens: 30_000, cacheWriteTokens: 0, cacheReadTokens: 13_000_000 },
+    { eventKey: "cum2", ts: 3000, chatId: "c1", memberId: "m1", provider: "agy", inputTokens: 352_000, outputTokens: 62_000, reasoningTokens: 31_000, cacheWriteTokens: 0, cacheReadTokens: 13_280_000 },
+    { eventKey: "dup", ts: 3500, chatId: "c1", memberId: "m1", provider: "agy", inputTokens: 352_000, outputTokens: 62_000, reasoningTokens: 31_000, cacheWriteTokens: 0, cacheReadTokens: 13_280_000 },
+    { eventKey: "reset", ts: 4000, chatId: "c1", memberId: "m1", provider: "agy", inputTokens: 4_000, outputTokens: 800, reasoningTokens: 200, cacheWriteTokens: 0, cacheReadTokens: 12_000 },
+    // Chain starting below threshold then crossing > 1M
+    { eventKey: "m1", ts: 5000, chatId: "c2", memberId: "m2", provider: "agy", inputTokens: 100_000, outputTokens: 2_000, cacheReadTokens: 400_000, cacheWriteTokens: 0, reasoningTokens: 0 },
+    { eventKey: "m2", ts: 6000, chatId: "c2", memberId: "m2", provider: "agy", inputTokens: 140_000, outputTokens: 3_500, cacheReadTokens: 1_200_000, cacheWriteTokens: 0, reasoningTokens: 0 },
+  ];
+  const snapshot = JSON.stringify(input);
+  const { entries, repairedCount, skippedCount } = repairCumulativeLedgerEntries(input);
+
+  assert.equal(JSON.stringify(input), snapshot, "input entries must not be mutated");
+  assert.equal(skippedCount, 2);
+  assert.equal(repairedCount, 2);
+  assert.deepEqual(entries.map((e) => e.eventKey), ["n1", "cum2", "reset", "m1", "m2"]);
+
+  const cum2 = entries.find((e) => e.eventKey === "cum2");
+  assert.equal(cum2.inputTokens, 12_000);
+  assert.equal(cum2.outputTokens, 2_000);
+  assert.equal(cum2.reasoningTokens, 1_000);
+  assert.equal(cum2.cacheReadTokens, 280_000);
+
+  const m2 = entries.find((e) => e.eventKey === "m2");
+  assert.equal(m2.inputTokens, 40_000);
+  assert.equal(m2.outputTokens, 1_500);
+  assert.equal(m2.cacheReadTokens, 800_000);
+});
+
+test("cumulative watermark survives interleaved small aborted turns without leaking inflated deltas", () => {
+  // 1. Offline repair: A (cold cumulative) -> B (small aborted turn) -> C (larger cumulative)
+  const snapA = { eventKey: "A", ts: 1000, chatId: "c1", memberId: "m1", provider: "agy", inputTokens: 1_200_000, outputTokens: 100_000, reasoningTokens: 40_000, cacheWriteTokens: 0, cacheReadTokens: 80_000_000 };
+  const turnB = { eventKey: "B", ts: 2000, chatId: "c1", memberId: "m1", provider: "agy", inputTokens: 2_000, outputTokens: 500, reasoningTokens: 100, cacheWriteTokens: 0, cacheReadTokens: 12_000 };
+  const snapC = { eventKey: "C", ts: 3000, chatId: "c1", memberId: "m1", provider: "agy", inputTokens: 1_215_000, outputTokens: 102_000, reasoningTokens: 40_800, cacheWriteTokens: 0, cacheReadTokens: 80_300_000 };
+
+  const { entries, repairedCount, skippedCount } = repairCumulativeLedgerEntries([snapA, turnB, snapC]);
+  assert.equal(skippedCount, 1);
+  assert.equal(repairedCount, 1);
+  assert.deepEqual(entries.map((e) => e.eventKey), ["B", "C"]);
+  assert.equal(entries[0].inputTokens, 2_000);
+  assert.equal(entries[0].outputTokens, 500);
+  assert.equal(entries[0].cacheReadTokens, 12_000);
+  assert.equal(entries[1].inputTokens, 13_000); // 1_215_000 - (1_200_000 + 2_000)
+  assert.equal(entries[1].outputTokens, 1_500); // 102_000 - (100_000 + 500)
+  assert.equal(entries[1].reasoningTokens, 700); // 40_800 - (40_000 + 100)
+  assert.equal(entries[1].cacheReadTokens, 288_000); // 80_300_000 - (80_000_000 + 12_000)
+  assert.ok(entries.every((e) => e.cacheReadTokens < 5_000_000));
+
+  // 2. Runtime tracker: cumulative A -> non-cumulative B -> 0-step cumulative C
+  const tracker = createTurnUsageDeltaTracker();
+  const t0 = Date.parse("2026-12-23T11:00:00.000Z");
+  const rA = resolveLedgerTurnMetrics(tracker, { chatId: "c1", memberId: "m1", conversationId: "conv-1", ts: t0, usage: { ...snapA, resultIsCumulative: true } });
+  assert.equal(rA.skip, true);
+  const rB = resolveLedgerTurnMetrics(tracker, { chatId: "c1", memberId: "m1", conversationId: "conv-1", ts: t0 + 10_000, usage: { ...turnB, resultIsCumulative: false } });
+  assert.equal(rB.source, "raw");
+  assert.equal(rB.inputTokens, 2_000);
+  const rC = resolveLedgerTurnMetrics(tracker, { chatId: "c1", memberId: "m1", conversationId: "conv-1", ts: t0 + 20_000, usage: { ...snapC, resultIsCumulative: true } });
+  assert.equal(rC.skip, false);
+  assert.equal(rC.source, "delta");
+  assert.equal(rC.inputTokens, 13_000);
+  assert.equal(rC.outputTokens, 1_500);
+  assert.equal(rC.reasoningTokens, 700);
+  assert.equal(rC.cacheReadTokens, 288_000);
 });

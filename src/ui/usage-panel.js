@@ -30,6 +30,7 @@
   const toNum = (v) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : 0; };
   const fmtTokens = (n) => getCharts()?.formatTokens?.(n) ?? String(Math.round(toNum(n)));
   const fmtUsd = (n) => getCharts()?.formatUsd?.(n) ?? `$${toNum(n).toFixed(2)}`;
+  const fmtCny = (n) => { const v = toNum(n); return v > 100 ? `¥${Math.round(v)}` : `¥${v.toFixed(2)}`; };
   const fmtPct = (n) => {
     const val = Number(n);
     if (!Number.isFinite(val)) return "—";
@@ -256,11 +257,17 @@
     const cwTokens = toNum(t.cacheWriteTokens ?? 0);
     const totalTokens = state.includeCacheRead ? (t.totalTokens ?? t.tokens ?? 0) : (t.effectiveTokens ?? t.totalTokens ?? t.tokens ?? 0);
     const recacheCost = t.recacheCostUsd ?? t.cacheWriteCostUsd ?? t.cacheRewriteCostUsd ?? 0;
+    const costCny = toNum(t.estimatedCostCny ?? 0);
+    const recacheSub = cwTokens > 0
+      ? `<div class="up-stat-sub">${esc(fmtTokens(cwTokens))} 写入</div>`
+      : toNum(recacheCost) === 0 && toNum(t.turns) > 0
+        ? `<div class="up-stat-sub">0 次重写</div>`
+        : "";
     return `<div class="up-stats-strip" role="region" aria-label="用量概览指标">`
       + `<div class="up-stat-cell"><div class="up-stat-label">总消耗</div><div class="up-stat-value">${esc(fmtTokens(totalTokens))}</div></div>`
-      + `<div class="up-stat-cell"><div class="up-stat-label">API 估算</div><div class="up-stat-value">≈${esc(fmtUsd(t.estimatedCostUsd ?? t.costUsd ?? t.totalCostUsd ?? 0))}</div></div>`
+      + `<div class="up-stat-cell"><div class="up-stat-label">API 估算</div><div class="up-stat-value">≈${esc(fmtUsd(t.estimatedCostUsd ?? t.costUsd ?? t.totalCostUsd ?? 0))}</div>${costCny > 0 ? `<div class="up-stat-sub">≈${esc(fmtCny(costCny))}</div>` : ""}</div>`
       + `<div class="up-stat-cell"><div class="up-stat-label">缓存命中率</div><div class="up-stat-value">${Number.isFinite(hitPct) ? esc(fmtPct(hitPct)) : "—"}</div></div>`
-      + `<div class="up-stat-cell"><div class="up-stat-label">缓存重写成本</div><div class="up-stat-value">≈${esc(fmtUsd(recacheCost))}</div>${cwTokens > 0 ? `<div class="up-stat-sub">${esc(fmtTokens(cwTokens))} 写入</div>` : ""}</div></div>`;
+      + `<div class="up-stat-cell"><div class="up-stat-label">缓存重写成本</div><div class="up-stat-value">≈${esc(fmtUsd(recacheCost))}</div>${recacheSub}</div></div>`;
   }
 
   function renderChatDetailHtml(chatId, summaryRow) {

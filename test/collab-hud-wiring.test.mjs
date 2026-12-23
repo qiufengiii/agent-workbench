@@ -296,3 +296,103 @@ test("collab-chat-manager resolves git worktree projectId/projectLabel to owning
   assert.equal(fullChat.projectLabel, "my-main-repo");
   assert.equal(fullChat.projectId, chat.projectId);
 });
+
+test("collab-chat-manager records only single-turn deltas for cumulative usage and marks compacted turns recached", async (t) => {
+  const tmpDir = makeTempDir("wb-hud-delta-");
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const usageLedger = createUsageLedger({ dataDir: tmpDir });
+  let turnIdx = 0;
+  const responses = [
+    {
+      conversation_id: "conv-cum-1",
+      response: "step turn",
+      workLog: [],
+      usage: {
+        inputTokens: 600_000,
+        outputTokens: 40_000,
+        cachedTokens: 12_000_000,
+        cacheReadTokens: 12_000_000,
+        cacheWriteTokens: 0,
+        reasoningTokens: 20_000,
+        thinkingTokens: 20_000,
+        contextTokens: 180_000,
+        contextWindowMax: 1_000_000,
+        resultIsCumulative: true,
+        stepUsage: {
+          inputTokens: 12_000,
+          outputTokens: 1_500,
+          reasoningTokens: 300,
+          cacheWriteTokens: 0,
+          cacheReadTokens: 160_000,
+        },
+        model: "gemini-4-pro",
+      },
+    },
+    {
+      conversation_id: "conv-cum-1",
+      response: "zero-step cumulative delta",
+      workLog: [],
+      usage: {
+        inputTokens: 608_000,
+        outputTokens: 41_200,
+        cachedTokens: 12_180_000,
+        cacheReadTokens: 12_180_000,
+        cacheWriteTokens: 0,
+        reasoningTokens: 20_400,
+        thinkingTokens: 20_400,
+        contextTokens: 188_000,
+        contextWindowMax: 1_000_000,
+        resultIsCumulative: true,
+        model: "gemini-4-pro",
+      },
+    },
+  ];
+  const mgr = new CollabChatManager({
+    rootDir: tmpDir,
+    sessionFactory: createFakeSessionFactory(() => responses[turnIdx++]),
+    logger: makeSilentLogger(),
+    config: { zombieSweepIntervalMs: 0 },
+    usageLedger,
+  });
+  t.after(() => mgr.stop());
+
+  const chat = mgr.createChat({ title: "Delta Test", defaultCwd: tmpDir });
+  await mgr.sendOwnerMessage(chat.id, "turn 1", { delivery: "queue" });
+  await mgr.sendOwnerMessage(chat.id, "turn 2", { delivery: "queue" });
+
+  // Direct cold huge cumulative snapshot without stepUsage must be skipped
+  const mod = chat.members.find((m) => m.role === "moderator");
+  mgr._recordTurnOutcome({
+    chat,
+    member: { ...mod, conversationId: "conv-cold-new" },
+    turnId: "cold-1",
+    provider: "agy",
+    model: "gemini-4-pro",
+    usage: { inputTokens: 800_000, outputTokens: 50_000, cacheReadTokens: 15_000_000, resultIsCumulative: true },
+  });
+  // Direct compacted turn must be recorded with recached: true
+  mgr._recordTurnOutcome({
+    chat,
+    member: { ...mod, conversationId: "conv-compact-1" },
+    turnId: "cmp-1",
+    provider: "claude",
+    model: "claude-sonnet-4-5",
+    compacted: true,
+    usage: { inputTokens: 5_000, outputTokens: 500, cacheReadTokens: 10_000, cacheWriteTokens: 0 },
+  });
+
+  const detail = usageLedger.queryChatDetail(chat.id);
+  assert.equal(detail.turns.length, 3);
+  assert.equal(detail.turns[0].inputTokens, 12_000);
+  assert.equal(detail.turns[0].cacheReadTokens, 160_000);
+  assert.equal(detail.turns[0].recached, false);
+  assert.equal(detail.turns[1].inputTokens, 8_000);
+  assert.equal(detail.turns[1].outputTokens, 1_200);
+  assert.equal(detail.turns[1].reasoningTokens, 400);
+  assert.equal(detail.turns[1].cacheReadTokens, 180_000);
+  assert.equal(detail.turns[2].turnId, "cmp-1");
+  assert.equal(detail.turns[2].compacted, true);
+  assert.equal(detail.turns[2].recached, true);
+  assert.ok(detail.totals.estimatedCostUsd > 0, "gemini-4-pro fallback pricing produces positive cost");
+});

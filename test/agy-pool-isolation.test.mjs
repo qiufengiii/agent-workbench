@@ -111,7 +111,62 @@ test("extractTurnUsage exposes all 5 token fields while preserving backward comp
   assert.equal(fromSteps.cachedTokens, 150);
   assert.equal(fromSteps.thinkingTokens, 15);
   assert.equal(fromSteps.reasoningTokens, 15);
+  assert.equal(fromSteps.resultIsCumulative, false);
+  assert.deepEqual(fromSteps.stepUsage, {
+    inputTokens: 150,
+    outputTokens: 35,
+    reasoningTokens: 15,
+    cacheWriteTokens: 30,
+    cacheReadTokens: 120,
+  });
   assert.equal(hasEffectiveUsageTokens({ cacheWriteTokens: 10 }), true);
+
+  // Cumulative result preserves legacy fields while exposing resultIsCumulative & true stepUsage delta
+  const cumulative = extractTurnUsage(
+    {
+      usage: {
+        input_tokens: 344_403,
+        output_tokens: 69_449,
+        cache_read_tokens: 13_033_732,
+        cache_creation_tokens: 5_000,
+        thinking_tokens: 34_533,
+      },
+    },
+    [
+      {
+        step_index: 195,
+        usage: {
+          input_tokens: 2_496,
+          output_tokens: 3_284,
+          cache_read_tokens: 276_397,
+          cache_creation_tokens: 1_200,
+          thinking_tokens: 420,
+        },
+      },
+    ],
+    "gemini-2.5-pro",
+    { resultIsCumulative: true },
+  );
+  assert.equal(cumulative.resultIsCumulative, true);
+  assert.equal(cumulative.inputTokens, 344_403);
+  assert.equal(cumulative.outputTokens, 69_449);
+  assert.equal(cumulative.cachedTokens, 13_038_732);
+  assert.deepEqual(cumulative.stepUsage, {
+    inputTokens: 2_496,
+    outputTokens: 3_284,
+    reasoningTokens: 420,
+    cacheWriteTokens: 1_200,
+    cacheReadTokens: 276_397,
+  });
+
+  // Zero-step cumulative result omits stepUsage while keeping resultIsCumulative=true
+  const zeroStepCum = extractTurnUsage(
+    { usage: { input_tokens: 100_000, output_tokens: 10_000, cache_read_tokens: 2_000_000 } },
+    [],
+    "gemini-2.5-pro",
+  );
+  assert.equal(zeroStepCum.resultIsCumulative, true);
+  assert.equal(zeroStepCum.stepUsage, undefined);
 });
 
 test("resolveAgyIsolationArgs handles explicit no_server, env override, legacy fallback, and auto stub protection", () => {
