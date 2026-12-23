@@ -996,19 +996,10 @@ export function extractTurnUsage(resultObj = null, steps = [], modelName = "", o
   const contextUsagePct = Math.min(100, Math.max(0, Math.round(rawPct * 10) / 10));
 
   return {
-    inputTokens,
-    outputTokens,
-    cachedTokens,
-    cacheReadTokens,
-    cacheWriteTokens,
-    thinkingTokens,
-    reasoningTokens,
-    totalTokens,
-    contextTokens,
-    contextWindowMax,
-    contextUsagePct,
-    durationMs,
-    contextUsageReliable,
+    inputTokens, outputTokens, cachedTokens, cacheReadTokens, cacheWriteTokens,
+    thinkingTokens, reasoningTokens, totalTokens, contextTokens, contextWindowMax,
+    contextUsagePct, durationMs, contextUsageReliable, resultIsCumulative: resultLooksCumulative,
+    ...(stepsWithTokens > 0 ? { stepUsage: { inputTokens: stepInput, outputTokens: stepOutput, reasoningTokens: stepThinking, cacheWriteTokens: stepCacheCreation, cacheReadTokens: Math.max(stepCacheRead, stepCached - stepCacheCreation) } } : {}),
     ...(resolvedModel ? { model: resolvedModel } : {}),
   };
 }

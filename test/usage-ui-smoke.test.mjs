@@ -492,3 +492,22 @@ test("Settings, modals, hooks panel, and usage panel omit noisy helper copy whil
   assert.ok(!hooksHost.innerHTML.includes("授权正文内容访问"));
   win.WorkbenchHooksPanel.unmount();
 });
+
+test("WorkbenchUsagePanel renders CNY estimate (2 decimals <=100, integer >100) and zero-rewrite indicator", async () => {
+  const scenarios = [
+    { totals: { effectiveTokens: 1000, totalTokens: 1000, estimatedCostUsd: 1.42, estimatedCostCny: 10.224, recacheCostUsd: 0, cacheWriteTokens: 0, turns: 4 }, expectSub: ["≈¥10.22", "0 次重写"], forbid: ["写入"] },
+    { totals: { effectiveTokens: 5000, totalTokens: 5000, estimatedCostUsd: 21.2, estimatedCostCny: 152.7, recacheCostUsd: 0, cacheWriteTokens: 0, turns: 0 }, expectSub: ["≈¥153"], forbid: ["0 次重写"] },
+    { totals: { effectiveTokens: 5000, totalTokens: 5000, estimatedCostUsd: 2.0, estimatedCostCny: 0, recacheCostUsd: 0.3, cacheWriteTokens: 4000, turns: 2 }, expectSub: ["4K 写入"], forbid: ["≈¥", "0 次重写"] },
+  ];
+  for (const s of scenarios) {
+    const { win } = createSandbox();
+    const host = new MiniElement("div");
+    win.WorkbenchUsagePanel.init({ api: async (u) => (u === "/api/quotas" ? { ok: true, providers: [] } : { ok: true, totals: s.totals, series: [], topChats: [] }), showToast: () => {} });
+    win.WorkbenchUsagePanel.mount(host);
+    await new Promise((r) => setTimeout(r, 15));
+    const stripText = host.querySelector(".up-stats-strip")?.textContent || "";
+    for (const text of s.expectSub) assert.ok(stripText.includes(text), `expected ${text} in ${stripText}`);
+    for (const text of s.forbid) assert.ok(!stripText.includes(text), `did not expect ${text} in ${stripText}`);
+    win.WorkbenchUsagePanel.unmount();
+  }
+});

@@ -11,8 +11,15 @@ export {
   getModelDisplayName,
   inferProviderFromModel,
   normalizeModelId,
+  resolveFamilyFallbackPricing,
   resolveModelPricing,
 } from "./pricing-catalog.mjs";
+
+export {
+  createTurnUsageDeltaTracker,
+  repairCumulativeLedgerEntries,
+  resolveLedgerTurnMetrics,
+} from "./usage-turn-delta.mjs";
 
 export {
   DEFAULT_RETENTION_DAYS,

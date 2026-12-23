@@ -160,6 +160,35 @@ function buildOverridesMap(overrides) {
 }
 
 /**
+ * Match uncataloged model identifiers to public model-family reference prices.
+ * Uses strictly public keywords; genuinely unknown custom models return null.
+ */
+export function resolveFamilyFallbackPricing(id) {
+  const clean = normalizeModelId(id);
+  if (!clean || clean === "unknown") return null;
+  if (clean.includes("gemini")) {
+    if (clean.includes("lite")) return DEFAULT_PRICING_MAP.get("gemini-2.5-flash-lite") || null;
+    if (clean.includes("flash")) return DEFAULT_PRICING_MAP.get("gemini-2.5-flash") || null;
+    return DEFAULT_PRICING_MAP.get("gemini-2.5-pro") || null;
+  }
+  if (clean.includes("claude")) {
+    if (clean.includes("opus")) return DEFAULT_PRICING_MAP.get("claude-opus-4-1") || null;
+    if (clean.includes("haiku")) return DEFAULT_PRICING_MAP.get("claude-haiku-4-5") || null;
+    return DEFAULT_PRICING_MAP.get("claude-sonnet-4-5") || null;
+  }
+  if (clean.includes("gpt") || clean.includes("codex") || /^o[134](?:$|-)/.test(clean)) {
+    if (clean.includes("nano")) return DEFAULT_PRICING_MAP.get("gpt-5-nano") || null;
+    if (clean.includes("mini")) return DEFAULT_PRICING_MAP.get("gpt-5-mini") || null;
+    return DEFAULT_PRICING_MAP.get("gpt-5-codex") || null;
+  }
+  if (clean.includes("deepseek")) {
+    if (clean.includes("reason") || clean.includes("r1")) return DEFAULT_PRICING_MAP.get("deepseek-reasoner") || null;
+    return DEFAULT_PRICING_MAP.get("deepseek-chat") || null;
+  }
+  return null;
+}
+
+/**
  * Resolve pricing rates for a model with optional overrides and FX rate.
  */
 export function resolveModelPricing(rawModel, { overrides = null, usdToCny = DEFAULT_USD_TO_CNY } = {}) {
@@ -180,6 +209,11 @@ export function resolveModelPricing(rawModel, { overrides = null, usdToCny = DEF
     }
   }
   if (bestMatch) return { ...bestMatch, id, displayName: titleCaseModel(id), priced: true, usdToCny: fx };
+
+  const familyFallback = resolveFamilyFallbackPricing(id);
+  if (familyFallback) {
+    return { ...familyFallback, id, displayName: titleCaseModel(id), priced: true, fallbackPriced: true, usdToCny: fx };
+  }
 
   return {
     ...makeEntry(id, titleCaseModel(id), inferProviderFromModel(id), 0, 0, 0, 0, 0),
