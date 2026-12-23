@@ -12,6 +12,8 @@ import vm from "node:vm";
 import {
   DEFAULT_LOCKED_USE_CONFIG,
   LockedUseManager,
+  defaultGetMacConsoleSessionInfo,
+  fallbackLockWithVerification,
   normalizeLockedUseConfig,
   validateLockedUseConfigPatch,
 } from "../src/locked-use-manager.mjs";
@@ -705,6 +707,8 @@ test("admin-server REST /api/locked-use/* routes, auth enforcement, config push,
     host: "127.0.0.1",
     disableLocalPlugins: true,
     remoteBrowserLockedUseIdleMs: 120,
+    lockedUseFallbackSystemLock: async () => ({ ok: true, method: "mock", screenLocked: true }),
+    lockedUseCheckScreenLocked: () => true,
     runLockedUsePreflight: async () => ({
       ok: true,
       pluginInstalled: true,
@@ -1512,4 +1516,766 @@ test("CSS and app.js top-banner offset contracts avoid overlap, double safe-area
   assert.match(appJs, /WINDOW_DRAG_REGION_SELECTOR[\s\S]*?\.lu-active-banner,\s*\.sse-reconnect-banner/);
   assert.match(appJs, /function setSseReconnectBanner\([\s\S]*?window\.WorkbenchLockedUse\?\.syncTopBannerOffsets\?\.\(\);/);
   assert.match(appJs, /const handleNativeFullscreenEvent\s*=\s*\(ev\)\s*=>\s*\{[\s\S]*?window\.WorkbenchLockedUse\?\.syncTopBannerOffsets\?\.\(\);/);
+});
+
+test("LockedUseManager persists active marker atomically, preserves native sessionUuid/ticketConsumed, and clears only on confirmed lock", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-lu-marker-"));
+  const markerPath = path.join(tmpDir, "state", "locked-use-active.json");
+  let screenLocked = true;
+  let lockedUseActive = false;
+  let phase = "idle";
+
+  const mockWs = {
+    isNativeConnected: () => true,
+    getNativeDisplayState: () => ({ screenLocked, lockedUseActive, stateReported: true, updatedAt: Date.now() }),
+    getLockedUseState: () => ({
+      active: lockedUseActive,
+      lockedUseActive,
+      state: phase,
+      updatedAt: Date.now(),
+    }),
+    pushLockedUseConfig: () => true,
+    sendLockedUseCommand: async (payload) => {
+      if (payload.type === "locked_use_unlock") {
+        // Simulate native writing its own marker with sessionUuid & ticketConsumed before ack returns
+        fs.mkdirSync(path.dirname(markerPath), { recursive: true });
+        fs.writeFileSync(
+          markerPath,
+          JSON.stringify({
+            v: 1,
+            active: true,
+            source: "native",
+            leaseId: payload.leaseId,
+            reason: "native_unlock",
+            sessionUuid: "sess-native-123",
+            pid: 9999,
+            ticketConsumed: true,
+            unlockedAt: 1700000005555,
+            updatedAt: 1700000005555,
+          }),
+          "utf8",
+        );
+        screenLocked = false;
+        lockedUseActive = true;
+        phase = "active";
+        return { ok: true, lockedUseActive: true, screenLocked: false };
+      }
+      if (payload.type === "locked_use_relock") {
+        // First simulate unconfirmed lock (screenLocked omitted) -> marker MUST stay
+        return { ok: true, lockedUseActive: false };
+      }
+      return { ok: true };
+    },
+  };
+
+  const mgr = new LockedUseManager({
+    config: { enabled: true },
+    dataDir: tmpDir,
+    wsServer: mockWs,
+    platform: "darwin",
+    fallbackSystemLockFn: async () => ({ ok: true, method: "mock", screenLocked: true }),
+    checkScreenLockedFn: () => screenLocked,
+  });
+
+  try {
+    assert.equal(mgr.getMarkerPath(), markerPath);
+    assert.equal(mgr.getStatus().persistedMarkerActive, false);
+
+    const acq = await mgr.acquireLease({ leaseId: "lease_m1", source: "automation", reason: "server_merge_check" });
+    assert.equal(acq.ok, true);
+    assert.equal(mgr.getStatus().persistedMarkerActive, true);
+
+    const markerAfterAcquire = JSON.parse(fs.readFileSync(markerPath, "utf8"));
+    assert.equal(markerAfterAcquire.v, 1);
+    assert.equal(markerAfterAcquire.active, true);
+    assert.equal(markerAfterAcquire.source, "server");
+    assert.equal(markerAfterAcquire.leaseId, "lease_m1");
+    assert.equal(markerAfterAcquire.reason, "server_merge_check");
+    assert.equal(markerAfterAcquire.sessionUuid, "sess-native-123");
+    assert.equal(markerAfterAcquire.ticketConsumed, true);
+    assert.equal(markerAfterAcquire.unlockedAt, 1700000005555);
+    assert.equal(typeof markerAfterAcquire.updatedAt, "number");
+    assert.equal(fs.readdirSync(path.dirname(markerPath)).filter((f) => f.endsWith(".tmp")).length, 0);
+
+    // Unconfirmed relock (screenLocked omitted) must NOT delete marker
+    await mgr.forceRelock("unconfirmed_test");
+    assert.equal(fs.existsSync(markerPath), true);
+    assert.equal(mgr.getStatus().persistedMarkerActive, true);
+
+    // Unlocking transient state with screenLocked=true must NOT delete marker
+    screenLocked = true;
+    lockedUseActive = false;
+    phase = "unlocking";
+    mgr.handleNativeStateUpdate();
+    assert.equal(fs.existsSync(markerPath), true);
+
+    // Confirmed locked (screenLocked=true && !lockedUseActive && state!=='unlocking') clears marker
+    phase = "idle";
+    mgr.handleNativeStateUpdate();
+    assert.equal(fs.existsSync(markerPath), false);
+    assert.equal(mgr.getStatus().persistedMarkerActive, false);
+  } finally {
+    mgr.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("LockedUseManager triggers fallback lock on native WS disconnect and handles grace-window reconnect", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-lu-disconnect-"));
+  const markerPath = path.join(tmpDir, "state", "locked-use-active.json");
+  let connected = true;
+  let screenLocked = true;
+  let lockedUseActive = false;
+  let stateReported = true;
+  let osScreenLocked = false;
+  let fallbackCalls = 0;
+  const relockReasons = [];
+
+  const mockWs = {
+    isNativeConnected: () => connected,
+    getNativeDisplayState: () =>
+      connected ? { screenLocked, lockedUseActive, stateReported, updatedAt: Date.now() } : null,
+    getLockedUseState: () =>
+      connected
+        ? { active: lockedUseActive, lockedUseActive, state: lockedUseActive ? "active" : "idle", updatedAt: Date.now() }
+        : null,
+    pushLockedUseConfig: () => connected,
+    sendLockedUseCommand: async (payload) => {
+      if (payload.type === "locked_use_unlock") {
+        screenLocked = false;
+        lockedUseActive = true;
+        osScreenLocked = false;
+        return { ok: true, lockedUseActive: true, screenLocked: false };
+      }
+      if (payload.type === "locked_use_relock") {
+        relockReasons.push(payload.reason);
+        screenLocked = true;
+        lockedUseActive = false;
+        osScreenLocked = true;
+        return { ok: true, lockedUseActive: false, screenLocked: true };
+      }
+      return { ok: true };
+    },
+  };
+
+  const mgr = new LockedUseManager({
+    config: { enabled: true },
+    dataDir: tmpDir,
+    wsServer: mockWs,
+    platform: "darwin",
+    nativeDisconnectRelockGraceMs: 80,
+    checkScreenLockedFn: () => osScreenLocked,
+    fallbackSystemLockFn: async () => {
+      fallbackCalls += 1;
+      osScreenLocked = true;
+      return { ok: true, method: "mock", screenLocked: true };
+    },
+  });
+
+  try {
+    // Scenario 1: Disconnect without reconnect -> fallback fires after grace and clears marker
+    await mgr.acquireLease({ leaseId: "l1", source: "automation" });
+    assert.equal(fs.existsSync(markerPath), true);
+    connected = false;
+    mgr.handleNativeStateUpdate(); // mirrors browser-stream-ws firing notifyLockedUseStateChange before notifyStateChange
+    mgr.handleNativeConnectionChange();
+    await waitForCondition(() => fallbackCalls === 1, { timeoutMs: 2000 });
+    assert.equal(fs.existsSync(markerPath), false);
+
+    // Scenario 2: Reconnect within grace reporting screenLocked=true -> cancels fallback and clears marker
+    connected = true;
+    screenLocked = true;
+    lockedUseActive = false;
+    osScreenLocked = false;
+    await mgr.acquireLease({ leaseId: "l2", source: "automation" });
+    assert.equal(fs.existsSync(markerPath), true);
+    connected = false;
+    mgr.handleNativeConnectionChange();
+    await new Promise((r) => setTimeout(r, 20));
+    connected = true;
+    stateReported = true;
+    screenLocked = true;
+    lockedUseActive = false;
+    mgr.handleNativeConnectionChange();
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(fallbackCalls, 1, "reconnecting locked must cancel fallback lock");
+    assert.equal(fs.existsSync(markerPath), false);
+
+    // Scenario 3: Reconnect within grace reporting screenLocked=false -> cancels fallback and immediately forceRelocks
+    screenLocked = true;
+    lockedUseActive = false;
+    osScreenLocked = false;
+    await mgr.acquireLease({ leaseId: "l3", source: "automation" });
+    connected = false;
+    mgr.handleNativeConnectionChange();
+    await new Promise((r) => setTimeout(r, 20));
+    // Initial upgrade with stateReported=false must NOT cancel timer prematurely
+    connected = true;
+    stateReported = false;
+    screenLocked = false;
+    lockedUseActive = false;
+    mgr.handleNativeConnectionChange();
+    // Real hello arrives reporting unlocked
+    stateReported = true;
+    screenLocked = false;
+    lockedUseActive = true;
+    mgr.handleNativeStateUpdate();
+    await waitForCondition(() => relockReasons.includes("native_reconnected_stale_marker"), { timeoutMs: 2000 });
+    assert.equal(fallbackCalls, 1, "reconnecting unlocked should relock via native, not fallback");
+    assert.equal(fs.existsSync(markerPath), false);
+  } finally {
+    mgr.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("LockedUseManager keeps marker if fallback lock fails to confirm screenLocked", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-lu-fb-fail-"));
+  const markerPath = path.join(tmpDir, "state", "locked-use-active.json");
+  fs.mkdirSync(path.dirname(markerPath), { recursive: true });
+  fs.writeFileSync(markerPath, JSON.stringify({ v: 1, active: true, source: "native", sessionUuid: "s1", ticketConsumed: true }), "utf8");
+  let fallbackCalls = 0;
+
+  const mgr = new LockedUseManager({
+    config: { enabled: true },
+    dataDir: tmpDir,
+    platform: "darwin",
+    checkScreenLockedFn: () => false,
+    fallbackSystemLockFn: async () => {
+      fallbackCalls += 1;
+      return { ok: false, method: "mock", screenLocked: false, error: "still unlocked" };
+    },
+  });
+
+  try {
+    const res = await mgr.recoverStaleMarkerIfNeeded({ reason: "server_startup_stale_marker" });
+    assert.equal(res.ok, false);
+    assert.equal(fallbackCalls, 1);
+    assert.equal(fs.existsSync(markerPath), true, "marker must remain when lock is unconfirmed");
+  } finally {
+    mgr.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("LockedUseManager.recoverStaleMarkerIfNeeded relocks unlocked stale marker and silently clears already-locked marker", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-lu-recover-"));
+  const markerPath = path.join(tmpDir, "state", "locked-use-active.json");
+  const writeMarker = () => {
+    fs.mkdirSync(path.dirname(markerPath), { recursive: true });
+    fs.writeFileSync(markerPath, JSON.stringify({ v: 1, active: true, source: "native", sessionUuid: "s_rec", ticketConsumed: true }), "utf8");
+  };
+
+  let connected = false;
+  let screenLocked = false;
+  let lockedUseActive = false;
+  let osScreenLocked = true;
+  let fallbackCalls = 0;
+  const relockReasons = [];
+
+  const mockWs = {
+    isNativeConnected: () => connected,
+    getNativeDisplayState: () =>
+      connected ? { screenLocked, lockedUseActive, stateReported: true, updatedAt: Date.now() } : null,
+    getLockedUseState: () => (connected ? { active: lockedUseActive, lockedUseActive, state: "idle", updatedAt: Date.now() } : null),
+    pushLockedUseConfig: () => connected,
+    sendLockedUseCommand: async (payload) => {
+      if (payload.type === "locked_use_relock") {
+        relockReasons.push(payload.reason);
+        screenLocked = true;
+        lockedUseActive = false;
+        return { ok: true, lockedUseActive: false, screenLocked: true };
+      }
+      return { ok: true };
+    },
+  };
+
+  const mgr = new LockedUseManager({
+    config: { enabled: true },
+    dataDir: tmpDir,
+    wsServer: mockWs,
+    platform: "darwin",
+    checkScreenLockedFn: () => osScreenLocked,
+    fallbackSystemLockFn: async () => {
+      fallbackCalls += 1;
+      osScreenLocked = true;
+      return { ok: true, method: "mock", screenLocked: true };
+    },
+  });
+
+  try {
+    // 1. Offline + already locked -> silently clears marker without invoking fallback lock
+    writeMarker();
+    osScreenLocked = true;
+    const r1 = await mgr.recoverStaleMarkerIfNeeded();
+    assert.equal(r1.ok, true);
+    assert.equal(r1.action, "cleared_already_locked");
+    assert.equal(fallbackCalls, 0);
+    assert.equal(fs.existsSync(markerPath), false);
+
+    // 2. Offline + unlocked -> triggers fallback lock and clears marker
+    writeMarker();
+    osScreenLocked = false;
+    const r2 = await mgr.recoverStaleMarkerIfNeeded();
+    assert.equal(r2.ok, true);
+    assert.equal(r2.action, "fallback_locked");
+    assert.equal(fallbackCalls, 1);
+    assert.equal(fs.existsSync(markerPath), false);
+
+    // 3. Online + unlocked -> sends forceRelock("server_startup_stale_marker")
+    writeMarker();
+    connected = true;
+    screenLocked = false;
+    lockedUseActive = false;
+    const r3 = await mgr.recoverStaleMarkerIfNeeded();
+    assert.equal(r3.ok, true);
+    assert.equal(r3.action, "relocked");
+    assert.deepEqual(relockReasons, ["server_startup_stale_marker"]);
+    assert.equal(fs.existsSync(markerPath), false);
+
+    // 4. Online + already locked -> silently clears marker without sending relock
+    writeMarker();
+    screenLocked = true;
+    const r4 = await mgr.recoverStaleMarkerIfNeeded();
+    assert.equal(r4.ok, true);
+    assert.equal(r4.action, "cleared_already_locked");
+    assert.deepEqual(relockReasons, ["server_startup_stale_marker"]);
+    assert.equal(fs.existsSync(markerPath), false);
+  } finally {
+    mgr.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("admin-server stop() calls forceRelock('server_shutdown') before closing WS, and POST /api/locked-use/relock passes through during unlocking", async () => {
+  const env = makeTempAdminEnv({
+    lockedUse: {
+      enabled: true,
+      autoUnlockForAutomations: true,
+      autoUnlockForRemoteBrowser: true,
+      autoUnlockForRemoteChat: false,
+      curtainStyle: "black",
+      maxSessionMinutes: 30,
+      idleRelockMinutes: 5,
+      ticketTtlSeconds: 10,
+      relockOnTaskFinish: true,
+      virtualDisplayFallback: false,
+    },
+  });
+
+  const srv = createAdminServer({
+    rootDir: env.tmpDir,
+    configPath: env.configPath,
+    port: 0,
+    host: "127.0.0.1",
+    disableLocalPlugins: true,
+    lockedUsePlatform: "darwin",
+    lockedUseFallbackSystemLock: async () => ({ ok: true, method: "mock", screenLocked: true }),
+    lockedUseCheckScreenLocked: () => true,
+  });
+
+  await srv.start();
+  const { port } = srv.server.address();
+  let native = null;
+  const relockMsgs = [];
+  const seen = new Set();
+
+  const timer = setInterval(() => {
+    if (!native) return;
+    for (const msg of native.receivedMessages) {
+      if (!msg.requestId || seen.has(msg.requestId)) continue;
+      seen.add(msg.requestId);
+      if (msg.type === "locked_use_relock") {
+        relockMsgs.push(msg);
+        native.sendJson({
+          type: "locked_use_result",
+          requestId: msg.requestId,
+          ok: true,
+          lockedUseActive: false,
+          screenLocked: true,
+          state: "idle",
+        });
+      }
+    }
+  }, 10);
+
+  try {
+    native = await connectRawWs({ port, path: NATIVE_BROWSER_STREAM_PATH });
+    assert.equal(native.statusCode, 101);
+    native.sendJson({
+      type: "hello",
+      screenLocked: true,
+      lockedUseActive: false,
+      keychainLocked: true,
+    });
+    await waitForCondition(() => srv.browserStreamWsServer.getNativeDisplayState()?.stateReported === true);
+
+    // Simulate native in unlocking state with NO local leases
+    native.sendJson({
+      type: "locked_use_state",
+      active: false,
+      state: "unlocking",
+      screenLocked: true,
+      sessionUuid: "sess-unlocking-1",
+      ticketConsumed: true,
+    });
+    await waitForCondition(() => srv.lockedUseManager.getStatus().state === "unlocking");
+    assert.equal(srv.lockedUseManager.getStatus().activeLeaseCount, 0);
+
+    // POST /api/locked-use/relock must still forward locked_use_relock during unlocking with no leases
+    const relockRes = await httpJson({
+      port,
+      method: "POST",
+      reqPath: "/api/locked-use/relock",
+      body: { reason: "abort_unlocking" },
+    });
+    assert.equal(relockRes.status, 200);
+    assert.equal(relockMsgs.some((m) => m.reason === "abort_unlocking"), true);
+
+    // Now transition native to active (no local leases) and verify admin.stop() sends server_shutdown BEFORE closing WS
+    native.sendJson({
+      type: "locked_use_state",
+      active: true,
+      state: "active",
+      screenLocked: false,
+      sessionUuid: "sess-shutdown-1",
+      ticketConsumed: true,
+    });
+    await waitForCondition(() => srv.lockedUseManager.getStatus().lockedUseActive === true);
+    const markerPath = path.join(env.tmpDir, "state", "locked-use-active.json");
+    assert.equal(fs.existsSync(markerPath), true);
+    const diskMarker = JSON.parse(fs.readFileSync(markerPath, "utf8"));
+    assert.equal(diskMarker.sessionUuid, "sess-shutdown-1");
+    assert.equal(diskMarker.ticketConsumed, true);
+
+    await srv.stop();
+    assert.equal(
+      relockMsgs.some((m) => m.reason === "server_shutdown"),
+      true,
+      "admin.stop() must invoke forceRelock('server_shutdown') before closing WS",
+    );
+    assert.equal(fs.existsSync(markerPath), false, "shutdown relock confirmation must clear active marker");
+  } finally {
+    clearInterval(timer);
+    native?.close();
+    await srv.stop().catch(() => {});
+    env.cleanup();
+  }
+});
+
+test("cross-reboot sessionUuid guard skips locking and clears stale marker on mismatch, while locking on match, empty uuid, or active runtime state", async () => {
+  assert.equal(typeof defaultGetMacConsoleSessionInfo, "function");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-lu-session-uuid-"));
+  const markerPath = path.join(tmpDir, "state", "locked-use-active.json");
+  const writeMarker = (sessionUuid) => {
+    fs.mkdirSync(path.dirname(markerPath), { recursive: true });
+    fs.writeFileSync(
+      markerPath,
+      JSON.stringify({
+        v: 1,
+        active: true,
+        source: "native",
+        leaseId: "l_old",
+        reason: "stale",
+        sessionUuid,
+        pid: 4321,
+        ticketConsumed: true,
+        unlockedAt: 1700000000000,
+        updatedAt: 1700000000000,
+      }),
+      "utf8",
+    );
+  };
+
+  try {
+    // 1. Direct fallbackLockWithVerification: mismatch skips lock and clears stale marker
+    writeMarker("uuid-old-boot");
+    let fbCalls = 0;
+    const fbMismatch = await fallbackLockWithVerification({
+      reason: "test_mismatch",
+      markerPath,
+      platform: "darwin",
+      getSessionUuidFn: () => "uuid-new-boot",
+      checkScreenLockedFn: () => false,
+      fallbackSystemLockFn: async () => {
+        fbCalls += 1;
+        return { ok: true, method: "mock", screenLocked: true };
+      },
+    });
+    assert.equal(fbMismatch.ok, true);
+    assert.equal(fbMismatch.differentSession, true);
+    assert.equal(fbMismatch.action, "cleared_different_session");
+    assert.equal(fbMismatch.markerCleared, true);
+    assert.equal(fbCalls, 0);
+    assert.equal(fs.existsSync(markerPath), false);
+
+    // 2. Direct fallbackLockWithVerification: matching sessionUuid locks normally
+    writeMarker("uuid-same");
+    const fbMatch = await fallbackLockWithVerification({
+      reason: "test_match",
+      markerPath,
+      platform: "darwin",
+      getSessionUuidFn: () => "uuid-same",
+      checkScreenLockedFn: () => false,
+      fallbackSystemLockFn: async () => {
+        fbCalls += 1;
+        return { ok: true, method: "mock", screenLocked: true };
+      },
+    });
+    assert.equal(fbMatch.ok, true);
+    assert.equal(fbMatch.differentSession, undefined);
+    assert.equal(fbCalls, 1);
+    assert.equal(fs.existsSync(markerPath), false);
+
+    // 3. Direct fallbackLockWithVerification: empty marker sessionUuid locks normally
+    writeMarker("");
+    const fbEmpty = await fallbackLockWithVerification({
+      reason: "test_empty",
+      markerPath,
+      platform: "darwin",
+      getSessionUuidFn: () => "uuid-new-boot",
+      checkScreenLockedFn: () => false,
+      fallbackSystemLockFn: async () => {
+        fbCalls += 1;
+        return { ok: true, method: "mock", screenLocked: true };
+      },
+    });
+    assert.equal(fbEmpty.ok, true);
+    assert.equal(fbCalls, 2);
+    assert.equal(fs.existsSync(markerPath), false);
+
+    // 4. LockedUseManager.recoverStaleMarkerIfNeeded() offline & online mismatch clears marker without locking
+    let connected = false;
+    let lockedUseActive = false;
+    let screenLocked = false;
+    let mgrFallbackCalls = 0;
+    const relockCalls = [];
+    let currentSessionUuid = "uuid-new-boot";
+    const mockWs = {
+      isNativeConnected: () => connected,
+      getNativeDisplayState: () =>
+        connected ? { screenLocked, lockedUseActive, stateReported: true, updatedAt: Date.now() } : null,
+      getLockedUseState: () =>
+        connected ? { active: lockedUseActive, lockedUseActive, state: lockedUseActive ? "active" : "idle", updatedAt: Date.now() } : null,
+      pushLockedUseConfig: () => connected,
+      sendLockedUseCommand: async (payload) => {
+        if (payload.type === "locked_use_relock") {
+          relockCalls.push(payload.reason);
+          screenLocked = true;
+          lockedUseActive = false;
+          return { ok: true, lockedUseActive: false, screenLocked: true };
+        }
+        return { ok: true };
+      },
+    };
+    const mgr = new LockedUseManager({
+      config: { enabled: true },
+      dataDir: tmpDir,
+      wsServer: mockWs,
+      platform: "darwin",
+      getSessionUuidFn: () => currentSessionUuid,
+      checkScreenLockedFn: () => false,
+      fallbackSystemLockFn: async () => {
+        mgrFallbackCalls += 1;
+        return { ok: true, method: "mock", screenLocked: true };
+      },
+    });
+    try {
+      // Offline stale marker with mismatched UUID
+      writeMarker("uuid-old-boot");
+      const rOff = await mgr.recoverStaleMarkerIfNeeded();
+      assert.equal(rOff.ok, true);
+      assert.equal(rOff.differentSession, true);
+      assert.equal(rOff.action, "cleared_different_session");
+      assert.equal(mgrFallbackCalls, 0);
+      assert.equal(fs.existsSync(markerPath), false);
+
+      // Online inactive stale marker with mismatched UUID
+      connected = true;
+      lockedUseActive = false;
+      screenLocked = false;
+      writeMarker("uuid-old-boot");
+      const rOnInactive = await mgr.recoverStaleMarkerIfNeeded();
+      assert.equal(rOnInactive.ok, true);
+      assert.equal(rOnInactive.differentSession, true);
+      assert.equal(rOnInactive.action, "cleared_different_session");
+      assert.equal(relockCalls.length, 0);
+      assert.equal(fs.existsSync(markerPath), false);
+
+      // Online ACTIVE lockedUseActive=true with mismatched UUID MUST still relock (never skip!)
+      lockedUseActive = true;
+      screenLocked = false;
+      writeMarker("uuid-old-boot");
+      const rOnActive = await mgr.recoverStaleMarkerIfNeeded();
+      assert.equal(rOnActive.ok, true);
+      assert.equal(rOnActive.action, "relocked");
+      assert.equal(relockCalls.length, 1);
+      assert.equal(fs.existsSync(markerPath), false);
+
+      // Disconnect triggered purely by stale marker (not _wasLockedUseActive) with mismatched UUID skips lock
+      connected = false;
+      lockedUseActive = false;
+      writeMarker("uuid-old-boot");
+      const rForceStale = await mgr.forceRelock("stale_cleanup");
+      assert.equal(rForceStale.ok, true);
+      assert.equal(rForceStale.differentSession, true);
+      assert.equal(mgrFallbackCalls, 0);
+      assert.equal(fs.existsSync(markerPath), false);
+
+      // Same UUID offline triggers fallback lock normally
+      currentSessionUuid = "uuid-same";
+      writeMarker("uuid-same");
+      const rSame = await mgr.recoverStaleMarkerIfNeeded();
+      assert.equal(rSame.ok, true);
+      assert.equal(rSame.action, "fallback_locked");
+      assert.equal(mgrFallbackCalls, 1);
+      assert.equal(fs.existsSync(markerPath), false);
+    } finally {
+      mgr.dispose();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("QA regressions: acquireLease does not race with unlocking stale-marker recovery, and releaseLease never falsely reports relocked=true", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-lu-qa-regress-"));
+  const markerPath = path.join(tmpDir, "state", "locked-use-active.json");
+  const writeMarker = () => {
+    fs.mkdirSync(path.dirname(markerPath), { recursive: true });
+    fs.writeFileSync(
+      markerPath,
+      JSON.stringify({
+        v: 1,
+        active: true,
+        source: "native",
+        leaseId: "old_lease",
+        reason: "stale",
+        sessionUuid: "sess-same",
+        pid: 1234,
+        ticketConsumed: true,
+        unlockedAt: 1700000000000,
+        updatedAt: 1700000000000,
+      }),
+      "utf8",
+    );
+  };
+
+  try {
+    // 1. QA P2 race regression: acquireLease with stale marker + stateReported=false receives mid-flight unlocking(screenLocked=false)
+    writeMarker();
+    const commands = [];
+    let stateReported = false;
+    let screenLocked = false;
+    let lockedUseActive = false;
+    let phase = "idle";
+    let osLocked = false;
+    let fallbackCalls = 0;
+    let releaseMode = "unconfirmed_fail"; // "unconfirmed_fail" | "ok_unlocked_fb_ok" | "fail_manual_fb_ok"
+    let mgr;
+
+    const mockWs = {
+      isNativeConnected: () => true,
+      getNativeDisplayState: () => ({ screenLocked, lockedUseActive, stateReported, updatedAt: Date.now() }),
+      getLockedUseState: () => ({
+        active: lockedUseActive,
+        lockedUseActive,
+        state: phase,
+        updatedAt: Date.now(),
+      }),
+      pushLockedUseConfig: () => true,
+      sendLockedUseCommand: async (payload) => {
+        commands.push(`${payload.type}:${payload.leaseId || payload.reason || ""}`);
+        if (payload.type === "locked_use_unlock") {
+          // Simulate native emitting unlocking(screenLocked:false) mid-flight before returning unlock ack
+          stateReported = true;
+          screenLocked = false;
+          lockedUseActive = false;
+          phase = "unlocking";
+          mgr.handleNativeStateUpdate();
+          await new Promise((r) => setTimeout(r, 15));
+          screenLocked = false;
+          lockedUseActive = true;
+          phase = "active";
+          return { ok: true, lockedUseActive: true, screenLocked: false };
+        }
+        if (payload.type === "locked_use_release") {
+          if (releaseMode === "unconfirmed_fail") {
+            return { ok: true, lockedUseActive: false, screenLocked: false };
+          }
+          if (releaseMode === "ok_unlocked_fb_ok") {
+            return { ok: true, lockedUseActive: false, screenLocked: false };
+          }
+          if (releaseMode === "fail_manual_fb_ok") {
+            return { ok: false, statusCode: 503, code: "NATIVE_BUSY", error: "busy" };
+          }
+        }
+        if (payload.type === "locked_use_relock") {
+          screenLocked = true;
+          lockedUseActive = false;
+          phase = "idle";
+          return { ok: true, lockedUseActive: false, screenLocked: true };
+        }
+        return { ok: true };
+      },
+    };
+
+    mgr = new LockedUseManager({
+      config: { enabled: true, relockOnTaskFinish: true },
+      dataDir: tmpDir,
+      wsServer: mockWs,
+      platform: "darwin",
+      getSessionUuidFn: () => "sess-same",
+      checkScreenLockedFn: () => osLocked,
+      fallbackSystemLockFn: async () => {
+        fallbackCalls += 1;
+        if (releaseMode === "unconfirmed_fail") {
+          return { ok: false, method: "mock", screenLocked: false, error: "still unlocked" };
+        }
+        osLocked = true;
+        return { ok: true, method: "mock", screenLocked: true };
+      },
+    });
+
+    try {
+      const acq = await mgr.acquireLease({ leaseId: "qa", source: "automation" });
+      assert.equal(acq.ok, true);
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(mgr.getStatus().activeLeaseCount, 1, "new lease must NOT be immediately relocked by stale recovery");
+      assert.deepEqual(commands, ["locked_use_unlock:qa"]);
+
+      // 2. QA P2 releaseLease regression: ok:true with screenLocked:false & failed fallback -> ok:false, relocked:false, marker kept
+      releaseMode = "unconfirmed_fail";
+      osLocked = false;
+      const relUnconfirmed = await mgr.releaseLease("qa", { relockNow: true, reason: "manual_release" });
+      assert.equal(relUnconfirmed.ok, false);
+      assert.equal(relUnconfirmed.relocked, false);
+      assert.equal(fallbackCalls, 1);
+      assert.equal(fs.existsSync(markerPath), true);
+
+      // 3. releaseLease ok:true with screenLocked:false -> fallback locks & confirms -> relocked:true, marker cleared
+      await mgr.acquireLease({ leaseId: "qa2", source: "automation" });
+      releaseMode = "ok_unlocked_fb_ok";
+      osLocked = false;
+      const relFbOk = await mgr.releaseLease("qa2", { relockNow: true, reason: "manual_release" });
+      assert.equal(relFbOk.ok, true);
+      assert.equal(relFbOk.relocked, true);
+      assert.equal(fallbackCalls, 2);
+      assert.equal(fs.existsSync(markerPath), false);
+
+      // 4. releaseLease ok:false on manual_release (not just lease_expired) -> triggers fallback lock & clears marker
+      await mgr.acquireLease({ leaseId: "qa3", source: "automation" });
+      releaseMode = "fail_manual_fb_ok";
+      osLocked = false;
+      const relManualFail = await mgr.releaseLease("qa3", { relockNow: true, reason: "manual_release" });
+      assert.equal(relManualFail.ok, true);
+      assert.equal(relManualFail.relocked, true);
+      assert.equal(fallbackCalls, 3);
+      assert.equal(fs.existsSync(markerPath), false);
+    } finally {
+      mgr.dispose();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

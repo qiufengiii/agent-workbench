@@ -10,6 +10,13 @@ import {
   RELEASE_ADMIN_PORT,
   normalizeMode,
 } from "../src/runtime-profile.mjs";
+import {
+  checkStaleMarkerDifferentSession,
+  clearLockedUseMarker,
+  fallbackLockWithVerification,
+  hasLockedUseMarker,
+  resolveLockedUseMarkerPath,
+} from "../src/locked-use-manager.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, "..");
@@ -168,8 +175,309 @@ async function terminatePids(pids, label) {
   return true;
 }
 
+async function fetchLockedUseStatus(port, { fetchFn = globalThis.fetch, timeoutMs = 1500 } = {}) {
+  try {
+    const resp = await fetchFn(`http://127.0.0.1:${port}/api/locked-use/status`, {
+      headers: { "X-Requested-With": "fetch" },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!resp.ok) return { reachable: false, status: null };
+    const data = await resp.json();
+    const status = data?.status && typeof data.status === "object" ? data.status : null;
+    return { reachable: Boolean(status), status };
+  } catch {
+    return { reachable: false, status: null };
+  }
+}
+
+function isLockedUseRuntimeActive(status) {
+  if (!status || typeof status !== "object") return false;
+  return Boolean(
+    status.lockedUseActive === true ||
+      status.curtainActive === true ||
+      status.state === "active" ||
+      status.state === "unlocking" ||
+      status.state === "relocking" ||
+      (Number(status.activeLeaseCount) || 0) > 0,
+  );
+}
+
+function isLockedUseStatusActive(status) {
+  if (!status || typeof status !== "object") return false;
+  return Boolean(isLockedUseRuntimeActive(status) || status.persistedMarkerActive === true);
+}
+
+function isLockedUseConfirmedLocked(status) {
+  if (!status || typeof status !== "object") return false;
+  return Boolean(
+    status.screenLocked === true &&
+      status.lockedUseActive !== true &&
+      status.state !== "unlocking" &&
+      status.state !== "relocking",
+  );
+}
+
+export async function ensureLockedUseRelockedBeforeStop(cfg = {}, deps = {}) {
+  const fetchFn = typeof deps.fetchFn === "function" ? deps.fetchFn : globalThis.fetch;
+  const sleepFn = typeof deps.sleepFn === "function" ? deps.sleepFn : sleep;
+  const platform = deps.platform || process.platform;
+  const logger = deps.logger || console;
+  const statusTimeoutMs = Math.max(100, Number(deps.statusTimeoutMs) || 1500);
+  const relockTimeoutMs = Math.max(100, Number(deps.relockTimeoutMs) || 3500);
+  const pollTimeoutMs = Math.max(100, Number(deps.pollTimeoutMs) || 3500);
+  const pollIntervalMs = Math.max(10, Number(deps.pollIntervalMs) || 150);
+  const verifyTimeoutMs =
+    deps.verifyTimeoutMs !== undefined ? Math.max(0, Number(deps.verifyTimeoutMs) || 0) : 2000;
+  const verifyIntervalMs = Math.max(10, Number(deps.verifyIntervalMs) || 100);
+  const checkScreenLockedFn =
+    typeof deps.checkScreenLockedFn === "function" ? deps.checkScreenLockedFn : null;
+  const fallbackSystemLockFn =
+    typeof deps.fallbackSystemLockFn === "function" ? deps.fallbackSystemLockFn : null;
+  const getSessionUuidFn =
+    typeof deps.getSessionUuidFn === "function" ? deps.getSessionUuidFn : null;
+
+  const markerPath = resolveLockedUseMarkerPath({
+    dataDir: cfg.dataDir || "",
+    stateDir: cfg.stateDir || "",
+    markerPath: cfg.markerPath || "",
+  });
+  const persistedMarkerExists = hasLockedUseMarker(markerPath);
+  const port = Number(cfg.port);
+  const initialFetch =
+    Number.isInteger(port) && port > 0
+      ? await fetchLockedUseStatus(port, { fetchFn, timeoutMs: statusTimeoutMs })
+      : { reachable: false, status: null };
+  const serverReachable = initialFetch.reachable;
+  const status = initialFetch.status;
+  const runtimeActive = isLockedUseRuntimeActive(status);
+  const needsRelock = persistedMarkerExists || isLockedUseStatusActive(status);
+  const allowSessionMismatchSkip = !runtimeActive && persistedMarkerExists;
+
+  if (!needsRelock) {
+    return {
+      ok: true,
+      action: "noop",
+      serverReachable,
+      persistedMarkerExists: false,
+      relocked: false,
+      fallbackUsed: false,
+      markerCleared: false,
+    };
+  }
+
+  if (allowSessionMismatchSkip) {
+    const sessionCheck = await checkStaleMarkerDifferentSession({
+      markerPath,
+      platform,
+      hasCustomFallback: Boolean(fallbackSystemLockFn),
+      getSessionUuidFn,
+    });
+    if (sessionCheck.differentSession) {
+      let markerCleared = false;
+      try {
+        markerCleared = clearLockedUseMarker(markerPath);
+      } catch (err) {
+        logger.warn?.(`[app-ctl] 清理跨会话过期标记失败: ${err?.message || err}`);
+      }
+      logger.warn?.(
+        `[app-ctl] 检测到残留标记 sessionUuid (${sessionCheck.markerSessionUuid}) 与当前登录会话 (${sessionCheck.currentSessionUuid}) 不一致，跳过锁屏并清理过期标记`,
+      );
+      return {
+        ok: true,
+        action: "cleared_different_session",
+        differentSession: true,
+        serverReachable,
+        persistedMarkerExists: hasLockedUseMarker(markerPath),
+        relocked: false,
+        fallbackUsed: false,
+        markerCleared,
+        markerSessionUuid: sessionCheck.markerSessionUuid,
+        currentSessionUuid: sessionCheck.currentSessionUuid,
+      };
+    }
+  }
+
+  let serverRelockFailedReason = "";
+  if (serverReachable) {
+    logger.log?.(`[app-ctl] 检测到受控解锁活跃或残留标记，停服前先请求回锁 (:${port}) ...`);
+    let relockOk = false;
+    let confirmedLocked = false;
+    try {
+      const resp = await fetchFn(`http://127.0.0.1:${port}/api/locked-use/relock`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Requested-With": "fetch",
+        },
+        body: JSON.stringify({ reason: "app_ctl_stop" }),
+        signal: AbortSignal.timeout(relockTimeoutMs),
+      });
+      if (resp.ok) {
+        relockOk = true;
+        try {
+          const data = await resp.json();
+          if (
+            data?.differentSession === true ||
+            data?.action === "cleared_different_session"
+          ) {
+            logger.warn?.(
+              `[app-ctl] 服务端判定残留标记属于旧登录会话 (${data.markerSessionUuid || "unknown"})，已清理并跳过回锁与兜底`,
+            );
+            return {
+              ok: true,
+              action: "cleared_different_session",
+              differentSession: true,
+              serverReachable: true,
+              persistedMarkerExists: hasLockedUseMarker(markerPath),
+              relocked: false,
+              fallbackUsed: false,
+              markerCleared: Boolean(data.markerCleared ?? !hasLockedUseMarker(markerPath)),
+              ...(data.markerSessionUuid ? { markerSessionUuid: data.markerSessionUuid } : {}),
+              ...(data.currentSessionUuid ? { currentSessionUuid: data.currentSessionUuid } : {}),
+            };
+          }
+          if (isLockedUseConfirmedLocked(data?.status)) {
+            confirmedLocked = true;
+          }
+        } catch {
+          // Proceed to status poll
+        }
+      } else {
+        serverRelockFailedReason = `HTTP ${resp.status}`;
+      }
+    } catch (err) {
+      serverRelockFailedReason = String(err?.message || err || "relock request failed");
+    }
+
+    if (relockOk && !confirmedLocked) {
+      const deadline = Date.now() + pollTimeoutMs;
+      while (Date.now() < deadline) {
+        const remaining = deadline - Date.now();
+        const polled = await fetchLockedUseStatus(port, {
+          fetchFn,
+          timeoutMs: Math.min(statusTimeoutMs, Math.max(100, remaining)),
+        });
+        if (polled.reachable && isLockedUseConfirmedLocked(polled.status)) {
+          confirmedLocked = true;
+          break;
+        }
+        const waitMs = Math.min(pollIntervalMs, Math.max(1, deadline - Date.now()));
+        if (waitMs > 0 && Date.now() < deadline) {
+          await sleepFn(waitMs);
+        }
+      }
+      if (!confirmedLocked) {
+        serverRelockFailedReason = `poll timeout (${pollTimeoutMs}ms)`;
+      }
+    }
+
+    if (confirmedLocked) {
+      let markerCleared = false;
+      try {
+        markerCleared = clearLockedUseMarker(markerPath);
+      } catch (err) {
+        logger.warn?.(`[app-ctl] 清理已锁屏标记失败: ${err?.message || err}`);
+      }
+      logger.log?.(`[app-ctl] 停服前已确认回锁完成 (:${port})`);
+      return {
+        ok: true,
+        action: "relocked_via_server",
+        serverReachable: true,
+        persistedMarkerExists,
+        relocked: true,
+        fallbackUsed: false,
+        markerCleared,
+      };
+    }
+  } else {
+    serverRelockFailedReason = "server unreachable";
+  }
+
+  logger.warn?.(
+    `[app-ctl] 停服前服务回锁未确认 (${serverRelockFailedReason})，尝试本地兜底锁屏核验...`,
+  );
+  const fb = await fallbackLockWithVerification({
+    reason: "app_ctl_stop_fallback",
+    markerPath,
+    platform,
+    checkScreenLockedFn,
+    fallbackSystemLockFn,
+    getSessionUuidFn,
+    allowSessionMismatchSkip,
+    verifyTimeoutMs,
+    verifyIntervalMs,
+    sleepFn,
+    logger,
+  });
+
+  if (fb.differentSession) {
+    logger.warn?.(
+      `[app-ctl] 检测到残留标记 sessionUuid (${fb.markerSessionUuid}) 与当前登录会话 (${fb.currentSessionUuid}) 不一致，已清理过期标记`,
+    );
+    return {
+      ok: true,
+      action: "cleared_different_session",
+      differentSession: true,
+      serverReachable,
+      persistedMarkerExists: hasLockedUseMarker(markerPath),
+      relocked: false,
+      fallbackUsed: false,
+      markerCleared: Boolean(fb.markerCleared),
+      fallback: fb,
+    };
+  }
+
+  if (fb.skipped) {
+    logger.warn?.(`[app-ctl] 当前平台 (${platform}) 跳过本地兜底锁屏，保留活跃标记`);
+    return {
+      ok: false,
+      action: "fallback_unsupported_platform",
+      serverReachable,
+      persistedMarkerExists: hasLockedUseMarker(markerPath),
+      relocked: false,
+      fallbackUsed: false,
+      markerCleared: false,
+      fallback: fb,
+    };
+  }
+
+  if (fb.ok) {
+    if (fb.alreadyLocked) {
+      logger.log?.("[app-ctl] 检测到本机已锁屏，已清理残留活跃标记");
+    } else {
+      logger.log?.(`[app-ctl] 本地兜底锁屏已确认锁定 (method=${fb.method || "fallback"})`);
+    }
+    return {
+      ok: true,
+      action: fb.alreadyLocked ? "already_locked_cleared" : "fallback_locked",
+      serverReachable,
+      persistedMarkerExists: hasLockedUseMarker(markerPath),
+      relocked: true,
+      fallbackUsed: !fb.alreadyLocked,
+      markerCleared: Boolean(fb.markerCleared),
+      fallback: fb,
+    };
+  }
+
+  logger.warn?.(`[app-ctl] 警告：本地兜底锁屏未能确认已锁屏 (${fb.error || "unknown"})，保留残留标记`);
+  return {
+    ok: false,
+    action: "fallback_unconfirmed",
+    serverReachable,
+    persistedMarkerExists: hasLockedUseMarker(markerPath),
+    relocked: false,
+    fallbackUsed: true,
+    markerCleared: false,
+    fallback: fb,
+  };
+}
+
 async function stopMode(modeName, opts = {}) {
   const cfg = resolveModeCfg(modeName, opts);
+
+  // 0. Ensure any active/stale locked-use unlock session is relocked BEFORE stopping processes
+  await ensureLockedUseRelockedBeforeStop(cfg);
+
   const procs = listProcesses();
 
   // 1. Stop macOS app matching ONLY this mode's exact executable name
@@ -337,7 +645,7 @@ async function cmdRelease(opts) {
     }
 
     // 2. Gracefully stop old Release app + old Release server
-    await stopMode("release");
+    await stopMode("release", opts);
 
     // 3. Swap newly built Release bundle into ~/Applications/AgentWorkbench.app
     fs.mkdirSync(path.dirname(cfg.appPath), { recursive: true });

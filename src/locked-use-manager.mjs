@@ -8,7 +8,7 @@
  *   - `login.keychain-db` remains locked during controlled unlock sessions.
  */
 import crypto from "node:crypto";
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
@@ -16,6 +16,12 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REPO_ROOT = path.resolve(__dirname, "..");
+
+export const LOCKED_USE_MARKER_FILENAME = "locked-use-active.json";
+export const DEFAULT_NATIVE_DISCONNECT_RELOCK_GRACE_MS = 3_000;
+const DEFAULT_FALLBACK_VERIFY_TIMEOUT_MS = 2_000;
+const DEFAULT_FALLBACK_VERIFY_INTERVAL_MS = 100;
+const DEFAULT_LOCK_CMD_TIMEOUT_MS = 3_000;
 
 export const ALLOWED_CURTAIN_STYLES = Object.freeze(["black", "wallpaper"]);
 
@@ -62,6 +68,387 @@ export const LOCKED_USE_COMMANDS = Object.freeze([
 const MAX_TIMER_DELAY_MS = 2_147_483_000; // ~24.8 days (Node setTimeout limit)
 const DEFAULT_COMMAND_TIMEOUT_MS = 15_000;
 const DEFAULT_PREFLIGHT_TIMEOUT_MS = 10_000;
+
+function sleepMs(ms) {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+export function resolveLockedUseMarkerPath({ dataDir = "", stateDir = "", markerPath = "" } = {}) {
+  const explicit = typeof markerPath === "string" ? markerPath.trim() : "";
+  if (explicit) return path.resolve(explicit);
+  const resolvedStateDir = typeof stateDir === "string" ? stateDir.trim() : "";
+  if (resolvedStateDir) return path.join(path.resolve(resolvedStateDir), LOCKED_USE_MARKER_FILENAME);
+  const resolvedDataDir = typeof dataDir === "string" ? dataDir.trim() : "";
+  if (resolvedDataDir) return path.join(path.resolve(resolvedDataDir), "state", LOCKED_USE_MARKER_FILENAME);
+  return "";
+}
+
+export function readLockedUseMarker(markerPath) {
+  if (!markerPath) return null;
+  try {
+    const raw = fs.readFileSync(markerPath, "utf8");
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { v: 1, active: true, corrupt: true };
+    }
+    return parsed;
+  } catch (err) {
+    if (err?.code === "ENOENT") return null;
+    return { v: 1, active: true, corrupt: true, readError: String(err?.message || err) };
+  }
+}
+
+export function hasLockedUseMarker(markerPath) {
+  if (!markerPath) return false;
+  try {
+    if (!fs.existsSync(markerPath)) return false;
+    const marker = readLockedUseMarker(markerPath);
+    if (!marker) return false;
+    if (marker.corrupt) return true;
+    return marker.active !== false;
+  } catch {
+    return false;
+  }
+}
+
+export function writeLockedUseMarker(markerPath, patch = {}, { now = Date.now() } = {}) {
+  if (!markerPath) return null;
+  const existing = readLockedUseMarker(markerPath);
+  const validExisting = existing && !existing.corrupt ? existing : null;
+
+  const existingSessionUuid =
+    typeof validExisting?.sessionUuid === "string" ? validExisting.sessionUuid.trim() : "";
+  const incomingSessionUuid =
+    typeof patch.sessionUuid === "string" ? patch.sessionUuid.trim() : "";
+  const sessionUuid = incomingSessionUuid || existingSessionUuid;
+
+  const ticketConsumed = Boolean(
+    validExisting?.ticketConsumed === true || patch.ticketConsumed === true,
+  );
+
+  const existingUnlockedAt = Number(validExisting?.unlockedAt);
+  const incomingUnlockedAt = Number(patch.unlockedAt);
+  const unlockedAt =
+    Number.isFinite(existingUnlockedAt) && existingUnlockedAt > 0
+      ? existingUnlockedAt
+      : Number.isFinite(incomingUnlockedAt) && incomingUnlockedAt > 0
+        ? incomingUnlockedAt
+        : null;
+
+  const incomingSource = patch.source === "native" || patch.source === "server" ? patch.source : "";
+  const existingSource =
+    validExisting?.source === "native" || validExisting?.source === "server"
+      ? validExisting.source
+      : "";
+  const source = incomingSource || existingSource || "server";
+
+  const leaseId = String(patch.leaseId || validExisting?.leaseId || "").trim().slice(0, 128);
+  const reason = String(patch.reason || validExisting?.reason || "").trim().slice(0, 200);
+  const pid =
+    Number.isInteger(patch.pid) && patch.pid > 1
+      ? patch.pid
+      : Number.isInteger(validExisting?.pid) && validExisting.pid > 1 && source === "native"
+        ? validExisting.pid
+        : process.pid;
+
+  const record = {
+    v: 1,
+    active: true,
+    source,
+    leaseId,
+    reason,
+    sessionUuid,
+    pid,
+    ticketConsumed,
+    unlockedAt,
+    updatedAt: Number.isFinite(Number(now)) && Number(now) > 0 ? Number(now) : Date.now(),
+  };
+
+  const dir = path.dirname(markerPath);
+  const tmpPath = `${markerPath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(tmpPath, `${JSON.stringify(record)}\n`, { encoding: "utf8", mode: 0o600 });
+    fs.renameSync(tmpPath, markerPath);
+    return record;
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // Ignore cleanup failure
+    }
+    throw err;
+  }
+}
+
+export function clearLockedUseMarker(markerPath) {
+  if (!markerPath) return false;
+  try {
+    fs.unlinkSync(markerPath);
+    return true;
+  } catch (err) {
+    if (err?.code === "ENOENT") return false;
+    throw err;
+  }
+}
+
+export function defaultGetMacConsoleSessionInfo() {
+  if (process.platform !== "darwin") return null;
+  try {
+    const plistXml = execFileSync("ioreg", ["-n", "Root", "-d1", "-a"], {
+      timeout: DEFAULT_LOCK_CMD_TIMEOUT_MS,
+      maxBuffer: 2 * 1024 * 1024,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const jsonOut = execFileSync("/usr/bin/plutil", ["-convert", "json", "-o", "-", "-"], {
+      input: plistXml,
+      encoding: "utf8",
+      timeout: DEFAULT_LOCK_CMD_TIMEOUT_MS,
+      maxBuffer: 2 * 1024 * 1024,
+      stdio: ["pipe", "pipe", "ignore"],
+    });
+    const parsed = JSON.parse(jsonOut);
+    const users = parsed?.IOConsoleUsers;
+    if (!Array.isArray(users) || users.length === 0) return null;
+    const onConsole = users.find((u) => u && typeof u === "object" && u.kCGSSessionOnConsoleKey);
+    const target = onConsole || users[0];
+    if (!target || typeof target !== "object") return null;
+    const sessionUuid =
+      typeof target.CGSSessionUniqueSessionUUID === "string"
+        ? target.CGSSessionUniqueSessionUUID.trim()
+        : "";
+    return {
+      screenLocked: target.CGSSessionScreenIsLocked === true,
+      sessionUuid,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function defaultCheckMacScreenLocked() {
+  const info = defaultGetMacConsoleSessionInfo();
+  return info ? info.screenLocked : null;
+}
+
+export async function checkStaleMarkerDifferentSession({
+  markerPath = "",
+  platform = process.platform,
+  hasCustomFallback = false,
+  getSessionUuidFn = null,
+} = {}) {
+  if (!markerPath) return { differentSession: false, markerSessionUuid: "", currentSessionUuid: "" };
+  const marker = readLockedUseMarker(markerPath);
+  if (!marker || marker.corrupt || marker.active === false) {
+    return { differentSession: false, markerSessionUuid: "", currentSessionUuid: "" };
+  }
+  const markerSessionUuid =
+    typeof marker.sessionUuid === "string" ? marker.sessionUuid.trim() : "";
+  if (!markerSessionUuid) {
+    return { differentSession: false, markerSessionUuid: "", currentSessionUuid: "" };
+  }
+  const hasCustomSessionFn = typeof getSessionUuidFn === "function";
+  const sessionFn = hasCustomSessionFn
+    ? getSessionUuidFn
+    : hasCustomFallback
+      ? () => ""
+      : platform === "darwin"
+        ? () => defaultGetMacConsoleSessionInfo()?.sessionUuid || ""
+        : () => "";
+  let currentSessionUuid = "";
+  try {
+    const raw = await sessionFn();
+    currentSessionUuid = typeof raw === "string" ? raw.trim() : "";
+  } catch {
+    currentSessionUuid = "";
+  }
+  if (!currentSessionUuid) {
+    return { differentSession: false, markerSessionUuid, currentSessionUuid: "" };
+  }
+  return {
+    differentSession: markerSessionUuid !== currentSessionUuid,
+    markerSessionUuid,
+    currentSessionUuid,
+  };
+}
+
+export function defaultFallbackMacSystemLock() {
+  if (process.platform !== "darwin") {
+    return { ok: false, method: "unsupported", screenLocked: null, error: "仅支持 macOS 兜底锁屏" };
+  }
+  let sacError = "";
+  try {
+    execFileSync(
+      "/usr/bin/python3",
+      [
+        "-c",
+        'import ctypes, sys; lib = ctypes.CDLL("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login"); fn = lib.SACLockScreenImmediate; fn.restype = ctypes.c_int32; sys.exit(0 if fn() == 0 else 1)',
+      ],
+      {
+        timeout: DEFAULT_LOCK_CMD_TIMEOUT_MS,
+        stdio: ["ignore", "ignore", "pipe"],
+      },
+    );
+    return { ok: true, method: "sac", screenLocked: null };
+  } catch (err) {
+    sacError = String(err?.stderr || err?.message || err || "").trim();
+  }
+
+  try {
+    execFileSync("/usr/bin/pmset", ["displaysleepnow"], {
+      timeout: DEFAULT_LOCK_CMD_TIMEOUT_MS,
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    return { ok: true, method: "pmset", screenLocked: null };
+  } catch (err) {
+    const pmsetError = String(err?.stderr || err?.message || err || "").trim();
+    return {
+      ok: false,
+      method: "error",
+      screenLocked: null,
+      error: `兜底锁屏命令失败: ${pmsetError || sacError || "unknown"}`,
+    };
+  }
+}
+
+export async function fallbackLockWithVerification({
+  reason = "fallback_lock",
+  markerPath = "",
+  platform = process.platform,
+  checkScreenLockedFn = null,
+  fallbackSystemLockFn = null,
+  getSessionUuidFn = null,
+  allowSessionMismatchSkip = true,
+  verifyTimeoutMs = DEFAULT_FALLBACK_VERIFY_TIMEOUT_MS,
+  verifyIntervalMs = DEFAULT_FALLBACK_VERIFY_INTERVAL_MS,
+  sleepFn = sleepMs,
+  logger = null,
+} = {}) {
+  const hasCustomFallback = typeof fallbackSystemLockFn === "function";
+  const hasCustomCheck = typeof checkScreenLockedFn === "function";
+  if (allowSessionMismatchSkip && markerPath) {
+    const sessionCheck = await checkStaleMarkerDifferentSession({
+      markerPath,
+      platform,
+      hasCustomFallback,
+      getSessionUuidFn,
+    });
+    if (sessionCheck.differentSession) {
+      let markerCleared = false;
+      try {
+        markerCleared = clearLockedUseMarker(markerPath);
+      } catch (err) {
+        logger?.warn?.(
+          `[locked-use] failed to clear expired cross-session marker: ${err?.message || err}`,
+        );
+      }
+      logger?.warn?.(
+        `[locked-use] stale marker sessionUuid (${sessionCheck.markerSessionUuid}) != current session (${sessionCheck.currentSessionUuid}); clearing expired marker without locking`,
+      );
+      return {
+        ok: true,
+        skipped: true,
+        differentSession: true,
+        action: "cleared_different_session",
+        alreadyLocked: false,
+        screenLocked: null,
+        markerCleared,
+        markerSessionUuid: sessionCheck.markerSessionUuid,
+        currentSessionUuid: sessionCheck.currentSessionUuid,
+        method: "different_session",
+      };
+    }
+  }
+  if (!hasCustomFallback && platform !== "darwin") {
+    return {
+      ok: false,
+      skipped: true,
+      alreadyLocked: false,
+      screenLocked: null,
+      markerCleared: false,
+      method: "unsupported",
+      error: "非 macOS 平台跳过本地兜底锁屏",
+    };
+  }
+
+  const checkFn = hasCustomCheck
+    ? checkScreenLockedFn
+    : hasCustomFallback
+      ? () => null
+      : () => defaultCheckMacScreenLocked();
+  const lockFn = hasCustomFallback ? fallbackSystemLockFn : (opts) => defaultFallbackMacSystemLock(opts);
+
+  const safeCheck = async () => {
+    try {
+      const val = await checkFn();
+      return val === true ? true : val === false ? false : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const initialLocked = await safeCheck();
+  if (initialLocked === true) {
+    let markerCleared = false;
+    try {
+      markerCleared = clearLockedUseMarker(markerPath);
+    } catch (err) {
+      logger?.warn?.(`[locked-use] failed to clear marker after confirming lock: ${err?.message || err}`);
+    }
+    return {
+      ok: true,
+      alreadyLocked: true,
+      screenLocked: true,
+      markerCleared,
+      method: "already_locked",
+    };
+  }
+
+  let lockRes = null;
+  try {
+    lockRes = await lockFn({ reason, markerPath });
+  } catch (err) {
+    lockRes = { ok: false, method: "error", screenLocked: null, error: String(err?.message || err) };
+  }
+
+  let verifiedLocked = lockRes?.screenLocked === true ? true : await safeCheck();
+  if (verifiedLocked !== true) {
+    const timeout = Math.max(0, Number(verifyTimeoutMs) || 0);
+    const interval = Math.max(10, Number(verifyIntervalMs) || DEFAULT_FALLBACK_VERIFY_INTERVAL_MS);
+    const deadline = Date.now() + timeout;
+    while (verifiedLocked !== true && Date.now() < deadline) {
+      await sleepFn(Math.min(interval, Math.max(1, deadline - Date.now())));
+      verifiedLocked = await safeCheck();
+    }
+  }
+
+  if (verifiedLocked === true) {
+    let markerCleared = false;
+    try {
+      markerCleared = clearLockedUseMarker(markerPath);
+    } catch (err) {
+      logger?.warn?.(`[locked-use] failed to clear marker after fallback lock: ${err?.message || err}`);
+    }
+    return {
+      ok: true,
+      alreadyLocked: false,
+      screenLocked: true,
+      markerCleared,
+      method: lockRes?.method || "fallback",
+    };
+  }
+
+  return {
+    ok: false,
+    alreadyLocked: false,
+    screenLocked: verifiedLocked,
+    markerCleared: false,
+    method: lockRes?.method || "fallback",
+    error: String(lockRes?.error || "兜底锁屏未能确认屏幕已锁定，保留活跃标记"),
+  };
+}
 
 function toClampedInt(value, min, max, fallback) {
   const num = Number(value);
@@ -495,6 +882,12 @@ export class LockedUseManager extends EventEmitter {
     config = {},
     repoRoot = DEFAULT_REPO_ROOT,
     dataDir = "",
+    stateDir = "",
+    markerPath = "",
+    fallbackSystemLockFn = null,
+    checkScreenLockedFn = null,
+    getSessionUuidFn = null,
+    nativeDisconnectRelockGraceMs = DEFAULT_NATIVE_DISCONNECT_RELOCK_GRACE_MS,
     wsServer = null,
     runPreflightFn = null,
     platform = process.platform,
@@ -508,6 +901,29 @@ export class LockedUseManager extends EventEmitter {
     this._config = normalizeLockedUseConfig(config);
     this._repoRoot = repoRoot;
     this._dataDir = typeof dataDir === "string" ? dataDir : "";
+    this._stateDir =
+      typeof stateDir === "string" && stateDir.trim()
+        ? path.resolve(stateDir.trim())
+        : this._dataDir
+          ? path.join(path.resolve(this._dataDir), "state")
+          : "";
+    this._markerPath = resolveLockedUseMarkerPath({
+      dataDir: this._dataDir,
+      stateDir: this._stateDir,
+      markerPath,
+    });
+    this._fallbackSystemLockFn =
+      typeof fallbackSystemLockFn === "function" ? fallbackSystemLockFn : null;
+    this._checkScreenLockedFn =
+      typeof checkScreenLockedFn === "function" ? checkScreenLockedFn : null;
+    this._getSessionUuidFn =
+      typeof getSessionUuidFn === "function" ? getSessionUuidFn : null;
+    this._nativeDisconnectRelockGraceMs =
+      nativeDisconnectRelockGraceMs !== undefined &&
+      nativeDisconnectRelockGraceMs !== null &&
+      Number.isFinite(Number(nativeDisconnectRelockGraceMs))
+        ? Math.max(0, Number(nativeDisconnectRelockGraceMs))
+        : DEFAULT_NATIVE_DISCONNECT_RELOCK_GRACE_MS;
     this._wsServer = wsServer;
     this._runPreflightFn = typeof runPreflightFn === "function" ? runPreflightFn : null;
     this._platform = platform;
@@ -525,19 +941,151 @@ export class LockedUseManager extends EventEmitter {
     this._lastStatusSignature = "";
     this._opQueue = Promise.resolve();
     this._disposed = false;
+    this._wasNativeConnected = this._isNativeConnected();
+    this._lastNativeConnSeq = null;
+    this._wasLockedUseActive = false;
+    this._nativeDisconnectTimer = null;
+    this._awaitingReconnectRecovery = false;
+    this._recoveredThisConnection = false;
+    this._acquireInFlightCount = 0;
+    this._recoveryPromise = null;
   }
 
-  _runExclusive(fn) {
-    const run = this._opQueue.then(fn, fn);
-    this._opQueue = run.then(
-      () => undefined,
-      () => undefined,
+  getMarkerPath() {
+    return this._markerPath;
+  }
+
+  hasPersistedMarker() {
+    return hasLockedUseMarker(this._markerPath);
+  }
+
+  _writeMarker(patch = {}) {
+    if (!this._markerPath) return null;
+    try {
+      return writeLockedUseMarker(this._markerPath, patch, { now: this._now() });
+    } catch (err) {
+      this._logger?.warn?.(`[locked-use] failed to write active marker: ${err?.message || err}`);
+      return null;
+    }
+  }
+
+  _clearMarker() {
+    if (!this._markerPath) return false;
+    try {
+      return clearLockedUseMarker(this._markerPath);
+    } catch (err) {
+      this._logger?.warn?.(`[locked-use] failed to clear active marker: ${err?.message || err}`);
+      return false;
+    }
+  }
+
+  _executeFallbackLock(reason, { allowSessionMismatchSkip = false } = {}) {
+    return fallbackLockWithVerification({
+      reason,
+      markerPath: this._markerPath,
+      platform: this._platform,
+      checkScreenLockedFn: this._checkScreenLockedFn,
+      fallbackSystemLockFn: this._fallbackSystemLockFn,
+      getSessionUuidFn: this._getSessionUuidFn,
+      allowSessionMismatchSkip,
+      logger: this._logger,
+    });
+  }
+
+  _cancelNativeDisconnectTimer() {
+    if (this._nativeDisconnectTimer) {
+      clearTimeout(this._nativeDisconnectTimer);
+      this._nativeDisconnectTimer = null;
+    }
+  }
+
+  _isNativeUnlockingOrUnlocked() {
+    if (!this._isNativeConnected()) return false;
+    const displayState = this._getNativeDisplayState();
+    const nativeLu = this._getNativeLockedUseState();
+    const lockedUseActive = Boolean(
+      nativeLu?.lockedUseActive ?? nativeLu?.active ?? displayState?.lockedUseActive ?? false,
     );
-    return run;
+    const phase = String(nativeLu?.state || nativeLu?.phase || "").trim().toLowerCase();
+    return lockedUseActive || phase === "unlocking" || phase === "relocking";
+  }
+
+  needsRelockOnShutdown() {
+    const status = this.getStatus();
+    const rawNativeLu = this._getNativeLockedUseState();
+    const rawPhase = String(rawNativeLu?.state || rawNativeLu?.phase || "").trim().toLowerCase();
+    return Boolean(
+      status.lockedUseActive ||
+        status.activeLeaseCount > 0 ||
+        status.curtainActive ||
+        status.state === "unlocking" ||
+        status.state === "relocking" ||
+        status.persistedMarkerActive ||
+        rawPhase === "unlocking" ||
+        rawPhase === "relocking" ||
+        this._wasLockedUseActive ||
+        this._nativeDisconnectTimer,
+    );
+  }
+
+  _scheduleNativeDisconnectFallback() {
+    this._cancelNativeDisconnectTimer();
+    if (this._disposed) return;
+    this._awaitingReconnectRecovery = true;
+    const graceMs = this._nativeDisconnectRelockGraceMs;
+    this._logger?.warn?.(
+      `[locked-use] native disconnected while locked-use/marker active; scheduling fallback lock in ${graceMs}ms`,
+    );
+    this._nativeDisconnectTimer = setTimeout(() => {
+      this._nativeDisconnectTimer = null;
+      if (this._disposed || this._isNativeConnected()) return;
+      if (!this.hasPersistedMarker() && !this._wasLockedUseActive) {
+        this._awaitingReconnectRecovery = false;
+        return;
+      }
+      this._runExclusive(async () => {
+        if (this._disposed || this._isNativeConnected()) return;
+        if (!this.hasPersistedMarker() && !this._wasLockedUseActive) {
+          this._awaitingReconnectRecovery = false;
+          return;
+        }
+        const fb = await this._executeFallbackLock("native_disconnected_while_locked_use", {
+          allowSessionMismatchSkip: !this._wasLockedUseActive,
+        });
+        if (this._disposed) return;
+        if (fb.ok) {
+          this._wasLockedUseActive = false;
+          this._awaitingReconnectRecovery = false;
+          this._lastError = "";
+          if (!fb.differentSession) {
+            this._lastRelockAt = this._now();
+          }
+        } else {
+          this._lastError = String(fb.error || "原生客户端断连后兜底锁屏未确认");
+        }
+        this._emitUpdate({ force: true });
+      }).catch((err) => {
+        this._logger?.warn?.(`[locked-use] disconnect fallback failed: ${err?.message || err}`);
+      });
+    }, graceMs);
+    this._nativeDisconnectTimer.unref?.();
+  }
+
+  _triggerAsyncRecovery(reason) {
+    if (this._disposed || this._recoveryPromise || this._acquireInFlightCount > 0) return;
+    this._recoveryPromise = this.forceRelock(reason)
+      .catch((err) => {
+        this._logger?.warn?.(`[locked-use] async recovery (${reason}) failed: ${err?.message || err}`);
+      })
+      .finally(() => {
+        this._recoveryPromise = null;
+      });
   }
 
   setWsServer(wsServer) {
     this._wsServer = wsServer || null;
+    this._wasNativeConnected = this._isNativeConnected();
+    this._recoveredThisConnection = false;
     if (this._wsServer && typeof this._wsServer.pushLockedUseConfig === "function") {
       try {
         this._wsServer.pushLockedUseConfig(this.getConfig());
@@ -668,6 +1216,7 @@ export class LockedUseManager extends EventEmitter {
       credentialStored: typeof nativeLu?.credentialStored === "boolean" ? nativeLu.credentialStored : null,
       activeLeaseCount: activeLeases.length,
       activeLeases,
+      persistedMarkerActive: this.hasPersistedMarker(),
       ready,
       lastError: String(nativeLu?.lastError || this._lastError || ""),
       lastUnlockAt: Number(nativeLu?.lastUnlockAt) || this._lastUnlockAt || null,
@@ -750,16 +1299,232 @@ export class LockedUseManager extends EventEmitter {
     return 0;
   }
 
+  _runExclusive(fn) {
+    const run = this._opQueue.then(fn, fn);
+    this._opQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  _reconcileNativeLifecycle({ markRelockOnScreenLock = false } = {}) {
+    const nativeConnected = this._isNativeConnected();
+    const wasConnected = this._wasNativeConnected;
+    this._wasNativeConnected = nativeConnected;
+
+    if (!nativeConnected) {
+      if (wasConnected) {
+        const hadActiveState =
+          this._leases.size > 0 || this._wasLockedUseActive || this.hasPersistedMarker();
+        this._clearAllLeases();
+        this._recoveredThisConnection = false;
+        this._lastNativeConnSeq = null;
+        if (hadActiveState && !this._disposed) {
+          this._scheduleNativeDisconnectFallback();
+        }
+      } else {
+        this._clearAllLeases();
+      }
+      return;
+    }
+
+    if (!wasConnected) {
+      this._recoveredThisConnection = false;
+    }
+
+    const displayState = this._getNativeDisplayState();
+    const nativeLu = this._getNativeLockedUseState();
+    if (!displayState && !nativeLu) return;
+
+    const connSeq = Number.isInteger(displayState?.nativeConnSeq)
+      ? displayState.nativeConnSeq
+      : null;
+    if (connSeq !== null && this._lastNativeConnSeq !== null && connSeq !== this._lastNativeConnSeq) {
+      const hadActiveState =
+        this._leases.size > 0 || this._wasLockedUseActive || this.hasPersistedMarker();
+      this._clearAllLeases();
+      this._recoveredThisConnection = false;
+      if (hadActiveState) {
+        this._awaitingReconnectRecovery = true;
+      }
+    }
+    if (connSeq !== null) {
+      this._lastNativeConnSeq = connSeq;
+    }
+
+    const stateReported = displayState?.stateReported !== false;
+    const lockedUseActive = Boolean(
+      nativeLu?.lockedUseActive ?? nativeLu?.active ?? displayState?.lockedUseActive ?? false,
+    );
+    const phase = String(nativeLu?.state || nativeLu?.phase || "").trim().toLowerCase();
+    const screenLocked = Boolean(displayState?.screenLocked);
+    const hasMarker = this.hasPersistedMarker();
+
+    if (stateReported && screenLocked && !lockedUseActive && phase !== "unlocking") {
+      this._cancelNativeDisconnectTimer();
+      this._awaitingReconnectRecovery = false;
+      this._wasLockedUseActive = false;
+      this._recoveredThisConnection = true;
+      const clearedMarker = this._clearMarker();
+      const clearedLeases = this._clearAllLeases();
+      if (markRelockOnScreenLock && (clearedLeases > 0 || clearedMarker)) {
+        this._lastRelockAt = this._now();
+      }
+      return;
+    }
+
+    if (this._awaitingReconnectRecovery && stateReported && !screenLocked) {
+      this._cancelNativeDisconnectTimer();
+      this._awaitingReconnectRecovery = false;
+      this._recoveredThisConnection = true;
+      if (this._acquireInFlightCount === 0) {
+        this._triggerAsyncRecovery("native_reconnected_stale_marker");
+      }
+      return;
+    }
+
+    if (lockedUseActive || phase === "unlocking") {
+      if (
+        !this._recoveredThisConnection &&
+        this._leases.size === 0 &&
+        this._acquireInFlightCount === 0 &&
+        hasMarker &&
+        stateReported &&
+        !screenLocked
+      ) {
+        this._recoveredThisConnection = true;
+        this._triggerAsyncRecovery("server_startup_stale_marker");
+        return;
+      }
+      this._wasLockedUseActive = true;
+      this._writeMarker({
+        source: nativeLu?.source === "native" ? "native" : undefined,
+        leaseId: typeof nativeLu?.activeLeaseId === "string" ? nativeLu.activeLeaseId : "",
+        sessionUuid: typeof nativeLu?.sessionUuid === "string" ? nativeLu.sessionUuid : "",
+        ticketConsumed: nativeLu?.ticketConsumed === true,
+        unlockedAt: Number(nativeLu?.lastUnlockAt) || null,
+      });
+      if (stateReported) {
+        this._recoveredThisConnection = true;
+      }
+      return;
+    }
+
+    if (stateReported && !screenLocked) {
+      if (!this._recoveredThisConnection) {
+        this._recoveredThisConnection = true;
+        if (this._leases.size === 0 && this._acquireInFlightCount === 0 && hasMarker) {
+          this._triggerAsyncRecovery("server_startup_stale_marker");
+        }
+      }
+    }
+  }
+
   handleNativeStateUpdate() {
     if (this._disposed) return;
-    this._clearStaleLeasesIfNeeded({ markRelockOnScreenLock: true });
+    this._reconcileNativeLifecycle({ markRelockOnScreenLock: true });
     this._emitUpdate();
   }
 
   handleNativeConnectionChange() {
     if (this._disposed) return;
-    this._clearStaleLeasesIfNeeded({ markRelockOnScreenLock: true });
+    this._reconcileNativeLifecycle({ markRelockOnScreenLock: true });
     this._emitUpdate();
+  }
+
+  async recoverStaleMarkerIfNeeded({ reason = "server_startup_stale_marker" } = {}) {
+    if (this._disposed) {
+      return { ok: true, recovered: false, reason: "disposed" };
+    }
+    if (!this.hasPersistedMarker()) {
+      return { ok: true, recovered: false, reason: "no_marker" };
+    }
+    if (this._leases.size > 0) {
+      return { ok: true, recovered: false, reason: "active_leases" };
+    }
+
+    if (this._isNativeConnected()) {
+      const displayState = this._getNativeDisplayState();
+      const nativeLu = this._getNativeLockedUseState();
+      const lockedUseActive = Boolean(
+        nativeLu?.lockedUseActive ?? nativeLu?.active ?? displayState?.lockedUseActive ?? false,
+      );
+      const phase = String(nativeLu?.state || nativeLu?.phase || "").trim().toLowerCase();
+      if (displayState?.stateReported === false && !lockedUseActive && phase !== "unlocking") {
+        return { ok: true, recovered: false, reason: "awaiting_native_state" };
+      }
+      if (displayState?.screenLocked === true && !lockedUseActive && phase !== "unlocking") {
+        this._cancelNativeDisconnectTimer();
+        this._awaitingReconnectRecovery = false;
+        this._wasLockedUseActive = false;
+        this._recoveredThisConnection = true;
+        const markerCleared = this._clearMarker();
+        const status = this._emitUpdate({ force: true });
+        return {
+          ok: true,
+          recovered: true,
+          action: "cleared_already_locked",
+          markerCleared,
+          status,
+        };
+      }
+      this._recoveredThisConnection = true;
+      const relockRes = await this.forceRelock(reason);
+      if (relockRes.differentSession) {
+        return {
+          ...relockRes,
+          recovered: true,
+          action: "cleared_different_session",
+        };
+      }
+      return {
+        ...relockRes,
+        recovered: Boolean(relockRes.ok),
+        action: relockRes.ok ? "relocked" : "relock_failed",
+      };
+    }
+
+    this._cancelNativeDisconnectTimer();
+    this._awaitingReconnectRecovery = false;
+    return this._runExclusive(async () => {
+      if (this._disposed) return { ok: true, recovered: false, reason: "disposed" };
+      if (!this.hasPersistedMarker()) return { ok: true, recovered: false, reason: "no_marker" };
+      const fb = await this._executeFallbackLock(reason, {
+        allowSessionMismatchSkip: !this._wasLockedUseActive,
+      });
+      if (fb.ok) {
+        this._wasLockedUseActive = false;
+        this._lastError = "";
+        if (!fb.differentSession) {
+          this._lastRelockAt = this._now();
+        }
+        const status = this._emitUpdate({ force: true });
+        return {
+          ok: true,
+          recovered: true,
+          ...(fb.differentSession ? { differentSession: true } : {}),
+          action: fb.differentSession
+            ? "cleared_different_session"
+            : fb.alreadyLocked
+              ? "cleared_already_locked"
+              : "fallback_locked",
+          markerCleared: Boolean(fb.markerCleared),
+          fallback: fb,
+          status,
+        };
+      }
+      this._lastError = String(fb.error || this._lastError || "启动恢复兜底锁屏未确认");
+      const status = this._emitUpdate({ force: true });
+      return {
+        ok: false,
+        recovered: false,
+        action: fb.skipped ? "skipped_unsupported_platform" : "fallback_failed",
+        markerCleared: false,
+        fallback: fb,
+        status,
+      };
+    });
   }
 
   _scheduleLeaseExpiry(lease) {
@@ -884,23 +1649,41 @@ export class LockedUseManager extends EventEmitter {
         ),
       );
 
-      const res = await this._wsServer.sendLockedUseCommand(
-        {
-          type: "locked_use_unlock",
-          leaseId: cleanId,
-          source: cleanSource,
-          reason: cleanReason,
-          ttlMinutes: effectiveTtlMin,
-          maxSessionMinutes: this._config.maxSessionMinutes,
-          idleRelockMinutes: this._config.idleRelockMinutes,
-          curtainStyle: this._config.curtainStyle,
-          ticketTtlSeconds: this._config.ticketTtlSeconds,
-          virtualDisplayFallback: this._config.virtualDisplayFallback,
-        },
-        { timeoutMs: this._commandTimeoutMs },
-      );
+      this._cancelNativeDisconnectTimer();
+      this._awaitingReconnectRecovery = false;
+      this._recoveredThisConnection = true;
+      this._acquireInFlightCount += 1;
+      let res;
+      try {
+        res = await this._wsServer.sendLockedUseCommand(
+          {
+            type: "locked_use_unlock",
+            leaseId: cleanId,
+            source: cleanSource,
+            reason: cleanReason,
+            ttlMinutes: effectiveTtlMin,
+            maxSessionMinutes: this._config.maxSessionMinutes,
+            idleRelockMinutes: this._config.idleRelockMinutes,
+            curtainStyle: this._config.curtainStyle,
+            ticketTtlSeconds: this._config.ticketTtlSeconds,
+            virtualDisplayFallback: this._config.virtualDisplayFallback,
+          },
+          { timeoutMs: this._commandTimeoutMs },
+        );
+      } finally {
+        this._acquireInFlightCount = Math.max(0, this._acquireInFlightCount - 1);
+      }
 
       if (!res || !res.ok) {
+        if (res?.code === "LOCKED_USE_TIMEOUT" || this._isNativeUnlockingOrUnlocked()) {
+          this._wasLockedUseActive = true;
+          this._writeMarker({
+            source: "server",
+            leaseId: cleanId,
+            reason: cleanReason,
+            unlockedAt: null,
+          });
+        }
         const errMsg = String(res?.error || res?.message || "受控解锁请求失败").trim();
         this._lastError = errMsg;
         this._emitUpdate({ force: true });
@@ -924,6 +1707,25 @@ export class LockedUseManager extends EventEmitter {
       this._scheduleLeaseExpiry(lease);
       this._lastError = "";
       this._lastUnlockAt = this._now();
+      this._wasLockedUseActive = true;
+      this._recoveredThisConnection = true;
+      const nativeLu = this._getNativeLockedUseState();
+      this._writeMarker({
+        source: "server",
+        leaseId: cleanId,
+        reason: cleanReason,
+        sessionUuid:
+          typeof res?.sessionUuid === "string" && res.sessionUuid.trim()
+            ? res.sessionUuid.trim()
+            : typeof nativeLu?.sessionUuid === "string"
+              ? nativeLu.sessionUuid.trim()
+              : "",
+        ticketConsumed: Boolean(res?.ticketConsumed === true || nativeLu?.ticketConsumed === true),
+        unlockedAt:
+          Number.isFinite(Number(res?.unlockedAt)) && Number(res.unlockedAt) > 0
+            ? Number(res.unlockedAt)
+            : this._lastUnlockAt,
+      });
       const status = this._emitUpdate({ force: true });
 
       return {
@@ -973,6 +1775,8 @@ export class LockedUseManager extends EventEmitter {
       const shouldRelock = Boolean(this._config.relockOnTaskFinish || relockNow);
       let relocked = false;
       let nativeResult = null;
+      let fallbackResult = null;
+      let relockError = "";
 
       if (this._wsServer && typeof this._wsServer.sendLockedUseCommand === "function" && this._isNativeConnected()) {
         nativeResult = await this._wsServer.sendLockedUseCommand(
@@ -985,15 +1789,79 @@ export class LockedUseManager extends EventEmitter {
           { timeoutMs: this._commandTimeoutMs },
         );
         if (nativeResult?.ok && shouldRelock) {
-          relocked = true;
-          this._lastRelockAt = this._now();
-          this._lastError = "";
+          const confirmedLocked =
+            nativeResult.screenLocked === true &&
+            nativeResult.lockedUseActive !== true &&
+            nativeResult.active !== true;
+          if (confirmedLocked) {
+            relocked = true;
+            this._lastRelockAt = this._now();
+            this._lastError = "";
+            this._clearMarker();
+            this._wasLockedUseActive = false;
+            this._cancelNativeDisconnectTimer();
+            this._awaitingReconnectRecovery = false;
+          } else {
+            fallbackResult = await this._executeFallbackLock(
+              reason === "lease_expired" ? "lease_expired_fallback" : "lease_release_unconfirmed_fallback",
+              { allowSessionMismatchSkip: false },
+            );
+            if (fallbackResult.ok) {
+              relocked = true;
+              this._wasLockedUseActive = false;
+              this._cancelNativeDisconnectTimer();
+              this._awaitingReconnectRecovery = false;
+              this._lastRelockAt = this._now();
+              this._lastError = "";
+            } else {
+              relocked = false;
+              relockError = String(
+                fallbackResult.error || "释放租约后未能确认屏幕已锁定，保留活跃标记",
+              ).trim();
+              this._lastError = relockError;
+            }
+          }
         } else if (nativeResult && !nativeResult.ok) {
-          this._lastError = String(nativeResult.error || nativeResult.message || "释放租约回锁失败").trim();
+          relockError = String(nativeResult.error || nativeResult.message || "释放租约回锁失败").trim();
+          this._lastError = relockError;
+          if (shouldRelock && (this.hasPersistedMarker() || this._wasLockedUseActive)) {
+            fallbackResult = await this._executeFallbackLock(
+              reason === "lease_expired" ? "lease_expired_fallback" : "lease_release_fallback",
+              { allowSessionMismatchSkip: false },
+            );
+            if (fallbackResult.ok) {
+              relocked = true;
+              relockError = "";
+              this._wasLockedUseActive = false;
+              this._cancelNativeDisconnectTimer();
+              this._awaitingReconnectRecovery = false;
+              this._lastRelockAt = this._now();
+              this._lastError = "";
+            } else {
+              relockError = String(fallbackResult.error || relockError).trim();
+              this._lastError = relockError;
+            }
+          }
         }
       }
 
       const status = this._emitUpdate({ force: true });
+      if (shouldRelock && nativeResult && !relocked) {
+        return {
+          ok: false,
+          statusCode: 503,
+          code: nativeResult.ok ? "LOCKED_USE_RELOCK_UNCONFIRMED" : String(nativeResult.code || "LOCKED_USE_RELOCK_FAILED"),
+          error: relockError || "释放租约回锁未确认",
+          released: true,
+          relocked: false,
+          shouldRelock,
+          leaseId: cleanId,
+          activeLeaseCount: 0,
+          nativeResult,
+          ...(fallbackResult ? { fallback: fallbackResult } : {}),
+          status,
+        };
+      }
       return {
         ok: true,
         released: true,
@@ -1002,17 +1870,93 @@ export class LockedUseManager extends EventEmitter {
         leaseId: cleanId,
         activeLeaseCount: 0,
         ...(nativeResult ? { nativeResult } : {}),
+        ...(fallbackResult ? { fallback: fallbackResult } : {}),
         status,
       };
     });
   }
 
-  async forceRelock(reason = "manual_relock") {
+  async forceRelock(reason = "manual_relock", { timeoutMs = null } = {}) {
     return this._runExclusive(async () => {
+      this._cancelNativeDisconnectTimer();
+      this._awaitingReconnectRecovery = false;
+      const hasActiveInProcessState =
+        this._leases.size > 0 ||
+        this._wasLockedUseActive ||
+        this._isNativeUnlockingOrUnlocked();
+      const hasMarker = this.hasPersistedMarker();
+      const allowSessionMismatchSkip = !hasActiveInProcessState && hasMarker;
+      const hadActiveState = hasActiveInProcessState || hasMarker;
       const clearedLeases = this._clearAllLeases();
       const cleanReason = String(reason || "manual_relock").trim().slice(0, 200);
+      const effectiveTimeoutMs =
+        timeoutMs !== null && Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) >= 100
+          ? Number(timeoutMs)
+          : this._commandTimeoutMs;
+
+      if (allowSessionMismatchSkip) {
+        const sessionCheck = await checkStaleMarkerDifferentSession({
+          markerPath: this._markerPath,
+          platform: this._platform,
+          hasCustomFallback: Boolean(this._fallbackSystemLockFn),
+          getSessionUuidFn: this._getSessionUuidFn,
+        });
+        if (sessionCheck.differentSession) {
+          const markerCleared = this._clearMarker();
+          this._lastError = "";
+          this._logger?.warn?.(
+            `[locked-use] stale marker sessionUuid (${sessionCheck.markerSessionUuid}) != current session (${sessionCheck.currentSessionUuid}); clearing expired marker without relocking`,
+          );
+          const status = this._emitUpdate({ force: true });
+          return {
+            ok: true,
+            relocked: false,
+            differentSession: true,
+            action: "cleared_different_session",
+            markerCleared,
+            clearedLeases,
+            markerSessionUuid: sessionCheck.markerSessionUuid,
+            currentSessionUuid: sessionCheck.currentSessionUuid,
+            status,
+          };
+        }
+      }
 
       if (!this._wsServer || typeof this._wsServer.sendLockedUseCommand !== "function" || !this._isNativeConnected()) {
+        if (hadActiveState) {
+          const fb = await this._executeFallbackLock(cleanReason, { allowSessionMismatchSkip });
+          if (fb.ok) {
+            this._wasLockedUseActive = false;
+            this._lastError = "";
+            if (!fb.differentSession) {
+              this._lastRelockAt = this._now();
+            }
+            const status = this._emitUpdate({ force: true });
+            return {
+              ok: true,
+              relocked: !fb.differentSession,
+              ...(fb.differentSession ? { differentSession: true, action: "cleared_different_session" } : {}),
+              fallbackUsed: !fb.alreadyLocked && !fb.differentSession,
+              alreadyLocked: Boolean(fb.alreadyLocked),
+              markerCleared: Boolean(fb.markerCleared),
+              clearedLeases,
+              fallback: fb,
+              status,
+            };
+          }
+          const errMsg = String(fb.error || "Mac 原生客户端未连接，已清理本地租约");
+          this._lastError = errMsg;
+          const status = this._emitUpdate({ force: true });
+          return {
+            ok: false,
+            statusCode: 503,
+            code: fb.skipped ? "NATIVE_STREAM_OFFLINE" : "LOCKED_USE_FALLBACK_FAILED",
+            error: errMsg,
+            clearedLeases,
+            fallback: fb,
+            status,
+          };
+        }
         const errMsg = "Mac 原生客户端未连接，已清理本地租约";
         this._lastError = errMsg;
         const status = this._emitUpdate({ force: true });
@@ -1031,10 +1975,29 @@ export class LockedUseManager extends EventEmitter {
           type: "locked_use_relock",
           reason: cleanReason,
         },
-        { timeoutMs: this._commandTimeoutMs },
+        { timeoutMs: effectiveTimeoutMs },
       );
 
       if (!res || !res.ok) {
+        if (hadActiveState) {
+          const fb = await this._executeFallbackLock(cleanReason);
+          if (fb.ok) {
+            this._wasLockedUseActive = false;
+            this._lastError = "";
+            this._lastRelockAt = this._now();
+            const status = this._emitUpdate({ force: true });
+            return {
+              ok: true,
+              relocked: true,
+              fallbackUsed: !fb.alreadyLocked,
+              alreadyLocked: Boolean(fb.alreadyLocked),
+              markerCleared: Boolean(fb.markerCleared),
+              clearedLeases,
+              fallback: fb,
+              status,
+            };
+          }
+        }
         const errMsg = String(res?.error || res?.message || "立即回锁失败").trim();
         this._lastError = errMsg;
         const status = this._emitUpdate({ force: true });
@@ -1048,6 +2011,20 @@ export class LockedUseManager extends EventEmitter {
         };
       }
 
+      const confirmedLocked =
+        res.screenLocked === true && res.lockedUseActive !== true && res.active !== true;
+      let markerCleared = false;
+      if (confirmedLocked) {
+        markerCleared = this._clearMarker();
+        this._wasLockedUseActive = false;
+      } else if (cleanReason === "server_shutdown" && hadActiveState) {
+        const fb = await this._executeFallbackLock(cleanReason);
+        if (fb.ok) {
+          markerCleared = Boolean(fb.markerCleared);
+          this._wasLockedUseActive = false;
+        }
+      }
+
       this._lastError = "";
       this._lastRelockAt = this._now();
       const status = this._emitUpdate({ force: true });
@@ -1055,6 +2032,7 @@ export class LockedUseManager extends EventEmitter {
         ok: true,
         relocked: true,
         clearedLeases,
+        markerCleared,
         result: res,
         status,
       };
@@ -1102,6 +2080,8 @@ export class LockedUseManager extends EventEmitter {
   dispose() {
     if (this._disposed) return;
     this._disposed = true;
+    this._cancelNativeDisconnectTimer();
+    this._awaitingReconnectRecovery = false;
     this._clearAllLeases();
     this.removeAllListeners();
   }

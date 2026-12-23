@@ -2144,6 +2144,9 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     private var remoteViewportController: RemoteViewportStreamController?
     private var softLockCurtainController: SoftLockCurtainController?
     private var lockScreenGuardian: LockScreenGuardian?
+    private var terminationSignalSources: [DispatchSourceSignal] = []
+    private let terminationSignalQueue = DispatchQueue(label: "local.agent.workbench.terminationSignal", qos: .userInteractive)
+    private var isHandlingTerminationSignal: Bool = false
     private var remoteControlBannerView: RemoteControlBannerView?
     private var lastActiveForegroundTabIdByChat: [String: String] = [:]
     private var foregroundSlotActiveSeq: UInt64 = 0
@@ -2229,6 +2232,8 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         NSWindow.allowsAutomaticWindowTabbing = false
         acquireBaseAppNapActivity()
         setupScreenAndPowerObservers()
+        _ = ensureLockScreenGuardian()
+        setupTerminationSignalHandlers()
         loadQuickEntryHotkeyPreferences()
         setupMainMenu()
         setupStatusBar()
@@ -2248,13 +2253,16 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        cancelTerminationSignalHandlers()
         pollTimer?.invalidate()
         pollTimer = nil
         stopNativeBrowserSSE()
         stopRemoteViewportStream()
-        lockScreenGuardian?.shutdown()
+        lockScreenGuardian?.shutdown(reason: "app_will_terminate")
         lockScreenGuardian = nil
-        softLockCurtainController?.exit(notify: false)
+        if softLockCurtainController?.mode != .lockedUse {
+            softLockCurtainController?.exit(notify: false)
+        }
         softLockCurtainController = nil
         teardownScreenAndPowerObservers()
         releasePowerAssertions()
@@ -12709,7 +12717,302 @@ internal enum SoftLockTriggerPolicy {
     }
 }
 
+internal struct LockedUseActiveMarker: Equatable {
+    let v: Int
+    let active: Bool
+    let source: String
+    let leaseId: String
+    let reason: String
+    let sessionUuid: String
+    let pid: Int
+    let ticketConsumed: Bool
+    let unlockedAt: Int64?
+    let updatedAt: Int64
+}
+
+internal enum LockedUseStartupRecoveryDecision: Equatable {
+    case ignore
+    case clearLockedMarker
+    case clearDifferentSessionMarker
+    case relockCurrentSession
+}
+
+internal enum LockedUseActiveMarkerStore {
+    static let fileName = "locked-use-active.json"
+
+    static func markerPath(stateDir: String) -> String {
+        (stateDir as NSString).appendingPathComponent(fileName)
+    }
+
+    static func matchesCurrentSession(marker: LockedUseActiveMarker, currentSessionUuid: String?) -> Bool {
+        guard marker.active else { return false }
+        let markerUuid = marker.sessionUuid.trimmingCharacters(in: .whitespacesAndNewlines)
+        let currentUuid = (currentSessionUuid ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if markerUuid.isEmpty || currentUuid.isEmpty {
+            return true
+        }
+        return markerUuid == currentUuid
+    }
+
+    static func evaluateStartupRecovery(
+        marker: LockedUseActiveMarker?,
+        isScreenLocked: Bool?,
+        currentSessionUuid: String?
+    ) -> LockedUseStartupRecoveryDecision {
+        guard let marker = marker else {
+            return .ignore
+        }
+        if isScreenLocked == true {
+            return .clearLockedMarker
+        }
+        guard marker.active else {
+            return .clearLockedMarker
+        }
+        if matchesCurrentSession(marker: marker, currentSessionUuid: currentSessionUuid) {
+            return .relockCurrentSession
+        }
+        return .clearDifferentSessionMarker
+    }
+
+    @discardableResult
+    static func writeAtomic(_ marker: LockedUseActiveMarker, to path: String) -> Bool {
+        let fm = FileManager.default
+        let parentDir = (path as NSString).deletingLastPathComponent
+        do {
+            if !fm.fileExists(atPath: parentDir) {
+                try fm.createDirectory(atPath: parentDir, withIntermediateDirectories: true, attributes: nil)
+            }
+        } catch {
+            return false
+        }
+
+        let payload: [String: Any] = [
+            "v": marker.v,
+            "active": marker.active,
+            "source": marker.source,
+            "leaseId": marker.leaseId,
+            "reason": marker.reason,
+            "sessionUuid": marker.sessionUuid,
+            "pid": marker.pid,
+            "ticketConsumed": marker.ticketConsumed,
+            "unlockedAt": marker.unlockedAt.map { NSNumber(value: $0) } ?? NSNull(),
+            "updatedAt": marker.updatedAt,
+        ]
+        guard JSONSerialization.isValidJSONObject(payload),
+              let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else {
+            return false
+        }
+
+        let tmpPath = (parentDir as NSString).appendingPathComponent(".\(fileName).tmp.\(getpid()).\(UUID().uuidString)")
+        let fd = Darwin.open(tmpPath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return false }
+
+        let wroteAll: Bool = data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return false }
+            var written = 0
+            let total = rawBuf.count
+            while written < total {
+                let n = Darwin.write(fd, base.advanced(by: written), total - written)
+                if n > 0 {
+                    written += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
+        let closeRc = Darwin.close(fd)
+        guard wroteAll, closeRc == 0 else {
+            Darwin.unlink(tmpPath)
+            return false
+        }
+        guard Darwin.rename(tmpPath, path) == 0 else {
+            Darwin.unlink(tmpPath)
+            return false
+        }
+        return true
+    }
+
+    static func read(at path: String) -> LockedUseActiveMarker? {
+        guard let data = FileManager.default.contents(atPath: path),
+              let obj = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] else {
+            return nil
+        }
+        guard let version = strictInt(obj["v"]), version == 1,
+              let active = strictBool(obj["active"]) else {
+            return nil
+        }
+        let source = (obj["source"] as? String) ?? ""
+        let leaseId = (obj["leaseId"] as? String) ?? ""
+        let reason = (obj["reason"] as? String) ?? ""
+        let sessionUuid = (obj["sessionUuid"] as? String) ?? ""
+        let pid = strictInt(obj["pid"]) ?? 0
+        let ticketConsumed = strictBool(obj["ticketConsumed"]) ?? false
+        let unlockedAt = strictInt64(obj["unlockedAt"])
+        let updatedAt = strictInt64(obj["updatedAt"]) ?? 0
+
+        return LockedUseActiveMarker(
+            v: version,
+            active: active,
+            source: source,
+            leaseId: leaseId,
+            reason: reason,
+            sessionUuid: sessionUuid,
+            pid: pid,
+            ticketConsumed: ticketConsumed,
+            unlockedAt: unlockedAt,
+            updatedAt: updatedAt
+        )
+    }
+
+    @discardableResult
+    static func remove(at path: String) -> Bool {
+        if Darwin.unlink(path) == 0 {
+            return true
+        }
+        return errno == ENOENT
+    }
+
+    private static func strictBool(_ any: Any?) -> Bool? {
+        guard let num = any as? NSNumber else { return nil }
+        guard CFGetTypeID(num) == CFBooleanGetTypeID() else { return nil }
+        return num.boolValue
+    }
+
+    private static func strictInt(_ any: Any?) -> Int? {
+        guard let num = any as? NSNumber else { return nil }
+        guard CFGetTypeID(num) != CFBooleanGetTypeID() else { return nil }
+        return num.intValue
+    }
+
+    private static func strictInt64(_ any: Any?) -> Int64? {
+        guard let any = any, !(any is NSNull), let num = any as? NSNumber else { return nil }
+        guard CFGetTypeID(num) != CFBooleanGetTypeID() else { return nil }
+        return num.int64Value
+    }
+}
+
+internal enum LockedUseRelockPolicy {
+    static let relockVerifyDelaysSeconds: [TimeInterval] = [0.25, 0.75, 1.50, 2.50]
+    static let lateConsumedTicketGraceSeconds: TimeInterval = 15.0
+    static let wsDisconnectRelockGraceSeconds: TimeInterval = 15.0
+    static let terminationRelockTimeoutSeconds: TimeInterval = 1.2
+
+    static func shouldRejectUnlockWhileUnlocked(
+        stateRaw: String,
+        hasLockedUseCurtain: Bool,
+        hasActiveMarker: Bool,
+        hasUnreconciledConsumedTicket: Bool,
+        lastRelockFailed: Bool
+    ) -> Bool {
+        if stateRaw == "active" {
+            return false
+        }
+        return hasLockedUseCurtain
+            || hasActiveMarker
+            || hasUnreconciledConsumedTicket
+            || (stateRaw == "error" && lastRelockFailed)
+    }
+
+    static func shouldForceRelockOnFailUnlock(
+        brokerConsumed: Bool,
+        hookConsumed: Bool,
+        markerConsumed: Bool,
+        isScreenLocked: Bool?
+    ) -> Bool {
+        brokerConsumed || hookConsumed || markerConsumed || isScreenLocked != true
+    }
+
+    static func shouldForceRelockOnLateUnlock(
+        stateRaw: String,
+        lastConsumedAtUptime: TimeInterval?,
+        brokerRecentlyConsumed: Bool,
+        markerConsumedForCurrentSession: Bool,
+        nowUptime: TimeInterval
+    ) -> Bool {
+        guard stateRaw == "idle" || stateRaw == "error" else {
+            return false
+        }
+        let consumedWithinGrace: Bool
+        if let consumedAt = lastConsumedAtUptime {
+            consumedWithinGrace = (nowUptime - consumedAt) <= lateConsumedTicketGraceSeconds
+        } else {
+            consumedWithinGrace = false
+        }
+        return consumedWithinGrace || brokerRecentlyConsumed || markerConsumedForCurrentSession
+    }
+
+    static func performBlockingEmergencyRelock(
+        timeoutSeconds: TimeInterval = terminationRelockTimeoutSeconds,
+        pollIntervalSeconds: TimeInterval = 0.05,
+        now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        sleep: (TimeInterval) -> Void = { duration in
+            let micros = useconds_t(max(0, duration) * 1_000_000.0)
+            if micros > 0 {
+                Darwin.usleep(micros)
+            }
+        },
+        isScreenLocked: () -> Bool?,
+        invokePrimaryLock: () -> Bool,
+        invokeFallbackSleep: () -> Void
+    ) -> Bool {
+        if isScreenLocked() == true {
+            return true
+        }
+        let start = now()
+        let deadline = start + max(0.0, timeoutSeconds)
+
+        if !invokePrimaryLock() {
+            invokeFallbackSleep()
+        }
+
+        var didRetryPrimary = false
+        var didInvokeMidFallback = false
+        var didInvokeFinalFallback = false
+
+        while true {
+            if isScreenLocked() == true {
+                return true
+            }
+            let current = now()
+            let elapsed = current - start
+            if current >= deadline {
+                break
+            }
+            if !didRetryPrimary && elapsed >= 0.30 {
+                didRetryPrimary = true
+                if !invokePrimaryLock() {
+                    invokeFallbackSleep()
+                }
+            }
+            if !didInvokeMidFallback && elapsed >= 0.70 {
+                didInvokeMidFallback = true
+                _ = invokePrimaryLock()
+                invokeFallbackSleep()
+            }
+            if !didInvokeFinalFallback && elapsed >= 1.05 {
+                didInvokeFinalFallback = true
+                invokeFallbackSleep()
+            }
+            let remaining = deadline - now()
+            if remaining <= 0 {
+                break
+            }
+            sleep(min(pollIntervalSeconds, remaining))
+        }
+
+        return isScreenLocked() == true
+    }
+}
+
 private enum SystemScreenLock {
+    private typealias SACLockScreenImmediateFn = @convention(c) () -> Int32
+    private static let lockFnLock = NSLock()
+    private static var didLookupSAC = false
+    private static var cachedSACFn: SACLockScreenImmediateFn?
+
     static func isSessionScreenLocked() -> Bool? {
         guard let sessionDict = CGSessionCopyCurrentDictionary() as? [String: Any],
               let locked = sessionDict["CGSSessionScreenIsLocked"] as? Bool else {
@@ -12718,20 +13021,51 @@ private enum SystemScreenLock {
         return locked
     }
 
-    static func lockImmediately() {
-        typealias SACLockScreenImmediateFn = @convention(c) () -> Int32
-        let frameworkPath = "/System/Library/PrivateFrameworks/login.framework/Versions/Current/login"
-        if let handle = dlopen(frameworkPath, RTLD_LAZY),
-           let sym = dlsym(handle, "SACLockScreenImmediate") {
-            let fn = unsafeBitCast(sym, to: SACLockScreenImmediateFn.self)
-            _ = fn()
-            return
+    static func currentSessionUUID() -> String? {
+        guard let sessionDict = CGSessionCopyCurrentDictionary() as? [String: Any],
+              let uuid = sessionDict["CGSSessionUniqueSessionUUID"] as? String else {
+            return nil
         }
+        let trimmed = uuid.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
 
+    @discardableResult
+    static func invokeSACLockScreenImmediate() -> Bool {
+        let fn: SACLockScreenImmediateFn? = {
+            lockFnLock.lock()
+            defer { lockFnLock.unlock() }
+            if didLookupSAC {
+                return cachedSACFn
+            }
+            didLookupSAC = true
+            let frameworkPath = "/System/Library/PrivateFrameworks/login.framework/Versions/Current/login"
+            if let handle = dlopen(frameworkPath, RTLD_LAZY),
+               let sym = dlsym(handle, "SACLockScreenImmediate") {
+                cachedSACFn = unsafeBitCast(sym, to: SACLockScreenImmediateFn.self)
+            }
+            return cachedSACFn
+        }()
+        guard let fn = fn else {
+            return false
+        }
+        return fn() == 0
+    }
+
+    static func triggerDisplaySleepFallback() {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
         proc.arguments = ["displaysleepnow"]
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
         try? proc.run()
+    }
+
+    static func lockImmediately() {
+        if invokeSACLockScreenImmediate() {
+            return
+        }
+        triggerDisplaySleepFallback()
     }
 }
 
@@ -13668,7 +14002,8 @@ private final class SoftLockCurtainController {
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
-                self?.exit(notify: false)
+                guard let self = self, self.mode != .lockedUse else { return }
+                self.exit(notify: false)
             }
         )
     }
@@ -13769,6 +14104,8 @@ private final class LockedUseTicketBroker {
     private let lifecycleLock = NSLock()
     private var enabled: Bool = false
     private var activeTicket: UnlockTicket?
+    private var lastConsumedTicketId: String?
+    private var lastConsumedTicketAtUptime: TimeInterval?
     private var listenFd: Int32 = -1
     private var acceptSource: DispatchSourceRead?
     private var boundSocketPath: String = ""
@@ -14066,13 +14403,40 @@ private final class LockedUseTicketBroker {
     }
 
     func revokeAllTickets(reason: String) {
+        _ = revokeTicketsAndCheckConsumed(ticketId: nil, reason: reason)
+    }
+
+    func revokeTicketsAndCheckConsumed(ticketId: String?, reason: String) -> Bool {
         stateLock.lock()
+        let wasConsumed: Bool
+        if let tid = ticketId, !tid.isEmpty {
+            wasConsumed = (lastConsumedTicketId == tid) || (activeTicket?.ticketId == tid && activeTicket?.consumed == true)
+        } else {
+            wasConsumed = (activeTicket?.consumed == true)
+        }
         let hadTicket = (activeTicket != nil)
         activeTicket = nil
         stateLock.unlock()
         if hadTicket {
-            log("locked-use broker revoked tickets (reason=\(reason))")
+            log("locked-use broker revoked tickets (reason=\(reason), wasConsumed=\(wasConsumed))")
         }
+        return wasConsumed
+    }
+
+    func clearLastConsumedTicketIfMatches(ticketId: String?) {
+        stateLock.lock()
+        if ticketId == nil || lastConsumedTicketId == ticketId {
+            lastConsumedTicketId = nil
+            lastConsumedTicketAtUptime = nil
+        }
+        stateLock.unlock()
+    }
+
+    func hasRecentlyConsumedTicket(withinSeconds window: TimeInterval) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard let consumedAt = lastConsumedTicketAtUptime else { return false }
+        return (ProcessInfo.processInfo.systemUptime - consumedAt) <= window
     }
 
     private func fallbackSocketPath() -> String {
@@ -14215,17 +14579,26 @@ private final class LockedUseTicketBroker {
         }
 
         let decision = consumeTicket(nonce: nonce, mechanism: mechanism, sessionUid: uid_t(uidVal))
+        var finalAllow = decision.allow
+        var finalReason = decision.reason
         if decision.allow {
             let hook = onBeforeTicketAllow
             hook?()
+            // Re-check under stateLock so a concurrent shutdown/disable/revoke during hook denies allow=true.
+            stateLock.lock()
+            if !enabled || activeTicket?.ticketId != decision.ticketId {
+                finalAllow = false
+                finalReason = !enabled ? "locked_use_disabled" : "ticket_revoked"
+            }
+            stateLock.unlock()
         }
         writeResponse(
             clientFd,
-            allow: decision.allow,
-            ticketId: decision.ticketId,
+            allow: finalAllow,
+            ticketId: finalAllow ? decision.ticketId : "",
             nonce: nonce,
-            expiresAtMs: decision.expiresAtMs,
-            reason: decision.reason,
+            expiresAtMs: finalAllow ? decision.expiresAtMs : 0,
+            reason: finalReason,
             deadline: deadline
         )
     }
@@ -14336,6 +14709,8 @@ private final class LockedUseTicketBroker {
         ticket.consumedAtMs = nowMs
         ticket.consumedNonce = nonce
         activeTicket = ticket
+        lastConsumedTicketId = ticket.ticketId
+        lastConsumedTicketAtUptime = ProcessInfo.processInfo.systemUptime
 
         log("locked-use broker consumed ticket (id=\(ticket.ticketId.prefix(8))...)")
         return (true, ticket.ticketId, ticket.expiresAtMs, "ok")
@@ -14477,8 +14852,12 @@ private final class LockScreenGuardian {
     private static let unlockPollIntervalSeconds: TimeInterval = 0.1
     private static let defaultTicketTtlSeconds: Int = 10
     private static let maxTicketTtlSeconds: Int = 15
+    private static let wsDisconnectRelockGraceSeconds: TimeInterval = LockedUseRelockPolicy.wsDisconnectRelockGraceSeconds
+    private static let lateConsumedTicketGraceSeconds: TimeInterval = LockedUseRelockPolicy.lateConsumedTicketGraceSeconds
+    private static let relockVerifyDelaysSeconds: [TimeInterval] = LockedUseRelockPolicy.relockVerifyDelaysSeconds
 
     private let isDevMode: Bool
+    private let stateDir: String
     private let curtainController: SoftLockCurtainController
     private let broker: LockedUseTicketBroker
     private let readDisplayAsleep: () -> Bool
@@ -14488,11 +14867,48 @@ private final class LockScreenGuardian {
     private let log: (String) -> Void
 
     private let virtualDisplayQueue = DispatchQueue(label: "local.agent.workbench.lockedUseVirtualDisplay", qos: .userInitiated)
-    private let brokerHookLock = NSLock()
-    private var brokerHookGeneration: UInt64 = 0
+    private let stateSyncLock = NSLock()
+    private let markerFileLock = NSLock()
+    private var _brokerHookGeneration: UInt64 = 0
+    private var _state: State = .idle
+    private var _unlockGeneration: UInt64 = 0
+    private var _activeTicketId: String?
+    private var _consumedTicketForGeneration: UInt64?
+    private var _lastConsumedTicketAtUptime: TimeInterval?
+    private var _didObserveUnlockForConsumedTicket: Bool = false
+    private var _activeMarkerLeaseId: String = ""
+    private var _activeMarkerReason: String = ""
+    private var _activeMarkerUnlockedAtMs: Int64?
+    private var _terminationRelockAlreadyRan: Bool = false
+    private var _terminationRelockConfirmed: Bool = false
+    private var lastPersistedMarkerGen: UInt64 = 0
+    private var lastPersistedMarkerConsumed: Bool = false
 
     private(set) var config = Config()
-    private(set) var state: State = .idle
+    private(set) var state: State {
+        get {
+            stateSyncLock.lock()
+            defer { stateSyncLock.unlock() }
+            return _state
+        }
+        set {
+            stateSyncLock.lock()
+            _state = newValue
+            stateSyncLock.unlock()
+        }
+    }
+    private var unlockGeneration: UInt64 {
+        get {
+            stateSyncLock.lock()
+            defer { stateSyncLock.unlock() }
+            return _unlockGeneration
+        }
+        set {
+            stateSyncLock.lock()
+            _unlockGeneration = newValue
+            stateSyncLock.unlock()
+        }
+    }
     private var activeLeaseId: String?
     private var pendingRequestId: String?
     private var pendingLeaseId: String?
@@ -14504,12 +14920,19 @@ private final class LockScreenGuardian {
     private var lastError: String?
     private var lastRelockReason: String?
     private var virtualDisplayObject: AnyObject?
-    private var unlockGeneration: UInt64 = 0
     private var unlockTimeoutWorkItem: DispatchWorkItem?
     private var triggerWorkItems: [DispatchWorkItem] = []
     private var unlockPollTimer: Timer?
     private var maxSessionWorkItem: DispatchWorkItem?
     private var idleRelockWorkItem: DispatchWorkItem?
+    private var wsDisconnectRelockWorkItem: DispatchWorkItem?
+    private var isBackendConnected: Bool = false
+    private var relockGeneration: UInt64 = 0
+    private var relockWorkItems: [DispatchWorkItem] = []
+    private var pendingRelockRequestId: String?
+    private var pendingRelockInterruptedUnlockRequestId: String?
+    private var relockHadAutoUnlockSession: Bool = false
+    private var lastRelockFailed: Bool = false
     private var powerActivityToken: NSObjectProtocol?
     private var ioUserActivityAssertionID: IOPMAssertionID = 0
     private var cachedKeychainLocked: Bool?
@@ -14517,8 +14940,13 @@ private final class LockScreenGuardian {
     private var lastVirtualDisplayDiagnostic: String?
     private static let keychainCacheTTLSeconds: TimeInterval = 5.0
 
+    private var markerPath: String {
+        LockedUseActiveMarkerStore.markerPath(stateDir: stateDir)
+    }
+
     init(
         isDevMode: Bool,
+        stateDir: String,
         curtainController: SoftLockCurtainController,
         readDisplayAsleep: @escaping () -> Bool,
         readCachedScreenLocked: @escaping () -> Bool,
@@ -14527,6 +14955,7 @@ private final class LockScreenGuardian {
         log: @escaping (String) -> Void
     ) {
         self.isDevMode = isDevMode
+        self.stateDir = stateDir
         self.curtainController = curtainController
         self.broker = LockedUseTicketBroker(isDevMode: isDevMode, log: log)
         self.readDisplayAsleep = readDisplayAsleep
@@ -14540,7 +14969,7 @@ private final class LockScreenGuardian {
     }
 
     var isLockedUseActive: Bool {
-        state == .active || (curtainController.isActive && curtainController.mode == .lockedUse)
+        state == .active || state == .relocking || (curtainController.isActive && curtainController.mode == .lockedUse)
     }
 
     var keychainLockedStatus: Bool? {
@@ -14563,25 +14992,215 @@ private final class LockScreenGuardian {
         broker.setEnabled(config.enabled)
         broker.start()
         _ = refreshKeychainStatus(force: true)
+        performStartupRecoveryIfNeeded()
     }
 
-    func shutdown() {
+    func hasActiveRecoveryMarkerForCurrentSession() -> Bool {
+        guard let marker = readActiveMarker() else {
+            return false
+        }
+        return LockedUseActiveMarkerStore.matchesCurrentSession(
+            marker: marker,
+            currentSessionUuid: SystemScreenLock.currentSessionUUID()
+        )
+    }
+
+    private func hasConsumedRecoveryMarkerForCurrentSession() -> Bool {
+        guard let marker = readActiveMarker() else {
+            return false
+        }
+        return marker.ticketConsumed && LockedUseActiveMarkerStore.matchesCurrentSession(
+            marker: marker,
+            currentSessionUuid: SystemScreenLock.currentSessionUUID()
+        )
+    }
+
+    private func hasUnreconciledConsumedTicket() -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        let localConsumed: Bool = {
+            stateSyncLock.lock()
+            defer { stateSyncLock.unlock() }
+            if _consumedTicketForGeneration != nil {
+                return true
+            }
+            if let consumedAt = _lastConsumedTicketAtUptime {
+                return (now - consumedAt) <= Self.lateConsumedTicketGraceSeconds
+            }
+            return false
+        }()
+        return localConsumed || broker.hasRecentlyConsumedTicket(withinSeconds: Self.lateConsumedTicketGraceSeconds)
+    }
+
+    func needsMandatoryRelockForShutdown() -> Bool {
+        let currentState: State = {
+            stateSyncLock.lock()
+            defer { stateSyncLock.unlock() }
+            return _state
+        }()
+        if currentState == .active || currentState == .unlocking || currentState == .relocking {
+            return true
+        }
+        if hasActiveRecoveryMarkerForCurrentSession() {
+            return true
+        }
+        return hasUnreconciledConsumedTicket()
+    }
+
+    func performStartupRecoveryIfNeeded() {
+        guard let marker = readActiveMarker() else {
+            return
+        }
+        let locked = SystemScreenLock.isSessionScreenLocked()
+        let currentSessionUuid = SystemScreenLock.currentSessionUUID()
+        let decision = LockedUseActiveMarkerStore.evaluateStartupRecovery(
+            marker: marker,
+            isScreenLocked: locked,
+            currentSessionUuid: currentSessionUuid
+        )
+        switch decision {
+        case .ignore:
+            break
+        case .clearLockedMarker:
+            log("locked-use startup recovery: screen already locked; clearing stale marker (leaseId=\(marker.leaseId), reason=\(marker.reason))")
+            removeActiveMarker()
+        case .clearDifferentSessionMarker:
+            log("locked-use startup recovery: stale marker sessionUuid=\(marker.sessionUuid) != current=\(currentSessionUuid ?? ""); clearing marker from prior session to avoid false relock")
+            removeActiveMarker()
+        case .relockCurrentSession:
+            log("locked-use startup recovery: stale active marker found on unlocked session (leaseId=\(marker.leaseId), reason=\(marker.reason), ticketConsumed=\(marker.ticketConsumed)); forcing immediate relock")
+            activeCurtainStyle = config.curtainStyle
+            relock(reason: "startup_recovery_stale_marker", requestId: nil)
+        }
+    }
+
+    @discardableResult
+    func emergencyRelockForTermination(
+        reason: String,
+        timeoutSeconds: TimeInterval = LockedUseRelockPolicy.terminationRelockTimeoutSeconds
+    ) -> (needed: Bool, confirmedLocked: Bool) {
+        let prior: (ran: Bool, confirmed: Bool) = {
+            stateSyncLock.lock()
+            defer { stateSyncLock.unlock() }
+            return (_terminationRelockAlreadyRan, _terminationRelockConfirmed)
+        }()
+        if prior.ran {
+            return (false, prior.confirmed)
+        }
+        guard needsMandatoryRelockForShutdown() else {
+            return (false, false)
+        }
+
+        stateSyncLock.lock()
+        if _terminationRelockAlreadyRan {
+            let confirmed = _terminationRelockConfirmed
+            stateSyncLock.unlock()
+            return (false, confirmed)
+        }
+        _terminationRelockAlreadyRan = true
+        _terminationRelockConfirmed = false
+        let stateSnapshot = _state
+        let genSnapshot = _unlockGeneration
+        let leaseSnapshot = _activeMarkerLeaseId
+        let reasonSnapshot = _activeMarkerReason.isEmpty ? reason : _activeMarkerReason
+        let unlockedAtSnapshot = _activeMarkerUnlockedAtMs
+        let consumedSnapshot = (_consumedTicketForGeneration != nil || _lastConsumedTicketAtUptime != nil || stateSnapshot == .active)
+        stateSyncLock.unlock()
+
+        broker.setEnabled(false)
+        broker.revokeAllTickets(reason: reason)
+
+        if !hasActiveRecoveryMarkerForCurrentSession() {
+            persistActiveMarker(
+                generation: genSnapshot,
+                ticketConsumed: consumedSnapshot,
+                leaseId: leaseSnapshot,
+                reason: reasonSnapshot,
+                unlockedAt: unlockedAtSnapshot
+            )
+        }
+
+        let confirmed = LockedUseRelockPolicy.performBlockingEmergencyRelock(
+            timeoutSeconds: timeoutSeconds,
+            isScreenLocked: { SystemScreenLock.isSessionScreenLocked() },
+            invokePrimaryLock: { SystemScreenLock.invokeSACLockScreenImmediate() },
+            invokeFallbackSleep: { SystemScreenLock.triggerDisplaySleepFallback() }
+        )
+
+        if confirmed {
+            removeActiveMarker()
+        }
+
+        stateSyncLock.lock()
+        _terminationRelockConfirmed = confirmed
+        stateSyncLock.unlock()
+
+        fputs("[locked-use] emergency relock (reason=\(reason), confirmedLocked=\(confirmed))\n", stderr)
+        fflush(stderr)
+        return (true, confirmed)
+    }
+
+    func shutdown(reason: String = "shutdown") {
+        let relockOutcome = emergencyRelockForTermination(reason: reason)
+        let priorUnconfirmed: Bool = {
+            stateSyncLock.lock()
+            defer { stateSyncLock.unlock() }
+            return _terminationRelockAlreadyRan && !_terminationRelockConfirmed
+        }()
+        let mustPreserveCurtainAndMarker = (relockOutcome.needed && !relockOutcome.confirmedLocked) || priorUnconfirmed
+
         cancelAllTimers()
         unlockGeneration &+= 1
+        relockGeneration &+= 1
+        setBrokerHookGeneration(unlockGeneration)
         broker.setEnabled(false)
-        broker.revokeAllTickets(reason: "shutdown")
+        broker.revokeAllTickets(reason: reason)
         broker.stop()
-        if curtainController.isActive && curtainController.mode == .lockedUse {
-            curtainController.exit(notify: false)
+
+        if !mustPreserveCurtainAndMarker {
+            if curtainController.isActive && curtainController.mode == .lockedUse {
+                curtainController.exit(notify: false)
+            }
+        } else {
+            log("locked-use shutdown: screen lock not confirmed; preserving active marker and curtain until process exit")
         }
+
         releaseVirtualDisplay()
         releasePowerAssertions()
-        state = .idle
-        activeLeaseId = nil
-        pendingRequestId = nil
-        pendingLeaseId = nil
-        unlockedAtMs = nil
-        expiresAtMs = nil
+
+        if mustPreserveCurtainAndMarker {
+            lastRelockFailed = true
+            state = .error
+            lastError = "退出时未能确认屏幕锁定，已保留恢复标记"
+        } else {
+            lastRelockFailed = false
+            state = .idle
+            activeLeaseId = nil
+            pendingRequestId = nil
+            pendingLeaseId = nil
+            unlockedAtMs = nil
+            expiresAtMs = nil
+        }
+    }
+
+    private func currentTicketConsumedStatus() -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        let localSnapshot: (active: Bool, consumed: Bool) = {
+            stateSyncLock.lock()
+            defer { stateSyncLock.unlock() }
+            let consumedByGen = (_consumedTicketForGeneration != nil)
+            let consumedByTime = _lastConsumedTicketAtUptime.map { (now - $0) <= Self.lateConsumedTicketGraceSeconds } ?? false
+            return (_state == .active, consumedByGen || consumedByTime)
+        }()
+        if localSnapshot.consumed {
+            return true
+        }
+        if broker.hasRecentlyConsumedTicket(withinSeconds: Self.lateConsumedTicketGraceSeconds) {
+            return true
+        }
+        if hasConsumedRecoveryMarkerForCurrentSession() {
+            return true
+        }
+        return localSnapshot.active
     }
 
     func statePayload(forceKeychainRefresh: Bool = false) -> [String: Any] {
@@ -14590,6 +15209,8 @@ private final class LockScreenGuardian {
         let clamshellClosed = Self.readClamshellClosed()
         let keychainLocked = refreshKeychainStatus(force: forceKeychainRefresh)
         let curtainActive = curtainController.isActive
+        let sessionUuid = SystemScreenLock.currentSessionUUID() ?? ""
+        let ticketConsumed = currentTicketConsumedStatus()
         return [
             "type": "locked_use_state",
             "state": state.rawValue,
@@ -14606,6 +15227,8 @@ private final class LockScreenGuardian {
             "clamshellClosed": clamshellClosed,
             "brokerReady": broker.brokerReady,
             "socketPath": broker.socketPath,
+            "sessionUuid": sessionUuid,
+            "ticketConsumed": ticketConsumed,
         ]
     }
 
@@ -14659,21 +15282,84 @@ private final class LockScreenGuardian {
         scheduleIdleRelockTimer()
     }
 
-    func handleScreenLocked() {
-        let wasEngaged = (state == .active || state == .unlocking)
-        if state == .relocking {
+    func handleBackendConnectionChanged(connected: Bool) {
+        isBackendConnected = connected
+        if connected {
+            if wsDisconnectRelockWorkItem != nil {
+                log("locked-use backend WS reconnected within grace window; cancelling disconnect relock timer")
+            }
+            cancelWsDisconnectRelockTimer()
             return
         }
+        guard state == .active || state == .unlocking else {
+            cancelWsDisconnectRelockTimer()
+            return
+        }
+        scheduleWsDisconnectRelockTimerIfNeeded()
+    }
+
+    func handleScreenLocked() {
+        let verifiedLocked = (SystemScreenLock.isSessionScreenLocked() == true)
+        let hadMarker = hasActiveRecoveryMarkerForCurrentSession()
+        let currentState = state
+
+        if currentState == .relocking {
+            if verifiedLocked {
+                finalizeRelockSuccess(relockGen: relockGeneration, reason: lastRelockReason ?? "screen_locked")
+            } else {
+                log("locked-use screenIsLocked received during relocking but CGSSessionScreenIsLocked != true; waiting for verification retry")
+                let capturedGen = relockGeneration
+                let checkItem = DispatchWorkItem { [weak self] in
+                    guard let self = self, self.relockGeneration == capturedGen, self.state == .relocking else { return }
+                    if SystemScreenLock.isSessionScreenLocked() == true {
+                        self.finalizeRelockSuccess(relockGen: capturedGen, reason: self.lastRelockReason ?? "screen_locked")
+                    }
+                }
+                relockWorkItems.append(checkItem)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: checkItem)
+            }
+            return
+        }
+
+        let hasLockedUseCurtain = curtainController.isActive && curtainController.mode == .lockedUse
+        let wasEngaged = (currentState == .active || currentState == .unlocking || hadMarker || (currentState == .error && hasLockedUseCurtain))
         if wasEngaged {
+            guard verifiedLocked else {
+                log("locked-use screenIsLocked received (state=\(currentState.rawValue), hadMarker=\(hadMarker)) but CGSSessionScreenIsLocked != true; preserving marker and scheduling re-check")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) { [weak self] in
+                    guard let self = self else { return }
+                    if SystemScreenLock.isSessionScreenLocked() == true {
+                        self.handleScreenLocked()
+                    }
+                }
+                return
+            }
+
+            let pendingUnlockReq = (currentState == .unlocking) ? pendingRequestId : nil
+            let shouldPreserveLateTicketWindow: Bool = {
+                stateSyncLock.lock()
+                defer { stateSyncLock.unlock() }
+                return currentState == .unlocking
+                    && (_consumedTicketForGeneration != nil || _lastConsumedTicketAtUptime != nil)
+                    && !_didObserveUnlockForConsumedTicket
+            }()
+
             cancelAllTimers()
             unlockGeneration &+= 1
+            relockGeneration &+= 1
+            setBrokerHookGeneration(unlockGeneration)
             broker.revokeAllTickets(reason: "screen_locked")
+            removeActiveMarker()
+
+            if !shouldPreserveLateTicketWindow {
+                clearConsumedTicketTracking()
+            }
             if curtainController.isActive && curtainController.mode == .lockedUse {
                 curtainController.exit(notify: false)
             }
             releaseVirtualDisplay()
             releasePowerAssertions()
-            if let reqId = pendingRequestId, state == .unlocking {
+            if let reqId = pendingUnlockReq, !reqId.isEmpty {
                 emitResult(requestId: reqId, ok: false, code: "screen_locked", error: "解锁期间屏幕重新锁定")
             }
             state = .idle
@@ -14682,7 +15368,11 @@ private final class LockScreenGuardian {
             pendingLeaseId = nil
             unlockedAtMs = nil
             expiresAtMs = nil
-            lastRelockReason = "external_screen_lock"
+            lastError = nil
+            lastRelockFailed = false
+            if currentState != .error {
+                lastRelockReason = "external_screen_lock"
+            }
             onDisplayStateChanged()
         }
         emitState()
@@ -14690,8 +15380,40 @@ private final class LockScreenGuardian {
 
     func handleScreenUnlocked() {
         _ = refreshKeychainStatus(force: true)
-        if state == .unlocking {
+        let currentState = state
+        if currentState == .unlocking {
             completeUnlockSuccess(generation: unlockGeneration)
+            return
+        }
+        if currentState == .relocking {
+            stateSyncLock.lock()
+            _didObserveUnlockForConsumedTicket = true
+            stateSyncLock.unlock()
+            log("locked-use screen unlocked while relocking; issuing immediate lock nudge")
+            SystemScreenLock.lockImmediately()
+            emitState()
+            return
+        }
+
+        let lastConsumedAt: TimeInterval? = {
+            stateSyncLock.lock()
+            defer { stateSyncLock.unlock() }
+            return _lastConsumedTicketAtUptime
+        }()
+        let brokerRecent = broker.hasRecentlyConsumedTicket(withinSeconds: Self.lateConsumedTicketGraceSeconds)
+        let markerConsumed = hasConsumedRecoveryMarkerForCurrentSession()
+        if LockedUseRelockPolicy.shouldForceRelockOnLateUnlock(
+            stateRaw: currentState.rawValue,
+            lastConsumedAtUptime: lastConsumedAt,
+            brokerRecentlyConsumed: brokerRecent,
+            markerConsumedForCurrentSession: markerConsumed,
+            nowUptime: ProcessInfo.processInfo.systemUptime
+        ) {
+            stateSyncLock.lock()
+            _didObserveUnlockForConsumedTicket = true
+            stateSyncLock.unlock()
+            log("locked-use late unlock detected (state=\(currentState.rawValue), brokerRecent=\(brokerRecent), markerConsumed=\(markerConsumed)); forcing immediate relock")
+            relock(reason: "late_unlock_after_consumed_ticket", requestId: nil)
             return
         }
         emitState()
@@ -14780,6 +15502,17 @@ private final class LockScreenGuardian {
                 scheduleIdleRelockTimer()
                 emitState()
                 emitResult(requestId: requestId, ok: true, code: "already_active", error: nil)
+            } else if LockedUseRelockPolicy.shouldRejectUnlockWhileUnlocked(
+                stateRaw: state.rawValue,
+                hasLockedUseCurtain: curtainController.isActive && curtainController.mode == .lockedUse,
+                hasActiveMarker: hasActiveRecoveryMarkerForCurrentSession(),
+                hasUnreconciledConsumedTicket: hasUnreconciledConsumedTicket(),
+                lastRelockFailed: lastRelockFailed
+            ) {
+                let errMsg = lastError ?? "当前仍存在未收口的自动解锁状态或防窥屏，请先完成回锁确认后再重试"
+                log("locked-use requestUnlock rejected while unlocked (state=\(state.rawValue), lastRelockFailed=\(lastRelockFailed))")
+                emitState()
+                emitResult(requestId: requestId, ok: false, code: "relock_required", error: errMsg)
             } else {
                 lastError = nil
                 emitState()
@@ -14810,6 +15543,7 @@ private final class LockScreenGuardian {
         activeCurtainStyle = effectiveStyle
         lastError = nil
         lastRelockReason = nil
+        lastRelockFailed = false
         lastVirtualDisplayDiagnostic = nil
 
         log("locked-use unlock requested (source=\(source), reason=\(reason), leaseId=\(leaseId), maxMin=\(effectiveMaxMin), idleMin=\(effectiveIdleMin), ttl=\(effectiveTtlSec)s)")
@@ -14833,7 +15567,26 @@ private final class LockScreenGuardian {
             )
             return
         }
-        _ = broker.issueTicket(ttlSeconds: effectiveTtlSec, sessionUid: getuid())
+        let ticket = broker.issueTicket(ttlSeconds: effectiveTtlSec, sessionUid: getuid())
+        stateSyncLock.lock()
+        _activeTicketId = ticket.ticketId
+        _consumedTicketForGeneration = nil
+        _lastConsumedTicketAtUptime = nil
+        _didObserveUnlockForConsumedTicket = false
+        _activeMarkerLeaseId = pendingLeaseId ?? ""
+        _activeMarkerReason = reason
+        _activeMarkerUnlockedAtMs = nil
+        _terminationRelockAlreadyRan = false
+        _terminationRelockConfirmed = false
+        stateSyncLock.unlock()
+        broker.clearLastConsumedTicketIfMatches(ticketId: nil)
+        persistActiveMarker(
+            generation: gen,
+            ticketConsumed: false,
+            leaseId: pendingLeaseId ?? "",
+            reason: reason,
+            unlockedAt: nil
+        )
 
         // 4. Start 5s unlock observation timeout + poll
         let timeoutItem = DispatchWorkItem { [weak self] in
@@ -14880,15 +15633,86 @@ private final class LockScreenGuardian {
     }
 
     private func setBrokerHookGeneration(_ gen: UInt64) {
-        brokerHookLock.lock()
-        brokerHookGeneration = gen
-        brokerHookLock.unlock()
+        stateSyncLock.lock()
+        _brokerHookGeneration = gen
+        stateSyncLock.unlock()
     }
 
     private func currentBrokerHookGeneration() -> UInt64 {
-        brokerHookLock.lock()
-        defer { brokerHookLock.unlock() }
-        return brokerHookGeneration
+        stateSyncLock.lock()
+        defer { stateSyncLock.unlock() }
+        return _brokerHookGeneration
+    }
+
+    private func clearConsumedTicketTracking() {
+        stateSyncLock.lock()
+        let ticketId = _activeTicketId
+        _activeTicketId = nil
+        _consumedTicketForGeneration = nil
+        _lastConsumedTicketAtUptime = nil
+        _didObserveUnlockForConsumedTicket = false
+        stateSyncLock.unlock()
+        broker.clearLastConsumedTicketIfMatches(ticketId: ticketId)
+    }
+
+    private func readActiveMarker() -> LockedUseActiveMarker? {
+        markerFileLock.lock()
+        defer { markerFileLock.unlock() }
+        return LockedUseActiveMarkerStore.read(at: markerPath)
+    }
+
+    @discardableResult
+    private func persistActiveMarker(
+        generation: UInt64,
+        ticketConsumed: Bool,
+        leaseId: String,
+        reason: String,
+        unlockedAt: Int64?
+    ) -> Bool {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+        let marker = LockedUseActiveMarker(
+            v: 1,
+            active: true,
+            source: "native",
+            leaseId: leaseId,
+            reason: reason,
+            sessionUuid: SystemScreenLock.currentSessionUUID() ?? "",
+            pid: Int(getpid()),
+            ticketConsumed: ticketConsumed,
+            unlockedAt: unlockedAt,
+            updatedAt: nowMs
+        )
+        markerFileLock.lock()
+        defer { markerFileLock.unlock() }
+        if generation < lastPersistedMarkerGen && !ticketConsumed {
+            return false
+        }
+        if generation == lastPersistedMarkerGen && lastPersistedMarkerConsumed && !ticketConsumed {
+            return false
+        }
+        let ok = LockedUseActiveMarkerStore.writeAtomic(marker, to: markerPath)
+        if ok {
+            if generation > lastPersistedMarkerGen {
+                lastPersistedMarkerGen = generation
+                lastPersistedMarkerConsumed = ticketConsumed
+            } else if generation == lastPersistedMarkerGen {
+                lastPersistedMarkerConsumed = lastPersistedMarkerConsumed || ticketConsumed
+            }
+        } else {
+            log("locked-use failed to persist active marker at \(markerPath)")
+        }
+        return ok
+    }
+
+    private func removeActiveMarker() {
+        markerFileLock.lock()
+        defer { markerFileLock.unlock() }
+        let ok = LockedUseActiveMarkerStore.remove(at: markerPath)
+        if ok {
+            lastPersistedMarkerConsumed = false
+        } else {
+            log("locked-use failed to remove active marker at \(markerPath)")
+        }
     }
 
     private func ensureLockedUseCurtainEntered(style: String) {
@@ -14901,7 +15725,44 @@ private final class LockScreenGuardian {
     }
 
     private func raiseCurtainBeforeTicketAllow() {
-        let capturedGen = currentBrokerHookGeneration()
+        stateSyncLock.lock()
+        let capturedGen = _brokerHookGeneration
+        let terminationAlreadyConfirmed = _terminationRelockAlreadyRan && _terminationRelockConfirmed
+        if terminationAlreadyConfirmed {
+            stateSyncLock.unlock()
+            log("locked-use onBeforeTicketAllow skipped after termination relock already confirmed; broker will deny reply")
+            return
+        }
+        _consumedTicketForGeneration = capturedGen
+        _lastConsumedTicketAtUptime = ProcessInfo.processInfo.systemUptime
+        _didObserveUnlockForConsumedTicket = false
+        let isStale = (_unlockGeneration != capturedGen || _state != .unlocking)
+        let leaseId = _activeMarkerLeaseId
+        let reason = _activeMarkerReason
+        let unlockedAt = _activeMarkerUnlockedAtMs
+        stateSyncLock.unlock()
+
+        // Persist ticketConsumed=true synchronously on the broker thread BEFORE replying allow=true.
+        persistActiveMarker(
+            generation: capturedGen,
+            ticketConsumed: true,
+            leaseId: leaseId,
+            reason: reason,
+            unlockedAt: unlockedAt
+        )
+
+        if isStale {
+            log("locked-use onBeforeTicketAllow fired after unlock attempt ended (gen=\(capturedGen)); keeping ticketConsumed=true marker and scheduling forced relock")
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                if SystemScreenLock.isSessionScreenLocked() != true {
+                    self.ensureLockedUseCurtainEntered(style: self.activeCurtainStyle)
+                }
+                self.relock(reason: "late_unlock_after_timeout", requestId: nil)
+            }
+            return
+        }
+
         let work = { [weak self] in
             guard let self = self,
                   self.unlockGeneration == capturedGen,
@@ -15001,6 +15862,7 @@ private final class LockScreenGuardian {
         guard unlockGeneration == generation, state == .unlocking else { return }
         cancelUnlockWaiters()
         broker.revokeAllTickets(reason: "unlock_completed")
+        clearConsumedTicketTracking()
 
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
         let reqId = pendingRequestId ?? ""
@@ -15013,10 +15875,29 @@ private final class LockScreenGuardian {
         state = .active
         _ = refreshKeychainStatus(force: true)
 
+        let markerReason: String = {
+            stateSyncLock.lock()
+            _activeMarkerLeaseId = activeLeaseId ?? ""
+            _activeMarkerUnlockedAtMs = nowMs
+            let reason = _activeMarkerReason
+            stateSyncLock.unlock()
+            return reason
+        }()
+        persistActiveMarker(
+            generation: generation,
+            ticketConsumed: true,
+            leaseId: activeLeaseId ?? "",
+            reason: markerReason,
+            unlockedAt: nowMs
+        )
+
         ensureLockedUseCurtainEntered(style: activeCurtainStyle)
         curtainController.armPhysicalInput()
         scheduleMaxSessionTimer()
         scheduleIdleRelockTimer()
+        if !isBackendConnected {
+            scheduleWsDisconnectRelockTimerIfNeeded()
+        }
 
         log("locked-use active (leaseId=\(activeLeaseId ?? ""), maxMin=\(activeMaxSessionMinutes), idleMin=\(activeIdleRelockMinutes), keychainLocked=\(String(describing: cachedKeychainLocked)))")
         emitState()
@@ -15029,7 +15910,59 @@ private final class LockScreenGuardian {
     private func failUnlock(generation: UInt64, code: String, error: String) {
         guard unlockGeneration == generation, state == .unlocking else { return }
         cancelUnlockWaiters()
-        broker.revokeAllTickets(reason: "unlock_failed_\(code)")
+
+        let ticketSnapshot: (ticketId: String?, hookConsumed: Bool, leaseId: String, reason: String) = {
+            stateSyncLock.lock()
+            defer { stateSyncLock.unlock() }
+            return (_activeTicketId, _consumedTicketForGeneration == generation, _activeMarkerLeaseId, _activeMarkerReason)
+        }()
+        let brokerConsumed = broker.revokeTicketsAndCheckConsumed(
+            ticketId: ticketSnapshot.ticketId,
+            reason: "unlock_failed_\(code)"
+        )
+        let markerConsumed = hasConsumedRecoveryMarkerForCurrentSession()
+        let screenLockedNow = SystemScreenLock.isSessionScreenLocked()
+        let anyConsumed = brokerConsumed || ticketSnapshot.hookConsumed || markerConsumed
+
+        if LockedUseRelockPolicy.shouldForceRelockOnFailUnlock(
+            brokerConsumed: brokerConsumed,
+            hookConsumed: ticketSnapshot.hookConsumed,
+            markerConsumed: markerConsumed,
+            isScreenLocked: screenLockedNow
+        ) {
+            stateSyncLock.lock()
+            if anyConsumed && _lastConsumedTicketAtUptime == nil {
+                _lastConsumedTicketAtUptime = ProcessInfo.processInfo.systemUptime
+            }
+            if anyConsumed {
+                _consumedTicketForGeneration = generation
+            }
+            stateSyncLock.unlock()
+
+            if anyConsumed {
+                persistActiveMarker(
+                    generation: generation,
+                    ticketConsumed: true,
+                    leaseId: ticketSnapshot.leaseId,
+                    reason: ticketSnapshot.reason,
+                    unlockedAt: nil
+                )
+            }
+
+            let reqId = pendingRequestId ?? ""
+            pendingRequestId = nil
+            pendingLeaseId = nil
+            log("locked-use failUnlock(\(code)) refused to drop guard (consumed=\(anyConsumed), screenLocked=\(String(describing: screenLockedNow))); forcing relock")
+            if !reqId.isEmpty {
+                emitResult(requestId: reqId, ok: false, code: code, error: "\(error)（检测到票据已消费或屏幕未确认锁定，已立即强制回锁）")
+            }
+            relock(reason: "late_unlock_after_timeout", requestId: nil)
+            return
+        }
+
+        cancelWsDisconnectRelockTimer()
+        removeActiveMarker()
+        clearConsumedTicketTracking()
         if curtainController.isActive && curtainController.mode == .lockedUse {
             curtainController.exit(notify: false)
         }
@@ -15079,46 +16012,173 @@ private final class LockScreenGuardian {
     }
 
     func relock(reason: String, requestId: String?) {
-        guard state != .relocking else {
+        if state == .relocking {
             if let reqId = requestId, !reqId.isEmpty {
                 emitResult(requestId: reqId, ok: false, code: "relock_in_progress", error: "正在回锁中")
+            } else if reason == "late_unlock_after_consumed_ticket" || reason == "late_unlock_after_timeout" {
+                log("locked-use relock already in progress; issuing extra lock nudge (reason=\(reason))")
+                SystemScreenLock.lockImmediately()
             }
             return
         }
 
+        let previousState = state
+        let hadMarker = hasActiveRecoveryMarkerForCurrentSession()
+        let curtainWasLockedUse = curtainController.isActive && curtainController.mode == .lockedUse
+        let hasConsumedTicket = hasUnreconciledConsumedTicket()
+        let hadAutoUnlockSession = (previousState == .active || previousState == .unlocking || hadMarker || curtainWasLockedUse || hasConsumedTicket)
+
         cancelAllTimers()
         unlockGeneration &+= 1
-        let pendingUnlockReq = (state == .unlocking) ? pendingRequestId : nil
+        setBrokerHookGeneration(unlockGeneration)
+        relockGeneration &+= 1
+        let relockGen = relockGeneration
+
+        let pendingUnlockReq = (previousState == .unlocking) ? pendingRequestId : nil
         pendingRequestId = nil
         pendingLeaseId = nil
+        pendingRelockRequestId = (requestId?.isEmpty == false) ? requestId : nil
+        pendingRelockInterruptedUnlockRequestId = (pendingUnlockReq?.isEmpty == false) ? pendingUnlockReq : nil
+        relockHadAutoUnlockSession = hadAutoUnlockSession
 
         state = .relocking
         lastRelockReason = reason
-        emitState()
-
+        lastError = nil
         broker.revokeAllTickets(reason: reason)
-        if curtainController.isActive {
+        releasePowerAssertions()
+
+        // Keep existing curtain active while verifying lock; raise curtain immediately if recovering an unlocked auto-unlock session.
+        if !curtainController.isActive && hadAutoUnlockSession && SystemScreenLock.isSessionScreenLocked() != true {
+            ensureLockedUseCurtainEntered(style: activeCurtainStyle)
+        }
+
+        emitState()
+        onDisplayStateChanged()
+
+        log("locked-use relocking Mac with verification loop (reason=\(reason), hadAutoUnlockSession=\(hadAutoUnlockSession))")
+        SystemScreenLock.lockImmediately()
+        scheduleRelockVerificationLoop(relockGen: relockGen, reason: reason)
+    }
+
+    private func scheduleRelockVerificationLoop(relockGen: UInt64, reason: String) {
+        cancelRelockTimers()
+        let delays = Self.relockVerifyDelaysSeconds
+        for (idx, delay) in delays.enumerated() {
+            let isLast = (idx == delays.count - 1)
+            let item = DispatchWorkItem { [weak self] in
+                guard let self = self, self.relockGeneration == relockGen, self.state == .relocking else { return }
+                if SystemScreenLock.isSessionScreenLocked() == true {
+                    self.finalizeRelockSuccess(relockGen: relockGen, reason: reason)
+                    return
+                }
+                self.log("locked-use relock verify attempt=\(idx + 1)/\(delays.count) still unlocked (reason=\(reason))")
+                if idx <= 1 {
+                    if !SystemScreenLock.invokeSACLockScreenImmediate() {
+                        SystemScreenLock.triggerDisplaySleepFallback()
+                    }
+                } else {
+                    _ = SystemScreenLock.invokeSACLockScreenImmediate()
+                    SystemScreenLock.triggerDisplaySleepFallback()
+                }
+                if isLast {
+                    self.handleRelockVerificationFailed(relockGen: relockGen, reason: reason)
+                }
+            }
+            relockWorkItems.append(item)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+        }
+    }
+
+    private func finalizeRelockSuccess(relockGen: UInt64, reason: String) {
+        guard relockGeneration == relockGen, state == .relocking else { return }
+        cancelRelockTimers()
+
+        let keepLateTicketWindow: Bool = {
+            stateSyncLock.lock()
+            defer { stateSyncLock.unlock() }
+            return reason == "late_unlock_after_timeout"
+                && !_didObserveUnlockForConsumedTicket
+                && (_consumedTicketForGeneration != nil || _lastConsumedTicketAtUptime != nil)
+        }()
+
+        removeActiveMarker()
+        if !keepLateTicketWindow {
+            clearConsumedTicketTracking()
+        }
+        if curtainController.isActive && curtainController.mode == .lockedUse {
             curtainController.exit(notify: false)
         }
         releaseVirtualDisplay()
         releasePowerAssertions()
 
+        let interruptedUnlockReq = pendingRelockInterruptedUnlockRequestId
+        let relockReq = pendingRelockRequestId
+        pendingRelockInterruptedUnlockRequestId = nil
+        pendingRelockRequestId = nil
+        relockHadAutoUnlockSession = false
+
         activeLeaseId = nil
         unlockedAtMs = nil
         expiresAtMs = nil
-
-        log("locked-use relocking Mac immediately (reason=\(reason))")
-        SystemScreenLock.lockImmediately()
-
+        lastError = nil
+        lastRelockFailed = false
         state = .idle
         _ = refreshKeychainStatus(force: true)
-        emitState()
 
-        if let pendingReq = pendingUnlockReq, !pendingReq.isEmpty {
+        log("locked-use relock confirmed locked (reason=\(reason), keepLateTicketWindow=\(keepLateTicketWindow))")
+        emitState()
+        if let pendingReq = interruptedUnlockReq, !pendingReq.isEmpty {
             emitResult(requestId: pendingReq, ok: false, code: "relocked", error: "解锁过程被回锁中断 (\(reason))")
         }
-        if let reqId = requestId, !reqId.isEmpty {
+        if let reqId = relockReq, !reqId.isEmpty {
             emitResult(requestId: reqId, ok: true, code: "relocked", error: nil)
+        }
+        onDisplayStateChanged()
+    }
+
+    private func handleRelockVerificationFailed(relockGen: UInt64, reason: String) {
+        guard relockGeneration == relockGen, state == .relocking else { return }
+        cancelRelockTimers()
+
+        if relockHadAutoUnlockSession && !hasActiveRecoveryMarkerForCurrentSession() {
+            let snapshot: (gen: UInt64, consumed: Bool, leaseId: String, markerReason: String, unlockedAt: Int64?) = {
+                stateSyncLock.lock()
+                defer { stateSyncLock.unlock() }
+                return (
+                    _unlockGeneration,
+                    _consumedTicketForGeneration != nil || _lastConsumedTicketAtUptime != nil || activeLeaseId != nil,
+                    activeLeaseId ?? _activeMarkerLeaseId,
+                    _activeMarkerReason.isEmpty ? reason : _activeMarkerReason,
+                    unlockedAtMs ?? _activeMarkerUnlockedAtMs
+                )
+            }()
+            persistActiveMarker(
+                generation: snapshot.gen,
+                ticketConsumed: snapshot.consumed,
+                leaseId: snapshot.leaseId,
+                reason: snapshot.markerReason,
+                unlockedAt: snapshot.unlockedAt
+            )
+        }
+
+        let interruptedUnlockReq = pendingRelockInterruptedUnlockRequestId
+        let relockReq = pendingRelockRequestId
+        pendingRelockInterruptedUnlockRequestId = nil
+        pendingRelockRequestId = nil
+
+        let errMsg = "锁屏核验失败：多次重试 SACLockScreenImmediate 与 pmset displaysleepnow 后仍未确认锁定（reason=\(reason)），已保留防窥屏与恢复标记"
+        lastError = errMsg
+        lastRelockFailed = true
+        state = .error
+        _ = refreshKeychainStatus(force: true)
+
+        log("locked-use ERROR: \(errMsg)")
+        emitState()
+        if let pendingReq = interruptedUnlockReq, !pendingReq.isEmpty {
+            emitResult(requestId: pendingReq, ok: false, code: "relock_verification_failed", error: errMsg)
+        }
+        if let reqId = relockReq, !reqId.isEmpty {
+            emitResult(requestId: reqId, ok: false, code: "relock_verification_failed", error: errMsg)
         }
         onDisplayStateChanged()
     }
@@ -15134,6 +16194,8 @@ private final class LockScreenGuardian {
             "screenLocked": currentScreenLocked(),
             "curtainActive": curtainController.isActive,
             "unlockedAt": unlockedAtMs ?? NSNull(),
+            "sessionUuid": SystemScreenLock.currentSessionUUID() ?? "",
+            "ticketConsumed": currentTicketConsumedStatus(),
         ]
         emitLockedUseMessage(payload)
     }
@@ -15185,8 +16247,37 @@ private final class LockScreenGuardian {
         unlockPollTimer = nil
     }
 
+    private func cancelRelockTimers() {
+        for item in relockWorkItems {
+            item.cancel()
+        }
+        relockWorkItems.removeAll()
+    }
+
+    private func cancelWsDisconnectRelockTimer() {
+        wsDisconnectRelockWorkItem?.cancel()
+        wsDisconnectRelockWorkItem = nil
+    }
+
+    private func scheduleWsDisconnectRelockTimerIfNeeded() {
+        guard wsDisconnectRelockWorkItem == nil else { return }
+        guard state == .active || state == .unlocking else { return }
+        log("locked-use backend WS disconnected while \(state.rawValue); scheduling relock in \(Int(Self.wsDisconnectRelockGraceSeconds))s unless reconnected")
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.wsDisconnectRelockWorkItem = nil
+            guard !self.isBackendConnected else { return }
+            guard self.state == .active || self.state == .unlocking else { return }
+            self.relock(reason: "backend_ws_disconnected", requestId: nil)
+        }
+        wsDisconnectRelockWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.wsDisconnectRelockGraceSeconds, execute: item)
+    }
+
     private func cancelAllTimers() {
         cancelUnlockWaiters()
+        cancelRelockTimers()
+        cancelWsDisconnectRelockTimer()
         maxSessionWorkItem?.cancel()
         maxSessionWorkItem = nil
         idleRelockWorkItem?.cancel()
@@ -15439,6 +16530,7 @@ private final class RemoteViewportStreamController: NSObject, URLSessionWebSocke
     private let onSoftLockCommand: (_ action: String, _ style: String, _ autoLockMinutes: Int?) -> Void
     private let onLockedUseCommand: (_ type: String, _ payload: [String: Any]) -> Void
     private let readLockedUseState: () -> [String: Any]?
+    private let onConnectionStateChanged: (_ connected: Bool) -> Void
     private let onRemoteActivity: () -> Void
     private let setSoftLockCurtainsPassThrough: (_ ignore: Bool) -> Void
     private let resetSoftLockCurtainsPassThrough: () -> Void
@@ -15451,6 +16543,7 @@ private final class RemoteViewportStreamController: NSObject, URLSessionWebSocke
     private var webSocketTask: URLSessionWebSocketTask?
     private var isStopped: Bool = false
     private var isConnected: Bool = false
+    private var lastNotifiedConnected: Bool?
     private var reconnectAttempt: Int = 0
     private var reconnectWorkItem: DispatchWorkItem?
     private var pingTimer: Timer?
@@ -15485,6 +16578,7 @@ private final class RemoteViewportStreamController: NSObject, URLSessionWebSocke
         onSoftLockCommand: @escaping (_ action: String, _ style: String, _ autoLockMinutes: Int?) -> Void,
         onLockedUseCommand: @escaping (_ type: String, _ payload: [String: Any]) -> Void,
         readLockedUseState: @escaping () -> [String: Any]?,
+        onConnectionStateChanged: @escaping (_ connected: Bool) -> Void,
         onRemoteActivity: @escaping () -> Void,
         setSoftLockCurtainsPassThrough: @escaping (_ ignore: Bool) -> Void,
         resetSoftLockCurtainsPassThrough: @escaping () -> Void,
@@ -15500,6 +16594,7 @@ private final class RemoteViewportStreamController: NSObject, URLSessionWebSocke
         self.onSoftLockCommand = onSoftLockCommand
         self.onLockedUseCommand = onLockedUseCommand
         self.readLockedUseState = readLockedUseState
+        self.onConnectionStateChanged = onConnectionStateChanged
         self.onRemoteActivity = onRemoteActivity
         self.setSoftLockCurtainsPassThrough = setSoftLockCurtainsPassThrough
         self.resetSoftLockCurtainsPassThrough = resetSoftLockCurtainsPassThrough
@@ -15541,6 +16636,7 @@ private final class RemoteViewportStreamController: NSObject, URLSessionWebSocke
             self.passThroughEpoch &+= 1
             self.resetSoftLockCurtainsPassThrough()
             self.isConnected = false
+            self.notifyConnectionStateChanged(false)
             let task = self.webSocketTask
             self.webSocketTask = nil
             task?.cancel(with: .goingAway, reason: nil)
@@ -15560,6 +16656,7 @@ private final class RemoteViewportStreamController: NSObject, URLSessionWebSocke
             self.reconnectWorkItem = nil
             self.stopPingTimer()
             self.isConnected = false
+            self.notifyConnectionStateChanged(false)
             self.reconnectAttempt = 0
             let old = self.webSocketTask
             self.webSocketTask = nil
@@ -15655,11 +16752,20 @@ private final class RemoteViewportStreamController: NSObject, URLSessionWebSocke
         task.resume()
     }
 
+    private func notifyConnectionStateChanged(_ connected: Bool) {
+        if lastNotifiedConnected == connected {
+            return
+        }
+        lastNotifiedConnected = connected
+        onConnectionStateChanged(connected)
+    }
+
     private func scheduleReconnect(reason: String) {
         guard !isStopped else { return }
         stopPingTimer()
         isConnected = false
         webSocketTask = nil
+        notifyConnectionStateChanged(false)
         stopActiveStreamInternal(notifyHostBanner: true)
 
         let idx = min(reconnectAttempt, backoffDelays.count - 1)
@@ -15754,6 +16860,7 @@ private final class RemoteViewportStreamController: NSObject, URLSessionWebSocke
         if let lockedUseState = readLockedUseState() {
             sendJSON(lockedUseState)
         }
+        notifyConnectionStateChanged(true)
 
         startPingTimer()
         receiveNextMessage(for: webSocketTask)
@@ -17361,6 +18468,7 @@ extension BridgeAdminAppDelegate {
         let curtain = ensureSoftLockCurtainController()
         let guardian = LockScreenGuardian(
             isDevMode: isDevMode,
+            stateDir: stateDir,
             curtainController: curtain,
             readDisplayAsleep: { [weak self] in
                 self?.isDisplayAsleep ?? false
@@ -17466,6 +18574,9 @@ extension BridgeAdminAppDelegate {
             },
             readLockedUseState: { [weak self] in
                 self?.ensureLockScreenGuardian().statePayload()
+            },
+            onConnectionStateChanged: { [weak self] connected in
+                self?.lockScreenGuardian?.handleBackendConnectionChanged(connected: connected)
             },
             onRemoteActivity: { [weak self] in
                 self?.softLockCurtainController?.touchRemoteActivity()
@@ -17625,12 +18736,67 @@ extension BridgeAdminAppDelegate {
         remoteViewportController?.disconnectByHost()
     }
 
+    private func setupTerminationSignalHandlers() {
+        guard terminationSignalSources.isEmpty else { return }
+        let guardianRef = lockScreenGuardian
+        for sig in [SIGTERM, SIGINT] {
+            signal(sig, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: terminationSignalQueue)
+            source.setEventHandler { [weak self, weak guardianRef] in
+                guard let self = self else {
+                    Darwin._exit(128 + sig)
+                }
+                self.handleTerminationSignal(sig, guardian: guardianRef)
+            }
+            source.resume()
+            terminationSignalSources.append(source)
+        }
+    }
+
+    private func cancelTerminationSignalHandlers() {
+        for source in terminationSignalSources {
+            source.cancel()
+        }
+        terminationSignalSources.removeAll()
+    }
+
+    private func handleTerminationSignal(_ sig: Int32, guardian: LockScreenGuardian?) {
+        guard !isHandlingTerminationSignal else { return }
+        isHandlingTerminationSignal = true
+
+        let reason = (sig == SIGINT) ? "signal_sigint" : "signal_sigterm"
+        if let guardian = guardian {
+            let result = guardian.emergencyRelockForTermination(reason: reason)
+            if result.needed {
+                fputs("[locked-use] termination signal \(reason) handled (confirmedLocked=\(result.confirmedLocked))\n", stderr)
+                fflush(stderr)
+            }
+        }
+
+        DispatchQueue.main.async {
+            NSApp.terminate(nil)
+        }
+        DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.8) {
+            Darwin._exit(128 + sig)
+        }
+    }
+
     private func enterSoftLock(style: String, autoLockMinutes: Int?) {
+        if softLockCurtainController?.mode == .lockedUse || lockScreenGuardian?.isLockedUseActive == true {
+            logNativeBrowser("rejected enterSoftLock while locked_use is active; refusing to downgrade locked_use curtain")
+            notifyRemoteDisplayStateChanged(force: true)
+            return
+        }
         let ctrl = ensureSoftLockCurtainController()
         ctrl.enter(style: style, autoLockMinutes: autoLockMinutes)
     }
 
     private func exitSoftLock() {
+        if softLockCurtainController?.mode == .lockedUse || lockScreenGuardian?.isLockedUseActive == true {
+            logNativeBrowser("rejected exitSoftLock while locked_use is active; refusing to lower curtain without locking Mac")
+            notifyRemoteDisplayStateChanged(force: true)
+            return
+        }
         softLockCurtainController?.exit(notify: true)
     }
 

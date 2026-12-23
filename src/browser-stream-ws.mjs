@@ -121,7 +121,7 @@ function normalizeInputMode(raw, fallback = "appkit") {
   return ALLOWED_INPUT_MODES.has(val) ? val : fallback;
 }
 
-function createDefaultNativeDisplayState(now = Date.now()) {
+function createDefaultNativeDisplayState(now = Date.now(), connSeq = 0) {
   return {
     screenLocked: false,
     displayAsleep: false,
@@ -131,6 +131,8 @@ function createDefaultNativeDisplayState(now = Date.now()) {
     windowMinimized: false,
     lockedUseActive: false,
     keychainLocked: null,
+    stateReported: false,
+    nativeConnSeq: connSeq,
     updatedAt: now,
   };
 }
@@ -213,6 +215,35 @@ function mergeNativeLockedUseState(current, incoming, now = Date.now()) {
   if (typeof src.socketPath === "string" && next.socketPath !== src.socketPath) {
     next.socketPath = src.socketPath;
     changed = true;
+  }
+
+  if (typeof src.sessionUuid === "string" && src.sessionUuid.trim()) {
+    const cleanUuid = src.sessionUuid.trim();
+    if (next.sessionUuid !== cleanUuid) {
+      next.sessionUuid = cleanUuid;
+      changed = true;
+    }
+  }
+
+  if (src.ticketConsumed === true || src.ticketConsumed === false) {
+    if (next.ticketConsumed !== src.ticketConsumed) {
+      next.ticketConsumed = src.ticketConsumed;
+      changed = true;
+    }
+  }
+
+  if (src.screenLocked === true || src.screenLocked === false) {
+    if (next.screenLocked !== src.screenLocked) {
+      next.screenLocked = src.screenLocked;
+      changed = true;
+    }
+  }
+
+  if (src.source === "native" || src.source === "server") {
+    if (next.source !== src.source) {
+      next.source = src.source;
+      changed = true;
+    }
   }
 
   if (src.curtainActive !== undefined) {
@@ -312,6 +343,8 @@ function hasAnyLockedUseStateField(msg) {
     msg.clamshellClosed !== undefined ||
     msg.socketPath !== undefined ||
     msg.activeLeaseId !== undefined ||
+    msg.sessionUuid !== undefined ||
+    msg.ticketConsumed !== undefined ||
     msg.lastError !== undefined
   );
 }
@@ -340,6 +373,11 @@ function mergeNativeDisplayState(current, incoming, now = Date.now()) {
       if (next[field] !== nextVal) changed = true;
       next[field] = nextVal;
     }
+  }
+
+  if (src.screenLocked !== undefined && next.stateReported !== true) {
+    next.stateReported = true;
+    changed = true;
   }
 
   if (src.keychainLocked === true || src.keychainLocked === false) {
@@ -518,6 +556,7 @@ export function createBrowserStreamWsServer({
   logger = null,
 } = {}) {
   let nativeConn = null;
+  let nativeConnSeq = 0;
   let activeViewer = null;
   let nativeDisplayState = null;
   let nativeLockedUseState = null;
@@ -1285,7 +1324,8 @@ export function createBrowserStreamWsServer({
     });
 
     nativeConn = conn;
-    nativeDisplayState = createDefaultNativeDisplayState();
+    nativeConnSeq += 1;
+    nativeDisplayState = createDefaultNativeDisplayState(Date.now(), nativeConnSeq);
     nativeLockedUseState = createDefaultLockedUseState();
     if (activeViewer && !activeViewer.ws.closed) {
       activeViewer.started = false;
