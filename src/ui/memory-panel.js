@@ -1837,11 +1837,9 @@
         <div class="mem-injected-list">
           ${memories
             .map((m) => {
-              const metaParts = [
-                KIND_LABELS[m.kind] || m.kind || "经验",
-                m.scope === "repo" && m.repoKey ? `仓库 ${m.repoKey}` : "全局",
-              ];
+              const metaParts = [KIND_LABELS[m.kind] || m.kind || "经验", m.scope === "repo" && m.repoKey ? `仓库 ${m.repoKey}` : "全局"];
               if (m.memberLabel) metaParts.push(`注入给 ${m.memberLabel}`);
+              if (m.recallMode === "incremental") metaParts.push("本轮增量召回");
               return `
                 <div class="mem-injected-row">
                   <div class="mem-injected-row-head">

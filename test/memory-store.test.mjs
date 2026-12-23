@@ -340,26 +340,41 @@ test("MemoryStore flush() and setWatermark() stay durable and uncorrupted during
   }
 });
 
-test("DEFAULT_MEMORY_CONFIG and normalizeMemoryConfig enforce stricter defaults and minRelevanceScore bounds", () => {
+test("DEFAULT_MEMORY_CONFIG and normalizeMemoryConfig enforce updated defaults, incremental recall, and bounds", () => {
   assert.equal(DEFAULT_MEMORY_CONFIG.autoDistillOnBatchDone, false);
   assert.equal(DEFAULT_MEMORY_CONFIG.minDeltaMessages, 8);
   assert.equal(DEFAULT_MEMORY_CONFIG.maxInjectedMemories, 4);
-  assert.equal(DEFAULT_MEMORY_CONFIG.maxInjectedWorkflowIndex, 3);
-  assert.equal(DEFAULT_MEMORY_CONFIG.maxInjectedChars, 1800);
+  assert.equal(DEFAULT_MEMORY_CONFIG.maxInjectedWorkflowIndex, 8);
+  assert.equal(DEFAULT_MEMORY_CONFIG.maxInjectedChars, 2400);
   assert.equal(DEFAULT_MEMORY_CONFIG.minRelevanceScore, 0.55);
+  assert.equal(DEFAULT_MEMORY_CONFIG.enableIncrementalRecall, true);
+  assert.equal(DEFAULT_MEMORY_CONFIG.incrementalMaxMemories, 2);
+  assert.equal(DEFAULT_MEMORY_CONFIG.incrementalMaxChars, 900);
+  assert.equal(DEFAULT_MEMORY_CONFIG.incrementalMinRelevanceScore, 0.65);
 
   const defaults = normalizeMemoryConfig({});
   assert.equal(defaults.autoDistillOnBatchDone, false);
   assert.equal(defaults.minDeltaMessages, 8);
   assert.equal(defaults.maxInjectedMemories, 4);
-  assert.equal(defaults.maxInjectedWorkflowIndex, 3);
-  assert.equal(defaults.maxInjectedChars, 1800);
+  assert.equal(defaults.maxInjectedWorkflowIndex, 8);
+  assert.equal(defaults.maxInjectedChars, 2400);
   assert.equal(defaults.minRelevanceScore, 0.55);
+  assert.equal(defaults.enableIncrementalRecall, true);
+  assert.equal(defaults.incrementalMaxMemories, 2);
+  assert.equal(defaults.incrementalMaxChars, 900);
+  assert.equal(defaults.incrementalMinRelevanceScore, 0.65);
 
   assert.equal(normalizeMemoryConfig({ minRelevanceScore: -1 }).minRelevanceScore, 0);
   assert.equal(normalizeMemoryConfig({ minRelevanceScore: 9.9 }).minRelevanceScore, 3.0);
   assert.equal(normalizeMemoryConfig({ minRelevanceScore: 1.25 }).minRelevanceScore, 1.25);
   assert.equal(normalizeMemoryConfig({ minRelevanceScore: "not-a-num" }).minRelevanceScore, 0.55);
+  assert.equal(normalizeMemoryConfig({ enableIncrementalRecall: false }).enableIncrementalRecall, false);
+  assert.equal(normalizeMemoryConfig({ incrementalMaxMemories: 0 }).incrementalMaxMemories, 1);
+  assert.equal(normalizeMemoryConfig({ incrementalMaxMemories: 99 }).incrementalMaxMemories, 8);
+  assert.equal(normalizeMemoryConfig({ incrementalMaxChars: 50 }).incrementalMaxChars, 300);
+  assert.equal(normalizeMemoryConfig({ incrementalMaxChars: 9999 }).incrementalMaxChars, 4000);
+  assert.equal(normalizeMemoryConfig({ incrementalMinRelevanceScore: -1 }).incrementalMinRelevanceScore, 0);
+  assert.equal(normalizeMemoryConfig({ incrementalMinRelevanceScore: 9 }).incrementalMinRelevanceScore, 3.0);
 });
 
 test("MemoryStore.batchUpdateMemories supports approve, archive, delete with single index persist", () => {
