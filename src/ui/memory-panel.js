@@ -665,12 +665,12 @@
             </select>
           </div>
           <div class="field-group">
-            <label class="field-label">仓库名（repoKey）</label>
+            <label class="field-label">仓库名</label>
             <input type="text" id="memEdRepoKey" class="input mono" placeholder="如 my-backend-service" value="${esc(ed.repoKey || "")}" />
           </div>
         </div>
         <div class="field-group">
-          <label class="field-label">标题（必填）</label>
+          <label class="field-label">标题</label>
           <input type="text" id="memEdTitle" class="input" placeholder="简明概括工作流或避坑结论" value="${esc(ed.title || "")}" />
         </div>
         <div class="field-group">
@@ -678,16 +678,16 @@
           <input type="text" id="memEdTrigger" class="input" placeholder="什么情况下应该激活或遵循这条经验" value="${esc(ed.trigger || "")}" />
         </div>
         <div class="field-group">
-          <label class="field-label">一句话摘要</label>
-          <input type="text" id="memEdSummary" class="input" placeholder="用于索引匹配与列表概览（留空自动取正文首行）" value="${esc(ed.summary || "")}" />
+          <label class="field-label">摘要</label>
+          <input type="text" id="memEdSummary" class="input" placeholder="留空取正文首行" value="${esc(ed.summary || "")}" />
         </div>
         <div class="field-group">
-          <label class="field-label">详细步骤 / 经验正文（必填）</label>
+          <label class="field-label">正文</label>
           <textarea id="memEdContent" class="textarea" rows="5" placeholder="写明可复用的步骤、命令或根因修复要点">${esc(ed.content || "")}</textarea>
         </div>
         <div class="form-row-2">
           <div class="field-group">
-            <label class="field-label">避坑禁区（每行一条，可选）</label>
+            <label class="field-label">避坑禁区（每行一条）</label>
             <textarea id="memEdAntiPatterns" class="textarea" rows="2" placeholder="不要直接运行全局 pnpm run dev">${esc((ed.antiPatterns || []).join("\n"))}</textarea>
           </div>
           <div class="field-group">
@@ -696,7 +696,7 @@
             <div style="margin-top:8px; display:flex; flex-wrap:wrap; gap:10px; align-items:center;">
               <label class="checkbox-inline" style="font-size:12px;">
                 <input type="checkbox" id="memEdPinned" ${ed.pinned ? "checked" : ""} />
-                <span>置顶优先注入</span>
+                <span>置顶</span>
               </label>
               <select id="memEdStatus" class="select" style="width:auto; min-width:100px;">
                 <option value="active" ${ed.status === "active" ? "selected" : ""}>已生效</option>
@@ -731,15 +731,15 @@
           <div class="field-group">
             <label class="field-label">导出格式</label>
             <select id="memExportFormat" class="select">
-              <option value="skill" ${ex.format === "skill" ? "selected" : ""}>Antigravity Skill（独立 SKILL.md，适合工作流）</option>
-              <option value="rule" ${ex.format === "rule" ? "selected" : ""}>Antigravity Rule（workbench-memories.md 托管规则）</option>
+              <option value="skill" ${ex.format === "skill" ? "selected" : ""}>Skill (SKILL.md)</option>
+              <option value="rule" ${ex.format === "rule" ? "selected" : ""}>Rule (workbench-memories.md)</option>
             </select>
           </div>
           <div class="field-group">
             <label class="field-label">导出位置</label>
             <select id="memExportScope" class="select">
-              <option value="global" ${ex.targetScope === "global" ? "selected" : ""}>全局（~/.gemini/config/）</option>
-              <option value="repo" ${ex.targetScope === "repo" ? "selected" : ""}>项目仓库（.agents/）${mem.repoKey ? ` · ${esc(mem.repoKey)}` : ""}</option>
+              <option value="global" ${ex.targetScope === "global" ? "selected" : ""}>全局 (~/.gemini/config/)</option>
+              <option value="repo" ${ex.targetScope === "repo" ? "selected" : ""}>项目 (.agents/)${mem.repoKey ? ` · ${esc(mem.repoKey)}` : ""}</option>
             </select>
           </div>
         </div>
@@ -747,11 +747,11 @@
           ex.error
             ? `<div class="mem-error-bar">${esc(ex.error)}</div>`
             : ex.loading
-              ? `<div class="muted" style="font-size:12px;">正在生成导出预览...</div>`
+              ? `<div class="muted" style="font-size:12px;">生成预览中...</div>`
               : ex.preview
                 ? `
                   <div class="field-group">
-                    <label class="field-label">目标文件路径${ex.preview.alreadyExists ? "（已存在，将增量更新/覆盖）" : "（新建文件）"}</label>
+                    <label class="field-label">目标路径${ex.preview.alreadyExists ? "（将更新）" : "（新建）"}</label>
                     <div class="mem-export-path">${esc(ex.preview.targetPath)}</div>
                   </div>
                   <div class="field-group">
@@ -841,7 +841,7 @@
     const applyNoticeHtml = hy.lastApplyResult
       ? `
         <div class="mem-hygiene-notice" id="memHygieneAppliedNotice">
-          <span>已完成清理：已应用 ${hy.lastApplyResult.appliedCount} 条提案${hy.lastApplyResult.backupId ? ` · 自动备份 ${esc(hy.lastApplyResult.backupId)}` : ""}</span>
+          <span>已应用 ${hy.lastApplyResult.appliedCount} 条${hy.lastApplyResult.backupId ? ` · 备份 ${esc(hy.lastApplyResult.backupId)}` : ""}</span>
           ${
             hy.latestBackup
               ? `<button type="button" class="mem-action-btn is-emphasis" data-hygiene-rollback-inline ${busy ? "disabled" : ""}>撤销上次清理（回滚）</button>`
@@ -852,14 +852,14 @@
 
     let listBodyHtml = "";
     if (hy.loading) {
-      listBodyHtml = `<div class="empty-state">${hy.useLlm ? "正在执行深度 AI 体检分析，请稍候..." : "正在快速扫描记忆库..."}</div>`;
+      listBodyHtml = `<div class="empty-state">${hy.useLlm ? "深度体检中..." : "扫描中..."}</div>`;
     } else if (totalProposals === 0) {
       listBodyHtml = `<div class="empty-state">${
         hy.lastApplyResult
-          ? "当前已勾选的清理提案已全部处理完成，可点击「重新扫描」复查或「返回列表」。"
+          ? "已处理完成"
           : hy.useLlm
-            ? "深度体检未发现需要合并、归档或修正归属的记忆条目。"
-            : "快速初筛未发现明显重复或噪音记忆。如需语义级归并与归属核查，可切换到「深度 AI 体检」。"
+            ? "未发现需整理的记忆"
+            : "未发现明显重复或噪音记忆"
       }</div>`;
     } else {
       listBodyHtml = `
@@ -928,7 +928,6 @@
         <div class="mem-hygiene-head">
           <div class="mem-hygiene-title-wrap">
             <div class="mem-hygiene-title">记忆体检与清理提案</div>
-            <div class="mem-hygiene-subtitle">${hy.useLlm ? "当前模式：深度 AI 体检（语义去重与归属核查）" : "当前模式：快速初筛（规则去重、噪音识别与待审筛查）"}</div>
           </div>
           <div class="mem-hygiene-controls">
             <div class="mem-mode-switch" role="group" aria-label="体检模式">
@@ -1119,7 +1118,7 @@
             ${
               !isExpanded && (compactSummary || isFlagged)
                 ? `<div class="mem-row-sub">
-                    <div class="mem-row-summary">${esc(compactSummary || "点击展开查看详情")}</div>
+                    ${compactSummary ? `<div class="mem-row-summary">${esc(compactSummary)}</div>` : ""}
                     ${isFlagged ? `<span class="mem-row-flag-hint">需复审</span>` : ""}
                   </div>`
                 : ""
@@ -1132,7 +1131,7 @@
 
   function renderLogsHtml() {
     if (!panelState.logs.length) {
-      return `<div class="empty-state">暂无提炼记录。归档协作对话、MR 合入或点击对话顶栏「提炼经验」后会在此记录审计详情。</div>`;
+      return `<div class="empty-state">暂无提炼记录</div>`;
     }
     return `
       <div class="mem-log-list">
@@ -1189,8 +1188,8 @@
         : panelState.items.length === 0
           ? `<div class="empty-state">${
               panelState.subtab === "pending"
-                ? "暂无待审核记忆。"
-                : "暂无符合条件的长期记忆。你可以点击「新建记忆」，或在任意协作对话顶栏点击「提炼经验」沉淀工作流与避坑教训。"
+                ? "暂无待审核记忆"
+                : "暂无长期记忆"
             }</div>`
           : `<div class="mem-list">${panelState.items.map(renderCardHtml).join("")}</div>`;
 
@@ -1200,7 +1199,7 @@
         ${
           panelState.subtab !== "logs"
             ? `<div class="mem-filters">
-                <input type="search" id="memSearchInput" class="input" placeholder="搜索标题、适用场景、标签或仓库..." value="${esc(panelState.q)}" />
+                <input type="search" id="memSearchInput" class="input" placeholder="搜索记忆..." value="${esc(panelState.q)}" />
                 <select id="memKindFilter" class="select">
                   <option value="all" ${panelState.kind === "all" ? "selected" : ""}>全部类型</option>
                   ${Object.entries(KIND_LABELS)
@@ -1798,7 +1797,7 @@
       });
       if (res?.stats) updatePendingBadges(res.stats);
       if (res?.skipped) {
-        deps.showToast("暂无新的可提炼对话内容（如需全量重扫可在设置或稍后重试）");
+        deps.showToast("暂无新的可提炼内容");
       } else {
         const c = (res?.created || []).length;
         const u = (res?.updated || []).length;

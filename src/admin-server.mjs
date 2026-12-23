@@ -87,6 +87,13 @@ import {
   normalizeProvidersConfig,
 } from "./provider-adapter.mjs";
 import { InboxAggregator } from "./inbox-aggregator.mjs";
+import { createUsageLedger, createQuotaCollector } from "./usage/index.mjs";
+import { StandardHooksManager, STANDARD_HOOK_EVENTS } from "./hooks/standard-hooks-manager.mjs";
+import { DeliveryJournal } from "./runtime/delivery-journal.mjs";
+import { LocalMcpSocketServer } from "./mcp/local-mcp-socket.mjs";
+import { CursorChangeLog, projectChatListForScope } from "./transport/sync-protocol.mjs";
+import { buildCapabilityMatrix, listProviderCapabilities } from "./runtime/provider-capabilities.mjs";
+import { buildComposerCatalog, resolveDynamicContext } from "./composer-context.mjs";
 import {
   DEV_ADMIN_PORT,
   RELEASE_ADMIN_PORT,
@@ -2682,6 +2689,24 @@ export function createAdminServer(options = {}) {
   const initialPreviewConfig = extractPreviewConfig(rawConfig);
 
   let inboxBroadcastTimer = null;
+  const usageLedger = options.usageLedger || createUsageLedger({ dataDir: rootDir });
+  const quotaCollector =
+    options.quotaCollector ||
+    createQuotaCollector({
+      dataDir: rootDir,
+      autoStart: !options.disableQuotaAutoStart && !options.disableBackgroundJobs,
+    });
+  const standardHooks = options.standardHooks || new StandardHooksManager({ dataDir: rootDir, logger });
+  const deliveryJournal = options.deliveryJournal || new DeliveryJournal({ dataDir: rootDir, logger });
+  const cursorChangeLog = options.cursorChangeLog || new CursorChangeLog();
+  const recordSyncChange = (type, payload = {}) => {
+    try {
+      const entry = { type, revision: chatsRev, ts: Date.now(), ...payload };
+      if (typeof cursorChangeLog.append === "function") cursorChangeLog.append(entry);
+      else cursorChangeLog.record(entry);
+    } catch {}
+  };
+
   let emitInboxNowRef = () => {};
   const scheduleInboxBroadcast = () => {
     if (sseClients.size === 0) return;
@@ -2741,7 +2766,22 @@ export function createAdminServer(options = {}) {
         itemId: `perm:${reqRecord.id}`,
       });
     }
+    try {
+      const hookEvent = evType === "permission_requested" ? "session.request.opened" : "session.request.closed";
+      const reqRec = ev.request || {};
+      standardHooks.emitEvent(hookEvent, {
+        chatId: String(ev.chatId || reqRec.chatId || ""),
+        requestId: reqKey,
+        type: evType,
+        memberId: reqRec.memberId || "",
+        memberLabel: reqRec.memberLabel || "",
+        risk: reqRec.risk || "",
+        decision: ev.decision || ev.result?.decision || "",
+        reason: ev.reason || "",
+      });
+    } catch {}
     chatsRev++;
+    recordSyncChange(evType, { chatId: String(ev.chatId || ""), requestId: reqKey });
     broadcastSse(evType, ev);
     scheduleInboxBroadcast();
     scheduleStatusBroadcastRef();
@@ -2811,6 +2851,7 @@ export function createAdminServer(options = {}) {
   const broadcastChatCreated = (chat, explicitSummary = null) => {
     if (!chat || typeof chat !== "object") return;
     const chatId = String(chat.id || "").trim();
+    recordSyncChange("chat_created", { chatId, title: chat.title || "" });
     const busStats = sseDeltaBus.getStats();
     if (busStats.clientCount === 0) {
       if (sseClients.size > 0) {
@@ -2857,6 +2898,7 @@ export function createAdminServer(options = {}) {
   ) => {
     if (!chat || typeof chat !== "object") return;
     const chatId = String(chat.id || "").trim();
+    recordSyncChange("chat_updated", { chatId, updatedAt: chat.updatedAt || Date.now(), metaOnly: Boolean(metaOnly) });
     const busStats = sseDeltaBus.getStats();
     if (busStats.clientCount === 0) {
       if (sseClients.size > 0) {
@@ -2962,6 +3004,10 @@ export function createAdminServer(options = {}) {
       checkpointManager,
       asyncCheckpointScheduler,
       perfMetrics,
+      usageLedger,
+      quotaCollector,
+      standardHooks,
+      deliveryJournal,
       ...(sessionPoolManager ? { sessionPoolManager } : {}),
       pluginHost,
       sessionFactory: options.chatSessionFactory || options.orchestratorSessionFactory,
@@ -3198,12 +3244,67 @@ export function createAdminServer(options = {}) {
     if (sseClients.size === 0) return;
     try {
       const snapshot = inboxAggregator.buildSnapshot();
+      recordSyncChange("inbox_updated", { itemCount: Array.isArray(snapshot?.items) ? snapshot.items.length : 0 });
       broadcastSse("inbox_updated", snapshot);
     } catch (err) {
       logger.warn(`[admin] inbox broadcast failed: ${err.message}`);
     }
   };
   emitInboxNowRef = emitInboxNow;
+
+  const localMcpSocket =
+    options.localMcpSocket ||
+    new LocalMcpSocketServer({
+      dataDir: rootDir,
+      deliveryJournal,
+      logger,
+      handlers: {
+        listChats: async ({ includeArchived = true, limit, query = "", scope = "full", activeChatId = "" } = {}) => {
+          let list = collabChats.listChats({ includeArchived, includeTimeline: scope !== "list" });
+          if (query) {
+            const q = query.toLowerCase();
+            list = list.filter((c) => String(c.id || "").toLowerCase().includes(q) || String(c.title || "").toLowerCase().includes(q));
+          }
+          if (limit) list = list.slice(0, limit);
+          return scope === "full" ? list : projectChatListForScope(list, { scope, activeChatId });
+        },
+        getChat: async ({ chatId, includeMessages = true, messageLimit } = {}) => {
+          const chat = collabChats.getChat(chatId);
+          if (!chat) throw Object.assign(new Error(`Chat not found: ${chatId}`), { code: "CHAT_NOT_FOUND", statusCode: 404 });
+          if (!includeMessages) return { ...chat, timeline: [], timelineCount: Array.isArray(chat.timeline) ? chat.timeline.length : 0 };
+          if (messageLimit && Array.isArray(chat.timeline)) return { ...chat, timeline: chat.timeline.slice(-messageLimit) };
+          return chat;
+        },
+        getUsageSummary: async ({ window = "24h", chatId = "", provider = "", groupBy = "" } = {}) =>
+          chatId
+            ? usageLedger.queryChatDetail(chatId)
+            : usageLedger.querySummary({ range: window, provider, bucket: groupBy === "day" ? "day" : "" }),
+        getQuotaStatus: async ({ provider = "" } = {}) => {
+          const snap = quotaCollector.getSnapshot();
+          return provider ? { ...snap, providers: (snap.providers || []).filter((p) => p.id === provider.toLowerCase()) } : snap;
+        },
+        listInbox: async ({ limit, chatId = "", types } = {}) => {
+          const snap = inboxAggregator.buildSnapshot();
+          let items = Array.isArray(snap.items) ? snap.items : [];
+          if (chatId) items = items.filter((i) => i.chatId === chatId);
+          if (Array.isArray(types) && types.length > 0) {
+            const allowed = new Set(types);
+            items = items.filter((i) => allowed.has(i.type));
+          }
+          return { ...snap, items: limit ? items.slice(0, limit) : items };
+        },
+        sendMessage: async ({ chatId, text, requestId, delivery = "queue", targetMemberId, sender } = {}) => {
+          const res = await collabChats.sendOwnerMessage(chatId, text, {
+            delivery,
+            interrupt: delivery === "steer",
+            ...(requestId ? { requestId } : {}),
+            ...(targetMemberId ? { targetMemberId } : {}),
+            ...(sender ? { sender } : {}),
+          });
+          return { accepted: true, ...res };
+        },
+      },
+    });
 
   let browserWatcher = null;
   const browserBridge =
@@ -4410,6 +4511,9 @@ export function createAdminServer(options = {}) {
   const ssePingTimer = setInterval(() => {
     if (sseClients.size > 0) {
       broadcastSseRaw(": ping\n\n", { droppable: true });
+      if (sseDeltaBus.getStats().lightClientCount > 0) {
+        sseDeltaBus.emitQuietClock({ revision: chatsRev });
+      }
     }
     if (nativeBrowserClients.size > 0) {
       broadcastNativeSseRaw(": ping\n\n", { droppable: true });
@@ -4450,6 +4554,7 @@ export function createAdminServer(options = {}) {
       if (ev.chatId && flushMemberId) {
         sseDeltaBus.flushTurnStream(ev.chatId, flushMemberId);
       }
+      recordSyncChange("message_appended", { chatId: ev.chatId || "", messageId: ev.message?.id || "" });
       sseDeltaBus.emitMessageAppended(ev);
       scheduleInboxBroadcast();
       scheduleStatusBroadcast();
@@ -4460,6 +4565,7 @@ export function createAdminServer(options = {}) {
       return;
     }
     if (ev.type === "chat_meta_delta") {
+      recordSyncChange("chat_meta_delta", { chatId: ev.chatId || "" });
       sseDeltaBus.emitChatMetaDelta(ev);
       scheduleStatusBroadcast();
       return;
@@ -4495,6 +4601,7 @@ export function createAdminServer(options = {}) {
       permissionGuard.cancelChatApprovals?.(ev.chatId, "协作对话已删除");
       asyncCheckpointScheduler.cancel(ev.chatId);
       sseDeltaBus.clearChatState(ev.chatId);
+      recordSyncChange("chat_removed", { chatId: ev.chatId || "" });
       broadcastSse("chat_removed", { chatId: ev.chatId });
       scheduleInboxBroadcast();
     } else if (ev.type === "user_question_created" && ev.question?.id) {
@@ -4852,6 +4959,8 @@ export function createAdminServer(options = {}) {
     if (method === "GET" && pathname === "/api/events") {
       const deltaParam = String(urlObj.searchParams.get("delta") || "").trim().toLowerCase();
       const supportsDelta = deltaParam === "1" || deltaParam === "true";
+      const rawScope = String(urlObj.searchParams.get("scope") || "full").trim().toLowerCase();
+      const sseScope = rawScope === "light" || rawScope === "list" ? rawScope : "full";
       const rawClientId = String(urlObj.searchParams.get("clientId") || "").trim();
       const clientId = rawClientId || `sse_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
       const rawChats = String(urlObj.searchParams.get("chats") || "").trim();
@@ -4893,7 +5002,7 @@ export function createAdminServer(options = {}) {
       for (const cid of uniqueInitChats) {
         sseDeltaBus.flushTurnStream(cid);
       }
-      sseDeltaBus.registerClient(clientId, res, { activeChatIds, supportsDelta });
+      sseDeltaBus.registerClient(clientId, res, { activeChatIds, supportsDelta, scope: sseScope });
       if (hasExplicitActiveChats) {
         pushFocusLiveSnapshotsToClient(clientId, uniqueInitChats);
       }
@@ -6166,22 +6275,293 @@ export function createAdminServer(options = {}) {
     }
 
     // Collaboration Chats endpoints (Multi-Role Group Chats with per-chat Moderator)
+    if (method === "GET" && pathname === "/api/usage/summary") {
+      const sp = urlObj.searchParams;
+      const summary = usageLedger.querySummary({
+        range: sp.get("range") || "24h",
+        bucket: sp.get("bucket") || "",
+        kinds: sp.get("kinds") || "non_cache_read",
+        provider: sp.get("provider") || "",
+        model: sp.get("model") || "",
+        project: sp.get("project") || "",
+      });
+      return sendJson(res, 200, { ok: true, ...summary });
+    }
+
+    const usageChatMatch = pathname.match(/^\/api\/usage\/chats\/([^/]+)$/);
+    if (method === "GET" && usageChatMatch) {
+      const chatId = decodeURIComponent(usageChatMatch[1]);
+      return sendJson(res, 200, { ok: true, ...usageLedger.queryChatDetail(chatId) });
+    }
+
+    if (method === "GET" && pathname === "/api/quotas") {
+      return sendJson(res, 200, quotaCollector.getSnapshot());
+    }
+    if (method === "POST" && pathname === "/api/quotas/refresh") {
+      const body = await readJsonBody(req);
+      const snap = await quotaCollector.refresh({
+        provider: typeof body?.provider === "string" ? body.provider.trim().toLowerCase() : "",
+        occasion: typeof body?.occasion === "string" && body.occasion.trim() ? body.occasion.trim() : "manual",
+      });
+      return sendJson(res, 200, snap);
+    }
+    if (method === "PUT" && pathname === "/api/quotas/preferences") {
+      const body = await readJsonBody(req);
+      const displayMode = body?.displayMode !== undefined ? body.displayMode : body?.mode;
+      const preferences = quotaCollector.updatePreferences({
+        ...(displayMode !== undefined ? { displayMode } : {}),
+        ...(body?.claudeHomes !== undefined ? { claudeHomes: body.claudeHomes } : {}),
+        ...(body?.codexHomes !== undefined ? { codexHomes: body.codexHomes } : {}),
+        ...(body?.statusPageEnabled !== undefined ? { statusPageEnabled: body.statusPageEnabled } : {}),
+      });
+      return sendJson(res, 200, { ok: true, preferences });
+    }
+    if (method === "POST" && pathname === "/api/quotas/status-line") {
+      const body = await readJsonBody(req);
+      const result = quotaCollector.recordStatusLineReport(body);
+      return sendJson(res, result?.ok ? 200 : 400, result);
+    }
+
+    if (method === "GET" && pathname === "/api/hooks") {
+      return sendJson(res, 200, {
+        ok: true,
+        hooks: standardHooks.listHooks(),
+        supportedEvents: STANDARD_HOOK_EVENTS,
+        mcp: localMcpSocket.getStatus(),
+      });
+    }
+    if (method === "POST" && pathname === "/api/hooks/refresh") {
+      return sendJson(res, 200, {
+        ok: true,
+        hooks: standardHooks.refresh(),
+        supportedEvents: STANDARD_HOOK_EVENTS,
+        mcp: localMcpSocket.getStatus(),
+      });
+    }
+    if (method === "POST" && pathname === "/api/hooks/webhook") {
+      const body = await readJsonBody(req);
+      try {
+        const hook = standardHooks.addWebhook(body || {});
+        return sendJson(res, 201, { ok: true, hook });
+      } catch (err) {
+        return sendJson(res, err?.statusCode || 400, { ok: false, code: err?.code || "HOOK_ERROR", error: err.message });
+      }
+    }
+    const hookTestMatch = pathname.match(/^\/api\/hooks\/([^/]+)\/test$/);
+    if (method === "POST" && hookTestMatch) {
+      const hookId = decodeURIComponent(hookTestMatch[1]);
+      const body = await readJsonBody(req);
+      try {
+        const result = await standardHooks.testHook(hookId, body?.payload && typeof body.payload === "object" ? body.payload : {});
+        return sendJson(res, 200, { ...result, ok: Boolean(result.ok) });
+      } catch (err) {
+        return sendJson(res, err?.statusCode || 404, { ok: false, code: err?.code || "HOOK_ERROR", error: err.message });
+      }
+    }
+    const hookItemMatch = pathname.match(/^\/api\/hooks\/([^/]+)$/);
+    if ((method === "PUT" || method === "DELETE") && hookItemMatch) {
+      const hookId = decodeURIComponent(hookItemMatch[1]);
+      try {
+        if (method === "PUT") {
+          const body = await readJsonBody(req);
+          return sendJson(res, 200, { ok: true, hook: standardHooks.updateHook(hookId, body || {}) });
+        }
+        return sendJson(res, 200, { ok: true, ...standardHooks.removeHook(hookId) });
+      } catch (err) {
+        return sendJson(res, err?.statusCode || 400, { ok: false, code: err?.code || "HOOK_ERROR", error: err.message });
+      }
+    }
+
+    if (method === "GET" && pathname === "/api/composer/catalog") {
+      const sp = urlObj.searchParams;
+      const chatId = String(sp.get("chatId") || "").trim();
+      let cwd = String(sp.get("cwd") || "").trim();
+      if (!cwd && chatId) {
+        const rawChat = collabChats.getRawChat?.(chatId);
+        cwd = String(rawChat?.defaultCwd || (rawChat ? collabChats.getEffectiveCwd?.(rawChat) : "") || "").trim();
+      }
+      const catalog = buildComposerCatalog({
+        extensionsManager,
+        cwd,
+        query: sp.get("query") || "",
+        kind: sp.get("kind") || "",
+        limit: Number(sp.get("limit")) || 200,
+      });
+      return sendJson(res, 200, { ok: true, ...catalog });
+    }
+    const resolveComposerContextPayload = async (req, res, { chatId = "", cwd = "" } = {}) => {
+      const body = await readJsonBody(req);
+      const rawKind = String(body?.kind || body?.type || "").trim().toLowerCase();
+      const kind = rawKind === "file" ? "file_range" : rawKind;
+      const params = body?.params && typeof body.params === "object" ? { ...body.params } : { ...(body || {}) };
+      if (body?.ref && !params.ref) params.ref = body.ref;
+      const resolvedCwd = String(cwd || "").trim();
+      try {
+        const resolved = await resolveDynamicContext({
+          kind,
+          cwd: resolvedCwd,
+          chatId,
+          params,
+          terminalManager,
+          browserBridge,
+          browserWatcher,
+        });
+        const item = resolved?.item && typeof resolved.item === "object" ? resolved.item : resolved;
+        return sendJson(res, 200, { ok: true, ...item, item, context: item });
+      } catch (err) {
+        return sendJson(res, err?.statusCode || 400, { ok: false, error: err.message });
+      }
+    };
+    if (method === "POST" && pathname === "/api/composer/context") {
+      const reqCloneBody = await readJsonBody(req);
+      const cwd = String(reqCloneBody?.cwd || reqCloneBody?.params?.cwd || "").trim();
+      if (!cwd || !fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) {
+        return sendJson(res, 400, { ok: false, error: "需要提供合法且存在的工作区目录 cwd" });
+      }
+      const rawKind = String(reqCloneBody?.kind || reqCloneBody?.type || "").trim().toLowerCase();
+      const kind = rawKind === "file" ? "file_range" : rawKind;
+      const params =
+        reqCloneBody?.params && typeof reqCloneBody.params === "object"
+          ? { ...reqCloneBody.params }
+          : { ...(reqCloneBody || {}) };
+      if (reqCloneBody?.ref && !params.ref) params.ref = reqCloneBody.ref;
+      try {
+        const resolved = await resolveDynamicContext({
+          kind,
+          cwd,
+          chatId: "",
+          params,
+          terminalManager,
+          browserBridge,
+          browserWatcher,
+        });
+        const item = resolved?.item && typeof resolved.item === "object" ? resolved.item : resolved;
+        return sendJson(res, 200, { ok: true, ...item, item, context: item });
+      } catch (err) {
+        return sendJson(res, err?.statusCode || 400, { ok: false, error: err.message });
+      }
+    }
+    const composerCtxMatch = pathname.match(/^\/api\/chats\/([^/]+)\/composer\/context$/);
+    if (method === "POST" && composerCtxMatch) {
+      const chatId = decodeURIComponent(composerCtxMatch[1]);
+      const rawChat = collabChats.getRawChat?.(chatId);
+      if (!rawChat) return sendJson(res, 404, { ok: false, error: `Chat not found: ${chatId}` });
+      return resolveComposerContextPayload(req, res, {
+        chatId,
+        cwd: collabChats.getEffectiveCwd?.(rawChat) || rawChat.defaultCwd || "",
+      });
+    }
+
+    if (method === "GET" && pathname === "/api/capabilities") {
+      return sendJson(res, 200, {
+        ok: true,
+        capabilities: listProviderCapabilities(),
+        matrix: buildCapabilityMatrix(),
+      });
+    }
+
+    if (method === "GET" && pathname === "/api/sync/changes") {
+      const sp = urlObj.searchParams;
+      const rawSince = String(sp.get("since") || "").trim();
+      const rawScope = String(sp.get("scope") || "light").trim().toLowerCase();
+      const scope = rawScope === "full" || rawScope === "list" ? rawScope : "light";
+      const activeChatId = String(sp.get("activeChatId") || "").trim();
+      const rawBase = String(sp.get("baseVersion") || "").trim();
+      const rawSeq = sp.get("changeSequence");
+
+      if (!rawSince && !rawBase) {
+        return sendJson(res, 200, {
+          ok: true,
+          resetRequired: false,
+          upToDate: true,
+          tooLarge: false,
+          notifyRevisionOnly: false,
+          changes: [],
+          cursor: cursorChangeLog.getCursor(),
+          scope,
+        });
+      }
+
+      let cursorInput = null;
+      if (rawBase) {
+        cursorInput = { baseVersion: rawBase, changeSequence: Number(rawSeq ?? 0) };
+      } else if (rawSince.startsWith("{")) {
+        try {
+          cursorInput = JSON.parse(rawSince);
+        } catch {
+          cursorInput = null;
+        }
+      } else {
+        const sepIdx = rawSince.lastIndexOf(":");
+        if (sepIdx > 0) {
+          cursorInput = {
+            baseVersion: rawSince.slice(0, sepIdx),
+            changeSequence: Number(rawSince.slice(sepIdx + 1)),
+          };
+        }
+      }
+
+      const delta = cursorChangeLog.readSince(cursorInput || {});
+      if (delta.resetRequired) {
+        return sendJson(res, 410, {
+          ok: false,
+          resetRequired: true,
+          reason: delta.reason,
+          cursor: delta.cursor,
+        });
+      }
+      if (delta.tooLarge) {
+        return sendJson(res, 200, {
+          ok: true,
+          resetRequired: false,
+          tooLarge: true,
+          notifyRevisionOnly: true,
+          latestRevision: delta.latestRevision,
+          cursor: delta.cursor,
+        });
+      }
+      const changes = (delta.changes || []).map((entry) =>
+        entry?.chat && scope !== "full"
+          ? { ...entry, chat: projectChatListForScope([entry.chat], { scope, activeChatId })[0] }
+          : entry,
+      );
+      return sendJson(res, 200, {
+        ok: true,
+        resetRequired: false,
+        upToDate: Boolean(delta.upToDate),
+        tooLarge: false,
+        notifyRevisionOnly: false,
+        changes,
+        cursor: delta.cursor,
+        scope,
+      });
+    }
+
     if (method === "GET" && pathname === "/api/chats") {
       const includeArchived = urlObj.searchParams.get("includeArchived") !== "false";
       const summaryMode =
         urlObj.searchParams.get("summary") === "1" ||
         urlObj.searchParams.get("summary") === "true" ||
         urlObj.searchParams.get("view") === "summary";
+      const rawScope = String(urlObj.searchParams.get("scope") || "full").trim().toLowerCase();
+      const scope = rawScope === "light" || rawScope === "list" ? rawScope : "full";
+      const activeChatId = String(urlObj.searchParams.get("activeChatId") || "").trim();
       const fp = computeLiveChatsFingerprint();
-      const cacheKey = `${includeArchived ? 1 : 0}:${summaryMode ? 1 : 0}`;
+      const cacheKey = `${includeArchived ? 1 : 0}:${summaryMode ? 1 : 0}:${scope}:${activeChatId}`;
       if (fp !== null) {
         const cached = chatsEndpointCache.get(cacheKey);
         if (cached && cached.sig === fp) {
           return sendCachedJsonEntry(req, res, 200, cached);
         }
       }
-      const rawChats = collabChats.listChats({ includeArchived, includeTimeline: !summaryMode });
-      const chats = summaryMode ? rawChats.map(toSummaryChat) : rawChats;
+      const includeTimeline = scope === "light" ? true : !summaryMode && scope === "full";
+      const rawChats = collabChats.listChats({ includeArchived, includeTimeline });
+      const chats =
+        scope === "light" || scope === "list"
+          ? projectChatListForScope(rawChats, { scope, activeChatId })
+          : summaryMode
+            ? rawChats.map(toSummaryChat)
+            : rawChats;
       const bodyObj = {
         ok: true,
         chats,
@@ -6240,27 +6620,44 @@ export function createAdminServer(options = {}) {
         : Array.isArray(body.attachments)
           ? body.attachments
           : [];
+      const composerContexts = Array.isArray(body.composerContexts) ? body.composerContexts : [];
+      const delivery = typeof body.delivery === "string" ? body.delivery.trim().toLowerCase() : "";
+      if (delivery && delivery !== "queue" && delivery !== "steer") {
+        return sendJson(res, 400, { ok: false, error: `delivery 仅支持 queue | steer，收到: ${delivery}` });
+      }
+      const requestId = typeof body.requestId === "string" ? body.requestId.trim() : "";
 
-      let chat = collabChats.createChat({
-        title: body.title || "",
-        workspaceId: body.workspaceId || "",
-        defaultCwd: body.defaultCwd || "",
-        previewDomain: body.previewDomain || "",
-        initialRoles: Array.isArray(body.initialRoles) ? body.initialRoles : [],
-        linkedSession: body.linkedSession || null,
-        initialPrompt,
-        initialAttachments,
-        initialChatRefs,
-        moderatorModel: body.moderatorModel || "",
-        moderatorEffort: body.moderatorEffort || "",
-        moderatorMode: body.moderatorMode || mode,
-        moderatorProvider,
-        model,
-        effort,
-        permissionMode,
-        provider,
-        scaling: body.scaling || null,
-      });
+      let chat;
+      try {
+        chat = collabChats.createChat({
+          title: body.title || "",
+          workspaceId: body.workspaceId || "",
+          defaultCwd: body.defaultCwd || "",
+          previewDomain: body.previewDomain || "",
+          initialRoles: Array.isArray(body.initialRoles) ? body.initialRoles : [],
+          linkedSession: body.linkedSession || null,
+          initialPrompt,
+          initialAttachments,
+          initialChatRefs,
+          ...(composerContexts.length > 0 ? { composerContexts } : {}),
+          ...(delivery ? { delivery } : {}),
+          ...(requestId ? { requestId } : {}),
+          moderatorModel: body.moderatorModel || "",
+          moderatorEffort: body.moderatorEffort || "",
+          moderatorMode: body.moderatorMode || mode,
+          moderatorProvider,
+          model,
+          effort,
+          permissionMode,
+          provider,
+          scaling: body.scaling || null,
+        });
+      } catch (err) {
+        if (err?.code === "REQUEST_ID_CONFLICT") {
+          return sendJson(res, 409, { ok: false, code: "REQUEST_ID_CONFLICT", error: err.message });
+        }
+        throw err;
+      }
 
       // Ensure permissionMode / provider persist even if collabChats.createChat hasn't handled them yet
       if (chat?.id && (permissionMode || provider)) {
@@ -6524,16 +6921,25 @@ export function createAdminServer(options = {}) {
         const text = String(body.text || "").trim();
         const attachments = Array.isArray(body.attachments) ? body.attachments : [];
         const chatRefs = Array.isArray(body.chatRefs) ? body.chatRefs : [];
-        if (!text && attachments.length === 0 && chatRefs.length === 0) {
+        const composerContexts = Array.isArray(body.composerContexts) ? body.composerContexts : [];
+        const delivery = typeof body.delivery === "string" ? body.delivery.trim().toLowerCase() : "";
+        if (delivery && delivery !== "queue" && delivery !== "steer") {
+          return sendJson(res, 400, { ok: false, error: `delivery 仅支持 queue | steer，收到: ${delivery}` });
+        }
+        const requestId = typeof body.requestId === "string" ? body.requestId.trim() : "";
+        if (!text && attachments.length === 0 && chatRefs.length === 0 && composerContexts.length === 0) {
           return sendJson(res, 400, { ok: false, error: "消息内容或附件不能同时为空" });
         }
         const msgOpts = {
-          interrupt: Boolean(body.interrupt),
+          interrupt: Boolean(body.interrupt || delivery === "steer"),
           clearQueue: Boolean(body.clearQueue),
           mentions: Array.isArray(body.mentions) ? body.mentions : [],
           replyTo: body.replyTo && typeof body.replyTo === "object" ? body.replyTo : null,
           attachments,
           chatRefs,
+          ...(composerContexts.length > 0 ? { composerContexts } : {}),
+          ...(delivery ? { delivery } : {}),
+          ...(requestId ? { requestId } : {}),
           mode: body.mode || "",
         };
         const isAuthenticatedRemoteChat = Boolean(
@@ -6577,6 +6983,11 @@ export function createAdminServer(options = {}) {
         let result;
         try {
           result = await collabChats.sendOwnerMessage(chatId, text, msgOpts);
+        } catch (err) {
+          if (err?.code === "REQUEST_ID_CONFLICT") {
+            return sendJson(res, 409, { ok: false, code: "REQUEST_ID_CONFLICT", error: err.message });
+          }
+          throw err;
         } finally {
           if (remoteChatLeaseId) {
             await lockedUseManager
@@ -8946,6 +9357,15 @@ export function createAdminServer(options = {}) {
     { name: "modules/timeline-virtualizer.js", attr: "src", re: /src="\/modules\/timeline-virtualizer\.js(?:\?[^"]*)?"/ },
     { name: "modules/dom-patcher.js", attr: "src", re: /src="\/modules\/dom-patcher\.js(?:\?[^"]*)?"/ },
     { name: "modules/perf-hud.js", attr: "src", re: /src="\/modules\/perf-hud\.js(?:\?[^"]*)?"/ },
+    { name: "usage-charts.js", attr: "src", re: /src="\/usage-charts\.js(?:\?[^"]*)?"/ },
+    { name: "usage-panel.css", attr: "href", re: /href="\/usage-panel\.css(?:\?[^"]*)?"/ },
+    { name: "usage-panel.js", attr: "src", re: /src="\/usage-panel\.js(?:\?[^"]*)?"/ },
+    { name: "hooks-panel.css", attr: "href", re: /href="\/hooks-panel\.css(?:\?[^"]*)?"/ },
+    { name: "hooks-panel.js", attr: "src", re: /src="\/hooks-panel\.js(?:\?[^"]*)?"/ },
+    { name: "project-group-helper.js", attr: "src", re: /src="\/project-group-helper\.js(?:\?[^"]*)?"/ },
+    { name: "composer-snippets.js", attr: "src", re: /src="\/composer-snippets\.js(?:\?[^"]*)?"/ },
+    { name: "composer-pro.css", attr: "href", re: /href="\/composer-pro\.css(?:\?[^"]*)?"/ },
+    { name: "composer-pro.js", attr: "src", re: /src="\/composer-pro\.js(?:\?[^"]*)?"/ },
   ];
 
   const sendCachedStaticAsset = async (req, res, asset, { cacheControl = "no-cache", extraHeaders = null } = {}) => {
@@ -9597,6 +10017,13 @@ export function createAdminServer(options = {}) {
     if (!options.disableAutomationAutoStart) {
       automationRunner.start?.();
     }
+    if (!options.disableMcpSocket && typeof localMcpSocket?.start === "function") {
+      try {
+        await localMcpSocket.start();
+      } catch (err) {
+        logger.warn(`[admin] local MCP socket start skipped: ${err?.message || err}`);
+      }
+    }
     flushLogsSync();
 
     return {
@@ -9670,6 +10097,9 @@ export function createAdminServer(options = {}) {
     unsubTerminalEvents?.();
     terminalManager.closeAll?.();
     permissionGuard.dispose?.();
+    quotaCollector?.stop?.();
+    try { await standardHooks?.close?.(); } catch (err) { logger.warn(`[admin] standardHooks close failed: ${err?.message || err}`); }
+    try { await localMcpSocket?.close?.(); } catch (err) { logger.warn(`[admin] localMcpSocket close failed: ${err?.message || err}`); }
     memoryDistiller.stop();
     codeReviewGateway?.stop?.();
     browserWatcher?.close?.();
@@ -9747,6 +10177,12 @@ export function createAdminServer(options = {}) {
     automationRunner,
     extensionsManager,
     inboxAggregator,
+    usageLedger,
+    quotaCollector,
+    standardHooks,
+    deliveryJournal,
+    cursorChangeLog,
+    localMcpSocket,
     profile,
     getRuntimeInfo,
     ensurePluginsInitialized,

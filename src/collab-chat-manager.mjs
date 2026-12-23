@@ -27,6 +27,8 @@ import {
   normalizePreviewDomain,
 } from "./resource-manager.mjs";
 import { ChatStore, compareChatsDesc } from "./chat-store.mjs";
+import { compileComposerContextBlock } from "./composer-context.mjs";
+import { resolveProjectGroup } from "./project-grouping.mjs";
 import { WORKSPACE_NONE, invalidateDirCache, isExistingDir, isPathInsideFolder, normalizeWorkspaceFolderPath } from "./workspace-store.mjs";
 import { computeMemberProgress, formatProgressInlineSummary, normalizePlanSteps } from "./member-progress.mjs";
 import {
@@ -2466,6 +2468,10 @@ export class CollabChatManager {
       permissionGuard: options.permissionGuard || null,
       checkpointManager: options.checkpointManager || null,
       providerRegistry: options.providerRegistry || null,
+      usageLedger: options.usageLedger || null,
+      quotaCollector: options.quotaCollector || null,
+      standardHooks: options.standardHooks || null,
+      deliveryJournal: options.deliveryJournal || null,
       externalSender:
         typeof options.externalSender === "function"
           ? options.externalSender
@@ -2495,6 +2501,10 @@ export class CollabChatManager {
 
     this.providerRegistry = this.deps.providerRegistry || defaultProviderRegistry;
     this.deps.providerRegistry = this.providerRegistry;
+    this.usageLedger = this.deps.usageLedger || null;
+    this.quotaCollector = this.deps.quotaCollector || null;
+    this.standardHooks = this.deps.standardHooks || null;
+    this.deliveryJournal = this.deps.deliveryJournal || null;
 
     // Wave 2 optimization subsystems:
     // - Layered capability pack tracking & hash-diff delta context snapshots
@@ -2595,17 +2605,176 @@ export class CollabChatManager {
     }
   }
 
+  _emitHookEvent(eventType, payload = {}) {
+    if (!this.standardHooks || typeof this.standardHooks.emitEvent !== "function") return;
+    try {
+      this.standardHooks.emitEvent(eventType, payload);
+    } catch {
+      // Standard hooks must never block or break core collab lifecycle
+    }
+  }
+
+  _resolveChatProject(defaultCwd) {
+    try {
+      const resolved = resolveProjectGroup(String(defaultCwd || "").trim());
+      return {
+        projectId: String(resolved?.projectId || ""),
+        projectLabel: String(resolved?.projectLabel || ""),
+      };
+    } catch {
+      return { projectId: "", projectLabel: "" };
+    }
+  }
+
+  _summarizeComposerContexts(rawContexts) {
+    if (!Array.isArray(rawContexts) || rawContexts.length === 0) return [];
+    const out = [];
+    for (const ctx of rawContexts) {
+      if (!ctx || typeof ctx !== "object") continue;
+      const kind = String(ctx.kind || "context").trim();
+      const name = String(ctx.name || "").trim();
+      const label = String(ctx.label || name || kind).trim();
+      out.push({
+        ...(ctx.id ? { id: String(ctx.id) } : {}),
+        kind,
+        ...(name ? { name } : {}),
+        label,
+        ...(ctx.summary ? { summary: String(ctx.summary).slice(0, 240) } : {}),
+        ...(ctx.path ? { path: String(ctx.path) } : {}),
+        ...(ctx.source ? { source: String(ctx.source) } : {}),
+        ...(ctx.scope ? { scope: String(ctx.scope) } : {}),
+        ...(ctx.transport ? { transport: String(ctx.transport) } : {}),
+        ...(ctx.description ? { description: String(ctx.description).slice(0, 240) } : {}),
+        ...(ctx.truncated ? { truncated: true } : {}),
+        ...(Number.isFinite(Number(ctx.estimatedTokens)) ? { estimatedTokens: Number(ctx.estimatedTokens) } : {}),
+      });
+    }
+    return out;
+  }
+
+  _recordTurnOutcome({
+    chat,
+    member,
+    turnId = "",
+    provider = "",
+    model = "",
+    usage = null,
+    compacted = false,
+    recached = false,
+    durationMs = 0,
+    status = "completed",
+    errorMessage = "",
+  } = {}) {
+    const resolvedProvider = normalizeProviderId(provider || member?.provider);
+    const resolvedModel = String(model || "").trim();
+    const resolvedTurnId = String(turnId || "").trim() || `turn_${this._now()}`;
+    const hasUsageTokens = Boolean(
+      usage &&
+        (Number(usage.inputTokens || 0) > 0 ||
+          Number(usage.outputTokens || 0) > 0 ||
+          Number(usage.thinkingTokens || usage.reasoningTokens || 0) > 0 ||
+          Number(usage.cacheWriteTokens || 0) > 0 ||
+          Number(usage.cachedTokens || usage.cacheReadTokens || 0) > 0),
+    );
+    if (this.usageLedger && typeof this.usageLedger.recordTurnUsage === "function" && hasUsageTokens) {
+      try {
+        this.usageLedger.recordTurnUsage({
+          eventKey: `${chat?.id || ""}:${member?.id || ""}:${resolvedTurnId}`,
+          ts: this._now(),
+          chatId: chat?.id || "",
+          chatTitle: chat?.title || "",
+          projectId: chat?.projectId || "",
+          memberId: member?.id || "",
+          memberLabel: member?.label || member?.role || "",
+          role: member?.role || "custom",
+          provider: resolvedProvider,
+          model: resolvedModel,
+          turnId: resolvedTurnId,
+          inputTokens: Number(usage.inputTokens || 0),
+          outputTokens: Number(usage.outputTokens || 0),
+          reasoningTokens: Number(usage.thinkingTokens ?? usage.reasoningTokens ?? 0),
+          cacheWriteTokens: Number(usage.cacheWriteTokens || 0),
+          cacheReadTokens: Number(usage.cachedTokens ?? usage.cacheReadTokens ?? 0),
+          contextTokens: Number(usage.contextTokens || 0),
+          contextWindowMax: Number(usage.contextWindowMax || 0),
+          compacted: Boolean(compacted),
+          recached: Boolean(recached),
+          durationMs: Math.max(0, Number(durationMs || usage.durationMs || 0)),
+        });
+      } catch {
+        // Usage accounting must never break turn lifecycle
+      }
+    }
+    try {
+      this.quotaCollector?.notifyTurnCompleted?.(resolvedProvider);
+    } catch {
+      // Quota notification must never break turn lifecycle
+    }
+    const hookEvent =
+      status === "interrupted"
+        ? "session.turn.interrupted"
+        : status === "failed"
+          ? "session.turn.failed"
+          : "session.turn.completed";
+    this._emitHookEvent(hookEvent, {
+      chatId: chat?.id || "",
+      projectId: chat?.projectId || "",
+      memberId: member?.id || "",
+      memberLabel: member?.label || "",
+      role: member?.role || "custom",
+      provider: resolvedProvider,
+      model: resolvedModel,
+      turnId: resolvedTurnId,
+      durationMs: Math.max(0, Number(durationMs || 0)),
+      compacted: Boolean(compacted),
+      ...(errorMessage ? { error: String(errorMessage).slice(0, 300) } : {}),
+      ...(usage
+        ? {
+            usage: {
+              inputTokens: Number(usage.inputTokens || 0),
+              outputTokens: Number(usage.outputTokens || 0),
+              totalTokens: Number(usage.totalTokens || 0),
+              contextTokens: Number(usage.contextTokens || 0),
+              contextWindowMax: Number(usage.contextWindowMax || 0),
+              contextUsagePct: Number(usage.contextUsagePct || 0),
+            },
+          }
+        : {}),
+    });
+  }
+
   _handlePermissionGuardEvent(ev) {
     if (!ev || typeof ev !== "object") return;
     const evType = String(ev.type || "").trim();
     const chatId = String(ev.chatId || "").trim();
     if (evType === "permission_requested") {
       this._emit("permission_requested", ev);
+      this._emitHookEvent("session.request.opened", {
+        requestType: "permission",
+        chatId,
+        reqId: String(ev.reqId || ""),
+        memberId: String(ev.memberId || ""),
+        toolName: String(ev.toolName || ""),
+      });
     } else if (evType === "permission_decided") {
       this._lastGuardDecidedReqId = String(ev.reqId || "");
       this._emit("permission_decided", ev);
+      this._emitHookEvent("session.request.closed", {
+        requestType: "permission",
+        chatId,
+        reqId: String(ev.reqId || ""),
+        outcome: "decided",
+      });
     } else if (evType === "permission_timeout" || evType === "permission_cancelled" || evType === "permission_audit") {
       this._emit(evType, ev);
+      if (evType !== "permission_audit") {
+        this._emitHookEvent("session.request.closed", {
+          requestType: "permission",
+          chatId,
+          reqId: String(ev.reqId || ""),
+          outcome: evType,
+        });
+      }
     }
     if (chatId) {
       const chat = this._getRawChat(chatId);
@@ -2638,6 +2807,22 @@ export class CollabChatManager {
     if (deps.providerRegistry) {
       this.providerRegistry = deps.providerRegistry;
       this.deps.providerRegistry = deps.providerRegistry;
+    }
+    if (deps.usageLedger !== undefined) {
+      this.usageLedger = deps.usageLedger || null;
+      this.deps.usageLedger = this.usageLedger;
+    }
+    if (deps.quotaCollector !== undefined) {
+      this.quotaCollector = deps.quotaCollector || null;
+      this.deps.quotaCollector = this.quotaCollector;
+    }
+    if (deps.standardHooks !== undefined) {
+      this.standardHooks = deps.standardHooks || null;
+      this.deps.standardHooks = this.standardHooks;
+    }
+    if (deps.deliveryJournal !== undefined) {
+      this.deliveryJournal = deps.deliveryJournal || null;
+      this.deps.deliveryJournal = this.deliveryJournal;
     }
     if (this.deps.worktreeManager) {
       this.deps.worktreeManager.getOccupiedPaths = (excludeOwnerId) => this.getOccupiedRepoPaths(excludeOwnerId);
@@ -4090,6 +4275,12 @@ export class CollabChatManager {
       pinnedAt,
       workspaceId: String(c.workspaceId || "").trim(),
       defaultCwd: String(c.defaultCwd || ""),
+      ...(() => {
+        const storedId = String(c.projectId || "").trim();
+        const storedLabel = String(c.projectLabel || "").trim();
+        if (storedId) return { projectId: storedId, projectLabel: storedLabel };
+        return this._resolveChatProject(c.defaultCwd);
+      })(),
       permissionMode: normalizePermissionMode(c.permissionMode, "full_auto"),
       previewDomain,
       worktree: c.worktree && typeof c.worktree === "object" ? c.worktree : null,
@@ -4870,6 +5061,8 @@ export class CollabChatManager {
         updatedAt: c.updatedAt,
         createdAt: c.createdAt,
         defaultCwd: c.defaultCwd,
+        projectId: c.projectId || "",
+        projectLabel: c.projectLabel || "",
         linkedSession: c.linkedSession || null,
         lastMessagePreview: c.lastMessagePreview || null,
         members: c.members,
@@ -5124,6 +5317,7 @@ export class CollabChatManager {
     initialPrompt = "",
     initialAttachments = [],
     initialChatRefs = [],
+    composerContexts = [],
     moderatorModel = "",
     moderatorEffort = "",
     moderatorMode = "",
@@ -5212,6 +5406,10 @@ export class CollabChatManager {
       );
     }
 
+    const initialComposerContexts = Array.isArray(composerContexts)
+      ? composerContexts.filter((c) => c && typeof c === "object")
+      : [];
+    const projInfo = this._resolveChatProject(resolvedDefaultCwd);
     const chat = {
       id: chatId,
       title: cleanTitle,
@@ -5220,6 +5418,8 @@ export class CollabChatManager {
       pinnedAt: 0,
       workspaceId: resolvedWorkspaceId,
       defaultCwd: resolvedDefaultCwd,
+      projectId: projInfo.projectId,
+      projectLabel: projInfo.projectLabel,
       provider: effectiveChatProvider,
       permissionMode: effectivePermissionMode,
       previewDomain: resolvedDomain,
@@ -5277,8 +5477,15 @@ export class CollabChatManager {
       chat: formattedCreated,
       summary: this._formatChatForApi(chat, { includeTimeline: false }),
     });
+    this._emitHookEvent("session.created", {
+      chatId: chat.id,
+      title: chat.title,
+      projectId: chat.projectId || "",
+      projectLabel: chat.projectLabel || "",
+      provider: effectiveChatProvider,
+    });
 
-    if (promptStr || cleanInitialAttachments.length > 0) {
+    if (promptStr || cleanInitialAttachments.length > 0 || initialComposerContexts.length > 0) {
       const kick = () => {
         if (directToModerator) {
           if (!promptStr) return Promise.resolve(null);
@@ -5291,6 +5498,7 @@ export class CollabChatManager {
         return Promise.resolve(
           this.sendOwnerMessage(chat.id, promptStr, {
             attachments: cleanInitialAttachments,
+            composerContexts: initialComposerContexts,
             mode: mod.mode,
           }),
         ).catch((err) => {
@@ -5342,6 +5550,9 @@ export class CollabChatManager {
     }
     if (hasExplicitDefaultCwd) {
       chat.defaultCwd = patch.defaultCwd.trim();
+      const proj = this._resolveChatProject(chat.defaultCwd);
+      chat.projectId = proj.projectId;
+      chat.projectLabel = proj.projectLabel;
     }
     if (patch.workspaceId !== undefined) {
       const rawWsId = String(patch.workspaceId || "").trim();
@@ -7308,31 +7519,63 @@ export class CollabChatManager {
     return out.replace(/^[，,：:\s]+/, "").replace(/\s{2,}/g, " ").trim();
   }
 
+  async sendUserMessage(chatId, text, opts = {}) {
+    return this.sendOwnerMessage(chatId, text, opts);
+  }
+
+  async queueUserMessage(chatId, text, opts = {}) {
+    return this.sendOwnerMessage(chatId, text, { ...opts, delivery: "queue", interrupt: false });
+  }
+
+  async steerUserMessage(chatId, text, opts = {}) {
+    return this.sendOwnerMessage(chatId, text, { ...opts, delivery: "steer", interrupt: true });
+  }
+
   async sendOwnerMessage(
     chatId,
     text,
-    { interrupt = false, clearQueue = false, mentions = [], replyTo = null, attachments = [], chatRefs = [], mode = "" } = {},
+    {
+      interrupt = false,
+      clearQueue = false,
+      mentions = [],
+      replyTo = null,
+      attachments = [],
+      chatRefs = [],
+      mode = "",
+      composerContexts = [],
+      requestId = "",
+      delivery = "queue",
+    } = {},
   ) {
     const chat = this._getRawChat(chatId);
     if (!chat) throw new Error(`协作对话不存在: ${chatId}`);
 
     const cleanAttachments = this._mergeAndEnrichAttachments(attachments, chatRefs);
+    const cleanComposerContexts = Array.isArray(composerContexts)
+      ? composerContexts.filter((c) => c && typeof c === "object")
+      : [];
+    const composerContextSummaries = this._summarizeComposerContexts(cleanComposerContexts);
+    const deliveryMode = String(delivery || "queue").trim().toLowerCase() === "steer" ? "steer" : "queue";
+    const effectiveInterrupt = Boolean(interrupt) || deliveryMode === "steer";
+    const cleanRequestId = typeof requestId === "string" ? requestId.trim() : "";
+
     const cleanRaw = String(text ?? "").trim();
-    if (!cleanRaw && cleanAttachments.length === 0) throw new Error("消息内容或附件不能同时为空");
+    if (!cleanRaw && cleanAttachments.length === 0 && cleanComposerContexts.length === 0) {
+      throw new Error("消息内容或附件不能同时为空");
+    }
     const hasElement = cleanAttachments.some((a) => a.kind === "element");
     const hasChatRef = cleanAttachments.some((a) => a.kind === "chat_ref");
     const clean =
       cleanRaw ||
-      (hasElement && hasChatRef
-        ? "请结合附带的引用对话上下文与页面元素引用进行排查、分析与推进。"
-        : hasElement
-          ? "请查看附带的页面元素引用及备注并进行排查或修改。"
-          : hasChatRef
-            ? "请结合附带的引用对话上下文进行分析与推进。"
-            : `请查看附带的 ${cleanAttachments.length} 个附件并分析。`);
-
-    // Owner input always resets unread counter
-    chat.unreadCount = 0;
+      (cleanComposerContexts.length > 0 && cleanAttachments.length === 0
+        ? "请结合所选 Skill、规则与附带的上下文完成当前任务。"
+        : hasElement && hasChatRef
+          ? "请结合附带的引用对话上下文与页面元素引用进行排查、分析与推进。"
+          : hasElement
+            ? "请查看附带的页面元素引用及备注并进行排查或修改。"
+            : hasChatRef
+              ? "请结合附带的引用对话上下文进行分析与推进。"
+              : `请查看附带的 ${cleanAttachments.length} 个附件并分析。`);
 
     const normalizedReplyTo = this._enrichReplyTo(chat, replyTo);
     const { mentions: resolvedMentions, targets } = this._resolveOwnerRouting(
@@ -7341,6 +7584,47 @@ export class CollabChatManager {
       mentions,
       normalizedReplyTo,
     );
+
+    // Idempotent delivery journal gate before mutating timeline or enqueueing turns
+    let journalReceipt = null;
+    if (cleanRequestId && this.deliveryJournal && typeof this.deliveryJournal.beginAttempt === "function") {
+      const attempt = this.deliveryJournal.beginAttempt({
+        requestId: cleanRequestId,
+        chatId: chat.id,
+        targetMemberId: targets.map((t) => t.id).join(","),
+        delivery: deliveryMode,
+        payload: {
+          text: cleanRaw,
+          mentions: resolvedMentions.map((m) => m.memberId || m.label),
+          mode: String(mode || ""),
+          attachments: cleanAttachments.map((a) => a.id || a.name || a.kind),
+          composerContexts: composerContextSummaries,
+        },
+        sender: { role: "owner", label: "我" },
+      });
+      if (attempt?.duplicate) {
+        return {
+          ok: true,
+          duplicate: true,
+          requestId: cleanRequestId,
+          receipt: attempt.receipt,
+          routedTargets: targets.map((t) => ({ memberId: t.id, role: t.role, label: t.label })),
+          chat: this._formatChatForApi(chat),
+        };
+      }
+      journalReceipt = attempt?.receipt || null;
+    }
+
+    this._emitHookEvent("session.message.sending", {
+      chatId: chat.id,
+      projectId: chat.projectId || "",
+      requestId: cleanRequestId,
+      delivery: deliveryMode,
+      targetMemberIds: targets.map((t) => t.id),
+    });
+
+    // Owner input always resets unread counter
+    chat.unreadCount = 0;
 
     // Direct owner message routed to a member supersedes any pending askUserQuestion from that member.
     const routedMemberIds = new Set(targets.map((t) => t.id));
@@ -7364,6 +7648,8 @@ export class CollabChatManager {
       sender: { memberId: "owner", role: "owner", label: "我", roleTag: "" },
       text: cleanRaw,
       ...(cleanAttachments.length ? { attachments: cleanAttachments } : {}),
+      ...(composerContextSummaries.length ? { composerContexts: composerContextSummaries } : {}),
+      ...(deliveryMode === "steer" ? { delivery: "steer" } : {}),
       ...(mode && VALID_MODES.has(mode) && mode !== "auto" ? { mode } : {}),
       ...(resolvedMentions.length ? { mentions: resolvedMentions } : {}),
       ...(normalizedReplyTo ? { replyTo: normalizedReplyTo } : {}),
@@ -7379,7 +7665,8 @@ export class CollabChatManager {
               ? `[引用对话:${a.title || a.name || a.chatId}]`
               : `[附件:${a.name}]`,
         )
-        .join(" ");
+        .join(" ") ||
+      composerContextSummaries.map((c) => `[${c.kind}:${c.label || c.name}]`).join(" ");
     const answerReplyTo = {
       id: ownerEntry.id,
       author: "我",
@@ -7399,14 +7686,21 @@ export class CollabChatManager {
     );
     const extraBlocks = [attachmentBlock, chatRefBlock].filter(Boolean).join("\n\n");
     const quotePrefix = normalizedReplyTo ? `[引用 ${normalizedReplyTo.author}：${normalizedReplyTo.snippet}]\n` : "";
+    const compiledContext = cleanComposerContexts.length
+      ? compileComposerContextBlock(stripped, cleanComposerContexts)
+      : null;
+    const effectiveUserText = compiledContext ? compiledContext.text : stripped;
 
     const promises = [];
+    let enqueuedCount = 0;
+    let lastDispatchError = null;
     for (const target of targets) {
       if (target.engine === "mr_gateway") {
         // Owner @MR评审 directly -> dispatch as outbound external review group message (or control intent)
+        enqueuedCount += 1;
         promises.push(
           this._handleMessageToMrGateway(chat, target, {
-            text: stripped,
+            text: effectiveUserText,
             fromLabel: "我",
             replyTo: answerReplyTo,
           }),
@@ -7418,29 +7712,84 @@ export class CollabChatManager {
           effectiveMode === "plan"
             ? "[执行模式：Plan 规划模式 — 请先调研分析并输出结构化方案与步骤，暂不要直接修改代码]\n"
             : "";
-        const promptBody = `${planHeader}${quotePrefix}${stripped}${extraBlocks ? `\n\n${extraBlocks}` : ""}`;
-        promises.push(
-          this._enqueueMemberTurn(chat.id, target.id, {
+        const steerHeader =
+          deliveryMode === "steer"
+            ? "[优先纠偏消息（Steer）— 请优先按最新指令调整当前工作方向]\n"
+            : "";
+        const promptBody = `${steerHeader}${planHeader}${quotePrefix}${effectiveUserText}${extraBlocks ? `\n\n${extraBlocks}` : ""}`;
+        try {
+          const jobPromise = this._enqueueMemberTurn(chat.id, target.id, {
             triggerPrompt: promptBody,
             originalTriggerPrompt: stripped,
             fromLabel: "我",
             ownerEntryId: ownerEntry.id,
             replyToForAnswer: targets.length > 1 || Boolean(normalizedReplyTo) ? answerReplyTo : null,
-            interrupt: Boolean(interrupt),
+            interrupt: effectiveInterrupt,
             clearQueue: Boolean(clearQueue),
-            interruptReason: "收到主人发出的优先打断消息",
+            interruptReason:
+              deliveryMode === "steer" ? "收到主人发出的优先纠偏消息（Steer）" : "收到主人发出的优先打断消息",
             isAutoHandoff: false,
             modeOverride: effectiveMode,
             attachments: cleanAttachments,
             mentionedMembers: targets,
-          }),
-        );
+          });
+          enqueuedCount += 1;
+          promises.push(jobPromise);
+        } catch (enqueueErr) {
+          lastDispatchError = enqueueErr;
+          promises.push(Promise.reject(enqueueErr));
+        }
       }
+    }
+
+    if (enqueuedCount > 0) {
+      if (cleanRequestId && this.deliveryJournal && typeof this.deliveryJournal.markDelivered === "function") {
+        try {
+          journalReceipt = this.deliveryJournal.markDelivered(cleanRequestId, {
+            turnId: ownerEntry.id,
+            channel: deliveryMode,
+          });
+        } catch {
+          // Journal persistence failure must not break message delivery
+        }
+      }
+      this._emitHookEvent("session.message.delivered", {
+        chatId: chat.id,
+        projectId: chat.projectId || "",
+        requestId: cleanRequestId,
+        delivery: deliveryMode,
+        ownerEntryId: ownerEntry.id,
+        targetMemberIds: targets.map((t) => t.id),
+      });
+    } else {
+      const failReason = String(lastDispatchError?.message || "未找到可投递的目标成员");
+      if (cleanRequestId && this.deliveryJournal && typeof this.deliveryJournal.markFailed === "function") {
+        try {
+          journalReceipt = this.deliveryJournal.markFailed(cleanRequestId, {
+            code: "DELIVERY_REJECTED",
+            reason: failReason,
+            uncertain: false,
+          });
+        } catch {
+          // Ignore journal error
+        }
+      }
+      this._emitHookEvent("session.message.failed", {
+        chatId: chat.id,
+        projectId: chat.projectId || "",
+        requestId: cleanRequestId,
+        delivery: deliveryMode,
+        error: failReason,
+      });
     }
 
     await Promise.allSettled(promises);
     return {
       ownerEntry,
+      ...(cleanRequestId ? { requestId: cleanRequestId } : {}),
+      ...(journalReceipt ? { receipt: journalReceipt } : {}),
+      delivery: deliveryMode,
+      ...(composerContextSummaries.length ? { composerContexts: composerContextSummaries } : {}),
       routedTargets: targets.map((t) => ({ memberId: t.id, role: t.role, label: t.label })),
       chat: this._formatChatForApi(chat),
     };
@@ -7542,6 +7891,14 @@ export class CollabChatManager {
       chatTitle: chat.title || "",
       question: normalized,
     });
+    this._emitHookEvent("session.request.opened", {
+      requestType: "question",
+      chatId: chat.id,
+      projectId: chat.projectId || "",
+      questionId: normalized.id,
+      memberId: normalized.memberId,
+      memberRole: normalized.memberRole,
+    });
     return {
       question: normalized,
       chat: this._formatChatForApi(chat),
@@ -7589,6 +7946,14 @@ export class CollabChatManager {
       routedMemberId: target?.id || "",
       routedMemberLabel: target?.label || "",
       routedFallback,
+    });
+    this._emitHookEvent("session.request.closed", {
+      requestType: "question",
+      chatId: chat.id,
+      projectId: chat.projectId || "",
+      questionId: qid,
+      outcome: "answered",
+      memberId: prompt.memberId || "",
     });
 
     chat.unreadCount = 0;
@@ -7690,6 +8055,14 @@ export class CollabChatManager {
     const dismissedRecord = this._archiveQuestionRecord(chat, removed, "dismissed", {
       dismissedAt: Date.now(),
       reason,
+    });
+    this._emitHookEvent("session.request.closed", {
+      requestType: "question",
+      chatId: chat.id,
+      projectId: chat.projectId || "",
+      questionId: qid,
+      outcome: "dismissed",
+      memberId: removed.memberId || "",
     });
     chat.updatedAt = Date.now();
     this._emitChatUpdated(chat, { persist: true });
@@ -8814,6 +9187,15 @@ export class CollabChatManager {
           chat.updatedAt,
         );
         this._emitChatUpdated(chat, { deltaCovered: true });
+        this._emitHookEvent("session.turn.started", {
+          chatId: chat.id,
+          projectId: chat.projectId || "",
+          memberId: member.id,
+          memberLabel: member.label,
+          role: member.role,
+          provider: normalizeProviderId(member.provider),
+          turnId: `${rt.turnSeq}`,
+        });
 
         let worktreePrepared = false;
         let checkpointCaptured = false;
@@ -10116,6 +10498,17 @@ export class CollabChatManager {
             }
 
             recordTurnTelemetry({ failed: !finalCheck.ok });
+            this._recordTurnOutcome({
+              chat,
+              member,
+              turnId: String(msgEntry.id || rt.turnSeq),
+              provider: normalizeProviderId(member.provider),
+              model: effectiveModel,
+              usage: turnUsage,
+              compacted: Boolean(autoCompacted),
+              durationMs: elapsedMs,
+              status: finalCheck.ok ? "completed" : "failed",
+            });
             job.resolve({
               entry: msgEntry,
               chat: this._formatChatForApi(chat),
@@ -10213,6 +10606,17 @@ export class CollabChatManager {
               if (job.batchId && job.batchTaskId) {
                 this._settleBatchTask(chat, job.batchId, job.batchTaskId, "aborted", err.message || "手动中止");
               }
+              this._recordTurnOutcome({
+                chat,
+                member,
+                turnId: String(rt.turnSeq),
+                provider: normalizeProviderId(member.provider),
+                model: this.getEffectiveModel(member, chat),
+                usage: rt.liveUsage || null,
+                durationMs: Date.now() - startedAt,
+                status: "interrupted",
+                errorMessage: err?.message || "手动中止",
+              });
               job.resolve({ aborted: true, chat: this._formatChatForApi(chat) });
               break;
             }
@@ -10427,6 +10831,17 @@ export class CollabChatManager {
             }
 
             recordTurnTelemetry({ failed: true });
+            this._recordTurnOutcome({
+              chat,
+              member,
+              turnId: String(rt.turnSeq),
+              provider: normalizeProviderId(member.provider),
+              model: this.getEffectiveModel(member, chat),
+              usage: rt.liveUsage || null,
+              durationMs: failedElapsedMs,
+              status: "failed",
+              errorMessage: err?.message || "执行失败",
+            });
             job.reject(err);
             break;
           } finally {
@@ -16407,6 +16822,15 @@ export class CollabChatManager {
           usedFallbackSummary,
           ...(triggerUsage ? { triggerUsage } : {}),
           chat: formattedChat,
+        });
+        this._emitHookEvent("session.context.compacted", {
+          chatId: chat.id,
+          projectId: chat.projectId || "",
+          memberId: member.id,
+          memberLabel: member.label,
+          role: member.role,
+          mode: normalizedMode,
+          usedFallbackSummary,
         });
 
         return {

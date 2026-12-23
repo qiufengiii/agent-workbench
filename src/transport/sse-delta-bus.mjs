@@ -467,7 +467,7 @@ export class SseDeltaBus {
    * unfocused (wildcard) subscriber that receives events for all chats until
    * `setClientFocus()` narrows its scope.
    */
-  registerClient(clientId, res, { activeChatIds = [], supportsDelta = true } = {}) {
+  registerClient(clientId, res, { activeChatIds = [], supportsDelta = true, scope = "full" } = {}) {
     const id = String(clientId || "").trim();
     if (!id) throw new Error("registerClient requires a non-empty clientId");
     if (!res || typeof res.write !== "function") {
@@ -481,11 +481,13 @@ export class SseDeltaBus {
     const focusSet = normalizeChatIdSet(activeChatIds);
     const hasWildcard = focusSet.has("*");
     if (hasWildcard) focusSet.clear();
+    const normScope = scope === "light" || scope === "list" ? scope : "full";
 
     const record = {
       id,
       res,
       supportsDelta: Boolean(supportsDelta),
+      scope: normScope,
       activeChatIds: focusSet,
       focusDeclared: !hasWildcard && focusSet.size > 0,
       registeredAt: this._now(),
@@ -514,9 +516,27 @@ export class SseDeltaBus {
     return {
       clientId: id,
       supportsDelta: record.supportsDelta,
+      scope: record.scope,
       activeChatIds: Array.from(record.activeChatIds),
       focusDeclared: record.focusDeclared,
     };
+  }
+
+  setClientScope(clientId, scope = "full") {
+    const record = this._clients.get(String(clientId || "").trim());
+    if (!record) return false;
+    record.scope = scope === "light" || scope === "list" ? scope : "full";
+    return true;
+  }
+
+  emitQuietClock({ revision = 0, ts = this._now(), event = "sync_tick" } = {}) {
+    const targets = [];
+    for (const client of this._clients.values()) {
+      if (client.scope === "light" || client.scope === "list") targets.push(client);
+    }
+    if (targets.length === 0) return { recipients: 0, bytesSent: 0, frameBytes: 0 };
+    const frame = formatSseFrame(event, { revision: Number(revision) || 0, ts, quiet: true });
+    return this._writeFrameToTargets(targets, frame, { droppable: true, isLegacy: false });
   }
 
   unregisterClient(clientId) {
@@ -1321,7 +1341,10 @@ export class SseDeltaBus {
     const targets = [];
     const unfocusedDeltaTargets = [];
     for (const client of this._clients.values()) {
-      if (forceAll || !client.supportsDelta) {
+      const isLightweight = client.scope === "light" || client.scope === "list";
+      if (isLightweight && (!chatId || !this._isClientInterestedInChat(client, chatId))) {
+        unfocusedDeltaTargets.push(client);
+      } else if (forceAll || !client.supportsDelta) {
         targets.push(client);
       } else if (includeFocusedDelta && chatId && this._isClientInterestedInChat(client, chatId)) {
         targets.push(client);
@@ -1414,10 +1437,12 @@ export class SseDeltaBus {
 
     let deltaClientCount = 0;
     let legacyClientCount = 0;
+    let lightClientCount = 0;
     let backpressureActiveClients = 0;
     for (const client of this._clients.values()) {
       if (client.supportsDelta) deltaClientCount++;
       else legacyClientCount++;
+      if (client.scope === "light" || client.scope === "list") lightClientCount++;
       if (this._backpressure.isBackpressured(client.res)) backpressureActiveClients++;
     }
 
@@ -1444,6 +1469,7 @@ export class SseDeltaBus {
       clientCount: this._clients.size,
       deltaClientCount,
       legacyClientCount,
+      lightClientCount,
     };
   }
 

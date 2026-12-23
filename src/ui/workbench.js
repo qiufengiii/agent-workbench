@@ -2051,6 +2051,8 @@
     "[data-slash-popover]:not(.hidden)",
     "[data-mention-popover]:not(.hidden)",
     "[data-queue-popover]:not(.hidden)",
+    "[data-cp-hash-popover]:not(.hidden)",
+    "[data-cp-chip-popover]:not(.hidden)",
     ".wb-ov-menu:not(.hidden)",
   ];
 
@@ -2114,6 +2116,7 @@
     if (document.querySelector(".modal-backdrop:not(.hidden)")) return true;
     if (document.querySelector(".cref-modal-backdrop:not(.hidden)")) return true;
     if (document.querySelector("#t3ImageLightbox:not(.hidden)")) return true;
+    if (document.querySelector(".cp-overlay:not(.hidden)")) return true;
     return false;
   }
 
@@ -4782,7 +4785,7 @@
         <div class="wb-ov-head">
           <span class="wb-ov-title">概览</span>
           <div class="wb-ov-head-actions">
-            <button type="button" class="wb-ov-icon-btn active" data-ov-unpin title="取消固定概览卡片（可从顶栏随时恢复）" aria-label="取消固定">
+            <button type="button" class="wb-ov-icon-btn active" data-ov-unpin title="取消固定" aria-label="取消固定">
               ${WB_SVG.pin}
             </button>
             <button type="button" class="wb-ov-icon-btn" data-ov-menu-btn title="更多操作" aria-label="更多操作">
@@ -7227,7 +7230,7 @@
           <div class="wb-diff-comment-editor-head">
             <span class="mono">${WB_SVG.comment}<span>${draft.editingId ? "编辑批注" : "添加行内批注"} · ${esc(filePath)} (${draft.endIdx - draft.startIdx + 1} 行)</span></span>
           </div>
-          <textarea class="wb-diff-comment-textarea" data-diff-comment-input rows="3" placeholder="输入对该段变更的修改建议或评审意见（Cmd/Ctrl+Enter 保存）...">${esc(draft.text || "")}</textarea>
+          <textarea class="wb-diff-comment-textarea" data-diff-comment-input rows="3" placeholder="输入评审意见…">${esc(draft.text || "")}</textarea>
           <div class="wb-diff-comment-editor-foot">
             <button type="button" class="wb-btn" data-cancel-diff-comment>取消</button>
             <button type="button" class="wb-btn primary" data-save-diff-comment>${draft.editingId ? "更新批注" : "保存批注"}</button>
@@ -7258,7 +7261,7 @@
     } else if (cs.diffError) {
       contentHtml = `<div class="wb-empty" style="color:var(--red-fg)"><span>${esc(cs.diffError)}</span><button type="button" class="wb-btn" data-wb-diff-refresh>重试</button></div>`;
     } else if (!diff) {
-      contentHtml = '<div class="wb-empty">点击刷新加载代码变更</div>';
+      contentHtml = '<div class="wb-empty">暂无代码变更</div>';
     } else if (!diff.isGitRepo) {
       contentHtml = `<div class="wb-empty"><span>当前目录不是 Git 仓库</span><span class="mono">${esc(diff.cwd || "")}</span></div>`;
     } else if (!diff.files?.length) {
@@ -7325,7 +7328,7 @@
               })
               .join("");
             if (f.truncated) {
-              hunksHtml += '<div class="muted" style="padding:6px 12px;font-size:11px;">部分变更行已截断，可点击右上角「预览」查看完整文件</div>';
+              hunksHtml += '<div class="muted" style="padding:6px 12px;font-size:11px;">部分变更行已截断</div>';
             }
           }
 
@@ -7405,7 +7408,7 @@
                     </div>`
            }
            <div class="wb-git-branch-create">
-             <input type="text" class="wb-git-branch-input" data-wb-new-branch-input value="${esc(cs.diffNewBranchName || "")}" placeholder="新分支名 (例如 feat/xxx)..." autocomplete="off" spellcheck="false" />
+             <input type="text" class="wb-git-branch-input" data-wb-new-branch-input value="${esc(cs.diffNewBranchName || "")}" placeholder="新分支名" autocomplete="off" spellcheck="false" />
              <button type="button" class="wb-btn primary" data-wb-create-branch-btn>新建</button>
            </div>
          </div>`
@@ -7413,7 +7416,7 @@
 
     const commitPanelHtml = cs.diffCommitOpen && diff?.isGitRepo
       ? `<div class="wb-commit-panel" data-wb-commit-panel>
-           <textarea class="wb-diff-comment-textarea" data-wb-commit-msg rows="2" placeholder="输入提交说明 (Cmd/Ctrl+Enter 快速提交)...">${esc(cs.diffCommitMsg || "")}</textarea>
+           <textarea class="wb-diff-comment-textarea" data-wb-commit-msg rows="2" placeholder="提交说明…">${esc(cs.diffCommitMsg || "")}</textarea>
            <div class="wb-commit-panel-foot">
              <label class="wb-commit-check">
                <input type="checkbox" data-wb-commit-stage-all ${cs.diffCommitStageAll ? "checked" : ""} />
@@ -7449,7 +7452,7 @@
           diff?.isGitRepo
             ? `<div class="wb-diff-summary-bar" style="position:relative;">
                  <div class="wb-diff-branch-wrap">
-                   <button type="button" class="wb-git-branch-trigger" data-wb-branch-btn title="点击切换或新建 Git 分支">
+                   <button type="button" class="wb-git-branch-trigger" data-wb-branch-btn title="切换或新建分支">
                      ${WB_SVG.gitBranch}
                      <span class="mono truncate">${esc(branchLabel)}</span>
                      ${WB_SVG.chevDown}
@@ -8385,7 +8388,7 @@
               </div>
             </div>
             <div class="wb-md-sel-editor hidden" data-wb-md-sel-editor>
-              <textarea class="wb-diff-comment-textarea" data-wb-md-note-input rows="2" placeholder="输入对该段文档/方案的批注意见（Cmd/Ctrl+Enter 加入批注）..."></textarea>
+              <textarea class="wb-diff-comment-textarea" data-wb-md-note-input rows="2" placeholder="输入批注意见…"></textarea>
               <div class="wb-diff-comment-editor-foot">
                 <button type="button" class="wb-btn" data-wb-md-note-cancel>取消</button>
                 <button type="button" class="wb-btn" data-wb-md-note-add>加入批注队列</button>
@@ -8913,10 +8916,10 @@
     const customForm = cs.startServerOpen
       ? `<div class="wb-inline-form" style="margin:2px 0 0;">
            <div class="wb-inline-form-row">
-             <input type="text" class="input mono" data-wb-srv-cmd placeholder="自定义隔离命令（支持 {{domain}} / {{port}}）" />
+             <input type="text" class="input mono" data-wb-srv-cmd placeholder="命令（支持 {{domain}} / {{port}}）" />
            </div>
            <div class="wb-inline-form-row">
-             <input type="text" class="input" data-wb-srv-name placeholder="服务名称（可选，如 隔离前端服）" />
+             <input type="text" class="input" data-wb-srv-name placeholder="服务名称（可选）" />
              <button type="button" class="wb-btn primary" data-wb-srv-submit>按域名启动</button>
              <button type="button" class="wb-btn" data-wb-srv-static-now title="零配置静态文件服务">静态预览</button>
            </div>
@@ -8975,7 +8978,7 @@
             </div>`;
           })
           .join("")
-      : '<div class="muted" style="font-size:11.6px;">当前对话暂无运行中的预览服务</div>';
+      : '<div class="muted" style="font-size:11.6px;">暂无运行中的服务</div>';
 
     return `
       <div class="wb-server-box" data-wb-servers-box>
@@ -9280,7 +9283,7 @@
                <option value="evidence">截图 / 录屏佐证</option>
                <option value="artifact">重要文件 / MR</option>
              </select>
-             <input type="text" class="input" data-wb-add-title placeholder="标题（可选，自动识别）" />
+             <input type="text" class="input" data-wb-add-title placeholder="标题（可选）" />
            </div>
            <div class="wb-inline-form-row">
              <input type="text" class="input mono" data-wb-add-target placeholder="本地文件路径 (/Users/...) 或 URL (https://...)" />
@@ -9353,8 +9356,8 @@
     const primaryListHtml = primaryFiltered.length
       ? `<div class="wb-res-list" data-wb-res-primary-list>${primaryFiltered.map((r) => renderResourceRowHtml(r)).join("")}</div>`
       : secondaryFiltered.length
-        ? '<div class="wb-res-quiet-note">暂无交付级资源，自动捕获的过程记录已折叠在下方。</div>'
-        : '<div class="wb-empty">当前分类下暂无资源，Agent 登记文档、预览或佐证后会展示在此，也可手动添加。</div>';
+        ? '<div class="wb-res-quiet-note">暂无交付级资源</div>'
+        : '<div class="wb-empty">暂无资源</div>';
 
     const processOpen = Boolean(cs.resourcesProcessOpen);
     const processSectionHtml = secondaryFiltered.length
@@ -9362,7 +9365,6 @@
            <button type="button" class="wb-res-process-toggle" data-wb-res-toggle-process aria-expanded="${processOpen ? "true" : "false"}">
              <span class="wb-res-process-chev" aria-hidden="true">${WB_SVG.chevRight}</span>
              <span class="wb-res-process-label">过程记录 (${secondaryFiltered.length})</span>
-             <span class="wb-res-process-hint">自动捕获的命令与临时链接</span>
            </button>
            ${
              processOpen
@@ -10749,7 +10751,7 @@
         helperBar.classList.remove("hidden", "is-error");
         helperBar.classList.add("is-inspect");
         if (msgEl) {
-          msgEl.textContent = "选取元素模式：点击页面元素并备注，将加入底部对话框";
+          msgEl.textContent = "点击页面元素添加备注";
         }
         if (exitBtn) exitBtn.classList.remove("hidden");
       } else {
@@ -10835,7 +10837,7 @@
 
     const defaultHelperText = displayedError ? `加载失败：${displayedError}` : "";
     const helperText = b.inspectMode
-      ? "选取元素模式：点击页面元素并备注，将加入底部对话框"
+      ? "点击页面元素添加备注"
       : defaultHelperText;
 
     const viewportMode = b.serversDrawerOpen
@@ -10926,7 +10928,7 @@
                       </button>`,
                       )
                       .join("")
-                  : '<div class="muted" style="padding:10px;font-size:11.5px;text-align:center;">暂无已记录的服务或链接</div>'
+                  : '<div class="muted" style="padding:10px;font-size:11.5px;text-align:center;">暂无快捷链接</div>'
               }
               <div class="wb-browser-dropdown-divider"></div>
               <button type="button" class="wb-ov-menu-item wb-browser-new-tab-item" data-wb-dropdown-new-browser-tab>
@@ -12101,7 +12103,6 @@
       return `
         <div class="wb-role-empty" data-wb-role-empty="1">
           <div class="wb-role-empty-title">当前对话暂无子角色</div>
-          <div class="wb-role-empty-desc">主管理派发任务时会自动拉入研发或测试角色，也可以手动邀请角色入群。</div>
           <button type="button" class="wb-btn primary" data-open-invite-role>${WB_SVG.plus}<span>拉入角色</span></button>
         </div>`;
     }
@@ -12110,13 +12111,11 @@
       return `
         <div class="wb-role-empty" data-wb-role-empty="1">
           <div class="wb-role-empty-title">${esc(m?.label || "该角色")}暂无消息</div>
-          <div class="wb-role-empty-desc">在下方输入框直接发送消息即可与该角色定向沟通。</div>
         </div>`;
     }
     return `
       <div class="wb-role-empty" data-wb-role-empty="1">
         <div class="wb-role-empty-title">暂无子角色消息</div>
-        <div class="wb-role-empty-desc">各执行角色的工作消息、调度记录与实时输出都会汇集在这里。</div>
       </div>`;
   }
 

@@ -279,8 +279,8 @@
           autocorrect="off"
           autocapitalize="off"
           spellcheck="false"
-          placeholder="搜索对话标题或聊天内容..."
-          aria-label="搜索对话标题或聊天内容"
+          placeholder="搜索对话…"
+          aria-label="搜索对话"
           role="combobox"
           aria-autocomplete="list"
           aria-expanded="true"
@@ -319,7 +319,7 @@
           ).join("")}
         </div>
 
-        <button type="button" class="gs-toggle-chip${state.includeArchived ? " active" : ""}" data-gs-archived aria-pressed="${state.includeArchived ? "true" : "false"}" title="切换是否包含已归档对话">
+        <button type="button" class="gs-toggle-chip${state.includeArchived ? " active" : ""}" data-gs-archived aria-pressed="${state.includeArchived ? "true" : "false"}">
           <span class="gs-toggle-check" aria-hidden="true">${SVG.check}</span>
           <span>含已归档</span>
         </button>
@@ -327,13 +327,7 @@
 
       <div class="gs-results" data-gs-results id="gsResultsList" role="listbox" aria-label="搜索结果"></div>
 
-      <div class="gs-footer">
-        <div class="gs-hints">
-          <span class="gs-hint"><kbd class="gs-kbd">↑↓</kbd><span>选择</span></span>
-          <span class="gs-hint"><kbd class="gs-kbd">↵</kbd><span>跳转</span></span>
-          <span class="gs-hint"><kbd class="gs-kbd">Tab</kbd><span>切换范围</span></span>
-          <span class="gs-hint"><kbd class="gs-kbd">Esc</kbd><span>关闭</span></span>
-        </div>
+      <div class="gs-footer" style="justify-content:flex-end;">
         <span class="gs-footer-status" data-gs-footer-status></span>
       </div>
     `;
@@ -920,7 +914,6 @@
               <span class="gs-badges">${renderBadgesHtml(r, { isSearch: false })}</span>
               <span class="gs-row-right">
                 ${ago ? `<span class="gs-time">${escapeHtml(ago)}</span>` : ""}
-                <span class="gs-enter-hint">↵ 打开</span>
               </span>
             </div>
             ${
@@ -1023,7 +1016,6 @@
                   ${showRoleTag ? `<span class="gs-role-tag ${roleInfo.cls}">${roleInfo.label}</span>` : ""}
                   <span class="gs-row-right">
                     ${snAgo ? `<span class="gs-time">${escapeHtml(snAgo)}</span>` : ""}
-                    <span class="gs-enter-hint">↵ 定位</span>
                   </span>
                 </div>
                 <div class="gs-snippet-text">${textHtml}</div>
@@ -1128,15 +1120,13 @@
       if (state.scope !== "all") filterDescParts.push(`范围：${SCOPE_LABELS[state.scope]}`);
       if (state.kind !== "all") filterDescParts.push(`分类：${KIND_LABELS[state.kind]}`);
       if (!state.includeArchived) filterDescParts.push("不含已归档");
-      const desc = restricted
-        ? `当前已启用筛选（${filterDescParts.join(" · ")}），可以尝试放宽范围或更换关键词`
-        : "可以尝试输入更简短的关键词、MR 编号（如 !506）或对话成员名";
+      const desc = restricted ? `已筛选：${filterDescParts.join(" · ")}` : "";
 
       return `
         <div class="gs-state">
           <span class="gs-state-icon" aria-hidden="true">${SVG.empty}</span>
           <div class="gs-state-title">未找到与「${escapeHtml(q)}」匹配的对话或内容</div>
-          <div class="gs-state-desc">${escapeHtml(desc)}</div>
+          ${desc ? `<div class="gs-state-desc">${escapeHtml(desc)}</div>` : ""}
           <div class="gs-state-actions">
             ${restricted ? '<button type="button" class="gs-action-btn primary" data-gs-action="reset-filters">重置筛选条件</button>' : ""}
             <button type="button" class="gs-action-btn" data-gs-action="clear-query">清空搜索</button>
@@ -1149,7 +1139,6 @@
       <div class="gs-state">
         <span class="gs-state-icon" aria-hidden="true">${SVG.empty}</span>
         <div class="gs-state-title">${restricted ? "当前筛选下暂无对话" : "暂无最近对话"}</div>
-        <div class="gs-state-desc">${restricted ? "可以切换分类或包含已归档对话查看全部记录" : "输入关键词可随时搜索协作对话与自动回复记录"}</div>
         ${
           restricted
             ? '<div class="gs-state-actions"><button type="button" class="gs-action-btn primary" data-gs-action="reset-filters">重置筛选条件</button></div>'

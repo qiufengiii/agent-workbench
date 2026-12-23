@@ -31,6 +31,8 @@
     "test": "node --test test/*.test.mjs",
     "test:oss": "WORKBENCH_DISABLE_LOCAL_PLUGINS=1 node --test test/*.test.mjs",
     "check:public": "node scripts/check-public-safety.mjs",
+    "check:file-size": "node scripts/check-file-size.mjs",
+    "check:file-size:update": "node scripts/check-file-size.mjs --update",
     "prepare:hooks": "git config core.hooksPath .githooks"
   }
 }

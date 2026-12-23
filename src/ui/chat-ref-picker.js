@@ -607,7 +607,7 @@
             type="text"
             class="cref-input"
             data-cref-input
-            placeholder="搜索历史协作对话（标题、消息内容、目录...）"
+            placeholder="搜索对话…"
             autocomplete="off"
             autocorrect="off"
             autocapitalize="off"
@@ -635,7 +635,6 @@
             class="cref-toggle-chip active"
             data-cref-archived
             aria-pressed="true"
-            title="切换是否包含已归档对话"
           >
             <span class="cref-toggle-check" aria-hidden="true">${SVG.checkSm}</span>
             <span>含已归档</span>
@@ -653,13 +652,7 @@
           aria-multiselectable="true"
         ></div>
 
-        <div class="cref-footer">
-          <div class="cref-hints">
-            <span class="cref-hint"><kbd class="cref-kbd">↑↓</kbd><span>移动</span></span>
-            <span class="cref-hint"><kbd class="cref-kbd">Enter</kbd><span>选择</span></span>
-            <span class="cref-hint"><kbd class="cref-kbd">Space</kbd><span>多选</span></span>
-            <span class="cref-hint"><kbd class="cref-kbd">Esc</kbd><span>关闭</span></span>
-          </div>
+        <div class="cref-footer" style="justify-content:flex-end;">
           <div class="cref-footer-right">
             <span class="cref-selected-count" data-cref-selected-count>已选 0 个</span>
             <button type="button" class="cref-done-btn" data-cref-done>完成</button>
@@ -1123,7 +1116,7 @@
   function syncToolbarMeta() {
     if (!els.toolbarMeta) return;
     if (state.remoteLoading && state.showSpinner) {
-      els.toolbarMeta.textContent = "正在全文搜索...";
+      els.toolbarMeta.textContent = "搜索中...";
       return;
     }
     const count = state.items.length;
@@ -1180,13 +1173,6 @@
         <div class="cref-state">
           <div class="cref-state-icon" aria-hidden="true">${SVG.empty}</div>
           <div class="cref-state-title">${hasQuery ? "未找到匹配的协作对话" : "暂无可引用的其他对话"}</div>
-          <div class="cref-state-desc">${
-            hasQuery
-              ? `没有找到包含「${escapeHtml(state.query.trim())}」的协作对话${state.includeArchived ? "" : "，可尝试开启「含已归档」"}。`
-              : state.includeArchived
-                ? "创建更多协作对话后，可在此快速引用它们的上下文。"
-                : "当前仅显示活跃对话，开启「含已归档」可引用历史归档对话。"
-          }</div>
           ${actions.length ? `<div class="cref-state-actions">${actions.join("")}</div>` : ""}
         </div>
       `;

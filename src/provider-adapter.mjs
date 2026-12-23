@@ -23,8 +23,27 @@ import {
 } from "./runtime/claude-stream-session.mjs";
 import { CodexStreamSession } from "./runtime/codex-stream-session.mjs";
 import { SessionPoolManager, buildProfileKey } from "./runtime/session-pool-manager.mjs";
+import {
+  PROVIDER_CAPABILITIES,
+  PROVIDER_IDS,
+  buildCapabilityMatrix,
+  getProviderCapability,
+  listProviderCapabilities,
+  supportsCapability,
+} from "./runtime/provider-capabilities.mjs";
 
-export { ClaudeStreamSession, CodexStreamSession, SessionPoolManager, buildProfileKey };
+export {
+  ClaudeStreamSession,
+  CodexStreamSession,
+  SessionPoolManager,
+  buildProfileKey,
+  PROVIDER_CAPABILITIES,
+  PROVIDER_IDS,
+  buildCapabilityMatrix,
+  getProviderCapability,
+  listProviderCapabilities,
+  supportsCapability,
+};
 
 export const DEFAULT_PROVIDER_ID = "agy";
 

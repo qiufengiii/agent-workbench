@@ -2073,6 +2073,12 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     private var quickEntryMenuItem: NSMenuItem?
     private var quickEntryToggleHotkeyItem: NSMenuItem?
     private var quickEntryHotkeySubmenu: NSMenu?
+    private var floatingApprovalEnabled = true
+    private var floatingApprovalController: FloatingApprovalController?
+    private var floatingApprovalMenuItem: NSMenuItem?
+    private var floatingApprovalPollTimer: Timer?
+    private var floatingApprovalFetchInFlight = false
+    private var floatingApprovalDefaultsKey: String { "WorkbenchFloatingApprovalEnabled_\(isDevMode ? "dev" : "release")" }
     private var voiceDictationController: NativeVoiceDictationController?
     private var unreadBadgeCount: Int = 0
     private var lastStatusSymbolName: String = "bolt.circle"
@@ -2235,6 +2241,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         _ = ensureLockScreenGuardian()
         setupTerminationSignalHandlers()
         loadQuickEntryHotkeyPreferences()
+        floatingApprovalEnabled = UserDefaults.standard.object(forKey: floatingApprovalDefaultsKey) as? Bool ?? true
         setupMainMenu()
         setupStatusBar()
         setupWindow()
@@ -2245,7 +2252,13 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         pollTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             self?.refreshStatus()
         }
+        floatingApprovalPollTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
+            self?.pollFloatingApprovalInboxIfNeeded()
+        }
     }
+
+    func applicationDidBecomeActive(_ notification: Notification) { floatingApprovalController?.hide() }
+    func applicationDidResignActive(_ notification: Notification) { pollFloatingApprovalInboxIfNeeded() }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         showMainWindow()
@@ -2256,6 +2269,8 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         cancelTerminationSignalHandlers()
         pollTimer?.invalidate()
         pollTimer = nil
+        floatingApprovalPollTimer?.invalidate(); floatingApprovalPollTimer = nil
+        floatingApprovalController?.hide(); floatingApprovalController = nil
         stopNativeBrowserSSE()
         stopRemoteViewportStream()
         lockScreenGuardian?.shutdown(reason: "app_will_terminate")
@@ -2334,6 +2349,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
 
     func windowDidBecomeKey(_ notification: Notification) {
         guard (notification.object as? NSWindow) === self.window else { return }
+        floatingApprovalController?.hide()
         repositionTrafficLights()
         scheduleTrafficLightsReposition()
         reloadMainWebViewIfNeeded(reason: "window-became-key")
@@ -2563,6 +2579,12 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         quickEntryHotkeySubmenu = hotkeyMenu
         menu.addItem(hotkeyParent)
         refreshQuickEntryMenuState()
+
+        let floatingItem = NSMenuItem(title: "非抢焦悬浮审批卡", action: #selector(toggleFloatingApprovalFromMenu), keyEquivalent: "")
+        floatingItem.target = self
+        floatingItem.state = floatingApprovalEnabled ? .on : .off
+        floatingApprovalMenuItem = floatingItem
+        menu.addItem(floatingItem)
 
         menu.addItem(NSMenuItem.separator())
 
@@ -2906,6 +2928,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         webView?.underPageBackgroundColor = bgColor
         remoteControlBannerView?.applyTheme(normalized)
         quickEntryController?.applyTheme(normalized)
+        floatingApprovalController?.setAppearance(theme: normalized)
         for popup in popupWindows.values {
             popup.window.appearance = appearance
         }
@@ -9683,6 +9706,51 @@ try {
         } else {
             logNativeBrowser("nativeDesktop failed to register hotkey \(quickEntryHotkey.displayString): OSStatus=\(status)")
         }
+    }
+
+    private func ensureFloatingApprovalController() -> FloatingApprovalController {
+        if let existing = floatingApprovalController { return existing }
+        let ctrl = FloatingApprovalController(
+            baseURLProvider: { [weak self] in self?.adminBaseURL ?? "" },
+            onOpenChat: { [weak self] chatId in
+                guard let self else { return }
+                self.floatingApprovalController?.hide()
+                self.showMainWindow()
+                self.dispatchNativeDesktopEvent(["type": "openChat", "chatId": chatId, "source": "floatingApproval"])
+            }
+        )
+        ctrl.setAppearance(theme: currentWindowTheme)
+        ctrl.setEnabled(floatingApprovalEnabled)
+        floatingApprovalController = ctrl
+        return ctrl
+    }
+
+    @objc private func toggleFloatingApprovalFromMenu() {
+        floatingApprovalEnabled.toggle()
+        UserDefaults.standard.set(floatingApprovalEnabled, forKey: floatingApprovalDefaultsKey)
+        floatingApprovalMenuItem?.state = floatingApprovalEnabled ? .on : .off
+        if floatingApprovalEnabled { pollFloatingApprovalInboxIfNeeded() } else { floatingApprovalController?.setEnabled(false) }
+    }
+
+    private func pollFloatingApprovalInboxIfNeeded() {
+        guard floatingApprovalEnabled, !NSApp.isActive, window?.isKeyWindow != true else { floatingApprovalController?.hide(); return }
+        guard !isScreenLocked, !isDisplayAsleep, !floatingApprovalFetchInFlight,
+              let req = FloatingApprovalAPI.buildInboxRequest(baseURL: adminBaseURL) else { return }
+        floatingApprovalFetchInFlight = true
+        URLSession.shared.dataTask(with: req) { [weak self] data, response, err in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.floatingApprovalFetchInFlight = false
+                guard self.floatingApprovalEnabled, !NSApp.isActive, self.window?.isKeyWindow != true else { self.floatingApprovalController?.hide(); return }
+                guard err == nil, (200...299).contains((response as? HTTPURLResponse)?.statusCode ?? 0),
+                      let data, let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+                let actionable = FloatingApprovalAPI.parseActionableItems(fromInboxJSON: json)
+                if actionable.isEmpty && self.floatingApprovalController == nil { return }
+                let ctrl = self.ensureFloatingApprovalController()
+                ctrl.setEnabled(true)
+                ctrl.updateItems(actionable)
+            }
+        }.resume()
     }
 
     private func ensureQuickEntryController() -> QuickEntryWindowController {

@@ -253,7 +253,14 @@ echo "  node    : ${NODE_BIN}"
 
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
-# 1. Compile native Swift binary
+# 1. Compile native Swift binary (main.swift + optional sources/*.swift)
+SWIFT_SOURCES=("$SCRIPT_DIR/main.swift")
+if [[ -d "$SCRIPT_DIR/sources" ]]; then
+  while IFS= read -r -d '' swift_file; do
+    SWIFT_SOURCES+=("$swift_file")
+  done < <(find "$SCRIPT_DIR/sources" -maxdepth 1 -type f -name "*.swift" -print0 | sort -z)
+fi
+
 swiftc -O -swift-version 5 \
   -framework Cocoa \
   -framework WebKit \
@@ -261,7 +268,7 @@ swiftc -O -swift-version 5 \
   -framework AVFoundation \
   -framework Speech \
   -framework IOKit \
-  "$SCRIPT_DIR/main.swift" \
+  "${SWIFT_SOURCES[@]}" \
   -o "$MACOS_DIR/$APP_NAME"
 
 # 2. Bundle frozen runtime snapshot for release builds (decouples daily usage from workspace edits)

@@ -25,3 +25,16 @@ if ! node "$SCANNER" --root "$REPO_ROOT" --check-git-author; then
   echo "[pre-commit] Fix any reported file/author violations, then re-run 'node scripts/check-public-safety.mjs --check-git-author'." >&2
   exit 1
 fi
+
+FILE_SIZE_SCANNER="$REPO_ROOT/scripts/check-file-size.mjs"
+if [[ ! -f "$FILE_SIZE_SCANNER" ]]; then
+  echo "[pre-commit] ERROR: file-size scanner not found at $FILE_SIZE_SCANNER" >&2
+  exit 1
+fi
+
+if ! node "$FILE_SIZE_SCANNER" --root "$REPO_ROOT"; then
+  echo "" >&2
+  echo "[pre-commit] Commit blocked by file-size ratchet gate." >&2
+  echo "[pre-commit] Split oversized new files (<= 500 lines) or shrink modified legacy files, then re-run 'node scripts/check-file-size.mjs'." >&2
+  exit 1
+fi

@@ -82,6 +82,10 @@ const state = {
   pendingSearchJump: null, // { token, kind, id, messageId, entryId, role, query, applied, suppressAutoScrollUntil, expiresAt }
   collapsedCategories: { collab: false, autoreply: false },
   collapsedWorkspaces: loadJsonPref("workbench_collapsed_workspaces", {}),
+  sidebarGroupMode: window.WorkbenchProjectGrouping?.getGroupMode?.() || "flat",
+  collapsedProjects: loadJsonPref("workbench_collapsed_projects", {}),
+  composerCatalogCache: new Map(),
+  hashMenu: { open: false, draftKey: "", query: "", startIndex: -1, activeIndex: 0, items: [] },
 
   // New Chat Home composer preferences & draft state
   newChat: {
@@ -245,7 +249,7 @@ const SVG = {
   plus: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>',
   paperclip: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>',
   image: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>',
-  slash: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="16" y1="4" x2="8" y2="20"/></svg>',
+  slash: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round"><line x1="16" y1="4" x2="8" y2="20"/></svg>',
   bolt: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>',
   compass: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></svg>',
   signal: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="4" y1="20" x2="4" y2="16"/><line x1="10" y1="20" x2="10" y2="12"/><line x1="16" y1="20" x2="16" y2="8"/><line x1="22" y1="20" x2="22" y2="4"/></svg>',
@@ -1614,7 +1618,7 @@ function extractPlainSummaryText(rawText, { actions = null, workLog = null, maxL
   }
 
   summary = summary.replace(/\s+/g, " ").trim();
-  if (!summary) return "已完成处理，点击展开查看详情";
+  if (!summary) return "已完成处理";
   const result = summary.length > maxLen ? `${summary.slice(0, maxLen - 1).trimEnd()}…` : summary;
   if (canCache && usedTextOnly) {
     if (_plainSummaryCache[cacheKey] === undefined) {
@@ -3680,9 +3684,7 @@ function renderPluginSettingsSlot() {
             ${sec.subtitle ? `<span class="muted" style="font-size:11.5px;">${esc(sec.subtitle)}</span>` : ""}
           </div>
           <div class="plugin-status-card">
-            <div class="plugin-status-main">
-              <div class="plugin-status-meta">${esc(sec.description || "该插件提供了独立配置与管理页面")}</div>
-            </div>
+            ${sec.description ? `<div class="plugin-status-main"><div class="plugin-status-meta">${esc(sec.description)}</div></div>` : ""}
             ${
               navTarget
                 ? `<div class="plugin-status-actions">
@@ -3998,6 +4000,7 @@ function isValidView(view) {
   if (view.kind === "plugin") return getPluginNavItems().some((n) => String(n.id) === String(view.id));
   if (view.kind === "inbox") return true;
   if (view.kind === "automations") return true;
+  if (view.kind === "usage") return true;
   if (view.kind === "chat") return state.chats.some((c) => c.id === view.id);
   if (view.kind === "autoreply") return getMergedAutoReplyChats().some((c) => c.sessionId === view.id);
   return false;
@@ -4029,6 +4032,49 @@ function openAutomationsPage({ force = false } = {}) {
   state.activeView = { kind: "automations", id: "automations" };
   renderSidebar();
   renderWorkspace({ force });
+}
+
+function openUsagePage({ force = false } = {}) {
+  closeMobileDrawer();
+  state.pendingSearchJump = null;
+  state.splitView = false;
+  state.secondaryView = null;
+  state.groupMembersOpen = false;
+  (window.AgentWorkbench?.suspend || window.AgentWorkbench?.close)?.();
+  state.activeView = { kind: "usage", id: "usage" };
+  renderSidebar();
+  renderWorkspace({ force });
+}
+
+function makeClientRequestId() {
+  return `req_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function getCachedComposerCatalog(cwd = "") {
+  const key = String(cwd || "").trim();
+  return state.composerCatalogCache.get(key) || state.composerCatalogCache.get("") || null;
+}
+
+function ensureComposerCatalog(cwd = "", { force = false, onLoaded = null } = {}) {
+  const pro = window.WorkbenchComposerPro;
+  if (!pro || typeof pro.fetchCatalog !== "function") return Promise.resolve(null);
+  const key = String(cwd || "").trim();
+  return pro.fetchCatalog({ cwd: key, force, api }).then((cat) => {
+    if (cat) {
+      state.composerCatalogCache.set(key, cat);
+      onLoaded?.(cat);
+    }
+    return cat;
+  }).catch(() => state.composerCatalogCache.get(key) || null);
+}
+
+function toggleProjectCollapsed(projectId) {
+  if (!projectId) return;
+  if (!state.collapsedProjects || typeof state.collapsedProjects !== "object") state.collapsedProjects = {};
+  state.collapsedProjects[projectId] = !state.collapsedProjects[projectId];
+  savePref("workbench_collapsed_projects", JSON.stringify(state.collapsedProjects));
+  _lastCollabSidebarStructSig = "";
+  renderSidebar();
 }
 
 function postNativeDesktopMessage(payload) {
@@ -5093,7 +5139,7 @@ function renderWorkspaceModal() {
   const listEl = document.getElementById("wsModalFolderList");
   if (listEl) {
     if (!wm.folders.length) {
-      listEl.innerHTML = `<div class="ws-folder-empty">暂未添加文件夹，点击上方「选择文件夹…」可一次多选，或在下方粘贴路径</div>`;
+      listEl.innerHTML = `<div class="ws-folder-empty">暂未添加文件夹</div>`;
     } else {
       listEl.innerHTML = wm.folders
         .map((folderPath, idx) => {
@@ -5336,14 +5382,13 @@ function openMoveChatWorkspaceModal(chatId) {
           <div class="move-ws-item-top">
             <span class="move-ws-item-name">移出到未分组</span>
           </div>
-          <div class="move-ws-item-desc">不归属指定工作区（通用对话）</div>
         </div>
         ${isUngrouped ? `<span class="t3-pop-check">${SVG.check}</span>` : ""}
       </button>`;
 
     listEl.innerHTML = wsRows
       ? `${wsRows}<div class="tb-more-divider" role="separator"></div>${ungroupedRow}`
-      : `<div class="ws-folder-empty">尚未创建任何工作区，点击下方「+ 新建工作区」即可分组</div>`;
+      : `<div class="ws-folder-empty">暂无工作区</div>`;
   }
 
   openModal("moveChatWorkspaceModal");
@@ -6190,6 +6235,17 @@ function renderSidebar() {
   if (automationsViewBtn) {
     automationsViewBtn.classList.toggle("active", state.activeView?.kind === "automations");
   }
+  const usageViewBtn = document.getElementById("btnOpenUsageView");
+  if (usageViewBtn) {
+    usageViewBtn.classList.toggle("active", state.activeView?.kind === "usage");
+  }
+  const groupToggleBtn = document.getElementById("btnToggleProjectGrouping");
+  if (groupToggleBtn) {
+    const isProj = state.sidebarGroupMode === "project";
+    groupToggleBtn.classList.toggle("active", isProj);
+    groupToggleBtn.textContent = isProj ? "按项目" : "平铺";
+    groupToggleBtn.title = isProj ? "当前按主仓库项目归组，点击切换为平铺" : "当前为平铺显示，点击按主仓库项目归组";
+  }
   document.querySelectorAll("#pluginNavSlot [data-plugin-nav-id]").forEach((btn) => {
     const navId = btn.getAttribute("data-plugin-nav-id");
     btn.classList.toggle("active", state.activeView?.kind === "plugin" && state.activeView.id === navId);
@@ -6259,7 +6315,10 @@ function renderSidebar() {
       return `${c.id}|${c.title}|${c.status}|${c.pinned ? 1 : 0}|${Number(c.pinnedAt) || 0}|${c.workspaceId || ""}|${c.defaultCwd || ""}|${isActive ? 1 : 0}|${c.busy ? 1 : 0}|${isActive ? 0 : c.unreadCount || 0}|${pendingQCount}|${(c.members || []).length}|${collabChatDotColor(c, { isActive })}|${fmtShortAgo(c.updatedAt)}|${rec?.status || ""}|${rec?.pauseReason || ""}|${busyLabels}|${mrSig}|${getLinkedSession(c)?.sessionId || ""}|${previewStable}`;
     })
     .join(";");
-  const collabStructSig = `${state.showArchivedChats ? 1 : 0}#${wsSig}#${collabRowsSig}`;
+  const projSig = state.sidebarGroupMode === "project"
+    ? `proj:${Object.keys(state.collapsedProjects || {}).filter((k) => state.collapsedProjects[k]).sort().join(",")}`
+    : "flat";
+  const collabStructSig = `${state.showArchivedChats ? 1 : 0}#${projSig}#${wsSig}#${collabRowsSig}`;
 
   if (isInlineRenamingCollab) {
     // Preserve active inline rename input across SSE/polling ticks without overwriting DOM
@@ -6278,13 +6337,47 @@ function renderSidebar() {
     }
   } else {
     _lastCollabSidebarStructSig = collabStructSig;
-    const patchedViaKeyed =
-      typeof renderCollabSidebarWithKeyedPatch === "function" &&
-      renderCollabSidebarWithKeyedPatch(collabListEl, collabFiltered, { hasWorkspaces });
-    if (!patchedViaKeyed) {
+    const isProjectMode =
+      state.sidebarGroupMode === "project" &&
+      typeof window.WorkbenchProjectGrouping?.groupChatsByProject === "function";
+    if (isProjectMode) {
+      if (!collabFiltered.length) {
+        collabListEl.innerHTML = `<div class="cat-empty">暂无对话</div>`;
+      } else {
+        const groupedProj = window.WorkbenchProjectGrouping.groupChatsByProject(collabFiltered, {
+          includeArchived: true,
+        });
+        const renderProjSection = (id, label, chats, hasWt) => {
+          const isCollapsed = Boolean(state.collapsedProjects?.[id]);
+          return `
+            <div class="ws-group ${isCollapsed ? "collapsed" : ""}" data-proj-id="${esc(id)}">
+              <div class="ws-header pg-project-header">
+                <button type="button" class="ws-toggle" data-toggle-project="${esc(id)}" title="${esc(id)}" aria-expanded="${!isCollapsed}">
+                  <span class="ws-chevron-wrap" aria-hidden="true">${SVG.wsChevron}</span>
+                  ${hasWt ? '<span class="pg-project-wt-dot" title="包含 Git Worktree 对话" aria-hidden="true"></span>' : ""}
+                  <span class="ws-name">${esc(label)}</span>
+                  <span class="ws-meta-right">${chats.length > 0 ? `<span class="ws-count">${chats.length}</span>` : ""}</span>
+                </button>
+              </div>
+              <div class="ws-list">
+                ${chats.map((c) => renderCollabChatRowHtml(c, { showMoveAction: false })).join("")}
+              </div>
+            </div>`;
+        };
+        const htmlParts = groupedProj.groups.map((g) => renderProjSection(g.projectId, g.projectLabel || g.projectId, g.chats, g.hasWorktree));
+        if (groupedProj.ungrouped.length) {
+          htmlParts.push(renderProjSection("__ungrouped__", "未分组 / 通用对话", groupedProj.ungrouped, false));
+        }
+        collabListEl.innerHTML = `<div class="ws-groups-wrap">${htmlParts.join("")}</div>`;
+      }
+    } else {
+      const patchedViaKeyed =
+        typeof renderCollabSidebarWithKeyedPatch === "function" &&
+        renderCollabSidebarWithKeyedPatch(collabListEl, collabFiltered, { hasWorkspaces });
+      if (!patchedViaKeyed) {
       if (!hasWorkspaces) {
         if (!collabFiltered.length) {
-          collabListEl.innerHTML = `<div class="cat-empty">点击上方「新建对话」开始</div>`;
+          collabListEl.innerHTML = `<div class="cat-empty">暂无对话</div>`;
         } else {
           collabListEl.innerHTML = collabFiltered
             .map((c) => renderCollabChatRowHtml(c, { showMoveAction: false }))
@@ -6389,6 +6482,7 @@ function renderSidebar() {
 
         collabListEl.innerHTML = `<div class="ws-groups-wrap">${groupHtmls.join("")}</div>`;
       }
+    }
     }
   }
 
@@ -7397,13 +7491,13 @@ function renderNewChatPane(container) {
     cwd: "",
     cwdEditable: false,
     busy: false,
+    permissionMode: state.newChat?.permissionMode || "safe_auto",
     showModelControls: true,
     allowAttachments: true,
     showMentionPopover: true,
     showAtButton: false,
     showRefChatButton: true,
     subfooterLeftHtml,
-    subfooterRightHint: "",
     sendBtnTitle: submitting ? "正在创建对话..." : "创建并发送 (Enter)",
     sendBtnAttr: `data-send-new-chat${submitting ? " disabled" : ""}`,
   });
@@ -7422,6 +7516,9 @@ function renderNewChatPane(container) {
       <div class="new-chat-body">
         <div class="new-chat-stage">
           <div class="new-chat-hero">
+            <div class="new-chat-logo" aria-hidden="true">
+              <svg width="24" height="24" viewBox="64 64 384 384" fill="none"><polyline points="124,180 220,256 124,332" stroke="currentColor" stroke-width="38" stroke-linecap="round" stroke-linejoin="round"/><line x1="252" y1="332" x2="388" y2="332" stroke="currentColor" stroke-width="38" stroke-linecap="round"/></svg>
+            </div>
             <h1 class="new-chat-title">今天想一起推进什么？</h1>
           </div>
           <div class="new-chat-composer-wrap">
@@ -7478,6 +7575,8 @@ function renderNewChatPane(container) {
         curEff.workspaceId === WORKSPACE_NONE
           ? WORKSPACE_NONE
           : curEff.workspaceId || "";
+      const composerContexts = window.WorkbenchComposerPro?.getDraftContexts?.(draftKey) || [];
+      const delivery = window.WorkbenchComposerPro?.getDeliveryMode?.() || "queue";
       const res = await api("/api/chats", {
         method: "POST",
         body: JSON.stringify({
@@ -7486,6 +7585,10 @@ function renderNewChatPane(container) {
           initialRoles: [...state.newChat.roles],
           initialPrompt: text,
           initialAttachments: attachments.map(({ localText, ...rest }) => rest),
+          composerContexts,
+          delivery,
+          ...(state.newChat?.permissionMode ? { permissionMode: state.newChat.permissionMode } : {}),
+          requestId: makeClientRequestId(),
           provider: curEff.provider,
           moderatorProvider: curEff.provider,
           model: curEff.model,
@@ -7501,6 +7604,8 @@ function renderNewChatPane(container) {
         curInput.value = "";
       }
       state.drafts.delete(draftKey);
+      window.WorkbenchComposerPro?.clearDraftContexts?.(draftKey);
+      window.WorkbenchComposerSnippets?.clearDraft?.(draftKey);
       setDraftAttachments(draftKey, []);
       state.newChat.roles.clear();
       state.newChat.submitting = false;
@@ -7760,6 +7865,9 @@ function renderSlot(slotName, container, view, { force = false } = {}) {
   if (state.slotKeys[slotName] === "automations" && view?.kind !== "automations") {
     window.WorkbenchAutomationsPanel?.renderInto?.(null);
   }
+  if (state.slotKeys[slotName] === "usage" && view?.kind !== "usage") {
+    window.WorkbenchUsagePanel?.unmount?.();
+  }
   window.WorkbenchSelectionComment?.hidePopover?.();
   const isSameCollabChatDom =
     !force &&
@@ -7810,6 +7918,22 @@ function renderSlot(slotName, container, view, { force = false } = {}) {
       </div>`;
     const hostEl = container.querySelector("[data-automations-panel-host]");
     window.WorkbenchAutomationsPanel?.renderInto?.(hostEl);
+    return;
+  }
+  if (view.kind === "usage") {
+    container.innerHTML = `
+      <div class="chat-pane standalone-panel-pane" data-standalone-view="usage">
+        <header class="chat-topbar" data-window-drag-region>
+          <div class="topbar-left">
+            ${renderMobileNavBtnHtml()}
+            ${renderSidebarExpandBtnHtml()}
+            <span class="topbar-title" style="color:var(--text);font-weight:600;">用量与配额</span>
+          </div>
+        </header>
+        <div class="standalone-panel-body" data-usage-panel-host></div>
+      </div>`;
+    const hostEl = container.querySelector("[data-usage-panel-host]");
+    window.WorkbenchUsagePanel?.mount?.(hostEl);
     return;
   }
   if (view.kind === "chat") {
@@ -7899,6 +8023,9 @@ function renderWorkspace({ force = false } = {}) {
     }
     if (state.slotKeys.primary === "automations") {
       window.WorkbenchAutomationsPanel?.renderInto?.(null);
+    }
+    if (state.slotKeys.primary === "usage") {
+      window.WorkbenchUsagePanel?.unmount?.();
     }
     window.WorkbenchVoiceInput?.stopIfInside?.(primary);
     window.WorkbenchVoiceInput?.stopIfInside?.(secondary);
@@ -8636,7 +8763,8 @@ function toggleQueuePopover(container, chat, memberId) {
   state.chatComposerCtrls.get(chat.id)?.t3Ctrl?.closePopovers?.();
   container.querySelectorAll("[data-t3-popover]:not(.hidden), [data-slash-popover]:not(.hidden)").forEach((p) => {
     p.classList.add("hidden");
-    p.classList.remove("is-model-popover", "is-ws-picker-popover", "is-flip-up", "is-flip-down");
+    p.classList.remove("is-model-popover", "is-ws-picker-popover", "is-plus-popover", "is-perm-popover", "is-flip-up", "is-flip-down");
+    if (p.style) Object.assign(p.style, { left: "", right: "", top: "", bottom: "", maxHeight: "" });
     p.innerHTML = "";
   });
   container.querySelectorAll("[data-t3-ws-cwd-btn].is-open").forEach((btn) => {
@@ -9806,10 +9934,13 @@ function updateLiveAreaForSlot(slotName, container, view, { skipAutoScroll = fal
   const stopBtn = container.querySelector("[data-t3-inline-stop]");
   if (stopBtn) {
     stopBtn.classList.toggle("hidden", activeInterruptible.length === 0);
-    stopBtn.title =
-      activeInterruptible.length >= 2
-        ? `管理或打断并行角色 (${activeInterruptible.length} 人)`
-        : "中止当前运行";
+    stopBtn.title = activeInterruptible.length >= 2 ? `管理或打断并行角色 (${activeInterruptible.length} 人)` : "中止当前运行";
+  }
+  const delivSlot = container.querySelector("[data-cp-deliv-slot]");
+  if (delivSlot) {
+    const pillHtml = (chat.busy || busyMembers.length > 0) ? (window.WorkbenchComposerPro?.renderBusyDeliveryPillHtml?.({ busy: true }) || "") : "";
+    delivSlot.classList.toggle("hidden", !pillHtml);
+    delivSlot.innerHTML = pillHtml;
   }
 
   const liveSig = [
@@ -11789,7 +11920,7 @@ function renderCollabMemberDrawerHtml(chat, { embedded = false } = {}) {
                     <input type="text" name="ownedPaths" class="input mono" value="${esc((m.ownedPaths || []).join(", "))}" placeholder="例如：src/ui/, src/styles.css" />
                   </label>
                   <label>当前任务说明
-                    <input type="text" name="currentTask" class="input" value="${esc(m.currentTask || "")}" placeholder="简述该角色当前负责的任务范围" />
+                    <input type="text" name="currentTask" class="input" value="${esc(m.currentTask || "")}" placeholder="当前任务范围" />
                   </label>`
                : ""
            }
@@ -13571,6 +13702,38 @@ function mergeRemoteChatsForMention(remoteResults, localItems, excludeChatId = "
   return out;
 }
 
+function resolvePopoverClipBounds(anchorEl) {
+  const vh = (typeof window !== "undefined" && Number(window.innerHeight)) || (typeof document !== "undefined" && Number(document.documentElement?.clientHeight)) || 0;
+  let top = 0, bottom = vh;
+  if (!anchorEl || typeof window === "undefined" || typeof window.getComputedStyle !== "function") return { top, bottom, vh };
+  for (let cur = anchorEl.parentElement; cur && cur !== document.body && cur !== document.documentElement; cur = cur.parentElement) {
+    const oy = window.getComputedStyle(cur)?.overflowY || window.getComputedStyle(cur)?.overflow || "";
+    if (oy === "hidden" || oy === "auto" || oy === "scroll" || oy === "clip") {
+      const r = cur.getBoundingClientRect?.();
+      if (r && r.height > 0) { top = Math.max(top, r.top); bottom = Math.min(bottom, r.bottom); }
+    }
+  }
+  return { top, bottom, vh };
+}
+
+function fitFloatingMenuAbove(el, { flipMinSpace = 260, gap = 8, maxCap = 340 } = {}) {
+  if (!el || el.classList.contains("hidden")) return;
+  const anchorEl = el.offsetParent || el.parentElement;
+  const rect = anchorEl?.getBoundingClientRect?.();
+  const { top: clipTop, bottom: clipBottom, vh } = resolvePopoverClipBounds(anchorEl);
+  if (!rect || !vh || (rect.width === 0 && rect.height === 0)) return;
+  if (el.style) el.style.maxHeight = "";
+  const spaceAbove = Math.max(0, rect.top - clipTop - gap - 14);
+  const spaceBelow = Math.max(0, clipBottom - rect.bottom - gap - 14);
+  const rawH = Number(el.scrollHeight || el.offsetHeight || 0);
+  const desiredH = rawH > 0 ? Math.min(maxCap, rawH) : flipMinSpace;
+  const openDownward = spaceAbove < desiredH && spaceAbove < flipMinSpace && spaceBelow > spaceAbove + 20;
+  el.classList.toggle("is-flip-down", openDownward);
+  el.classList.remove("is-flip-up");
+  const avail = openDownward ? spaceBelow : spaceAbove;
+  if (el.style && avail > 0) el.style.maxHeight = `${Math.max(120, Math.floor(avail))}px`;
+}
+
 function createChatMentionController({
   input,
   popover,
@@ -13603,12 +13766,33 @@ function createChatMentionController({
     }
     if (popover) {
       popover.classList.add("hidden");
+      popover.classList.remove("is-flip-up", "is-flip-down");
+      if (popover.style) popover.style.maxHeight = "";
       popover.innerHTML = "";
     }
   };
 
   const selectItem = (entry) => {
     if (!input || !entry) return;
+    if (entry.kind === "skill" || entry.kind === "mcp" || entry.kind === "rule") {
+      const val = input.value;
+      const cursor = input.selectionStart ?? val.length;
+      const startIdx = state.mentionMenu.startIndex;
+      if (state.mentionMenu.open && state.mentionMenu.chatId === scopeKey && startIdx >= 0 && startIdx <= cursor) {
+        const before = val.slice(0, startIdx);
+        const after = val.slice(cursor);
+        input.value = before.endsWith(" ") && after.startsWith(" ") ? before + after.slice(1) : before + after;
+        state.drafts.set(draftKey, input.value);
+        autoResizeTextarea(input);
+        try { input.setSelectionRange(before.length, before.length); } catch {}
+      }
+      window.WorkbenchComposerPro?.addDraftContext?.(draftKey, entry);
+      getT3Ctrl()?.refreshComposerPro?.();
+      close();
+      onAfterChatRefSelect?.();
+      input.focus();
+      return;
+    }
     const kind = entry.kind === "chat_ref" ? "chat_ref" : entry.kind === "file" ? "file" : "member";
 
     if (kind === "file") {
@@ -13746,6 +13930,8 @@ function createChatMentionController({
     const mm = state.mentionMenu;
     if (!mm.open || mm.chatId !== scopeKey || !mm.items.length) {
       popover.classList.add("hidden");
+      popover.classList.remove("is-flip-up", "is-flip-down");
+      if (popover.style) popover.style.maxHeight = "";
       popover.innerHTML = "";
       return;
     }
@@ -13763,23 +13949,44 @@ function createChatMentionController({
     const hasMembers = mm.items.some((it) => it.kind === "member");
     const hasFiles = mm.items.some((it) => it.kind === "file");
     const hasChats = mm.items.some((it) => it.kind === "chat_ref");
-    const sectionCount = (hasMembers ? 1 : 0) + (hasFiles ? 1 : 0) + (hasChats ? 1 : 0);
+    const hasCaps = mm.items.some((it) => it.kind === "skill" || it.kind === "mcp" || it.kind === "rule");
+    const sectionCount = (hasMembers ? 1 : 0) + (hasFiles ? 1 : 0) + (hasChats ? 1 : 0) + (hasCaps ? 1 : 0);
     const headTitle =
       sectionCount > 1
-        ? "选择 @ 成员、工作区文件或引用对话"
-        : hasMembers
-          ? "选择要 @ 的群内角色"
-          : hasFiles
-            ? "选择要引用的工作区文件 / 目录"
-            : "引用其他协作对话（含已归档）";
+        ? "@ 上下文"
+        : hasCaps
+          ? "Skill / MCP / Rule"
+          : hasMembers
+            ? "群内角色"
+            : hasFiles
+              ? "文件与目录"
+              : "引用对话";
 
     const listParts = [];
     let renderedMemberSection = false;
     let renderedFileSection = false;
     let renderedChatSection = false;
+    let lastCapGroup = "";
 
     mm.items.forEach((item, idx) => {
       const activeCls = idx === mm.activeIndex ? " active" : "";
+      if (item.kind === "skill" || item.kind === "mcp" || item.kind === "rule") {
+        const gLabel = item.group || item.kind.toUpperCase();
+        if (gLabel !== lastCapGroup) {
+          lastCapGroup = gLabel;
+          listParts.push(`<div class="gc-mention-section-head"><span>${esc(gLabel)}</span></div>`);
+        }
+        const descText = String(item.desc || "").trim();
+        const showSub = Boolean(descText) && descText.toLowerCase() !== String(item.title || item.label || "").trim().toLowerCase();
+        listParts.push(`
+          <button type="button" class="gc-mention-option${activeCls}" data-mention-idx="${idx}" role="option" aria-selected="${idx === mm.activeIndex ? "true" : "false"}">
+            <div class="gc-mention-opt-text">
+              <div class="gc-mention-opt-top"><span class="gc-mention-opt-name">${esc(item.title || item.label)}</span>${item.source ? `<span class="cp-menu-source">${esc(item.source)}</span>` : ""}</div>
+              ${showSub ? `<div class="gc-mention-opt-sub">${esc(descText)}</div>` : ""}
+            </div>
+          </button>`);
+        return;
+      }
       if (item.kind === "member") {
         if (!renderedMemberSection && sectionCount > 1) {
           renderedMemberSection = true;
@@ -13878,8 +14085,9 @@ function createChatMentionController({
 
     popover.classList.remove("hidden");
     popover.innerHTML = `
-      <div class="gc-mention-head">${headTitle} <span class="muted">↑↓ 切换 · Enter 选中</span></div>
+      <div class="gc-mention-head">${headTitle}</div>
       <div class="gc-mention-list">${listParts.join("")}</div>`;
+    fitFloatingMenuAbove(popover, { flipMinSpace: 260, gap: 8 });
 
     popover.querySelectorAll("[data-mention-idx]").forEach((opt) => {
       opt.addEventListener("mousedown", (ev) => {
@@ -13894,11 +14102,13 @@ function createChatMentionController({
   };
 
   const itemKey = (it) =>
-    it?.kind === "chat_ref"
-      ? `chat:${it.chatId}`
-      : it?.kind === "file"
-        ? `file:${it.entry?.path || it.entry?.relPath || ""}`
-        : `mem:${it?.member?.id || ""}`;
+    it?.kind === "skill" || it?.kind === "mcp" || it?.kind === "rule"
+      ? `${it.kind}:${it.id || it.label}`
+      : it?.kind === "chat_ref"
+        ? `chat:${it.chatId}`
+        : it?.kind === "file"
+          ? `file:${it.entry?.path || it.entry?.relPath || ""}`
+          : `mem:${it?.member?.id || ""}`;
 
   const syncFromInput = () => {
     if (!input) return;
@@ -13912,15 +14122,17 @@ function createChatMentionController({
       return;
     }
 
+    const capPrefixMatch = trig.query.match(/^(?:skill|mcp|rule)s?(?:[:：\s]+.*)?$/i);
+    const onlyCaps = Boolean(capPrefixMatch);
     const prefixMatch = trig.query.match(/^(?:对话|chat|引用)[:：]\s*(.*)$/i);
     const filePrefixMatch = trig.query.match(/^(?:文件|file|path)[:：]\s*(.*)$/i);
     const onlyChats = Boolean(prefixMatch);
     const onlyFiles = Boolean(filePrefixMatch);
-    const chatQuery = (onlyChats ? prefixMatch[1] : onlyFiles ? "" : trig.query).trim();
-    const fileQuery = (onlyFiles ? filePrefixMatch[1] : onlyChats ? "" : trig.query).trim();
-    const memberQuery = onlyChats || onlyFiles ? "" : trig.query.trim().toLowerCase();
+    const chatQuery = (onlyChats ? prefixMatch[1] : onlyFiles || onlyCaps ? "" : trig.query).trim();
+    const fileQuery = (onlyFiles ? filePrefixMatch[1] : onlyChats || onlyCaps ? "" : trig.query).trim();
+    const memberQuery = onlyChats || onlyFiles || onlyCaps ? "" : trig.query.trim().toLowerCase();
 
-    const membersList = onlyChats || onlyFiles ? [] : sortMembersForDisplay(getMembers() || []);
+    const membersList = onlyChats || onlyFiles || onlyCaps ? [] : sortMembersForDisplay(getMembers() || []);
     const memberItems = membersList
       .filter((m) => {
         if (!memberQuery) return true;
@@ -13930,10 +14142,25 @@ function createChatMentionController({
       })
       .map((member) => ({ kind: "member", member }));
 
-    const localChatItems = onlyFiles ? [] : filterLocalChatsForMention(chatQuery, excludeChatId, 6);
-    const combined = [...memberItems, ...localChatItems];
+    const cachedCat = getCachedComposerCatalog(effectiveCwd);
+    const capItems =
+      !onlyChats && !onlyFiles && window.WorkbenchComposerPro?.getExtendedMentionItems && cachedCat
+        ? window.WorkbenchComposerPro.getExtendedMentionItems(cachedCat, trig.query).slice(0, 12)
+        : [];
+    const localChatItems = onlyFiles || onlyCaps ? [] : filterLocalChatsForMention(chatQuery, excludeChatId, 6);
+    const combined = [...capItems, ...memberItems, ...localChatItems];
     let latestFileItems = [];
     let latestChatItems = localChatItems;
+
+    if (!cachedCat && !onlyChats && !onlyFiles && typeof ensureComposerCatalog === "function") {
+      void ensureComposerCatalog(effectiveCwd, {
+        onLoaded: () => {
+          if (input.isConnected && (input.selectionStart ?? input.value.length) >= trig.startIndex) {
+            syncFromInput();
+          }
+        },
+      });
+    }
 
     cancelRemote();
 
@@ -13944,6 +14171,8 @@ function createChatMentionController({
         }
         if (popover) {
           popover.classList.add("hidden");
+          popover.classList.remove("is-flip-up", "is-flip-down");
+          if (popover.style) popover.style.maxHeight = "";
           popover.innerHTML = "";
         }
         return;
@@ -13992,7 +14221,7 @@ function createChatMentionController({
         if (!liveTrig || liveTrig.startIndex !== trig.startIndex || liveTrig.query !== trig.query) return;
         const entries = Array.isArray(res.items) ? res.items : [];
         latestFileItems = entries.map((fe) => ({ kind: "file", entry: fe }));
-        applyCombined([...memberItems, ...latestFileItems, ...latestChatItems]);
+        applyCombined([...capItems, ...memberItems, ...latestFileItems, ...latestChatItems]);
       });
     }
 
@@ -14015,7 +14244,7 @@ function createChatMentionController({
           if (!liveTrig || liveTrig.startIndex !== trig.startIndex || liveTrig.query !== trig.query) return;
 
           latestChatItems = mergeRemoteChatsForMention(data?.results, localChatItems, excludeChatId, 6);
-          applyCombined([...memberItems, ...latestFileItems, ...latestChatItems]);
+          applyCombined([...capItems, ...memberItems, ...latestFileItems, ...latestChatItems]);
         } catch {}
       }, 160);
     }
@@ -14100,7 +14329,7 @@ async function uploadLocalPathAttachment(localPath) {
   return res.attachment;
 }
 
-function getSlashCommandsForPane(paneKind) {
+function getSlashCommandsForPane(paneKind, cwd = "") {
   let base = [];
   if (paneKind === "new") {
     base = [
@@ -14150,6 +14379,16 @@ function getSlashCommandsForPane(paneKind) {
         isTemplate: true,
         immediate: false,
       });
+    }
+  }
+  const effectiveCat = getCachedComposerCatalog(cwd || (state.activeView?.kind === "chat" ? state.chats.find((x) => x.id === state.activeView.id)?.defaultCwd : state.newChat?.cwd) || "");
+  if (effectiveCat && typeof window.WorkbenchComposerPro?.getSkillSlashItems === "function") {
+    const existingCmds = new Set(base.map((c) => c.cmd.trim().toLowerCase()));
+    for (const sk of window.WorkbenchComposerPro.getSkillSlashItems(effectiveCat, "")) {
+      const normCmd = String(sk.cmd || "").trim().toLowerCase();
+      if (!normCmd || existingCmds.has(normCmd)) continue;
+      existingCmds.add(normCmd);
+      base.push({ ...sk, immediate: false });
     }
   }
   return base;
@@ -14285,6 +14524,8 @@ function renderT3ComposerHtml({
   cwdEditable = false,
   cwdExtraCount = 0,
   busy = false,
+  deliveryBusy = busy,
+  permissionMode = "safe_auto",
   allowStop = false,
   stopBtnTitle = "中止当前运行",
   showModelControls = true,
@@ -14298,7 +14539,6 @@ function renderT3ComposerHtml({
   replyBarHtml = "",
   targetHintBarHtml = "",
   subfooterLeftHtml = "",
-  subfooterRightHint = "",
   sendBtnTitle = "发送 (Enter)",
   sendBtnAttr = "data-t3-send",
 }) {
@@ -14331,19 +14571,26 @@ function renderT3ComposerHtml({
         ? `<span class="t3-sub-item" title="工作目录: ${esc(cwd)}">${SVG.folder}<span>${esc(shortDirLabel(cwd))}</span>${cwdExtraHtml}</span>`
         : "";
 
-  const hasSubfooter = Boolean(subfooterLeftHtml || ctxPillHtml || subfooterRightHint);
+  const hasSubfooter = Boolean(subfooterLeftHtml || ctxPillHtml);
   const plusHintParts = [];
   if (allowAttachments) plusHintParts.push("添加附件");
   if (showAtButton) plusHintParts.push("@ 成员");
   if (showRefChatButton) plusHintParts.push("引用对话");
-  plusHintParts.push("/ 快捷命令");
+  plusHintParts.push("# 上下文", "/ 命令", "模板 / 历史 / 专注");
   const hasVisibleTopBar = Boolean(replyBarHtml) || (Boolean(targetHintBarHtml) && !targetHintBarHtml.includes("gc-target-bar hidden"));
+  const pro = window.WorkbenchComposerPro;
+  const permTriggerHtml = showModelControls ? (pro?.renderPermissionTriggerHtml?.(permissionMode) || "") : "";
+  const delivPillHtml = deliveryBusy ? (pro?.renderBusyDeliveryPillHtml?.({ busy: true }) || "") : "";
+  const resolvedSendTitle = sendBtnTitle === "正在创建对话..."
+    ? sendBtnTitle
+    : ((pro?.getSendKeyMode?.() || "enter") === "cmd_enter" ? "发送 (⌘Enter)" : "发送 (Enter)");
 
   return `
     <div class="composer-dock t3-dock">
       <div class="composer-container t3-composer-container ${containerClass}">
         ${showMentionPopover ? '<div class="gc-mention-popover hidden" data-mention-popover role="listbox" aria-label="选择群成员或引用其他对话"></div>' : ""}
         <div class="t3-slash-popover hidden" data-slash-popover role="listbox" aria-label="快捷斜杠命令"></div>
+        <div class="cp-hash-popover hidden" data-cp-hash-popover role="listbox" aria-label="实时上下文"></div>
         <div class="t3-popover hidden" data-t3-popover></div>
         <div class="gc-queue-popover hidden" data-queue-popover role="dialog" aria-label="排队消息管理"></div>
         ${permissionDockHostHtml}
@@ -14354,6 +14601,8 @@ function renderT3ComposerHtml({
         <div class="composer-box t3-composer-box ${hasVisibleTopBar ? "has-reply-bar" : ""} ${isExpanded ? "is-expanded" : ""} ${isPlan ? "is-plan-mode" : ""}" data-t3-box>
           ${allowAttachments ? '<div class="t3-drop-overlay" data-t3-drop-overlay><span>松开鼠标以添加图片 / 文件附件</span></div>' : ""}
           <div class="t3-attach-strip ${attachments.length ? "" : "hidden"}" data-t3-attach-strip>${renderComposerAttachmentStripHtml(attachments)}</div>
+          <div class="cp-chip-strip-slot" data-cp-chip-slot></div>
+          <div class="cp-paste-hint hidden" data-cp-paste-hint></div>
           <div class="voice-refine-host hidden" data-t3-voice-refine-host></div>
           <div class="t3-textarea-wrap ${isExpanded ? "has-expand-btn" : ""}" data-t3-textarea-wrap>
             <textarea class="composer-textarea" rows="2" data-composer-input data-draft-key="${esc(draftKey)}" placeholder="${esc(placeholder)}"></textarea>
@@ -14366,17 +14615,19 @@ function renderT3ComposerHtml({
             <div class="t3-bar-left">
               <button type="button" class="t3-icon-chip t3-plus-btn" data-t3-plus-btn title="${esc(plusHintParts.join(" · "))}" aria-label="插入内容" aria-haspopup="menu" aria-expanded="false">${SVG.plus}</button>
               ${modelControlsHtml}
+              ${permTriggerHtml}
             </div>
             <div class="t3-bar-right">
               <span class="t3-char-meta hidden" data-t3-char-meta></span>
               <button type="button" class="t3-icon-chip t3-voice-refine-btn hidden" data-t3-voice-refine-btn title="结合上下文优化当前草稿" aria-label="结合上下文优化当前草稿">${SVG.sparkles}</button>
               <button type="button" class="t3-icon-chip t3-voice-btn" data-t3-voice-btn title="语音听写 (Alt+Shift+V)" aria-label="语音听写">${SVG.mic}</button>
+              <span class="cp-deliv-slot${delivPillHtml ? "" : " hidden"}" data-cp-deliv-slot>${delivPillHtml}</span>
               ${
                 allowStop || busy
                   ? `<button type="button" class="t3-inline-stop ${busy ? "" : "hidden"}" data-t3-inline-stop title="${esc(stopBtnTitle)}" aria-label="中止运行">${SVG.stop}</button>`
                   : ""
               }
-              <button type="button" class="send-circle-btn" ${sendBtnAttr} title="${esc(sendBtnTitle)}" aria-label="发送">${SVG.send}</button>
+              <button type="button" class="send-circle-btn" ${sendBtnAttr} title="${esc(resolvedSendTitle)}" aria-label="发送">${SVG.send}</button>
             </div>
           </div>
         </div>
@@ -14387,7 +14638,6 @@ function renderT3ComposerHtml({
                    ${subfooterLeftHtml}
                    ${ctxPillHtml}
                  </div>
-                 ${subfooterRightHint ? `<div class="t3-subfooter-right">${esc(subfooterRightHint)}</div>` : ""}
                </div>`
             : ""
         }
@@ -14451,6 +14701,11 @@ function bindT3Composer(
   const fileInput = container.querySelector("[data-t3-file-input]");
   const t3Popover = container.querySelector("[data-t3-popover]");
   const slashPopover = container.querySelector("[data-slash-popover]");
+  const hashPopover = container.querySelector("[data-cp-hash-popover]");
+  const cpChipSlot = container.querySelector("[data-cp-chip-slot]");
+  const permBtn = container.querySelector("[data-cp-perm-btn]");
+  const delivSlot = container.querySelector("[data-cp-deliv-slot]");
+  const cpPasteHint = container.querySelector("[data-cp-paste-hint]");
   const charMeta = container.querySelector("[data-t3-char-meta]");
   const sendBtn = box?.querySelector?.(".send-circle-btn") || container.querySelector(".send-circle-btn");
   if (!box || !input) {
@@ -14470,6 +14725,7 @@ function bindT3Composer(
   let curTargetLabel = String(targetMemberLabel || "").trim();
 
   let openPopoverKind = "";
+  let activePopoverTrigger = null;
   let voiceCtrl = null;
 
   const syncT3SendState = () => {
@@ -14495,131 +14751,96 @@ function bindT3Composer(
 
   let modelPopoverResizeHandler = null;
 
+  const clearPopoverInlinePos = (el) => {
+    if (el?.style) Object.assign(el.style, { left: "", right: "", top: "", bottom: "", maxHeight: "" });
+  };
+
   const resetModelPopoverLayout = () => {
-    if (
-      modelPopoverResizeHandler &&
-      typeof window !== "undefined" &&
-      typeof window.removeEventListener === "function"
-    ) {
+    activePopoverTrigger = null;
+    if (modelPopoverResizeHandler && typeof window !== "undefined" && typeof window.removeEventListener === "function") {
       window.removeEventListener("resize", modelPopoverResizeHandler);
       modelPopoverResizeHandler = null;
     }
-    if (wsCwdBtn) {
-      wsCwdBtn.classList.remove("is-open");
-      wsCwdBtn.setAttribute("aria-expanded", "false");
-    }
+    if (wsCwdBtn) { wsCwdBtn.classList.remove("is-open"); wsCwdBtn.setAttribute("aria-expanded", "false"); }
+    if (permBtn) { permBtn.classList.remove("active"); permBtn.setAttribute("aria-expanded", "false"); }
     if (t3Popover) {
-      t3Popover.classList.remove("is-model-popover", "is-ws-picker-popover", "is-flip-up", "is-flip-down");
-      if (t3Popover.style) t3Popover.style.maxHeight = "";
+      t3Popover.classList.remove("is-model-popover", "is-ws-picker-popover", "is-plus-popover", "is-perm-popover", "is-flip-up", "is-flip-down");
+      clearPopoverInlinePos(t3Popover);
     }
   };
 
-  const resolvePopoverClipBounds = (anchorEl) => {
-    const vh =
-      (typeof window !== "undefined" && Number(window.innerHeight)) ||
-      (typeof document !== "undefined" && Number(document.documentElement?.clientHeight)) ||
-      0;
-    let top = 0;
-    let bottom = vh;
-    if (!anchorEl || typeof window === "undefined" || typeof window.getComputedStyle !== "function") {
-      return { top, bottom, vh };
-    }
-    let cur = anchorEl.parentElement;
-    while (cur && cur !== document.body && cur !== document.documentElement) {
-      const st = window.getComputedStyle(cur);
-      const oy = st?.overflowY || st?.overflow || "";
-      if (oy === "hidden" || oy === "auto" || oy === "scroll" || oy === "clip") {
-        const r = cur.getBoundingClientRect?.();
-        if (r && r.height > 0) {
-          top = Math.max(top, r.top);
-          bottom = Math.min(bottom, r.bottom);
-        }
+  const ensurePopoverResizeHandler = () => {
+    if (modelPopoverResizeHandler || typeof window === "undefined" || typeof window.addEventListener !== "function") return;
+    modelPopoverResizeHandler = () => (!box.isConnected || !isPopoverOpen() ? resetModelPopoverLayout() : fitModelPopoverToViewport({ allowFlip: true }));
+    window.addEventListener("resize", modelPopoverResizeHandler);
+  };
+
+  const getActivePopoverTrigger = () => {
+    if (activePopoverTrigger && activePopoverTrigger.isConnected !== false) return activePopoverTrigger;
+    if (openPopoverKind === "plus") return plusBtn;
+    if (openPopoverKind === "perm") return permBtn;
+    if (openPopoverKind === "ws-cwd") return wsCwdBtn || container.querySelector("[data-t3-cwd-btn]");
+    if (openPopoverKind === "model") return container.querySelector("[data-t3-model-btn]") || container.querySelector("[data-t3-mode-badge]");
+    return null;
+  };
+
+  const positionPopoverToTrigger = (popoverEl, triggerEl, { gap = 8, edgePad = 12, allowFlip = true, flipMinSpace = 280 } = {}) => {
+    if (!popoverEl || popoverEl.classList.contains("hidden")) return null;
+    const posContainer = popoverEl.closest?.(".t3-composer-container") || popoverEl.offsetParent || popoverEl.parentElement || container;
+    const containerRect = posContainer?.getBoundingClientRect?.();
+    const triggerRect = triggerEl?.getBoundingClientRect?.();
+    const { top: clipTop, bottom: clipBottom, vh } = resolvePopoverClipBounds(posContainer);
+    const vw = (typeof window !== "undefined" && Number(window.innerWidth)) || (typeof document !== "undefined" && Number(document.documentElement?.clientWidth)) || 0;
+    if (!containerRect || !vh || (!containerRect.width && !containerRect.height) || !triggerRect || (!triggerRect.width && !triggerRect.height)) return null;
+
+    const wspScrollEl = popoverEl.classList.contains("is-ws-picker-popover") ? popoverEl.querySelector(".t3-wsp-scroll") : null;
+    clearPopoverInlinePos(popoverEl);
+    if (wspScrollEl?.style) wspScrollEl.style.maxHeight = "";
+    const wspChromeHeight = wspScrollEl ? Math.max(0, (popoverEl.offsetHeight || 0) - (wspScrollEl.offsetHeight || 0)) : 0;
+    const naturalHeight = wspScrollEl ? Number(wspScrollEl.scrollHeight || 0) + wspChromeHeight : Number(popoverEl.scrollHeight || popoverEl.offsetHeight || 0);
+    const desiredHeight = naturalHeight > 0 ? Math.min(460, naturalHeight) : 340;
+    const spaceAbove = Math.max(0, triggerRect.top - clipTop - gap - edgePad);
+    const spaceBelow = Math.max(0, clipBottom - triggerRect.bottom - gap - edgePad);
+    const isDefaultDownward = false;
+    const openDownward = allowFlip ? (spaceAbove < desiredHeight && spaceAbove < flipMinSpace && spaceBelow > spaceAbove + 20) || isDefaultDownward : popoverEl.classList.contains("is-flip-down");
+    if (allowFlip) { popoverEl.classList.toggle("is-flip-down", openDownward); popoverEl.classList.remove("is-flip-up"); }
+
+    const availSpace = openDownward ? spaceBelow : spaceAbove;
+    const clampedMaxH = availSpace > 0 ? Math.max(120, Math.floor(availSpace)) : 0;
+    if (popoverEl.style) {
+      popoverEl.style.top = openDownward ? `${Math.round(triggerRect.bottom - containerRect.top + gap)}px` : "auto";
+      popoverEl.style.bottom = openDownward ? "auto" : `${Math.round(containerRect.bottom - triggerRect.top + gap)}px`;
+      if (clampedMaxH > 0) popoverEl.style.maxHeight = `${clampedMaxH}px`;
+      const popWidth = Math.ceil(Number(popoverEl.getBoundingClientRect?.()?.width || popoverEl.offsetWidth || 0));
+      if (popWidth > 0) {
+        const clampedLeft = Math.min(Math.max(triggerRect.left, vw > 0 ? edgePad : triggerRect.left), vw > 0 ? Math.max(edgePad, vw - edgePad - popWidth) : triggerRect.left);
+        popoverEl.style.left = `${Math.round(clampedLeft - containerRect.left)}px`;
+        popoverEl.style.right = "auto";
       }
-      cur = cur.parentElement;
     }
-    return { top, bottom, vh };
+    return { openDownward, availSpace, clampedMaxH, wspScrollEl, wspChromeHeight };
   };
 
   const fitModelPopoverToViewport = ({ allowFlip = true } = {}) => {
-    if ((openPopoverKind !== "model" && openPopoverKind !== "ws-cwd") || !t3Popover || t3Popover.classList.contains("hidden")) return;
-    const anchorEl = t3Popover.offsetParent || t3Popover.parentElement || box;
-    const rect = anchorEl?.getBoundingClientRect?.();
-    const { top: clipTop, bottom: clipBottom, vh } = resolvePopoverClipBounds(anchorEl);
-    if (!rect || !vh || (rect.width === 0 && rect.height === 0)) return;
-
-    const gap = 8;
-    const edgePad = 14;
-    const spaceAbove = Math.max(0, rect.top - clipTop - gap - edgePad);
-    const spaceBelow = Math.max(0, clipBottom - rect.bottom - gap - edgePad);
-    const isDefaultDownward = Boolean(
-      anchorEl?.classList?.contains?.("new-chat-composer-container") ||
-        t3Popover.closest?.(".new-chat-composer-container"),
-    );
-
-    const isWsPicker = openPopoverKind === "ws-cwd";
-    const wspScrollEl = isWsPicker ? t3Popover.querySelector(".t3-wsp-scroll") : null;
-    if (t3Popover.style) t3Popover.style.maxHeight = "";
-    if (wspScrollEl?.style) wspScrollEl.style.maxHeight = "";
-
-    const wspChromeHeight = wspScrollEl
-      ? Math.max(0, (t3Popover.offsetHeight || 0) - (wspScrollEl.offsetHeight || 0))
-      : 0;
-    const naturalHeight = wspScrollEl
-      ? Number(wspScrollEl.scrollHeight || 0) + wspChromeHeight
-      : Number(t3Popover.scrollHeight || t3Popover.offsetHeight || 0);
-    const desiredHeight = naturalHeight > 0 ? Math.min(460, naturalHeight) : 340;
-    const flipMinSpace = isWsPicker ? 310 : 280;
-
-    let openDownward = isDefaultDownward;
-    if (allowFlip) {
-      if (isDefaultDownward) {
-        const shouldFlipUp = spaceBelow < desiredHeight && spaceBelow < flipMinSpace && spaceAbove > spaceBelow + 20;
-        openDownward = !shouldFlipUp;
-        t3Popover.classList.toggle("is-flip-up", shouldFlipUp);
-        t3Popover.classList.remove("is-flip-down");
-      } else {
-        const shouldFlipDown = spaceAbove < desiredHeight && spaceAbove < flipMinSpace && spaceBelow > spaceAbove + 20;
-        openDownward = shouldFlipDown;
-        t3Popover.classList.toggle("is-flip-down", shouldFlipDown);
-        t3Popover.classList.remove("is-flip-up");
-      }
-    } else if (isDefaultDownward) {
-      openDownward = !t3Popover.classList.contains("is-flip-up");
-    } else {
-      openDownward = t3Popover.classList.contains("is-flip-down");
-    }
-
-    const availSpace = openDownward ? spaceBelow : spaceAbove;
-    if (t3Popover.style && availSpace > 0) {
-      const clampedMaxH = Math.max(120, Math.floor(availSpace));
-      t3Popover.style.maxHeight = `${clampedMaxH}px`;
-
-      // For workspace/directory picker, snap scroll viewport height to whole-row boundaries
-      // so the last visible directory entry is never sliced in half on 1280x800 or shorter viewports.
-      if (wspScrollEl?.style) {
-        const scrollAvail = Math.max(48, clampedMaxH - wspChromeHeight);
-        const scrollTotal = Number(wspScrollEl.scrollHeight || 0);
-        if (scrollTotal > scrollAvail + 1) {
-          const scrollRect = wspScrollEl.getBoundingClientRect?.();
-          const items = Array.from(wspScrollEl.querySelectorAll(".t3-wsp-item"));
-          let snappedBottom = 0;
-          for (const item of items) {
-            const ir = item.getBoundingClientRect?.();
-            const relBottom =
-              scrollRect && ir && ir.height > 0
-                ? Math.ceil(ir.bottom - scrollRect.top + (wspScrollEl.scrollTop || 0))
-                : Math.ceil((item.offsetTop || 0) + (item.offsetHeight || 0));
-            if (relBottom <= scrollAvail - 2) {
-              snappedBottom = relBottom;
-            } else {
-              break;
-            }
-          }
-          wspScrollEl.style.maxHeight =
-            snappedBottom >= 28 ? `${snappedBottom + 2}px` : `${Math.max(48, Math.floor(scrollAvail))}px`;
-        } else {
-          wspScrollEl.style.maxHeight = "";
+    if (!["model", "ws-cwd", "plus", "perm"].includes(openPopoverKind) || !t3Popover || t3Popover.classList.contains("hidden")) return;
+    ensurePopoverResizeHandler();
+    const flipMinSpace = openPopoverKind === "ws-cwd" ? 310 : openPopoverKind === "perm" ? 180 : 280;
+    const pos = positionPopoverToTrigger(t3Popover, getActivePopoverTrigger() || box, { gap: 8, edgePad: 12, allowFlip, flipMinSpace });
+    const wspScrollEl = pos?.wspScrollEl;
+    if (wspScrollEl?.style && pos.clampedMaxH > 0) {
+      const scrollAvail = Math.max(48, pos.clampedMaxH - pos.wspChromeHeight);
+      if (Number(wspScrollEl.scrollHeight || 0) > scrollAvail + 1) {
+        const scrollRect = wspScrollEl.getBoundingClientRect?.();
+        let snappedBottom = 0;
+        for (const item of wspScrollEl.querySelectorAll(".t3-wsp-item")) {
+          const ir = item.getBoundingClientRect?.();
+          const relBottom = scrollRect && ir && ir.height > 0 ? Math.ceil(ir.bottom - scrollRect.top + (wspScrollEl.scrollTop || 0)) : Math.ceil((item.offsetTop || 0) + (item.offsetHeight || 0));
+          if (relBottom <= scrollAvail - 2) snappedBottom = relBottom;
+          else break;
         }
+        wspScrollEl.style.maxHeight = snappedBottom >= 28 ? `${snappedBottom + 2}px` : `${Math.max(48, Math.floor(scrollAvail))}px`;
+      } else {
+        wspScrollEl.style.maxHeight = "";
       }
     }
   };
@@ -14647,6 +14868,8 @@ function bindT3Composer(
     }
     if (slashPopover) {
       slashPopover.classList.add("hidden");
+      slashPopover.classList.remove("is-flip-up", "is-flip-down");
+      if (slashPopover.style) slashPopover.style.maxHeight = "";
       slashPopover.innerHTML = "";
     }
   };
@@ -14683,16 +14906,51 @@ function bindT3Composer(
     textareaWrap?.classList.toggle("has-expand-btn", show);
   };
 
-  const refreshCharMeta = () => {
+  const refreshCharMeta = (contexts = null) => {
     if (!charMeta) return;
-    const len = input.value.length;
-    const attCount = getDraftAttachments(draftKey).length;
-    const parts = [];
-    if (attCount > 0) parts.push(`${attCount} 附件`);
-    if (len >= 300) parts.push(`${len} 字`);
+    const len = input.value.length, attCount = getDraftAttachments(draftKey).length, pro = window.WorkbenchComposerPro;
+    const ctxList = Array.isArray(contexts) ? contexts : (pro?.getDraftContexts?.(draftKey) || []);
+    const tokLabel = pro?.formatTokenEstimateLabel?.(pro?.estimateTokens?.(input.value, ctxList) || 0, ctxList.length > 0) || "";
+    const parts = [attCount > 0 ? `${attCount} 附件` : "", len >= 300 ? `${len} 字` : "", tokLabel].filter(Boolean);
     charMeta.textContent = parts.join(" · ");
     charMeta.classList.toggle("hidden", parts.length === 0);
   };
+  const syncSendBtnTitle = () => {
+    if (!sendBtn || (paneKind === "new" && state.newChat.submitting)) return;
+    sendBtn.title = (window.WorkbenchComposerPro?.getSendKeyMode?.() || (enterToSend ? "enter" : "cmd_enter")) === "cmd_enter" ? "发送 (⌘Enter)" : "发送 (Enter)";
+  };
+  const getCurrentPermMode = () => paneKind === "chat" ? resolveChatPermissionMode(state.chats.find((c) => c.id === chatId)) : (state.newChat?.permissionMode || "safe_auto");
+  const applyDraftValue = (text) => {
+    input.value = text;
+    state.drafts.set(draftKey, text);
+    window.WorkbenchComposerSnippets?.saveDraft?.(draftKey, text);
+    autoResizeTextarea(input);
+    refreshComposerPro();
+    syncT3SendState();
+    input.focus();
+  };
+  const openHistoryOverlay = () => window.WorkbenchComposerSnippets?.openHistorySearch?.({ onSelect: applyDraftValue });
+  const openTemplateOverlay = () => {
+    const c = paneKind === "chat" ? state.chats.find((x) => x.id === chatId) : null;
+    window.WorkbenchComposerSnippets?.openTemplateLibrary?.({ vars: { branch: c?.branch || "", cwd: cwd || c?.defaultCwd || "", file: "" }, onInsert: (text) => applyDraftValue(input.value ? `${input.value}\n${text}` : text) });
+  };
+  const openFocusOverlay = () => window.WorkbenchComposerSnippets?.openFocusEditor?.({ initialValue: input.value, onApply: applyDraftValue });
+  const openHashMenuFromPlus = () => {
+    closeT3Popover();
+    const val = input.value, cur = input.selectionStart ?? val.length, before = val.slice(0, cur);
+    if (!/(?:^|\s)#[^\s]*$/.test(before)) {
+      const ins = `${before.length > 0 && !/\s$/.test(before) ? " " : ""}#`;
+      input.value = before + ins + val.slice(cur);
+      state.drafts.set(draftKey, input.value);
+      window.WorkbenchComposerSnippets?.saveDraft?.(draftKey, input.value);
+      autoResizeTextarea(input);
+      syncExpandBtnVisibility();
+      try { input.setSelectionRange(before.length + ins.length, before.length + ins.length); } catch {}
+    }
+    input.focus();
+    syncHashMenu();
+  };
+  box._cpOpenFocus = openFocusOverlay;
 
   const refreshAttachments = () => {
     if (!attachStrip) return;
@@ -14837,6 +15095,7 @@ function bindT3Composer(
   const openLocalPathAttachView = () => {
     openPopoverKind = "plus";
     resetModelPopoverLayout();
+    activePopoverTrigger = plusBtn;
     t3Popover.classList.remove("hidden");
     t3Popover.innerHTML = `
       <div class="t3-pop-head">
@@ -14845,13 +15104,13 @@ function bindT3Composer(
       </div>
       <div class="t3-pop-list">
         <div class="t3-pop-path-box" style="margin-top:0;">
-          <div class="t3-pop-item-desc" style="margin-top:0;">零拷贝引用本地文件或目录路径</div>
           <div class="t3-pop-path-row">
             <input type="text" class="input mono t3-pop-input" data-pop-local-path placeholder="${esc(cwd || "/Users/...")}" />
             <button type="button" class="btn btn-primary btn-xs" data-pop-attach-path>附加</button>
           </div>
         </div>
       </div>`;
+    fitModelPopoverToViewport({ allowFlip: true });
 
     t3Popover.querySelector("[data-pop-back-plus]")?.addEventListener("click", (ev) => {
       ev.stopPropagation();
@@ -14889,99 +15148,67 @@ function bindT3Composer(
   const renderPlusMenuPopover = () => {
     if (state.openQueuePopover) closeQueuePopover();
     openPopoverKind = "plus";
-    if (plusBtn) {
-      plusBtn.classList.add("active");
-      plusBtn.setAttribute("aria-expanded", "true");
-    }
     resetModelPopoverLayout();
+    activePopoverTrigger = plusBtn;
+    if (plusBtn) { plusBtn.classList.add("active"); plusBtn.setAttribute("aria-expanded", "true"); }
+    t3Popover.classList.add("is-plus-popover");
     t3Popover.classList.remove("hidden");
-    t3Popover.innerHTML = `
-      <div class="t3-pop-list t3-plus-menu" role="menu">
-        ${
-          allowAttachments
-            ? `<div class="t3-plus-attach-row">
-                 <button type="button" class="t3-pop-item t3-plus-item" role="menuitem" data-pop-upload-file>
-                   ${SVG.paperclip}
-                   <div class="t3-pop-item-main">
-                     <div class="t3-pop-item-title">添加附件</div>
-                     <div class="t3-pop-item-desc">图片或文件（支持拖放 / ⌘V）</div>
-                   </div>
-                 </button>
-                 <button type="button" class="t3-plus-sub-btn" data-pop-open-path title="附加本地文件或目录路径">本地路径</button>
-               </div>`
-            : ""
-        }
-        ${
-          showAtOption
-            ? `<button type="button" class="t3-pop-item t3-plus-item" role="menuitem" data-pop-insert-at>
-                 ${SVG.at}
-                 <div class="t3-pop-item-main">
-                   <div class="t3-pop-item-title">点名群成员</div>
-                   <div class="t3-pop-item-desc">定向发送给指定协作角色</div>
-                 </div>
-                 <span class="t3-pop-kbd">@</span>
-               </button>`
-            : ""
-        }
-        ${
-          showRefChatOption
-            ? `<button type="button" class="t3-pop-item t3-plus-item" role="menuitem" data-pop-ref-chat>
-                 ${SVG.refChat}
-                 <div class="t3-pop-item-main">
-                   <div class="t3-pop-item-title">引用历史对话</div>
-                   <div class="t3-pop-item-desc">附加其他协作对话上下文</div>
-                 </div>
-               </button>`
-            : ""
-        }
-        <button type="button" class="t3-pop-item t3-plus-item" role="menuitem" data-pop-slash>
-          ${SVG.slash}
-          <div class="t3-pop-item-main">
-            <div class="t3-pop-item-title">快捷命令</div>
-            <div class="t3-pop-item-desc">切换模式、打开工具或操作会话</div>
-          </div>
-          <span class="t3-pop-kbd">/</span>
-        </button>
-      </div>`;
-
-    t3Popover.querySelector("[data-pop-upload-file]")?.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      closeT3Popover();
-      if (fileInput) {
-        fileInput.value = "";
-        fileInput.click();
-      }
-    });
-    t3Popover.querySelector("[data-pop-open-path]")?.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      openLocalPathAttachView();
-    });
-    t3Popover.querySelector("[data-pop-insert-at]")?.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      closeT3Popover();
-      onInsertAt?.();
-    });
-    t3Popover.querySelector("[data-pop-ref-chat]")?.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      closeAllPopovers();
-      onOpenRefChatPicker?.();
-    });
-    t3Popover.querySelector("[data-pop-slash]")?.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      closeT3Popover();
-      if (!input.value.startsWith("/")) {
-        input.value = "/";
-        state.drafts.set(draftKey, "/");
-        autoResizeTextarea(input);
-        syncExpandBtnVisibility();
-      }
-      input.focus();
-      try {
-        input.setSelectionRange(input.value.length, input.value.length);
-      } catch {}
-      syncSlashMenu();
-    });
+    const sendKeyMode = window.WorkbenchComposerPro?.getSendKeyMode?.() || (enterToSend ? "enter" : "cmd_enter");
+    const row = (attr, icon, title, kbd = "") =>
+      `<button type="button" class="t3-pop-item t3-plus-item" role="menuitem" ${attr}>${icon}<div class="t3-pop-item-main"><div class="t3-pop-item-title">${title}</div></div>${kbd ? `<span class="t3-pop-kbd">${kbd}</span>` : ""}</button>`;
+    t3Popover.innerHTML = `<div class="t3-pop-list t3-plus-menu" role="menu">`
+      + (allowAttachments ? `<div class="t3-plus-attach-row">${row("data-pop-upload-file", SVG.paperclip, "添加附件")}<button type="button" class="t3-plus-sub-btn" data-pop-open-path title="附加本地文件或目录路径">本地路径</button></div>` : "")
+      + (showAtOption ? row("data-pop-insert-at", SVG.at, "点名群成员", "@") : "")
+      + (showRefChatOption ? row("data-pop-ref-chat", SVG.refChat, "引用历史对话") : "")
+      + row("data-pop-slash", SVG.slash, "快捷命令", "/")
+      + row("data-pop-hash-ctx", SVG.layers, "工作区上下文", "#")
+      + row("data-pop-templates", SVG.fileText, "Prompt 模板")
+      + row("data-pop-history", SVG.rewind, "历史输入", "⌃R")
+      + row("data-pop-focus", SVG.expand, "专注预览编辑", "⌘⇧E")
+      + `<div class="t3-pop-divider" role="separator"></div>`
+      + `<button type="button" class="t3-pop-item t3-plus-item cp-send-key-row" role="menuitem" data-pop-toggle-send-key="${sendKeyMode === "enter" ? "cmd_enter" : "enter"}">${SVG.send}<div class="t3-pop-item-main"><div class="t3-pop-item-title">发送快捷键</div></div><span class="t3-pop-kbd">${sendKeyMode === "cmd_enter" ? "⌘Enter" : "Enter"}</span></button>`
+      + `</div>`;
+    const actions = [
+      ["[data-pop-upload-file]", () => { closeT3Popover(); if (fileInput) { fileInput.value = ""; fileInput.click(); } }],
+      ["[data-pop-open-path]", () => openLocalPathAttachView()],
+      ["[data-pop-insert-at]", () => { closeT3Popover(); onInsertAt?.(); }],
+      ["[data-pop-ref-chat]", () => { closeAllPopovers(); onOpenRefChatPicker?.(); }],
+      ["[data-pop-slash]", () => { closeT3Popover(); if (!input.value.startsWith("/")) { input.value = "/"; state.drafts.set(draftKey, "/"); autoResizeTextarea(input); syncExpandBtnVisibility(); } input.focus(); try { input.setSelectionRange(input.value.length, input.value.length); } catch {} syncSlashMenu(); }],
+      ["[data-pop-hash-ctx]", () => openHashMenuFromPlus()],
+      ["[data-pop-templates]", () => { closeT3Popover(); openTemplateOverlay(); }],
+      ["[data-pop-history]", () => { closeT3Popover(); openHistoryOverlay(); }],
+      ["[data-pop-focus]", () => { closeT3Popover(); openFocusOverlay(); }],
+      ["[data-pop-toggle-send-key]", (el) => { window.WorkbenchComposerPro?.setSendKeyMode?.(el.getAttribute("data-pop-toggle-send-key")); syncSendBtnTitle(); renderPlusMenuPopover(); }],
+    ];
+    for (const [sel, fn] of actions) {
+      const el = t3Popover.querySelector(sel);
+      el?.addEventListener("click", (ev) => { ev.stopPropagation(); fn(el); });
+    }
+    fitModelPopoverToViewport({ allowFlip: true });
   };
+  permBtn?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    const pro = window.WorkbenchComposerPro;
+    if (isPopoverOpen("perm")) return closeT3Popover();
+    if (!pro?.renderPermissionMenuHtml || !t3Popover) return;
+    closeSlashMenu(); closeHashMenu();
+    if (state.openQueuePopover) closeQueuePopover();
+    openPopoverKind = "perm";
+    resetModelPopoverLayout();
+    activePopoverTrigger = permBtn;
+    permBtn.classList.add("active"); permBtn.setAttribute("aria-expanded", "true");
+    t3Popover.classList.add("is-perm-popover"); t3Popover.classList.remove("hidden");
+    t3Popover.innerHTML = pro.renderPermissionMenuHtml(getCurrentPermMode());
+    fitModelPopoverToViewport({ allowFlip: true });
+    t3Popover.querySelectorAll("[data-cp-perm]").forEach((opt) => opt.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const nextPerm = opt.getAttribute("data-cp-perm") || "safe_auto";
+      closeT3Popover();
+      if (paneKind === "chat" && chatId) void setChatPermissionMode(chatId, nextPerm);
+      else if (state.newChat) state.newChat.permissionMode = nextPerm;
+      refreshComposerPro(); input.focus();
+    }));
+  });
 
   // Unified "+" Insert Menu popover
   plusBtn?.addEventListener("click", (ev) => {
@@ -15010,18 +15237,10 @@ function bindT3Composer(
     if (!t3Popover) return;
     resetModelPopoverLayout();
     openPopoverKind = "model";
+    activePopoverTrigger =
+      ev?.currentTarget || container.querySelector("[data-t3-model-btn]") || container.querySelector("[data-t3-mode-badge]");
     t3Popover.classList.add("is-model-popover");
     t3Popover.classList.remove("hidden");
-    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
-      modelPopoverResizeHandler = () => {
-        if (!box.isConnected || !isPopoverOpen("model")) {
-          resetModelPopoverLayout();
-          return;
-        }
-        fitModelPopoverToViewport({ allowFlip: true });
-      };
-      window.addEventListener("resize", modelPopoverResizeHandler);
-    }
     const SHORT_MODE_LABELS = { auto: "Auto", plan: "Plan", "accept-edits": "Edits" };
     let viewingCliProvider = describeActiveModel(curModel, curEffort, curProvider).cliProvider;
     let searchQuery = "";
@@ -15227,9 +15446,7 @@ function bindT3Composer(
 
         const emptyText =
           families.length === 0
-            ? viewingProviderInfo?.available === false
-              ? "未发现可用模型"
-              : "未发现可用模型，点击右上角刷新重试"
+            ? "未发现可用模型"
             : "无匹配模型";
         listWrap.innerHTML = `${noticeHtml}${html || `<div class="t3-mc-empty">${esc(emptyText)}</div>`}`;
 
@@ -15430,6 +15647,7 @@ function bindT3Composer(
       : "";
 
     resetModelPopoverLayout();
+    activePopoverTrigger = wsCwdBtn;
     wsCwdBtn.classList.add("is-open");
     wsCwdBtn.setAttribute("aria-expanded", "true");
     t3Popover.classList.add("is-ws-picker-popover");
@@ -15454,7 +15672,7 @@ function bindT3Composer(
           <span class="t3-wsp-main"><span class="t3-wsp-name">自定义路径…</span></span>
         </button>
         <div class="t3-wsp-custom-wrap hidden" data-pop-custom-cwd-wrap>
-          <input type="text" class="t3-wsp-custom-input" data-pop-cwd-input value="${esc(cwd || "")}" placeholder="输入路径，按 Enter 应用" aria-label="自定义目录路径" />
+          <input type="text" class="t3-wsp-custom-input" data-pop-cwd-input value="${esc(cwd || "")}" placeholder="输入目录路径" aria-label="自定义目录路径" />
           <button type="button" class="t3-wsp-custom-apply" data-pop-save-cwd>应用</button>
         </div>
         <button type="button" class="t3-wsp-item t3-wsp-action" data-pop-create-ws>
@@ -15464,16 +15682,6 @@ function bindT3Composer(
       </div>`;
 
     fitModelPopoverToViewport({ allowFlip: true });
-    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
-      modelPopoverResizeHandler = () => {
-        if (!box.isConnected || !isPopoverOpen("ws-cwd")) {
-          resetModelPopoverLayout();
-          return;
-        }
-        fitModelPopoverToViewport({ allowFlip: true });
-      };
-      window.addEventListener("resize", modelPopoverResizeHandler);
-    }
 
     t3Popover.querySelectorAll("[data-pick-new-ws]").forEach((btn) => {
       btn.addEventListener("click", async () => {
@@ -15617,33 +15825,167 @@ function bindT3Composer(
         })
       : null;
 
-  // Slash Command Palette (dynamic to include loaded extension Prompt templates)
-  const getLiveCommands = () => getSlashCommandsForPane(paneKind);
+  // Slash Command Palette (dynamic to include loaded extension Prompt templates & Skills)
+  const getLiveCommands = () => getSlashCommandsForPane(paneKind, cwd);
+  const closeHashMenu = () => {
+    if (state.hashMenu.draftKey === draftKey) {
+      state.hashMenu = { open: false, draftKey: "", query: "", startIndex: -1, activeIndex: 0, items: [] };
+    }
+    if (hashPopover) {
+      hashPopover.classList.add("hidden");
+      hashPopover.classList.remove("is-flip-down", "is-flip-up");
+      if (hashPopover.style) hashPopover.style.maxHeight = "";
+      hashPopover.innerHTML = "";
+    }
+  };
+  const renderHashPopover = () => {
+    if (!hashPopover) return;
+    const hm = state.hashMenu;
+    if (!hm.open || hm.draftKey !== draftKey || !hm.items.length) {
+      hashPopover.classList.add("hidden");
+      hashPopover.classList.remove("is-flip-down", "is-flip-up");
+      if (hashPopover.style) hashPopover.style.maxHeight = "";
+      hashPopover.innerHTML = "";
+      return;
+    }
+    hashPopover.classList.remove("hidden");
+    hashPopover.innerHTML = window.WorkbenchComposerPro?.renderGroupedMenuHtml
+      ? window.WorkbenchComposerPro.renderGroupedMenuHtml(hm.items, { activeIndex: hm.activeIndex, heading: "实时上下文 (#)" })
+      : "";
+    fitFloatingMenuAbove(hashPopover, { flipMinSpace: 260, gap: 8 });
+    hashPopover.querySelectorAll("[data-cp-menu-idx]").forEach((opt) => {
+      opt.addEventListener("mousedown", (ev) => {
+        ev.preventDefault();
+        const idx = Number(opt.getAttribute("data-cp-menu-idx"));
+        if (hm.items[idx]) void pickHashItem(hm.items[idx]);
+      });
+    });
+  };
+  const pickHashItem = async (item) => {
+    const startIdx = state.hashMenu.startIndex;
+    closeHashMenu();
+    if (!item || item.disabled) return;
+    const val = input.value;
+    const cur = input.selectionStart ?? val.length;
+    if (startIdx >= 0 && startIdx <= cur) {
+      input.value = val.slice(0, startIdx) + val.slice(cur);
+      state.drafts.set(draftKey, input.value);
+      window.WorkbenchComposerSnippets?.saveDraft?.(draftKey, input.value);
+      try { input.setSelectionRange(startIdx, startIdx); } catch {}
+    }
+    try {
+      await window.WorkbenchComposerPro?.fetchAndMountHashContext?.({ draftKey, chatId, item, cwd, api });
+      refreshComposerPro();
+      syncT3SendState();
+      showToast(`已挂载 ${item.label}`);
+    } catch (err) {
+      showToast(`挂载上下文失败: ${err?.message || err}`, true);
+    }
+  };
+  const syncHashMenu = () => {
+    const pro = window.WorkbenchComposerPro;
+    if (!pro?.getHashContextItems) return;
+    const val = input.value;
+    const cur = input.selectionStart ?? val.length;
+    const before = val.slice(0, cur);
+    const m = /(?:^|\s)(#[^\s]*)$/.exec(before);
+    if (!m) {
+      if (state.hashMenu.open && state.hashMenu.draftKey === draftKey) closeHashMenu();
+      return;
+    }
+    const token = m[1];
+    const startIdx = before.length - token.length;
+    const items = pro.getHashContextItems(token, { hasChatId: Boolean(chatId) });
+    if (!items.length) { closeHashMenu(); return; }
+    closeSlashMenu();
+    closeT3Popover();
+    state.hashMenu = {
+      open: true,
+      draftKey,
+      query: token,
+      startIndex: startIdx,
+      activeIndex: Math.min(state.hashMenu.activeIndex || 0, items.length - 1),
+      items,
+    };
+    renderHashPopover();
+  };
+  const refreshComposerPro = () => {
+    const pro = window.WorkbenchComposerPro;
+    if (!pro) return;
+    const contexts = pro.getDraftContexts?.(draftKey) || [];
+    if (cpChipSlot) {
+      cpChipSlot.innerHTML = pro.renderContextChipsHtml?.(contexts) || "";
+      pro.bindContextChips?.(cpChipSlot, draftKey, {
+        onChange: () => { refreshComposerPro(); syncT3SendState(); },
+        onInlineContext: (ctx) => {
+          const snippet = String(ctx?.content || "").trim();
+          if (!snippet) return;
+          input.value = input.value ? `${input.value}\n\n${snippet}` : snippet;
+          state.drafts.set(draftKey, input.value);
+          pro.removeDraftContext?.(draftKey, ctx.id);
+          refreshComposerPro();
+          autoResizeTextarea(input);
+          syncT3SendState();
+        },
+      });
+    }
+    if (permBtn && pro.getPermissionOption) {
+      const opt = pro.getPermissionOption(getCurrentPermMode());
+      const lbl = permBtn.querySelector?.(".t3-pill-label");
+      if (lbl) lbl.textContent = opt.label;
+      permBtn.setAttribute("data-cp-perm-mode", opt.id);
+      permBtn.title = `权限模式：${opt.label}（点击切换）`;
+    }
+    if (delivSlot) {
+      const liveChat = paneKind === "chat" ? state.chats.find((c) => c.id === chatId) : null;
+      const isBusy = Boolean(liveChat?.busy || (liveChat?.members || []).some((m) => m.runtime?.busy || m.runtime?.inTurn));
+      const pillHtml = isBusy ? (pro.renderBusyDeliveryPillHtml?.({ busy: true }) || "") : "";
+      delivSlot.classList.toggle("hidden", !pillHtml);
+      delivSlot.innerHTML = pillHtml;
+      pro.bindQuickBar?.(delivSlot, { onDeliveryModeChange: () => refreshComposerPro() });
+    }
+    refreshCharMeta(contexts);
+    syncSendBtnTitle();
+  };
   const renderSlashPopover = () => {
     if (!slashPopover) return;
     const sm = state.slashMenu;
     if (!sm.open || sm.draftKey !== draftKey || !sm.items.length) {
       slashPopover.classList.add("hidden");
+      slashPopover.classList.remove("is-flip-up", "is-flip-down");
+      if (slashPopover.style) slashPopover.style.maxHeight = "";
       slashPopover.innerHTML = "";
       return;
     }
+    const groupOf = (c) => (c.kind === "skill" ? "Skills" : c.isTemplate ? "模板" : "内置命令");
+    let lastGroup = "";
+    const listHtml = sm.items
+      .map((c, idx) => {
+        const gLabel = groupOf(c);
+        const head = gLabel !== lastGroup ? `<div class="gc-mention-section-head"><span>${esc(gLabel)}</span></div>` : "";
+        lastGroup = gLabel;
+        const cmdText = String(c.cmd || "").trim();
+        const cmdBare = cmdText.replace(/^\/+/, "").trim().toLowerCase();
+        const titleText = String(c.title || "").trim();
+        const descText = String(c.desc || "").trim();
+        const sameTitle = !titleText || c.kind === "skill" || titleText.replace(/^\/+/, "").trim().toLowerCase() === cmdBare;
+        const showDesc = Boolean(descText) && ![titleText, cmdText, cmdBare].some((x) => x && descText.toLowerCase() === x.toLowerCase());
+        const srcBadge = c.kind === "skill" && c.source ? `<span class="cp-menu-source">${esc(c.source)}</span>` : "";
+        const topLeft = sameTitle
+          ? `<span class="t3-slash-cmd mono">${esc(cmdText)}</span>`
+          : `<span class="t3-slash-lead"><span class="t3-slash-cmd mono">${esc(cmdText)}</span><span class="t3-slash-title">${esc(titleText)}</span></span>`;
+        return `${head}
+          <button type="button" class="t3-slash-opt${idx === sm.activeIndex ? " active" : ""}" data-slash-idx="${idx}" role="option">
+            <div class="t3-slash-top">${topLeft}${srcBadge}</div>
+            ${showDesc ? `<div class="t3-slash-desc">${esc(descText)}</div>` : ""}
+          </button>`;
+      })
+      .join("");
     slashPopover.classList.remove("hidden");
     slashPopover.innerHTML = `
-      <div class="gc-mention-head">快捷命令 <span class="muted">↑↓ 切换 · Enter 执行</span></div>
-      <div class="gc-mention-list">
-        ${sm.items
-          .map(
-            (c, idx) => `
-          <button type="button" class="t3-slash-opt ${idx === sm.activeIndex ? "active" : ""}" data-slash-idx="${idx}" role="option">
-            <span class="t3-slash-cmd mono">${esc(c.cmd.trim())}</span>
-            <div class="t3-slash-text">
-              <div class="t3-slash-title">${esc(c.title)}</div>
-              <div class="t3-slash-desc">${esc(c.desc)}</div>
-            </div>
-          </button>`,
-          )
-          .join("")}
-      </div>`;
+      <div class="gc-mention-head">快捷命令</div>
+      <div class="gc-mention-list">${listHtml}</div>`;
+    fitFloatingMenuAbove(slashPopover, { flipMinSpace: 260, gap: 8 });
 
     slashPopover.querySelectorAll("[data-slash-idx]").forEach((opt) => {
       opt.addEventListener("mousedown", (ev) => {
@@ -15672,6 +16014,20 @@ function bindT3Composer(
       syncT3SendState();
       onInputChange?.();
       await onSlashCommand?.(item.cmd.trim(), "");
+      return;
+    }
+    if (item.kind === "skill" && window.WorkbenchComposerPro?.applySkillSlashSelection) {
+      const res = window.WorkbenchComposerPro.applySkillSlashSelection(draftKey, item, input.value, input.selectionStart);
+      input.value = res.text;
+      state.drafts.set(draftKey, res.text);
+      window.WorkbenchComposerSnippets?.saveDraft?.(draftKey, res.text);
+      refreshComposerPro();
+      autoResizeTextarea(input);
+      syncExpandBtnVisibility();
+      refreshCharMeta();
+      syncT3SendState();
+      onInputChange?.();
+      input.focus();
       return;
     }
     if (item.isTemplate && item.prompt) {
@@ -15715,9 +16071,20 @@ function bindT3Composer(
       return;
     }
     const q = val.slice(1).toLowerCase();
-    const matched = commands.filter(
-      (c) => c.cmd.toLowerCase().includes(`/${q}`) || c.title.toLowerCase().includes(q) || c.desc.toLowerCase().includes(q),
-    );
+    const cachedCat = getCachedComposerCatalog(cwd);
+    if (!cachedCat && window.WorkbenchComposerPro?.fetchCatalog && typeof ensureComposerCatalog === "function") {
+      void ensureComposerCatalog(cwd, { onLoaded: () => { if (input.isConnected) syncSlashMenu(); } });
+    }
+    const proFuzzy = window.WorkbenchComposerPro?.fuzzyScore;
+    const matched = commands.filter((c) => {
+      if (c.cmd.toLowerCase().includes(`/${q}`) || c.title.toLowerCase().includes(q) || c.desc.toLowerCase().includes(q)) return true;
+      if (c.kind === "skill" && typeof proFuzzy === "function") {
+        return proFuzzy(`${c.title} ${c.source || ""}`, q) > 0;
+      }
+      return false;
+    });
+    const groupRank = (c) => (c.kind === "skill" ? 1 : c.isTemplate ? 2 : 0);
+    matched.sort((a, b) => groupRank(a) - groupRank(b));
     if (!matched.length) {
       closeSlashMenu();
       return;
@@ -15739,10 +16106,13 @@ function bindT3Composer(
       document.removeEventListener("click", onDocClick);
       return;
     }
+    if (state.hashMenu.open && state.hashMenu.draftKey === draftKey && !ev.target.closest("[data-cp-hash-popover]") && !ev.target.closest("[data-composer-input]")) {
+      closeHashMenu();
+    }
     if (
       isPopoverOpen() &&
       !ev.target.closest("[data-t3-popover]") &&
-      !ev.target.closest("[data-t3-plus-btn],[data-t3-model-btn],[data-t3-mode-badge],[data-t3-ws-cwd-btn],[data-t3-ws-btn],[data-t3-cwd-btn]")
+      !ev.target.closest("[data-t3-plus-btn],[data-t3-model-btn],[data-t3-mode-badge],[data-t3-ws-cwd-btn],[data-t3-ws-btn],[data-t3-cwd-btn],[data-cp-perm-btn]")
     ) {
       closeT3Popover();
     }
@@ -15784,20 +16154,41 @@ function bindT3Composer(
       }
     }
     closeAllPopovers();
-    if (raw) pushInputHistory(draftKey, raw);
+    if (raw) {
+      pushInputHistory(draftKey, raw);
+      window.WorkbenchComposerSnippets?.pushHistory?.(raw);
+    }
     await onSend?.();
   };
 
   input.addEventListener("input", () => {
+    window.WorkbenchComposerSnippets?.saveDraft?.(draftKey, input.value);
     syncExpandBtnVisibility();
     refreshCharMeta();
     syncT3SendState();
     syncSlashMenu();
+    syncHashMenu();
+    refreshComposerPro();
     onInputChange?.();
   });
 
   input.addEventListener("keydown", async (ev) => {
     if (ev.isComposing || ev.keyCode === 229) return;
+
+    // 0. Ctrl+R fuzzy history search overlay
+    if (ev.ctrlKey && !ev.metaKey && !ev.altKey && (ev.key === "r" || ev.key === "R") && window.WorkbenchComposerSnippets?.openHistorySearch) {
+      ev.preventDefault();
+      openHistoryOverlay();
+      return;
+    }
+
+    // 0.5 Hash (#) dynamic context menu navigation
+    if (state.hashMenu.open && state.hashMenu.draftKey === draftKey && state.hashMenu.items.length > 0) {
+      if (ev.key === "ArrowDown") { ev.preventDefault(); state.hashMenu.activeIndex = (state.hashMenu.activeIndex + 1) % state.hashMenu.items.length; renderHashPopover(); return; }
+      if (ev.key === "ArrowUp") { ev.preventDefault(); state.hashMenu.activeIndex = (state.hashMenu.activeIndex - 1 + state.hashMenu.items.length) % state.hashMenu.items.length; renderHashPopover(); return; }
+      if (ev.key === "Enter" || ev.key === "Tab") { ev.preventDefault(); await pickHashItem(state.hashMenu.items[state.hashMenu.activeIndex]); return; }
+      if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); closeHashMenu(); return; }
+    }
 
     // 1. Shift+Tab -> fast Plan <-> Auto mode toggle (T3 Code / Claude Code shortcut)
     if (ev.key === "Tab" && ev.shiftKey && onUpdateSettings) {
@@ -15892,18 +16283,48 @@ function bindT3Composer(
       }
     }
 
-    // 6. Send shortcuts
+    // 6. Send shortcuts (respects persisted Enter / Cmd+Enter preference)
+    const liveSendMode = window.WorkbenchComposerPro?.getSendKeyMode?.() || (enterToSend ? "enter" : "cmd_enter");
     if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
       ev.preventDefault();
       await handleSubmit();
       return;
     }
-    if (enterToSend && ev.key === "Enter" && !ev.shiftKey) {
+    if (liveSendMode === "enter" && ev.key === "Enter" && !ev.shiftKey) {
       if (isMobileTouchDevice()) return;
       ev.preventDefault();
       await handleSubmit();
     }
   });
+
+  // Restore persisted draft when empty + attach smart editor & toolbar triggers
+  if (!input.value && !state.drafts.get(draftKey) && window.WorkbenchComposerSnippets?.loadDraft) {
+    const savedDraft = window.WorkbenchComposerSnippets.loadDraft(draftKey);
+    if (savedDraft) {
+      input.value = savedDraft;
+      state.drafts.set(draftKey, savedDraft);
+      autoResizeTextarea(input);
+    }
+  }
+  window.WorkbenchComposerSnippets?.attachSmartEditor?.(input, {
+    onChange: (nextVal) => {
+      state.drafts.set(draftKey, nextVal);
+      window.WorkbenchComposerSnippets?.saveDraft?.(draftKey, nextVal);
+      refreshComposerPro();
+      syncT3SendState();
+    },
+    onPasteHint: ({ applyWrap }) => {
+      if (!cpPasteHint) return;
+      cpPasteHint.classList.remove("hidden");
+      cpPasteHint.innerHTML = `<span>检测到多行代码或堆栈</span><span><button type="button" class="cp-qpill active" data-cp-wrap-paste="1">包裹为代码块</button> <button type="button" class="cp-qpill" data-cp-dismiss-paste="1">忽略</button></span>`;
+      cpPasteHint.querySelector("[data-cp-wrap-paste]")?.addEventListener("click", () => { applyWrap?.(); cpPasteHint.classList.add("hidden"); });
+      cpPasteHint.querySelector("[data-cp-dismiss-paste]")?.addEventListener("click", () => cpPasteHint.classList.add("hidden"));
+    },
+  });
+  if (typeof ensureComposerCatalog === "function") {
+    void ensureComposerCatalog(cwd);
+  }
+  refreshComposerPro();
 
   refreshAttachments();
   refreshCharMeta();
@@ -15914,6 +16335,10 @@ function bindT3Composer(
   return {
     closePopovers: closeAllPopovers,
     refreshAttachments,
+    refreshComposerPro,
+    openFocusEditor: openFocusOverlay,
+    getComposerContexts: () => window.WorkbenchComposerPro?.getDraftContexts?.(draftKey) || [],
+    clearComposerContexts: () => { window.WorkbenchComposerPro?.clearDraftContexts?.(draftKey); refreshComposerPro(); },
     syncExpandBtnVisibility,
     syncSendState: syncT3SendState,
     syncModelSettings,
@@ -16404,7 +16829,7 @@ function renderRewindModalList() {
   }
   const items = Array.isArray(state.rewindCheckpoints) ? state.rewindCheckpoints : [];
   if (!items.length) {
-    listEl.innerHTML = '<div class="empty-state">当前对话暂无可回滚的历史快照（执行 Git 仓库改码轮次后自动生成）</div>';
+    listEl.innerHTML = '<div class="empty-state">暂无历史快照</div>';
     return;
   }
   const highlightId = state.rewindModalHighlightId || "";
@@ -17235,7 +17660,6 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
         </div>
         <div>
           <h2>${esc(chat.title)}</h2>
-          <p>直接发言默认由「主管理」统筹调度；点击右上角成员胶囊可随时查看子角色消息与运行动态，输入 <code>@</code> 可定向指派角色。</p>
         </div>
         <div class="gc-empty-members">
           ${displayMembers
@@ -17369,6 +17793,8 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
     cwd: "",
     cwdEditable: false,
     busy: anyBusy || anyQueued,
+    deliveryBusy: anyBusy,
+    permissionMode: activePermMode,
     allowStop: true,
     stopBtnTitle: activeInterruptibleCount >= 2 ? `管理或打断并行角色 (${activeInterruptibleCount} 人)` : "中止当前运行",
     showModelControls: true,
@@ -17382,8 +17808,7 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
     replyBarHtml,
     targetHintBarHtml,
     subfooterLeftHtml: governanceSubfooterHtml,
-    subfooterRightHint: "",
-    sendBtnTitle: "发送 (Enter，Shift+Enter 换行)",
+    sendBtnTitle: "发送 (Enter)",
     sendBtnAttr: "data-send-chat",
   });
 
@@ -18105,12 +18530,17 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
             ? (latestChat.members || []).find((m) => m.id === mentionsToSend[0].memberId) ||
               resolveTargetComposerMember(latestChat, finalText)
             : resolveTargetComposerMember(latestChat, finalText);
+        const composerContextsToSend = overrideText ? [] : (window.WorkbenchComposerPro?.getDraftContexts?.(draftKey) || []);
+        const deliveryMode = window.WorkbenchComposerPro?.getDeliveryMode?.() || "queue";
         const res = await api(`/api/chats/${encodeURIComponent(chat.id)}/messages`, {
           method: "POST",
           body: JSON.stringify({
             text: finalText,
             interrupt: Boolean(interrupt),
             clearQueue: Boolean(clearQueue),
+            delivery: deliveryMode,
+            requestId: makeClientRequestId(),
+            composerContexts: composerContextsToSend,
             mentions: mentionsToSend,
             replyTo: replyToToSend,
             attachments: attachmentsToSend.map(({ localText, ...rest }) => rest),
@@ -18118,6 +18548,11 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
             async: true,
           }),
         });
+        if (!overrideText) {
+          window.WorkbenchComposerPro?.clearDraftContexts?.(draftKey);
+          window.WorkbenchComposerSnippets?.clearDraft?.(draftKey);
+          t3Ctrl?.refreshComposerPro?.();
+        }
         onSuccess?.(res);
         if (res.chat) upsertChatInState(res.chat);
         const subMentionTarget = mentionsToSend.find((ref) => {
@@ -18600,7 +19035,6 @@ function renderAutoReplyPane(container, chat, { slotName = "", isSecondary = fal
                   </div>
                   <div>
                     <h2>该外部会话暂无记录</h2>
-                    <p>从左侧选择其他自动回复会话，或点击「+」直接打开目标外部会话。</p>
                   </div>
                 </div>
               </div>
@@ -18652,11 +19086,7 @@ function renderAutoReplyPane(container, chat, { slotName = "", isSecondary = fal
         </div>
         <div>
           <h2>${esc(chat.sessionTitle || chat.sessionId)}</h2>
-          <p>${
-            chatChannelMeta.isPluginChannel
-              ? `该 ${esc(chatChannelMeta.label || "插件通道")} ${chat.chatType === "group" ? "群聊" : "私聊"}会话暂无消息记录。可在下方直接发送消息，或切换为「Agent 起草并发送」结合会话上下文代为回复。`
-              : `该外部${chat.chatType === "group" ? "群聊" : "私聊"}会话暂无消息记录。可在下方直接发送纯文本消息，或切换为「Agent 起草并发送」结合会话上下文代为回复。`
-          }</p>
+          <p>暂无消息</p>
         </div>
         <div class="gc-empty-members">
           <span class="gc-empty-member-chip ar-empty-chip is-static">
@@ -18856,7 +19286,7 @@ function renderAutoReplyPane(container, chat, { slotName = "", isSecondary = fal
 
           const dispatchBarHtml = canDispatch
             ? `<div class="ar-dispatch-bar inline-dispatch-bar ${dispatchOpen ? "" : "hidden"}" data-dispatch-bar="${esc(e.id)}">
-                 <input type="text" class="input inline-dispatch-input ar-dispatch-input" data-dispatch-note="${esc(e.id)}" placeholder="可选补充指示（Enter 立即派发，Esc 取消）..." />
+                 <input type="text" class="input inline-dispatch-input ar-dispatch-input" data-dispatch-note="${esc(e.id)}" placeholder="补充指示" />
                  <button type="button" class="btn btn-primary btn-xs" data-inline-dispatch="${esc(e.id)}">确认派发</button>
                  <button type="button" class="btn btn-ghost btn-xs" data-ar-cancel-dispatch="${esc(e.id)}">取消</button>
                </div>`
@@ -19264,7 +19694,6 @@ function renderAutoReplyPane(container, chat, { slotName = "", isSecondary = fal
                   </div>
                   <div class="t3-bar-right">
                     <span class="t3-char-meta hidden" data-t3-char-meta></span>
-                    <span class="kbd-hint">⌘↵</span>
                     <button type="button" class="send-circle-btn" data-send-ar title="发送 (⌘+Enter)" aria-label="发送">${SVG.send}</button>
                   </div>
                 </div>
@@ -19742,7 +20171,7 @@ function renderAuditDetail() {
   const detailEl = document.getElementById("auditDetail");
   const entry = state.audit.find((e) => e.id === state.selectedAuditId);
   if (!entry) {
-    detailEl.innerHTML = '<div class="empty-state">选择左侧消息查看路由详情、原始 JSON 或手动派发</div>';
+    detailEl.innerHTML = '<div class="empty-state">选择左侧消息查看详情</div>';
     return;
   }
 
@@ -20471,7 +20900,7 @@ function syncInviteRoleModalFields(role) {
   if (mrUrlLabel) {
     mrUrlLabel.textContent = isMrGateway
       ? "MR 链接（必填）"
-      : "MR 链接（可选，留空可在下方任务说明中提供）";
+      : "MR 链接（可选）";
   }
 }
 
@@ -20508,7 +20937,7 @@ function populateInviteRoleProviderSelect({ preferDefault = false } = {}) {
       } else if (connected) {
         suffix = `${verPart} · 已接入${isDef ? " · 默认" : ""}`;
       } else {
-        suffix = `${verPart} · 未接入（可选用或去配置页一键接入）`;
+        suffix = `${verPart} · 未接入`;
       }
       return `<option value="${esc(p.id)}"${!avail && p.id !== "agy" ? " disabled" : ""}>${esc(p.name || getCliProviderDisplayName(p.id))}${esc(suffix)}</option>`;
     })
@@ -20548,8 +20977,8 @@ function syncInviteRoleModelSuggestions({ previousProvider = "", resetHint = fal
 
   const defaultModel = getProviderDefaultModel(curProvider);
   modelEl.placeholder = defaultModel
-    ? `留空沿用默认：${defaultModel}`
-    : `留空沿用 ${getCliProviderDisplayName(curProvider)} 默认模型`;
+    ? `默认：${defaultModel}`
+    : `${getCliProviderDisplayName(curProvider)} 默认模型`;
 
   if (resetHint && hintEl) {
     hintEl.textContent = "";
@@ -20592,7 +21021,7 @@ function syncInviteRoleModelSuggestions({ previousProvider = "", resetHint = fal
   }
 
   if (!hasSpecificHint && hintEl && curProvInfo && curProvInfo.available !== false && !isProviderConnected(curProvInfo)) {
-    hintEl.textContent = `提示：${getCliProviderDisplayName(curProvider)} 已检测到但尚未接入，可直接选用，或前往「设置 → 本地 CLI 引擎与模型」一键接入。`;
+    hintEl.textContent = `${getCliProviderDisplayName(curProvider)} 尚未接入`;
     hintEl.classList.remove("hidden");
   }
 }
@@ -20628,8 +21057,7 @@ function openInviteRoleModal(chatId, initialRole = "dev") {
   if (quotaEl) {
     if (chat) {
       const st = getChatTeamStats(chat);
-      const scaleOn = chat.scaling ? chat.scaling.enabled !== false : state.config?.collab?.dynamicScalingEnabled !== false;
-      quotaEl.textContent = `当前群内：研发 ${st.devCount}/${st.maxDev} · 测试 ${st.qaCount}/${st.maxQa} · 动态角色 ${st.dynamicCount}/${st.maxTotalDynamic} · 自动分工${scaleOn ? "已开启" : "已关闭"}（手动拉入不受自动上限限制）`;
+      quotaEl.textContent = `研发 ${st.devCount}/${st.maxDev} · 测试 ${st.qaCount}/${st.maxQa} · 动态 ${st.dynamicCount}/${st.maxTotalDynamic}`;
       quotaEl.classList.remove("hidden");
     } else {
       quotaEl.classList.add("hidden");
@@ -20906,6 +21334,8 @@ function switchSettingsTab(tab) {
   if (tab === "extensions") {
     const extRoot = document.getElementById("extensionsPanelRoot");
     if (extRoot) window.WorkbenchExtensionsPanel?.renderInto?.(extRoot);
+    const hooksRoot = document.getElementById("hooksPanelRoot");
+    if (hooksRoot) window.WorkbenchHooksPanel?.mount?.(hooksRoot);
   }
   if (tab === "monitor") {
     if (typeof mountOrRefreshMonitorPerfHud === "function") mountOrRefreshMonitorPerfHud();
@@ -21295,7 +21725,7 @@ async function renderChannelSessionModalList() {
     return `${s.title || ""} ${s.id || ""}`.toLowerCase().includes(q);
   });
   if (!filtered.length) {
-    listEl.innerHTML = `<div class="empty-state">${state.channelSessions.length ? "无匹配会话" : "未拉取到外部会话，可按输入 ID 打开"}</div>`;
+    listEl.innerHTML = `<div class="empty-state">${state.channelSessions.length ? "无匹配会话" : "暂无外部会话"}</div>`;
     return;
   }
   listEl.innerHTML = filtered
@@ -22531,7 +22961,7 @@ function renderCollabSidebarWithKeyedPatch(collabListEl, collabFiltered, { hasWo
 
   if (!hasWorkspaces) {
     if (!collabFiltered.length) {
-      collabListEl.innerHTML = `<div class="cat-empty">点击上方「新建对话」开始</div>`;
+      collabListEl.innerHTML = `<div class="cat-empty">暂无对话</div>`;
       return true;
     }
     if (collabListEl.querySelector(".ws-groups-wrap") || collabListEl.querySelector(".cat-empty")) {
@@ -24418,6 +24848,12 @@ function bindEvents() {
     savePref("workbench_show_archived", state.showArchivedChats);
     renderSidebar();
   });
+  document.getElementById("btnToggleProjectGrouping")?.addEventListener("click", () => {
+    const next = state.sidebarGroupMode === "project" ? "flat" : "project";
+    state.sidebarGroupMode = window.WorkbenchProjectGrouping?.setGroupMode?.(next) || next;
+    _lastCollabSidebarStructSig = "";
+    renderSidebar();
+  });
   document.getElementById("prefExpandTraces")?.addEventListener("change", (ev) => {
     setExpandTraces(ev.target.checked);
   });
@@ -24629,6 +25065,12 @@ function bindEvents() {
       toggleWorkspaceCollapsed(wsToggleBtn.getAttribute("data-toggle-ws") || "");
       return;
     }
+    const projToggleBtn = ev.target.closest("[data-toggle-project]");
+    if (projToggleBtn) {
+      ev.stopPropagation();
+      toggleProjectCollapsed(projToggleBtn.getAttribute("data-toggle-project") || "");
+      return;
+    }
     const btn = ev.target.closest("[data-nav-kind]");
     if (!btn) return;
     navigateTo(
@@ -24820,6 +25262,7 @@ function bindEvents() {
   document.getElementById("btnNewChatHome")?.addEventListener("click", () => openNewChatHome());
   document.getElementById("btnOpenInboxView")?.addEventListener("click", () => openInboxPage());
   document.getElementById("btnOpenAutomationsView")?.addEventListener("click", () => openAutomationsPage());
+  document.getElementById("btnOpenUsageView")?.addEventListener("click", () => openUsagePage());
   document.getElementById("btnRefreshRewindList")?.addEventListener("click", () => {
     if (state.rewindModalChatId) void loadRewindCheckpoints(state.rewindModalChatId);
   });
@@ -25033,7 +25476,8 @@ function bindEvents() {
       document.querySelectorAll(".modal-backdrop:not(.hidden)").forEach((m) => closeModal(m.id));
       document.querySelectorAll("[data-t3-popover]:not(.hidden)").forEach((p) => {
         p.classList.add("hidden");
-        p.classList.remove("is-model-popover", "is-ws-picker-popover", "is-flip-up", "is-flip-down");
+        p.classList.remove("is-model-popover", "is-ws-picker-popover", "is-plus-popover", "is-perm-popover", "is-flip-up", "is-flip-down");
+        if (p.style) Object.assign(p.style, { left: "", right: "", top: "", bottom: "", maxHeight: "" });
         p.innerHTML = "";
       });
       document.querySelectorAll("[data-t3-ws-cwd-btn].is-open").forEach((btn) => {
@@ -25070,6 +25514,15 @@ function bindEvents() {
       document.querySelectorAll(".modal-backdrop:not(.hidden)").forEach((m) => closeModal(m.id));
       openNewChatHome();
       return;
+    }
+    if ((ev.metaKey || ev.ctrlKey) && ev.shiftKey && !ev.altKey && ev.key.toLowerCase() === "e") {
+      const activePane = document.activeElement?.closest(".chat-pane") || document.querySelector("#primaryPane .chat-pane");
+      const openFocus = activePane?.querySelector?.("[data-t3-box]")?._cpOpenFocus;
+      if (typeof openFocus === "function") {
+        ev.preventDefault();
+        openFocus();
+        return;
+      }
     }
     if ((ev.metaKey || ev.ctrlKey) && ev.shiftKey && ev.key.toLowerCase() === "m") {
       const activePane = document.activeElement?.closest(".chat-pane") || document.querySelector("#primaryPane .chat-pane");
@@ -25984,6 +26437,24 @@ if (window.WorkbenchAutomationsPanel) {
     getModels: () => state.models || [],
     getChannelSessions: () => state.channelSessions || [],
   });
+}
+
+if (window.WorkbenchUsagePanel) {
+  window.WorkbenchUsagePanel.init({
+    api,
+    showToast,
+    onOpenChat: (chatId) => {
+      void navigateToReferencedChat(chatId);
+    },
+  });
+}
+
+if (window.WorkbenchHooksPanel) {
+  window.WorkbenchHooksPanel.init({ api, showToast });
+}
+
+if (window.WorkbenchComposerPro) {
+  window.WorkbenchComposerPro.init({ api, showToast });
 }
 
 if (window.WorkbenchExtensionsPanel) {

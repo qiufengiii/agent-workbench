@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -12,8 +12,73 @@ import {
   summarizeAskUserQuestion,
 } from "./ask-user-question.mjs";
 import { StreamDeltaAccumulator, extractAgyStepTextDelta } from "./runtime/stream-delta-parser.mjs";
+import {
+  ConversationLeaseError,
+  ConversationLeaseGuard,
+  buildAgyIsolationArgs,
+  supportsNoServerFlag,
+} from "./runtime/agy-isolation.mjs";
 
 export { extractAskUserQuestionFromTool, isAskUserQuestionToolName };
+
+const _agyVersionProbeCache = new Map();
+
+function isCustomAgyStubBinary(agyBin) {
+  const raw = String(agyBin || "").trim();
+  if (!raw || path.basename(raw).toLowerCase() !== "agy") return true;
+  if (path.isAbsolute(raw)) {
+    const norm = path.resolve(raw);
+    const tmp = path.resolve(os.tmpdir());
+    if (norm.startsWith(tmp + path.sep) || norm.startsWith("/tmp/") || norm.startsWith("/private/tmp/")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function probeAgyVersionCached(agyBin) {
+  const key = String(agyBin || "agy").trim() || "agy";
+  if (_agyVersionProbeCache.has(key)) return _agyVersionProbeCache.get(key);
+  let version = "";
+  try {
+    version = String(execFileSync(key, ["--version"], { timeout: 1500, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }) || "").trim();
+  } catch {
+    version = "";
+  }
+  _agyVersionProbeCache.set(key, version);
+  return version;
+}
+
+export function resolveAgyIsolationArgs({
+  agyBin = "agy",
+  args = [],
+  isolationMode = "",
+  agyVersion = "",
+  helpText = "",
+  slotId = "",
+  dataDir = "",
+  baseDir = "",
+  transport = "stream-json",
+} = {}) {
+  const rawMode = String(isolationMode || process.env.WORKBENCH_AGY_ISOLATION || "auto").trim().toLowerCase();
+  const baseArgs = Array.isArray(args) ? [...args] : [];
+  if (rawMode === "shared") return buildAgyIsolationArgs({ mode: "shared", existingArgs: baseArgs, transport });
+  if (rawMode === "auto") {
+    const hasExplicitProbe = Boolean(String(agyVersion || "").trim() || String(helpText || "").trim());
+    if (!hasExplicitProbe && isCustomAgyStubBinary(agyBin)) {
+      return { mode: "auto", effectiveMode: "shared", transport, fallbackUsed: true, fallbackReason: "custom/stub agy binary; skipping --no-server in auto mode", isolatedDataDir: "", args: baseArgs };
+    }
+    const detected = hasExplicitProbe ? String(agyVersion || "") : probeAgyVersionCached(agyBin);
+    if (!hasExplicitProbe && !detected) {
+      return { mode: "auto", effectiveMode: "shared", transport, fallbackUsed: true, fallbackReason: "agy version probe unavailable", isolatedDataDir: "", args: baseArgs };
+    }
+    if (!supportsNoServerFlag({ agyVersion: detected, helpText })) {
+      return { mode: "auto", effectiveMode: "shared", transport, fallbackUsed: true, fallbackReason: `agy ${detected || "help"} does not support --no-server`, isolatedDataDir: "", args: baseArgs };
+    }
+    return buildAgyIsolationArgs({ mode: "no_server", agyVersion: detected, helpText, transport, existingArgs: baseArgs });
+  }
+  return buildAgyIsolationArgs({ mode: rawMode, agyVersion, helpText, slotId, dataDir, baseDir, transport, existingArgs: baseArgs });
+}
 
 export function buildAgySpawnError(agyBin, cwd, err, { action = "spawn" } = {}) {
   const code = err?.code || "";
@@ -684,7 +749,10 @@ export function hasEffectiveUsageTokens(usage) {
     toNonNegInt(usage.inputTokens) > 0 ||
     toNonNegInt(usage.outputTokens) > 0 ||
     toNonNegInt(usage.cachedTokens) > 0 ||
+    toNonNegInt(usage.cacheReadTokens) > 0 ||
+    toNonNegInt(usage.cacheWriteTokens) > 0 ||
     toNonNegInt(usage.thinkingTokens) > 0 ||
+    toNonNegInt(usage.reasoningTokens) > 0 ||
     toNonNegInt(usage.contextTokens) > 0
   );
 }
@@ -765,6 +833,8 @@ export function extractTurnUsage(resultObj = null, steps = [], modelName = "", o
 
   let stepInput = 0;
   let stepOutput = 0;
+  let stepCacheRead = 0;
+  let stepCacheCreation = 0;
   let stepCached = 0;
   let stepThinking = 0;
   let stepTotal = 0;
@@ -783,6 +853,8 @@ export function extractTurnUsage(resultObj = null, steps = [], modelName = "", o
       stepsWithTokens++;
       stepInput += s.inputTokens;
       stepOutput += s.outputTokens;
+      stepCacheRead += s.cacheRead;
+      stepCacheCreation += s.cacheCreation;
       stepCached += s.cachedTokens;
       stepThinking += s.thinkingTokens;
       stepTotal += s.totalTokens;
@@ -846,6 +918,8 @@ export function extractTurnUsage(resultObj = null, steps = [], modelName = "", o
   let inputTokens = 0;
   let outputTokens = 0;
   let cachedTokens = 0;
+  let cacheReadTokens = 0;
+  let cacheWriteTokens = 0;
   let thinkingTokens = 0;
   let totalTokens = 0;
   let contextTokens = 0;
@@ -855,6 +929,10 @@ export function extractTurnUsage(resultObj = null, steps = [], modelName = "", o
     inputTokens = resultSlice.inputTokens || stepInput;
     outputTokens = resultSlice.outputTokens || stepOutput;
     cachedTokens = resultSlice.cachedTokens || stepCached;
+    cacheWriteTokens = resultSlice.cacheCreation || stepCacheCreation;
+    cacheReadTokens =
+      resultSlice.cacheRead ||
+      (resultSlice.cacheCreation > 0 ? 0 : resultSlice.genericCached || stepCacheRead || cachedTokens);
     thinkingTokens = resultSlice.thinkingTokens || stepThinking;
     totalTokens =
       resultSlice.explicitTotal > 0
@@ -864,9 +942,12 @@ export function extractTurnUsage(resultObj = null, steps = [], modelName = "", o
     inputTokens = stepInput;
     outputTokens = stepOutput;
     cachedTokens = stepCached;
+    cacheWriteTokens = stepCacheCreation;
+    cacheReadTokens = Math.max(stepCacheRead, stepCached - stepCacheCreation);
     thinkingTokens = stepThinking;
     totalTokens = stepTotal;
   }
+  const reasoningTokens = thinkingTokens;
 
   const explicitCumulative = Boolean(
     options && typeof options === "object" && options.resultIsCumulative === true,
@@ -918,7 +999,10 @@ export function extractTurnUsage(resultObj = null, steps = [], modelName = "", o
     inputTokens,
     outputTokens,
     cachedTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
     thinkingTokens,
+    reasoningTokens,
     totalTokens,
     contextTokens,
     contextWindowMax,
@@ -1779,12 +1863,18 @@ export class AgyStreamSession {
     onConversationId = null,
     permissionMode = "",
     model = "",
+    isolationMode = "",
+    agyVersion = "",
+    helpText = "",
     brainDirs = DEFAULT_BRAIN_DIRS,
     spawnFn = spawn,
   } = {}) {
     this.agyBin = agyBin;
     this.permissionMode = String(permissionMode || "").trim();
-    this.args = this.permissionMode ? buildAgyPermissionArgs(this.permissionMode, args) : args;
+    const permArgs = this.permissionMode ? buildAgyPermissionArgs(this.permissionMode, args) : args;
+    this._isolation = resolveAgyIsolationArgs({ agyBin: this.agyBin, args: permArgs, isolationMode, agyVersion, helpText });
+    this.isolationMode = this._isolation.effectiveMode;
+    this.args = this._isolation.args;
     this._isResumed =
       Array.isArray(this.args) &&
       this.args.some((a) => a === "--resume" || String(a || "").startsWith("--resume="));
@@ -2758,6 +2848,13 @@ export class AgySessionPool {
     this.botTriageMaxTurns = Math.max(1, Number(options.botTriageMaxTurns ?? 15));
     this.cleanupConversation = options.cleanupConversation || null;
     this.logger = options.logger || console;
+    this.isolationMode = String(options.isolationMode || "").trim();
+    this.agyVersion = String(options.agyVersion || "").trim();
+    this.helpText = String(options.helpText || "").trim();
+    this.leaseGuard = options.leaseGuard || new ConversationLeaseGuard();
+    this.leaseWaitTimeoutMs = Number.isFinite(Number(options.leaseWaitTimeoutMs)) ? Math.max(0, Number(options.leaseWaitTimeoutMs)) : 30_000;
+    this.failOnLeaseConflict = Boolean(options.failOnLeaseConflict);
+    this._leaseWaiters = new Map();
 
     this.warmSessions = new Map(); // conversationId -> { session, lastUsedAt }
     this.standby = null;
@@ -2817,6 +2914,9 @@ export class AgySessionPool {
       cwd: effectiveCwd,
       ...(effectivePermMode ? { permissionMode: effectivePermMode } : {}),
       ...(model ? { model: String(model).trim() } : {}),
+      ...(this.isolationMode ? { isolationMode: this.isolationMode } : {}),
+      ...(this.agyVersion ? { agyVersion: this.agyVersion } : {}),
+      ...(this.helpText ? { helpText: this.helpText } : {}),
     });
     this._profileStandbys.set(key, { session: sb, permissionMode: effectivePermMode, createdAt: Date.now() });
     sb._exitPromise.then(() => {
@@ -2847,6 +2947,9 @@ export class AgySessionPool {
       args: this.mainBaseArgs,
       cwd: this.cwd,
       ...(this.permissionMode ? { permissionMode: this.permissionMode } : {}),
+      ...(this.isolationMode ? { isolationMode: this.isolationMode } : {}),
+      ...(this.agyVersion ? { agyVersion: this.agyVersion } : {}),
+      ...(this.helpText ? { helpText: this.helpText } : {}),
     });
     this.standby = sb;
     let becameReady = false;
@@ -2943,6 +3046,36 @@ export class AgySessionPool {
     }
   }
 
+  _notifyLeaseReleased(cid) {
+    const waiters = this._leaseWaiters.get(cid);
+    if (!waiters || waiters.length === 0) return;
+    this._leaseWaiters.delete(cid);
+    for (const wake of waiters) wake();
+  }
+
+  async _acquireConversationLease(cid, ownerId) {
+    const waitMs = this.failOnLeaseConflict ? 0 : this.leaseWaitTimeoutMs;
+    const deadline = Date.now() + waitMs;
+    while (true) {
+      if (this._closed) throw new Error("AgySessionPool is closed");
+      try {
+        return this.leaseGuard.acquire(cid, { ownerId, role: "agy-pool" });
+      } catch (err) {
+        if (!(err instanceof ConversationLeaseError) || waitMs <= 0 || Date.now() >= deadline) throw err;
+        await new Promise((resolve) => {
+          const remaining = Math.max(1, Math.min(50, deadline - Date.now()));
+          let done = false;
+          const finish = () => { if (done) return; done = true; clearTimeout(t); resolve(); };
+          const t = setTimeout(finish, remaining);
+          t.unref?.();
+          const list = this._leaseWaiters.get(cid) || [];
+          list.push(finish);
+          this._leaseWaiters.set(cid, list);
+        });
+      }
+    }
+  }
+
   async runMainTurn({
     prompt,
     resumeConversationId,
@@ -2953,10 +3086,25 @@ export class AgySessionPool {
   }) {
     if (this._closed) throw new Error("AgySessionPool is closed");
 
+    const cleanResumeId = String(resumeConversationId || "").trim();
+    const cachedBeforeLease = cleanResumeId ? this.warmSessions.get(cleanResumeId) : null;
+    // Only guard duplicate cold-start/idle resume takeovers; do not block an existing in-flight warm entry1
+    const bypassLeaseForInFlightWarm = Boolean(
+      !this.failOnLeaseConflict &&
+      cachedBeforeLease &&
+      cachedBeforeLease.session?.alive &&
+      cachedBeforeLease.session?.hasPendingTurn,
+    );
+    const lease = cleanResumeId && !bypassLeaseForInFlightWarm
+      ? await this._acquireConversationLease(cleanResumeId, `agy-pool:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`)
+      : null;
+
     const effectivePermMode = String(permissionMode || this.permissionMode || "").trim();
     let session = null;
     let warmHit = false;
 
+    try {
+    if (this._closed) throw new Error("AgySessionPool is closed");
     if (resumeConversationId) {
       const cached = this.warmSessions.get(resumeConversationId);
       if (
@@ -2978,6 +3126,9 @@ export class AgySessionPool {
           args: [...this.mainBaseArgs, "--resume", resumeConversationId],
           cwd: this.cwd,
           ...(effectivePermMode ? { permissionMode: effectivePermMode } : {}),
+          ...(this.isolationMode ? { isolationMode: this.isolationMode } : {}),
+          ...(this.agyVersion ? { agyVersion: this.agyVersion } : {}),
+          ...(this.helpText ? { helpText: this.helpText } : {}),
         });
       }
     } else {
@@ -3004,6 +3155,9 @@ export class AgySessionPool {
           args: this.mainBaseArgs,
           cwd: this.cwd,
           ...(effectivePermMode ? { permissionMode: effectivePermMode } : {}),
+          ...(this.isolationMode ? { isolationMode: this.isolationMode } : {}),
+          ...(this.agyVersion ? { agyVersion: this.agyVersion } : {}),
+          ...(this.helpText ? { helpText: this.helpText } : {}),
         });
         this.prewarmStandby();
       }
@@ -3044,8 +3198,14 @@ export class AgySessionPool {
           this.warmSessions.delete(resumeConversationId);
         }
       }
-      session.close();
+      session?.close();
       throw err;
+    }
+    } finally {
+      if (lease) {
+        lease.release();
+        this._notifyLeaseReleased(cleanResumeId);
+      }
     }
   }
 
@@ -3215,6 +3375,7 @@ export class AgySessionPool {
 
   closeAll() {
     this._closed = true;
+    for (const cid of Array.from(this._leaseWaiters.keys())) this._notifyLeaseReleased(cid);
     if (this._sweepTimer) {
       clearInterval(this._sweepTimer);
       this._sweepTimer = null;

@@ -710,7 +710,7 @@
     }
     return `
       <div class="auto-cron-preview is-valid">
-        <div class="auto-cron-preview-title">接下来 3 次预计执行时间</div>
+        <div class="auto-cron-preview-title">预计执行</div>
         <ol class="auto-cron-preview-list">
           ${preview.runs.map((ts) => `<li>${esc(formatDateTime(ts))}</li>`).join("")}
         </ol>
@@ -751,7 +751,7 @@
       <article class="auto-card ${task.enabled ? "" : "is-disabled"} ${statusKey === "error" ? "is-last-error" : ""}" data-auto-card="${esc(task.id)}">
         <div class="auto-card-head">
           <div class="auto-card-left">
-            <label class="auto-switch" title="${task.enabled ? "点击暂停" : "点击启用"}">
+            <label class="auto-switch" title="${task.enabled ? "暂停" : "启用"}">
               <input type="checkbox" role="switch" data-auto-toggle="${esc(task.id)}" ${task.enabled ? "checked" : ""} ${isBusy ? "disabled" : ""} />
               <span class="auto-switch-track"></span>
             </label>
@@ -805,8 +805,8 @@
             ${error ? `<div class="auto-form-error">${esc(error)}</div>` : ""}
             <div class="auto-field-row-main">
               <div class="field-group" style="flex:1;">
-                <label class="field-label" for="autoEdName">任务名称（必填）</label>
-                <input id="autoEdName" type="text" class="input" placeholder="例如：每日晨间 PR 巡检" value="${esc(form.name)}" />
+                <label class="field-label" for="autoEdName">任务名称</label>
+                <input id="autoEdName" type="text" class="input" placeholder="每日晨间 PR 巡检" value="${esc(form.name)}" />
               </div>
               <label class="auto-checkbox-inline" style="margin-top:20px;">
                 <input id="autoEdEnabled" type="checkbox" ${form.enabled ? "checked" : ""} />
@@ -827,7 +827,7 @@
               form.scheduleType === "cron"
                 ? `
                   <div class="field-group">
-                    <label class="field-label" for="autoEdCron">5 字段 Cron 表达式（分 时 日 月 周，星期 0/7 均为周日）</label>
+                    <label class="field-label" for="autoEdCron">Cron 表达式</label>
                     <input id="autoEdCron" type="text" class="input auto-mono" placeholder="0 9 * * 1-5" value="${esc(form.cronExpr)}" />
                     <div class="auto-preset-row">
                       ${CRON_PRESETS.map(
@@ -857,13 +857,13 @@
             }
 
             <div class="field-group">
-              <label class="field-label" for="autoEdPrompt">任务指令 / Prompt（必填）</label>
-              <textarea id="autoEdPrompt" class="textarea" rows="4" placeholder="描述定时触发时要 Agent 执行的检查、汇总或研发任务">${esc(form.prompt)}</textarea>
+              <label class="field-label" for="autoEdPrompt">任务指令</label>
+              <textarea id="autoEdPrompt" class="textarea" rows="4" placeholder="输入任务指令">${esc(form.prompt)}</textarea>
             </div>
 
             <div class="form-row-2">
               <div class="field-group">
-                <label class="field-label" for="autoEdWorkspace">绑定工作区（可选）</label>
+                <label class="field-label" for="autoEdWorkspace">工作区</label>
                 ${
                   workspaces.length > 0
                     ? `<select id="autoEdWorkspace" class="select">
@@ -875,18 +875,18 @@
                           )
                           .join("")}
                       </select>`
-                    : `<input id="autoEdWorkspace" type="text" class="input auto-mono" placeholder="workspaceId（可选）" value="${esc(form.workspaceId)}" />`
+                    : `<input id="autoEdWorkspace" type="text" class="input auto-mono" placeholder="workspaceId" value="${esc(form.workspaceId)}" />`
                 }
               </div>
               <div class="field-group">
-                <label class="field-label" for="autoEdCwd">工作目录 CWD（可选）</label>
+                <label class="field-label" for="autoEdCwd">工作目录</label>
                 <input id="autoEdCwd" type="text" class="input auto-mono" placeholder="/path/to/repo" value="${esc(form.cwd)}" />
               </div>
             </div>
 
             <div class="form-row-3">
               <div class="field-group">
-                <label class="field-label" for="autoEdModel">模型（可选）</label>
+                <label class="field-label" for="autoEdModel">模型</label>
                 <input id="autoEdModel" type="text" class="input auto-mono" list="autoModelList" placeholder="沿用默认" value="${esc(form.model)}" />
                 ${
                   models.length > 0
@@ -916,8 +916,8 @@
             </div>
 
             <div class="field-group">
-              <label class="field-label" for="autoEdChannelSession">结果推送到外部通道会话 ID（可选）</label>
-              <input id="autoEdChannelSession" type="text" class="input auto-mono" list="autoChannelSessionList" placeholder="留空不推送到外部通道" value="${esc(form.sendToChannelSessionId)}" />
+              <label class="field-label" for="autoEdChannelSession">推送通道会话 ID</label>
+              <input id="autoEdChannelSession" type="text" class="input auto-mono" list="autoChannelSessionList" placeholder="留空不推送" value="${esc(form.sendToChannelSessionId)}" />
               ${
                 channelSessions.length > 0
                   ? `<datalist id="autoChannelSessionList">${channelSessions
@@ -930,11 +930,11 @@
             <div class="auto-checkbox-row">
               <label class="auto-checkbox-inline">
                 <input id="autoEdWorktree" type="checkbox" ${form.isolateWorktree ? "checked" : ""} />
-                <span>在独立 Git Worktree 中隔离执行</span>
+                <span>独立 Worktree 执行</span>
               </label>
               <label class="auto-checkbox-inline">
                 <input id="autoEdNotify" type="checkbox" ${form.notifyMacOs ? "checked" : ""} />
-                <span>完成后发送 macOS 桌面通知</span>
+                <span>完成后系统通知</span>
               </label>
             </div>
           </div>
@@ -955,7 +955,6 @@
           <div class="auto-drawer-head">
             <div>
               <div class="auto-drawer-title">运行历史 · ${esc(drawer.taskName)}</div>
-              <div class="auto-drawer-sub">展示最近 ${drawer.runs.length} 条记录（最多保留 100 条）</div>
             </div>
             <div style="display:flex;gap:6px;">
               <button type="button" class="btn btn-ghost btn-xs" id="btnAutoDrawerRefresh" ${drawer.loading ? "disabled" : ""}>刷新</button>
@@ -967,9 +966,9 @@
               drawer.error
                 ? `<div class="auto-form-error">${esc(drawer.error)}</div>`
                 : drawer.loading && drawer.runs.length === 0
-                  ? `<div class="empty-state">加载运行历史中…</div>`
+                  ? `<div class="empty-state">加载中…</div>`
                   : drawer.runs.length === 0
-                    ? `<div class="empty-state">该任务暂无执行记录</div>`
+                    ? `<div class="empty-state">暂无执行记录</div>`
                     : `<div class="auto-run-list">
                         ${drawer.runs
                           .map((r) => {
@@ -1035,15 +1034,15 @@
             <button type="button" role="tab" aria-selected="${state.filter === "enabled"}" class="auto-filter-tab ${state.filter === "enabled" ? "active" : ""}" data-auto-filter="enabled">已启用</button>
             <button type="button" role="tab" aria-selected="${state.filter === "disabled"}" class="auto-filter-tab ${state.filter === "disabled" ? "active" : ""}" data-auto-filter="disabled">已停用</button>
           </div>
-          <input id="autoSearchInput" type="search" class="input auto-search" placeholder="搜索任务名称、Prompt、Cron 或目录…" value="${esc(state.search)}" />
+          <input id="autoSearchInput" type="search" class="input auto-search" placeholder="搜索任务…" value="${esc(state.search)}" />
         </div>
 
         <div class="auto-list">
           ${
             state.loading && state.tasks.length === 0
-              ? `<div class="empty-state">正在加载定时任务…</div>`
+              ? `<div class="empty-state">加载中…</div>`
               : filtered.length === 0
-                ? `<div class="empty-state">${state.tasks.length === 0 ? "暂无定时任务，点击右上角「新建任务」创建自动化计划" : "没有匹配的定时任务"}</div>`
+                ? `<div class="empty-state">${state.tasks.length === 0 ? "暂无定时任务" : "无匹配任务"}</div>`
                 : filtered.map(renderTaskCardHtml).join("")
           }
         </div>

@@ -1157,6 +1157,8 @@ function createAppIntegrationSandbox({ apiImpl } = {}) {
       inputHistory: new Map(),
       inputHistoryCursor: new Map(),
       slashMenu: { open: false, draftKey: "", query: "", activeIndex: 0, items: [] },
+      hashMenu: { open: false, draftKey: "", query: "", startIndex: -1, activeIndex: 0, items: [] },
+      composerCatalogCache: new Map(),
       autoReplyComposerMode: "direct",
       autoReplyThreadsOpen: new Set(),
       autoReplyDispatchOpen: new Set(),
@@ -1218,6 +1220,8 @@ function createAppIntegrationSandbox({ apiImpl } = {}) {
       selectItem: () => {},
     }),
     getSlashCommandsForPane: () => [],
+    makeClientRequestId: () => "req_test_sc",
+    getCachedComposerCatalog: () => null,
     pushInputHistory: () => {},
     isMobileTouchDevice: () => false,
     closeQueuePopover: () => {},
@@ -1344,8 +1348,12 @@ test("app.js wires WorkbenchSelectionComment init, draftKey alignment, send butt
   };
   sb.state.chats = [chatAlpha, chatBeta];
 
-  // 1. Render collab chat Alpha -> draftKey matches extractDraftKeyFromPane, no empty comment strip, send disabled
+  // 1. Render collab chat Alpha -> draftKey matches extractDraftKeyFromPane, minimal single-row composer, no empty comment strip, send disabled
   sb.renderCollabChatPane(primary, chatAlpha, { slotName: "primary" });
+  assert.equal(primary.querySelector(".cp-quick-bar"), null, "legacy second quick bar must not render");
+  assert.equal(primary.querySelector("[data-cp-quick-bar-slot]"), null, "legacy quick bar slot must not render");
+  assert.equal(primary.querySelector(".cp-toolbar-links"), null, "legacy toolbar links must not render");
+  assert.equal(primary.querySelector("[data-cp-deliv-slot]").classList.contains("hidden"), true, "delivery slot must stay hidden when idle");
   const paneEl = primary.querySelector(".chat-pane");
   const sampleP = primary.querySelector(".prose p");
   assert.equal(sc._internal.extractDraftKeyFromPane(paneEl, sampleP), "chat:alpha_1", "collab draftKey must match extractDraftKeyFromPane");
