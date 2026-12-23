@@ -10,6 +10,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
 const BUILD_SH_PATH = path.join(ROOT, "macos", "build.sh");
 const MAIN_SWIFT_PATH = path.join(ROOT, "macos", "main.swift");
+const LOCKED_USE_MARKER_STORE_SWIFT_PATH = path.join(ROOT, "macos", "sources", "LockedUseActiveMarkerStore.swift");
+const LOCKED_USE_RELOCK_POLICY_SWIFT_PATH = path.join(ROOT, "macos", "sources", "LockedUseRelockPolicy.swift");
 
 function extractBalancedBlock(source, marker) {
   const start = source.indexOf(marker);
@@ -725,7 +727,8 @@ test("macos/main.swift hardens Locked Use auto-relock across exit, signals, retr
   );
 
   // 2. Persistent active marker store & relock policy contracts
-  const markerStoreBlock = extractBalancedBlock(swiftSrc, "internal enum LockedUseActiveMarkerStore");
+  const markerStoreSrc = fs.readFileSync(LOCKED_USE_MARKER_STORE_SWIFT_PATH, "utf8");
+  const markerStoreBlock = extractBalancedBlock(markerStoreSrc, "internal enum LockedUseActiveMarkerStore");
   assert.match(markerStoreBlock, /static let fileName = "locked-use-active\.json"/);
   assert.match(markerStoreBlock, /Darwin\.rename\(tmpPath, path\)/);
   for (const key of [
@@ -887,11 +890,12 @@ test(
   "Swift runtime checks: LockedUseActiveMarkerStore atomic contract & LockedUseRelockPolicy",
   { skip: process.platform !== "darwin" },
   () => {
-    const swiftSrc = fs.readFileSync(MAIN_SWIFT_PATH, "utf8");
-    const markerStructSrc = extractBalancedBlock(swiftSrc, "internal struct LockedUseActiveMarker: Equatable");
-    const decisionEnumSrc = extractBalancedBlock(swiftSrc, "internal enum LockedUseStartupRecoveryDecision: Equatable");
-    const markerStoreSrc = extractBalancedBlock(swiftSrc, "internal enum LockedUseActiveMarkerStore");
-    const relockPolicySrc = extractBalancedBlock(swiftSrc, "internal enum LockedUseRelockPolicy");
+    const markerStoreFileSrc = fs.readFileSync(LOCKED_USE_MARKER_STORE_SWIFT_PATH, "utf8");
+    const relockPolicyFileSrc = fs.readFileSync(LOCKED_USE_RELOCK_POLICY_SWIFT_PATH, "utf8");
+    const markerStructSrc = extractBalancedBlock(markerStoreFileSrc, "internal struct LockedUseActiveMarker: Equatable");
+    const decisionEnumSrc = extractBalancedBlock(markerStoreFileSrc, "internal enum LockedUseStartupRecoveryDecision: Equatable");
+    const markerStoreSrc = extractBalancedBlock(markerStoreFileSrc, "internal enum LockedUseActiveMarkerStore");
+    const relockPolicySrc = extractBalancedBlock(relockPolicyFileSrc, "internal enum LockedUseRelockPolicy");
 
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-swift-locked-use-relock-"));
     const harnessPath = path.join(tmpDir, "relock_policy_check.swift");
@@ -1232,6 +1236,336 @@ print("SWIFT_LOCKED_USE_RELOCK_POLICIES_OK")
     try {
       const out = execFileSync("swift", [harnessPath], { encoding: "utf8", timeout: 30000 });
       assert.match(out, /SWIFT_LOCKED_USE_RELOCK_POLICIES_OK/);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "macos/main.swift enforces human takeover cooldown (60s default) and non-intrusive manual unlock",
+  () => {
+    const swiftSrc = fs.readFileSync(MAIN_SWIFT_PATH, "utf8");
+    const guardianBlock = extractBalancedBlock(swiftSrc, "private final class LockScreenGuardian");
+    const softLockBlock = extractBalancedBlock(swiftSrc, "private final class SoftLockCurtainController");
+
+    // 1. Config field & sync updates in applyConfig and locked_use_unlock
+    const configBlock = extractBalancedBlock(guardianBlock, "struct Config");
+    assert.match(
+      configBlock,
+      /var humanTakeoverCooldownSeconds: Int = LockedUseRelockPolicy\.defaultHumanTakeoverCooldownSeconds/,
+    );
+    const applyConfigBlock = extractBalancedBlock(guardianBlock, "private func applyConfig(_ dict: [String: Any])");
+    assert.match(applyConfigBlock, /payload\["humanTakeoverCooldownSeconds"\]/);
+    assert.match(applyConfigBlock, /updateHumanTakeoverCooldownSeconds\(cooldownSec\)/);
+
+    const handleCmdBlock = extractBalancedBlock(
+      guardianBlock,
+      "func handleCommand(type: String, dict: [String: Any])",
+    );
+    assert.match(handleCmdBlock, /allowDuringCooldown: Self\.boolField\(dict\["allowDuringCooldown"\]\)/);
+    assert.match(handleCmdBlock, /humanTakeoverCooldownSeconds: Self\.intField\(dict\["humanTakeoverCooldownSeconds"\]\)/);
+
+    // 2. State & result payload cooldown fields + lastRelockReason
+    const statePayloadBlock = extractBalancedBlock(
+      guardianBlock,
+      "func statePayload(forceKeychainRefresh: Bool = false) -> [String: Any]",
+    );
+    const emitResultBlock = extractBalancedBlock(
+      guardianBlock,
+      "private func emitResult(requestId: String, ok: Bool, code: String, error: String?)",
+    );
+    for (const field of [
+      '"lastRelockReason":',
+      '"cooldownUntil":',
+      '"cooldownRemainingMs":',
+      '"cooldownReason":',
+      '"inHumanTakeoverCooldown":',
+    ]) {
+      assert.ok(statePayloadBlock.includes(field), `statePayload missing field: ${field}`);
+      assert.ok(emitResultBlock.includes(field), `emitResult missing field: ${field}`);
+    }
+
+    // 3. Synchronous cooldown activation at relock() entry (even during .relocking re-entry)
+    const relockBlock = extractBalancedBlock(guardianBlock, "func relock(reason: String, requestId: String?)");
+    const activateIdx = relockBlock.indexOf("activateHumanTakeoverCooldown(reason: reason, emit: false)");
+    const relockingCheckIdx = relockBlock.indexOf("if state == .relocking");
+    assert.ok(activateIdx >= 0, "relock() must call activateHumanTakeoverCooldown");
+    assert.ok(relockingCheckIdx > activateIdx, "activateHumanTakeoverCooldown must execute before .relocking guard");
+    assert.match(
+      relockBlock,
+      /if state == \.relocking\s*\{\s*if activatedCooldown\s*\{\s*emitState\(\)\s*onDisplayStateChanged\(\)\s*\}/,
+    );
+
+    // Cooldown expiry timer must NOT be cancelled by cancelAllTimers() (called by relock/handleScreenLocked)
+    const cancelAllBlock = extractBalancedBlock(guardianBlock, "private func cancelAllTimers()");
+    assert.doesNotMatch(cancelAllBlock, /cancelCooldownExpiryTimer/);
+    const shutdownBlock = extractBalancedBlock(guardianBlock, 'func shutdown(reason: String = "shutdown")');
+    assert.match(shutdownBlock, /cancelCooldownExpiryTimer\(\)/);
+
+    // 4. SoftLockCurtainController & lockMacNow propagate cooldown synchronously
+    assert.match(softLockBlock, /var onImmediateSystemLock: \(\(String\) -> Void\)\?/);
+    const triggerLockBlock = extractBalancedBlock(
+      softLockBlock,
+      "func triggerImmediateSystemLock(reason: String)",
+    );
+    assert.match(triggerLockBlock, /onImmediateSystemLock\?\(reason\)/);
+    assert.ok(
+      triggerLockBlock.indexOf("onImmediateSystemLock?(reason)") <
+        triggerLockBlock.indexOf("SystemScreenLock.lockImmediately()"),
+      "onImmediateSystemLock must run before SystemScreenLock.lockImmediately()",
+    );
+    const dispatchRelockBlock = extractBalancedBlock(
+      softLockBlock,
+      "private func dispatchLockedUsePhysicalRelock(reason: String, handler: @escaping (String) -> Void)",
+    );
+    assert.ok(
+      dispatchRelockBlock.indexOf("onImmediateSystemLock?(reason)") >= 0 &&
+        dispatchRelockBlock.indexOf("onImmediateSystemLock?(reason)") <
+          dispatchRelockBlock.indexOf("DispatchQueue.main.async"),
+      "physical relock must activate cooldown synchronously before async dispatch",
+    );
+
+    const ensureGuardianBlock = extractBalancedBlock(
+      swiftSrc,
+      "private func ensureLockScreenGuardian() -> LockScreenGuardian",
+    );
+    assert.match(
+      ensureGuardianBlock,
+      /curtain\.onImmediateSystemLock = \{ \[weak guardian\] reason in\s*guardian\?\.activateHumanTakeoverCooldown\(reason: reason, emit: true\)\s*\}/,
+    );
+
+    const lockMacNowBlock = extractBalancedBlock(swiftSrc, "private func lockMacNow(reason: String)");
+    assert.match(lockMacNowBlock, /LockedUseRelockPolicy\.isHumanTakeoverRelockReason\(reason\) \? reason : "lock_mac"/);
+    assert.match(lockMacNowBlock, /activateHumanTakeoverCooldown\(reason: cooldownReason, emit: true\)/);
+
+    // 5. requestUnlock hard gate before ticket/marker/power/CGEventPost side effects
+    const requestUnlockBlock = extractBalancedBlock(guardianBlock, "private func requestUnlock(");
+    assert.match(requestUnlockBlock, /if let cooldownSec = humanTakeoverCooldownSeconds/);
+    const gateIdx = requestUnlockBlock.indexOf("LockedUseRelockPolicy.evaluateUnlockCooldownGate(");
+    const powerIdx = requestUnlockBlock.indexOf("acquirePowerAssertions()");
+    const ticketIdx = requestUnlockBlock.indexOf("broker.issueTicket(");
+    const markerIdx = requestUnlockBlock.indexOf("persistActiveMarker(");
+    const triggerIdx = requestUnlockBlock.indexOf("scheduleLoginWindowUnlockTriggerSequence(");
+    const brokerStartIdx = requestUnlockBlock.indexOf("broker.start()");
+    assert.ok(gateIdx >= 0, "requestUnlock must call evaluateUnlockCooldownGate");
+    for (const [label, idx] of [
+      ["broker.start()", brokerStartIdx],
+      ["acquirePowerAssertions()", powerIdx],
+      ["broker.issueTicket()", ticketIdx],
+      ["persistActiveMarker()", markerIdx],
+      ["scheduleLoginWindowUnlockTriggerSequence()", triggerIdx],
+    ]) {
+      assert.ok(idx > gateIdx, `cooldown gate must run before ${label}`);
+    }
+    assert.match(requestUnlockBlock, /clearHumanTakeoverCooldown\(reason: "manual_unlock_override"\)/);
+    assert.match(requestUnlockBlock, /code: "human_takeover_cooldown"/);
+    assert.match(
+      requestUnlockBlock,
+      /检测到人工接管\/手动锁屏，冷却期内（剩余 \\\(remainSec\)s）暂停自动解锁/,
+    );
+
+    // 6. User manual unlock clears cooldown & stays idle without curtain/timers
+    const screenUnlockedBlock = extractBalancedBlock(guardianBlock, "func handleScreenUnlocked()");
+    assert.match(screenUnlockedBlock, /LockedUseRelockPolicy\.shouldClearCooldownOnScreenUnlocked\(/);
+    assert.match(screenUnlockedBlock, /clearHumanTakeoverCooldown\(reason: "user_manual_unlock"\)/);
+    assert.doesNotMatch(screenUnlockedBlock, /enterLockedUse|scheduleMaxSessionTimer|scheduleIdleRelockTimer/);
+  },
+);
+
+test(
+  "Swift runtime checks: human takeover cooldown policy, gate, expiry, and manual unlock non-interference",
+  { skip: process.platform !== "darwin" },
+  () => {
+    const relockPolicyFileSrc = fs.readFileSync(LOCKED_USE_RELOCK_POLICY_SWIFT_PATH, "utf8");
+    const relockPolicySrc = extractBalancedBlock(relockPolicyFileSrc, "internal enum LockedUseRelockPolicy");
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-swift-cooldown-policy-"));
+    const harnessPath = path.join(tmpDir, "cooldown_policy_check.swift");
+
+    const harnessSwift = `
+import Darwin
+import Foundation
+
+${relockPolicySrc}
+
+func expectEqual<T: Equatable>(_ actual: T, _ expected: T, _ label: String) {
+    if actual != expected {
+        fputs("FAIL [\\(label)]: expected=\\(String(describing: expected)) actual=\\(String(describing: actual))\\n", stderr)
+        exit(1)
+    }
+}
+
+// 1. Defaults & clamping
+expectEqual(LockedUseRelockPolicy.defaultHumanTakeoverCooldownSeconds, 60, "default cooldown 60s")
+expectEqual(LockedUseRelockPolicy.maxHumanTakeoverCooldownSeconds, 600, "max cooldown 600s")
+expectEqual(LockedUseRelockPolicy.clampHumanTakeoverCooldownSeconds(nil), 60, "nil -> default 60")
+expectEqual(LockedUseRelockPolicy.clampHumanTakeoverCooldownSeconds(-10), 0, "negative -> 0")
+expectEqual(LockedUseRelockPolicy.clampHumanTakeoverCooldownSeconds(0), 0, "0 disables cooldown")
+expectEqual(LockedUseRelockPolicy.clampHumanTakeoverCooldownSeconds(45), 45, "in-range value preserved")
+expectEqual(LockedUseRelockPolicy.clampHumanTakeoverCooldownSeconds(600), 600, "600 preserved")
+expectEqual(LockedUseRelockPolicy.clampHumanTakeoverCooldownSeconds(9999), 600, "clamped to 600")
+
+// 2. Human takeover relock reason matching
+for reason in [
+    "physical_input_10",
+    "physical_mouse_moved",
+    "PHYSICAL_INPUT_1",
+    "  manual_relock  ",
+    "MANUAL_RELOCK",
+    "lock_mac",
+    "remote_soft_lock_command",
+    "remote_locked_use_relock",
+] {
+    expectEqual(LockedUseRelockPolicy.isHumanTakeoverRelockReason(reason), true, "hit: \\(reason)")
+}
+for reason in [
+    "",
+    "   ",
+    "remote_browser_idle",
+    "lease_expired",
+    "max_session_timeout_30m",
+    "idle_relock_timeout_5m",
+    "viewer_closed",
+    "automation_finished",
+    "app_ctl_stop",
+    "server_shutdown",
+    "startup_recovery_stale_marker",
+    "backend_ws_disconnected",
+    "config_disabled",
+    "late_unlock_after_timeout",
+    "late_unlock_after_consumed_ticket",
+    "external_screen_lock",
+    "screen_locked",
+    "app_resigned_active",
+    "screen_parameters_changed",
+    "inactivity_timeout_120m",
+] {
+    expectEqual(LockedUseRelockPolicy.isHumanTakeoverRelockReason(reason), false, "miss: \\(reason)")
+}
+
+// 3. Cooldown snapshot & lazy expiry
+let nowMs: Int64 = 1_766_211_000_000
+expectEqual(
+    LockedUseRelockPolicy.evaluateHumanTakeoverCooldown(untilMs: nil, reason: "physical_mouse_moved", nowMs: nowMs),
+    .init(active: false, untilMs: nil, remainingMs: 0, reason: nil),
+    "nil until -> inactive"
+)
+expectEqual(
+    LockedUseRelockPolicy.evaluateHumanTakeoverCooldown(untilMs: nowMs, reason: "physical_mouse_moved", nowMs: nowMs),
+    .init(active: false, untilMs: nil, remainingMs: 0, reason: nil),
+    "expired exact boundary -> inactive"
+)
+expectEqual(
+    LockedUseRelockPolicy.evaluateHumanTakeoverCooldown(untilMs: nowMs - 10, reason: "lock_mac", nowMs: nowMs),
+    .init(active: false, untilMs: nil, remainingMs: 0, reason: nil),
+    "past until -> inactive"
+)
+expectEqual(
+    LockedUseRelockPolicy.evaluateHumanTakeoverCooldown(untilMs: nowMs + 59_001, reason: " physical_mouse_moved ", nowMs: nowMs),
+    .init(active: true, untilMs: nowMs + 59_001, remainingMs: 59_001, reason: "physical_mouse_moved"),
+    "active snapshot"
+)
+expectEqual(
+    LockedUseRelockPolicy.evaluateHumanTakeoverCooldown(untilMs: nowMs + 5_000, reason: "   ", nowMs: nowMs),
+    .init(active: true, untilMs: nowMs + 5_000, remainingMs: 5_000, reason: nil),
+    "blank reason normalized to nil"
+)
+
+// 4. Remaining seconds rounding (ceiling)
+expectEqual(LockedUseRelockPolicy.remainingCooldownSeconds(remainingMs: -5), 0, "negative ms -> 0s")
+expectEqual(LockedUseRelockPolicy.remainingCooldownSeconds(remainingMs: 0), 0, "0ms -> 0s")
+expectEqual(LockedUseRelockPolicy.remainingCooldownSeconds(remainingMs: 1), 1, "1ms -> 1s")
+expectEqual(LockedUseRelockPolicy.remainingCooldownSeconds(remainingMs: 1000), 1, "1000ms -> 1s")
+expectEqual(LockedUseRelockPolicy.remainingCooldownSeconds(remainingMs: 1001), 2, "1001ms -> 2s")
+expectEqual(LockedUseRelockPolicy.remainingCooldownSeconds(remainingMs: 60_000), 60, "60000ms -> 60s")
+
+// 5. Unlock cooldown gate
+expectEqual(
+    LockedUseRelockPolicy.evaluateUnlockCooldownGate(
+        untilMs: nil,
+        cooldownReason: nil,
+        nowMs: nowMs,
+        source: "remote_browser",
+        allowDuringCooldown: false
+    ),
+    .allow,
+    "no cooldown -> allow"
+)
+expectEqual(
+    LockedUseRelockPolicy.evaluateUnlockCooldownGate(
+        untilMs: nowMs - 1,
+        cooldownReason: "manual_relock",
+        nowMs: nowMs,
+        source: "remote_browser",
+        allowDuringCooldown: false
+    ),
+    .allow,
+    "expired cooldown -> allow"
+)
+for autoSource in ["remote_browser", "automation", "remote_chat", ""] {
+    expectEqual(
+        LockedUseRelockPolicy.evaluateUnlockCooldownGate(
+            untilMs: nowMs + 59_001,
+            cooldownReason: "physical_mouse_moved",
+            nowMs: nowMs,
+            source: autoSource,
+            allowDuringCooldown: false
+        ),
+        .deny(remainingMs: 59_001, remainingSeconds: 60, reason: "physical_mouse_moved"),
+        "deny auto source=\\(autoSource)"
+    )
+}
+expectEqual(
+    LockedUseRelockPolicy.evaluateUnlockCooldownGate(
+        untilMs: nowMs + 42_000,
+        cooldownReason: "manual_relock",
+        nowMs: nowMs,
+        source: "manual",
+        allowDuringCooldown: false
+    ),
+    .allowAndClearCooldown,
+    "manual source overrides and clears cooldown"
+)
+expectEqual(
+    LockedUseRelockPolicy.evaluateUnlockCooldownGate(
+        untilMs: nowMs + 42_000,
+        cooldownReason: "manual_relock",
+        nowMs: nowMs,
+        source: " MANUAL ",
+        allowDuringCooldown: false
+    ),
+    .allowAndClearCooldown,
+    "trimmed uppercase MANUAL overrides and clears cooldown"
+)
+expectEqual(
+    LockedUseRelockPolicy.evaluateUnlockCooldownGate(
+        untilMs: nowMs + 42_000,
+        cooldownReason: "lock_mac",
+        nowMs: nowMs,
+        source: "remote_browser",
+        allowDuringCooldown: true
+    ),
+    .allowAndClearCooldown,
+    "allowDuringCooldown overrides and clears cooldown"
+)
+
+// 6. User manual unlock clears cooldown only when not in unlocking/relocking/active or late-ticket relock
+expectEqual(LockedUseRelockPolicy.shouldClearCooldownOnScreenUnlocked(stateRaw: "idle", shouldForceLateUnlockRelock: false), true, "idle manual unlock clears cooldown")
+expectEqual(LockedUseRelockPolicy.shouldClearCooldownOnScreenUnlocked(stateRaw: "error", shouldForceLateUnlockRelock: false), true, "error non-late unlock clears cooldown")
+expectEqual(LockedUseRelockPolicy.shouldClearCooldownOnScreenUnlocked(stateRaw: "idle", shouldForceLateUnlockRelock: true), false, "late ticket relock keeps cooldown")
+expectEqual(LockedUseRelockPolicy.shouldClearCooldownOnScreenUnlocked(stateRaw: "error", shouldForceLateUnlockRelock: true), false, "error late ticket relock keeps cooldown")
+expectEqual(LockedUseRelockPolicy.shouldClearCooldownOnScreenUnlocked(stateRaw: "unlocking", shouldForceLateUnlockRelock: false), false, "unlocking does not clear cooldown via manual branch")
+expectEqual(LockedUseRelockPolicy.shouldClearCooldownOnScreenUnlocked(stateRaw: "relocking", shouldForceLateUnlockRelock: false), false, "relocking does not clear cooldown")
+expectEqual(LockedUseRelockPolicy.shouldClearCooldownOnScreenUnlocked(stateRaw: "active", shouldForceLateUnlockRelock: false), false, "active does not clear cooldown")
+
+print("SWIFT_HUMAN_TAKEOVER_COOLDOWN_OK")
+`;
+
+    fs.writeFileSync(harnessPath, harnessSwift, "utf8");
+    try {
+      const out = execFileSync("swift", [harnessPath], { encoding: "utf8", timeout: 30000 });
+      assert.match(out, /SWIFT_HUMAN_TAKEOVER_COOLDOWN_OK/);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

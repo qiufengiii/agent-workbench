@@ -1080,3 +1080,532 @@ test("mergeNativeLockedUseState clears stale lastError when lockedUseActive beco
     await new Promise((resolve) => httpServer.close(resolve));
   }
 });
+
+test("physical takeover cooldown blocks remote_browser, automation, remote_chat, and auto:true unlock; manual unlock overrides", async () => {
+  const password = "test-password-123";
+  const env = makeTempAdminEnv({
+    lockedUse: {
+      enabled: true,
+      autoUnlockForAutomations: true,
+      autoUnlockForRemoteBrowser: true,
+      autoUnlockForRemoteChat: true,
+      relockOnTaskFinish: true,
+      maxSessionMinutes: 30,
+      idleRelockMinutes: 5,
+      humanTakeoverCooldownSeconds: 60,
+    },
+    remoteAccess: {
+      enabled: true,
+      host: "127.0.0.1",
+      tunnelPort: 0,
+      allowLoopbackBypass: false,
+      passwordHash: hashPassword(password),
+      sessionTtlDays: 7,
+      tls: { enabled: false, port: 0, certPath: "", keyPath: "" },
+    },
+  });
+
+  let taskRunCount = 0;
+  const srv = createAdminServer({
+    rootDir: env.tmpDir,
+    configPath: env.configPath,
+    port: 0,
+    host: "127.0.0.1",
+    disableLocalPlugins: true,
+    remoteBrowserLockedUseIdleMs: 120,
+    lockedUseFallbackSystemLock: async () => ({ ok: true, method: "mock", screenLocked: true }),
+    lockedUseCheckScreenLocked: () => true,
+    browserStreamOptions: { autoStartDelayMs: 0 },
+    executeAutomationTask: async () => {
+      taskRunCount += 1;
+      return { ok: true, summary: "done" };
+    },
+  });
+
+  await srv.start();
+  const { port } = srv.server.address();
+  let native = null;
+  let stopResponder = null;
+
+  try {
+    const loginRes = await httpJson({
+      port,
+      method: "POST",
+      reqPath: "/auth/login",
+      body: { password },
+    });
+    const cookieHeader = (loginRes.headers["set-cookie"] || [])
+      .map((c) => c.split(";")[0])
+      .find((c) => c.startsWith(`${SESSION_COOKIE_NAME}=`));
+    const authHeaders = { Cookie: cookieHeader };
+    const chat = srv.collabChats.createChat({ title: "冷却拦截端到端测试", autoStart: false });
+    srv.browserBridge.dispatchCommand = async () => ({ ok: true, url: "https://example.com" });
+
+    native = await connectRawWs({ port, path: NATIVE_BROWSER_STREAM_PATH });
+    const events = [];
+    stopResponder = attachNativeAutoResponder(native, events);
+    native.sendJson({
+      type: "locked_use_state",
+      screenLocked: true,
+      lockedUseActive: false,
+      state: "idle",
+      lastRelockReason: "physical_input_10",
+    });
+    await waitForCondition(() => srv.lockedUseManager.isInHumanTakeoverCooldown() === true);
+    assert.equal(srv.lockedUseManager.getStatus().cooldownReason, "physical_input_10");
+
+    // 1. Remote browser eval must NOT unlock
+    await httpJson({
+      port,
+      method: "POST",
+      reqPath: `/api/chats/${encodeURIComponent(chat.id)}/browser/command`,
+      headers: authHeaders,
+      body: { action: "eval", params: { expression: "1+1" } },
+    });
+
+    // 2. Automation task runs without unlocking
+    const createdAuto = await httpJson({
+      port,
+      method: "POST",
+      reqPath: "/api/automations",
+      headers: authHeaders,
+      body: {
+        name: "冷却期自动化",
+        prompt: "ping",
+        scheduleType: "interval",
+        intervalMinutes: 60,
+        enabled: false,
+      },
+    });
+    assert.equal(createdAuto.status, 201);
+    const runRes = await httpJson({
+      port,
+      method: "POST",
+      reqPath: `/api/automations/${encodeURIComponent(createdAuto.json.task.id)}/run`,
+      headers: authHeaders,
+      body: {},
+    });
+    assert.equal(runRes.status, 200);
+    await waitForCondition(() => taskRunCount === 1);
+
+    // 3. Authenticated remote chat message must NOT unlock
+    const origSendOwner = srv.collabChats.sendOwnerMessage.bind(srv.collabChats);
+    srv.collabChats.sendOwnerMessage = async () => ({ ok: true, chat: srv.collabChats.getChat(chat.id) });
+    try {
+      const msgRes = await httpJson({
+        port,
+        method: "POST",
+        reqPath: `/api/chats/${encodeURIComponent(chat.id)}/messages`,
+        headers: authHeaders,
+        body: { text: "hello" },
+      });
+      assert.equal(msgRes.status, 200);
+    } finally {
+      srv.collabChats.sendOwnerMessage = origSendOwner;
+    }
+
+    // 4. POST /api/locked-use/unlock with auto: true returns 409 HUMAN_TAKEOVER_COOLDOWN
+    for (const src of ["remote_browser", "automation", "remote_chat"]) {
+      const denied = await httpJson({
+        port,
+        method: "POST",
+        reqPath: "/api/locked-use/unlock",
+        headers: authHeaders,
+        body: { auto: true, source: src, reason: `auto ${src}` },
+      });
+      assert.equal(denied.status, 409);
+      assert.equal(denied.json.code, "HUMAN_TAKEOVER_COOLDOWN");
+      assert.ok(denied.json.cooldownUntil > Date.now());
+      assert.equal(denied.json.cooldownReason, "physical_input_10");
+    }
+    assert.equal(events.filter((e) => e.step === "unlock").length, 0);
+
+    // 5. Explicit manual unlock overrides cooldown and forwards allowDuringCooldown: true
+    const manualRes = await httpJson({
+      port,
+      method: "POST",
+      reqPath: "/api/locked-use/unlock",
+      headers: authHeaders,
+      body: { auto: false, source: "manual", reason: "manual override" },
+    });
+    assert.equal(manualRes.status, 200);
+    assert.equal(srv.lockedUseManager.isInHumanTakeoverCooldown(), false);
+    const unlockCmd = native.receivedMessages.find((m) => m.type === "locked_use_unlock");
+    assert.ok(unlockCmd);
+    assert.equal(unlockCmd.allowDuringCooldown, true);
+
+    // 6. POST /api/locked-use/relock (manual_relock) also activates cooldown on lockedUseManager
+    const relockRes = await httpJson({
+      port,
+      method: "POST",
+      reqPath: "/api/locked-use/relock",
+      headers: authHeaders,
+      body: { reason: "manual_relock" },
+    });
+    assert.equal(relockRes.status, 200);
+    assert.equal(srv.lockedUseManager.isInHumanTakeoverCooldown(), true);
+    assert.equal(srv.lockedUseManager.getStatus().cooldownReason, "manual_relock");
+
+    // remote_browser auto:true keeps AUTO_UNLOCK_SUPPRESSED (with cooldown metadata); automation gets HUMAN_TAKEOVER_COOLDOWN
+    const rbDenied = await httpJson({
+      port,
+      method: "POST",
+      reqPath: "/api/locked-use/unlock",
+      headers: authHeaders,
+      body: { auto: true, source: "remote_browser" },
+    });
+    assert.equal(rbDenied.status, 409);
+    assert.equal(rbDenied.json.code, "AUTO_UNLOCK_SUPPRESSED");
+    assert.ok(rbDenied.json.cooldownUntil > Date.now());
+
+    const autoDenied = await httpJson({
+      port,
+      method: "POST",
+      reqPath: "/api/locked-use/unlock",
+      headers: authHeaders,
+      body: { auto: true, source: "automation" },
+    });
+    assert.equal(autoDenied.status, 409);
+    assert.equal(autoDenied.json.code, "HUMAN_TAKEOVER_COOLDOWN");
+  } finally {
+    stopResponder?.();
+    native?.close();
+    await srv.stop();
+    env.cleanup();
+  }
+});
+
+test("already_unlocked from native prevents lease creation, idle relock timer, and finally-relock across browser, automation, remote_chat, and REST unlock", async () => {
+  const password = "test-password-123";
+  const env = makeTempAdminEnv({
+    lockedUse: {
+      enabled: true,
+      autoUnlockForAutomations: true,
+      autoUnlockForRemoteBrowser: true,
+      autoUnlockForRemoteChat: true,
+      relockOnTaskFinish: true,
+      maxSessionMinutes: 30,
+      idleRelockMinutes: 5,
+      humanTakeoverCooldownSeconds: 60,
+    },
+    remoteAccess: {
+      enabled: true,
+      host: "127.0.0.1",
+      tunnelPort: 0,
+      allowLoopbackBypass: false,
+      passwordHash: hashPassword(password),
+      sessionTtlDays: 7,
+      tls: { enabled: false, port: 0, certPath: "", keyPath: "" },
+    },
+  });
+
+  let taskRunCount = 0;
+  const srv = createAdminServer({
+    rootDir: env.tmpDir,
+    configPath: env.configPath,
+    port: 0,
+    host: "127.0.0.1",
+    disableLocalPlugins: true,
+    remoteBrowserLockedUseIdleMs: 80,
+    lockedUseFallbackSystemLock: async () => ({ ok: true, method: "mock", screenLocked: true }),
+    lockedUseCheckScreenLocked: () => true,
+    browserStreamOptions: { autoStartDelayMs: 0 },
+    executeAutomationTask: async () => {
+      taskRunCount += 1;
+      return { ok: true, summary: "done" };
+    },
+  });
+
+  await srv.start();
+  const { port } = srv.server.address();
+  let native = null;
+  let stopTimer = null;
+
+  try {
+    const loginRes = await httpJson({
+      port,
+      method: "POST",
+      reqPath: "/auth/login",
+      body: { password },
+    });
+    const cookieHeader = (loginRes.headers["set-cookie"] || [])
+      .map((c) => c.split(";")[0])
+      .find((c) => c.startsWith(`${SESSION_COOKIE_NAME}=`));
+    const authHeaders = { Cookie: cookieHeader };
+    const chat = srv.collabChats.createChat({ title: "手动已解锁不反锁测试", autoStart: false });
+    srv.browserBridge.dispatchCommand = async () => ({ ok: true, url: "https://example.com" });
+
+    native = await connectRawWs({ port, path: NATIVE_BROWSER_STREAM_PATH });
+    const seen = new Set();
+    const events = [];
+    stopTimer = setInterval(() => {
+      for (const msg of native.receivedMessages) {
+        if (!msg.requestId || seen.has(msg.requestId)) continue;
+        seen.add(msg.requestId);
+        events.push({ type: msg.type, source: msg.source || "" });
+        if (msg.type === "locked_use_unlock") {
+          native.sendJson({
+            type: "locked_use_result",
+            requestId: msg.requestId,
+            ok: true,
+            code: "already_unlocked",
+            screenLocked: false,
+            lockedUseActive: false,
+            state: "idle",
+          });
+        }
+      }
+    }, 10);
+
+    const resetLocked = async () => {
+      native.sendJson({ type: "display_state", screenLocked: true, lockedUseActive: false });
+      await waitForCondition(() => srv.browserStreamWsServer.getNativeDisplayState()?.screenLocked === true);
+    };
+
+    // 1. Remote browser eval hitting already_unlocked -> no lease, no idle release
+    await resetLocked();
+    const cmdRes = await httpJson({
+      port,
+      method: "POST",
+      reqPath: `/api/chats/${encodeURIComponent(chat.id)}/browser/command`,
+      headers: authHeaders,
+      body: { action: "eval", params: { expression: "1" } },
+    });
+    assert.equal(cmdRes.status, 200);
+    assert.equal(srv.lockedUseManager.getStatus().activeLeaseCount, 0);
+    await delay(140);
+    assert.equal(events.filter((e) => e.type === "locked_use_release").length, 0);
+
+    // 2. Automation task hitting already_unlocked -> no finally release
+    await resetLocked();
+    const createdAuto = await httpJson({
+      port,
+      method: "POST",
+      reqPath: "/api/automations",
+      headers: authHeaders,
+      body: {
+        name: "手动已解锁自动化",
+        prompt: "ping",
+        scheduleType: "interval",
+        intervalMinutes: 60,
+        enabled: false,
+      },
+    });
+    assert.equal(createdAuto.status, 201);
+    const runRes = await httpJson({
+      port,
+      method: "POST",
+      reqPath: `/api/automations/${encodeURIComponent(createdAuto.json.task.id)}/run`,
+      headers: authHeaders,
+      body: {},
+    });
+    assert.equal(runRes.status, 200);
+    await waitForCondition(() => taskRunCount === 1);
+    assert.equal(srv.lockedUseManager.getStatus().activeLeaseCount, 0);
+    assert.equal(events.filter((e) => e.type === "locked_use_release").length, 0);
+
+    // 3. Remote chat hitting already_unlocked -> no finally release
+    await resetLocked();
+    const origSendOwner = srv.collabChats.sendOwnerMessage.bind(srv.collabChats);
+    srv.collabChats.sendOwnerMessage = async () => ({ ok: true, chat: srv.collabChats.getChat(chat.id) });
+    try {
+      const msgRes = await httpJson({
+        port,
+        method: "POST",
+        reqPath: `/api/chats/${encodeURIComponent(chat.id)}/messages`,
+        headers: authHeaders,
+        body: { text: "ping" },
+      });
+      assert.equal(msgRes.status, 200);
+    } finally {
+      srv.collabChats.sendOwnerMessage = origSendOwner;
+    }
+    assert.equal(srv.lockedUseManager.getStatus().activeLeaseCount, 0);
+    assert.equal(events.filter((e) => e.type === "locked_use_release").length, 0);
+
+    // 4. REST manual unlock hitting already_unlocked -> leased: false, alreadyUnlockedByUser: true
+    await resetLocked();
+    const unlockRes = await httpJson({
+      port,
+      method: "POST",
+      reqPath: "/api/locked-use/unlock",
+      headers: authHeaders,
+      body: { auto: false, source: "manual" },
+    });
+    assert.equal(unlockRes.status, 200);
+    assert.equal(unlockRes.json.leased, false);
+    assert.equal(unlockRes.json.alreadyUnlockedByUser, true);
+    assert.equal(unlockRes.json.leaseId, "");
+    assert.equal(srv.lockedUseManager.getStatus().activeLeaseCount, 0);
+    assert.equal(events.filter((e) => e.type === "locked_use_release").length, 0);
+  } finally {
+    if (stopTimer) clearInterval(stopTimer);
+    native?.close();
+    await srv.stop();
+    env.cleanup();
+  }
+});
+
+test("QA regressions adv1 & adv2: setting humanTakeoverCooldownSeconds=0 clears active cooldown, and lowercase human_takeover_cooldown normalizes to 409 and syncs cooldown immediately", async () => {
+  const password = "test-password-123";
+  const env = makeTempAdminEnv({
+    lockedUse: {
+      enabled: true,
+      autoUnlockForAutomations: true,
+      autoUnlockForRemoteBrowser: true,
+      autoUnlockForRemoteChat: true,
+      relockOnTaskFinish: true,
+      maxSessionMinutes: 30,
+      idleRelockMinutes: 5,
+      humanTakeoverCooldownSeconds: 60,
+    },
+    remoteAccess: {
+      enabled: true,
+      host: "127.0.0.1",
+      tunnelPort: 0,
+      allowLoopbackBypass: false,
+      passwordHash: hashPassword(password),
+      sessionTtlDays: 7,
+      tls: { enabled: false, port: 0, certPath: "", keyPath: "" },
+    },
+  });
+
+  const srv = createAdminServer({
+    rootDir: env.tmpDir,
+    configPath: env.configPath,
+    port: 0,
+    host: "127.0.0.1",
+    disableLocalPlugins: true,
+    lockedUseFallbackSystemLock: async () => ({ ok: true, method: "mock", screenLocked: true }),
+    lockedUseCheckScreenLocked: () => true,
+    browserStreamOptions: { autoStartDelayMs: 0 },
+  });
+
+  await srv.start();
+  const { port } = srv.server.address();
+  let native = null;
+  let stopTimer = null;
+
+  try {
+    const loginRes = await httpJson({
+      port,
+      method: "POST",
+      reqPath: "/auth/login",
+      body: { password },
+    });
+    const cookieHeader = (loginRes.headers["set-cookie"] || [])
+      .map((c) => c.split(";")[0])
+      .find((c) => c.startsWith(`${SESSION_COOKIE_NAME}=`));
+    const authHeaders = { Cookie: cookieHeader };
+
+    native = await connectRawWs({ port, path: NATIVE_BROWSER_STREAM_PATH });
+    const seen = new Set();
+    let nativeUnlockHits = 0;
+    let respondWithCooldown = true;
+    const reportedCooldownUntil = Date.now() + 58_000;
+
+    stopTimer = setInterval(() => {
+      for (const msg of native.receivedMessages) {
+        if (!msg.requestId || seen.has(msg.requestId)) continue;
+        seen.add(msg.requestId);
+        if (msg.type === "locked_use_unlock") {
+          nativeUnlockHits += 1;
+          if (respondWithCooldown) {
+            // Mirror Swift (macos/main.swift): emitState() with cooldown, then emitResult() with lowercase code
+            native.sendJson({
+              type: "locked_use_state",
+              screenLocked: true,
+              lockedUseActive: false,
+              state: "idle",
+              lastRelockReason: "physical_input_10",
+              cooldownUntil: reportedCooldownUntil,
+              cooldownRemainingMs: 58_000,
+              cooldownReason: "physical_input_10",
+              inHumanTakeoverCooldown: true,
+            });
+            native.sendJson({
+              type: "locked_use_result",
+              requestId: msg.requestId,
+              ok: false,
+              code: "human_takeover_cooldown",
+              error: "检测到人工接管/手动锁屏，冷却期内（剩余 58s）暂停自动解锁",
+            });
+          } else {
+            native.sendJson({
+              type: "locked_use_result",
+              requestId: msg.requestId,
+              ok: true,
+              lockedUseActive: true,
+              screenLocked: false,
+              state: "active",
+            });
+          }
+        }
+      }
+    }, 10);
+
+    native.sendJson({ type: "hello", screenLocked: true, lockedUseActive: false, state: "idle" });
+    await waitForCondition(() => srv.browserStreamWsServer.getNativeDisplayState()?.screenLocked === true);
+
+    // adv2: 1st auto-unlock races into native and receives lowercase "human_takeover_cooldown"
+    const first = await httpJson({
+      port,
+      method: "POST",
+      reqPath: "/api/locked-use/unlock",
+      headers: authHeaders,
+      body: { auto: true, source: "automation", reason: "race attempt 1" },
+    });
+    assert.equal(first.status, 409);
+    assert.equal(first.json.code, "HUMAN_TAKEOVER_COOLDOWN");
+    assert.equal(first.json.cooldownUntil, reportedCooldownUntil);
+    assert.equal(first.json.cooldownReason, "physical_input_10");
+    assert.equal(first.json.status.inHumanTakeoverCooldown, true);
+    assert.equal(srv.lockedUseManager.isInHumanTakeoverCooldown(), true);
+    assert.equal(nativeUnlockHits, 1);
+
+    // 2nd auto-unlock must be blocked locally by Node without hitting native again
+    const second = await httpJson({
+      port,
+      method: "POST",
+      reqPath: "/api/locked-use/unlock",
+      headers: authHeaders,
+      body: { auto: true, source: "automation", reason: "race attempt 2" },
+    });
+    assert.equal(second.status, 409);
+    assert.equal(second.json.code, "HUMAN_TAKEOVER_COOLDOWN");
+    assert.equal(nativeUnlockHits, 1, "2nd auto-unlock must not penetrate Node to native after adv2 sync");
+
+    // adv1: PUT /api/locked-use/config with humanTakeoverCooldownSeconds: 0 clears active cooldown immediately
+    const putRes = await httpJson({
+      port,
+      method: "PUT",
+      reqPath: "/api/locked-use/config",
+      headers: authHeaders,
+      body: { humanTakeoverCooldownSeconds: 0 },
+    });
+    assert.equal(putRes.status, 200);
+    assert.equal(putRes.json.config.humanTakeoverCooldownSeconds, 0);
+    assert.equal(putRes.json.status.inHumanTakeoverCooldown, false);
+    assert.equal(putRes.json.status.cooldownUntil, null);
+    assert.equal(putRes.json.status.cooldownReason, "");
+    assert.equal(srv.lockedUseManager.isInHumanTakeoverCooldown(), false);
+
+    // Auto-unlock succeeds immediately after disabling cooldown
+    respondWithCooldown = false;
+    const third = await httpJson({
+      port,
+      method: "POST",
+      reqPath: "/api/locked-use/unlock",
+      headers: authHeaders,
+      body: { auto: true, source: "automation", reason: "after disabling cooldown" },
+    });
+    assert.equal(third.status, 200);
+    assert.equal(third.json.ok, true);
+    assert.equal(nativeUnlockHits, 2);
+  } finally {
+    if (stopTimer) clearInterval(stopTimer);
+    native?.close();
+    await srv.stop();
+    env.cleanup();
+  }
+});

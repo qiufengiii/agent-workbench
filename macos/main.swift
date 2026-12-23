@@ -12785,296 +12785,6 @@ internal enum SoftLockTriggerPolicy {
     }
 }
 
-internal struct LockedUseActiveMarker: Equatable {
-    let v: Int
-    let active: Bool
-    let source: String
-    let leaseId: String
-    let reason: String
-    let sessionUuid: String
-    let pid: Int
-    let ticketConsumed: Bool
-    let unlockedAt: Int64?
-    let updatedAt: Int64
-}
-
-internal enum LockedUseStartupRecoveryDecision: Equatable {
-    case ignore
-    case clearLockedMarker
-    case clearDifferentSessionMarker
-    case relockCurrentSession
-}
-
-internal enum LockedUseActiveMarkerStore {
-    static let fileName = "locked-use-active.json"
-
-    static func markerPath(stateDir: String) -> String {
-        (stateDir as NSString).appendingPathComponent(fileName)
-    }
-
-    static func matchesCurrentSession(marker: LockedUseActiveMarker, currentSessionUuid: String?) -> Bool {
-        guard marker.active else { return false }
-        let markerUuid = marker.sessionUuid.trimmingCharacters(in: .whitespacesAndNewlines)
-        let currentUuid = (currentSessionUuid ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if markerUuid.isEmpty || currentUuid.isEmpty {
-            return true
-        }
-        return markerUuid == currentUuid
-    }
-
-    static func evaluateStartupRecovery(
-        marker: LockedUseActiveMarker?,
-        isScreenLocked: Bool?,
-        currentSessionUuid: String?
-    ) -> LockedUseStartupRecoveryDecision {
-        guard let marker = marker else {
-            return .ignore
-        }
-        if isScreenLocked == true {
-            return .clearLockedMarker
-        }
-        guard marker.active else {
-            return .clearLockedMarker
-        }
-        if matchesCurrentSession(marker: marker, currentSessionUuid: currentSessionUuid) {
-            return .relockCurrentSession
-        }
-        return .clearDifferentSessionMarker
-    }
-
-    @discardableResult
-    static func writeAtomic(_ marker: LockedUseActiveMarker, to path: String) -> Bool {
-        let fm = FileManager.default
-        let parentDir = (path as NSString).deletingLastPathComponent
-        do {
-            if !fm.fileExists(atPath: parentDir) {
-                try fm.createDirectory(atPath: parentDir, withIntermediateDirectories: true, attributes: nil)
-            }
-        } catch {
-            return false
-        }
-
-        let payload: [String: Any] = [
-            "v": marker.v,
-            "active": marker.active,
-            "source": marker.source,
-            "leaseId": marker.leaseId,
-            "reason": marker.reason,
-            "sessionUuid": marker.sessionUuid,
-            "pid": marker.pid,
-            "ticketConsumed": marker.ticketConsumed,
-            "unlockedAt": marker.unlockedAt.map { NSNumber(value: $0) } ?? NSNull(),
-            "updatedAt": marker.updatedAt,
-        ]
-        guard JSONSerialization.isValidJSONObject(payload),
-              let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else {
-            return false
-        }
-
-        let tmpPath = (parentDir as NSString).appendingPathComponent(".\(fileName).tmp.\(getpid()).\(UUID().uuidString)")
-        let fd = Darwin.open(tmpPath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { return false }
-
-        let wroteAll: Bool = data.withUnsafeBytes { rawBuf in
-            guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return false }
-            var written = 0
-            let total = rawBuf.count
-            while written < total {
-                let n = Darwin.write(fd, base.advanced(by: written), total - written)
-                if n > 0 {
-                    written += n
-                } else if n < 0 && errno == EINTR {
-                    continue
-                } else {
-                    return false
-                }
-            }
-            return true
-        }
-        let closeRc = Darwin.close(fd)
-        guard wroteAll, closeRc == 0 else {
-            Darwin.unlink(tmpPath)
-            return false
-        }
-        guard Darwin.rename(tmpPath, path) == 0 else {
-            Darwin.unlink(tmpPath)
-            return false
-        }
-        return true
-    }
-
-    static func read(at path: String) -> LockedUseActiveMarker? {
-        guard let data = FileManager.default.contents(atPath: path),
-              let obj = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] else {
-            return nil
-        }
-        guard let version = strictInt(obj["v"]), version == 1,
-              let active = strictBool(obj["active"]) else {
-            return nil
-        }
-        let source = (obj["source"] as? String) ?? ""
-        let leaseId = (obj["leaseId"] as? String) ?? ""
-        let reason = (obj["reason"] as? String) ?? ""
-        let sessionUuid = (obj["sessionUuid"] as? String) ?? ""
-        let pid = strictInt(obj["pid"]) ?? 0
-        let ticketConsumed = strictBool(obj["ticketConsumed"]) ?? false
-        let unlockedAt = strictInt64(obj["unlockedAt"])
-        let updatedAt = strictInt64(obj["updatedAt"]) ?? 0
-
-        return LockedUseActiveMarker(
-            v: version,
-            active: active,
-            source: source,
-            leaseId: leaseId,
-            reason: reason,
-            sessionUuid: sessionUuid,
-            pid: pid,
-            ticketConsumed: ticketConsumed,
-            unlockedAt: unlockedAt,
-            updatedAt: updatedAt
-        )
-    }
-
-    @discardableResult
-    static func remove(at path: String) -> Bool {
-        if Darwin.unlink(path) == 0 {
-            return true
-        }
-        return errno == ENOENT
-    }
-
-    private static func strictBool(_ any: Any?) -> Bool? {
-        guard let num = any as? NSNumber else { return nil }
-        guard CFGetTypeID(num) == CFBooleanGetTypeID() else { return nil }
-        return num.boolValue
-    }
-
-    private static func strictInt(_ any: Any?) -> Int? {
-        guard let num = any as? NSNumber else { return nil }
-        guard CFGetTypeID(num) != CFBooleanGetTypeID() else { return nil }
-        return num.intValue
-    }
-
-    private static func strictInt64(_ any: Any?) -> Int64? {
-        guard let any = any, !(any is NSNull), let num = any as? NSNumber else { return nil }
-        guard CFGetTypeID(num) != CFBooleanGetTypeID() else { return nil }
-        return num.int64Value
-    }
-}
-
-internal enum LockedUseRelockPolicy {
-    static let relockVerifyDelaysSeconds: [TimeInterval] = [0.25, 0.75, 1.50, 2.50]
-    static let lateConsumedTicketGraceSeconds: TimeInterval = 15.0
-    static let wsDisconnectRelockGraceSeconds: TimeInterval = 15.0
-    static let terminationRelockTimeoutSeconds: TimeInterval = 1.2
-
-    static func shouldRejectUnlockWhileUnlocked(
-        stateRaw: String,
-        hasLockedUseCurtain: Bool,
-        hasActiveMarker: Bool,
-        hasUnreconciledConsumedTicket: Bool,
-        lastRelockFailed: Bool
-    ) -> Bool {
-        if stateRaw == "active" {
-            return false
-        }
-        return hasLockedUseCurtain
-            || hasActiveMarker
-            || hasUnreconciledConsumedTicket
-            || (stateRaw == "error" && lastRelockFailed)
-    }
-
-    static func shouldForceRelockOnFailUnlock(
-        brokerConsumed: Bool,
-        hookConsumed: Bool,
-        markerConsumed: Bool,
-        isScreenLocked: Bool?
-    ) -> Bool {
-        brokerConsumed || hookConsumed || markerConsumed || isScreenLocked != true
-    }
-
-    static func shouldForceRelockOnLateUnlock(
-        stateRaw: String,
-        lastConsumedAtUptime: TimeInterval?,
-        brokerRecentlyConsumed: Bool,
-        markerConsumedForCurrentSession: Bool,
-        nowUptime: TimeInterval
-    ) -> Bool {
-        guard stateRaw == "idle" || stateRaw == "error" else {
-            return false
-        }
-        let consumedWithinGrace: Bool
-        if let consumedAt = lastConsumedAtUptime {
-            consumedWithinGrace = (nowUptime - consumedAt) <= lateConsumedTicketGraceSeconds
-        } else {
-            consumedWithinGrace = false
-        }
-        return consumedWithinGrace || brokerRecentlyConsumed || markerConsumedForCurrentSession
-    }
-
-    static func performBlockingEmergencyRelock(
-        timeoutSeconds: TimeInterval = terminationRelockTimeoutSeconds,
-        pollIntervalSeconds: TimeInterval = 0.05,
-        now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
-        sleep: (TimeInterval) -> Void = { duration in
-            let micros = useconds_t(max(0, duration) * 1_000_000.0)
-            if micros > 0 {
-                Darwin.usleep(micros)
-            }
-        },
-        isScreenLocked: () -> Bool?,
-        invokePrimaryLock: () -> Bool,
-        invokeFallbackSleep: () -> Void
-    ) -> Bool {
-        if isScreenLocked() == true {
-            return true
-        }
-        let start = now()
-        let deadline = start + max(0.0, timeoutSeconds)
-
-        if !invokePrimaryLock() {
-            invokeFallbackSleep()
-        }
-
-        var didRetryPrimary = false
-        var didInvokeMidFallback = false
-        var didInvokeFinalFallback = false
-
-        while true {
-            if isScreenLocked() == true {
-                return true
-            }
-            let current = now()
-            let elapsed = current - start
-            if current >= deadline {
-                break
-            }
-            if !didRetryPrimary && elapsed >= 0.30 {
-                didRetryPrimary = true
-                if !invokePrimaryLock() {
-                    invokeFallbackSleep()
-                }
-            }
-            if !didInvokeMidFallback && elapsed >= 0.70 {
-                didInvokeMidFallback = true
-                _ = invokePrimaryLock()
-                invokeFallbackSleep()
-            }
-            if !didInvokeFinalFallback && elapsed >= 1.05 {
-                didInvokeFinalFallback = true
-                invokeFallbackSleep()
-            }
-            let remaining = deadline - now()
-            if remaining <= 0 {
-                break
-            }
-            sleep(min(pollIntervalSeconds, remaining))
-        }
-
-        return isScreenLocked() == true
-    }
-}
-
 private enum SystemScreenLock {
     private typealias SACLockScreenImmediateFn = @convention(c) () -> Int32
     private static let lockFnLock = NSLock()
@@ -13492,6 +13202,7 @@ private final class SoftLockCurtainController {
 
     private let onStateChanged: () -> Void
     private let log: (String) -> Void
+    var onImmediateSystemLock: ((String) -> Void)?
 
     private var panels: [SoftLockCurtainPanel] = []
     private var contentViews: [SoftLockCurtainContentView] = []
@@ -13714,6 +13425,7 @@ private final class SoftLockCurtainController {
         teardownCurtainInfrastructure()
         isActive = false
 
+        onImmediateSystemLock?(reason)
         log("soft-lock triggering immediate Mac system lock (reason=\(reason), wasActive=\(wasActive))")
         onStateChanged()
         SystemScreenLock.lockImmediately()
@@ -13807,6 +13519,7 @@ private final class SoftLockCurtainController {
         if let tap = eventTap {
             CGEvent.tapEnable(tap: tap, enable: false)
         }
+        onImmediateSystemLock?(reason)
         DispatchQueue.main.async { [weak self] in
             guard let self = self, self.isActive, self.mode == .lockedUse else { return }
             handler(reason)
@@ -14914,6 +14627,7 @@ private final class LockScreenGuardian {
         var curtainStyle: String = "black"
         var ticketTtlSeconds: Int = 10
         var virtualDisplayFallback: Bool = false
+        var humanTakeoverCooldownSeconds: Int = LockedUseRelockPolicy.defaultHumanTakeoverCooldownSeconds
     }
 
     private static let unlockWaitTimeoutSeconds: TimeInterval = 5.0
@@ -14949,6 +14663,11 @@ private final class LockScreenGuardian {
     private var _activeMarkerUnlockedAtMs: Int64?
     private var _terminationRelockAlreadyRan: Bool = false
     private var _terminationRelockConfirmed: Bool = false
+    private var _humanTakeoverCooldownSeconds: Int = LockedUseRelockPolicy.defaultHumanTakeoverCooldownSeconds
+    private var _humanTakeoverCooldownUntilMs: Int64?
+    private var _humanTakeoverCooldownReason: String?
+    private var _cooldownExpiryGeneration: UInt64 = 0
+    private var cooldownExpiryWorkItem: DispatchWorkItem?
     private var lastPersistedMarkerGen: UInt64 = 0
     private var lastPersistedMarkerConsumed: Bool = false
 
@@ -15217,6 +14936,7 @@ private final class LockScreenGuardian {
         let mustPreserveCurtainAndMarker = (relockOutcome.needed && !relockOutcome.confirmedLocked) || priorUnconfirmed
 
         cancelAllTimers()
+        cancelCooldownExpiryTimer()
         unlockGeneration &+= 1
         relockGeneration &+= 1
         setBrokerHookGeneration(unlockGeneration)
@@ -15271,6 +14991,152 @@ private final class LockScreenGuardian {
         return localSnapshot.active
     }
 
+    private static func currentUnixMs() -> Int64 {
+        Int64(Date().timeIntervalSince1970 * 1000.0)
+    }
+
+    private func currentHumanTakeoverCooldown(
+        nowMs: Int64 = LockScreenGuardian.currentUnixMs()
+    ) -> LockedUseRelockPolicy.HumanTakeoverCooldownSnapshot {
+        stateSyncLock.lock()
+        let snapshot = LockedUseRelockPolicy.evaluateHumanTakeoverCooldown(
+            untilMs: _humanTakeoverCooldownUntilMs,
+            reason: _humanTakeoverCooldownReason,
+            nowMs: nowMs
+        )
+        var expiredCleared = false
+        if !snapshot.active && (_humanTakeoverCooldownUntilMs != nil || _humanTakeoverCooldownReason != nil) {
+            _humanTakeoverCooldownUntilMs = nil
+            _humanTakeoverCooldownReason = nil
+            _cooldownExpiryGeneration &+= 1
+            expiredCleared = true
+        }
+        stateSyncLock.unlock()
+        if expiredCleared {
+            cancelCooldownExpiryTimer()
+        }
+        return snapshot
+    }
+
+    private func updateHumanTakeoverCooldownSeconds(_ raw: Int) {
+        let clamped = LockedUseRelockPolicy.clampHumanTakeoverCooldownSeconds(raw)
+        config.humanTakeoverCooldownSeconds = clamped
+        stateSyncLock.lock()
+        _humanTakeoverCooldownSeconds = clamped
+        stateSyncLock.unlock()
+        if clamped == 0 {
+            clearHumanTakeoverCooldown(reason: "cooldown_disabled")
+        }
+    }
+
+    @discardableResult
+    func activateHumanTakeoverCooldown(reason: String, emit: Bool = true) -> Bool {
+        guard LockedUseRelockPolicy.isHumanTakeoverRelockReason(reason) else {
+            return false
+        }
+        let normalizedReason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nowMs = Self.currentUnixMs()
+        stateSyncLock.lock()
+        let cooldownSeconds = _humanTakeoverCooldownSeconds
+        guard cooldownSeconds > 0 else {
+            stateSyncLock.unlock()
+            return false
+        }
+        let untilMs = nowMs + Int64(cooldownSeconds) * 1000
+        _humanTakeoverCooldownUntilMs = untilMs
+        _humanTakeoverCooldownReason = normalizedReason
+        _cooldownExpiryGeneration &+= 1
+        let capturedGen = _cooldownExpiryGeneration
+        stateSyncLock.unlock()
+
+        log("locked-use human takeover cooldown activated (reason=\(normalizedReason), duration=\(cooldownSeconds)s, untilMs=\(untilMs))")
+        scheduleCooldownExpiryTimer(generation: capturedGen, delaySeconds: TimeInterval(cooldownSeconds) + 0.05)
+
+        if emit {
+            let notifyWork = { [weak self] in
+                self?.emitState()
+                self?.onDisplayStateChanged()
+            }
+            if Thread.isMainThread {
+                notifyWork()
+            } else {
+                DispatchQueue.main.async(execute: notifyWork)
+            }
+        }
+        return true
+    }
+
+    private func clearHumanTakeoverCooldown(reason: String) {
+        stateSyncLock.lock()
+        let hadCooldown = (_humanTakeoverCooldownUntilMs != nil || _humanTakeoverCooldownReason != nil)
+        let prevReason = _humanTakeoverCooldownReason
+        let prevUntil = _humanTakeoverCooldownUntilMs
+        _humanTakeoverCooldownUntilMs = nil
+        _humanTakeoverCooldownReason = nil
+        _cooldownExpiryGeneration &+= 1
+        stateSyncLock.unlock()
+
+        if hadCooldown {
+            cancelCooldownExpiryTimer()
+            let wasActive = prevUntil.map { $0 > Self.currentUnixMs() } ?? false
+            if wasActive {
+                log("locked-use human takeover cooldown cleared (reason=\(reason), prevReason=\(prevReason ?? ""))")
+            }
+        }
+    }
+
+    private func cancelCooldownExpiryTimer() {
+        let cancelWork = { [weak self] in
+            self?.cooldownExpiryWorkItem?.cancel()
+            self?.cooldownExpiryWorkItem = nil
+        }
+        if Thread.isMainThread {
+            cancelWork()
+        } else {
+            DispatchQueue.main.async(execute: cancelWork)
+        }
+    }
+
+    private func scheduleCooldownExpiryTimer(generation: UInt64, delaySeconds: TimeInterval) {
+        let clampedDelay = max(0.05, delaySeconds)
+        let scheduleWork = { [weak self] in
+            guard let self = self else { return }
+            let isCurrent: Bool = {
+                self.stateSyncLock.lock()
+                defer { self.stateSyncLock.unlock() }
+                return self._cooldownExpiryGeneration == generation
+            }()
+            guard isCurrent else { return }
+            self.cooldownExpiryWorkItem?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                guard let self = self else { return }
+                let stillCurrent: Bool = {
+                    self.stateSyncLock.lock()
+                    defer { self.stateSyncLock.unlock() }
+                    return self._cooldownExpiryGeneration == generation
+                }()
+                guard stillCurrent else { return }
+                self.cooldownExpiryWorkItem = nil
+                let snapshot = self.currentHumanTakeoverCooldown()
+                if snapshot.active {
+                    let remainingDelay = TimeInterval(snapshot.remainingMs) / 1000.0 + 0.05
+                    self.scheduleCooldownExpiryTimer(generation: generation, delaySeconds: remainingDelay)
+                    return
+                }
+                self.log("locked-use human takeover cooldown expired")
+                self.emitState()
+                self.onDisplayStateChanged()
+            }
+            self.cooldownExpiryWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + clampedDelay, execute: item)
+        }
+        if Thread.isMainThread {
+            scheduleWork()
+        } else {
+            DispatchQueue.main.async(execute: scheduleWork)
+        }
+    }
+
     func statePayload(forceKeychainRefresh: Bool = false) -> [String: Any] {
         let screenLocked = currentScreenLocked()
         let displayAsleep = readDisplayAsleep()
@@ -15279,6 +15145,7 @@ private final class LockScreenGuardian {
         let curtainActive = curtainController.isActive
         let sessionUuid = SystemScreenLock.currentSessionUUID() ?? ""
         let ticketConsumed = currentTicketConsumedStatus()
+        let cooldown = currentHumanTakeoverCooldown()
         return [
             "type": "locked_use_state",
             "state": state.rawValue,
@@ -15291,6 +15158,10 @@ private final class LockScreenGuardian {
             "expiresAt": expiresAtMs ?? NSNull(),
             "lastError": lastError ?? NSNull(),
             "lastRelockReason": lastRelockReason ?? NSNull(),
+            "cooldownUntil": cooldown.untilMs.map { NSNumber(value: $0) } ?? NSNull(),
+            "cooldownRemainingMs": cooldown.remainingMs,
+            "cooldownReason": cooldown.reason ?? NSNull(),
+            "inHumanTakeoverCooldown": cooldown.active,
             "keychainLocked": keychainLocked ?? NSNull(),
             "clamshellClosed": clamshellClosed,
             "brokerReady": broker.brokerReady,
@@ -15322,7 +15193,9 @@ private final class LockScreenGuardian {
                 maxSessionMinutes: Self.intField(dict["maxSessionMinutes"]),
                 idleRelockMinutes: Self.intField(dict["idleRelockMinutes"]),
                 ticketTtlSeconds: Self.intField(dict["ticketTtlSeconds"]),
-                curtainStyle: dict["curtainStyle"] as? String
+                curtainStyle: dict["curtainStyle"] as? String,
+                allowDuringCooldown: Self.boolField(dict["allowDuringCooldown"]),
+                humanTakeoverCooldownSeconds: Self.intField(dict["humanTakeoverCooldownSeconds"])
             )
         case "locked_use_release":
             let requestId = Self.stringField(dict["requestId"])
@@ -15470,19 +15343,26 @@ private final class LockScreenGuardian {
         }()
         let brokerRecent = broker.hasRecentlyConsumedTicket(withinSeconds: Self.lateConsumedTicketGraceSeconds)
         let markerConsumed = hasConsumedRecoveryMarkerForCurrentSession()
-        if LockedUseRelockPolicy.shouldForceRelockOnLateUnlock(
+        let shouldForceLateRelock = LockedUseRelockPolicy.shouldForceRelockOnLateUnlock(
             stateRaw: currentState.rawValue,
             lastConsumedAtUptime: lastConsumedAt,
             brokerRecentlyConsumed: brokerRecent,
             markerConsumedForCurrentSession: markerConsumed,
             nowUptime: ProcessInfo.processInfo.systemUptime
-        ) {
+        )
+        if shouldForceLateRelock {
             stateSyncLock.lock()
             _didObserveUnlockForConsumedTicket = true
             stateSyncLock.unlock()
             log("locked-use late unlock detected (state=\(currentState.rawValue), brokerRecent=\(brokerRecent), markerConsumed=\(markerConsumed)); forcing immediate relock")
             relock(reason: "late_unlock_after_consumed_ticket", requestId: nil)
             return
+        }
+        if LockedUseRelockPolicy.shouldClearCooldownOnScreenUnlocked(
+            stateRaw: currentState.rawValue,
+            shouldForceLateUnlockRelock: shouldForceLateRelock
+        ) {
+            clearHumanTakeoverCooldown(reason: "user_manual_unlock")
         }
         emitState()
     }
@@ -15510,6 +15390,9 @@ private final class LockScreenGuardian {
         }
         if payload["virtualDisplayFallback"] != nil {
             config.virtualDisplayFallback = Self.boolField(payload["virtualDisplayFallback"])
+        }
+        if let cooldownSec = Self.intField(payload["humanTakeoverCooldownSeconds"]) {
+            updateHumanTakeoverCooldownSeconds(cooldownSec)
         }
 
         broker.setEnabled(config.enabled)
@@ -15541,8 +15424,13 @@ private final class LockScreenGuardian {
         maxSessionMinutes: Int?,
         idleRelockMinutes: Int?,
         ticketTtlSeconds: Int?,
-        curtainStyle: String?
+        curtainStyle: String?,
+        allowDuringCooldown: Bool = false,
+        humanTakeoverCooldownSeconds: Int? = nil
     ) {
+        if let cooldownSec = humanTakeoverCooldownSeconds {
+            updateHumanTakeoverCooldownSeconds(cooldownSec)
+        }
         if state == .unlocking {
             emitResult(requestId: requestId, ok: false, code: "unlock_in_progress", error: "已有解锁流程正在进行中")
             return
@@ -15554,11 +15442,6 @@ private final class LockScreenGuardian {
         guard config.enabled else {
             emitResult(requestId: requestId, ok: false, code: "locked_use_disabled", error: "Locked Use 未启用")
             return
-        }
-
-        broker.rebindIfPolicyChanged()
-        if !broker.brokerReady {
-            broker.start()
         }
 
         let locked = currentScreenLocked()
@@ -15582,11 +15465,42 @@ private final class LockScreenGuardian {
                 emitState()
                 emitResult(requestId: requestId, ok: false, code: "relock_required", error: errMsg)
             } else {
+                clearHumanTakeoverCooldown(reason: "already_unlocked")
                 lastError = nil
                 emitState()
                 emitResult(requestId: requestId, ok: true, code: "already_unlocked", error: nil)
             }
             return
+        }
+
+        let cooldownNowMs = Self.currentUnixMs()
+        let rawCooldown = currentHumanTakeoverCooldown(nowMs: cooldownNowMs)
+        switch LockedUseRelockPolicy.evaluateUnlockCooldownGate(
+            untilMs: rawCooldown.untilMs,
+            cooldownReason: rawCooldown.reason,
+            nowMs: cooldownNowMs,
+            source: source,
+            allowDuringCooldown: allowDuringCooldown
+        ) {
+        case .allow:
+            break
+        case .allowAndClearCooldown:
+            clearHumanTakeoverCooldown(reason: "manual_unlock_override")
+        case .deny(let remainingMs, let remainSec, let cooldownReason):
+            log("locked-use requestUnlock blocked by human takeover cooldown (source=\(source), reason=\(reason), cooldownReason=\(cooldownReason ?? ""), remainingMs=\(remainingMs))")
+            emitState()
+            emitResult(
+                requestId: requestId,
+                ok: false,
+                code: "human_takeover_cooldown",
+                error: "检测到人工接管/手动锁屏，冷却期内（剩余 \(remainSec)s）暂停自动解锁"
+            )
+            return
+        }
+
+        broker.rebindIfPolicyChanged()
+        if !broker.brokerReady {
+            broker.start()
         }
 
         let configuredMaxMin = min(max(maxSessionMinutes ?? config.maxSessionMinutes, 1), SoftLockTriggerPolicy.maxAutoLockMinutes)
@@ -16080,7 +15994,13 @@ private final class LockScreenGuardian {
     }
 
     func relock(reason: String, requestId: String?) {
+        let activatedCooldown = activateHumanTakeoverCooldown(reason: reason, emit: false)
+
         if state == .relocking {
+            if activatedCooldown {
+                emitState()
+                onDisplayStateChanged()
+            }
             if let reqId = requestId, !reqId.isEmpty {
                 emitResult(requestId: reqId, ok: false, code: "relock_in_progress", error: "正在回锁中")
             } else if reason == "late_unlock_after_consumed_ticket" || reason == "late_unlock_after_timeout" {
@@ -16252,6 +16172,7 @@ private final class LockScreenGuardian {
     }
 
     private func emitResult(requestId: String, ok: Bool, code: String, error: String?) {
+        let cooldown = currentHumanTakeoverCooldown()
         let payload: [String: Any] = [
             "type": "locked_use_result",
             "requestId": requestId,
@@ -16262,6 +16183,11 @@ private final class LockScreenGuardian {
             "screenLocked": currentScreenLocked(),
             "curtainActive": curtainController.isActive,
             "unlockedAt": unlockedAtMs ?? NSNull(),
+            "lastRelockReason": lastRelockReason ?? NSNull(),
+            "cooldownUntil": cooldown.untilMs.map { NSNumber(value: $0) } ?? NSNull(),
+            "cooldownRemainingMs": cooldown.remainingMs,
+            "cooldownReason": cooldown.reason ?? NSNull(),
+            "inHumanTakeoverCooldown": cooldown.active,
             "sessionUuid": SystemScreenLock.currentSessionUUID() ?? "",
             "ticketConsumed": currentTicketConsumedStatus(),
         ]
@@ -18554,6 +18480,9 @@ extension BridgeAdminAppDelegate {
                 self?.logNativeBrowser(msg)
             }
         )
+        curtain.onImmediateSystemLock = { [weak guardian] reason in
+            guardian?.activateHumanTakeoverCooldown(reason: reason, emit: true)
+        }
         lockScreenGuardian = guardian
         guardian.start()
         return guardian
@@ -18869,6 +18798,8 @@ extension BridgeAdminAppDelegate {
     }
 
     private func lockMacNow(reason: String) {
+        let cooldownReason = LockedUseRelockPolicy.isHumanTakeoverRelockReason(reason) ? reason : "lock_mac"
+        ensureLockScreenGuardian().activateHumanTakeoverCooldown(reason: cooldownReason, emit: true)
         let ctrl = ensureSoftLockCurtainController()
         ctrl.triggerImmediateSystemLock(reason: reason)
     }

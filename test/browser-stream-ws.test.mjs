@@ -1191,3 +1191,146 @@ test("regression P2 #8: deduplicates identical explicit start after autoStartTim
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test("human takeover cooldown passthrough, viewer reconnect keeps manualLockActive, and relock suppression scopes to human reasons", async () => {
+  const viewerEvents = [];
+  const wsServer = createBrowserStreamWsServer({
+    pingIntervalMs: 0,
+    idleTimeoutMs: 60_000,
+    autoStartDelayMs: 0,
+    onViewerChange: (ev) => viewerEvents.push(ev),
+  });
+
+  const server = http.createServer((_req, res) => {
+    res.writeHead(404);
+    res.end();
+  });
+  wsServer.attachServer(server);
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+
+  try {
+    const native = await connectRawWs({ port, path: "/ws/native-browser/stream" });
+    assert.equal(native.statusCode, 101);
+
+    // 1. display_state and locked_use_state pass through cooldown fields and lastRelockReason
+    const cooldownUntil = Date.now() + 55_000;
+    native.sendJson({
+      type: "display_state",
+      screenLocked: true,
+      lockedUseActive: false,
+      lastRelockReason: "physical_mouse_moved",
+      cooldownUntil,
+      cooldownRemainingMs: 55_000,
+      cooldownReason: "physical_mouse_moved",
+      inHumanTakeoverCooldown: true,
+    });
+    await waitForCondition(() => wsServer.getLockedUseState()?.inHumanTakeoverCooldown === true);
+    assert.deepEqual(
+      {
+        lastRelockReason: wsServer.getLockedUseState().lastRelockReason,
+        cooldownUntil: wsServer.getLockedUseState().cooldownUntil,
+        cooldownRemainingMs: wsServer.getLockedUseState().cooldownRemainingMs,
+        cooldownReason: wsServer.getLockedUseState().cooldownReason,
+        inHumanTakeoverCooldown: wsServer.getLockedUseState().inHumanTakeoverCooldown,
+      },
+      {
+        lastRelockReason: "physical_mouse_moved",
+        cooldownUntil,
+        cooldownRemainingMs: 55_000,
+        cooldownReason: "physical_mouse_moved",
+        inHumanTakeoverCooldown: true,
+      },
+    );
+
+    // Clearing cooldown via locked_use_state resets fields cleanly
+    native.sendJson({
+      type: "locked_use_state",
+      screenLocked: false,
+      lockedUseActive: true,
+      state: "active",
+      cooldownUntil: null,
+      cooldownRemainingMs: 0,
+      cooldownReason: null,
+      inHumanTakeoverCooldown: false,
+    });
+    await waitForCondition(() => wsServer.getLockedUseState()?.inHumanTakeoverCooldown === false);
+    assert.equal(wsServer.getLockedUseState().cooldownUntil, null);
+    assert.equal(wsServer.getLockedUseState().cooldownRemainingMs, 0);
+    assert.equal(wsServer.getLockedUseState().cooldownReason, "");
+
+    // lockedUseActive flipping true->false without explicit state resets stale "active" -> "idle"
+    native.sendJson({
+      type: "display_state",
+      screenLocked: false,
+      lockedUseActive: false,
+    });
+    await waitForCondition(() => wsServer.getLockedUseState()?.state === "idle");
+
+    // 2. soft_lock(lock_mac) notifies onViewerChange with reason=lock_mac and new viewer does NOT clear manualLockActive
+    const viewer1 = await connectRawWs({ port, path: "/ws/chats/chat_lu_1/browser-stream" });
+    assert.equal(viewer1.statusCode, 101);
+    viewerEvents.length = 0;
+    const softRes = wsServer.sendSoftLockCommand({ action: "lock_mac" });
+    assert.equal(softRes.ok, true);
+    assert.equal(wsServer.isAutoUnlockSuppressed(), true);
+    assert.ok(
+      viewerEvents.some((ev) => ev.active === false && ev.reason === "lock_mac" && ev.relockReason === "lock_mac"),
+    );
+
+    native.sendJson({ type: "display_state", screenLocked: true, lockedUseActive: false });
+    await waitForCondition(() => wsServer.getNativeDisplayState()?.screenLocked === true);
+
+    viewer1.close(1000);
+    await waitForCondition(() => wsServer.getStats().hasActiveViewer === false);
+
+    const viewer2 = await connectRawWs({ port, path: "/ws/chats/chat_lu_2/browser-stream" });
+    assert.equal(viewer2.statusCode, 101);
+    assert.equal(wsServer.isAutoUnlockSuppressed(), true, "new viewer connection must not clear manualLockActive");
+
+    // Physical unlock on Mac clears manualLockActive
+    native.sendJson({ type: "display_state", screenLocked: false, lockedUseActive: false });
+    await waitForCondition(() => wsServer.isAutoUnlockSuppressed() === false);
+
+    // 3. Non-human locked_use_relock reason must NOT set manualLockActive or emit lock_mac
+    viewerEvents.length = 0;
+    const sysRelockPromise = wsServer.sendLockedUseCommand({
+      type: "locked_use_relock",
+      requestId: "req_sys_relock",
+      reason: "manual_test",
+    });
+    await waitForCondition(() => native.receivedMessages.some((m) => m.requestId === "req_sys_relock"));
+    assert.equal(wsServer.isAutoUnlockSuppressed(), false);
+    assert.equal(viewerEvents.some((ev) => ev.reason === "lock_mac"), false);
+    native.sendJson({ type: "locked_use_result", requestId: "req_sys_relock", ok: true, screenLocked: true });
+    await sysRelockPromise;
+
+    // 4. Human locked_use_relock reason (and omitted reason -> remote_locked_use_relock) sets manualLockActive & emits relockReason
+    const humanRelockPromise = wsServer.sendLockedUseCommand({
+      type: "locked_use_relock",
+      requestId: "req_human_relock",
+      reason: "manual_relock",
+    });
+    await waitForCondition(() => native.receivedMessages.some((m) => m.requestId === "req_human_relock"));
+    assert.equal(wsServer.isAutoUnlockSuppressed(), true);
+    assert.ok(
+      viewerEvents.some((ev) => ev.active === false && ev.reason === "lock_mac" && ev.relockReason === "manual_relock"),
+    );
+    native.sendJson({
+      type: "locked_use_result",
+      requestId: "req_human_relock",
+      ok: true,
+      code: "already_unlocked",
+      screenLocked: false,
+      lockedUseActive: false,
+    });
+    await humanRelockPromise;
+    await waitForCondition(() => wsServer.isAutoUnlockSuppressed() === false);
+
+    viewer2.close(1000);
+    native.close(1000);
+  } finally {
+    wsServer.closeAll();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});

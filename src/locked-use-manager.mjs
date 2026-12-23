@@ -8,35 +8,49 @@
  *   - `login.keychain-db` remains locked during controlled unlock sessions.
  */
 import crypto from "node:crypto";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  checkStaleMarkerDifferentSession,
+  clearLockedUseMarker,
+  fallbackLockWithVerification,
+  hasLockedUseMarker,
+  resolveLockedUseMarkerPath,
+  writeLockedUseMarker,
+} from "./locked-use-marker.mjs";
+import {
+  isHumanTakeoverRelockReason,
+  normalizeLockedUseConfig,
+} from "./locked-use-cooldown.mjs";
+
+export {
+  LOCKED_USE_MARKER_FILENAME,
+  resolveLockedUseMarkerPath,
+  readLockedUseMarker,
+  hasLockedUseMarker,
+  writeLockedUseMarker,
+  clearLockedUseMarker,
+  defaultGetMacConsoleSessionInfo,
+  defaultCheckMacScreenLocked,
+  checkStaleMarkerDifferentSession,
+  defaultFallbackMacSystemLock,
+  fallbackLockWithVerification,
+} from "./locked-use-marker.mjs";
+export {
+  ALLOWED_CURTAIN_STYLES,
+  DEFAULT_LOCKED_USE_CONFIG,
+  isHumanTakeoverRelockReason,
+  normalizeLockedUseConfig,
+  validateLockedUseConfigPatch,
+} from "./locked-use-cooldown.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REPO_ROOT = path.resolve(__dirname, "..");
 
-export const LOCKED_USE_MARKER_FILENAME = "locked-use-active.json";
 export const DEFAULT_NATIVE_DISCONNECT_RELOCK_GRACE_MS = 3_000;
-const DEFAULT_FALLBACK_VERIFY_TIMEOUT_MS = 2_000;
-const DEFAULT_FALLBACK_VERIFY_INTERVAL_MS = 100;
-const DEFAULT_LOCK_CMD_TIMEOUT_MS = 3_000;
-
-export const ALLOWED_CURTAIN_STYLES = Object.freeze(["black", "wallpaper"]);
-
-export const DEFAULT_LOCKED_USE_CONFIG = Object.freeze({
-  enabled: false,
-  autoUnlockForAutomations: true,
-  autoUnlockForRemoteBrowser: true,
-  autoUnlockForRemoteChat: false,
-  curtainStyle: "black",
-  maxSessionMinutes: 30,
-  idleRelockMinutes: 5,
-  ticketTtlSeconds: 10,
-  relockOnTaskFinish: true,
-  virtualDisplayFallback: false,
-});
 
 export const LOCKED_USE_COMMANDS = Object.freeze([
   Object.freeze({
@@ -68,502 +82,6 @@ export const LOCKED_USE_COMMANDS = Object.freeze([
 const MAX_TIMER_DELAY_MS = 2_147_483_000; // ~24.8 days (Node setTimeout limit)
 const DEFAULT_COMMAND_TIMEOUT_MS = 15_000;
 const DEFAULT_PREFLIGHT_TIMEOUT_MS = 10_000;
-
-function sleepMs(ms) {
-  return new Promise((resolve) => {
-    setTimeout(resolve, ms);
-  });
-}
-
-export function resolveLockedUseMarkerPath({ dataDir = "", stateDir = "", markerPath = "" } = {}) {
-  const explicit = typeof markerPath === "string" ? markerPath.trim() : "";
-  if (explicit) return path.resolve(explicit);
-  const resolvedStateDir = typeof stateDir === "string" ? stateDir.trim() : "";
-  if (resolvedStateDir) return path.join(path.resolve(resolvedStateDir), LOCKED_USE_MARKER_FILENAME);
-  const resolvedDataDir = typeof dataDir === "string" ? dataDir.trim() : "";
-  if (resolvedDataDir) return path.join(path.resolve(resolvedDataDir), "state", LOCKED_USE_MARKER_FILENAME);
-  return "";
-}
-
-export function readLockedUseMarker(markerPath) {
-  if (!markerPath) return null;
-  try {
-    const raw = fs.readFileSync(markerPath, "utf8");
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return { v: 1, active: true, corrupt: true };
-    }
-    return parsed;
-  } catch (err) {
-    if (err?.code === "ENOENT") return null;
-    return { v: 1, active: true, corrupt: true, readError: String(err?.message || err) };
-  }
-}
-
-export function hasLockedUseMarker(markerPath) {
-  if (!markerPath) return false;
-  try {
-    if (!fs.existsSync(markerPath)) return false;
-    const marker = readLockedUseMarker(markerPath);
-    if (!marker) return false;
-    if (marker.corrupt) return true;
-    return marker.active !== false;
-  } catch {
-    return false;
-  }
-}
-
-export function writeLockedUseMarker(markerPath, patch = {}, { now = Date.now() } = {}) {
-  if (!markerPath) return null;
-  const existing = readLockedUseMarker(markerPath);
-  const validExisting = existing && !existing.corrupt ? existing : null;
-
-  const existingSessionUuid =
-    typeof validExisting?.sessionUuid === "string" ? validExisting.sessionUuid.trim() : "";
-  const incomingSessionUuid =
-    typeof patch.sessionUuid === "string" ? patch.sessionUuid.trim() : "";
-  const sessionUuid = incomingSessionUuid || existingSessionUuid;
-
-  const ticketConsumed = Boolean(
-    validExisting?.ticketConsumed === true || patch.ticketConsumed === true,
-  );
-
-  const existingUnlockedAt = Number(validExisting?.unlockedAt);
-  const incomingUnlockedAt = Number(patch.unlockedAt);
-  const unlockedAt =
-    Number.isFinite(existingUnlockedAt) && existingUnlockedAt > 0
-      ? existingUnlockedAt
-      : Number.isFinite(incomingUnlockedAt) && incomingUnlockedAt > 0
-        ? incomingUnlockedAt
-        : null;
-
-  const incomingSource = patch.source === "native" || patch.source === "server" ? patch.source : "";
-  const existingSource =
-    validExisting?.source === "native" || validExisting?.source === "server"
-      ? validExisting.source
-      : "";
-  const source = incomingSource || existingSource || "server";
-
-  const leaseId = String(patch.leaseId || validExisting?.leaseId || "").trim().slice(0, 128);
-  const reason = String(patch.reason || validExisting?.reason || "").trim().slice(0, 200);
-  const pid =
-    Number.isInteger(patch.pid) && patch.pid > 1
-      ? patch.pid
-      : Number.isInteger(validExisting?.pid) && validExisting.pid > 1 && source === "native"
-        ? validExisting.pid
-        : process.pid;
-
-  const record = {
-    v: 1,
-    active: true,
-    source,
-    leaseId,
-    reason,
-    sessionUuid,
-    pid,
-    ticketConsumed,
-    unlockedAt,
-    updatedAt: Number.isFinite(Number(now)) && Number(now) > 0 ? Number(now) : Date.now(),
-  };
-
-  const dir = path.dirname(markerPath);
-  const tmpPath = `${markerPath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-  try {
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(tmpPath, `${JSON.stringify(record)}\n`, { encoding: "utf8", mode: 0o600 });
-    fs.renameSync(tmpPath, markerPath);
-    return record;
-  } catch (err) {
-    try {
-      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-    } catch {
-      // Ignore cleanup failure
-    }
-    throw err;
-  }
-}
-
-export function clearLockedUseMarker(markerPath) {
-  if (!markerPath) return false;
-  try {
-    fs.unlinkSync(markerPath);
-    return true;
-  } catch (err) {
-    if (err?.code === "ENOENT") return false;
-    throw err;
-  }
-}
-
-export function defaultGetMacConsoleSessionInfo() {
-  if (process.platform !== "darwin") return null;
-  try {
-    const plistXml = execFileSync("ioreg", ["-n", "Root", "-d1", "-a"], {
-      timeout: DEFAULT_LOCK_CMD_TIMEOUT_MS,
-      maxBuffer: 2 * 1024 * 1024,
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    const jsonOut = execFileSync("/usr/bin/plutil", ["-convert", "json", "-o", "-", "-"], {
-      input: plistXml,
-      encoding: "utf8",
-      timeout: DEFAULT_LOCK_CMD_TIMEOUT_MS,
-      maxBuffer: 2 * 1024 * 1024,
-      stdio: ["pipe", "pipe", "ignore"],
-    });
-    const parsed = JSON.parse(jsonOut);
-    const users = parsed?.IOConsoleUsers;
-    if (!Array.isArray(users) || users.length === 0) return null;
-    const onConsole = users.find((u) => u && typeof u === "object" && u.kCGSSessionOnConsoleKey);
-    const target = onConsole || users[0];
-    if (!target || typeof target !== "object") return null;
-    const sessionUuid =
-      typeof target.CGSSessionUniqueSessionUUID === "string"
-        ? target.CGSSessionUniqueSessionUUID.trim()
-        : "";
-    return {
-      screenLocked: target.CGSSessionScreenIsLocked === true,
-      sessionUuid,
-    };
-  } catch {
-    return null;
-  }
-}
-
-export function defaultCheckMacScreenLocked() {
-  const info = defaultGetMacConsoleSessionInfo();
-  return info ? info.screenLocked : null;
-}
-
-export async function checkStaleMarkerDifferentSession({
-  markerPath = "",
-  platform = process.platform,
-  hasCustomFallback = false,
-  getSessionUuidFn = null,
-} = {}) {
-  if (!markerPath) return { differentSession: false, markerSessionUuid: "", currentSessionUuid: "" };
-  const marker = readLockedUseMarker(markerPath);
-  if (!marker || marker.corrupt || marker.active === false) {
-    return { differentSession: false, markerSessionUuid: "", currentSessionUuid: "" };
-  }
-  const markerSessionUuid =
-    typeof marker.sessionUuid === "string" ? marker.sessionUuid.trim() : "";
-  if (!markerSessionUuid) {
-    return { differentSession: false, markerSessionUuid: "", currentSessionUuid: "" };
-  }
-  const hasCustomSessionFn = typeof getSessionUuidFn === "function";
-  const sessionFn = hasCustomSessionFn
-    ? getSessionUuidFn
-    : hasCustomFallback
-      ? () => ""
-      : platform === "darwin"
-        ? () => defaultGetMacConsoleSessionInfo()?.sessionUuid || ""
-        : () => "";
-  let currentSessionUuid = "";
-  try {
-    const raw = await sessionFn();
-    currentSessionUuid = typeof raw === "string" ? raw.trim() : "";
-  } catch {
-    currentSessionUuid = "";
-  }
-  if (!currentSessionUuid) {
-    return { differentSession: false, markerSessionUuid, currentSessionUuid: "" };
-  }
-  return {
-    differentSession: markerSessionUuid !== currentSessionUuid,
-    markerSessionUuid,
-    currentSessionUuid,
-  };
-}
-
-export function defaultFallbackMacSystemLock() {
-  if (process.platform !== "darwin") {
-    return { ok: false, method: "unsupported", screenLocked: null, error: "仅支持 macOS 兜底锁屏" };
-  }
-  let sacError = "";
-  try {
-    execFileSync(
-      "/usr/bin/python3",
-      [
-        "-c",
-        'import ctypes, sys; lib = ctypes.CDLL("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login"); fn = lib.SACLockScreenImmediate; fn.restype = ctypes.c_int32; sys.exit(0 if fn() == 0 else 1)',
-      ],
-      {
-        timeout: DEFAULT_LOCK_CMD_TIMEOUT_MS,
-        stdio: ["ignore", "ignore", "pipe"],
-      },
-    );
-    return { ok: true, method: "sac", screenLocked: null };
-  } catch (err) {
-    sacError = String(err?.stderr || err?.message || err || "").trim();
-  }
-
-  try {
-    execFileSync("/usr/bin/pmset", ["displaysleepnow"], {
-      timeout: DEFAULT_LOCK_CMD_TIMEOUT_MS,
-      stdio: ["ignore", "ignore", "pipe"],
-    });
-    return { ok: true, method: "pmset", screenLocked: null };
-  } catch (err) {
-    const pmsetError = String(err?.stderr || err?.message || err || "").trim();
-    return {
-      ok: false,
-      method: "error",
-      screenLocked: null,
-      error: `兜底锁屏命令失败: ${pmsetError || sacError || "unknown"}`,
-    };
-  }
-}
-
-export async function fallbackLockWithVerification({
-  reason = "fallback_lock",
-  markerPath = "",
-  platform = process.platform,
-  checkScreenLockedFn = null,
-  fallbackSystemLockFn = null,
-  getSessionUuidFn = null,
-  allowSessionMismatchSkip = true,
-  verifyTimeoutMs = DEFAULT_FALLBACK_VERIFY_TIMEOUT_MS,
-  verifyIntervalMs = DEFAULT_FALLBACK_VERIFY_INTERVAL_MS,
-  sleepFn = sleepMs,
-  logger = null,
-} = {}) {
-  const hasCustomFallback = typeof fallbackSystemLockFn === "function";
-  const hasCustomCheck = typeof checkScreenLockedFn === "function";
-  if (allowSessionMismatchSkip && markerPath) {
-    const sessionCheck = await checkStaleMarkerDifferentSession({
-      markerPath,
-      platform,
-      hasCustomFallback,
-      getSessionUuidFn,
-    });
-    if (sessionCheck.differentSession) {
-      let markerCleared = false;
-      try {
-        markerCleared = clearLockedUseMarker(markerPath);
-      } catch (err) {
-        logger?.warn?.(
-          `[locked-use] failed to clear expired cross-session marker: ${err?.message || err}`,
-        );
-      }
-      logger?.warn?.(
-        `[locked-use] stale marker sessionUuid (${sessionCheck.markerSessionUuid}) != current session (${sessionCheck.currentSessionUuid}); clearing expired marker without locking`,
-      );
-      return {
-        ok: true,
-        skipped: true,
-        differentSession: true,
-        action: "cleared_different_session",
-        alreadyLocked: false,
-        screenLocked: null,
-        markerCleared,
-        markerSessionUuid: sessionCheck.markerSessionUuid,
-        currentSessionUuid: sessionCheck.currentSessionUuid,
-        method: "different_session",
-      };
-    }
-  }
-  if (!hasCustomFallback && platform !== "darwin") {
-    return {
-      ok: false,
-      skipped: true,
-      alreadyLocked: false,
-      screenLocked: null,
-      markerCleared: false,
-      method: "unsupported",
-      error: "非 macOS 平台跳过本地兜底锁屏",
-    };
-  }
-
-  const checkFn = hasCustomCheck
-    ? checkScreenLockedFn
-    : hasCustomFallback
-      ? () => null
-      : () => defaultCheckMacScreenLocked();
-  const lockFn = hasCustomFallback ? fallbackSystemLockFn : (opts) => defaultFallbackMacSystemLock(opts);
-
-  const safeCheck = async () => {
-    try {
-      const val = await checkFn();
-      return val === true ? true : val === false ? false : null;
-    } catch {
-      return null;
-    }
-  };
-
-  const initialLocked = await safeCheck();
-  if (initialLocked === true) {
-    let markerCleared = false;
-    try {
-      markerCleared = clearLockedUseMarker(markerPath);
-    } catch (err) {
-      logger?.warn?.(`[locked-use] failed to clear marker after confirming lock: ${err?.message || err}`);
-    }
-    return {
-      ok: true,
-      alreadyLocked: true,
-      screenLocked: true,
-      markerCleared,
-      method: "already_locked",
-    };
-  }
-
-  let lockRes = null;
-  try {
-    lockRes = await lockFn({ reason, markerPath });
-  } catch (err) {
-    lockRes = { ok: false, method: "error", screenLocked: null, error: String(err?.message || err) };
-  }
-
-  let verifiedLocked = lockRes?.screenLocked === true ? true : await safeCheck();
-  if (verifiedLocked !== true) {
-    const timeout = Math.max(0, Number(verifyTimeoutMs) || 0);
-    const interval = Math.max(10, Number(verifyIntervalMs) || DEFAULT_FALLBACK_VERIFY_INTERVAL_MS);
-    const deadline = Date.now() + timeout;
-    while (verifiedLocked !== true && Date.now() < deadline) {
-      await sleepFn(Math.min(interval, Math.max(1, deadline - Date.now())));
-      verifiedLocked = await safeCheck();
-    }
-  }
-
-  if (verifiedLocked === true) {
-    let markerCleared = false;
-    try {
-      markerCleared = clearLockedUseMarker(markerPath);
-    } catch (err) {
-      logger?.warn?.(`[locked-use] failed to clear marker after fallback lock: ${err?.message || err}`);
-    }
-    return {
-      ok: true,
-      alreadyLocked: false,
-      screenLocked: true,
-      markerCleared,
-      method: lockRes?.method || "fallback",
-    };
-  }
-
-  return {
-    ok: false,
-    alreadyLocked: false,
-    screenLocked: verifiedLocked,
-    markerCleared: false,
-    method: lockRes?.method || "fallback",
-    error: String(lockRes?.error || "兜底锁屏未能确认屏幕已锁定，保留活跃标记"),
-  };
-}
-
-function toClampedInt(value, min, max, fallback) {
-  const num = Number(value);
-  if (!Number.isFinite(num)) return fallback;
-  return Math.min(max, Math.max(min, Math.round(num)));
-}
-
-function toBool(value, fallback) {
-  if (typeof value === "boolean") return value;
-  return fallback;
-}
-
-export function normalizeLockedUseConfig(raw, fallback = DEFAULT_LOCKED_USE_CONFIG) {
-  const base = fallback && typeof fallback === "object" ? fallback : DEFAULT_LOCKED_USE_CONFIG;
-  const src = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
-
-  const rawStyle = typeof src.curtainStyle === "string" ? src.curtainStyle.trim().toLowerCase() : "";
-  const curtainStyle = ALLOWED_CURTAIN_STYLES.includes(rawStyle)
-    ? rawStyle
-    : ALLOWED_CURTAIN_STYLES.includes(base.curtainStyle)
-      ? base.curtainStyle
-      : DEFAULT_LOCKED_USE_CONFIG.curtainStyle;
-
-  return {
-    enabled: toBool(src.enabled, toBool(base.enabled, DEFAULT_LOCKED_USE_CONFIG.enabled)),
-    autoUnlockForAutomations: toBool(
-      src.autoUnlockForAutomations,
-      toBool(base.autoUnlockForAutomations, DEFAULT_LOCKED_USE_CONFIG.autoUnlockForAutomations),
-    ),
-    autoUnlockForRemoteBrowser: toBool(
-      src.autoUnlockForRemoteBrowser,
-      toBool(base.autoUnlockForRemoteBrowser, DEFAULT_LOCKED_USE_CONFIG.autoUnlockForRemoteBrowser),
-    ),
-    autoUnlockForRemoteChat: toBool(
-      src.autoUnlockForRemoteChat,
-      toBool(base.autoUnlockForRemoteChat, DEFAULT_LOCKED_USE_CONFIG.autoUnlockForRemoteChat),
-    ),
-    curtainStyle,
-    maxSessionMinutes: toClampedInt(
-      src.maxSessionMinutes,
-      1,
-      240,
-      toClampedInt(base.maxSessionMinutes, 1, 240, DEFAULT_LOCKED_USE_CONFIG.maxSessionMinutes),
-    ),
-    idleRelockMinutes: toClampedInt(
-      src.idleRelockMinutes,
-      1,
-      120,
-      toClampedInt(base.idleRelockMinutes, 1, 120, DEFAULT_LOCKED_USE_CONFIG.idleRelockMinutes),
-    ),
-    ticketTtlSeconds: toClampedInt(
-      src.ticketTtlSeconds,
-      3,
-      15,
-      toClampedInt(base.ticketTtlSeconds, 3, 15, DEFAULT_LOCKED_USE_CONFIG.ticketTtlSeconds),
-    ),
-    relockOnTaskFinish: toBool(
-      src.relockOnTaskFinish,
-      toBool(base.relockOnTaskFinish, DEFAULT_LOCKED_USE_CONFIG.relockOnTaskFinish),
-    ),
-    virtualDisplayFallback: toBool(
-      src.virtualDisplayFallback,
-      toBool(base.virtualDisplayFallback, DEFAULT_LOCKED_USE_CONFIG.virtualDisplayFallback),
-    ),
-  };
-}
-
-export function validateLockedUseConfigPatch(patch, currentConfig = DEFAULT_LOCKED_USE_CONFIG) {
-  if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
-    return { ok: false, error: "配置内容必须为 JSON 对象" };
-  }
-  const base = normalizeLockedUseConfig(currentConfig);
-  const next = { ...base };
-
-  for (const key of [
-    "enabled",
-    "autoUnlockForAutomations",
-    "autoUnlockForRemoteBrowser",
-    "autoUnlockForRemoteChat",
-    "relockOnTaskFinish",
-    "virtualDisplayFallback",
-  ]) {
-    if (patch[key] !== undefined) {
-      if (typeof patch[key] !== "boolean") {
-        return { ok: false, error: `${key} 必须为布尔值` };
-      }
-      next[key] = patch[key];
-    }
-  }
-
-  if (patch.curtainStyle !== undefined) {
-    const style = String(patch.curtainStyle || "").trim().toLowerCase();
-    if (!ALLOWED_CURTAIN_STYLES.includes(style)) {
-      return { ok: false, error: "curtainStyle 必须为 black 或 wallpaper" };
-    }
-    next.curtainStyle = style;
-  }
-
-  const numericBounds = [
-    ["maxSessionMinutes", 1, 240],
-    ["idleRelockMinutes", 1, 120],
-    ["ticketTtlSeconds", 3, 15],
-  ];
-  for (const [key, min, max] of numericBounds) {
-    if (patch[key] !== undefined) {
-      const val = Number(patch[key]);
-      if (!Number.isFinite(val) || val < min || val > max) {
-        return { ok: false, error: `${key} 必须在 ${min} 到 ${max} 之间` };
-      }
-      next[key] = Math.round(val);
-    }
-  }
-
-  return { ok: true, config: next };
-}
 
 export function buildLockedUseCommands() {
   return LOCKED_USE_COMMANDS.map((item) => ({ ...item }));
@@ -949,6 +467,112 @@ export class LockedUseManager extends EventEmitter {
     this._recoveredThisConnection = false;
     this._acquireInFlightCount = 0;
     this._recoveryPromise = null;
+    this._cooldownUntil = null;
+    this._cooldownReason = "";
+    this._cooldownExpiryTimer = null;
+    this._cooldownActivatedForCurrentLock = false;
+    this._lastCooldownRelockAt = null;
+    this._lastDismissedNativeCooldownUntil = 0;
+  }
+
+  _cancelCooldownTimer() {
+    if (this._cooldownExpiryTimer) {
+      clearTimeout(this._cooldownExpiryTimer);
+      this._cooldownExpiryTimer = null;
+    }
+  }
+
+  _scheduleCooldownExpiryTimer() {
+    this._cancelCooldownTimer();
+    if (this._disposed || this._cooldownUntil === null) return;
+    const remaining = this._cooldownUntil - this._now();
+    if (remaining <= 0) {
+      this._cooldownUntil = null;
+      this._cooldownReason = "";
+      return;
+    }
+    const delayMs = Math.min(MAX_TIMER_DELAY_MS, remaining + 20);
+    this._cooldownExpiryTimer = setTimeout(() => {
+      this._cooldownExpiryTimer = null;
+      if (this._disposed) return;
+      if (this._cooldownUntil !== null && this._now() >= this._cooldownUntil) {
+        this._cooldownUntil = null;
+        this._cooldownReason = "";
+        this._emitUpdate({ force: true });
+      } else if (this._cooldownUntil !== null) {
+        this._scheduleCooldownExpiryTimer();
+      }
+    }, delayMs);
+    this._cooldownExpiryTimer.unref?.();
+  }
+
+  getCooldownState() {
+    const now = this._now();
+    if (this._cooldownUntil !== null && now >= this._cooldownUntil) {
+      this._cancelCooldownTimer();
+      this._cooldownUntil = null;
+      this._cooldownReason = "";
+    }
+    if (this._cooldownUntil !== null && now < this._cooldownUntil) {
+      return {
+        inHumanTakeoverCooldown: true,
+        cooldownUntil: this._cooldownUntil,
+        cooldownRemainingMs: Math.max(0, this._cooldownUntil - now),
+        cooldownReason: this._cooldownReason,
+      };
+    }
+    return {
+      inHumanTakeoverCooldown: false,
+      cooldownUntil: null,
+      cooldownRemainingMs: 0,
+      cooldownReason: "",
+    };
+  }
+
+  isInHumanTakeoverCooldown() {
+    return this.getCooldownState().inHumanTakeoverCooldown;
+  }
+
+  activateHumanTakeoverCooldown(reason = "manual_relock", { durationMs } = {}) {
+    const cleanReason = String(reason || "manual_relock").trim().slice(0, 200) || "manual_relock";
+    const hasExplicitDuration =
+      durationMs !== undefined && durationMs !== null && Number.isFinite(Number(durationMs));
+    const resolvedDurationMs = hasExplicitDuration
+      ? Math.max(0, Math.round(Number(durationMs)))
+      : Math.max(0, Math.round(this._config.humanTakeoverCooldownSeconds * 1000));
+    if (resolvedDurationMs <= 0) {
+      return this.getCooldownState();
+    }
+    const now = this._now();
+    const targetUntil = now + resolvedDurationMs;
+    const currentUntil =
+      this._cooldownUntil !== null && now < this._cooldownUntil ? this._cooldownUntil : 0;
+    this._cooldownUntil = Math.max(currentUntil, targetUntil);
+    this._cooldownReason = cleanReason;
+    this._cooldownActivatedForCurrentLock = true;
+    this._lastDismissedNativeCooldownUntil = 0;
+    this._scheduleCooldownExpiryTimer();
+    this._emitUpdate({ force: true });
+    return this.getCooldownState();
+  }
+
+  clearHumanTakeoverCooldown({ emit = true } = {}) {
+    const hadCooldown = this._cooldownUntil !== null || this._cooldownReason !== "";
+    const nativeLu = this._getNativeLockedUseState();
+    const nativeUntil = Number(nativeLu?.cooldownUntil);
+    if (Number.isFinite(nativeUntil) && nativeUntil > 0) {
+      this._lastDismissedNativeCooldownUntil = Math.max(
+        this._lastDismissedNativeCooldownUntil,
+        nativeUntil,
+      );
+    }
+    this._cancelCooldownTimer();
+    this._cooldownUntil = null;
+    this._cooldownReason = "";
+    if (emit && hadCooldown) {
+      this._emitUpdate({ force: true });
+    }
+    return this.getCooldownState();
   }
 
   getMarkerPath() {
@@ -1104,6 +728,12 @@ export class LockedUseManager extends EventEmitter {
     const prevJson = JSON.stringify(this._config);
     this._config = normalizeLockedUseConfig(nextRawConfig, this._config);
     const nextJson = JSON.stringify(this._config);
+    let clearedCooldown = false;
+    if (this._config.humanTakeoverCooldownSeconds === 0) {
+      const hadCooldown = this._cooldownUntil !== null || this._cooldownReason !== "";
+      this.clearHumanTakeoverCooldown({ emit: false });
+      clearedCooldown = hadCooldown;
+    }
     if (this._wsServer && typeof this._wsServer.pushLockedUseConfig === "function") {
       try {
         this._wsServer.pushLockedUseConfig(this.getConfig());
@@ -1111,7 +741,7 @@ export class LockedUseManager extends EventEmitter {
         this._logger?.warn?.(`[locked-use] failed to push updated config: ${err?.message || err}`);
       }
     }
-    if (prevJson !== nextJson) {
+    if (prevJson !== nextJson || clearedCooldown) {
       this._emitUpdate({ force: true });
     }
     return this.getConfig();
@@ -1195,6 +825,7 @@ export class LockedUseManager extends EventEmitter {
     const ready = Boolean(
       config.enabled && nativeConnected && pluginInstalled !== false,
     );
+    const cooldown = this.getCooldownState();
 
     return {
       enabled: config.enabled,
@@ -1217,6 +848,10 @@ export class LockedUseManager extends EventEmitter {
       activeLeaseCount: activeLeases.length,
       activeLeases,
       persistedMarkerActive: this.hasPersistedMarker(),
+      inHumanTakeoverCooldown: cooldown.inHumanTakeoverCooldown,
+      cooldownUntil: cooldown.cooldownUntil,
+      cooldownRemainingMs: cooldown.cooldownRemainingMs,
+      cooldownReason: cooldown.cooldownReason,
       ready,
       lastError: String(nativeLu?.lastError || this._lastError || ""),
       lastUnlockAt: Number(nativeLu?.lastUnlockAt) || this._lastUnlockAt || null,
@@ -1240,6 +875,10 @@ export class LockedUseManager extends EventEmitter {
       state: full.state,
       curtainStyle: full.curtainStyle,
       activeLeaseCount: full.activeLeaseCount,
+      inHumanTakeoverCooldown: full.inHumanTakeoverCooldown,
+      cooldownUntil: full.cooldownUntil,
+      cooldownRemainingMs: full.cooldownRemainingMs,
+      cooldownReason: full.cooldownReason,
       ready: full.ready,
       pluginInstalled: full.pluginInstalled,
       autoUnlockForAutomations: full.config.autoUnlockForAutomations,
@@ -1253,7 +892,7 @@ export class LockedUseManager extends EventEmitter {
   _emitUpdate({ force = false } = {}) {
     if (this._disposed) return null;
     const status = this.getStatus();
-    const { updatedAt: _u, preflight: _p, commands: _c, ...sigParts } = status;
+    const { updatedAt: _u, preflight: _p, commands: _c, cooldownRemainingMs: _cr, ...sigParts } = status;
     const sig = JSON.stringify({
       ...sigParts,
       preflightAt: _p?.checkedAt || 0,
@@ -1360,6 +999,65 @@ export class LockedUseManager extends EventEmitter {
     const phase = String(nativeLu?.state || nativeLu?.phase || "").trim().toLowerCase();
     const screenLocked = Boolean(displayState?.screenLocked);
     const hasMarker = this.hasPersistedMarker();
+    const now = this._now();
+    const nativeRelockReason = String(nativeLu?.lastRelockReason || "").trim();
+    const nativeLastRelockAt =
+      Number.isFinite(Number(nativeLu?.lastRelockAt)) && Number(nativeLu.lastRelockAt) > 0
+        ? Number(nativeLu.lastRelockAt)
+        : null;
+    const nativeCooldownUntil =
+      Number.isFinite(Number(nativeLu?.cooldownUntil)) && Number(nativeLu.cooldownUntil) > now
+        ? Number(nativeLu.cooldownUntil)
+        : null;
+    const nativeCooldownReason = String(
+      nativeLu?.cooldownReason || nativeRelockReason || "",
+    ).trim();
+    const isUserUnlockedIdle =
+      stateReported && !screenLocked && !lockedUseActive && (!phase || phase === "idle");
+
+    if (isUserUnlockedIdle) {
+      // Desktop is unlocked and idle under user control -> clear cooldown state.
+      this.clearHumanTakeoverCooldown({ emit: false });
+      this._cooldownActivatedForCurrentLock = false;
+      this._lastCooldownRelockAt = null;
+      this._lastDismissedNativeCooldownUntil = 0;
+    } else if (
+      this._config.humanTakeoverCooldownSeconds > 0 &&
+      this._acquireInFlightCount === 0 &&
+      !lockedUseActive
+    ) {
+      let syncedNativeCooldown = false;
+      if (nativeCooldownUntil !== null && nativeCooldownUntil > this._lastDismissedNativeCooldownUntil) {
+        const currentUntil =
+          this._cooldownUntil !== null && now < this._cooldownUntil ? this._cooldownUntil : 0;
+        if (nativeCooldownUntil > currentUntil) {
+          this._cooldownUntil = nativeCooldownUntil;
+          this._cooldownReason = nativeCooldownReason || this._cooldownReason || "physical_takeover";
+          this._scheduleCooldownExpiryTimer();
+        } else if (!this._cooldownReason && nativeCooldownReason) {
+          this._cooldownReason = nativeCooldownReason;
+        }
+        this._cooldownActivatedForCurrentLock = true;
+        this._lastCooldownRelockAt = nativeLastRelockAt;
+        this._lastDismissedNativeCooldownUntil = 0;
+        syncedNativeCooldown = true;
+      }
+
+      const isJustLockedOrRelocking =
+        (stateReported && screenLocked && phase !== "unlocking") || phase === "relocking";
+      const isNewRelockTimestamp =
+        nativeLastRelockAt !== null && nativeLastRelockAt !== this._lastCooldownRelockAt;
+      if (
+        !syncedNativeCooldown &&
+        isJustLockedOrRelocking &&
+        isHumanTakeoverRelockReason(nativeRelockReason) &&
+        nativeLu?.inHumanTakeoverCooldown !== false &&
+        (!this._cooldownActivatedForCurrentLock || isNewRelockTimestamp)
+      ) {
+        this._lastCooldownRelockAt = nativeLastRelockAt;
+        this.activateHumanTakeoverCooldown(nativeRelockReason);
+      }
+    }
 
     if (stateReported && screenLocked && !lockedUseActive && phase !== "unlocking") {
       this._cancelNativeDisconnectTimer();
@@ -1385,6 +1083,9 @@ export class LockedUseManager extends EventEmitter {
     }
 
     if (lockedUseActive || phase === "unlocking") {
+      this._cooldownActivatedForCurrentLock = false;
+      this._lastCooldownRelockAt = null;
+      this._lastDismissedNativeCooldownUntil = 0;
       if (
         !this._recoveredThisConnection &&
         this._leases.size === 0 &&
@@ -1566,7 +1267,13 @@ export class LockedUseManager extends EventEmitter {
     return this._now() + Math.max(10, Math.round(effectiveMin * 60_000));
   }
 
-  async acquireLease({ leaseId = "", source = "manual", reason = "", ttlMinutes = null } = {}) {
+  async acquireLease({
+    leaseId = "",
+    source = "manual",
+    reason = "",
+    ttlMinutes = null,
+    allowDuringCooldown = false,
+  } = {}) {
     return this._runExclusive(async () => {
       if (!this._config.enabled) {
         return {
@@ -1584,6 +1291,25 @@ export class LockedUseManager extends EventEmitter {
       const cleanSource = String(source || "manual").trim().slice(0, 48) || "manual";
       const cleanReason = String(reason || "").trim().slice(0, 200);
       const expiresAt = this._computeExpiryMs(ttlMinutes);
+      const isAutoSource = !allowDuringCooldown && cleanSource.toLowerCase() !== "manual";
+
+      if (isAutoSource) {
+        const cooldown = this.getCooldownState();
+        if (cooldown.inHumanTakeoverCooldown) {
+          return {
+            ok: false,
+            statusCode: 409,
+            code: "HUMAN_TAKEOVER_COOLDOWN",
+            error: "检测到本地人工接管/手动锁屏，冷却期内暂停自动解锁",
+            cooldownUntil: cooldown.cooldownUntil,
+            cooldownRemainingMs: cooldown.cooldownRemainingMs,
+            cooldownReason: cooldown.cooldownReason,
+            status: this.getStatus(),
+          };
+        }
+      } else {
+        this.clearHumanTakeoverCooldown();
+      }
 
       // Reconcile stale leases before deciding whether the session can be reused or renewed
       this._clearStaleLeasesIfNeeded({ markRelockOnScreenLock: true });
@@ -1667,6 +1393,7 @@ export class LockedUseManager extends EventEmitter {
             curtainStyle: this._config.curtainStyle,
             ticketTtlSeconds: this._config.ticketTtlSeconds,
             virtualDisplayFallback: this._config.virtualDisplayFallback,
+            ...(!isAutoSource ? { allowDuringCooldown: true } : {}),
           },
           { timeoutMs: this._commandTimeoutMs },
         );
@@ -1675,6 +1402,9 @@ export class LockedUseManager extends EventEmitter {
       }
 
       if (!res || !res.ok) {
+        const rawCode = String(res?.code || "LOCKED_USE_FAILED").trim() || "LOCKED_USE_FAILED";
+        const isCooldownDenied = rawCode.toUpperCase() === "HUMAN_TAKEOVER_COOLDOWN";
+        const normalizedCode = isCooldownDenied ? "HUMAN_TAKEOVER_COOLDOWN" : rawCode;
         if (res?.code === "LOCKED_USE_TIMEOUT" || this._isNativeUnlockingOrUnlocked()) {
           this._wasLockedUseActive = true;
           this._writeMarker({
@@ -1684,14 +1414,89 @@ export class LockedUseManager extends EventEmitter {
             unlockedAt: null,
           });
         }
+        if (isCooldownDenied) {
+          this._lastDismissedNativeCooldownUntil = 0;
+        }
+        // Reconcile native state/cooldown updates that arrived while _acquireInFlightCount > 0.
+        this._reconcileNativeLifecycle({ markRelockOnScreenLock: true });
+        if (isCooldownDenied && this._config.humanTakeoverCooldownSeconds > 0) {
+          const now = this._now();
+          const nativeLu = this._getNativeLockedUseState();
+          const resUntil = Number(res?.cooldownUntil);
+          const resRemaining = Number(res?.cooldownRemainingMs);
+          const explicitUntil =
+            Number.isFinite(resUntil) && resUntil > now
+              ? resUntil
+              : Number.isFinite(resRemaining) && resRemaining > 0
+                ? now + Math.round(resRemaining)
+                : null;
+          const cooldownReason = String(
+            res?.cooldownReason ||
+              nativeLu?.cooldownReason ||
+              nativeLu?.lastRelockReason ||
+              this._cooldownReason ||
+              "physical_takeover",
+          ).trim();
+          if (explicitUntil !== null) {
+            const currentUntil =
+              this._cooldownUntil !== null && now < this._cooldownUntil ? this._cooldownUntil : 0;
+            if (explicitUntil > currentUntil) {
+              this._cooldownUntil = explicitUntil;
+              this._cooldownReason = cooldownReason;
+              this._scheduleCooldownExpiryTimer();
+            } else if (!this._cooldownReason && cooldownReason) {
+              this._cooldownReason = cooldownReason;
+            }
+            this._cooldownActivatedForCurrentLock = true;
+            this._lastDismissedNativeCooldownUntil = 0;
+          } else if (!this.isInHumanTakeoverCooldown()) {
+            this.activateHumanTakeoverCooldown(cooldownReason);
+          }
+        }
+        const cooldownState = isCooldownDenied ? this.getCooldownState() : null;
         const errMsg = String(res?.error || res?.message || "受控解锁请求失败").trim();
         this._lastError = errMsg;
-        this._emitUpdate({ force: true });
+        const status = this._emitUpdate({ force: true });
+        const outCooldownUntil = cooldownState?.inHumanTakeoverCooldown
+          ? cooldownState.cooldownUntil
+          : res?.cooldownUntil;
+        const outCooldownRemainingMs = cooldownState?.inHumanTakeoverCooldown
+          ? cooldownState.cooldownRemainingMs
+          : res?.cooldownRemainingMs;
+        const outCooldownReason = cooldownState?.inHumanTakeoverCooldown
+          ? cooldownState.cooldownReason
+          : res?.cooldownReason;
         return {
           ok: false,
-          statusCode: Number(res?.statusCode) || 503,
-          code: String(res?.code || "LOCKED_USE_FAILED"),
+          statusCode: isCooldownDenied ? 409 : Number(res?.statusCode) || 503,
+          code: normalizedCode,
           error: errMsg,
+          ...(outCooldownUntil !== undefined ? { cooldownUntil: outCooldownUntil } : {}),
+          ...(outCooldownRemainingMs !== undefined
+            ? { cooldownRemainingMs: outCooldownRemainingMs }
+            : {}),
+          ...(outCooldownReason !== undefined ? { cooldownReason: outCooldownReason } : {}),
+          status,
+        };
+      }
+
+      if (res.code === "already_unlocked") {
+        // User manually unlocked desktop -> do not create a lease, write a marker, or schedule relock.
+        this.clearHumanTakeoverCooldown({ emit: false });
+        this._cooldownActivatedForCurrentLock = false;
+        this._lastCooldownRelockAt = null;
+        this._lastDismissedNativeCooldownUntil = 0;
+        this._lastError = "";
+        const status = this._emitUpdate({ force: true });
+        return {
+          ok: true,
+          leased: false,
+          alreadyUnlockedByUser: true,
+          leaseId: "",
+          reused: false,
+          activeLeaseCount: this._leases.size,
+          result: res,
+          status,
         };
       }
 
@@ -1709,6 +1514,9 @@ export class LockedUseManager extends EventEmitter {
       this._lastUnlockAt = this._now();
       this._wasLockedUseActive = true;
       this._recoveredThisConnection = true;
+      this._cooldownActivatedForCurrentLock = false;
+      this._lastCooldownRelockAt = null;
+      this._lastDismissedNativeCooldownUntil = 0;
       const nativeLu = this._getNativeLockedUseState();
       this._writeMarker({
         source: "server",
@@ -1877,6 +1685,11 @@ export class LockedUseManager extends EventEmitter {
   }
 
   async forceRelock(reason = "manual_relock", { timeoutMs = null } = {}) {
+    const cleanReason = String(reason || "manual_relock").trim().slice(0, 200) || "manual_relock";
+    if (isHumanTakeoverRelockReason(cleanReason) && this._config.humanTakeoverCooldownSeconds > 0) {
+      // Activate synchronously BEFORE entering _opQueue so queued auto-unlocks cannot race ahead.
+      this.activateHumanTakeoverCooldown(cleanReason);
+    }
     return this._runExclusive(async () => {
       this._cancelNativeDisconnectTimer();
       this._awaitingReconnectRecovery = false;
@@ -1888,7 +1701,6 @@ export class LockedUseManager extends EventEmitter {
       const allowSessionMismatchSkip = !hasActiveInProcessState && hasMarker;
       const hadActiveState = hasActiveInProcessState || hasMarker;
       const clearedLeases = this._clearAllLeases();
-      const cleanReason = String(reason || "manual_relock").trim().slice(0, 200);
       const effectiveTimeoutMs =
         timeoutMs !== null && Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) >= 100
           ? Number(timeoutMs)
@@ -2081,6 +1893,7 @@ export class LockedUseManager extends EventEmitter {
     if (this._disposed) return;
     this._disposed = true;
     this._cancelNativeDisconnectTimer();
+    this._cancelCooldownTimer();
     this._awaitingReconnectRecovery = false;
     this._clearAllLeases();
     this.removeAllListeners();
