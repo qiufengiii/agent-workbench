@@ -361,7 +361,7 @@ export class StreamBubbleController {
     this.container = container;
     this.slotContainer = options.slotContainer || container;
     this.scrollContainer = options.scrollContainer || container;
-    this.renderMarkdownFn = typeof options.renderMarkdownFn === "function" ? options.renderMarkdownFn : null;
+    this.renderMarkdownFn = typeof options.renderMarkdownFn === "function" ? options.renderMarkdownFn : null; this.chatId = options.chatId ? String(options.chatId) : "";
     this.scrollThresholdPx =
       Number.isFinite(Number(options.scrollThresholdPx)) ? Math.max(0, Number(options.scrollThresholdPx)) : 80;
     this.flushIntervalMs =
@@ -619,7 +619,7 @@ export class StreamBubbleController {
   _renderTextIntoContainer(targetEl, textNodeRef, displayText, { isStreaming, memberId }) {
     if (!targetEl) return null;
     if (this.renderMarkdownFn) {
-      targetEl.innerHTML = String(this.renderMarkdownFn(displayText, { isStreaming, memberId }) ?? "");
+      targetEl.innerHTML = String(this.renderMarkdownFn(displayText, { isStreaming, memberId, ...(this.chatId ? { chatId: this.chatId } : {}) }) ?? "");
       return null;
     }
     if (this._doc && typeof this._doc.createTextNode === "function") {

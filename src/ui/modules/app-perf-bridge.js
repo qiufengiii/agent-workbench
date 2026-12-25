@@ -202,7 +202,7 @@ export function createStreamMarkdownBridge({ RendererCtor = IncrementalStreamMar
         renderBlockHtml: (blockText, opts) => {
           // Read live session flag so finalize() caches blocks cleanly instead of capturing first-frame !isFinal.
           const bypassCache = rec.bypassCacheActive || opts?.isTail === true || opts?.bypassCache === true;
-          return renderMarkdownFn(blockText, { bypassCache });
+          return renderMarkdownFn(blockText, { bypassCache, ...(rec.chatId ? { chatId: rec.chatId } : {}) });
         },
       });
       sessions.set(key, rec);

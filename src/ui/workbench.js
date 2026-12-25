@@ -8393,11 +8393,14 @@
              </div>
            </div>`
         : "";
+      const mdFilePath = String(file.path || fp || "");
+      const mdSlash = mdFilePath.lastIndexOf("/");
+      const mdBaseDir = mdSlash > 0 ? mdFilePath.slice(0, mdSlash) : mdSlash === 0 ? "/" : "";
       mainContent = `
         <div class="wb-scroll" data-wb-file-scroll>
           <div class="wb-md-wrap">
             ${tocHtml}
-            <div class="prose" data-wb-md-prose>${B.renderSafeMarkdown(file.content || "")}</div>
+            <div class="prose" data-wb-md-prose>${B.renderSafeMarkdown(file.content || "", { chatId: chat.id, baseDir: mdBaseDir })}</div>
           </div>
           <div class="wb-md-sel-bar hidden" data-wb-md-sel-bar>
             <div class="wb-md-sel-head">
@@ -8601,6 +8604,7 @@
       try {
         window.WorkbenchMermaidLite?.hydrateContainer?.(mdProse);
       } catch {}
+      B.bindImagePreviewClicks?.(mdProse);
 
       mdProse.querySelectorAll("[data-wb-open-file]").forEach((el) => {
         el.addEventListener("click", (ev) => {
@@ -9192,7 +9196,7 @@
             <span class="muted">${B.fmtDateTime(res.updatedAt || res.createdAt)}</span>
           </div>
           ${res.url ? `<div class="wb-test-cmd">${esc(res.url)}</div>` : ""}
-          ${res.summary ? `<div class="prose">${B.renderSafeMarkdown(res.summary)}</div>` : ""}
+          ${res.summary ? `<div class="prose">${B.renderSafeMarkdown(res.summary, { chatId: chat.id })}</div>` : ""}
         </div>
       </div>`;
 
@@ -9201,6 +9205,8 @@
     });
     const resProse = bodyEl.querySelector(".prose");
     if (resProse) {
+      B.bindImagePreviewClicks?.(resProse);
+      B.bindWorkbenchChatLinks?.(resProse, chat.id);
       try {
         window.WorkbenchMermaidLite?.hydrateContainer?.(resProse);
       } catch {}
