@@ -204,15 +204,17 @@ test("index.html, login.html, manifest.json, and CSS enforce mobile light/dark t
       /<meta\s+name="color-scheme"\s+content="dark"\s+id="colorSchemeMeta"\s*\/>/i,
       `${name} must declare color-scheme meta with id=colorSchemeMeta`,
     );
+    const expectedDarkThemeColor = "#212121";
     assert.match(
       html,
-      /<meta\s+name="theme-color"\s+content="#0d0d10"\s+id="themeColorMeta"\s*\/>/i,
+      new RegExp(`<meta\\s+name="theme-color"\\s+content="${expectedDarkThemeColor}"\\s+id="themeColorMeta"\\s*\\/>`, "i"),
       `${name} must declare theme-color meta with id=themeColorMeta`,
     );
   }
 
-  // Omitting static manifest theme_color prevents iOS/Android PWA from pinning dark status bar in light mode
-  assert.equal("theme_color" in manifest, false, "manifest.json must not hardcode a static dark theme_color");
+  // Manifest theme_color/background_color stay synced with soft dark theme tokens
+  assert.equal(manifest.theme_color, "#212121", "manifest.json theme_color must match soft dark canvas #212121");
+  assert.equal(manifest.background_color, "#171717", "manifest.json background_color must match soft dark sidebar #171717");
 
   assert.match(stylesCss, /:root\s*\{[^}]*color-scheme:\s*light;/s);
   assert.match(stylesCss, /html\.dark\s*\{[^}]*color-scheme:\s*dark;/s);
@@ -249,6 +251,7 @@ test("early boot scripts in index.html and login.html replace theme-color meta a
     assert.equal(lightDom.doc.querySelectorAll('meta[name="theme-color"]').length, 1);
 
     // Default dark mode boot
+    const expectedDarkThemeColor = "#212121";
     const darkDom = createHeadDocument({ initialTheme: "dark" });
     vm.runInNewContext(bootScript, {
       window: {},
@@ -257,9 +260,9 @@ test("early boot scripts in index.html and login.html replace theme-color meta a
     });
     assert.equal(darkDom.docEl.classList.contains("dark"), true);
     assert.equal(darkDom.docEl.style.colorScheme, "dark");
-    assert.equal(darkDom.docEl.style.backgroundColor, "#0d0d10");
+    assert.equal(darkDom.docEl.style.backgroundColor, expectedDarkThemeColor);
     assert.equal(darkDom.doc.getElementById("colorSchemeMeta").getAttribute("content"), "dark");
-    assert.equal(darkDom.doc.getElementById("themeColorMeta").getAttribute("content"), "#0d0d10");
+    assert.equal(darkDom.doc.getElementById("themeColorMeta").getAttribute("content"), expectedDarkThemeColor);
   }
 });
 
@@ -343,10 +346,10 @@ test("app.js applyTheme replaces theme-color/color-scheme metas and re-syncs aft
   assert.equal(sandbox.state.theme, "dark");
   assert.equal(dom.docEl.classList.contains("dark"), true);
   assert.equal(dom.docEl.style.colorScheme, "dark");
-  assert.equal(dom.docEl.style.backgroundColor, "#0d0d10");
+  assert.equal(dom.docEl.style.backgroundColor, "#212121");
   assert.equal(dom.body.style.colorScheme, "dark");
-  assert.equal(dom.body.style.backgroundColor, "#0d0d10");
-  assert.equal(dom.doc.getElementById("themeColorMeta").getAttribute("content"), "#0d0d10");
+  assert.equal(dom.body.style.backgroundColor, "#212121");
+  assert.equal(dom.doc.getElementById("themeColorMeta").getAttribute("content"), "#212121");
   assert.equal(dom.doc.getElementById("colorSchemeMeta").getAttribute("content"), "dark");
   assert.deepEqual(savedPrefs.at(-1), ["workbench_theme", "dark"]);
   assert.deepEqual({ ...nativeMessages.at(-1) }, { action: "setWindowTheme", theme: "dark" });
@@ -358,7 +361,7 @@ test("app.js applyTheme replaces theme-color/color-scheme metas and re-syncs aft
   assert.equal(rafQueue.length, 1, "closing settings modal after theme change schedules chrome re-sync");
   rafQueue.shift()();
   assert.notEqual(dom.doc.getElementById("themeColorMeta"), metaBeforeModalClose);
-  assert.equal(dom.doc.getElementById("themeColorMeta").getAttribute("content"), "#0d0d10");
+  assert.equal(dom.doc.getElementById("themeColorMeta").getAttribute("content"), "#212121");
 });
 
 test("UI slimming removes duplicate sidebar/settings controls and preserves null-safety & workbench contracts", () => {

@@ -6,7 +6,7 @@
   position: relative;
   max-width: 880px;
   margin: 0 auto;
-  padding: 20px 28px 44px;
+  padding: 28px 32px 48px;
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -46,13 +46,13 @@
 .auto-header-title h2 {
   margin: 0;
   font-size: 18px;
-  font-weight: 620;
+  font-weight: 600;
   letter-spacing: -0.02em;
   color: var(--text);
 }
 
 .auto-stats-summary {
-  font-size: 12.2px;
+  font-size: 12px;
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
 }
@@ -89,8 +89,8 @@
   background: transparent;
   color: var(--text-muted);
   font: inherit;
-  font-size: 12.6px;
-  font-weight: 480;
+  font-size: 13px;
+  font-weight: 400;
   padding: 5px 1px 7px;
   border-radius: 0;
   cursor: pointer;
@@ -103,7 +103,7 @@
 
 .auto-filter-tab.active {
   color: var(--text);
-  font-weight: 580;
+  font-weight: 500;
   background: transparent;
   box-shadow: none;
 }
@@ -127,13 +127,13 @@
   padding: 0 10px;
   border: none;
   border-radius: 8px;
-  background: rgba(24, 24, 27, 0.04);
-  font-size: 12.2px;
+  background: var(--surface-subtle);
+  font-size: 12px;
   box-shadow: none;
 }
 
 .auto-search:hover:not(:focus) {
-  background: rgba(24, 24, 27, 0.065);
+  background: var(--topbar-hover);
 }
 
 .auto-search:focus {
@@ -165,7 +165,7 @@ html.dark .auto-search:focus {
   border: none;
   background: transparent;
   padding: 52px 16px;
-  font-size: 12.6px;
+  font-size: 13px;
   color: var(--text-muted);
   text-align: center;
 }
@@ -175,8 +175,8 @@ html.dark .auto-search:focus {
   border: none;
   border-radius: 10px;
   background: transparent;
-  padding: 13px 12px;
-  margin: 0 -12px;
+  padding: 12px 14px;
+  margin: 0 -14px;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -187,17 +187,17 @@ html.dark .auto-search:focus {
 .auto-card::after {
   content: "";
   position: absolute;
-  left: 12px;
-  right: 12px;
+  left: 14px;
+  right: 14px;
   bottom: 0;
   height: 1px;
-  background: rgba(24, 24, 27, 0.055);
+  background: var(--border);
   pointer-events: none;
   transition: opacity 0.14s ease;
 }
 
 html.dark .auto-card::after {
-  background: rgba(255, 255, 255, 0.055);
+  background: var(--border);
 }
 
 .auto-card:last-child::after,
@@ -206,12 +206,12 @@ html.dark .auto-card::after {
 }
 
 .auto-card:hover {
-  background: rgba(24, 24, 27, 0.032);
+  background: var(--topbar-hover);
   box-shadow: none;
 }
 
 html.dark .auto-card:hover {
-  background: rgba(255, 255, 255, 0.038);
+  background: var(--surface-subtle);
 }
 
 .auto-card.is-disabled {
@@ -260,8 +260,8 @@ html.dark .auto-card:hover {
 }
 
 .auto-card-title {
-  font-size: 13.6px;
-  font-weight: 560;
+  font-size: 14px;
+  font-weight: 500;
   color: var(--text);
   line-height: 1.35;
   word-break: break-word;
@@ -272,7 +272,7 @@ html.dark .auto-card:hover {
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  font-size: 11.8px;
+  font-size: 12px;
   color: var(--text-muted);
   line-height: 1.45;
   font-variant-numeric: tabular-nums;
@@ -296,7 +296,7 @@ html.dark .auto-card:hover {
 }
 
 .auto-card-error {
-  font-size: 11.6px;
+  font-size: 11px;
   color: var(--red-fg);
   line-height: 1.45;
   padding: 0;
@@ -312,7 +312,7 @@ html.dark .auto-card:hover {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  font-size: 11.4px;
+  font-size: 11px;
   font-weight: 500;
   padding: 0;
   border-radius: 0;
@@ -378,8 +378,8 @@ html.dark .auto-card:hover {
   background: transparent;
   color: var(--text-muted);
   font: inherit;
-  font-size: 11.8px;
-  font-weight: 480;
+  font-size: 12px;
+  font-weight: 500;
   padding: 4px 7px;
   border-radius: 6px;
   cursor: pointer;
@@ -425,7 +425,7 @@ html.dark .auto-card:hover {
   width: 30px;
   height: 17px;
   border-radius: 999px;
-  background: rgba(24, 24, 27, 0.15);
+  background: rgba(0, 0, 0, 0.14);
   position: relative;
   transition: background 0.16s ease;
 }
@@ -448,7 +448,7 @@ html.dark .auto-switch-track {
 }
 
 html.dark .auto-switch-track::after {
-  background: #d4d4d8;
+  background: #d4d4d4;
 }
 
 .auto-switch input:checked + .auto-switch-track {
@@ -519,7 +519,7 @@ html.dark .auto-modal {
 
 .auto-modal-head h3 {
   margin: 0;
-  font-size: 14.8px;
+  font-size: 15px;
   font-weight: 600;
   letter-spacing: -0.01em;
 }
@@ -549,7 +549,7 @@ html.dark .auto-modal {
   background: var(--surface-subtle);
   color: var(--text);
   font: inherit;
-  font-size: 12.5px;
+  font-size: 12px;
   outline: none;
   transition: background 0.14s ease, box-shadow 0.14s ease;
 }
@@ -585,7 +585,7 @@ html.dark .auto-modal .select:focus {
 
 .auto-mono {
   font-family: var(--font-mono);
-  font-size: 11.4px;
+  font-size: 11px;
 }
 
 /* Schedule type switcher — flat calm tabs */
@@ -605,7 +605,7 @@ html.dark .auto-modal .select:focus {
   color: var(--text-muted);
   font: inherit;
   font-size: 12px;
-  font-weight: 480;
+  font-weight: 500;
   padding: 5px 11px;
   border-radius: 6px;
   cursor: pointer;
@@ -619,7 +619,7 @@ html.dark .auto-modal .select:focus {
 .auto-seg-btn.active {
   background: var(--surface);
   color: var(--text);
-  font-weight: 560;
+  font-weight: 500;
   box-shadow: none;
 }
 
@@ -641,7 +641,7 @@ html.dark .auto-seg-btn.active {
   background: var(--surface-subtle);
   color: var(--text-muted);
   font: inherit;
-  font-size: 11.4px;
+  font-size: 11px;
   padding: 3px 8px;
   border-radius: 6px;
   cursor: pointer;
@@ -672,7 +672,7 @@ html.dark .auto-seg-btn.active {
 }
 
 .auto-cron-preview-title {
-  font-size: 11.4px;
+  font-size: 11px;
   color: var(--text-muted);
   margin-bottom: 4px;
 }
@@ -681,7 +681,7 @@ html.dark .auto-seg-btn.active {
   margin: 0;
   padding-left: 18px;
   font-family: var(--font-mono);
-  font-size: 11.6px;
+  font-size: 11px;
   line-height: 1.6;
   font-variant-numeric: tabular-nums;
 }
@@ -707,7 +707,7 @@ html.dark .auto-seg-btn.active {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 12.2px;
+  font-size: 12px;
   color: var(--text-secondary);
   cursor: pointer;
 }
@@ -733,13 +733,13 @@ html.dark .auto-drawer {
 }
 
 .auto-drawer-title {
-  font-size: 14.4px;
+  font-size: 15px;
   font-weight: 600;
   letter-spacing: -0.01em;
 }
 
 .auto-drawer-sub {
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--text-muted);
   margin-top: 2px;
 }
@@ -754,7 +754,7 @@ html.dark .auto-drawer {
   border: none;
   background: transparent;
   padding: 44px 12px;
-  font-size: 12.4px;
+  font-size: 12px;
   color: var(--text-muted);
   text-align: center;
 }
@@ -767,7 +767,7 @@ html.dark .auto-drawer {
 
 .auto-run-item {
   border: none;
-  border-bottom: 1px solid rgba(24, 24, 27, 0.055);
+  border-bottom: 1px solid var(--border);
   border-radius: 0;
   padding: 12px 0;
   background: transparent;
@@ -777,7 +777,7 @@ html.dark .auto-drawer {
 }
 
 html.dark .auto-run-item {
-  border-bottom-color: rgba(255, 255, 255, 0.055);
+  border-bottom-color: var(--border);
 }
 
 .auto-run-item:last-child {
@@ -801,13 +801,13 @@ html.dark .auto-run-item {
 }
 
 .auto-run-trigger {
-  font-size: 11.4px;
+  font-size: 11px;
   color: var(--text-muted);
 }
 
 .auto-run-time,
 .auto-run-dur {
-  font-size: 11.4px;
+  font-size: 11px;
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
@@ -819,7 +819,7 @@ html.dark .auto-run-item {
   background: transparent;
   color: var(--text-secondary);
   font: inherit;
-  font-size: 11.6px;
+  font-size: 11px;
   font-weight: 500;
   padding: 2px 6px;
   border-radius: 5px;
@@ -833,7 +833,7 @@ html.dark .auto-run-item {
 }
 
 .auto-run-summary {
-  font-size: 12.2px;
+  font-size: 12px;
   color: var(--text-secondary);
   line-height: 1.52;
   white-space: pre-wrap;
@@ -841,7 +841,7 @@ html.dark .auto-run-item {
 }
 
 .auto-run-error {
-  font-size: 11.8px;
+  font-size: 12px;
   padding: 6px 9px;
   border-radius: 7px;
   background: var(--red-soft);

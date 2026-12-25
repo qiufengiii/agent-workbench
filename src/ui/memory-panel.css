@@ -7,6 +7,7 @@
   display: flex;
   flex-direction: column;
   gap: 12px;
+  padding: 4px 0 18px;
   color: var(--text);
   font-family: var(--font-sans);
 }
@@ -32,7 +33,7 @@
   border: none;
   background: transparent;
   padding: 40px 16px;
-  font-size: 12.5px;
+  font-size: 12px;
   color: var(--text-muted);
   text-align: center;
   line-height: 1.6;
@@ -66,8 +67,8 @@
   background: transparent;
   color: var(--text-muted);
   font: inherit;
-  font-size: 12.6px;
-  font-weight: 480;
+  font-size: 13px;
+  font-weight: 400;
   padding: 5px 1px 7px;
   border-radius: 0;
   cursor: pointer;
@@ -83,7 +84,7 @@
 
 .mem-subtab.active {
   color: var(--text);
-  font-weight: 580;
+  font-weight: 500;
   background: transparent;
   box-shadow: none;
 }
@@ -100,8 +101,8 @@
 }
 
 .mem-subtab-count {
-  font-size: 11.2px;
-  font-weight: 450;
+  font-size: 11px;
+  font-weight: 400;
   padding: 0;
   border-radius: 0;
   background: transparent;
@@ -116,7 +117,7 @@
 
 .mem-subtab-count.is-pending {
   color: var(--text);
-  font-weight: 580;
+  font-weight: 600;
   opacity: 0.92;
 }
 
@@ -129,7 +130,7 @@
 }
 
 .mem-toolbar-actions .btn.is-active {
-  background: rgba(24, 24, 27, 0.09);
+  background: var(--topbar-active);
   color: var(--text);
 }
 
@@ -140,7 +141,7 @@ html.dark .mem-toolbar-actions .btn.is-active {
 
 .mem-toolbar-subtle-btn {
   color: var(--text-muted);
-  font-weight: 460;
+  font-weight: 400;
 }
 
 .mem-toolbar-subtle-btn:hover:not(:disabled) {
@@ -155,7 +156,7 @@ html.dark .mem-toolbar-actions .btn.is-active {
 .mem-mode-btn:focus-visible,
 .mem-text-toggle:focus-visible {
   outline: none;
-  box-shadow: 0 0 0 1.5px rgba(24, 24, 27, 0.22);
+  box-shadow: 0 0 0 1.5px var(--border-strong);
 }
 
 html.dark .mem-subtab:focus-visible,
@@ -184,16 +185,16 @@ html.dark .mem-text-toggle:focus-visible {
   padding: 0 10px;
   border: none;
   border-radius: 8px;
-  background: rgba(24, 24, 27, 0.04);
+  background: var(--surface-subtle);
   color: var(--text);
-  font-size: 12.2px;
+  font-size: 12px;
   box-shadow: none;
   transition: background 0.14s ease, color 0.14s ease;
 }
 
 .mem-filters .input:hover:not(:focus),
 .mem-filters .select:hover:not(:focus) {
-  background: rgba(24, 24, 27, 0.068);
+  background: var(--topbar-hover);
 }
 
 .mem-filters .input:focus,
@@ -241,7 +242,7 @@ html.dark .mem-filters .select:focus {
   min-height: 34px;
   padding: 5px 10px;
   border-radius: 8px;
-  background: rgba(24, 24, 27, 0.028);
+  background: rgba(0, 0, 0, 0.028);
   transition: background 0.14s ease;
 }
 
@@ -250,7 +251,7 @@ html.dark .mem-batch-bar {
 }
 
 .mem-batch-bar.has-selection {
-  background: rgba(24, 24, 27, 0.052);
+  background: var(--topbar-hover);
 }
 
 html.dark .mem-batch-bar.has-selection {
@@ -281,8 +282,8 @@ html.dark .mem-batch-bar.has-selection {
 }
 
 .mem-batch-count {
-  font-size: 11.8px;
-  font-weight: 540;
+  font-size: 12px;
+  font-weight: 500;
   color: var(--text);
   font-variant-numeric: tabular-nums;
   padding-left: 4px;
@@ -323,8 +324,8 @@ html.dark .mem-batch-bar.has-selection {
   background: transparent;
   border: none;
   border-radius: 9px;
-  padding: 9px 12px;
-  margin: 0 -10px;
+  padding: 12px 14px;
+  margin: 0 -14px;
   box-shadow: none;
   cursor: pointer;
   transition: background 0.13s ease;
@@ -334,16 +335,16 @@ html.dark .mem-batch-bar.has-selection {
   content: "";
   position: absolute;
   top: 0;
-  left: 12px;
-  right: 12px;
+  left: 14px;
+  right: 14px;
   height: 1px;
-  background: rgba(128, 128, 138, 0.09);
+  background: var(--border);
   pointer-events: none;
   transition: opacity 0.12s ease;
 }
 
 html.dark .mem-card + .mem-card::before {
-  background: rgba(255, 255, 255, 0.055);
+  background: var(--border);
 }
 
 .mem-card:hover::before,
@@ -356,17 +357,17 @@ html.dark .mem-card + .mem-card::before {
 }
 
 .mem-card:not(.is-expanded):hover {
-  background: rgba(24, 24, 27, 0.036);
+  background: var(--topbar-hover);
   box-shadow: none;
 }
 
 html.dark .mem-card:not(.is-expanded):hover {
-  background: rgba(255, 255, 255, 0.042);
+  background: var(--surface-subtle);
   box-shadow: none;
 }
 
 .mem-card.is-selected {
-  background: rgba(24, 24, 27, 0.054);
+  background: rgba(0, 0, 0, 0.052);
   box-shadow: none;
 }
 
@@ -377,8 +378,8 @@ html.dark .mem-card.is-selected {
 
 .mem-card.is-expanded {
   cursor: default;
-  margin: 4px -10px;
-  padding: 11px 12px 12px;
+  margin: 4px -14px;
+  padding: 13px 14px 14px;
   background: var(--surface-raised);
 }
 
@@ -387,7 +388,7 @@ html.dark .mem-card.is-expanded {
 }
 
 .mem-card.is-expanded.is-selected {
-  background: rgba(24, 24, 27, 0.06);
+  background: rgba(0, 0, 0, 0.06);
 }
 
 html.dark .mem-card.is-expanded.is-selected {
@@ -478,7 +479,7 @@ html.dark .mem-card.is-expanded.is-selected {
 
 .mem-card-title {
   font-size: 13px;
-  font-weight: 540;
+  font-weight: 500;
   color: var(--text);
   line-height: 1.45;
   white-space: nowrap;
@@ -493,7 +494,7 @@ html.dark .mem-card.is-expanded.is-selected {
   overflow: visible;
   text-overflow: clip;
   word-break: break-word;
-  font-weight: 580;
+  font-weight: 600;
 }
 
 .mem-injected-row .mem-card-title {
@@ -513,7 +514,7 @@ html.dark .mem-card.is-expanded.is-selected {
 
 /* Compact plain-text middot metadata line (replaces stacked pills) */
 .mem-meta-line {
-  font-size: 11.4px;
+  font-size: 11px;
   color: var(--text-muted);
   line-height: 1.4;
   opacity: 0.88;
@@ -528,7 +529,7 @@ html.dark .mem-card.is-expanded.is-selected {
 }
 
 .mem-card-meta {
-  font-size: 11.2px;
+  font-size: 11px;
   color: var(--text-muted);
   opacity: 0.82;
   display: inline-flex;
@@ -569,7 +570,7 @@ html.dark .mem-card.is-expanded.is-selected {
 .mem-row-quick-actions .mem-action-btn,
 .mem-collapse-btn {
   padding: 2px 7px;
-  font-size: 11.5px;
+  font-size: 11px;
   line-height: 1.35;
 }
 
@@ -605,7 +606,7 @@ html.dark .mem-card.is-expanded.is-selected {
 .mem-row-summary {
   flex: 1 1 auto;
   min-width: 0;
-  font-size: 11.9px;
+  font-size: 12px;
   color: var(--text-muted);
   line-height: 1.44;
   white-space: nowrap;
@@ -616,8 +617,8 @@ html.dark .mem-card.is-expanded.is-selected {
 
 .mem-row-flag-hint {
   flex-shrink: 0;
-  font-size: 11.2px;
-  font-weight: 540;
+  font-size: 11px;
+  font-weight: 500;
   color: var(--amber-fg);
   line-height: 1.4;
   white-space: nowrap;
@@ -629,7 +630,7 @@ html.dark .mem-card.is-expanded.is-selected {
   margin-top: 8px;
   margin-left: 22px;
   padding-top: 10px;
-  border-top: 1px solid rgba(128, 128, 138, 0.1);
+  border-top: 1px solid var(--border);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -637,14 +638,14 @@ html.dark .mem-card.is-expanded.is-selected {
 }
 
 html.dark .mem-card-detail {
-  border-top-color: rgba(255, 255, 255, 0.065);
+  border-top-color: var(--border);
 }
 
 /* Restrained semantic banners (no borders) */
 .mem-flag-banner {
   background: var(--amber-soft);
   color: var(--amber-fg);
-  font-size: 11.8px;
+  font-size: 12px;
   padding: 6px 10px;
   border-radius: 7px;
   line-height: 1.48;
@@ -673,7 +674,7 @@ html.dark .mem-card-detail {
 }
 
 .mem-card-body {
-  font-size: 12.4px;
+  font-size: 12px;
   color: var(--text-secondary);
   line-height: 1.6;
   white-space: pre-wrap;
@@ -689,7 +690,7 @@ html.dark .mem-card-detail {
   background: transparent;
   color: var(--text-muted);
   font: inherit;
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 500;
   padding: 1px 0;
   border-radius: 4px;
@@ -703,7 +704,7 @@ html.dark .mem-card-detail {
 
 /* Restrained anti-pattern cue: subtle tinted neutral surface + calm red label (never a glaring bar) */
 .mem-card-anti {
-  font-size: 11.8px;
+  font-size: 12px;
   color: var(--text-secondary);
   background: rgba(220, 38, 38, 0.042);
   border-radius: 7px;
@@ -719,7 +720,7 @@ html.dark .mem-card-anti {
 .mem-card-anti-label,
 .mem-card-anti strong {
   color: var(--red-fg);
-  font-weight: 560;
+  font-weight: 500;
 }
 
 .mem-card-tags {
@@ -729,7 +730,7 @@ html.dark .mem-card-anti {
 }
 
 .mem-tag {
-  font-size: 11.2px;
+  font-size: 11px;
   color: var(--text-muted);
   opacity: 0.82;
   background: transparent;
@@ -758,7 +759,7 @@ html.dark .mem-card-anti {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-size: 11.2px;
+  font-size: 11px;
   color: var(--text-muted);
   opacity: 0.78;
   font-variant-numeric: tabular-nums;
@@ -769,7 +770,7 @@ html.dark .mem-card-anti {
   flex-wrap: wrap;
   align-items: center;
   gap: 5px;
-  font-size: 11.4px;
+  font-size: 11px;
   color: var(--text-muted);
 }
 
@@ -779,7 +780,7 @@ html.dark .mem-card-anti {
   background: transparent;
   color: var(--text-secondary);
   font: inherit;
-  font-size: 11.4px;
+  font-size: 11px;
   padding: 0;
   border-radius: 4px;
   cursor: pointer;
@@ -815,8 +816,8 @@ html.dark .mem-card-anti {
   background: transparent;
   color: var(--text-muted);
   font: inherit;
-  font-size: 11.8px;
-  font-weight: 480;
+  font-size: 12px;
+  font-weight: 500;
   padding: 4px 8px;
   border-radius: 6px;
   cursor: pointer;
@@ -836,7 +837,7 @@ html.dark .mem-card-anti {
 
 .mem-action-btn.is-emphasis {
   color: var(--text);
-  font-weight: 560;
+  font-weight: 500;
 }
 
 .mem-action-btn.is-danger:hover:not(:disabled) {
@@ -857,10 +858,9 @@ html.dark .mem-card-anti {
 }
 
 @media (max-width: 640px) {
-  .mem-row-head {
-    flex-wrap: wrap;
-    row-gap: 4px;
-  }
+  .mem-card { margin: 0 -8px; padding: 12px 8px; }
+  .mem-card.is-expanded { margin: 4px -8px; padding: 12px 8px; }
+  .mem-row-head { flex-wrap: wrap; row-gap: 4px; }
   .mem-row-aside {
     width: 100%;
     max-width: 100%;
@@ -904,13 +904,13 @@ html.dark .mem-hygiene-panel {
 }
 
 .mem-hygiene-title {
-  font-size: 13.8px;
+  font-size: 14px;
   font-weight: 600;
   color: var(--text);
 }
 
 .mem-hygiene-subtitle {
-  font-size: 11.6px;
+  font-size: 11px;
   color: var(--text-muted);
 }
 
@@ -927,7 +927,7 @@ html.dark .mem-hygiene-panel {
   gap: 2px;
   padding: 2px;
   border-radius: 8px;
-  background: rgba(24, 24, 27, 0.055);
+  background: rgba(0, 0, 0, 0.055);
 }
 
 html.dark .mem-mode-switch {
@@ -940,7 +940,7 @@ html.dark .mem-mode-switch {
   background: transparent;
   color: var(--text-muted);
   font: inherit;
-  font-size: 11.6px;
+  font-size: 11px;
   font-weight: 500;
   padding: 4px 9px;
   border-radius: 6px;
@@ -955,8 +955,8 @@ html.dark .mem-mode-switch {
 .mem-mode-btn.active {
   background: var(--surface);
   color: var(--text);
-  font-weight: 560;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+  font-weight: 500;
+  box-shadow: var(--shadow-sm);
 }
 
 html.dark .mem-mode-btn.active {
@@ -993,7 +993,7 @@ html.dark .mem-hygiene-summary {
   color: var(--text);
   padding: 8px 10px;
   border-radius: 8px;
-  background: rgba(24, 24, 27, 0.05);
+  background: rgba(0, 0, 0, 0.05);
 }
 
 html.dark .mem-hygiene-notice {
@@ -1011,8 +1011,8 @@ html.dark .mem-hygiene-notice {
   display: flex;
   align-items: flex-start;
   gap: 10px;
-  padding: 10px 8px;
-  margin: 0 -8px;
+  padding: 12px 10px;
+  margin: 0 -10px;
   border-radius: 8px;
   transition: background 0.12s ease;
 }
@@ -1020,16 +1020,16 @@ html.dark .mem-hygiene-notice {
 .mem-hygiene-row::after {
   content: "";
   position: absolute;
-  left: 8px;
-  right: 8px;
+  left: 10px;
+  right: 10px;
   bottom: 0;
   height: 1px;
-  background: rgba(24, 24, 27, 0.055);
+  background: var(--border);
   pointer-events: none;
 }
 
 html.dark .mem-hygiene-row::after {
-  background: rgba(255, 255, 255, 0.055);
+  background: var(--border);
 }
 
 .mem-hygiene-row:last-child::after,
@@ -1038,15 +1038,15 @@ html.dark .mem-hygiene-row::after {
 }
 
 .mem-hygiene-row:hover {
-  background: rgba(24, 24, 27, 0.035);
+  background: var(--topbar-hover);
 }
 
 html.dark .mem-hygiene-row:hover {
-  background: rgba(255, 255, 255, 0.04);
+  background: var(--surface-subtle);
 }
 
 .mem-hygiene-row.is-selected {
-  background: rgba(24, 24, 27, 0.048);
+  background: rgba(0, 0, 0, 0.048);
 }
 
 html.dark .mem-hygiene-row.is-selected {
@@ -1070,12 +1070,12 @@ html.dark .mem-hygiene-row.is-selected {
 }
 
 .mem-hygiene-type {
-  font-size: 11.4px;
-  font-weight: 580;
+  font-size: 11px;
+  font-weight: 600;
   color: var(--text);
   padding: 1px 6px;
   border-radius: 5px;
-  background: rgba(24, 24, 27, 0.075);
+  background: rgba(0, 0, 0, 0.07);
   flex-shrink: 0;
 }
 
@@ -1090,8 +1090,8 @@ html.dark .mem-hygiene-type.type-archive {
 }
 
 .mem-hygiene-target-title {
-  font-size: 12.8px;
-  font-weight: 560;
+  font-size: 13px;
+  font-weight: 500;
   color: var(--text);
   word-break: break-word;
 }
@@ -1104,7 +1104,7 @@ html.dark .mem-hygiene-type.type-archive {
 }
 
 .mem-hygiene-scope-change {
-  font-size: 11.6px;
+  font-size: 11px;
   color: var(--text-muted);
 }
 
@@ -1133,7 +1133,7 @@ html.dark .mem-hygiene-draft {
 
 .mem-hygiene-draft-title {
   color: var(--text);
-  font-weight: 550;
+  font-weight: 500;
 }
 
 .mem-hygiene-draft-body {
@@ -1160,7 +1160,7 @@ html.dark .mem-hygiene-draft {
 }
 
 .mem-hygiene-sel-count {
-  font-size: 11.8px;
+  font-size: 12px;
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
   margin-right: 2px;
@@ -1179,8 +1179,8 @@ html.dark .mem-hygiene-draft {
   background: transparent;
   border: none;
   border-radius: 8px;
-  padding: 10px;
-  margin: 0 -10px;
+  padding: 12px 14px;
+  margin: 0 -14px;
   font-size: 12px;
   display: flex;
   flex-direction: column;
@@ -1191,16 +1191,16 @@ html.dark .mem-hygiene-draft {
 .mem-log-item::after {
   content: "";
   position: absolute;
-  left: 10px;
-  right: 10px;
+  left: 14px;
+  right: 14px;
   bottom: 0;
   height: 1px;
-  background: rgba(24, 24, 27, 0.055);
+  background: var(--border);
   pointer-events: none;
 }
 
 html.dark .mem-log-item::after {
-  background: rgba(255, 255, 255, 0.055);
+  background: var(--border);
 }
 
 .mem-log-item:last-child::after,
@@ -1209,11 +1209,11 @@ html.dark .mem-log-item::after {
 }
 
 .mem-log-item:hover {
-  background: rgba(24, 24, 27, 0.032);
+  background: var(--topbar-hover);
 }
 
 html.dark .mem-log-item:hover {
-  background: rgba(255, 255, 255, 0.038);
+  background: var(--surface-subtle);
 }
 
 .mem-log-top {
@@ -1244,8 +1244,8 @@ html.dark .mem-log-item:hover {
 }
 
 .mem-log-status {
-  font-size: 11.4px;
-  font-weight: 540;
+  font-size: 11px;
+  font-weight: 500;
   color: var(--text-muted);
 }
 
@@ -1254,7 +1254,7 @@ html.dark .mem-log-item:hover {
 }
 
 .mem-log-meta {
-  font-size: 11.4px;
+  font-size: 11px;
   color: var(--text-muted);
 }
 
@@ -1291,7 +1291,7 @@ html.dark .mem-editor-card .textarea {
 .mem-editor-card .select:focus,
 .mem-editor-card .textarea:focus {
   outline: none;
-  box-shadow: 0 0 0 1px rgba(24, 24, 27, 0.14);
+  box-shadow: 0 0 0 1px var(--border-strong);
 }
 
 html.dark .mem-editor-card .input:focus,
@@ -1306,12 +1306,12 @@ html.dark .mem-editor-card .textarea:focus {
   align-items: center;
   justify-content: space-between;
   font-weight: 600;
-  font-size: 13.4px;
+  font-size: 13px;
 }
 
 .mem-export-preview {
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: 11px;
   line-height: 1.5;
   background: var(--surface);
   border: none;
@@ -1329,7 +1329,7 @@ html.dark .mem-export-preview {
 
 .mem-export-path {
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: 11px;
   padding: 7px 10px;
   border-radius: 8px;
   background: var(--surface);
@@ -1347,7 +1347,7 @@ html.dark .mem-export-path {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 500;
   padding: 3px 9px;
   border-radius: 999px;
@@ -1360,7 +1360,7 @@ html.dark .mem-export-path {
 }
 
 .gc-memory-pill:hover {
-  background: rgba(24, 24, 27, 0.09);
+  background: var(--topbar-active);
   color: var(--text);
 }
 
@@ -1380,7 +1380,7 @@ html.dark .gc-memory-pill:hover {
   background: transparent;
   border: none;
   border-radius: 8px;
-  padding: 10px 8px;
+  padding: 12px 14px;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -1390,16 +1390,16 @@ html.dark .gc-memory-pill:hover {
 .mem-injected-row::after {
   content: "";
   position: absolute;
-  left: 8px;
-  right: 8px;
+  left: 14px;
+  right: 14px;
   bottom: 0;
   height: 1px;
-  background: rgba(24, 24, 27, 0.055);
+  background: var(--border);
   pointer-events: none;
 }
 
 html.dark .mem-injected-row::after {
-  background: rgba(255, 255, 255, 0.055);
+  background: var(--border);
 }
 
 .mem-injected-row:last-child::after,
@@ -1408,11 +1408,11 @@ html.dark .mem-injected-row::after {
 }
 
 .mem-injected-row:hover {
-  background: rgba(24, 24, 27, 0.032);
+  background: var(--topbar-hover);
 }
 
 html.dark .mem-injected-row:hover {
-  background: rgba(255, 255, 255, 0.038);
+  background: var(--surface-subtle);
 }
 
 .mem-injected-row-head {

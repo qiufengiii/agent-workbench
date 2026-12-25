@@ -31,10 +31,10 @@
   max-height: min(460px, calc(100vh - 180px));
   display: flex;
   flex-direction: column;
-  border-radius: 13px;
+  border-radius: 14px;
   border: 1px solid var(--border);
   background: rgba(255, 255, 255, 0.90);
-  box-shadow: 0 6px 24px -8px rgba(15, 23, 42, 0.075), 0 1px 2px rgba(15, 23, 42, 0.028);
+  box-shadow: 0 6px 24px -8px rgba(0, 0, 0, 0.075), 0 1px 2px rgba(0, 0, 0, 0.028);
   overflow: hidden;
   user-select: none;
   backdrop-filter: blur(16px);
@@ -45,7 +45,7 @@
 .wb-overview-card:hover {
   background: rgba(255, 255, 255, 0.96);
   border-color: var(--border-strong);
-  box-shadow: 0 8px 28px -8px rgba(15, 23, 42, 0.095), 0 1px 3px rgba(15, 23, 42, 0.036);
+  box-shadow: 0 8px 28px -8px rgba(0, 0, 0, 0.095), 0 1px 3px rgba(0, 0, 0, 0.036);
 }
 
 html.dark .wb-overview-card {
@@ -53,13 +53,13 @@ html.dark .wb-overview-card {
   --ov-muted: var(--text-muted);
   --ov-icon: var(--icon-muted, var(--text-muted));
   --ov-kind: var(--text-muted);
-  background: rgba(26, 27, 31, 0.88);
+  background: rgba(40, 40, 40, 0.88);
   border-color: var(--border);
   box-shadow: 0 10px 30px -8px rgba(0, 0, 0, 0.42), 0 1px 3px rgba(0, 0, 0, 0.22);
 }
 
 html.dark .wb-overview-card:hover {
-  background: rgba(31, 33, 38, 0.94);
+  background: rgba(47, 47, 47, 0.94);
   border-color: var(--border-strong);
   box-shadow: 0 12px 34px -8px rgba(0, 0, 0, 0.48), 0 1px 4px rgba(0, 0, 0, 0.26);
 }
@@ -134,7 +134,7 @@ html.dark .wb-overview-card:hover {
   gap: 1px;
 }
 html.dark .wb-ov-menu {
-  background: var(--surface, #1a1b1f);
+  background: var(--surface);
   border-color: var(--border-strong);
   box-shadow: var(--shadow-md);
 }
@@ -153,8 +153,8 @@ html.dark .wb-ov-menu {
   background: transparent;
   color: var(--text-secondary);
   font: inherit;
-  font-size: 11.8px;
-  font-weight: 450;
+  font-size: 12px;
+  font-weight: 400;
   text-align: left;
   cursor: pointer;
   transition: background 0.12s var(--ease-soft, ease), color 0.12s var(--ease-soft, ease);
@@ -188,8 +188,8 @@ html.dark .wb-ov-menu {
   background: transparent;
   color: var(--text);
   font: inherit;
-  font-size: 12px;
-  font-weight: 460;
+  font-size: 13px;
+  font-weight: 400;
   line-height: 1.32;
   text-align: left;
   cursor: pointer;
@@ -296,7 +296,7 @@ html.dark .wb-ov-menu {
   align-items: center;
   justify-content: space-between;
   padding: 1px 7px 3px;
-  font-size: 10.6px;
+  font-size: 11px;
   font-weight: 500;
   color: var(--ov-muted);
 }
@@ -306,7 +306,7 @@ html.dark .wb-ov-menu {
   background: transparent;
   color: var(--ov-muted);
   font: inherit;
-  font-size: 10.4px;
+  font-size: 11px;
   cursor: pointer;
   padding: 0 2px;
   transition: color 0.12s var(--ease-soft, ease);
@@ -326,8 +326,8 @@ html.dark .wb-ov-menu {
   background: transparent;
   color: var(--ov-secondary);
   font: inherit;
-  font-size: 11.4px;
-  font-weight: 450;
+  font-size: 11px;
+  font-weight: 400;
   line-height: 1.32;
   text-align: left;
   cursor: pointer;
@@ -350,7 +350,7 @@ html.dark .wb-ov-menu {
 }
 .wb-ov-res-kind {
   font-size: 10px;
-  font-weight: 450;
+  font-weight: 400;
   color: var(--ov-kind);
   opacity: 0.78;
   flex-shrink: 0;
@@ -380,7 +380,7 @@ html.dark .wb-ov-progress {
   align-items: center;
   gap: 5px;
   padding: 0 2px;
-  font-size: 10.6px;
+  font-size: 11px;
   font-weight: 500;
   color: var(--ov-muted);
   flex-shrink: 0;
@@ -414,7 +414,7 @@ html.dark .wb-ov-progress {
 
 .wb-ov-status-text {
   font-size: 11px;
-  font-weight: 460;
+  font-weight: 400;
   color: var(--ov-secondary);
   white-space: nowrap;
   overflow: hidden;
@@ -430,7 +430,7 @@ html.dark .wb-ov-progress {
   margin-top: 0;
   padding-top: 2px;
   border-top: none;
-  font-size: 10.8px;
+  font-size: 11px;
   color: var(--ov-muted);
   font-variant-numeric: tabular-nums;
   flex-shrink: 0;
@@ -445,8 +445,8 @@ html.dark .wb-ov-progress {
   background: transparent;
   color: var(--ov-muted);
   font: inherit;
-  font-size: 10.8px;
-  font-weight: 460;
+  font-size: 11px;
+  font-weight: 400;
   cursor: pointer;
   display: flex;
   align-items: center;
@@ -483,7 +483,7 @@ html.dark .wb-ov-foot-btn:hover {
   opacity: 0.7;
 }
 .wb-ov-foot-elapsed {
-  font-size: 10.6px;
+  font-size: 11px;
   color: var(--ov-muted);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -491,7 +491,7 @@ html.dark .wb-ov-foot-btn:hover {
 
 /* Overview Parallel Workers & Batch Progress */
 .wb-ov-busy-ratio {
-  font-weight: 520;
+  font-weight: 500;
   color: var(--ov-secondary);
   font-variant-numeric: tabular-nums;
 }
@@ -499,13 +499,13 @@ html.dark .wb-ov-foot-btn:hover {
 .wb-ov-parallel-pill {
   display: inline-flex;
   align-items: center;
-  height: 16px;
+  height: 18px;
   padding: 0 6px;
   border-radius: 999px;
   background: var(--topbar-hover);
   color: var(--ov-secondary);
-  font-size: 9.8px;
-  font-weight: 520;
+  font-size: 11px;
+  font-weight: 500;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
@@ -517,13 +517,13 @@ html.dark .wb-ov-parallel-pill {
 .wb-ov-batch-pill {
   display: inline-flex;
   align-items: center;
-  height: 16px;
+  height: 18px;
   padding: 0 6px;
   border-radius: 999px;
   background: var(--topbar-hover);
   color: var(--ov-secondary);
-  font-size: 9.8px;
-  font-weight: 520;
+  font-size: 11px;
+  font-weight: 500;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
@@ -636,9 +636,9 @@ html.dark .wb-ov-worker-row:hover {
 }
 
 .wb-ov-worker-q {
-  font-size: 9.4px;
-  font-weight: 520;
-  padding: 0 4px;
+  font-size: 11px;
+  font-weight: 500;
+  padding: 1px 5px;
   border-radius: 999px;
   background: var(--topbar-hover);
   color: var(--ov-secondary);
@@ -658,7 +658,7 @@ html.dark .wb-ov-worker-q {
 }
 
 .wb-ov-worker-time {
-  font-size: 10.4px;
+  font-size: 11px;
   color: var(--ov-muted);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -666,8 +666,8 @@ html.dark .wb-ov-worker-q {
 }
 
 .wb-ov-worker-pct {
-  font-size: 10.5px;
-  font-weight: 520;
+  font-size: 11px;
+  font-weight: 500;
   color: var(--ov-secondary);
   font-variant-numeric: tabular-nums;
   flex-shrink: 0;
@@ -758,7 +758,7 @@ html.dark .wb-ov-verify-row.is-failed {
 }
 
 .wb-ov-verify-name {
-  font-size: 10.8px;
+  font-size: 11px;
   font-weight: 500;
   color: var(--text);
   white-space: nowrap;
@@ -769,8 +769,8 @@ html.dark .wb-ov-verify-row.is-failed {
 }
 
 .wb-ov-verify-pill {
-  font-size: 9.8px;
-  font-weight: 520;
+  font-size: 11px;
+  font-weight: 500;
   padding: 1px 6px;
   border-radius: 999px;
   white-space: nowrap;
@@ -811,7 +811,7 @@ html.dark .wb-ov-verify-pill.is-failed {
   }
   .wb-ov-item {
     padding: 3.5px 6px;
-    font-size: 11.4px;
+    font-size: 11px;
   }
   .wb-ov-res-kind,
   .wb-ov-domain-pill {
@@ -979,8 +979,8 @@ html.dark .wb-resizer.dragging::after {
   box-shadow: none;
   color: var(--text-muted);
   font: inherit;
-  font-size: 11.8px;
-  font-weight: 460;
+  font-size: 13px;
+  font-weight: 400;
   cursor: pointer;
   flex-shrink: 0;
   transition: background 0.14s var(--ease-soft, ease), color 0.14s var(--ease-soft, ease);
@@ -1209,15 +1209,15 @@ html.dark .wb-omnibox-wrap:focus-within {
   background: transparent;
   color: var(--text);
   font: inherit;
-  font-size: 12.6px;
-  font-weight: 470;
+  font-size: 13px;
+  font-weight: 400;
   text-align: left;
   cursor: pointer;
   transition: background 0.12s ease;
 }
 .wb-launcher-item.is-compact {
   padding: 6px 9px;
-  font-size: 12.2px;
+  font-size: 12px;
 }
 .wb-launcher-item:hover {
   background: var(--topbar-hover);
@@ -1225,7 +1225,7 @@ html.dark .wb-omnibox-wrap:focus-within {
 .wb-launcher-item.active {
   background: var(--topbar-active);
   color: var(--text);
-  font-weight: 520;
+  font-weight: 500;
   outline: none;
 }
 html.dark .wb-launcher-item.active {
@@ -1276,7 +1276,7 @@ html.dark .wb-launcher-item.active {
 
 .wb-launcher-sec-title {
   padding: 6px 10px 3px;
-  font-size: 10.8px;
+  font-size: 11px;
   font-weight: 600;
   color: var(--text-muted);
   letter-spacing: 0.02em;
@@ -1312,7 +1312,7 @@ html.dark .wb-launcher-item.active {
   background: var(--topbar-hover);
   color: var(--text);
   font: inherit;
-  font-size: 11.6px;
+  font-size: 12px;
   max-width: 210px;
   transition: background 0.14s var(--ease-soft, ease), box-shadow 0.14s var(--ease-soft, ease);
 }
@@ -1340,8 +1340,8 @@ html.dark .wb-select:focus {
   background: var(--topbar-hover);
   color: var(--text-secondary);
   font: inherit;
-  font-size: 11.6px;
-  font-weight: 470;
+  font-size: 12px;
+  font-weight: 400;
   cursor: pointer;
   white-space: nowrap;
   transition: background 0.14s var(--ease-soft, ease), color 0.14s var(--ease-soft, ease), opacity 0.14s var(--ease-soft, ease);
@@ -1414,7 +1414,7 @@ html.dark .wb-btn.primary:hover {
 .wb-btn.active {
   background: var(--topbar-active);
   color: var(--text);
-  font-weight: 520;
+  font-weight: 500;
 }
 html.dark .wb-btn.active {
   background: var(--topbar-active);
@@ -1441,7 +1441,7 @@ html.dark .wb-btn.danger:hover {
   padding: 40px 24px;
   text-align: center;
   color: var(--text-muted);
-  font-size: 12.4px;
+  font-size: 12px;
   line-height: 1.6;
   display: flex;
   flex-direction: column;
@@ -1460,7 +1460,7 @@ html.dark .wb-btn.danger:hover {
   border-radius: 7px;
   border-bottom: none;
   background: rgba(24, 24, 27, 0.036);
-  font-size: 11.2px;
+  font-size: 11px;
   color: var(--text-muted);
   flex-shrink: 0;
 }
@@ -1510,7 +1510,7 @@ html.dark .wb-diff-file {
   height: 18px;
   border-radius: 5px;
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 700;
   flex-shrink: 0;
 }
@@ -1541,7 +1541,7 @@ html.dark .wb-status-D {
   flex: 1;
   min-width: 0;
   font-family: var(--font-mono);
-  font-size: 11.6px;
+  font-size: 12px;
   color: var(--text);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1564,7 +1564,7 @@ html.dark .wb-status-D {
 .wb-hunk-head {
   padding: 4px 12px;
   font-family: var(--font-mono);
-  font-size: 10.8px;
+  font-size: 11px;
   color: var(--text-muted);
   background: var(--surface-subtle);
   border-bottom: none;
@@ -1575,7 +1575,7 @@ html.dark .wb-status-D {
   width: 100%;
   border-collapse: collapse;
   font-family: var(--font-mono);
-  font-size: 11.3px;
+  font-size: 11px;
   line-height: 1.54;
   table-layout: fixed;
 }
@@ -1634,7 +1634,7 @@ html.dark .wb-diff-row.is-selected {
   width: 100%;
   border-collapse: collapse;
   font-family: var(--font-mono);
-  font-size: 11.1px;
+  font-size: 11px;
   line-height: 1.5;
   table-layout: fixed;
 }
@@ -1660,11 +1660,11 @@ html.dark .wb-diff-row.is-selected {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 11.6px;
+  font-size: 12px;
   z-index: 12;
 }
 html.dark .wb-quote-bar {
-  background: #1b1b20;
+  background: var(--surface-raised);
   box-shadow: var(--shadow-lg), inset 0 1px 0 rgba(255, 255, 255, 0.07);
 }
 .wb-quote-bar.hidden {
@@ -1701,7 +1701,7 @@ html.dark .wb-quote-bar {
   box-shadow: none;
   color: var(--text);
   font: inherit;
-  font-size: 11.8px;
+  font-size: 12px;
   transition: box-shadow 0.14s ease, background 0.14s ease;
 }
 html.dark .wb-files-search-input {
@@ -1746,7 +1746,7 @@ html.dark .wb-files-search-input:focus {
 .wb-tree-row.active {
   background: rgba(24, 24, 27, 0.075);
   color: var(--text);
-  font-weight: 540;
+  font-weight: 500;
 }
 html.dark .wb-tree-row.active {
   background: rgba(255, 255, 255, 0.1);
@@ -1773,7 +1773,7 @@ html.dark .wb-tree-row.active {
   text-overflow: ellipsis;
 }
 .wb-tree-meta {
-  font-size: 10.4px;
+  font-size: 11px;
   color: var(--text-muted);
   font-family: var(--font-mono);
   flex-shrink: 0;
@@ -1792,7 +1792,7 @@ html.dark .wb-tree-row.active {
   width: 100%;
   border-collapse: collapse;
   font-family: var(--font-mono);
-  font-size: 11.6px;
+  font-size: 12px;
   line-height: 1.56;
 }
 .wb-code-row {
@@ -1825,7 +1825,7 @@ html.dark .wb-code-row.is-selected {
 }
 
 /* Zero-dep Syntax Highlighting Tokens (Dark & Light) */
-.tok-kw { color: #7c3aed; font-weight: 540; }
+.tok-kw { color: #7c3aed; font-weight: 500; }
 .tok-str { color: #15803d; }
 .tok-num { color: #b45309; }
 .tok-cm { color: #71717b; font-style: italic; }
@@ -1851,12 +1851,12 @@ html.dark .tok-key { color: #7dd3fc; }
   border-radius: 10px;
   background: var(--surface-subtle);
   padding: 9px 12px;
-  font-size: 11.6px;
+  font-size: 12px;
 }
 .wb-md-toc summary {
   cursor: pointer;
   color: var(--text-secondary);
-  font-weight: 560;
+  font-weight: 500;
 }
 .wb-md-toc-list {
   display: flex;
@@ -1869,7 +1869,7 @@ html.dark .tok-key { color: #7dd3fc; }
   background: transparent;
   color: var(--text-muted);
   font: inherit;
-  font-size: 11.4px;
+  font-size: 11px;
   text-align: left;
   cursor: pointer;
   padding: 2px 4px;
@@ -1938,8 +1938,8 @@ html.dark .tok-key { color: #7dd3fc; }
   background: transparent;
   color: var(--text-muted);
   font: inherit;
-  font-size: 11.4px;
-  font-weight: 460;
+  font-size: 11px;
+  font-weight: 400;
   cursor: pointer;
   white-space: nowrap;
   flex-shrink: 0;
@@ -1959,7 +1959,7 @@ html.dark .wb-filter-pill:hover {
 .wb-filter-pill.active {
   background: var(--topbar-active);
   color: var(--text);
-  font-weight: 520;
+  font-weight: 500;
 }
 html.dark .wb-filter-pill.active {
   background: var(--topbar-active);
@@ -2041,7 +2041,7 @@ html.dark .wb-filter-pill.active {
   min-width: 0;
 }
 .wb-res-row-title {
-  font-size: 12.6px;
+  font-size: 13px;
   font-weight: 500;
   line-height: 1.38;
   color: var(--text);
@@ -2052,7 +2052,7 @@ html.dark .wb-filter-pill.active {
 }
 .wb-res-row.is-secondary .wb-res-row-title {
   font-size: 12px;
-  font-weight: 460;
+  font-weight: 400;
   color: var(--text-secondary);
 }
 .wb-res-pin-dot {
@@ -2068,7 +2068,7 @@ html.dark .wb-filter-pill.active {
   display: flex;
   align-items: center;
   gap: 5px;
-  font-size: 11.2px;
+  font-size: 11px;
   line-height: 1.35;
   color: var(--text-muted);
   min-width: 0;
@@ -2077,7 +2077,7 @@ html.dark .wb-filter-pill.active {
 .wb-res-meta-kind {
   flex-shrink: 0;
   color: var(--text-muted);
-  font-weight: 460;
+  font-weight: 400;
 }
 .wb-res-meta-kind.is-error {
   color: var(--red-fg);
@@ -2119,14 +2119,14 @@ html.dark .wb-filter-pill.active {
 
 .wb-res-quiet-note {
   padding: 14px 10px 6px;
-  font-size: 11.8px;
+  font-size: 12px;
   color: var(--text-muted);
   line-height: 1.5;
 }
 
 .wb-res-inline-meta {
   font-size: 11px;
-  font-weight: 450;
+  font-weight: 400;
   color: var(--text-muted);
   white-space: nowrap;
   flex-shrink: 0;
@@ -2152,7 +2152,7 @@ html.dark .wb-filter-pill.active {
   background: transparent;
   color: var(--text-muted);
   font: inherit;
-  font-size: 11.4px;
+  font-size: 11px;
   text-align: left;
   cursor: pointer;
   transition: background 0.14s var(--ease-soft, ease), color 0.14s var(--ease-soft, ease);
@@ -2185,7 +2185,7 @@ html.dark .wb-filter-pill.active {
   white-space: nowrap;
 }
 .wb-res-process-hint {
-  font-size: 10.8px;
+  font-size: 11px;
   color: var(--text-muted);
   opacity: 0.78;
   margin-left: auto;
@@ -2200,7 +2200,7 @@ html.dark .wb-filter-pill.active {
   border-radius: 12px;
   padding: 12px 14px;
   background: var(--surface);
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.045);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.045);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -2217,7 +2217,7 @@ html.dark .wb-test-banner {
 }
 .wb-test-cmd {
   font-family: var(--font-mono);
-  font-size: 11.4px;
+  font-size: 11px;
   padding: 7px 10px;
   border-radius: 8px;
   background: var(--surface-subtle);
@@ -2230,9 +2230,9 @@ html.dark .wb-test-banner {
   border: none;
   border-radius: 10px;
   background: var(--surface);
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.045);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.045);
   font-family: var(--font-mono);
-  font-size: 11.2px;
+  font-size: 11px;
   line-height: 1.5;
   padding: 11px 12px;
   overflow-x: auto;
@@ -2271,7 +2271,7 @@ html.dark .wb-test-log-line.is-fail {
   border-radius: 10px;
   border: none;
   background: var(--surface);
-  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.07);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.07);
   overflow: hidden;
   cursor: pointer;
   flex-shrink: 0;
@@ -2290,7 +2290,7 @@ html.dark .wb-evidence-thumb {
   background: #000;
 }
 .wb-evidence-thumb span {
-  font-size: 10.4px;
+  font-size: 11px;
   padding: 4px 6px;
   color: var(--text-secondary);
   white-space: nowrap;
@@ -2334,7 +2334,7 @@ html.dark .wb-server-box {
 }
 .wb-server-url {
   font-family: var(--font-mono);
-  font-size: 11.4px;
+  font-size: 11px;
   color: var(--text);
   background: none;
   border: none;
@@ -2360,7 +2360,7 @@ html.dark .wb-server-box {
   background: var(--surface-subtle);
   padding: 9px 10px;
   font-family: var(--font-mono);
-  font-size: 10.8px;
+  font-size: 11px;
   line-height: 1.45;
   max-height: 180px;
   overflow-y: auto;
@@ -2394,8 +2394,8 @@ html.dark .wb-server-logs {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 11.4px;
-  font-weight: 580;
+  font-size: 11px;
+  font-weight: 600;
   color: var(--text-secondary);
 }
 
@@ -2415,8 +2415,8 @@ html.dark .wb-server-logs {
   padding: 0;
   text-align: left;
   font-family: var(--font-mono);
-  font-size: 11.8px;
-  font-weight: 560;
+  font-size: 12px;
+  font-weight: 500;
   color: var(--text);
   cursor: pointer;
   overflow: hidden;
@@ -2445,7 +2445,7 @@ html.dark .wb-server-logs {
 }
 
 .wb-blocked-dev-msg {
-  font-size: 11.5px;
+  font-size: 12px;
   line-height: 1.48;
   color: var(--text-secondary);
 }
@@ -2473,7 +2473,7 @@ html.dark .wb-server-logs {
   background: var(--surface);
   color: var(--text);
   font-family: var(--font-mono);
-  font-size: 11.6px;
+  font-size: 12px;
   transition: box-shadow 0.14s ease;
 }
 html.dark .wb-bind-port-input {
@@ -2482,7 +2482,7 @@ html.dark .wb-bind-port-input {
 .wb-bind-port-input:focus {
   outline: none;
   background: var(--surface);
-  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.07), 0 0 0 1px rgba(24, 24, 27, 0.11);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.07), 0 0 0 1px rgba(24, 24, 27, 0.11);
 }
 html.dark .wb-bind-port-input:focus {
   background: rgba(255, 255, 255, 0.11);
@@ -2491,7 +2491,7 @@ html.dark .wb-bind-port-input:focus {
 
 .wb-server-sub {
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--text-muted);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2504,7 +2504,7 @@ html.dark .wb-bind-port-input:focus {
   text-overflow: ellipsis;
   white-space: nowrap;
   font-family: var(--font-mono);
-  font-size: 10.4px;
+  font-size: 11px;
   color: var(--ov-muted, var(--text-muted));
 }
 
@@ -2748,7 +2748,7 @@ html.dark .wb-browser-more-btn.active {
   box-shadow: none;
   color: var(--text);
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: 12px;
   transition: box-shadow 0.14s ease, background 0.14s ease;
 }
 html.dark .wb-browser-url {
@@ -2799,7 +2799,7 @@ html.dark .wb-browser-url:focus {
   overflow-y: auto;
 }
 html.dark .wb-browser-dropdown {
-  background: #1a1a1f;
+  background: var(--surface-raised);
   border-color: var(--border);
   box-shadow: var(--shadow-lg);
 }
@@ -2832,7 +2832,7 @@ html.dark .wb-browser-dropdown {
 }
 .wb-more-item.active {
   background: var(--topbar-hover);
-  font-weight: 540;
+  font-weight: 500;
 }
 .wb-more-icon {
   width: 15px;
@@ -2854,7 +2854,7 @@ html.dark .wb-browser-dropdown {
   text-overflow: ellipsis;
 }
 .wb-more-meta {
-  font-size: 10.6px;
+  font-size: 11px;
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -2873,7 +2873,7 @@ html.dark .wb-browser-dropdown-divider {
 }
 .wb-browser-new-tab-item {
   color: var(--text-secondary);
-  font-size: 11.6px;
+  font-size: 12px;
 }
 .wb-browser-new-tab-item:hover {
   color: var(--text);
@@ -2889,7 +2889,7 @@ html.dark .wb-browser-dropdown-divider {
   border-radius: 7px;
   border-bottom: none;
   background: var(--surface-subtle);
-  font-size: 11.2px;
+  font-size: 11px;
   color: var(--text-secondary);
   flex-shrink: 0;
 }
@@ -2967,7 +2967,7 @@ html.dark .wb-browser-helper-bar.is-error {
   padding: 24px;
   text-align: center;
   color: var(--text-muted);
-  font-size: 12.2px;
+  font-size: 12px;
 }
 
 .wb-native-stage-placeholder.has-freeze-frame {
@@ -3002,7 +3002,7 @@ html.dark .wb-browser-helper-bar.is-error {
   background: var(--surface-subtle);
   color: var(--text-secondary);
   font-size: 11px;
-  font-weight: 540;
+  font-weight: 500;
   white-space: nowrap;
   flex-shrink: 0;
   box-shadow: none;
@@ -3088,7 +3088,7 @@ html.dark .wb-bg-pill.is-paused:hover:not(:disabled) {
   background: var(--surface-subtle);
   color: var(--text-secondary);
   font-size: 11px;
-  font-weight: 540;
+  font-weight: 500;
   white-space: nowrap;
   flex-shrink: 0;
 }
@@ -3103,13 +3103,13 @@ html.dark .wb-agent-busy-pill {
 .wb-dt-src-tag {
   display: inline-flex;
   align-items: center;
-  height: 15px;
+  height: 17px;
   padding: 0 4px;
   border-radius: 4px;
   background: rgba(24, 24, 27, 0.065);
   color: var(--text-secondary);
-  font-size: 9.8px;
-  font-weight: 560;
+  font-size: 11px;
+  font-weight: 500;
   line-height: 1;
   flex-shrink: 0;
 }
@@ -3217,7 +3217,7 @@ html.dark .wb-devtools-resizer.dragging {
   background: transparent;
   color: var(--text-muted);
   font: inherit;
-  font-size: 11.2px;
+  font-size: 11px;
   font-weight: 500;
   cursor: pointer;
   transition: background 0.12s ease, color 0.12s ease;
@@ -3230,7 +3230,7 @@ html.dark .wb-devtools-resizer.dragging {
   background: var(--surface);
   box-shadow: none;
   color: var(--text);
-  font-weight: 540;
+  font-weight: 500;
 }
 html.dark .wb-devtools-tab.active {
   background: var(--surface-raised);
@@ -3263,7 +3263,7 @@ html.dark .wb-devtools-tab.active {
   background: transparent;
   color: var(--text-muted);
   font: inherit;
-  font-size: 10.6px;
+  font-size: 11px;
   cursor: pointer;
   white-space: nowrap;
   transition: background 0.12s ease, color 0.12s ease;
@@ -3281,7 +3281,7 @@ html.dark .wb-dt-pill:hover {
 .wb-dt-pill.active {
   background: var(--topbar-active);
   color: var(--text);
-  font-weight: 540;
+  font-weight: 500;
 }
 html.dark .wb-dt-pill.active {
   background: var(--topbar-active);
@@ -3291,7 +3291,7 @@ html.dark .wb-dt-pill.active {
 .wb-dt-action-btn {
   height: 22px;
   padding: 0 6px;
-  font-size: 10.6px;
+  font-size: 11px;
 }
 
 .wb-devtools-tools-right {
@@ -3347,7 +3347,7 @@ html.dark .wb-dt-search:focus {
   text-align: center;
   color: var(--text-muted);
   font-family: var(--font-sans);
-  font-size: 11.6px;
+  font-size: 12px;
 }
 
 .wb-dt-row {
@@ -3443,7 +3443,7 @@ html.dark .wb-dt-status.s-err {
 .wb-dt-method {
   font-weight: 600;
   color: var(--text-secondary);
-  font-size: 10.4px;
+  font-size: 11px;
   flex-shrink: 0;
 }
 
@@ -3470,7 +3470,7 @@ html.dark .wb-dt-status.s-err {
   border: none;
   background: var(--surface);
   color: var(--text-secondary);
-  font-size: 10.5px;
+  font-size: 11px;
   white-space: pre-wrap;
   word-break: break-all;
   max-height: 180px;
@@ -3492,12 +3492,12 @@ html.dark .t3-att-chip.t3-att-element {
 }
 .t3-att-element-tag {
   font-family: var(--font-mono);
-  font-size: 10.6px;
-  font-weight: 580;
+  font-size: 11px;
+  font-weight: 600;
   color: var(--text);
 }
 .t3-att-element-note {
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--text-secondary);
   white-space: nowrap;
   overflow: hidden;
@@ -3513,9 +3513,9 @@ html.dark .t3-att-chip.t3-att-element {
   border-radius: 10px;
   border: none;
   background: var(--surface);
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
   color: var(--text);
-  font-size: 11.4px;
+  font-size: 11px;
   text-align: left;
 }
 html.dark .t3-msg-att-element {
@@ -3540,14 +3540,14 @@ html.dark .t3-msg-att-element {
 }
 .t3-msg-att-element-sel {
   font-family: var(--font-mono);
-  font-size: 10.8px;
+  font-size: 11px;
   color: var(--text-secondary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .t3-msg-att-element-note {
-  font-size: 11.2px;
+  font-size: 11px;
   color: var(--text);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3565,13 +3565,9 @@ html.dark .t3-msg-att-element {
 .md-file-ref.is-clickable,
 .wb-chat-link {
   cursor: pointer;
-  border-bottom: 1px dashed rgba(24, 24, 27, 0.28);
+  border-bottom: 1px solid var(--border-strong);
   color: var(--text);
   transition: background 0.1s ease;
-}
-html.dark .md-file-ref.is-clickable,
-html.dark .wb-chat-link {
-  border-bottom-color: rgba(255, 255, 255, 0.28);
 }
 .md-file-ref.is-clickable:hover,
 .wb-chat-link:hover {
@@ -3594,7 +3590,7 @@ html.dark .wb-chat-link {
 
 .wb-members-summary {
   font-size: 12px;
-  font-weight: 560;
+  font-weight: 500;
   color: var(--text-secondary);
   white-space: nowrap;
 }
@@ -3608,8 +3604,8 @@ html.dark .wb-chat-link {
   border-radius: 999px;
   background: rgba(24, 24, 27, 0.06);
   color: var(--text-secondary);
-  font-size: 10.8px;
-  font-weight: 560;
+  font-size: 11px;
+  font-weight: 500;
   white-space: nowrap;
 }
 html.dark .wb-members-busy-pill {
@@ -3620,8 +3616,8 @@ html.dark .wb-members-busy-pill {
 .wb-invite-role-btn {
   height: 28px;
   padding: 0 11px;
-  font-size: 11.8px;
-  font-weight: 560;
+  font-size: 12px;
+  font-weight: 500;
   flex-shrink: 0;
 }
 
@@ -3654,7 +3650,7 @@ html.dark .wb-members-host .gc-team-summary-bar {
   border-radius: 999px;
   padding: 2px 8px;
   background: var(--surface);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
   color: var(--text-secondary);
 }
 
@@ -3746,7 +3742,7 @@ html.dark .wb-members-host .gc-drawer-mini-btn:hover {
   border: none;
   background: rgba(24, 24, 27, 0.09);
   color: var(--text);
-  font-weight: 540;
+  font-weight: 500;
 }
 
 html.dark .wb-members-host .gc-drawer-mini-btn.primary {
@@ -3904,7 +3900,7 @@ html.dark #workbenchPane .gc-drawer-inline-form select:focus {
   .wb-invite-role-btn {
     min-height: 34px;
     padding: 0 12px;
-    font-size: 12.2px;
+    font-size: 12px;
   }
 }
 
@@ -3938,7 +3934,7 @@ html.dark #workbenchPane .gc-drawer-inline-form select:focus {
 .wb-git-mini-btn {
   height: 21px;
   padding: 0 6px;
-  font-size: 10.6px;
+  font-size: 11px;
   background: transparent;
   color: var(--text-muted);
 }
@@ -3969,7 +3965,7 @@ html.dark .wb-git-mini-btn {
   background: transparent;
   color: var(--text);
   font: inherit;
-  font-size: 11.4px;
+  font-size: 11px;
   cursor: pointer;
   transition: background 0.12s ease;
 }
@@ -3997,15 +3993,15 @@ html.dark .wb-git-branch-trigger:hover {
   gap: 6px;
 }
 html.dark .wb-git-branch-popover {
-  background: #1b1b21;
+  background: var(--surface-raised);
 }
 
 .wb-git-branch-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 11.2px;
-  font-weight: 560;
+  font-size: 11px;
+  font-weight: 500;
   color: var(--text-secondary);
   padding: 0 2px;
 }
@@ -4030,7 +4026,7 @@ html.dark .wb-git-branch-popover {
   background: transparent;
   color: var(--text);
   font: inherit;
-  font-size: 11.4px;
+  font-size: 11px;
   text-align: left;
   cursor: pointer;
 }
@@ -4039,7 +4035,7 @@ html.dark .wb-git-branch-popover {
 }
 .wb-git-branch-item.active {
   background: rgba(24, 24, 27, 0.075);
-  font-weight: 560;
+  font-weight: 500;
 }
 html.dark .wb-git-branch-item.active {
   background: rgba(255, 255, 255, 0.1);
@@ -4059,7 +4055,7 @@ html.dark .wb-git-branch-item.active {
   border-radius: 7px;
   background: var(--amber-soft);
   color: var(--amber-fg);
-  font-size: 11.2px;
+  font-size: 11px;
 }
 
 .wb-git-branch-create {
@@ -4080,7 +4076,7 @@ html.dark .wb-git-branch-item.active {
   background: var(--surface-subtle);
   color: var(--text);
   font: inherit;
-  font-size: 11.3px;
+  font-size: 11px;
 }
 
 .wb-commit-panel {
@@ -4107,7 +4103,7 @@ html.dark .wb-git-branch-item.active {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 11.4px;
+  font-size: 11px;
   color: var(--text-secondary);
   cursor: pointer;
   user-select: none;
@@ -4122,8 +4118,8 @@ html.dark .wb-git-branch-item.active {
   border-radius: 999px;
   background: rgba(24, 24, 27, 0.065);
   color: var(--text-secondary);
-  font-size: 10.4px;
-  font-weight: 560;
+  font-size: 11px;
+  font-weight: 500;
   flex-shrink: 0;
 }
 html.dark .wb-diff-comment-pill {
@@ -4157,7 +4153,7 @@ html.dark .wb-diff-comment-pill {
 }
 html.dark .wb-diff-comment-card,
 html.dark .wb-diff-comment-editor {
-  background: #18181d;
+  background: var(--surface);
 }
 
 .wb-diff-comment-head,
@@ -4206,7 +4202,7 @@ html.dark .wb-diff-comment-editor {
   line-height: 1.48;
 }
 html.dark .wb-diff-comment-textarea {
-  background: #121216;
+  background: var(--canvas);
 }
 
 .wb-diff-comment-editor-foot {
@@ -4224,12 +4220,12 @@ html.dark .wb-diff-comment-textarea {
   padding: 7px 10px;
   border-top: 1px solid var(--border);
   background: var(--surface-raised);
-  font-size: 11.6px;
+  font-size: 12px;
   flex-shrink: 0;
   flex-wrap: wrap;
 }
 html.dark .wb-review-queue-bar {
-  background: #18181e;
+  background: var(--surface);
 }
 
 .wb-review-queue-info {
@@ -4259,11 +4255,11 @@ html.dark .wb-review-queue-bar {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  font-size: 11.6px;
+  font-size: 12px;
   z-index: 16;
 }
 html.dark .wb-md-sel-bar {
-  background: #1b1b20;
+  background: var(--surface-raised);
 }
 .wb-md-sel-bar.hidden,
 .wb-md-sel-editor.hidden {
@@ -4308,7 +4304,7 @@ html.dark .wb-md-sel-bar {
   border-radius: 8px;
   background: var(--surface);
   border: 1px solid var(--border);
-  font-size: 11.4px;
+  font-size: 11px;
 }
 .wb-md-ann-quote {
   color: var(--text-muted);
@@ -4343,7 +4339,7 @@ html.dark .wb-md-sel-bar {
 }
 
 .wb-mermaid-badge {
-  font-weight: 560;
+  font-weight: 500;
   color: var(--text-secondary);
 }
 
@@ -4361,7 +4357,7 @@ html.dark .wb-md-sel-bar {
   background: rgba(24, 24, 27, 0.06);
   color: var(--text-secondary);
   font: inherit;
-  font-size: 10.8px;
+  font-size: 11px;
   cursor: pointer;
 }
 html.dark .wb-mermaid-btn {
@@ -4393,7 +4389,7 @@ html.dark .wb-mermaid-btn:hover {
   border: none !important;
   border-radius: 0 !important;
   background: var(--code-bg) !important;
-  font-size: 11.4px !important;
+  font-size: 11px !important;
   overflow-x: auto;
 }
 
@@ -4408,7 +4404,7 @@ html.dark .wb-mermaid-btn:hover {
   stroke-width: 1.5;
 }
 html.dark .mm-node-shape {
-  fill: #1f2028;
+  fill: var(--surface-raised);
   stroke: rgba(255, 255, 255, 0.22);
 }
 .mm-node-inner-line {
@@ -4523,7 +4519,7 @@ html.dark .mm-subgraph-box {
   background: #ffffff;
 }
 .wb-svg-stage.bg-dark {
-  background: #111115;
+  background: #171717;
 }
 
 .wb-svg-canvas {
@@ -4609,7 +4605,7 @@ html.dark .wb-members-view-switch {
   background: transparent;
   color: var(--text-muted);
   font: inherit;
-  font-size: 11.4px;
+  font-size: 11px;
   font-weight: 500;
   line-height: 1;
   cursor: pointer;
@@ -4622,14 +4618,14 @@ html.dark .wb-members-view-switch {
 .wb-members-view-seg.active {
   background: var(--surface);
   color: var(--text);
-  font-weight: 560;
+  font-weight: 500;
 }
 html.dark .wb-members-view-seg.active {
   background: rgba(255, 255, 255, 0.11);
 }
 
 .wb-members-seg-count {
-  font-size: 10.6px;
+  font-size: 11px;
   font-weight: 500;
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
@@ -4682,8 +4678,8 @@ html.dark .wb-members-view-seg.active {
   background: var(--surface-subtle);
   color: var(--text-secondary);
   font: inherit;
-  font-size: 11.4px;
-  font-weight: 480;
+  font-size: 11px;
+  font-weight: 500;
   white-space: nowrap;
   flex-shrink: 0;
   cursor: pointer;
@@ -4696,7 +4692,7 @@ html.dark .wb-members-view-seg.active {
 .wb-role-chip.active {
   background: var(--ink);
   color: var(--ink-inverse);
-  font-weight: 540;
+  font-weight: 500;
 }
 .wb-role-chip.active .status-dot.is-running {
   background: var(--ink-inverse);
@@ -4707,7 +4703,7 @@ html.dark .wb-members-view-seg.active {
 }
 
 .wb-role-chip-count {
-  font-size: 10.4px;
+  font-size: 11px;
   opacity: 0.7;
   font-variant-numeric: tabular-nums;
 }
@@ -4746,7 +4742,7 @@ html.dark .wb-role-info-strip {
 }
 .wb-role-info-name {
   font-size: 12px;
-  font-weight: 580;
+  font-weight: 600;
   color: var(--text);
   min-width: 0;
 }
@@ -4827,7 +4823,7 @@ html.dark .wb-role-info-strip {
   margin: 4px 0;
 }
 .wb-role-msg-scroll .prose {
-  font-size: 12.6px;
+  font-size: 13px;
   line-height: 1.56;
   overflow-wrap: anywhere;
 }
@@ -4855,13 +4851,13 @@ html.dark .wb-role-info-strip {
 }
 .wb-role-empty-title {
   font-size: 13px;
-  font-weight: 560;
+  font-weight: 500;
   color: var(--text-secondary);
 }
 .wb-role-empty-desc {
   margin: 0;
   max-width: 280px;
-  font-size: 11.8px;
+  font-size: 12px;
   line-height: 1.55;
   color: var(--text-muted);
 }
@@ -4886,7 +4882,7 @@ html.dark .wb-role-info-strip {
   display: none !important;
 }
 .wb-role-composer-target-label {
-  font-size: 11.2px;
+  font-size: 11px;
   color: var(--text-muted);
   white-space: nowrap;
   flex-shrink: 0;
@@ -4894,7 +4890,7 @@ html.dark .wb-role-info-strip {
 .wb-role-target-select {
   height: 24px;
   padding: 0 24px 0 8px;
-  font-size: 11.4px;
+  font-size: 11px;
   max-width: min(220px, calc(100% - 36px));
   min-width: 0;
   overflow: hidden;
@@ -4920,7 +4916,7 @@ html.dark .wb-role-info-strip {
   background: var(--surface-subtle);
   color: var(--text);
   font: inherit;
-  font-size: 12.4px;
+  font-size: 12px;
   line-height: 1.45;
   resize: none;
   outline: none;

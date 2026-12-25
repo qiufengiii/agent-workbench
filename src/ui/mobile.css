@@ -31,7 +31,7 @@
   color: var(--text-secondary);
   border-bottom: none;
   font-size: 12px;
-  font-weight: 550;
+  font-weight: 500;
   box-shadow: var(--shadow-sm);
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
@@ -54,7 +54,7 @@ html.native-mac-titlebar:not(.native-mac-fullscreen) .sse-reconnect-banner {
 }
 
 html.dark .sse-reconnect-banner {
-  background: rgba(26, 27, 31, 0.94);
+  background: rgba(33, 33, 33, 0.94);
   color: var(--text-secondary);
 }
 
@@ -64,7 +64,7 @@ html.dark .sse-reconnect-banner {
 }
 
 html.dark .sse-reconnect-banner.is-error {
-  background: rgba(26, 27, 31, 0.94);
+  background: rgba(33, 33, 33, 0.94);
   color: var(--red-fg);
 }
 
@@ -88,8 +88,8 @@ html.dark .sse-reconnect-banner.is-error {
   background: rgba(128, 128, 128, 0.14);
   color: inherit;
   font: inherit;
-  font-size: 11.4px;
-  font-weight: 560;
+  font-size: 11px;
+  font-weight: 500;
   cursor: pointer;
   flex-shrink: 0;
   transition: background 0.12s ease;
@@ -128,7 +128,7 @@ html.dark .sse-reconnect-banner.is-error {
 }
 
 .remote-status-meta {
-  font-size: 11.6px;
+  font-size: 12px;
   color: var(--text-muted);
   display: flex;
   align-items: center;
@@ -176,7 +176,7 @@ html.dark .sse-reconnect-banner.is-error {
   background: var(--surface-card);
 }
 .remote-lan-row.is-selected {
-  background: rgba(24, 24, 27, 0.075);
+  background: rgba(0, 0, 0, 0.075);
 }
 html.dark .remote-lan-row.is-selected {
   background: rgba(255, 255, 255, 0.09);
@@ -257,8 +257,8 @@ html.dark .remote-lan-row.is-selected {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 12.2px;
-  font-weight: 560;
+  font-size: 12px;
+  font-weight: 500;
   color: var(--text-secondary);
 }
 .remote-pair-countdown.is-expired {
@@ -271,7 +271,7 @@ html.dark .remote-lan-row.is-selected {
   background: var(--code-bg);
   border: none;
   font-family: var(--font-mono);
-  font-size: 11.4px;
+  font-size: 11px;
   color: var(--text-secondary);
   word-break: break-all;
   line-height: 1.45;
@@ -307,13 +307,13 @@ html.dark .remote-lan-row.is-selected {
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
-  font-size: 12.4px;
-  font-weight: 560;
+  font-size: 12px;
+  font-weight: 500;
   color: var(--text);
 }
 
 .remote-session-meta {
-  font-size: 11.2px;
+  font-size: 11px;
   color: var(--text-muted);
   display: flex;
   align-items: center;
@@ -655,7 +655,7 @@ html.dark .remote-lan-row.is-selected {
   .gc-act-btn {
     min-height: 28px;
     padding: 0 9px;
-    font-size: 11.5px;
+    font-size: 11px;
   }
 
   .tb-more-item,
@@ -741,7 +741,7 @@ html.dark .remote-lan-row.is-selected {
   .ctrl-chip {
     min-height: 36px;
     padding: 0 10px;
-    font-size: 12.2px;
+    font-size: 12px;
   }
 
   .ar-mode-seg {
@@ -769,7 +769,7 @@ html.dark .remote-lan-row.is-selected {
     min-height: 36px;
     width: 36px;
     height: 36px;
-    border-radius: 10px;
+    border-radius: 999px;
     flex-shrink: 0;
   }
   .send-circle-btn svg {
@@ -1096,7 +1096,7 @@ html.dark .remote-lan-row.is-selected {
   }
 
   .topbar-title {
-    font-size: 13.5px;
+    font-size: 13px;
     min-width: 60px;
     flex: 0 1 auto;
   }
@@ -1142,7 +1142,7 @@ html.dark .remote-lan-row.is-selected {
     min-width: 15px;
     height: 15px;
     padding: 0 4px;
-    font-size: 9.5px;
+    font-size: 10px;
     font-weight: 600;
     border: none;
     box-shadow: 0 0 0 1.5px var(--toolbar);
@@ -1168,7 +1168,7 @@ html.dark .remote-lan-row.is-selected {
     min-width: 15px;
     height: 15px;
     padding: 0 4px;
-    font-size: 9.5px;
+    font-size: 10px;
     font-weight: 600;
     border: none;
     box-shadow: 0 0 0 1.5px var(--toolbar);
@@ -1190,7 +1190,7 @@ html.dark .remote-lan-row.is-selected {
     flex-shrink: 0;
   }
   .gc-topbar-running-count {
-    font-size: 10.6px;
+    font-size: 11px;
   }
   .wb-members-view-seg,
   .wb-role-chip {
@@ -1240,7 +1240,7 @@ html.dark .remote-lan-row.is-selected {
 
   /* Message Stream Mobile Ergonomics */
   .chat-scroll {
-    padding: 12px 10px 16px;
+    padding: 14px 16px 24px;
   }
 
   .chat-column,
@@ -1333,10 +1333,9 @@ html.dark .remote-lan-row.is-selected {
   }
 
   /* Narrow-Viewport Composer Spacing */
-  .composer-dock,
-  .t3-dock {
-    padding: 6px 10px max(8px, env(safe-area-inset-bottom, 0px));
-  }
+  .composer-dock, .t3-dock { padding: 6px 12px max(12px, env(safe-area-inset-bottom, 0px)); }
+
+  .composer-box, .new-chat-pane .t3-composer-box { border-radius: 22px; }
 
   html.keyboard-open .composer-dock,
   html.keyboard-open .t3-dock {
@@ -1508,7 +1507,7 @@ html.dark .remote-lan-row.is-selected {
     color: var(--text);
     font: inherit;
     font-size: 12px;
-    font-weight: 560;
+    font-weight: 500;
     cursor: pointer;
     flex-shrink: 0;
     white-space: nowrap;
@@ -1592,7 +1591,7 @@ html.dark .remote-lan-row.is-selected {
   .ar-dispatch-input:focus {
     outline: none;
     border-color: transparent;
-    box-shadow: 0 1px 6px rgba(15, 23, 42, 0.07), 0 0 0 1px rgba(24, 24, 27, 0.1);
+    box-shadow: 0 1px 6px rgba(0, 0, 0, 0.07), 0 0 0 1px rgba(0, 0, 0, 0.1);
   }
 
   html.dark .input:focus,
@@ -1613,7 +1612,7 @@ html.dark .remote-lan-row.is-selected {
   .mobile-nav-btn:focus-visible,
   .wb-mobile-back-btn:focus-visible {
     outline: none;
-    box-shadow: 0 0 0 1.5px rgba(24, 26, 32, 0.18);
+    box-shadow: 0 0 0 1.5px rgba(0, 0, 0, 0.18);
   }
 
   html.dark .btn:focus-visible,
@@ -1636,7 +1635,7 @@ html.dark .remote-lan-row.is-selected {
   .ar-composer-box.is-agent-mode,
   .ar-composer-box.is-agent-mode:focus-within {
     border-color: transparent;
-    box-shadow: var(--shadow-composer), 0 0 0 1px rgba(24, 24, 27, 0.08);
+    box-shadow: var(--shadow-composer), 0 0 0 1px rgba(0, 0, 0, 0.08);
   }
 
   html.dark .composer-box:focus-within,
@@ -1751,7 +1750,7 @@ html.dark .remote-lan-row.is-selected {
     white-space: nowrap;
     height: 36px;
     padding: 0 11px;
-    font-size: 12.6px;
+    font-size: 13px;
   }
 
   .settings-content-header,
@@ -1920,7 +1919,7 @@ html.dark .remote-lan-row.is-selected {
   }
 
   .auq-option.is-focused:not(.is-selected):focus-visible {
-    background: rgba(24, 24, 27, 0.042);
+    background: rgba(0, 0, 0, 0.042);
   }
 
   html.dark .auq-option.is-focused:not(.is-selected):focus-visible {
@@ -2050,7 +2049,7 @@ html.dark .remote-lan-row.is-selected {
   .wb-remote-mode-btn {
     min-height: 28px;
     padding: 0 9px;
-    font-size: 11.5px;
+    font-size: 11px;
   }
 
   #workbenchPane .rbs-topbar {
@@ -2172,7 +2171,7 @@ html.dark .remote-lan-row.is-selected {
   }
 
   .chat-scroll {
-    padding: 12px 14px 16px;
+    padding: 14px 16px 24px;
     overflow-x: hidden;
   }
 
@@ -2187,13 +2186,13 @@ html.dark .remote-lan-row.is-selected {
     margin-top: 12px;
   }
 
-  /* Unified mobile body scale (15px / 1.62) */
+  /* Unified mobile body scale (15px / 1.66) */
   .gc-main-flat .prose,
   .gc-main-flat .prose p,
   .gc-main-flat .prose li,
   .gc-main-flat .gc-owner-text {
     font-size: 15px;
-    line-height: 1.62;
+    line-height: 1.66;
     letter-spacing: 0;
     font-weight: 400;
     overflow-wrap: anywhere;
@@ -2201,7 +2200,7 @@ html.dark .remote-lan-row.is-selected {
   }
 
   .gc-main-flat .prose p {
-    margin: 0 0 10px;
+    margin: 0 0 12px;
   }
 
   .gc-main-flat .prose p:last-child {
@@ -2211,7 +2210,7 @@ html.dark .remote-lan-row.is-selected {
   /* Smooth mobile heading scale */
   .gc-main-flat .prose .md-h {
     line-height: 1.4;
-    margin: 14px 0 6px;
+    margin: 18px 0 8px;
   }
   .gc-main-flat .prose .md-h:first-child {
     margin-top: 0;
@@ -2234,11 +2233,11 @@ html.dark .remote-lan-row.is-selected {
     margin: 4px 0 4px 14px;
   }
   .gc-main-flat .prose li {
-    margin: 3px 0;
+    margin: 4px 0;
   }
 
   .gc-main-flat .prose .md-quote {
-    font-size: 14.5px;
+    font-size: 14px;
     line-height: 1.58;
     padding-left: 11px;
   }
@@ -2256,7 +2255,7 @@ html.dark .remote-lan-row.is-selected {
   }
   .gc-main-flat .prose pre,
   .gc-main-flat .tool-panel pre {
-    font-size: 12.5px;
+    font-size: 13px;
     line-height: 1.52;
     padding: 10px 12px;
     max-width: 100%;
@@ -2265,7 +2264,7 @@ html.dark .remote-lan-row.is-selected {
     white-space: pre;
   }
   .gc-main-flat .prose pre code {
-    font-size: 12.5px;
+    font-size: 13px;
     padding: 0;
     overflow-wrap: normal;
     word-break: normal;
@@ -2362,7 +2361,7 @@ html.dark .remote-lan-row.is-selected {
     font-size: 13px;
   }
   .gc-main-flat .wl-target {
-    font-size: 12.5px;
+    font-size: 12px;
     white-space: normal;
     overflow: visible;
     text-overflow: clip;
@@ -2370,7 +2369,7 @@ html.dark .remote-lan-row.is-selected {
     word-break: break-word;
   }
   .gc-main-flat .wl-trailing {
-    font-size: 11.5px;
+    font-size: 11px;
     line-height: 1.4;
     margin-top: 1px;
     flex-shrink: 0;
@@ -2439,7 +2438,7 @@ html.dark .remote-lan-row.is-selected {
     width: 100%;
     align-items: flex-start;
     flex-wrap: nowrap;
-    font-size: 13.5px;
+    font-size: 13px;
     line-height: 1.48;
     gap: 6px;
   }
@@ -2461,7 +2460,7 @@ html.dark .remote-lan-row.is-selected {
     margin-top: 1px;
   }
   .gc-main-flat .gc-alloc-flat-reason {
-    font-size: 12.5px;
+    font-size: 12px;
     line-height: 1.48;
     overflow-wrap: anywhere;
   }
@@ -2499,11 +2498,11 @@ html.dark .remote-lan-row.is-selected {
     text-overflow: clip;
     overflow-wrap: anywhere;
     word-break: break-word;
-    font-size: 12.5px;
+    font-size: 12px;
   }
   .gc-main-flat .gc-alloc-flat-state {
     margin-left: auto;
-    font-size: 11.5px;
+    font-size: 11px;
     white-space: nowrap;
     flex-shrink: 0;
   }
@@ -2542,7 +2541,7 @@ html.dark .remote-lan-row.is-selected {
     text-overflow: clip;
     overflow-wrap: anywhere;
     word-break: break-word;
-    font-size: 12.5px;
+    font-size: 12px;
   }
 
   /* Meta bar, quote, dividers, system pills, next-steps & AUQ */
@@ -2556,13 +2555,13 @@ html.dark .remote-lan-row.is-selected {
     min-height: 22px;
     margin-top: 3px;
     gap: 6px;
-    font-size: 11.5px;
+    font-size: 11px;
     line-height: 1.4;
     flex-wrap: wrap;
   }
   .gc-main-flat .gc-msg-time,
   .gc-main-flat .gc-msg-meta-item {
-    font-size: 11.5px;
+    font-size: 11px;
   }
   .gc-main-flat .gc-flat-meta-bar .gc-hover-actions {
     display: none;
@@ -2589,7 +2588,7 @@ html.dark .remote-lan-row.is-selected {
   .gc-main-flat .gc-quote-block {
     flex-wrap: wrap;
     align-items: flex-start;
-    font-size: 12.5px;
+    font-size: 12px;
     line-height: 1.45;
     gap: 2px 6px;
   }
@@ -2602,7 +2601,7 @@ html.dark .remote-lan-row.is-selected {
   }
 
   .gc-main-flat .gc-time-divider span {
-    font-size: 11.5px;
+    font-size: 11px;
     line-height: 1.4;
   }
   .gc-main-flat .gc-system-pill {
@@ -2622,7 +2621,7 @@ html.dark .remote-lan-row.is-selected {
     overflow-wrap: anywhere;
   }
   .auq-question-text {
-    font-size: 14.5px;
+    font-size: 14px;
     line-height: 1.5;
   }
   .auq-inline-hint {

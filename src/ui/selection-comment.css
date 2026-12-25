@@ -53,15 +53,15 @@
   align-items: center;
   gap: 2px;
   padding: 3px;
-  border-radius: 10px;
+  border-radius: 12px;
   border: 1px solid rgba(24, 24, 27, 0.09);
   background: var(--surface);
-  box-shadow: 0 6px 20px -4px rgba(15, 23, 42, 0.11), 0 1px 3px rgba(15, 23, 42, 0.05);
+  box-shadow: 0 6px 20px -4px rgba(0, 0, 0, 0.11), 0 1px 3px rgba(0, 0, 0, 0.05);
 }
 
 html.dark .sc-bar {
   border-color: rgba(255, 255, 255, 0.095);
-  background: #1a1a20;
+  background: var(--surface-raised);
   box-shadow: 0 10px 28px -6px rgba(0, 0, 0, 0.62), 0 2px 6px rgba(0, 0, 0, 0.36);
 }
 
@@ -72,11 +72,11 @@ html.dark .sc-bar {
   height: 28px;
   padding: 0 9px;
   border: none;
-  border-radius: 7px;
+  border-radius: 8px;
   background: transparent;
   color: var(--text-secondary);
   font: inherit;
-  font-size: 12.2px;
+  font-size: 12px;
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
@@ -90,7 +90,7 @@ html.dark .sc-bar {
 
 .sc-bar-btn-primary {
   color: var(--text);
-  font-weight: 540;
+  font-weight: 500;
 }
 
 .sc-bar-btn svg {
@@ -121,15 +121,15 @@ html.dark .sc-bar-sep {
   flex-direction: column;
   gap: 6px;
   padding: 10px 10px 9px;
-  border-radius: 12px;
+  border-radius: 14px;
   border: 1px solid rgba(24, 24, 27, 0.09);
   background: var(--surface);
-  box-shadow: 0 10px 28px -6px rgba(15, 23, 42, 0.13), 0 2px 6px rgba(15, 23, 42, 0.05);
+  box-shadow: 0 10px 28px -6px rgba(0, 0, 0, 0.13), 0 2px 6px rgba(0, 0, 0, 0.05);
 }
 
 html.dark .sc-pop-card {
   border-color: rgba(255, 255, 255, 0.095);
-  background: #17171c;
+  background: var(--surface-raised);
   box-shadow: 0 14px 36px -6px rgba(0, 0, 0, 0.68), 0 2px 8px rgba(0, 0, 0, 0.42);
 }
 
@@ -142,7 +142,7 @@ html.dark .sc-pop-card {
   border-radius: 7px;
   background: var(--surface-subtle);
   color: var(--text-muted);
-  font-size: 11.6px;
+  font-size: 12px;
   line-height: 1.35;
 }
 
@@ -173,7 +173,7 @@ html.dark .sc-pop-quote-row {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  font-size: 10.8px;
+  font-size: 11px;
   color: var(--text-muted);
 }
 
@@ -187,7 +187,7 @@ html.dark .sc-pop-quote-row {
   background: var(--canvas);
   color: var(--text);
   font: inherit;
-  font-size: 12.8px;
+  font-size: 13px;
   line-height: 1.48;
   resize: none;
   outline: none;
@@ -205,7 +205,7 @@ html.dark .sc-pop-quote-row {
 
 html.dark .sc-pop-textarea {
   border-color: rgba(255, 255, 255, 0.085);
-  background: #121216;
+  background: var(--canvas);
 }
 
 html.dark .sc-pop-textarea:focus {
@@ -231,8 +231,8 @@ html.dark .sc-pop-textarea:focus {
   background: transparent;
   color: var(--text-muted);
   font: inherit;
-  font-size: 12.2px;
-  font-weight: 480;
+  font-size: 12px;
+  font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
   transition: background 0.12s ease, color 0.12s ease;
@@ -254,8 +254,8 @@ html.dark .sc-pop-textarea:focus {
   background: var(--ink);
   color: var(--ink-inverse);
   font: inherit;
-  font-size: 12.2px;
-  font-weight: 540;
+  font-size: 12px;
+  font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
   transition: opacity 0.12s ease;
@@ -346,7 +346,7 @@ html.dark .sc-item.is-just-added {
 .sc-item-quote {
   min-width: 0;
   flex: 1;
-  font-size: 11.4px;
+  font-size: 11px;
   line-height: 1.35;
   color: var(--text-muted);
   white-space: nowrap;
@@ -357,7 +357,7 @@ html.dark .sc-item.is-just-added {
 .sc-item-author {
   flex-shrink: 0;
   max-width: 84px;
-  font-size: 10.6px;
+  font-size: 11px;
   color: var(--text-muted);
   opacity: 0.8;
   white-space: nowrap;
@@ -428,7 +428,7 @@ html.dark .sc-item-comment-wrap:focus-visible {
 
 .sc-item-comment {
   display: block;
-  font-size: 12.4px;
+  font-size: 12px;
   line-height: 1.45;
   color: var(--text);
   white-space: pre-wrap;
@@ -438,7 +438,7 @@ html.dark .sc-item-comment-wrap:focus-visible {
 .sc-item-comment.is-empty {
   color: var(--text-muted);
   opacity: 0.72;
-  font-size: 11.8px;
+  font-size: 12px;
 }
 
 /* Inline Editor */
@@ -461,7 +461,7 @@ html.dark .sc-item-comment-wrap:focus-visible {
   background: var(--canvas);
   color: var(--text);
   font: inherit;
-  font-size: 12.4px;
+  font-size: 12px;
   line-height: 1.45;
   resize: none;
   outline: none;
@@ -474,7 +474,7 @@ html.dark .sc-item-comment-wrap:focus-visible {
 
 html.dark .sc-edit-input {
   border-color: rgba(255, 255, 255, 0.16);
-  background: #121216;
+  background: var(--canvas);
 }
 
 .sc-edit-actions {
@@ -495,8 +495,8 @@ html.dark .sc-edit-input {
   background: transparent;
   color: var(--text-muted);
   font: inherit;
-  font-size: 11.4px;
-  font-weight: 480;
+  font-size: 11px;
+  font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
   transition: background 0.12s ease, color 0.12s ease, opacity 0.12s ease;
@@ -510,7 +510,7 @@ html.dark .sc-edit-input {
 .sc-mini-btn-primary {
   background: var(--ink);
   color: var(--ink-inverse);
-  font-weight: 540;
+  font-weight: 500;
 }
 
 .sc-mini-btn-primary:hover {

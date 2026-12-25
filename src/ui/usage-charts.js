@@ -274,7 +274,7 @@
     return `<div class="up-chart-wrap" data-up-chart="context">`
       + `<svg class="up-svg up-ctx-svg" viewBox="0 0 ${width} ${height}" width="100%" preserveAspectRatio="xMidYMid meet" role="img" aria-label="会话上下文水位折线图">`
       + `${grid}<line class="up-ctx-warn-line" x1="${padL}" y1="${warnY}" x2="${width - padR}" y2="${warnY}" stroke="var(--amber)" stroke-opacity="0.55" stroke-width="1" stroke-dasharray="4 3" />`
-      + `<text class="up-ctx-warn-label" x="${padL + 4}" y="${(Number(warnY) - 4).toFixed(1)}" text-anchor="start" style="paint-order:stroke;stroke:var(--surface-raised, var(--surface, #141518));stroke-width:3px;stroke-linejoin:round">80% 警戒</text>${marks}${pathEls}${dots}</svg>`
+      + `<text class="up-ctx-warn-label" x="${padL + 4}" y="${(Number(warnY) - 4).toFixed(1)}" text-anchor="start" style="paint-order:stroke;stroke:var(--surface-raised, var(--surface, #212121));stroke-width:3px;stroke-linejoin:round">80% 警戒</text>${marks}${pathEls}${dots}</svg>`
       + `<div class="up-chart-tooltip" role="tooltip" hidden></div></div>`;
   }
 

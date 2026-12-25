@@ -299,14 +299,14 @@ test("mobile flat main chat enforces text-size-adjust, unified type scale, flex 
   assert.ok(mobileStart >= 0, "mobile flat typography block present");
   const mobileFlat = mobileCss.slice(mobileStart);
 
-  // Unified type scale: 15px/1.62 body, 17/16/15/14 headings, 13px inline code, 12.5px code blocks, 13px process rows
-  assert.match(mobileFlat, /\.gc-main-flat \.gc-owner-text\s*\{[^}]*font-size:\s*15px;[^}]*line-height:\s*1\.62;/s);
+  // Unified type scale: 15px/1.66 body, 17/16/15/14 headings, 13px inline code, 13px code blocks, 13px process rows
+  assert.match(mobileFlat, /\.gc-main-flat \.gc-owner-text\s*\{[^}]*font-size:\s*15px;[^}]*line-height:\s*1\.66;/s);
   assert.match(mobileFlat, /\.gc-main-flat \.prose \.md-h1\s*\{\s*font-size:\s*17px;\s*\}/);
   assert.match(mobileFlat, /\.gc-main-flat \.prose \.md-h2\s*\{\s*font-size:\s*16px;\s*\}/);
   assert.match(mobileFlat, /\.gc-main-flat \.prose \.md-h3\s*\{\s*font-size:\s*15px;\s*\}/);
   assert.match(mobileFlat, /\.gc-main-flat \.prose \.md-h4\s*\{\s*font-size:\s*14px;\s*\}/);
   assert.match(mobileFlat, /\.gc-main-flat \.prose code\s*\{[^}]*font-size:\s*13px;/s);
-  assert.match(mobileFlat, /\.gc-main-flat \.prose pre,\s*\.gc-main-flat \.tool-panel pre\s*\{[^}]*font-size:\s*12\.5px;[^}]*overflow-x:\s*auto;/s);
+  assert.match(mobileFlat, /\.gc-main-flat \.prose pre,\s*\.gc-main-flat \.tool-panel pre\s*\{[^}]*font-size:\s*13px;[^}]*overflow-x:\s*auto;/s);
   assert.match(mobileFlat, /\.gc-main-flat \.prose pre code\s*\{[^}]*white-space:\s*pre;/s);
 
   // Flex containment and overflow-wrap on process / allocation / action strips (no nowrap squeeze)

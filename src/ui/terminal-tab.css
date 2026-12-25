@@ -1,6 +1,6 @@
 /* ==========================================================================
    Agent Workbench — Native-Grade Built-in Terminal (xterm.js + WS PTY)
-   Calm Monochrome · Edge-to-Edge · Light (#fafafa) & Dark (#0d0d10)
+   Calm Monochrome · Edge-to-Edge · Neutral Light & Dark Surfaces
    ========================================================================== */
 
 .kt-root {
@@ -10,11 +10,11 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  background: #fafafa;
+  background: var(--surface-raised);
 }
 
 html.dark .kt-root {
-  background: #0d0d10;
+  background: var(--sidebar);
 }
 
 /* ==================== Minimal ~32px Topbar ==================== */
@@ -27,14 +27,14 @@ html.dark .kt-root {
   height: 32px;
   min-height: 32px;
   padding: 0 8px;
-  background: var(--canvas, #ffffff);
-  border-bottom: 1px solid var(--border, rgba(24, 24, 27, 0.065));
+  background: var(--canvas);
+  border-bottom: 1px solid var(--border);
   flex-shrink: 0;
 }
 
 html.dark .kt-topbar {
-  background: #0d0d10;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  background: var(--sidebar);
+  border-bottom: 1px solid var(--border);
 }
 
 .kt-topbar-left {
@@ -68,8 +68,8 @@ html.dark .kt-topbar {
   border: none;
   border-radius: 6px;
   background: transparent;
-  color: var(--text-muted, #676771);
-  font-size: 11.5px;
+  color: var(--text-muted);
+  font-size: 12px;
   line-height: 1;
   cursor: pointer;
   white-space: nowrap;
@@ -78,19 +78,19 @@ html.dark .kt-topbar {
 }
 
 .kt-session-tab:hover {
-  background: var(--topbar-hover, rgba(24, 24, 27, 0.055));
-  color: var(--text, #18181b);
+  background: var(--topbar-hover);
+  color: var(--text);
 }
 
 .kt-session-tab.active {
-  background: var(--topbar-active, rgba(24, 24, 27, 0.085));
-  color: var(--text, #18181b);
-  font-weight: 540;
+  background: var(--topbar-active);
+  color: var(--text);
+  font-weight: 500;
 }
 
 html.dark .kt-session-tab.active {
-  background: rgba(255, 255, 255, 0.09);
-  color: var(--text, #f5f5f5);
+  background: var(--topbar-active);
+  color: var(--text);
 }
 
 .kt-session-tab.is-exited .kt-session-title {
@@ -111,12 +111,12 @@ html.dark .kt-session-tab.active {
 }
 
 .kt-dot.is-running {
-  background: var(--green, #16a34a);
+  background: var(--green);
   opacity: 0.85;
 }
 
 .kt-dot.is-exited {
-  background: var(--text-muted, #676771);
+  background: var(--text-muted);
   opacity: 0.42;
 }
 
@@ -131,7 +131,7 @@ html.dark .kt-session-tab.active {
   border: none;
   border-radius: 4px;
   background: transparent;
-  color: var(--text-muted, #676771);
+  color: var(--text-muted);
   opacity: 0;
   pointer-events: none;
   cursor: pointer;
@@ -152,13 +152,13 @@ html.dark .kt-session-tab.active {
 .kt-session-tab.active:hover .kt-session-close,
 .kt-session-close:hover {
   opacity: 1 !important;
-  background: var(--topbar-hover, rgba(24, 24, 27, 0.08));
-  color: var(--text, #18181b);
+  background: var(--topbar-hover);
+  color: var(--text);
 }
 
 html.dark .kt-session-close:hover {
-  background: rgba(255, 255, 255, 0.1);
-  color: var(--text, #f5f5f5);
+  background: var(--topbar-hover);
+  color: var(--text);
 }
 
 /* Icon-only topbar controls */
@@ -172,20 +172,20 @@ html.dark .kt-session-close:hover {
   border: none;
   border-radius: 6px;
   background: transparent;
-  color: var(--icon-muted, #6e6e78);
+  color: var(--icon-muted);
   cursor: pointer;
   flex-shrink: 0;
   transition: background 0.12s ease, color 0.12s ease, opacity 0.12s ease;
 }
 
 .kt-icon-btn:hover:not(:disabled) {
-  background: var(--topbar-hover, rgba(24, 24, 27, 0.06));
-  color: var(--text, #18181b);
+  background: var(--topbar-hover);
+  color: var(--text);
 }
 
 html.dark .kt-icon-btn:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.08);
-  color: var(--text, #f5f5f5);
+  background: var(--topbar-hover);
+  color: var(--text);
 }
 
 .kt-icon-btn:disabled {
@@ -210,24 +210,24 @@ html.dark .kt-icon-btn:hover:not(:disabled) {
   padding: 8px 12px;
   border: none;
   font-size: 12px;
-  background: var(--surface-subtle, #f2f3f5);
-  color: var(--text-secondary, #4a4a54);
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
   flex-shrink: 0;
 }
 
 html.dark .kt-banner {
-  background: var(--surface-subtle, #16161a);
-  color: var(--text-secondary, #c0c0c7);
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
 }
 
 .kt-banner.is-error {
-  background: var(--red-soft, #fcebec);
-  color: var(--red-fg, #c10007);
+  background: var(--red-soft);
+  color: var(--red-fg);
 }
 
 html.dark .kt-banner.is-error {
-  background: var(--red-soft, rgba(220, 38, 38, 0.14));
-  color: var(--red-fg, #fca5a5);
+  background: var(--red-soft);
+  color: var(--red-fg);
 }
 
 .kt-banner.hidden {
@@ -242,10 +242,10 @@ html.dark .kt-banner.is-error {
   padding: 0 9px;
   border: none;
   border-radius: 6px;
-  background: var(--topbar-active, rgba(24, 24, 27, 0.08));
-  color: var(--text, #18181b);
+  background: var(--topbar-active);
+  color: var(--text);
   font: inherit;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
@@ -253,8 +253,8 @@ html.dark .kt-banner.is-error {
 }
 
 html.dark .kt-banner-btn {
-  background: rgba(255, 255, 255, 0.1);
-  color: var(--text, #f5f5f5);
+  background: var(--topbar-active);
+  color: var(--text);
 }
 
 .kt-banner-btn:hover {
@@ -271,14 +271,14 @@ html.dark .kt-banner-btn {
   overflow: hidden;
   padding: 6px 6px 6px 10px;
   box-sizing: border-box;
-  background: #fafafa;
-  color: #18181b;
+  background: var(--surface-raised);
+  color: var(--text);
   outline: none;
 }
 
 html.dark .kt-viewport {
-  background: #0d0d10;
-  color: #e4e4e7;
+  background: var(--sidebar);
+  color: var(--text);
 }
 
 .kt-term-pane {
@@ -339,16 +339,16 @@ html.dark .kt-viewport .xterm .xterm-viewport::-webkit-scrollbar-thumb:hover {
 
 /* Chinese/CJK IME composition overlay synced to light/dark theme */
 .kt-viewport .xterm .composition-view {
-  background: #ffffff;
-  color: #18181b;
+  background: var(--surface);
+  color: var(--text);
   border-radius: 3px;
   padding: 0 2px;
-  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.14);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.14);
 }
 
 html.dark .kt-viewport .xterm .composition-view {
-  background: #1c1c22;
-  color: #f5f5f5;
+  background: var(--surface-raised);
+  color: var(--text);
   box-shadow: 0 1px 6px rgba(0, 0, 0, 0.45);
 }
 
@@ -357,7 +357,7 @@ html.dark .kt-viewport .xterm .composition-view {
 .kt-viewport.is-fallback {
   overflow: auto;
   font-family: "SF Mono", Menlo, Monaco, "JetBrains Mono", ui-monospace, Consolas, monospace;
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 1.42;
   cursor: text;
   user-select: text;
@@ -381,6 +381,6 @@ html.dark .kt-viewport.is-fallback {
 }
 
 .kt-placeholder {
-  color: var(--text-muted, #71717a);
+  color: var(--text-muted);
   opacity: 0.7;
 }
