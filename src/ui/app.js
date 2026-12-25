@@ -781,6 +781,42 @@ function isSafeFileUrl(rawUrl) {
   return /^file:\/\/[^\s<>'"\u0000-\u001f]+$/i.test(u);
 }
 
+const MD_IMG_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp|svg|ico|avif)$/i;
+const MD_API_IMG_RE = /^\/api\/(?:attachments\/[^\s"'<>]+|chats\/[^/\s"'<>]+\/files\/raw\?[^\s"'<>#]+(?:#[^\s"'<>]*)?)$/;
+function joinMarkdownBasePath(baseDir, relPath) {
+  const b = String(baseDir ?? "").trim().replace(/\\/g, "/"), r = String(relPath ?? "").trim().replace(/\\/g, "/");
+  if (!b) return r;
+  const isAbs = b.startsWith("/"), isHome = b === "~" || b.startsWith("~/"), out = [];
+  for (const seg of `${isHome ? b.slice(2) : isAbs ? b.slice(1) : b}/${r}`.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") { if (out.length && out[out.length - 1] !== "..") out.pop(); else if (!isAbs) out.push(".."); } else out.push(seg);
+  }
+  return (isAbs ? "/" : isHome ? "~/" : "") + out.join("/");
+}
+function resolveSafeMarkdownImage(rawImgUrl, mdCtx = null) {
+  const raw = String(rawImgUrl ?? "").trim();
+  if (!raw) return null;
+  if (/^(?:javascript|vbscript|data):/i.test(raw)) return { blocked: true };
+  if (/[\u0000-\u001f\u007f<>'"]/.test(raw)) return null;
+  if (isSafeHttpUrl(raw)) return { src: raw, kind: "http", openPath: "", name: "" };
+  if (raw.startsWith("//")) return null;
+  if (raw.startsWith("/api/")) {
+    let p = raw.split("#")[0].split("?")[0]; try { p = decodeURIComponent(p); } catch {}
+    return MD_API_IMG_RE.test(raw) && !/[\u0000-\u001f\u007f]/.test(p) && !/(?:^|\/)\.\.(?:\/|$)/.test(p.replace(/\\/g, "/")) ? { src: raw, kind: "api", openPath: "", name: "" } : null;
+  }
+  let rawLocal = "";
+  if (/^file:\/\/(?:localhost)?\//i.test(raw)) rawLocal = raw.replace(/^file:\/\/(?:localhost)?/i, "").split("#")[0].split("?")[0];
+  else if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) return null;
+  else rawLocal = raw.split("#")[0].split("?")[0];
+  let localPath = rawLocal;
+  try { localPath = decodeURIComponent(rawLocal); } catch {}
+  if (!localPath || /[\u0000-\u001f\u007f]/.test(localPath) || !MD_IMG_EXT_RE.test(localPath)) return null;
+  const resolved = !localPath.startsWith("/") && !localPath.startsWith("~/") && mdCtx?.baseDir ? joinMarkdownBasePath(mdCtx.baseDir, localPath) : localPath;
+  const cid = mdCtx?.chatId ? String(mdCtx.chatId).trim() : "";
+  if (!cid) return null;
+  return { src: `/api/chats/${encodeURIComponent(cid)}/files/raw?path=${encodeURIComponent(resolved)}`, kind: "local", openPath: resolved, name: resolved.slice(resolved.lastIndexOf("/") + 1) };
+}
+
 function findMatchingCodeSpanEnd(str, startIdx, tickCount) {
   let j = startIdx;
   while (j < str.length) {
@@ -1048,7 +1084,7 @@ function trimBareUrlSuffix(rawCandidate) {
   return { url, suffix };
 }
 
-function renderSafeInlineMarkdown(rawLine, { allowBrTag = false, allowHtmlWhitelist = true, sharedTokens = null } = {}) {
+function renderSafeInlineMarkdown(rawLine, { allowBrTag = false, allowHtmlWhitelist = true, sharedTokens = null, mdCtx = null } = {}) {
   const input = sharedTokens ? String(rawLine ?? "") : String(rawLine ?? "").replace(/\u0000/g, "");
   if (!input) return "";
 
@@ -1096,6 +1132,7 @@ function renderSafeInlineMarkdown(rawLine, { allowBrTag = false, allowHtmlWhitel
           allowBrTag,
           allowHtmlWhitelist: false,
           sharedTokens: tokens,
+          mdCtx,
         });
         return stash(`<span class="md-font-color" style="color:${esc(safeColor)}">${innerHtml}</span>`);
       },
@@ -1105,6 +1142,7 @@ function renderSafeInlineMarkdown(rawLine, { allowBrTag = false, allowHtmlWhitel
         allowBrTag,
         allowHtmlWhitelist: false,
         sharedTokens: tokens,
+        mdCtx,
       });
       return stash(`<u>${innerHtml}</u>`);
     });
@@ -1124,13 +1162,13 @@ function renderSafeInlineMarkdown(rawLine, { allowBrTag = false, allowHtmlWhitel
             const alt = restoreMarkdownTokens(s.slice(i + 3, altEnd), tokens).trim();
             const imgUrl = unescapeMarkdownUrl(imgDest.rawDest);
             const linkUrl = unescapeMarkdownUrl(linkDest.rawDest);
-            if (isSafeHttpUrl(imgUrl) && isSafeHttpUrl(linkUrl)) {
-              scanned += stash(
-                `<a class="md-img-link" href="${esc(linkUrl)}" target="_blank" rel="noopener" data-wb-open-url="${esc(linkUrl)}"><img class="md-img" src="${esc(imgUrl)}" alt="${esc(alt || "图片")}" loading="lazy" /></a>`,
-              );
-              i = linkDest.endIdx;
-              continue;
-            }
+            const imgRes = resolveSafeMarkdownImage(imgUrl, mdCtx);
+            if (imgRes && !imgRes.blocked) {
+              const imgLabel = alt || imgRes.name || "图片", pathAttr = imgRes.openPath ? ` data-md-img-path="${esc(imgRes.openPath)}"` : "";
+              if (isSafeHttpUrl(linkUrl)) { scanned += stash(`<a class="md-img-link" href="${esc(linkUrl)}" target="_blank" rel="noopener" data-wb-open-url="${esc(linkUrl)}"><img class="md-img" src="${esc(imgRes.src)}" alt="${esc(imgLabel)}" loading="lazy"${pathAttr} /></a>`); i = linkDest.endIdx; continue; }
+              const linkRes = resolveSafeMarkdownImage(linkUrl, mdCtx);
+              if (linkRes) { scanned += stash(`<img class="md-img" src="${esc(imgRes.src)}" alt="${esc(imgLabel)}" loading="lazy" data-preview-img="${esc(linkRes.blocked ? imgRes.src : linkRes.src)}" data-preview-name="${esc(imgLabel)}"${pathAttr} />`); i = linkDest.endIdx; continue; }
+            } else if (imgRes?.blocked) { scanned += stash(esc(alt || "")); i = linkDest.endIdx; continue; }
           }
         }
       }
@@ -1144,17 +1182,9 @@ function renderSafeInlineMarkdown(rawLine, { allowBrTag = false, allowHtmlWhitel
         if (imgDest) {
           const alt = restoreMarkdownTokens(s.slice(i + 2, altEnd), tokens).trim();
           const imgUrl = unescapeMarkdownUrl(imgDest.rawDest);
-          if (isSafeHttpUrl(imgUrl)) {
-            scanned += stash(`<img class="md-img" src="${esc(imgUrl)}" alt="${esc(alt || "图片")}" loading="lazy" />`);
-            i = imgDest.endIdx;
-            continue;
-          }
-          // Unsafe image URI (e.g. javascript:/data:): drop URI safely, keep plain alt text
-          if (/^(?:javascript|vbscript|data):/i.test(imgUrl)) {
-            scanned += stash(esc(alt || ""));
-            i = imgDest.endIdx;
-            continue;
-          }
+          const imgRes = resolveSafeMarkdownImage(imgUrl, mdCtx);
+          if (imgRes?.blocked) { scanned += stash(esc(alt || "")); i = imgDest.endIdx; continue; }
+          if (imgRes) { const imgLabel = alt || imgRes.name || "图片", pathAttr = imgRes.openPath ? ` data-md-img-path="${esc(imgRes.openPath)}"` : ""; scanned += stash(`<img class="md-img" src="${esc(imgRes.src)}" alt="${esc(imgLabel)}" loading="lazy" data-preview-img="${esc(imgRes.src)}" data-preview-name="${esc(imgLabel)}"${pathAttr} />`); i = imgDest.endIdx; continue; }
         }
       }
     }
@@ -1233,14 +1263,14 @@ function measureMarkdownIndent(ws) {
   return n;
 }
 
-function renderSafeMarkdownBlocks(lines, depth = 0) {
+function renderSafeMarkdownBlocks(lines, depth = 0, mdCtx = null) {
   const out = [];
   const listStack = []; // { tag: "ul" | "ol", indent: number, liOpen: boolean }
   let para = [];
 
   const flushPara = () => {
     if (para.length) {
-      out.push(`<p>${para.map((l) => renderSafeInlineMarkdown(l)).join("<br />")}</p>`);
+      out.push(`<p>${para.map((l) => renderSafeInlineMarkdown(l, { mdCtx })).join("<br />")}</p>`);
       para = [];
     }
   };
@@ -1283,7 +1313,7 @@ function renderSafeMarkdownBlocks(lines, depth = 0) {
       }
     }
     const curTop = listStack[listStack.length - 1];
-    out.push(`<li>${renderSafeInlineMarkdown(content)}`);
+    out.push(`<li>${renderSafeInlineMarkdown(content, { mdCtx })}`);
     curTop.liOpen = true;
   };
 
@@ -1398,7 +1428,7 @@ function renderSafeMarkdownBlocks(lines, depth = 0) {
         const thHtml = headerCells
           .map((cell, idx) => {
             const cls = aligns[idx] ? ` class="md-align-${aligns[idx]}"` : "";
-            return `<th${cls}>${renderSafeInlineMarkdown(cell, { allowBrTag: true })}</th>`;
+            return `<th${cls}>${renderSafeInlineMarkdown(cell, { allowBrTag: true, mdCtx })}</th>`;
           })
           .join("");
         const tbodyHtml = bodyRows.length
@@ -1408,7 +1438,7 @@ function renderSafeMarkdownBlocks(lines, depth = 0) {
                   `<tr>${row
                     .map((cell, idx) => {
                       const cls = aligns[idx] ? ` class="md-align-${aligns[idx]}"` : "";
-                      return `<td${cls}>${renderSafeInlineMarkdown(cell, { allowBrTag: true })}</td>`;
+                      return `<td${cls}>${renderSafeInlineMarkdown(cell, { allowBrTag: true, mdCtx })}</td>`;
                     })
                     .join("")}</tr>`,
               )
@@ -1427,7 +1457,7 @@ function renderSafeMarkdownBlocks(lines, depth = 0) {
       const rawLvl = heading[1].length;
       const lvl = rawLvl >= 4 ? 4 : rawLvl;
       const tag = lvl === 1 ? "h2" : lvl === 2 ? "h3" : "h4";
-      out.push(`<${tag} class="md-h md-h${lvl}">${renderSafeInlineMarkdown(heading[2])}</${tag}>`);
+      out.push(`<${tag} class="md-h md-h${lvl}">${renderSafeInlineMarkdown(heading[2], { mdCtx })}</${tag}>`);
       i++;
       continue;
     }
@@ -1446,8 +1476,8 @@ function renderSafeMarkdownBlocks(lines, depth = 0) {
       }
       const innerHtml =
         depth < 3
-          ? renderSafeMarkdownBlocks(quoteLines, depth + 1)
-          : quoteLines.map((ql) => `<p>${renderSafeInlineMarkdown(ql)}</p>`).join("");
+          ? renderSafeMarkdownBlocks(quoteLines, depth + 1, mdCtx)
+          : quoteLines.map((ql) => `<p>${renderSafeInlineMarkdown(ql, { mdCtx })}</p>`).join("");
       out.push(`<blockquote class="md-quote">${innerHtml}</blockquote>`);
       continue;
     }
@@ -1537,19 +1567,23 @@ function renderSafeMarkdown(rawText, opts = null) {
   const needsNorm = input.indexOf("\r") !== -1 || input.indexOf("\u0000") !== -1;
   const raw = needsNorm ? input.replace(/\r\n?/g, "\n").replace(/\u0000/g, "") : input;
   const bypassCache = Boolean(opts && opts.bypassCache);
+  const chatId = opts && opts.chatId ? String(opts.chatId).trim() : "";
+  const baseDir = opts && opts.baseDir ? String(opts.baseDir).trim() : "";
+  const mdCtx = chatId || baseDir ? { chatId, baseDir } : null;
   if (!bypassCache && raw.length <= _MD_CACHE_MAX_ITEM_CHARS) {
-    const hit = _mdLru.entries[raw];
+    const cacheKey = mdCtx ? `\u0000${chatId.length}:${chatId}\u0000${baseDir.length}:${baseDir}\u0000${raw}` : raw;
+    const hit = _mdLru.entries[cacheKey];
     if (hit !== undefined) {
       _mdLruTouch(hit);
       return hit.v;
     }
     if (!raw.trim()) return "";
-    const html = renderSafeMarkdownBlocks(raw.split("\n"), 0);
-    _mdLruSet(raw, html);
+    const html = renderSafeMarkdownBlocks(raw.split("\n"), 0, mdCtx);
+    _mdLruSet(cacheKey, html);
     return html;
   }
   if (!raw.trim()) return "";
-  return renderSafeMarkdownBlocks(raw.split("\n"), 0);
+  return renderSafeMarkdownBlocks(raw.split("\n"), 0, mdCtx);
 }
 
 const _plainSummaryCache = Object.create(null);
@@ -9258,7 +9292,7 @@ function renderLiveMemberBubbleHtml(chat, m, { isParallel = false, idPrefix = "g
   const fallbackTypingText = normalizeLiveActivityText(rt.lastActivity) || "正在思考与执行...";
   const proseSig = displayStreamText ? `${displayStreamText.length}:${displayStreamText.slice(-24)}` : "";
   const streamProseHtml = displayStreamText
-    ? `<div class="prose">${renderMainStreamMarkdownSafe(displayStreamText)}</div>`
+    ? `<div class="prose">${renderMainStreamMarkdownSafe(displayStreamText, { chatId: chat.id })}</div>`
     : "";
   const showRoleBadge = shouldShowRoleBadge({ label: m.label, roleTag: m.roleTag || m.role });
   const progressHtml = renderLiveProgressBlockHtml(chat, m);
@@ -9443,8 +9477,8 @@ function stripMainStreamProtocolTail(text) {
   return stripStreamingProtocolTailFallback(text);
 }
 
-function renderMainStreamMarkdownSafe(text) {
-  if (typeof renderSafeMarkdown === "function") return renderSafeMarkdown(text);
+function renderMainStreamMarkdownSafe(text, opts = null) {
+  if (typeof renderSafeMarkdown === "function") return renderSafeMarkdown(text, opts);
   return `<p>${esc(text).replace(/\n/g, "<br>")}</p>`;
 }
 
@@ -9584,8 +9618,9 @@ function patchFlatLiveMemberElement(existingEl, container, chat, m, { isParallel
           if (inner) perf.renderStreamingMarkdown(chat.id, m.id, inner, displayStreamText, { renderMarkdownFn: renderSafeMarkdown, isFinal: false });
           else proseSlot.innerHTML = "";
         } else {
-          proseSlot.innerHTML = displayStreamText ? `<div class="prose">${renderSafeMarkdown(displayStreamText, { bypassCache: true })}</div>` : "";
+          proseSlot.innerHTML = displayStreamText ? `<div class="prose">${renderSafeMarkdown(displayStreamText, { bypassCache: true, chatId: chat.id })}</div>` : "";
         }
+        if (typeof bindImagePreviewClicks === "function") bindImagePreviewClicks(proseSlot);
         dirty = true;
       } else if (prevCached === undefined) {
         proseSlot._lastRenderedDisplayText = displayStreamText;
@@ -10147,7 +10182,7 @@ function updateLiveAreaForSlot(slotName, container, view, { skipAutoScroll = fal
     _sc.read(() => { const h = scroller.scrollHeight; _sc.write(() => { if (typeof setTimelineScrollTopProgrammatic === "function") setTimelineScrollTopProgrammatic(scroller, h, { toBottom: true }); else scroller.scrollTop = h; saveTimelineScrollState?.(container, { slotName }); }); });
   } else { _doAutoScroll(); }
   if (bar && busyMembers.length) bindWorkbenchChatLinks(bar, chat.id);
-  for (const lr of updatedLiveRoots) bindWorkbenchChatLinks(lr, chat.id);
+  for (const lr of updatedLiveRoots) { bindWorkbenchChatLinks(lr, chat.id); if (typeof bindImagePreviewClicks === "function") bindImagePreviewClicks(lr); }
   window.AgentWorkbench?.onLiveTick?.(chat);
 }
 
@@ -10895,7 +10930,7 @@ function renderWorkerCardBodyHtml({
           </div>
           ${quoteHtml}
           ${resolvedWorkLogHtml}
-          <div class="prose">${renderSafeMarkdown(item.text)}</div>
+          <div class="prose">${renderSafeMarkdown(item.text, { chatId: chat?.id })}</div>
           ${resolvedActionsHtml}
           <div class="gc-worker-body-footer">
             <button type="button" class="gc-worker-collapse-footer-btn" data-worker-card-trigger="${esc(item.id)}" data-worker-toggle-btn>
@@ -13399,14 +13434,32 @@ function renderMessageAttachmentsHtml(attachments) {
 }
 
 function bindImagePreviewClicks(root) {
-  if (!root) return;
+  if (!root || typeof root.querySelectorAll !== "function") return;
   root.querySelectorAll("[data-preview-img]").forEach((btn) => {
     if (btn.dataset.boundPreview) return;
     btn.dataset.boundPreview = "1";
-    btn.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      openImageLightbox(btn.getAttribute("data-preview-img"), btn.getAttribute("data-preview-name"));
-    });
+    btn.addEventListener("click", (ev) => { if (!btn.dataset.mdImgFailed) { ev.stopPropagation(); openImageLightbox(btn.getAttribute("data-preview-img"), btn.getAttribute("data-preview-name")); } });
+  });
+  root.querySelectorAll("img.md-img").forEach((img) => {
+    if (img.dataset.boundMdImgFallback) return;
+    img.dataset.boundMdImgFallback = "1";
+    const applyFallback = () => {
+      if (img.dataset.mdImgFailed) return;
+      img.dataset.mdImgFailed = "1";
+      const openPath = img.getAttribute("data-md-img-path") || "", src = img.getAttribute("src") || "";
+      const label = img.getAttribute("data-preview-name") || img.getAttribute("alt") || (openPath ? openPath.split("/").pop() : "图片");
+      const m = src.match(/^\/api\/chats\/([^/?#]+)\/files\/raw\?/);
+      let chatId = ""; if (m) { try { chatId = decodeURIComponent(m[1]); } catch { chatId = m[1]; } }
+      const canOpen = Boolean(openPath && chatId && !img.closest?.("a.md-img-link") && window.AgentWorkbench?.openFile);
+      const fb = document.createElement(canOpen ? "button" : "span");
+      if (canOpen) { fb.type = "button"; fb.addEventListener("click", (ev) => { ev.stopPropagation(); ev.preventDefault(); window.AgentWorkbench.openFile(chatId, openPath); }); }
+      fb.className = canOpen ? "md-img-fallback is-clickable" : "md-img-fallback";
+      fb.title = openPath ? (canOpen ? `点击在右侧工作台打开：${openPath}` : openPath) : src;
+      fb.textContent = canOpen ? `图片加载失败：${label} · 打开文件` : `图片加载失败：${label}`;
+      if (typeof img.replaceWith === "function") img.replaceWith(fb); else img.parentNode?.replaceChild(fb, img);
+    };
+    img.addEventListener("error", applyFallback);
+    if (img.complete && img.naturalWidth === 0 && !/\.svg(?:[?#]|$)/i.test(img.getAttribute("data-md-img-path") || img.getAttribute("src") || "")) applyFallback();
   });
 }
 
@@ -17128,10 +17181,10 @@ function renderCollabTimelineItemsHtml({
     const proseDefaultExpanded = (isModerator && item.id === lastModeratorMsgId) || (inRoleDrawer && isLatestMessage);
     const proseThreshold = isModerator && item.id === lastModeratorMsgId ? 760 : isFilteredFocusMember ? 440 : 410;
     const proseHtml = flatMainStream
-      ? `<div class="prose">${renderSafeMarkdown(item.text)}</div>`
+      ? `<div class="prose">${renderSafeMarkdown(item.text, { chatId: chat?.id })}</div>`
       : renderCollapsibleProseHtml({
           msgId: item.id,
-          innerHtml: `<div class="prose">${renderSafeMarkdown(item.text)}</div>`,
+          innerHtml: `<div class="prose">${renderSafeMarkdown(item.text, { chatId: chat?.id })}</div>`,
           defaultExpanded: proseDefaultExpanded,
           threshold: proseThreshold,
           clamp: 360,
@@ -19646,6 +19699,7 @@ function renderAutoReplyPane(container, chat, { slotName = "", isSecondary = fal
     </div>`;
 
   bindWorkLogInteractions(container);
+  if (typeof bindImagePreviewClicks === "function") bindImagePreviewClicks(container);
   hydrateCollapsibleProse(container, arProseScopeKey);
   observeCollabProseResize(container, arProseScopeKey);
   restoreComposerState(container, snap, draftKey, {

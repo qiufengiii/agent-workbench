@@ -255,3 +255,267 @@ test("renderSafeMarkdown LRU cache returns exact HTML without Map dependency and
   const hugeHtml = md.renderSafeMarkdown(huge);
   assert.match(hugeHtml, /^<p><strong>head<\/strong><br \/>a+/);
 });
+
+test("Local Markdown images: absolute, file://, ~/, relative (with/without baseDir), same-origin /api/, and all 9 extensions", () => {
+  const cid = "chat_demo/1";
+  const encCid = encodeURIComponent(cid);
+
+  // Absolute path
+  const absHtml = md.renderSafeMarkdown("![截图](/Users/alice/shots/demo_v1.png)", { chatId: cid });
+  const absExpected = `/api/chats/${encCid}/files/raw?path=${encodeURIComponent("/Users/alice/shots/demo_v1.png")}`;
+  assert.equal(
+    absHtml,
+    `<p><img class="md-img" src="${absExpected}" alt="截图" loading="lazy" data-preview-img="${absExpected}" data-preview-name="截图" data-md-img-path="/Users/alice/shots/demo_v1.png" /></p>`,
+  );
+  assert.doesNotMatch(absHtml, /\bon(?:error|load)\s*=/i);
+
+  // file:/// and file://localhost/ with Chinese, space (%20), ?query, #hash
+  const fileUrlHtml = md.renderSafeMarkdown(
+    "![](file:///Users/alice/%E6%88%91%E7%9A%84%20%E5%9B%BE/a.JPG?v=1#top) ![](file://localhost/tmp/pic%202.webp#sec)",
+    { chatId: "c1" },
+  );
+  assert.match(fileUrlHtml, new RegExp(`src="/api/chats/c1/files/raw\\?path=${encodeURIComponent("/Users/alice/我的 图/a.JPG").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`));
+  assert.match(fileUrlHtml, /alt="a\.JPG"/);
+  assert.match(fileUrlHtml, /data-md-img-path="\/Users\/alice\/我的 图\/a\.JPG"/);
+  assert.match(fileUrlHtml, new RegExp(`src="/api/chats/c1/files/raw\\?path=${encodeURIComponent("/tmp/pic 2.webp").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`));
+  assert.match(fileUrlHtml, /data-md-img-path="\/tmp\/pic 2\.webp"/);
+
+  // ~/ home-relative path
+  const homeHtml = md.renderSafeMarkdown("![桌面](~/Pictures/shot.png)", { chatId: "c1" });
+  assert.match(homeHtml, new RegExp(`src="/api/chats/c1/files/raw\\?path=${encodeURIComponent("~/Pictures/shot.png").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`));
+  assert.match(homeHtml, /data-md-img-path="~\/Pictures\/shot\.png"/);
+
+  // Percent-encoded relative, absolute, and ~/ paths decode once (no %2520 double encoding)
+  const encRelHtml = md.renderSafeMarkdown("![空格中文图](./带空格%20图.png)", { chatId: "c1", baseDir: "/ws/docs" });
+  assert.match(encRelHtml, new RegExp(`src="/api/chats/c1/files/raw\\?path=${encodeURIComponent("/ws/docs/带空格 图.png").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`));
+  assert.doesNotMatch(encRelHtml, /%2520/);
+  assert.match(encRelHtml, /data-md-img-path="\/ws\/docs\/带空格 图\.png"/);
+
+  const encAbsHtml = md.renderSafeMarkdown("![绝对](/tmp/%E5%B8%A6%E7%A9%BA%E6%A0%BC%20%E5%9B%BE.png)", { chatId: "c1" });
+  assert.match(encAbsHtml, new RegExp(`src="/api/chats/c1/files/raw\\?path=${encodeURIComponent("/tmp/带空格 图.png").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`));
+  assert.doesNotMatch(encAbsHtml, /%2520/);
+  assert.match(encAbsHtml, /data-md-img-path="\/tmp\/带空格 图\.png"/);
+
+  const encHomeHtml = md.renderSafeMarkdown("![Home](~/my%20pic.png)", { chatId: "c1" });
+  assert.match(encHomeHtml, new RegExp(`src="/api/chats/c1/files/raw\\?path=${encodeURIComponent("~/my pic.png").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`));
+  assert.doesNotMatch(encHomeHtml, /%2520/);
+  assert.match(encHomeHtml, /data-md-img-path="~\/my pic\.png"/);
+
+  // Single-pass decode: %2e%2e normalizes via baseDir, %2520 stays literal %20, malformed % stays intact
+  const encDotDot = md.renderSafeMarkdown("![norm](./%2e%2e/assets/a%20b.png) ![lit](./literal%2520name.png) ![pct](./100%.png)", { chatId: "c1", baseDir: "/ws/docs" });
+  assert.match(encDotDot, /data-md-img-path="\/ws\/assets\/a b\.png"/);
+  assert.match(encDotDot, /data-md-img-path="\/ws\/docs\/literal%20name\.png"/);
+  assert.match(encDotDot, /data-md-img-path="\/ws\/docs\/100%\.png"/);
+
+  // Relative paths with & without baseDir (POSIX normalization)
+  const relWithBase = md.renderSafeMarkdown("![图1](./img/a.png) ![图2](../assets/b.webp?x=1#y)", {
+    chatId: "c1",
+    baseDir: "/Users/alice/repo/docs",
+  });
+  assert.match(relWithBase, new RegExp(`path=${encodeURIComponent("/Users/alice/repo/docs/img/a.png").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+  assert.match(relWithBase, new RegExp(`path=${encodeURIComponent("/Users/alice/repo/assets/b.webp").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+  assert.match(relWithBase, /data-md-img-path="\/Users\/alice\/repo\/assets\/b\.webp"/);
+
+  const relNoBase = md.renderSafeMarkdown("![相对](./a.png) ![子目录](images/sub/c.avif)", { chatId: "c1" });
+  assert.match(relNoBase, new RegExp(`path=${encodeURIComponent("./a.png").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+  assert.match(relNoBase, new RegExp(`path=${encodeURIComponent("images/sub/c.avif").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+
+  // Same-origin /api/ paths work with or without chatId
+  const apiHtml = md.renderSafeMarkdown(
+    "![附件](/api/attachments/att_1.png) ![原始](/api/chats/c1/files/raw?path=%2Ftmp%2Fx.gif)",
+  );
+  assert.match(apiHtml, /src="\/api\/attachments\/att_1\.png"[^>]*data-preview-img="\/api\/attachments\/att_1\.png"/);
+  assert.match(apiHtml, /src="\/api\/chats\/c1\/files\/raw\?path=%2Ftmp%2Fx\.gif"/);
+  assert.doesNotMatch(apiHtml, /data-md-img-path=/);
+
+  // All 9 extensions supported (including uppercase)
+  for (const ext of ["png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "ico", "avif"]) {
+    const out = md.renderSafeMarkdown(`![e](/tmp/file.${ext.toUpperCase()})`, { chatId: "c1" });
+    assert.match(out, /<img class="md-img"/, `extension .${ext} must render as <img>`);
+  }
+
+  // Context propagates into tables, lists, blockquotes, and <font>/<u>
+  const nested = [
+    "- ![list](./l.png)",
+    "> ![quote](./q.png)",
+    "| col |",
+    "| --- |",
+    "| ![cell](./t.png) |",
+    '<font color="red">![font](./f.png)</font> <u>![u](./u.png)</u>',
+  ].join("\n");
+  const nestedHtml = md.renderSafeMarkdown(nested, { chatId: "c9", baseDir: "/repo/doc" });
+  for (const name of ["l.png", "q.png", "t.png", "f.png", "u.png"]) {
+    assert.match(nestedHtml, new RegExp(`data-md-img-path="/repo/doc/${name.replace(".", "\\.")}"`));
+  }
+});
+
+test("Local Markdown images: security boundaries, linked images, non-image extensions, and missing chatId", () => {
+  // Missing chatId never produces bare local <img src="/Users/...">
+  const noChatHtml = md.renderSafeMarkdown("![本地](/Users/alice/a.png) ![rel](./b.png) ![f](file:///tmp/c.png)", null);
+  assert.doesNotMatch(noChatHtml, /<img\b/i);
+  assert.match(noChatHtml, /!\[本地\]\(\/Users\/alice\/a\.png\)/);
+
+  // Non-image extensions are NOT turned into <img>
+  const nonImg = md.renderSafeMarkdown(
+    "![doc](/Users/alice/readme.md) ![txt](./note.txt) ![pdf](/tmp/r.pdf) ![js](src/a.js) ![noext](/tmp/image) ![trick](/tmp/a.png.txt)",
+    { chatId: "c1" },
+  );
+  assert.doesNotMatch(nonImg, /<img\b/i);
+
+  // Reject unsafe /api/ paths, protocol-relative //, unknown schemes, and decoded control chars
+  const rejected = md.renderSafeMarkdown(
+    [
+      "![bad1](//evil.example.com/a.png)",
+      "![bad2](/api/attachments/a b.png)",
+      '![bad3](/api/attachments/a"b.png)',
+      "![bad4](/api/attachments/../secret.png)",
+      "![bad4b](/api/attachments/%2e%2e/secret.png)",
+      "![bad4c](/api/attachments/%2E%2E%2Fsecret.png)",
+      "![bad4d](/api/attachments/%2e%2e%5csecret.png)",
+      "![bad4e](/api/attachments/a%00b.png)",
+      "![bad5](/api/other/foo.png)",
+      "![bad6](/api/chats/c1/files/raw)",
+      "![bad7](file://evil.example.com/a.png)",
+      "![bad8](file:///tmp/a%00b.png)",
+      "![bad9](file:///tmp/a%0Ab.png)",
+      "![bad9b](./a%00b.png)",
+      "![bad9c](/tmp/a%00b.png)",
+      "![bad9d](~/a%0Ab.png)",
+      "![bad10](data:image/png;base64,iVBORw0KGgo=)",
+      "![bad11](javascript:alert('x'))",
+      "![bad12](vbscript:msgbox(1))",
+    ].join("\n"),
+    { chatId: "c1" },
+  );
+  assert.doesNotMatch(rejected, /<img\b/i);
+  assert.doesNotMatch(rejected, /javascript:|vbscript:|data:image/i);
+
+  // Linked local image with external HTTP href keeps <a> + proxied <img> + data-md-img-path
+  const linkedExt = md.renderSafeMarkdown("[![预览](./shot.png)](https://example.com/full)", {
+    chatId: "c1",
+    baseDir: "/ws",
+  });
+  assertNoNestedAnchors(linkedExt, "linked local image external href");
+  assert.match(linkedExt, /^<p><a class="md-img-link" href="https:\/\/example\.com\/full"[^>]*><img class="md-img" src="\/api\/chats\/c1\/files\/raw\?path=%2Fws%2Fshot\.png" alt="预览" loading="lazy" data-md-img-path="\/ws\/shot\.png" \/><\/a><\/p>$/);
+
+  // Linked local image pointing to local image renders standalone clickable lightbox <img> cleanly
+  const linkedLocal = md.renderSafeMarkdown("[![预览](./thumb.png)](./full.png)", {
+    chatId: "c1",
+    baseDir: "/ws",
+  });
+  assert.match(linkedLocal, /^<p><img class="md-img" src="\/api\/chats\/c1\/files\/raw\?path=%2Fws%2Fthumb\.png" alt="预览" loading="lazy" data-preview-img="\/api\/chats\/c1\/files\/raw\?path=%2Fws%2Ffull\.png" data-preview-name="预览" data-md-img-path="\/ws\/thumb\.png" \/><\/p>$/);
+
+  // Linked image with javascript: imgUrl or javascript: linkUrl stays strictly safe
+  const xssLinked = md.renderSafeMarkdown(
+    "[![evil](javascript:alert(1))](https://example.com) [![ok](./ok.png)](javascript:alert(1))",
+    { chatId: "c1", baseDir: "/ws" },
+  );
+  assert.doesNotMatch(xssLinked, /javascript:/i);
+  assert.doesNotMatch(xssLinked, /\bon(?:error|load)\s*=/i);
+  assert.match(xssLinked, /src="\/api\/chats\/c1\/files\/raw\?path=%2Fws%2Fok\.png"/);
+});
+
+test("renderSafeMarkdown LRU cache isolates chatId and baseDir", () => {
+  const snippet = "![图](./same.png)";
+  const noCtx = md.renderSafeMarkdown(snippet);
+  const c1DirA = md.renderSafeMarkdown(snippet, { chatId: "chat_a", baseDir: "/dir/a" });
+  const c1DirB = md.renderSafeMarkdown(snippet, { chatId: "chat_a", baseDir: "/dir/b" });
+  const c2DirA = md.renderSafeMarkdown(snippet, { chatId: "chat_b", baseDir: "/dir/a" });
+
+  assert.doesNotMatch(noCtx, /<img\b/i);
+  assert.match(c1DirA, /\/api\/chats\/chat_a\/files\/raw\?path=%2Fdir%2Fa%2Fsame\.png/);
+  assert.match(c1DirB, /\/api\/chats\/chat_a\/files\/raw\?path=%2Fdir%2Fb%2Fsame\.png/);
+  assert.match(c2DirA, /\/api\/chats\/chat_b\/files\/raw\?path=%2Fdir%2Fa%2Fsame\.png/);
+  // Re-reading returns exact isolated cached outputs
+  assert.equal(md.renderSafeMarkdown(snippet), noCtx);
+  assert.equal(md.renderSafeMarkdown(snippet, { chatId: "chat_a", baseDir: "/dir/a" }), c1DirA);
+  assert.equal(md.renderSafeMarkdown(snippet, { chatId: "chat_a", baseDir: "/dir/b" }), c1DirB);
+  assert.equal(md.renderSafeMarkdown(snippet, { chatId: "chat_b", baseDir: "/dir/a" }), c2DirA);
+});
+
+test("bindImagePreviewClicks opens lightbox and degrades broken md-img to Calm Monochrome fallback", () => {
+  const src = fs.readFileSync(APP_JS_PATH, "utf8");
+  const start = src.indexOf("function bindImagePreviewClicks(");
+  const end = src.indexOf("function normalizeClientChatRef(", start);
+  assert.ok(start >= 0 && end > start, "bindImagePreviewClicks not found");
+
+  const openedLightbox = [];
+  const openedFiles = [];
+  const makeEl = (tag, attrs = {}, extra = {}) => {
+    const listeners = {};
+    const el = {
+      tagName: tag.toUpperCase(),
+      dataset: {},
+      className: "",
+      title: "",
+      textContent: "",
+      type: "",
+      parentNode: null,
+      complete: Boolean(extra.complete),
+      naturalWidth: extra.naturalWidth ?? 0,
+      getAttribute: (k) => (k in attrs ? attrs[k] : null),
+      closest: () => extra.closestAnchor || null,
+      addEventListener: (ev, fn) => { listeners[ev] = fn; },
+      dispatch: (ev) => listeners[ev]?.({ stopPropagation() {}, preventDefault() {} }),
+      replaceWith: (next) => { el.replacedWith = next; },
+    };
+    return el;
+  };
+
+  const okImg = makeEl("img", {
+    src: "/api/chats/c1/files/raw?path=%2Fws%2Fok.png",
+    alt: "ok",
+    "data-preview-img": "/api/chats/c1/files/raw?path=%2Fws%2Fok.png",
+    "data-preview-name": "ok.png",
+    "data-md-img-path": "/ws/ok.png",
+  });
+  const brokenCached = makeEl(
+    "img",
+    {
+      src: "/api/chats/c1/files/raw?path=%2Fws%2Fgone.png",
+      alt: "gone.png",
+      "data-md-img-path": "/ws/gone.png",
+    },
+    { complete: true, naturalWidth: 0 },
+  );
+  const brokenSvgInLink = makeEl(
+    "img",
+    {
+      src: "/api/chats/c1/files/raw?path=%2Fws%2Fchart.svg",
+      alt: "chart.svg",
+      "data-md-img-path": "/ws/chart.svg",
+    },
+    { complete: true, naturalWidth: 0, closestAnchor: {} },
+  );
+
+  const root = {
+    querySelectorAll: (sel) => {
+      if (sel === "[data-preview-img]") return [okImg];
+      if (sel === "img.md-img") return [okImg, brokenCached, brokenSvgInLink];
+      return [];
+    },
+  };
+  const sandbox = {
+    document: { createElement: (tag) => makeEl(tag) },
+    window: { AgentWorkbench: { openFile: (cid, p) => openedFiles.push([cid, p]) } },
+    openImageLightbox: (u, n) => openedLightbox.push([u, n]),
+    decodeURIComponent,
+  };
+  vm.runInNewContext(src.slice(start, end), sandbox, { filename: "bind-img-harness.js" });
+
+  sandbox.bindImagePreviewClicks(root);
+  okImg.dispatch("click");
+  assert.deepEqual(openedLightbox, [["/api/chats/c1/files/raw?path=%2Fws%2Fok.png", "ok.png"]]);
+
+  // Already-broken non-SVG degrades immediately
+  assert.equal(brokenCached.replacedWith?.tagName, "BUTTON");
+  assert.equal(brokenCached.replacedWith?.className, "md-img-fallback is-clickable");
+  brokenCached.replacedWith.dispatch("click");
+  assert.deepEqual(openedFiles, [["c1", "/ws/gone.png"]]);
+
+  // SVG with naturalWidth=0 does NOT false-positive before error event, but degrades on real error
+  assert.equal(brokenSvgInLink.replacedWith, undefined);
+  brokenSvgInLink.dispatch("error");
+  assert.equal(brokenSvgInLink.replacedWith?.tagName, "SPAN");
+  assert.equal(brokenSvgInLink.replacedWith?.className, "md-img-fallback");
+});

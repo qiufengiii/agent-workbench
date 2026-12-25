@@ -2248,6 +2248,11 @@ html.dark .remote-lan-row.is-selected {
     overflow-wrap: anywhere;
     word-break: break-word;
   }
+  .prose img.md-img,
+  .gc-main-flat .prose img.md-img { max-width: 100%; max-height: 60vh; height: auto; }
+  .prose td img.md-img, .prose th img.md-img, .gc-main-flat .prose td img.md-img, .gc-main-flat .prose th img.md-img { max-width: min(72vw, 320px); }
+  .gc-main-flat .prose .md-img-fallback { max-width: 100%; }
+  .t3-lightbox { padding: 12px; }
   .gc-main-flat .prose code {
     font-size: 13px;
     line-height: 1.45;

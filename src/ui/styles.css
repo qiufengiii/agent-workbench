@@ -1980,10 +1980,20 @@ html.dark .tb-more-menu {
   background: var(--surface);
   margin: 4px 0;
   object-fit: contain;
+  cursor: zoom-in;
+  transition: border-color 0.14s ease;
 }
-.prose a.md-img-link:hover img.md-img {
-  border-color: var(--border-strong);
+.prose img.md-img:hover,
+.prose a.md-img-link:hover img.md-img { border-color: var(--border-strong); }
+.prose .md-img-fallback {
+  display: inline-flex; align-items: center; gap: 6px;
+  max-width: 100%; margin: 4px 0; padding: 6px 10px;
+  border-radius: 7px; border: 1px solid var(--border);
+  background: var(--surface-subtle); color: var(--text-secondary);
+  font-size: 12px; line-height: 1.4; text-align: left; overflow-wrap: anywhere;
 }
+.prose .md-img-fallback.is-clickable { cursor: pointer; }
+.prose .md-img-fallback.is-clickable:hover { background: var(--surface); border-color: var(--border-strong); color: var(--text); }
 .prose .md-channel-mention {
   display: inline-flex;
   align-items: center;
