@@ -84,6 +84,7 @@
     nativeActivityTimeoutMs: NATIVE_ACTIVITY_STALE_TIMEOUT_MS,
     logSeq: 1,
     mutationObserver: null,
+    _mutationObserverActive: false,
     dragCleanup: null,
     isDraggingLayout: false,
     tabSeq: 1,
@@ -583,7 +584,14 @@
     }
     const stageMod = typeof window !== "undefined" ? window.RemoteBrowserStage : null;
     const hostEl = (bodyEl || paneEntry.paneEl)?.querySelector?.("[data-wb-remote-stage-host]");
-    if (!stageMod || typeof stageMod.create !== "function" || !hostEl) return null;
+    if (!hostEl) return null;
+    if (!stageMod || typeof stageMod.create !== "function") {
+      if (typeof B?.ensureLazyGroup === "function" && !hostEl.dataset?.wbBrowserLoading) {
+        if (hostEl.dataset) hostEl.dataset.wbBrowserLoading = "1";
+        void B.ensureLazyGroup("browser").then((res) => { if (hostEl.dataset) delete hostEl.dataset.wbBrowserLoading; if (res?.loaded) mountOrUpdateRemoteStageForPane(chat, cs, tab, paneEntry, bodyEl); });
+      }
+      return null;
+    }
 
     const resolved = resolveRemoteBrowserTarget(cs, tab, bt);
     wb.remoteStream.everEnabled = true;
@@ -2337,7 +2345,31 @@
     }
   }
 
+  function shouldObserveOverlayMutations() {
+    if (typeof MutationObserver === "undefined" || typeof document === "undefined" || !document.body) return false;
+    if (!isNativeBrowser() && wb.bgIframes.size === 0) return false;
+    return isWorkbenchVisibleForActiveView();
+  }
+
+  function syncOverlayMutationObserver() {
+    if (!wb.mutationObserver) return;
+    const want = shouldObserveOverlayMutations();
+    if (want && !wb._mutationObserverActive) {
+      wb.mutationObserver.observe(document.body, {
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["class"],
+        childList: true,
+      });
+      wb._mutationObserverActive = true;
+    } else if (!want && wb._mutationObserverActive) {
+      wb.mutationObserver.disconnect();
+      wb._mutationObserverActive = false;
+    }
+  }
+
   function scheduleNativeBrowserBoundsSync({ force = false, defer = false } = {}) {
+    syncOverlayMutationObserver();
     if (!isNativeBrowser()) {
       if (wb.bgIframes.size === 0) return;
       if (force && !defer) {
@@ -2382,6 +2414,7 @@
   }
 
   function syncNativeBrowserBounds({ force = false } = {}) {
+    syncOverlayMutationObserver();
     if (!isNativeBrowser()) {
       syncWebBgIframeBounds();
       return;
@@ -11360,6 +11393,12 @@
     if (!hostEl) return;
 
     if (!window.WorkbenchTerminalTab || typeof window.WorkbenchTerminalTab.mount !== "function") {
+      if (typeof B?.ensureLazyGroup === "function" && !hostEl.dataset?.wbTermLoading) {
+        if (hostEl.dataset) hostEl.dataset.wbTermLoading = "1";
+        hostEl.innerHTML = '<div class="wb-empty"><span>正在加载终端组件...</span></div>';
+        void B.ensureLazyGroup("terminal").then((res) => { if (hostEl.dataset) delete hostEl.dataset.wbTermLoading; if (res?.loaded && hostEl.isConnected) renderWorkbenchShell({ forceBody: true }); else hostEl.innerHTML = '<div class="wb-empty"><span>终端组件尚未加载（<code>terminal-tab.js</code>）</span></div>'; });
+        return;
+      }
       hostEl.innerHTML = '<div class="wb-empty"><span>终端组件尚未加载（<code>terminal-tab.js</code>）</span></div>';
       return;
     }
@@ -13113,10 +13152,13 @@
     });
 
     // Watch modal / popover class changes automatically so native WKWebView NEVER overlaps dialogs!
-    // Scoped & rAF-throttled so streaming chat/sidebar/log mutations never trigger layout reflows.
+    // Paused (disconnected) whenever there is no active native browser or iframe overlay.
     if (typeof MutationObserver !== "undefined" && !wb.mutationObserver) {
       wb.mutationObserver = new MutationObserver((records) => {
-        if ((!isNativeBrowser() && wb.bgIframes.size === 0) || !isWorkbenchVisibleForActiveView()) return;
+        if (!shouldObserveOverlayMutations()) {
+          syncOverlayMutationObserver();
+          return;
+        }
         let relevant = false;
         for (let i = 0; i < records.length; i++) {
           const t = records[i].target;
@@ -13137,17 +13179,18 @@
         }
         if (relevant) scheduleNativeBrowserBoundsSync();
       });
-      wb.mutationObserver.observe(document.body, {
-        subtree: true,
-        attributes: true,
-        attributeFilter: ["class"],
-        childList: true,
-      });
+      syncOverlayMutationObserver();
     }
 
-    // 1-second timer for Overview card elapsed time (global + per active worker)
+    // 1-second timer for Overview card elapsed time (early-return when no busy member)
     setInterval(() => {
       if (isWorkbenchVisibleForActiveView() || (typeof document !== "undefined" && document.hidden)) return;
+      const activeCid = getCurrentActiveChatId();
+      const activeChat = activeCid ? getChatById(activeCid) : null;
+      const hasBusy =
+        Array.isArray(activeChat?.members) &&
+        activeChat.members.some((m) => Boolean(m?.runtime?.busy || m?.runtime?.inTurn));
+      if (!hasBusy) return;
       const el = document.querySelector("#primaryPane [data-ov-elapsed]");
       if (el) {
         const start = Number(el.getAttribute("data-ov-start") || 0);
@@ -13529,6 +13572,7 @@
 
     host.appendChild(iframe);
     wb.bgIframes.set(key, entry);
+    syncOverlayMutationObserver();
     return entry;
   }
 
@@ -13562,6 +13606,7 @@
         }
       } catch {}
     }
+    syncOverlayMutationObserver();
 
     if (wb.bgHostEl) {
       let anyVisible = false;

@@ -17,7 +17,7 @@ const MAX_TERMS = 12;
 const DEFAULT_SNIPPET_LEN = 130;
 
 const MAX_COLLAB_DOC_CACHE = 1000;
-const MAX_CORPUS_CACHE = 8;
+const MAX_CORPUS_CACHE = 2;
 const MAX_AUTOREPLY_CACHE = 8;
 const MSG_POSTINGS_THRESHOLD = 64;
 
@@ -1244,8 +1244,9 @@ function computeCollabChatFingerprint(chat) {
   }
 
   const rawLinked = chat.linkedChannel || chat.linkedSession || null;
-  // O(1) WeakMap fast path when chat object fields haven't changed (skips all string hashing!)
-  const wHit = _collabFpWeak.get(chat);
+  // Support wrapper objects from getRawChatsForSearch() via chat._sourceRef
+  const weakKey = chat._sourceRef && typeof chat._sourceRef === "object" ? chat._sourceRef : chat;
+  const wHit = _collabFpWeak.get(weakKey);
   if (
     wHit &&
     wHit.id === chat.id &&
@@ -1344,7 +1345,7 @@ function computeCollabChatFingerprint(chat) {
   mixN(busyBits);
   const fp = (h1 >>> 0) * 2097152 + (h2 & 0x1fffff);
   if (tLen > 12) {
-    _collabFpWeak.set(chat, {
+    _collabFpWeak.set(weakKey, {
       id: chat.id,
       updatedAt: chat.updatedAt,
       createdAt: chat.createdAt,
@@ -1456,73 +1457,95 @@ function buildIndexedCollabDoc(chat) {
   };
 }
 
+function removeSortedDocIdx(map, gram, docIdx) {
+  const arr = map.get(gram);
+  if (!arr) return;
+  let lo = 0, hi = arr.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (arr[mid] === docIdx) { if (arr.length === 1) map.delete(gram); else arr.splice(mid, 1); return; }
+    if (arr[mid] < docIdx) lo = mid + 1; else hi = mid - 1;
+  }
+}
+function insertSortedDocIdx(map, gram, docIdx) {
+  const arr = map.get(gram);
+  if (!arr) { map.set(gram, [docIdx]); return; }
+  if (arr[arr.length - 1] < docIdx) { arr.push(docIdx); return; }
+  let lo = 0, hi = arr.length;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (arr[mid] < docIdx) lo = mid + 1; else hi = mid; }
+  if (arr[lo] !== docIdx) arr.splice(lo, 0, docIdx);
+}
+function patchCollabDocPostings(anyPostings, docIdx, oldDoc, newDoc) {
+  const oldHas = (g) => oldDoc.contentGramSet.has(g) || oldDoc.headerGramSet.has(g);
+  const newHas = (g) => newDoc.contentGramSet.has(g) || newDoc.headerGramSet.has(g);
+  for (const g of oldDoc.contentGramSet) if (!newHas(g)) removeSortedDocIdx(anyPostings, g, docIdx);
+  for (const g of oldDoc.headerGramSet) if (!oldDoc.contentGramSet.has(g) && !newHas(g)) removeSortedDocIdx(anyPostings, g, docIdx);
+  for (const g of newDoc.contentGramSet) if (!oldHas(g)) insertSortedDocIdx(anyPostings, g, docIdx);
+  for (const g of newDoc.headerGramSet) if (!newDoc.contentGramSet.has(g) && !oldHas(g)) insertSortedDocIdx(anyPostings, g, docIdx);
+}
 function getOrBuildCollabCorpus(collabChats) {
   const list = Array.isArray(collabChats) ? collabChats : [];
-  const validChats = [];
-  const fps = [];
-  let cH1 = 2166136261 | 0;
-  let cH2 = 0x811c9dc5 | 0;
+  const validChats = [], fps = [];
+  let cH1 = 2166136261 | 0, cH2 = 0x811c9dc5 | 0;
   for (let i = 0; i < list.length; i++) {
     const c = list[i];
     if (!c || !c.id) continue;
     const fp = computeCollabChatFingerprint(c);
-    validChats.push(c);
-    fps.push(fp);
+    validChats.push(c); fps.push(fp);
     cH1 = fastHashNum(cH1, fp);
     cH2 = (Math.imul(cH2, 16777619) ^ ((fp / 2097152) | 0)) | 0;
   }
-
   const corpusKey = `${validChats.length}:${cH1 >>> 0}:${cH2 >>> 0}`;
   const cachedCorpus = getLruCache(_collabCorpusCache, corpusKey);
   if (cachedCorpus && cachedCorpus.docs.length === validChats.length) {
-    // Verify per-doc numeric fingerprint array matches (guards against any hash collision)
     let exact = true;
-    const cachedFps = cachedCorpus.fps;
-    for (let i = 0; i < fps.length; i++) {
-      if (cachedFps[i] !== fps[i]) {
-        exact = false;
-        break;
-      }
-    }
+    for (let i = 0; i < fps.length; i++) if (cachedCorpus.fps[i] !== fps[i]) { exact = false; break; }
     if (exact) return cachedCorpus;
   }
-
-  const docs = new Array(validChats.length);
-  const anyPostings = new Map();
-
-  for (let docIdx = 0; docIdx < validChats.length; docIdx++) {
-    const chat = validChats[docIdx];
+  const resolveDoc = (chat, fp) => {
     const id = String(chat.id);
-    const fp = fps[docIdx];
     const cachedDoc = getLruCache(_collabDocCache, id);
-    let doc;
-    if (cachedDoc && cachedDoc.fp === fp) {
-      doc = cachedDoc.doc;
-    } else {
-      doc = buildIndexedCollabDoc(chat);
-      setLruCache(_collabDocCache, id, { fp, doc }, MAX_COLLAB_DOC_CACHE);
-    }
-    docs[docIdx] = doc;
-
-    for (const g of doc.contentGramSet) {
-      let arr = anyPostings.get(g);
-      if (!arr) {
-        anyPostings.set(g, [docIdx]);
-      } else {
-        arr.push(docIdx);
+    if (cachedDoc && cachedDoc.fp === fp) return cachedDoc.doc;
+    const doc = buildIndexedCollabDoc(chat);
+    setLruCache(_collabDocCache, id, { fp, doc }, MAX_COLLAB_DOC_CACHE);
+    return doc;
+  };
+  // Incremental postings patch when only a small subset of chats changed (avoids full 90-chat rebuild)
+  const maxPatch = Math.max(4, Math.floor(validChats.length * 0.1));
+  let bestKey = "", bestBase = null, bestDiff = null;
+  for (const [k, cand] of _collabCorpusCache.entries()) {
+    if (cand.docs.length !== validChats.length) continue;
+    const diff = [];
+    for (let i = 0; i < fps.length; i++) {
+      if (cand.fps[i] !== fps[i] || cand.docs[i].candidate.id !== String(validChats[i].id)) {
+        diff.push(i);
+        if (diff.length > maxPatch) break;
       }
     }
-    for (const g of doc.headerGramSet) {
-      if (doc.contentGramSet.has(g)) continue;
-      let arr = anyPostings.get(g);
-      if (!arr) {
-        anyPostings.set(g, [docIdx]);
-      } else {
-        arr.push(docIdx);
-      }
+    if (diff.length <= maxPatch && (!bestDiff || diff.length < bestDiff.length)) {
+      bestKey = k; bestBase = cand; bestDiff = diff;
     }
   }
-
+  if (bestBase && bestDiff) {
+    for (let j = 0; j < bestDiff.length; j++) {
+      const idx = bestDiff[j];
+      const nextDoc = resolveDoc(validChats[idx], fps[idx]);
+      patchCollabDocPostings(bestBase.anyPostings, idx, bestBase.docs[idx], nextDoc);
+      bestBase.docs[idx] = nextDoc;
+      bestBase.fps[idx] = fps[idx];
+    }
+    _collabCorpusCache.delete(bestKey);
+    setLruCache(_collabCorpusCache, corpusKey, bestBase, MAX_CORPUS_CACHE);
+    return bestBase;
+  }
+  const docs = new Array(validChats.length);
+  const anyPostings = new Map();
+  for (let docIdx = 0; docIdx < validChats.length; docIdx++) {
+    const doc = resolveDoc(validChats[docIdx], fps[docIdx]);
+    docs[docIdx] = doc;
+    for (const g of doc.contentGramSet) { const arr = anyPostings.get(g); if (!arr) anyPostings.set(g, [docIdx]); else arr.push(docIdx); }
+    for (const g of doc.headerGramSet) { if (doc.contentGramSet.has(g)) continue; const arr = anyPostings.get(g); if (!arr) anyPostings.set(g, [docIdx]); else arr.push(docIdx); }
+  }
   const built = { docs, anyPostings, fps };
   setLruCache(_collabCorpusCache, corpusKey, built, MAX_CORPUS_CACHE);
   return built;
@@ -2109,63 +2132,34 @@ export function searchConversations({
   const terms = parseSearchTerms(trimmedQuery);
   const mode = terms.length > 0 ? "search" : "recent";
 
-  const collabCorpus = getOrBuildCollabCorpus(collabChats);
-  const autoReplyCorpus = getOrBuildAutoReplyCorpus(autoReplyChats, auditEntries);
-
   if (mode === "recent") {
     const eligible = [];
-    for (let i = 0; i < collabCorpus.docs.length; i++) {
-      const c = collabCorpus.docs[i].candidate;
-      if (!normIncludeArchived && c.archived) continue;
+    const arList = Array.isArray(autoReplyChats) ? autoReplyChats : [];
+    const auList = Array.isArray(auditEntries) ? auditEntries : [];
+    for (let i = 0; i < (Array.isArray(collabChats) ? collabChats.length : 0); i++) {
+      const raw = collabChats[i];
+      if (!raw || !raw.id) continue;
+      if (!normIncludeArchived && raw.status === "archived") continue;
+      const c = normalizeCollabCandidate(raw);
       if (!c.isNoiseOnly) eligible.push(c);
     }
-    for (let i = 0; i < autoReplyCorpus.docs.length; i++) {
-      const c = autoReplyCorpus.docs[i].candidate;
-      if (!c.isNoiseOnly) eligible.push(c);
+    if (arList.length > 0 || auList.length > 0) {
+      const merged = mergeAutoReplySessions(arList, auList);
+      for (let i = 0; i < merged.length; i++) {
+        if (!merged[i]?.sessionId) continue;
+        const c = normalizeAutoReplyCandidate(merged[i]);
+        if (!c.isNoiseOnly) eligible.push(c);
+      }
     }
-
-    eligible.sort((a, b) => {
-      if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt;
-      if (a.archived !== b.archived) return Number(a.archived) - Number(b.archived);
-      return a.id.localeCompare(b.id);
-    });
-
-    let collabCount = 0;
-    let autoreplyCount = 0;
-    for (let i = 0; i < eligible.length; i++) {
-      if (eligible[i].kind === "collab") collabCount++;
-      else autoreplyCount++;
-    }
-
+    eligible.sort((a, b) => (b.updatedAt !== a.updatedAt ? b.updatedAt - a.updatedAt : a.archived !== b.archived ? Number(a.archived) - Number(b.archived) : a.id.localeCompare(b.id)));
+    let collabCount = 0, autoreplyCount = 0;
+    for (let i = 0; i < eligible.length; i++) { if (eligible[i].kind === "collab") collabCount++; else autoreplyCount++; }
     const filteredByKind = normKind === "all" ? eligible : eligible.filter((c) => c.kind === normKind);
-    const results = filteredByKind.slice(0, normLimit).map((c) =>
-      buildResultObject(c, {
-        matchedIn: [],
-        titleMatch: false,
-        contentMatchCount: 0,
-        score: 0,
-        snippets: [],
-      }),
-    );
-
-    return {
-      ok: true,
-      query: "",
-      terms: [],
-      mode: "recent",
-      scope: normScope,
-      kind: normKind,
-      total: filteredByKind.length,
-      counts: {
-        all: eligible.length,
-        collab: collabCount,
-        autoreply: autoreplyCount,
-        titleMatches: 0,
-        contentMatches: 0,
-      },
-      results,
-    };
+    const results = filteredByKind.slice(0, normLimit).map((c) => buildResultObject(c, { matchedIn: [], titleMatch: false, contentMatchCount: 0, score: 0, snippets: [] }));
+    return { ok: true, query: "", terms: [], mode: "recent", scope: normScope, kind: normKind, total: filteredByKind.length, counts: { all: eligible.length, collab: collabCount, autoreply: autoreplyCount, titleMatches: 0, contentMatches: 0 }, results };
   }
+  const collabCorpus = getOrBuildCollabCorpus(collabChats);
+  const autoReplyCorpus = getOrBuildAutoReplyCorpus(autoReplyChats, auditEntries);
 
   const queryLower = trimmedQuery.toLowerCase();
   const now = Date.now();

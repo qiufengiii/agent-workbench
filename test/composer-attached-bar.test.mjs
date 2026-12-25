@@ -270,6 +270,7 @@ function loadComposerAttachedBarHarness() {
   const sandbox = {
     window: {},
     document: { activeElement: null },
+    getPerfBridge: () => null,
     requestAnimationFrame(cb) {
       const id = nextRafId++;
       rafQueue.push({ id, cb });
@@ -398,6 +399,7 @@ function loadComposerAttachedBarHarness() {
     renderOwnedPathsHtml: () => "",
     renderLiveProgressBlockHtml: () => "",
     renderWorkLogGroup: () => "<div>worklog</div>",
+    renderWorkLogRowsHtml: () => "",
     upsertChatInState: () => {},
     showToast: () => {},
     api: async () => ({}),

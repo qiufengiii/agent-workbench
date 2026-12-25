@@ -967,7 +967,7 @@ test("admin-server REST /api/locked-use/* routes, auth enforcement, config push,
       assert.equal(timelineEvents[1].activeLeases, 1);
 
       // 11. index.html includes locked-use-panel assets with version fingerprinting
-      const htmlRes = await httpJson({ port, reqPath: "/", headers: authHeaders });
+      const htmlRes = await httpJson({ port, reqPath: "/?unbundled=1", headers: authHeaders });
       assert.equal(htmlRes.status, 200);
       assert.match(htmlRes.text, /locked-use-panel\.css\?v=/);
       assert.match(htmlRes.text, /locked-use-panel\.js\?v=/);

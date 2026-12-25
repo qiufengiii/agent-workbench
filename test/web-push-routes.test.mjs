@@ -253,7 +253,7 @@ test("PWA assets are publicly accessible under forced remote auth and /sw.js for
   const cookie = extractCookieHeader(loginRes);
   assert.ok(cookie.startsWith("workbench_sid="));
 
-  const indexRes = await fetch(`${baseUrl}/`, { headers: { Cookie: cookie } });
+  const indexRes = await fetch(`${baseUrl}/?unbundled=1`, { headers: { Cookie: cookie } });
   assert.equal(indexRes.status, 200);
   const html = await indexRes.text();
   assert.match(html, /<meta name="apple-mobile-web-app-title" content="Workbench" \/>/);
@@ -525,7 +525,7 @@ test("notifyDesktop fans out encrypted Web Push in parallel even when nativeBrow
 
 test("app.js wiring and remote-tunnel.sh TLS flags/validation contracts", () => {
   const appSrc = fs.readFileSync(path.join(UI_DIR, "app.js"), "utf8");
-  assert.match(appSrc, /window\.WorkbenchPwaPush\?\.onOpenTab\?\.\(\);/);
+  assert.match(appSrc, /window\.WorkbenchPwaPush\?\.onOpenTab\?\.\(\)/);
   assert.match(appSrc, /window\.WorkbenchPwaPush\?\.init\?\.\(\{/);
   assert.match(appSrc, /mountEl:\s*document\.getElementById\("pwaPushSettingsMount"\)/);
   assert.match(appSrc, /window\.WorkbenchPwaPush\?\.registerServiceWorker\?\.\(\);/);

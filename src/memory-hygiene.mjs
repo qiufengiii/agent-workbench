@@ -1988,21 +1988,31 @@ function summarizeProposals(proposals, totalScanned) {
   return counts;
 }
 
-/**
- * List existing hygiene backup snapshots (newest first).
- */
+const _backupDirCache = new Map(); // resolvedDir -> { dirMtimeMs, files: Map<name,{size,mtimeMs,backup}>, backups }
+export function invalidateMemoryBackupCache(backupDir = "") {
+  if (!backupDir) { _backupDirCache.clear(); return; }
+  _backupDirCache.delete(path.resolve(String(backupDir)));
+}
+/** List existing hygiene backup snapshots (newest first), cached by dir mtimeMs and entry stats. */
 export function listMemoryBackups(memoryStore, { backupDir = "" } = {}) {
   if (!memoryStore) return [];
   const resolvedDir = resolveBackupDir(memoryStore, backupDir);
-  if (!fs.existsSync(resolvedDir)) return [];
-
-  let entries;
-  try {
-    entries = fs.readdirSync(resolvedDir, { withFileTypes: true });
-  } catch {
-    return [];
+  let dirStat;
+  try { dirStat = fs.statSync(resolvedDir); } catch { _backupDirCache.delete(resolvedDir); return []; }
+  const cached = _backupDirCache.get(resolvedDir);
+  if (cached && cached.dirMtimeMs === dirStat.mtimeMs) {
+    let unchanged = true;
+    for (const [name, meta] of cached.files) {
+      try {
+        const st = fs.statSync(path.join(resolvedDir, name));
+        if (st.size !== meta.size || st.mtimeMs !== meta.mtimeMs) { unchanged = false; break; }
+      } catch { unchanged = false; break; }
+    }
+    if (unchanged) return cached.backups.map((b) => ({ ...b }));
   }
-
+  let entries;
+  try { entries = fs.readdirSync(resolvedDir, { withFileTypes: true }); } catch { _backupDirCache.delete(resolvedDir); return []; }
+  const nextFiles = new Map();
   const backups = [];
   for (const ent of entries) {
     if (!ent.isFile() || !ent.name.endsWith(".json") || ent.name.includes(".tmp")) continue;
@@ -2011,24 +2021,22 @@ export function listMemoryBackups(memoryStore, { backupDir = "" } = {}) {
     const fullPath = path.join(resolvedDir, ent.name);
     try {
       const stat = fs.statSync(fullPath);
+      const prev = cached?.files.get(ent.name);
+      if (prev && prev.size === stat.size && prev.mtimeMs === stat.mtimeMs) {
+        nextFiles.set(ent.name, prev);
+        backups.push(prev.backup);
+        continue;
+      }
       const parsed = JSON.parse(fs.readFileSync(fullPath, "utf8"));
       if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.items)) continue;
-      backups.push({
-        backupId: stem,
-        createdAt: Number(parsed.createdAt || stat.mtimeMs || 0),
-        rolledBackAt: Number(parsed.rolledBackAt || 0),
-        itemCount: parsed.items.length,
-        proposalsSummary: parsed.proposalsSummary || null,
-        filePath: fullPath,
-        sizeBytes: stat.size,
-      });
-    } catch {
-      // Skip malformed backup files
-    }
+      const backup = { backupId: stem, createdAt: Number(parsed.createdAt || stat.mtimeMs || 0), rolledBackAt: Number(parsed.rolledBackAt || 0), itemCount: parsed.items.length, proposalsSummary: parsed.proposalsSummary || null, filePath: fullPath, sizeBytes: stat.size };
+      nextFiles.set(ent.name, { size: stat.size, mtimeMs: stat.mtimeMs, backup });
+      backups.push(backup);
+    } catch { /* Skip malformed backup files */ }
   }
-
   backups.sort((a, b) => b.createdAt - a.createdAt || b.backupId.localeCompare(a.backupId));
-  return backups;
+  _backupDirCache.set(resolvedDir, { dirMtimeMs: dirStat.mtimeMs, files: nextFiles, backups });
+  return backups.map((b) => ({ ...b }));
 }
 
 /**
@@ -2172,30 +2180,12 @@ function createHygieneBackup(memoryStore, { backupDir = "", proposalsSummary = n
   const backupId = `hygiene_${createdAt}_${crypto.randomBytes(3).toString("hex")}`;
   const { fullPath } = validateAndResolveBackupPath(resolvedDir, backupId);
 
-  const allItems =
-    typeof memoryStore.getAllMemories === "function"
-      ? memoryStore.getAllMemories()
-      : memoryStore
-          .getIndexEntries()
-          .map((e) => memoryStore.getMemory(e.id) || e)
-          .filter(Boolean);
-
-  const indexSnapshot =
-    typeof memoryStore._buildIndexPayload === "function"
-      ? memoryStore._buildIndexPayload()
-      : { version: 1, updatedAt: createdAt, items: memoryStore.getIndexEntries() };
-
-  const snapshot = {
-    version: 1,
-    backupId,
-    createdAt,
-    itemCount: allItems.length,
-    proposalsSummary,
-    index: indexSnapshot,
-    items: allItems,
-  };
+  const allItems = typeof memoryStore.getAllMemories === "function" ? memoryStore.getAllMemories() : memoryStore.getIndexEntries().map((e) => memoryStore.getMemory(e.id) || e).filter(Boolean);
+  const indexSnapshot = typeof memoryStore._buildIndexPayload === "function" ? memoryStore._buildIndexPayload() : { version: 1, updatedAt: createdAt, items: memoryStore.getIndexEntries() };
+  const snapshot = { version: 1, backupId, createdAt, itemCount: allItems.length, proposalsSummary, index: indexSnapshot, items: allItems };
 
   writeJsonAtomic(fullPath, snapshot, { skipMkdir: true });
+  invalidateMemoryBackupCache(resolvedDir);
   return { backupId, backupPath: fullPath, createdAt, itemCount: allItems.length };
 }
 
@@ -2430,18 +2420,8 @@ export function rollbackMemoryBackup(memoryStore, backupId, { backupDir = "" } =
   }
 
   const restored = memoryStore.replaceAllMemories(parsed.items, { preserveWatermarks: true });
-  try {
-    parsed.rolledBackAt = Date.now();
-    writeJsonAtomic(fullPath, parsed, { skipMkdir: true });
-  } catch {
-    // Non-fatal
-  }
+  try { parsed.rolledBackAt = Date.now(); writeJsonAtomic(fullPath, parsed, { skipMkdir: true }); } catch { /* Non-fatal */ }
+  invalidateMemoryBackupCache(resolvedDir);
   const latestBackup = getLatestActiveBackup(memoryStore, { backupDir });
-  return {
-    ok: true,
-    backupId: cleanId,
-    restoredCount: restored.restoredCount,
-    latestBackup,
-    stats: restored.stats,
-  };
+  return { ok: true, backupId: cleanId, restoredCount: restored.restoredCount, latestBackup, stats: restored.stats };
 }

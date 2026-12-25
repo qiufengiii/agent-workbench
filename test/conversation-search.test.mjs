@@ -870,7 +870,7 @@ test("HTTP GET /api/search searches collab chats, archived chats, and ALL in-mem
     assert.equal(titleNoArch.counts.contentMatches, 2);
 
     // 6. Verify static HTML injects cache-busting ?v= query strings for global-search assets
-    const indexHtml = await (await fetch(`${base}/`)).text();
+    const indexHtml = await (await fetch(`${base}/?unbundled=1`)).text();
     assert.match(indexHtml, /href="\/global-search\.css\?v=\d+"/);
     assert.match(indexHtml, /src="\/global-search\.js\?v=\d+"/);
     assert.equal((await fetch(`${base}/global-search.css`)).status, 200);

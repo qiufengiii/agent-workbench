@@ -1210,6 +1210,7 @@ function createAppIntegrationSandbox({ apiImpl } = {}) {
     extractChannelBotName: () => "",
     isBotAuditEntry: () => false,
     renderSafeMarkdown: (t) => `<p>${t}</p>`,
+    getPerfBridge: () => null,
     renderCollapsibleProseHtml: ({ innerHtml }) => innerHtml,
     renderChannelPeerAvatar: () => '<span class="avatar"></span>',
     renderPluginChannelBadge: () => "",

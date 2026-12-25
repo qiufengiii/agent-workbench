@@ -110,16 +110,54 @@ export function isUncertainFailure({ code = "", reason = "" } = {}) {
   return Boolean(normReason && UNCERTAIN_REASON_RE.test(normReason));
 }
 
-function writeJsonAtomic(filePath, data) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+function writeJsonAtomic(filePath, data, { skipMkdir = false } = {}) {
+  if (!skipMkdir) fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`;
+  const payload = `${JSON.stringify(data)}\n`;
   try {
-    fs.writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+    try {
+      fs.writeFileSync(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
+    } catch (writeErr) {
+      if (skipMkdir && writeErr?.code === "ENOENT") {
+        fs.mkdirSync(path.dirname(filePath), { recursive: true });
+        fs.writeFileSync(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
+      } else {
+        throw writeErr;
+      }
+    }
     fs.renameSync(tmpPath, filePath);
   } catch (err) {
     try {
       if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
     } catch {}
+    throw err;
+  }
+}
+
+async function writeJsonAtomicAsync(filePath, data, { skipMkdir = false, shouldAbort = null } = {}) {
+  if (!skipMkdir) await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`;
+  const payload = `${JSON.stringify(data)}\n`;
+  try {
+    if (shouldAbort?.()) return false;
+    try {
+      await fs.promises.writeFile(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
+    } catch (writeErr) {
+      if (skipMkdir && writeErr?.code === "ENOENT") {
+        await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
+        await fs.promises.writeFile(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
+      } else {
+        throw writeErr;
+      }
+    }
+    if (shouldAbort?.()) {
+      await fs.promises.unlink(tmpPath).catch(() => {});
+      return false;
+    }
+    fs.renameSync(tmpPath, filePath);
+    return true;
+  } catch (err) {
+    await fs.promises.unlink(tmpPath).catch(() => {});
     throw err;
   }
 }
@@ -157,7 +195,15 @@ function normalizeReceipt(raw) {
 }
 
 export class DeliveryJournal {
-  constructor({ dataDir, retentionMs = DEFAULT_RETENTION_MS, maxEntries = DEFAULT_MAX_ENTRIES, nowFn = () => Date.now(), logger = null } = {}) {
+  constructor({
+    dataDir,
+    retentionMs = DEFAULT_RETENTION_MS,
+    maxEntries = DEFAULT_MAX_ENTRIES,
+    nowFn = () => Date.now(),
+    logger = null,
+    asyncPersist = false,
+    debounceMs = undefined,
+  } = {}) {
     if (!dataDir || typeof dataDir !== "string" || !dataDir.trim()) {
       throw new DeliveryJournalError("INVALID_DATA_DIR", "dataDir must be a non-empty string", { statusCode: 400 });
     }
@@ -170,6 +216,16 @@ export class DeliveryJournal {
     this._now = typeof nowFn === "function" ? nowFn : () => Date.now();
     this._logger = logger;
     this._entries = new Map();
+
+    const debRaw = debounceMs === undefined || debounceMs === null ? NaN : Number(debounceMs);
+    this._asyncPersist = Boolean(asyncPersist || (Number.isFinite(debRaw) && debRaw > 0));
+    this._debounceMs = Number.isFinite(debRaw) && debRaw >= 0 ? Math.floor(debRaw) : (this._asyncPersist ? 80 : 0);
+    this._dirEnsured = false;
+    this._persistSeq = 0;
+    this._persistTimer = null;
+    this._persistInFlight = null;
+    this._dirty = false;
+
     this._loadFromDisk();
     if (this._pruneInMemory(this._now()) > 0) this._persist();
   }
@@ -199,13 +255,86 @@ export class DeliveryJournal {
     }
   }
 
-  _persist() {
-    writeJsonAtomic(this.filePath, {
+  _buildPayload() {
+    return {
       version: JOURNAL_VERSION,
       retentionMs: this.retentionMs,
       updatedAt: this._now(),
       entries: Array.from(this._entries.values()),
+    };
+  }
+
+  _persist() {
+    this._persistSeq++;
+    if (this._persistTimer) {
+      clearTimeout(this._persistTimer);
+      this._persistTimer = null;
+    }
+    writeJsonAtomic(this.filePath, this._buildPayload(), { skipMkdir: this._dirEnsured });
+    this._dirEnsured = true;
+    this._dirty = false;
+  }
+
+  _startAsyncPersist() {
+    if (!this._dirty) return this._persistInFlight || Promise.resolve();
+    const run = async () => {
+      if (!this._dirty) return;
+      const seq = ++this._persistSeq;
+      const payload = this._buildPayload();
+      this._dirty = false;
+      try {
+        const written = await writeJsonAtomicAsync(this.filePath, payload, {
+          skipMkdir: this._dirEnsured,
+          shouldAbort: () => this._persistSeq !== seq,
+        });
+        if (written) this._dirEnsured = true;
+      } catch (err) {
+        if (this._persistSeq === seq) this._dirty = true;
+        this._logger?.warn?.(`[delivery-journal] async persist failed: ${err?.message || err}`);
+      }
+    };
+    const prev = this._persistInFlight || Promise.resolve();
+    const next = prev.catch(() => {}).then(run);
+    const tracked = next.finally(() => {
+      if (this._persistInFlight === tracked) this._persistInFlight = null;
     });
+    this._persistInFlight = tracked;
+    return tracked;
+  }
+
+  _schedulePersist() {
+    this._dirty = true;
+    if (this._persistTimer) return;
+    this._persistTimer = setTimeout(() => {
+      this._persistTimer = null;
+      this._startAsyncPersist();
+    }, this._debounceMs);
+    this._persistTimer.unref?.();
+  }
+
+  _commit({ sync = false } = {}) {
+    if (this._asyncPersist && !sync) this._schedulePersist();
+    else this._persist();
+  }
+
+  flushSync() {
+    if (this._persistTimer) {
+      clearTimeout(this._persistTimer);
+      this._persistTimer = null;
+    }
+    if (!this._dirty && !this._persistInFlight) return;
+    this._persist();
+  }
+
+  async flush() {
+    if (this._persistTimer) {
+      clearTimeout(this._persistTimer);
+      this._persistTimer = null;
+    }
+    while (this._dirty || this._persistInFlight) {
+      if (this._dirty) await this._startAsyncPersist();
+      else if (this._persistInFlight) await this._persistInFlight.catch(() => {});
+    }
   }
 
   _pruneInMemory(now) {
@@ -230,11 +359,11 @@ export class DeliveryJournal {
 
   prune(now = this._now()) {
     const removed = this._pruneInMemory(now);
-    if (removed > 0) this._persist();
+    if (removed > 0) this._commit();
     return { removed, remaining: this._entries.size };
   }
 
-  beginAttempt({ requestId, chatId = "", targetMemberId = "", delivery = "queue", payload = null, sender = null } = {}) {
+  beginAttempt({ requestId, chatId = "", targetMemberId = "", delivery = "queue", payload = null, sender = null, sync = false } = {}) {
     const cleanId = typeof requestId === "string" ? requestId.trim() : "";
     if (!cleanId || cleanId.length > MAX_REQUEST_ID_LENGTH) {
       throw new DeliveryJournalError("INVALID_REQUEST_ID", `requestId must be a non-empty string (<= ${MAX_REQUEST_ID_LENGTH} chars)`, { statusCode: 400 });
@@ -252,7 +381,7 @@ export class DeliveryJournal {
     const pruned = this._pruneInMemory(now);
     const existing = this._entries.get(cleanId);
     if (existing) {
-      if (pruned > 0) this._persist();
+      if (pruned > 0) this._commit({ sync });
       if (existing.payloadSha256 !== sha256) {
         throw new DeliveryJournalError("REQUEST_ID_CONFLICT", `requestId "${cleanId}" is already bound to a different payload fingerprint`, {
           statusCode: 409,
@@ -286,7 +415,7 @@ export class DeliveryJournal {
     };
     this._entries.set(cleanId, entry);
     this._pruneInMemory(now);
-    this._persist();
+    this._commit({ sync });
     return { duplicate: false, receipt: cloneReceipt(entry) };
   }
 
@@ -299,14 +428,14 @@ export class DeliveryJournal {
     return entry;
   }
 
-  markDelivered(requestId, { turnId = null, channel = null } = {}) {
+  markDelivered(requestId, { turnId = null, channel = null, sync = false } = {}) {
     const entry = this._requireEntry(requestId);
     const now = this._now();
     if (entry.state === "delivered") {
       let changed = false;
       if (entry.turnId === null && turnId != null) { entry.turnId = String(turnId); changed = true; }
       if (entry.channel === null && channel != null) { entry.channel = String(channel); changed = true; }
-      if (changed) { entry.updatedAt = now; this._persist(); }
+      if (changed) { entry.updatedAt = now; this._commit({ sync }); }
       return cloneReceipt(entry);
     }
     entry.state = "delivered";
@@ -316,11 +445,11 @@ export class DeliveryJournal {
     if (channel != null) entry.channel = String(channel);
     entry.errorCode = null;
     entry.errorReason = null;
-    this._persist();
+    this._commit({ sync });
     return cloneReceipt(entry);
   }
 
-  markFailed(requestId, { code = "DELIVERY_FAILED", reason = "", uncertain = undefined } = {}) {
+  markFailed(requestId, { code = "DELIVERY_FAILED", reason = "", uncertain = undefined, sync = false } = {}) {
     const entry = this._requireEntry(requestId);
     if (entry.state === "delivered") return cloneReceipt(entry);
     const now = this._now();
@@ -336,19 +465,19 @@ export class DeliveryJournal {
       entry.state = "failed";
       entry.failedAt = now;
     }
-    this._persist();
+    this._commit({ sync });
     return cloneReceipt(entry);
   }
 
   getReceipt(requestId) {
     const cleanId = typeof requestId === "string" ? requestId.trim() : "";
     if (!cleanId) return null;
-    if (this._pruneInMemory(this._now()) > 0) this._persist();
+    if (this._pruneInMemory(this._now()) > 0) this._commit();
     return cloneReceipt(this._entries.get(cleanId) || null);
   }
 
   listReceipts({ chatId = "", state = "", limit = 100 } = {}) {
-    if (this._pruneInMemory(this._now()) > 0) this._persist();
+    if (this._pruneInMemory(this._now()) > 0) this._commit();
     const cleanChatId = String(chatId || "").trim();
     const cleanState = String(state || "").trim().toLowerCase();
     const rawLimit = Number(limit);

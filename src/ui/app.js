@@ -1531,12 +1531,13 @@ function getMarkdownCacheStats() {
   return { count: _mdLru.count, chars: _mdLru.chars, maxEntries: _MD_CACHE_MAX_ENTRIES };
 }
 
-function renderSafeMarkdown(rawText) {
+function renderSafeMarkdown(rawText, opts = null) {
   const input = typeof rawText === "string" ? rawText : String(rawText ?? "");
   if (!input) return "";
   const needsNorm = input.indexOf("\r") !== -1 || input.indexOf("\u0000") !== -1;
   const raw = needsNorm ? input.replace(/\r\n?/g, "\n").replace(/\u0000/g, "") : input;
-  if (raw.length <= _MD_CACHE_MAX_ITEM_CHARS) {
+  const bypassCache = Boolean(opts && opts.bypassCache);
+  if (!bypassCache && raw.length <= _MD_CACHE_MAX_ITEM_CHARS) {
     const hit = _mdLru.entries[raw];
     if (hit !== undefined) {
       _mdLruTouch(hit);
@@ -2972,18 +2973,35 @@ function hydrateWorkLogGroupElement(groupEl, gid) {
   if (!groupEl || typeof groupEl.querySelector !== "function") return;
   const entriesEl = groupEl.querySelector(".worklog-entries[data-wl-group-lazy]");
   if (!entriesEl) return;
+  const bindLinks = (el) => {
+    if (typeof bindWorkbenchChatLinks !== "function") return;
+    const paneChatId = groupEl.closest?.("[data-chat-pane-id]")?.getAttribute?.("data-chat-pane-id") || (state.activeView?.kind === "chat" ? state.activeView.id : "");
+    if (paneChatId) bindWorkbenchChatLinks(el, paneChatId);
+  };
+  if (groupEl.getAttribute?.("data-wl-stripped") === "1" && gid.startsWith("chat:")) {
+    const rest = gid.slice(5), sep = rest.indexOf(":");
+    const chat = sep > 0 ? (state.chats || []).find((c) => c.id === rest.slice(0, sep)) : null;
+    const msgId = sep > 0 ? rest.slice(sep + 1) : "";
+    const perf = getPerfBridge();
+    if (chat && msgId && perf?.loadWorkLogIntoChat) {
+      entriesEl.textContent = "加载中...";
+      void perf.loadWorkLogIntoChat(chat, msgId).then((entries) => {
+        groupEl.removeAttribute?.("data-wl-stripped");
+        entriesEl.removeAttribute("data-wl-group-lazy");
+        entriesEl.innerHTML = renderWorkLogRowsHtml(entries || [], gid, { lazyDetails: true, flat: groupEl.getAttribute?.("data-wl-flat") === "1" });
+        bindWorkLogInteractions(entriesEl);
+        bindLinks(entriesEl);
+      }).catch(() => { entriesEl.textContent = "加载失败，请重试"; });
+      return;
+    }
+  }
   const payload = _wlGroupLazyStore?.get(gid) || resolveWorkLogEntriesFallback(gid);
   entriesEl.removeAttribute("data-wl-group-lazy");
   if (!payload || !Array.isArray(payload.entries)) return;
   const isFlatGroup = groupEl.getAttribute?.("data-wl-flat") === "1";
   entriesEl.innerHTML = renderWorkLogRowsHtml(payload.entries, gid, { lazyDetails: !payload.isLive, flat: isFlatGroup });
   bindWorkLogInteractions(entriesEl);
-  if (typeof bindWorkbenchChatLinks === "function") {
-    const paneChatId =
-      groupEl.closest?.("[data-chat-pane-id]")?.getAttribute?.("data-chat-pane-id") ||
-      (state.activeView?.kind === "chat" ? state.activeView.id : "");
-    if (paneChatId) bindWorkbenchChatLinks(entriesEl, paneChatId);
-  }
+  bindLinks(entriesEl);
 }
 
 function hydrateWorkLogRowElement(rowEl, rkey) {
@@ -3993,41 +4011,20 @@ function pickDefaultPrimaryView() {
   return { kind: "new", id: "new" };
 }
 
-function openInboxPage({ force = false } = {}) {
+function openLazyStandalonePage(group, kind, { force = false } = {}) {
   closeMobileDrawer();
-  state.pendingSearchJump = null;
-  state.splitView = false;
-  state.secondaryView = null;
-  state.groupMembersOpen = false;
+  state.pendingSearchJump = null; state.splitView = false; state.secondaryView = null; state.groupMembersOpen = false;
   (window.AgentWorkbench?.suspend || window.AgentWorkbench?.close)?.();
-  state.activeView = { kind: "inbox", id: "inbox" };
-  renderSidebar();
-  renderWorkspace({ force });
+  state.activeView = { kind, id: kind };
+  (state._openedStandalone || (state._openedStandalone = new Set())).add(kind);
+  const wasReady = Boolean(getPerfBridge()?.isGroupReady?.(group));
+  renderSidebar(); renderWorkspace({ force });
+  if (wasReady) void ensureLazyGroup(group);
+  else void ensureLazyGroup(group).then((res) => { if (res?.loaded && state.activeView?.kind === kind) renderWorkspace({ force: true }); });
 }
-
-function openAutomationsPage({ force = false } = {}) {
-  closeMobileDrawer();
-  state.pendingSearchJump = null;
-  state.splitView = false;
-  state.secondaryView = null;
-  state.groupMembersOpen = false;
-  (window.AgentWorkbench?.suspend || window.AgentWorkbench?.close)?.();
-  state.activeView = { kind: "automations", id: "automations" };
-  renderSidebar();
-  renderWorkspace({ force });
-}
-
-function openUsagePage({ force = false } = {}) {
-  closeMobileDrawer();
-  state.pendingSearchJump = null;
-  state.splitView = false;
-  state.secondaryView = null;
-  state.groupMembersOpen = false;
-  (window.AgentWorkbench?.suspend || window.AgentWorkbench?.close)?.();
-  state.activeView = { kind: "usage", id: "usage" };
-  renderSidebar();
-  renderWorkspace({ force });
-}
+const openInboxPage = (opts) => openLazyStandalonePage("inbox", "inbox", opts);
+const openAutomationsPage = (opts) => openLazyStandalonePage("automations", "automations", opts);
+const openUsagePage = (opts) => openLazyStandalonePage("usage", "usage", opts);
 
 function makeClientRequestId() {
   return `req_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
@@ -4389,11 +4386,20 @@ async function navigateToSearchMatch({ kind, id, messageId = "", entryId = "", r
     let chat = state.chats.find((c) => c.id === targetId);
     if (!chat || chat._summary || (targetMsgId && !(chat.timeline || []).some((m) => m.id === targetMsgId))) {
       try {
-        const res = await api(`/api/chats/${encodeURIComponent(targetId)}`);
-        if (navSeq !== searchNavSeq) return;
-        if (res?.chat) {
-          upsertChatInState(res.chat);
-          chat = res.chat;
+        const perf = getPerfBridge();
+        if (perf?.fetchChatWindowForJump) {
+          const jumped = await perf.fetchChatWindowForJump({ chat, targetId, targetMsgId, apiFn: api, isStale: () => navSeq !== searchNavSeq });
+          if (jumped.stale || navSeq !== searchNavSeq) return;
+          if (jumped.changed && jumped.chat) upsertChatInState(jumped.chat);
+          chat = jumped.chat || chat;
+        } else {
+          const res = await api(`/api/chats/${encodeURIComponent(targetId)}?tail=50&includeWorkLog=0`);
+          if (navSeq !== searchNavSeq) return;
+          if (res?.chat) {
+            if (res.timelineMeta && !res.chat.timelineMeta) res.chat.timelineMeta = res.timelineMeta;
+            upsertChatInState(res.chat);
+            chat = res.chat;
+          }
         }
       } catch {
         try {
@@ -4762,31 +4768,35 @@ function renderStatus() {
     footerStatusBtn.title = tipParts.join(" · ");
   }
 
+  if (s.lockedUse?.active && !window.WorkbenchLockedUse) {
+    void ensureLazyGroup("browser").then(() => window.WorkbenchLockedUse?.applySummary?.(s.lockedUse, s.workbenchActivity?.nativeDisplayState));
+  }
+  const _monOpen = Boolean(state.settingsOpen && state.settingsTab === "monitor");
   if (rt) {
     document.body.classList.toggle("env-dev", isDev);
     document.title = isDev ? `[DEV] Agent Workbench (:${rt.port || 18766})` : "Agent Workbench";
     if (footerDevBadge) {
       footerDevBadge.classList.toggle("hidden", !isDev);
-      if (isDev) {
-        footerDevBadge.title = `开发版本 · 端口 ${rt.port || 18766}${rt.dataDir ? ` · 数据目录 ${rt.dataDir}` : ""}`;
-      }
+      if (isDev) footerDevBadge.title = `开发版本 · 端口 ${rt.port || 18766}${rt.dataDir ? ` · 数据目录 ${rt.dataDir}` : ""}`;
     }
     if (envBadge) {
       envBadge.classList.remove("dev", "release");
       if (isDev) {
-        envBadge.textContent = "DEV";
-        envBadge.classList.add("dev");
-        envBadge.classList.remove("hidden");
+        envBadge.textContent = "DEV"; envBadge.classList.add("dev"); envBadge.classList.remove("hidden");
         envBadge.title = `开发版本 · 端口 ${rt.port || 18766} · 数据目录 ${rt.dataDir || ""}`;
-      } else {
-        envBadge.classList.add("hidden");
-      }
+      } else envBadge.classList.add("hidden");
     }
-    if (configHint) {
-      configHint.textContent = isDev
-        ? `开发隔离模式：保存到 ${rt.configPath || ".dev-runtime/config.json"}（不影响构建版）`
-        : "保存后直接写入 config.json 并实时热生效";
-    }
+    if (configHint) configHint.textContent = isDev ? `开发隔离模式：保存到 ${rt.configPath || ".dev-runtime/config.json"}（不影响构建版）` : "保存后直接写入 config.json 并实时热生效";
+  } else {
+    document.body.classList.remove("env-dev");
+    if (footerDevBadge) footerDevBadge.classList.add("hidden");
+    if (envBadge) envBadge.classList.add("hidden");
+  }
+  if (!_monOpen) {
+    _monitorStatusDirty = true;
+  } else {
+    _monitorStatusDirty = false;
+  if (rt) {
     if (runtimeBar) {
       runtimeBar.classList.remove("hidden", "dev");
       if (isDev) runtimeBar.classList.add("dev");
@@ -4798,17 +4808,12 @@ function renderStatus() {
         `<span class="runtime-info-item" title="${esc(rt.codeDir || "")}"><span class="runtime-info-key">代码</span><span class="runtime-info-val mono">${esc(rt.codeDir || "")}</span></span>`,
         `<span class="runtime-info-item" title="${esc(rt.dataDir || "")}"><span class="runtime-info-key">数据</span><span class="runtime-info-val mono">${esc(rt.dataDir || "")}</span></span>`,
       ];
-      if (rt.buildTime) {
-        items.push(`<span class="runtime-info-item"><span class="runtime-info-key">构建</span><span class="runtime-info-val mono">${esc(rt.buildTime)}</span></span>`);
-      }
+      if (rt.buildTime) items.push(`<span class="runtime-info-item"><span class="runtime-info-key">构建</span><span class="runtime-info-val mono">${esc(rt.buildTime)}</span></span>`);
       const nextRuntimeHtml = items.join("");
       if (runtimeBar.innerHTML !== nextRuntimeHtml) runtimeBar.innerHTML = nextRuntimeHtml;
     }
-  } else {
-    document.body.classList.remove("env-dev");
-    if (footerDevBadge) footerDevBadge.classList.add("hidden");
-    if (envBadge) envBadge.classList.add("hidden");
-    if (runtimeBar) runtimeBar.classList.add("hidden");
+  } else if (runtimeBar) {
+    runtimeBar.classList.add("hidden");
   }
 
   const statCdpEl = document.getElementById("statCdp");
@@ -4909,8 +4914,12 @@ function renderStatus() {
       )
       .join("");
   }
-
-  renderSidebar();
+  }
+  const _nextSbSig = getPerfBridge()?.computeSidebarStatusSig?.(s) || "";
+  if (!_nextSbSig || _nextSbSig !== _lastStatusSidebarSig) {
+    _lastStatusSidebarSig = _nextSbSig;
+    renderSidebar();
+  }
 }
 
 // ==================== Workspace Grouping & Multi-Folder Management ====================
@@ -6439,47 +6448,42 @@ function renderSidebar() {
 
   if (arSig !== _lastArSidebarSig || !arListEl.firstElementChild) {
     _lastArSidebarSig = arSig;
+    const _mods = getWorkbenchModules();
     if (!chatFiltered.length) {
-      arListEl.innerHTML = `<div class="cat-empty">${
-        noiseCount > 0 ? `已降噪隐藏 ${noiseCount} 个未@群` : "暂无外部通道会话"
-      }</div>`;
+      arListEl.innerHTML = `<div class="cat-empty">${noiseCount > 0 ? `已降噪隐藏 ${noiseCount} 个未@群` : "暂无外部通道会话"}</div>`;
     } else {
-      arListEl.innerHTML = chatFiltered
-        .map((c) => {
-          const isActive =
-            (state.activeView?.kind === "autoreply" && state.activeView.id === c.sessionId) ||
-            (state.splitView && state.secondaryView?.kind === "autoreply" && state.secondaryView.id === c.sessionId);
-          const busy = c.processingCount > 0;
-          const rightMeta = busy
-            ? "生成中"
-            : c.humanCooldownActive
-              ? "冷却"
-              : c.pausedCount > 0
-                ? "暂停"
-                : c.repliedCount > 0
-                  ? `回${c.repliedCount}`
-                  : c.chatType === "group"
-                    ? "群"
-                    : "";
-          const channelMeta = getAutoReplyChannelMeta(c);
-          const channelBadgeHtml = channelMeta.isPluginChannel ? renderPluginChannelBadge(channelMeta, { variant: "sidebar" }) : "";
-          return `
-        <button class="thread-row ${isActive ? "active" : ""}" data-nav-kind="autoreply" data-nav-id="${esc(c.sessionId)}">
-          <div class="thread-row-main">
-            <span class="thread-row-title">${esc(c.sessionTitle || c.sessionId)}</span>
-            <span class="thread-row-right">
-              ${renderStatusIndicator(busy, autoReplyDotColor(c))}
-              <span class="thread-row-time">${fmtShortAgo(c.lastActivityAt)}</span>
-            </span>
-          </div>
-          <div class="thread-row-sub">
-            ${channelBadgeHtml}
-            <span class="thread-row-preview">${esc(c.lastPreview || "暂无消息")}</span>
-            ${rightMeta ? `<span class="thread-row-meta">${esc(rightMeta)}</span>` : ""}
-          </div>
-        </button>`;
-        })
-        .join("");
+      const renderArRow = (c) => {
+        const isActive = (state.activeView?.kind === "autoreply" && state.activeView.id === c.sessionId) || (state.splitView && state.secondaryView?.kind === "autoreply" && state.secondaryView.id === c.sessionId);
+        const busy = c.processingCount > 0;
+        const rightMeta = busy ? "生成中" : c.humanCooldownActive ? "冷却" : c.pausedCount > 0 ? "暂停" : c.repliedCount > 0 ? `回${c.repliedCount}` : c.chatType === "group" ? "群" : "";
+        const cm = getAutoReplyChannelMeta(c);
+        const badge = cm.isPluginChannel ? renderPluginChannelBadge(cm, { variant: "sidebar" }) : "";
+        const rSig = `${c.sessionTitle || ""}|${isActive ? 1 : 0}|${busy ? 1 : 0}|${rightMeta}|${autoReplyDotColor(c)}|${fmtShortAgo(c.lastActivityAt)}|${c.lastPreview || ""}|${badge}`;
+        const inner = `<div class="thread-row-main"><span class="thread-row-title">${esc(c.sessionTitle || c.sessionId)}</span><span class="thread-row-right">${renderStatusIndicator(busy, autoReplyDotColor(c))}<span class="thread-row-time">${fmtShortAgo(c.lastActivityAt)}</span></span></div><div class="thread-row-sub">${badge}<span class="thread-row-preview">${esc(c.lastPreview || "暂无消息")}</span>${rightMeta ? `<span class="thread-row-meta">${esc(rightMeta)}</span>` : ""}</div>`;
+        return { isActive, rSig, inner };
+      };
+      if (_mods?.patchKeyedList && !arListEl.querySelector(".cat-empty")) {
+        _mods.patchKeyedList(arListEl, chatFiltered, {
+          keyAttr: "data-ar-key",
+          getKey: (c) => c.sessionId,
+          createNode: (c) => {
+            const { isActive, rSig, inner } = renderArRow(c);
+            const el = parseFirstHtmlElement(`<button class="thread-row ${isActive ? "active" : ""}" data-nav-kind="autoreply" data-nav-id="${esc(c.sessionId)}">${inner}</button>`);
+            if (el?.dataset) el.dataset.arSig = rSig;
+            return el;
+          },
+          updateNode: (el, c) => {
+            const { isActive, rSig, inner } = renderArRow(c);
+            if (el.dataset?.arSig === rSig) return false;
+            el.classList?.toggle?.("active", isActive);
+            el.innerHTML = inner;
+            if (el.dataset) el.dataset.arSig = rSig;
+            return true;
+          },
+        });
+      } else {
+        arListEl.innerHTML = chatFiltered.map((c) => { const { isActive, inner } = renderArRow(c); return `<button class="thread-row ${isActive ? "active" : ""}" data-nav-kind="autoreply" data-nav-id="${esc(c.sessionId)}">${inner}</button>`; }).join("");
+      }
     }
   }
   syncMobileNavBadges();
@@ -7444,7 +7448,7 @@ function renderNewChatPane(container) {
 
   container.querySelector("[data-mobile-quick-search]")?.addEventListener("click", () => {
     closeMobileDrawer();
-    window.WorkbenchGlobalSearch?.open?.();
+    void ensureLazyGroup("search").then(() => window.WorkbenchGlobalSearch?.open?.());
   });
 
   restoreComposerState(container, prevComposer, draftKey);
@@ -9556,19 +9560,15 @@ function patchFlatLiveMemberElement(existingEl, container, chat, m, { isParallel
     }
   }
 
-  // Streaming result prose slot (protocol tail stripped, only re-rendered when visible text changes)
-  const displayStreamText = stripMainStreamProtocolTail(String(rt.liveStreamingText || ""));
-  const hasVisibleProse = Boolean(displayStreamText);
+  // Streaming result prose slot (protocol tail stripped only when patchProse=true; incremental renderer avoids _mdLru pollution)
+  let hasVisibleProse = Boolean(rt.liveStreamingText);
   if (patchProse) {
+    const displayStreamText = stripMainStreamProtocolTail(String(rt.liveStreamingText || ""));
+    hasVisibleProse = Boolean(displayStreamText);
     let proseSlot = existingEl.querySelector("[data-live-prose-slot]");
     if (!proseSlot && hasVisibleProse && typeof document !== "undefined" && typeof document.createElement === "function") {
       const bodyEl = existingEl.querySelector(".gc-live-flat-body");
-      if (bodyEl) {
-        proseSlot = document.createElement("div");
-        proseSlot.className = "gc-live-flat-prose";
-        proseSlot.setAttribute("data-live-prose-slot", "");
-        bodyEl.appendChild(proseSlot);
-      }
+      if (bodyEl) { proseSlot = document.createElement("div"); proseSlot.className = "gc-live-flat-prose"; proseSlot.setAttribute("data-live-prose-slot", ""); bodyEl.appendChild(proseSlot); }
     }
     if (proseSlot) {
       const nextProseSig = displayStreamText ? `${displayStreamText.length}:${displayStreamText.slice(-24)}` : "";
@@ -9577,9 +9577,15 @@ function patchFlatLiveMemberElement(existingEl, container, chat, m, { isParallel
       if (prevCached !== displayStreamText && !sigMatched) {
         proseSlot._lastRenderedDisplayText = displayStreamText;
         proseSlot.setAttribute?.("data-prose-sig", nextProseSig);
-        proseSlot.innerHTML = displayStreamText
-          ? `<div class="prose">${renderMainStreamMarkdownSafe(displayStreamText)}</div>`
-          : "";
+        const perf = getPerfBridge();
+        if (perf?.renderStreamingMarkdown) {
+          let inner = proseSlot.querySelector?.(".prose");
+          if (!inner && displayStreamText && typeof document?.createElement === "function") { inner = document.createElement("div"); inner.className = "prose"; proseSlot.innerHTML = ""; proseSlot.appendChild(inner); }
+          if (inner) perf.renderStreamingMarkdown(chat.id, m.id, inner, displayStreamText, { renderMarkdownFn: renderSafeMarkdown, isFinal: false });
+          else proseSlot.innerHTML = "";
+        } else {
+          proseSlot.innerHTML = displayStreamText ? `<div class="prose">${renderSafeMarkdown(displayStreamText, { bypassCache: true })}</div>` : "";
+        }
         dirty = true;
       } else if (prevCached === undefined) {
         proseSlot._lastRenderedDisplayText = displayStreamText;
@@ -10120,46 +10126,26 @@ function updateLiveAreaForSlot(slotName, container, view, { skipAutoScroll = fal
       for (const rk of state.workRowState.keys()) {
         if (String(rk).startsWith(rowPrefix)) state.workRowState.delete(rk);
       }
-      if (typeof purgeWorkLogLazyCachesForPrefix === "function") {
-        purgeWorkLogLazyCachesForPrefix(liveGroupId);
-      }
+      if (typeof purgeWorkLogLazyCachesForPrefix === "function") purgeWorkLogLazyCachesForPrefix(liveGroupId);
+      getPerfBridge()?.streamMarkdown?.clearMember?.(chat.id, m.id);
     }
   }
-
   syncPillInDom();
-
-  if (canAutoScroll && wasAtBottom) {
-    if (typeof setTimelineScrollTopProgrammatic === "function") {
-      setTimelineScrollTopProgrammatic(scroller, scroller.scrollHeight, { toBottom: true });
-    } else {
-      scroller.scrollTop = scroller.scrollHeight;
-    }
-  }
+  const _sc = getPerfBridge()?.scrollCoordinator;
+  const _doAutoScroll = () => {
+    if (!canAutoScroll || !wasAtBottom || !scroller) return;
+    if (typeof setTimelineScrollTopProgrammatic === "function") setTimelineScrollTopProgrammatic(scroller, scroller.scrollHeight, { toBottom: true });
+    else scroller.scrollTop = scroller.scrollHeight;
+    if (typeof saveTimelineScrollState === "function") saveTimelineScrollState(container, { slotName });
+  };
   syncAttachedBarVisibility(container, chat);
   syncQueuePopoverForContainer(container, chat);
-  window.WorkbenchAskUserQuestion?.syncHost?.(container, chat, {
-    api,
-    showToast,
-    onChatUpdated: (updatedChat) => {
-      if (updatedChat && updatedChat.id) upsertChatInState(updatedChat);
-    },
-  });
-  if (typeof syncPermissionDockForContainer === "function") {
-    syncPermissionDockForContainer(container, chat);
-  }
-  if (typeof syncContextMeterForContainer === "function") {
-    syncContextMeterForContainer(container, chat);
-  }
-  if (canAutoScroll && wasAtBottom) {
-    if (typeof setTimelineScrollTopProgrammatic === "function") {
-      setTimelineScrollTopProgrammatic(scroller, scroller.scrollHeight, { toBottom: true });
-    } else {
-      scroller.scrollTop = scroller.scrollHeight;
-    }
-    if (typeof saveTimelineScrollState === "function") {
-      saveTimelineScrollState(container, { slotName });
-    }
-  }
+  window.WorkbenchAskUserQuestion?.syncHost?.(container, chat, { api, showToast, onChatUpdated: (u) => { if (u?.id) upsertChatInState(u); } });
+  if (typeof syncPermissionDockForContainer === "function") syncPermissionDockForContainer(container, chat);
+  if (typeof syncContextMeterForContainer === "function") syncContextMeterForContainer(container, chat);
+  if (_sc?.read && scroller && canAutoScroll && wasAtBottom) {
+    _sc.read(() => { const h = scroller.scrollHeight; _sc.write(() => { if (typeof setTimelineScrollTopProgrammatic === "function") setTimelineScrollTopProgrammatic(scroller, h, { toBottom: true }); else scroller.scrollTop = h; saveTimelineScrollState?.(container, { slotName }); }); });
+  } else { _doAutoScroll(); }
   if (bar && busyMembers.length) bindWorkbenchChatLinks(bar, chat.id);
   for (const lr of updatedLiveRoots) bindWorkbenchChatLinks(lr, chat.id);
   window.AgentWorkbench?.onLiveTick?.(chat);
@@ -13470,7 +13456,8 @@ function toggleDraftChatRefAttachment(draftKey, refItem, isSelected, t3Ctrl) {
   return true;
 }
 
-function openChatRefPickerForDraft({ draftKey, excludeChatId = "", container, t3Ctrl, initialQuery = "" }) {
+async function openChatRefPickerForDraft({ draftKey, excludeChatId = "", container, t3Ctrl, initialQuery = "" }) {
+  if (!window.WorkbenchChatRefPicker?.open) await ensureLazyGroup("search");
   if (!window.WorkbenchChatRefPicker?.open) {
     showToast("引用对话选择器未加载", true);
     return;
@@ -15719,7 +15706,7 @@ function bindT3Composer(
     syncT3SendState();
     onInputChange?.();
   };
-  voiceCtrl =
+  const attachVoiceCtrl = () =>
     voiceBtn && window.WorkbenchVoiceInput?.attach
       ? window.WorkbenchVoiceInput.attach(voiceBtn, input, {
           lang: "zh-CN",
@@ -15758,6 +15745,14 @@ function bindT3Composer(
           onValueChange: syncComposerAfterVoiceMutation,
         })
       : null;
+  voiceCtrl = attachVoiceCtrl();
+  if (voiceBtn && !voiceCtrl && !voiceBtn.dataset.wbLazyVoiceBound) {
+    voiceBtn.dataset.wbLazyVoiceBound = "1";
+    voiceBtn.addEventListener("click", () => {
+      if (voiceCtrl) return;
+      void ensureLazyGroup("voice").then(() => { voiceCtrl = attachVoiceCtrl(); if (voiceCtrl) voiceBtn.click(); });
+    });
+  }
 
   // Slash Command Palette (dynamic to include loaded extension Prompt templates & Skills)
   const getLiveCommands = () => getSlashCommandsForPane(paneKind, cwd);
@@ -16286,12 +16281,14 @@ function bindT3Composer(
 // ==================== Wave 2 Governance, Checkpoints, Fork, Export & Mermaid Helpers ====================
 
 function hydrateMermaidInContainer(rootEl) {
-  if (!rootEl || typeof window.WorkbenchMermaidLite?.hydrateContainer !== "function") return 0;
-  try {
-    return window.WorkbenchMermaidLite.hydrateContainer(rootEl);
-  } catch {
-    return 0;
+  if (!rootEl) return 0;
+  if (typeof window.WorkbenchMermaidLite?.hydrateContainer === "function") {
+    try { return window.WorkbenchMermaidLite.hydrateContainer(rootEl); } catch { return 0; }
   }
+  if (getPerfBridge()?.hasMermaidBlocks?.(rootEl)) {
+    void ensureLazyGroup("mermaid").then(() => { try { window.WorkbenchMermaidLite?.hydrateContainer?.(rootEl); } catch {} });
+  }
+  return 0;
 }
 
 function resolveChatPermissionMode(chat) {
@@ -17105,7 +17102,9 @@ function renderCollabTimelineItemsHtml({
             compactDefault: !state.expandTraces,
             flat: flatMainStream,
           })
-        : "";
+        : item.hasWorkLog
+          ? getPerfBridge()?.renderStrippedWorkLogHtml?.(item, `chat:${chat.id}:${item.id}`, { esc, chevronSvg: flatMainStream ? SVG.chevronRight : SVG.chevronDown, flat: flatMainStream }) || ""
+          : "";
 
     const actionsHtml = renderMemberActionsHtml(chat, item, memberById, { flat: flatMainStream });
 
@@ -17870,7 +17869,7 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
           ${!isSecondary ? '<div class="wb-overview-host" data-wb-overview-host></div>' : ""}
           <div class="chat-scroll" data-timeline-scroll data-timeline-key="${esc(draftKey)}" data-timeline-ready="${!chat._summary && (timeline.length > 0 || activeBusyMembers.length > 0) ? "1" : "0"}" data-timeline-restored="0">
             <div class="chat-column gc-column gc-main-flat">
-              ${streamHtml}
+              ${getPerfBridge()?.renderLoadOlderBarHtml?.(chat, { esc }) || ""}${streamHtml}
               <div class="live-stream-area hidden" data-live-stream></div>
             </div>
           </div>
@@ -17926,7 +17925,13 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
 
   // Smart floating attached bar visibility on timeline scroll
   const timelineScroller = container.querySelector("[data-timeline-scroll]");
+  container._wbLoadOlderCleanup?.(); container._wbLoadOlderCleanup = null;
   if (timelineScroller) {
+    container.querySelector("[data-load-older-btn]")?.addEventListener("click", () => { void loadOlderChatMessages(chat.id, slotName, container); });
+    if (chat.timelineMeta?.hasMoreBefore && !container._wbRestoringOlderAnchor && getPerfBridge()?.attachLoadOlder) {
+      const s = getPerfBridge().attachLoadOlder({ scroller: timelineScroller, chatId: chat.id, hasMore: true, onLoadOlder: (cid) => loadOlderChatMessages(cid, slotName, container) });
+      container._wbLoadOlderCleanup = () => s?.destroy?.();
+    }
     let scrollRaf = 0;
     timelineScroller.addEventListener(
       "scroll",
@@ -20328,7 +20333,7 @@ function hydrateLogConsoleFromState() {
 function appendLog(entry) {
   state.logs.push(entry);
   if (state.logs.length > 300) state.logs.shift();
-  if (!state.settingsOpen || state.settingsTab !== "logs") {
+  if (!state.settingsOpen || state.settingsTab !== "monitor") {
     _logConsoleDirty = true;
     return;
   }
@@ -20722,6 +20727,10 @@ function syncLocalChatCachedWatches(chatId, watches) {
 
 function syncBrowserWatchesFromChat(chat, { refreshUi = true } = {}) {
   if (!chat || !chat.id || !Array.isArray(chat.activeBrowserWatches)) return;
+  if (!window.WorkbenchBrowserWatchUI && chat.activeBrowserWatches.length > 0) {
+    void ensureLazyGroup("browser").then(() => { window.WorkbenchBrowserWatchUI?.setWatches?.(chat.id, chat.activeBrowserWatches); if (refreshUi && state.activeView?.kind === "chat" && state.activeView.id === chat.id && !state.splitView) window.AgentWorkbench?.refreshBrowserWatchUi?.(chat.id); });
+    return;
+  }
   window.WorkbenchBrowserWatchUI?.setWatches?.(chat.id, chat.activeBrowserWatches);
   if (refreshUi && state.activeView?.kind === "chat" && state.activeView.id === chat.id && !state.splitView) {
     window.AgentWorkbench?.refreshBrowserWatchUi?.(chat.id);
@@ -21208,7 +21217,7 @@ function openModal(modalId) {
     if (typeof ensureDeferredInitialData === "function") {
       void ensureDeferredInitialData();
     }
-    if (state.settingsTab === "logs") hydrateLogConsoleFromState();
+    if (state.settingsTab === "monitor") { hydrateLogConsoleFromState(); if (_monitorStatusDirty) renderStatus(); }
     else if (state.settingsTab === "audit") renderAudit();
   }
 }
@@ -21263,15 +21272,14 @@ function switchSettingsTab(tab) {
     void detectCliProviders({ silent: true });
   }
   if (tab === "audit") renderAudit();
-  if (tab === "logs") hydrateLogConsoleFromState();
-  if (tab === "memory") window.WorkbenchMemoryPanel?.onOpenTab?.();
+  if (tab === "memory") void ensureLazyGroup("memory").then(() => window.WorkbenchMemoryPanel?.onOpenTab?.());
   if (tab === "extensions") {
-    const extRoot = document.getElementById("extensionsPanelRoot");
-    if (extRoot) window.WorkbenchExtensionsPanel?.renderInto?.(extRoot);
-    const hooksRoot = document.getElementById("hooksPanelRoot");
-    if (hooksRoot) window.WorkbenchHooksPanel?.mount?.(hooksRoot);
+    void ensureLazyGroup("extensions").then(() => { const r = document.getElementById("extensionsPanelRoot"); if (r) window.WorkbenchExtensionsPanel?.renderInto?.(r); });
+    void ensureLazyGroup("hooks").then(() => { const r = document.getElementById("hooksPanelRoot"); if (r) window.WorkbenchHooksPanel?.mount?.(r); });
   }
   if (tab === "monitor") {
+    hydrateLogConsoleFromState();
+    if (_monitorStatusDirty) renderStatus();
     if (typeof mountOrRefreshMonitorPerfHud === "function") mountOrRefreshMonitorPerfHud();
   } else if (typeof pauseMonitorPerfHud === "function") {
     pauseMonitorPerfHud();
@@ -21279,8 +21287,8 @@ function switchSettingsTab(tab) {
   if (tab === "remote") {
     void loadAuthStatus();
     void loadRemoteInfo();
-    window.WorkbenchPwaPush?.onOpenTab?.();
-    window.WorkbenchLockedUse?.onOpenTab?.();
+    void ensureLazyGroup("pwa").then(() => window.WorkbenchPwaPush?.onOpenTab?.());
+    void ensureLazyGroup("browser").then(() => window.WorkbenchLockedUse?.onOpenTab?.());
   }
 }
 
@@ -22027,9 +22035,10 @@ async function ensureChatHydrated(chatId, { force = false, _followUpDepth = 0 } 
   const wasStale = Boolean(shouldForce && existing && !existing._summary);
   let needsFollowUp = false;
   _chatHydrateErrors.delete(cid);
-  const p = api(`/api/chats/${encodeURIComponent(cid)}`)
+  const p = api(`/api/chats/${encodeURIComponent(cid)}?tail=50&includeWorkLog=0`)
     .then((res) => {
       if (res?.chat) {
+        if (res.timelineMeta && !res.chat.timelineMeta) res.chat.timelineMeta = res.timelineMeta;
         const cur = state.chats.find((c) => c.id === cid);
         const allowOverwrite = Boolean(shouldForce || cur?._timelineStale || cur?._summary);
         if (
@@ -22090,6 +22099,7 @@ async function ensureChatHydrated(chatId, { force = false, _followUpDepth = 0 } 
           }
         }
         upsertChatInState(nextChat);
+        getPerfBridge()?.hydratedLru?.touch?.(cid, nextChat);
         return nextChat;
       }
       _chatHydrateErrors.set(cid, "未返回有效对话数据");
@@ -22277,15 +22287,15 @@ async function ensureDeferredInitialData() {
           state.logs = lg.logs.slice(-300);
         }
         _logConsoleDirty = true;
-        if (state.settingsOpen && state.settingsTab === "logs") {
+        if (state.settingsOpen && state.settingsTab === "monitor") {
           hydrateLogConsoleFromState();
         }
       }
       applyModelsAndProvidersPayload(mRes, pRes);
       scheduleUiFlush({ workspace: true });
       void loadExtensionTemplates();
-      void window.WorkbenchInboxPanel?.refresh?.({ silent: true });
-      void window.WorkbenchAutomationsPanel?.refresh?.();
+      if (!state._openedStandalone?.has("inbox") && state.activeView?.kind !== "inbox") void window.WorkbenchInboxPanel?.refresh?.({ silent: true });
+      if (!state._openedStandalone?.has("automations") && state.activeView?.kind !== "automations") void window.WorkbenchAutomationsPanel?.refresh?.({ silent: true });
     })
     .finally(() => {
       _deferredDataPromise = null;
@@ -22363,9 +22373,11 @@ async function loadInitialData() {
     }
 
     window.WorkbenchPwaPush?.consumeInitialDeepLink?.();
-
-    // Stage 2 (Non-Blocking Deferred): config, models, audit history, and logs (hidden Settings modal data)
-    void ensureDeferredInitialData();
+    // Stage 2 (Deferred): schedule non-critical API requests & idle lazy prefetch after first paint
+    const _perf = getPerfBridge();
+    if (_perf?.scheduleDeferredTask) _perf.scheduleDeferredTask(() => void ensureDeferredInitialData());
+    else setTimeout(() => void ensureDeferredInitialData(), 200);
+    _perf?.scheduleIdlePrefetch?.();
   } catch (err) {
     if (!err?.isAuthError) {
       showToast(`初始化失败: ${err.message}`, true);
@@ -22406,16 +22418,22 @@ async function refreshStateAfterReconnect({ force = false } = {}) {
         ? state.secondaryView.id
         : "";
     const statusReqStartedAt = Date.now();
+    const _smartRes = getPerfBridge()?.smartSync ? await getPerfBridge().smartSync.check({ force }) : { mode: "full" };
+    if (_smartRes?.mode === "noop") {
+      const stOnly = await api("/api/status").catch(() => null);
+      if (stOnly?.status) { state.status = stOnly.status; renderStatus(); }
+      return;
+    }
     const reqs = [
       api("/api/status"),
       api("/api/chats?summary=1"),
       api("/api/autoreply-chats"),
     ];
     if (activeChatId) {
-      reqs.push(api(`/api/chats/${encodeURIComponent(activeChatId)}`).catch(() => null));
+      reqs.push(api(`/api/chats/${encodeURIComponent(activeChatId)}?tail=50&includeWorkLog=0`).catch(() => null));
     }
     if (secChatId) {
-      reqs.push(api(`/api/chats/${encodeURIComponent(secChatId)}`).catch(() => null));
+      reqs.push(api(`/api/chats/${encodeURIComponent(secChatId)}?tail=50&includeWorkLog=0`).catch(() => null));
     }
     const [st, ch, ar, activeChatRes, secChatRes] = await Promise.all(reqs);
     if (st?.status) {
@@ -22546,8 +22564,51 @@ let _monitorPerfHudSlotEl = null;
 let _lastPrewarmKey = "";
 let _lastPrewarmAt = 0;
 
-function getWorkbenchModules() {
-  return typeof window !== "undefined" && window.WorkbenchModules ? window.WorkbenchModules : null;
+let _monitorStatusDirty = false, _lastStatusSidebarSig = "";
+const _pendingLazyInits = [];
+function getWorkbenchModules() { return typeof window !== "undefined" && window.WorkbenchModules ? window.WorkbenchModules : null; }
+function getPerfBridge() { return getWorkbenchModules()?.appPerfBridge || null; }
+function ensureLazyGroup(group) {
+  const perf = getPerfBridge();
+  if (perf?.ensureLazyGroup) return perf.ensureLazyGroup(group);
+  return window.WorkbenchLazyLoader?.ensure ? window.WorkbenchLazyLoader.ensure(group).catch(() => ({ group, loaded: false })) : Promise.resolve({ group, loaded: false });
+}
+function initLazyGroup(group, fn) {
+  const perf = getPerfBridge();
+  if (perf?.registerGroupInit) { perf.registerGroupInit(group, fn); return; }
+  _pendingLazyInits.push([group, fn]);
+  if (window.WorkbenchLazyLoader ? window.WorkbenchLazyLoader.isLoaded?.(group) : false) try { fn(); } catch {}
+}
+async function loadOlderChatMessages(chatId, slotName, container) {
+  const chat = state.chats.find((c) => c.id === chatId);
+  const perf = getPerfBridge();
+  const beforeId = chat?.timelineMeta?.nextBeforeId || chat?.timeline?.[0]?.id || "";
+  if (!chat || !beforeId || !perf?.mergeOlderTimelineWindow) return;
+  const btn = container?.querySelector?.("[data-load-older-btn]");
+  if (btn) { btn.disabled = true; btn.textContent = "加载中..."; }
+  try {
+    const res = await api(`/api/chats/${encodeURIComponent(chatId)}?tail=50&beforeId=${encodeURIComponent(beforeId)}&includeWorkLog=0`);
+    const prevScroller = container?.querySelector?.("[data-timeline-scroll]");
+    const prevHeight = Number(prevScroller?.scrollHeight || 0), prevTop = Number(prevScroller?.scrollTop || 0);
+    const merged = perf.mergeOlderTimelineWindow(chat, res);
+    if (merged.addedCount > 0) {
+      container._wbRestoringOlderAnchor = true;
+      state.slotKeys[slotName] = "";
+      renderCollabChatPane(container, chat, { slotName, isSecondary: slotName === "secondary" });
+      const nextScroller = container?.querySelector?.("[data-timeline-scroll]");
+      if (nextScroller) {
+        const nextTop = Math.max(0, prevTop + (Number(nextScroller.scrollHeight || 0) - prevHeight));
+        if (typeof setTimelineScrollTopProgrammatic === "function") setTimelineScrollTopProgrammatic(nextScroller, nextTop);
+        else nextScroller.scrollTop = nextTop;
+        saveTimelineScrollState?.(container, { slotName });
+        if (chat.timelineMeta?.hasMoreBefore && perf.attachLoadOlder) {
+          const s = perf.attachLoadOlder({ scroller: nextScroller, chatId: chat.id, hasMore: true, onLoadOlder: (cid) => loadOlderChatMessages(cid, slotName, container) });
+          container._wbLoadOlderCleanup = () => s?.destroy?.();
+        }
+      }
+      container._wbRestoringOlderAnchor = false;
+    } else if (btn) { btn.disabled = !merged.hasMoreBefore; btn.textContent = merged.hasMoreBefore ? "加载更早消息" : "已显示全部消息"; }
+  } catch { if (btn) { btn.disabled = false; btn.textContent = "加载失败，点击重试"; } }
 }
 
 function getVisibleActiveChatIds() {
@@ -24079,6 +24140,13 @@ function handleSseChatMetaDeltaEvent(payload) {
 
 if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
   window.addEventListener("workbench:modules-ready", () => {
+    const perf = getPerfBridge();
+    if (perf) {
+      perf.setApiFn?.(api);
+      perf.injectMinimalPerfStyles?.();
+      while (_pendingLazyInits.length) { const [g, fn] = _pendingLazyInits.shift(); perf.registerGroupInit(g, fn); }
+      perf.scheduleIdlePrefetch?.();
+    }
     if (sseClientId) {
       try { _focusReporter?.dispose?.(); } catch {}
       _focusReporter = null;
@@ -24454,8 +24522,10 @@ function connectSse() {
       const payload = JSON.parse(ev.data);
       if (typeof window.AgentWorkbench?.onBrowserWatchUpdatedEvent === "function") {
         window.AgentWorkbench.onBrowserWatchUpdatedEvent(payload);
+      } else if (window.WorkbenchBrowserWatchUI?.applyEvent) {
+        window.WorkbenchBrowserWatchUI.applyEvent(payload);
       } else {
-        window.WorkbenchBrowserWatchUI?.applyEvent?.(payload);
+        void ensureLazyGroup("browser").then(() => window.WorkbenchBrowserWatchUI?.applyEvent?.(payload));
       }
       const cid = String(payload?.chatId || payload?.watch?.chatId || "").trim();
       if (cid) {
@@ -24793,7 +24863,7 @@ function bindEvents() {
 
   document.getElementById("btnOpenGlobalSearch")?.addEventListener("click", () => {
     closeMobileDrawer();
-    window.WorkbenchGlobalSearch?.open?.();
+    void ensureLazyGroup("search").then(() => window.WorkbenchGlobalSearch?.open?.());
   });
 
   document.getElementById("sidebarBackdrop")?.addEventListener("click", closeMobileDrawer);
@@ -25432,7 +25502,7 @@ function bindEvents() {
         window.WorkbenchChatRefPicker?.close?.();
         if (state.openQueuePopover) closeQueuePopover();
         document.querySelectorAll(".modal-backdrop:not(.hidden)").forEach((m) => closeModal(m.id));
-        window.WorkbenchGlobalSearch?.open?.();
+        void ensureLazyGroup("search").then(() => window.WorkbenchGlobalSearch?.open?.());
       }
       return;
     }
@@ -26222,6 +26292,7 @@ if (window.AgentWorkbench) {
     api,
     esc,
     showToast,
+    ensureLazyGroup,
     fmtTime,
     fmtDateTime,
     fmtAgo,
@@ -26313,118 +26384,42 @@ if (window.AgentWorkbench) {
   });
 }
 
-if (window.WorkbenchGlobalSearch) {
-  window.WorkbenchGlobalSearch.init({
-    api,
-    openModal,
-    closeModal,
-    fmtShortAgo,
-    onSelectResult: (match) => {
-      void navigateToSearchMatch(match);
-    },
-  });
-}
-
-if (window.WorkbenchMemoryPanel) {
-  window.WorkbenchMemoryPanel.init({
-    api,
-    showToast,
-    openSettingsModal,
-    openModal,
-    closeModal,
-    fmtShortAgo,
-    onOpenChat: (chatId) => {
-      void navigateToSearchMatch({ kind: "chat", id: chatId });
-    },
-  });
-  document.getElementById("btnOpenMemoryCenterFromInjected")?.addEventListener("click", () => {
-    closeModal("injectedMemoriesModal");
-    openSettingsModal("memory");
-  });
-}
-
-if (window.WorkbenchInboxPanel) {
-  window.WorkbenchInboxPanel.init({
-    api,
-    showToast,
-    fmtShortAgo,
-    onOpenChat: (chatId) => {
-      void navigateToReferencedChat(chatId);
-    },
-    onCountChange: (count, snap) => {
-      const badgeCount = resolveInboxBadgeCount(snap) ?? count;
-      syncSidebarInboxBadge(badgeCount);
-      if (snap?.items) notifyNativeDesktopForInboxItems(snap.items);
-    },
-  });
-}
-
-if (window.WorkbenchAutomationsPanel) {
-  window.WorkbenchAutomationsPanel.init({
-    api,
-    showToast,
-    fmtShortAgo,
-    onOpenChat: (chatId) => {
-      void navigateToReferencedChat(chatId);
-    },
-    onActiveCountChange: (count) => {
-      syncSidebarAutomationsPill(count);
-    },
-    getWorkspaces: () => state.workspaces || [],
-    getModels: () => state.models || [],
-    getChannelSessions: () => state.channelSessions || [],
-  });
-}
-
-if (window.WorkbenchUsagePanel) {
-  window.WorkbenchUsagePanel.init({
-    api,
-    showToast,
-    onOpenChat: (chatId) => {
-      void navigateToReferencedChat(chatId);
-    },
-  });
-}
-
-if (window.WorkbenchHooksPanel) {
-  window.WorkbenchHooksPanel.init({ api, showToast });
-}
-
+initLazyGroup("search", () => {
+  window.WorkbenchGlobalSearch?.init?.({ api, openModal, closeModal, fmtShortAgo, onSelectResult: (match) => { void navigateToSearchMatch(match); } });
+});
+initLazyGroup("memory", () => {
+  window.WorkbenchMemoryPanel?.init?.({ api, showToast, openSettingsModal, openModal, closeModal, fmtShortAgo, onOpenChat: (chatId) => { void navigateToSearchMatch({ kind: "chat", id: chatId }); } });
+});
+document.getElementById("btnOpenMemoryCenterFromInjected")?.addEventListener("click", () => { closeModal("injectedMemoriesModal"); openSettingsModal("memory"); });
+initLazyGroup("inbox", () => {
+  window.WorkbenchInboxPanel?.init?.({ api, showToast, fmtShortAgo, onOpenChat: (chatId) => { void navigateToReferencedChat(chatId); }, onCountChange: (count, snap) => { const b = resolveInboxBadgeCount(snap) ?? count; syncSidebarInboxBadge(b); if (snap?.items) notifyNativeDesktopForInboxItems(snap.items); } });
+});
+initLazyGroup("automations", () => {
+  window.WorkbenchAutomationsPanel?.init?.({ api, showToast, fmtShortAgo, onOpenChat: (chatId) => { void navigateToReferencedChat(chatId); }, onActiveCountChange: (c) => syncSidebarAutomationsPill(c), getWorkspaces: () => state.workspaces || [], getModels: () => state.models || [], getChannelSessions: () => state.channelSessions || [] });
+});
+initLazyGroup("usage", () => {
+  window.WorkbenchUsagePanel?.init?.({ api, showToast, onOpenChat: (chatId) => { void navigateToReferencedChat(chatId); } });
+});
+initLazyGroup("hooks", () => {
+  window.WorkbenchHooksPanel?.init?.({ api, showToast });
+});
 if (window.WorkbenchComposerPro) {
   window.WorkbenchComposerPro.init({ api, showToast });
 }
-
-if (window.WorkbenchExtensionsPanel) {
-  window.WorkbenchExtensionsPanel.init({
-    api,
-    showToast,
-    getCurrentCwd: () => {
-      if (state.activeView?.kind === "chat") {
-        const c = state.chats.find((x) => x.id === state.activeView.id);
-        if (c?.defaultCwd) return c.defaultCwd;
-      }
-      return state.newChat?.cwd || "";
-    },
+initLazyGroup("extensions", () => {
+  window.WorkbenchExtensionsPanel?.init?.({
+    api, showToast,
+    getCurrentCwd: () => { if (state.activeView?.kind === "chat") { const c = state.chats.find((x) => x.id === state.activeView.id); if (c?.defaultCwd) return c.defaultCwd; } return state.newChat?.cwd || ""; },
     onInsertTemplate: (tpl) => {
       const promptText = String(tpl?.prompt || "").trim();
       if (!promptText) return;
       closeModal("settingsModal");
-      if (state.activeView?.kind === "chat") {
-        insertTextIntoChatComposer(state.activeView.id, promptText);
-      } else {
-        const input = document.querySelector("#primaryPane [data-composer-input]");
-        if (input) {
-          input.value = input.value ? `${input.value}\n${promptText}` : promptText;
-          const dk = input.getAttribute("data-draft-key") || "new-chat";
-          state.drafts.set(dk, input.value);
-          autoResizeTextarea(input);
-          input.focus();
-        }
-      }
+      if (state.activeView?.kind === "chat") insertTextIntoChatComposer(state.activeView.id, promptText);
+      else { const input = document.querySelector("#primaryPane [data-composer-input]"); if (input) { input.value = input.value ? `${input.value}\n${promptText}` : promptText; const dk = input.getAttribute("data-draft-key") || "new-chat"; state.drafts.set(dk, input.value); autoResizeTextarea(input); input.focus(); } }
       showToast(`已插入模板「${tpl.title || tpl.cmd || ""}」`);
     },
   });
-}
+});
 
 window.__WORKBENCH_ON_NATIVE_DESKTOP_EVENT__ = function handleNativeDesktopEvent(ev) {
   if (!ev || typeof ev !== "object") return;
@@ -26539,14 +26534,11 @@ window.WorkbenchSelectionComment?.init?.({
     syncComposerSendStateForDraft(draftKey);
   },
 });
-window.WorkbenchPwaPush?.init?.({
-  mountEl: document.getElementById("pwaPushSettingsMount"),
-  api,
-  showToast,
-  onNavigateChat: (cid) => navigateToReferencedChat(cid),
-  onOpenInbox: () => openInboxPage({ force: true }),
+initLazyGroup("pwa", () => {
+  window.WorkbenchPwaPush?.init?.({ mountEl: document.getElementById("pwaPushSettingsMount"), api, showToast, onNavigateChat: (cid) => navigateToReferencedChat(cid), onOpenInbox: () => openInboxPage({ force: true }) });
+  window.WorkbenchPwaPush?.registerServiceWorker?.();
+  window.WorkbenchPwaPush?.consumeInitialDeepLink?.();
 });
-window.WorkbenchPwaPush?.registerServiceWorker?.();
 void loadPluginUiManifest();
 loadInitialData();
 connectSse();

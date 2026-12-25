@@ -64,10 +64,10 @@ test("app.js wires Usage panel, Hooks panel, Project Grouping, and full Composer
     'view.kind === "usage"',
     "window.WorkbenchUsagePanel?.mount",
     "window.WorkbenchUsagePanel?.unmount",
-    "window.WorkbenchUsagePanel.init",
+    "window.WorkbenchUsagePanel?.init",
     "hooksPanelRoot",
     "window.WorkbenchHooksPanel?.mount",
-    "window.WorkbenchHooksPanel.init",
+    "window.WorkbenchHooksPanel?.init",
     // Project grouping
     "btnToggleProjectGrouping",
     "data-toggle-project",

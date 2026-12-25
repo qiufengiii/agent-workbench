@@ -58,6 +58,7 @@ function loadLiveWorkLogHarness() {
 
   const sandbox = {
     window: {},
+    getPerfBridge: () => null,
     state: {
       chats: [],
       workspaces: [],
@@ -607,7 +608,7 @@ test("static audit: all isLive renderWorkLogGroup call sites default to compactD
   // CSS single-line ellipsis & non-overflow protections on desktop and mobile
   assert.match(stylesCss, /\.worklog-summary-btn\.is-live\s*\{[\s\S]*?width:\s*100%/);
   assert.match(stylesCss, /\.worklog-summary-text\s*\{[\s\S]*?overflow:\s*hidden[\s\S]*?text-overflow:\s*ellipsis[\s\S]*?white-space:\s*nowrap/);
-  assert.match(stylesCss, /\.worklog-summary-text\.shimmer-text\s*\{[\s\S]*?-webkit-text-fill-color:\s*transparent/);
+  assert.match(stylesCss, /\.worklog-summary-text\.shimmer-text\s*\{[\s\S]*?color:\s*var\(--text-muted\)/);
   assert.match(stylesCss, /\.gc-typing-line \.shimmer-text\s*\{[\s\S]*?text-overflow:\s*ellipsis[\s\S]*?white-space:\s*nowrap/);
   assert.match(mobileCss, /\.gc-bubble-live\s*\{[\s\S]*?min-width:\s*0/);
   assert.match(mobileCss, /\.worklog-summary-btn\.is-live\s*\{/);
@@ -648,6 +649,7 @@ function loadMemberProgressUiHarness() {
 
   const sandbox = {
     window: {},
+    getPerfBridge: () => null,
     state: {
       chats: [],
       expandTraces: false,

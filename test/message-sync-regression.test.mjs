@@ -271,7 +271,7 @@ test("Scenario 1: hydrated chat A switched to B -> background new message marks 
 
   const h = createSyncHarness({
     apiImpl: async (url) => {
-      if (url === "/api/chats/chat_a") return { chat: structuredClone(serverChatA) };
+      if (url === "/api/chats/chat_a?tail=50&includeWorkLog=0") return { chat: structuredClone(serverChatA) };
       return { ok: true };
     },
   });
@@ -321,7 +321,7 @@ test("Scenario 1: hydrated chat A switched to B -> background new message marks 
   assert.strictEqual(localA.timeline, timelineA, "existing timeline preserved until hydrate resolves");
 
   // No GET fired while chat A is in background
-  assert.equal(h.calls.api.filter((c) => c.url === "/api/chats/chat_a").length, 0);
+  assert.equal(h.calls.api.filter((c) => c.url === "/api/chats/chat_a?tail=50&includeWorkLog=0").length, 0);
 
   // Switch back to chat A -> immediately renders old timeline (no skeleton) AND triggers forced hydrate
   h.sandbox.navigateTo({ kind: "chat", id: "chat_a" });
@@ -332,7 +332,7 @@ test("Scenario 1: hydrated chat A switched to B -> background new message marks 
   );
   await new Promise((r) => setTimeout(r, 25));
 
-  assert.equal(h.calls.api.filter((c) => c.url === "/api/chats/chat_a").length, 1);
+  assert.equal(h.calls.api.filter((c) => c.url === "/api/chats/chat_a?tail=50&includeWorkLog=0").length, 1);
   const refreshedA = h.sandbox.state.chats.find((c) => c.id === "chat_a");
   assert.equal(refreshedA._timelineStale, false);
   assert.equal(refreshedA.timeline.length, 2);
@@ -345,7 +345,7 @@ test("Scenario 1: hydrated chat A switched to B -> background new message marks 
   refreshedA._timelineDirtyRev = 10;
   h.sandbox.openInSplitView({ kind: "chat", id: "chat_a" });
   await new Promise((r) => setTimeout(r, 20));
-  assert.equal(h.calls.api.filter((c) => c.url === "/api/chats/chat_a").length, 2);
+  assert.equal(h.calls.api.filter((c) => c.url === "/api/chats/chat_a?tail=50&includeWorkLog=0").length, 2);
 
   h.sandbox.toggleSplitView(false);
   const currentA = h.sandbox.state.chats.find((c) => c.id === "chat_a");
@@ -353,7 +353,7 @@ test("Scenario 1: hydrated chat A switched to B -> background new message marks 
   currentA._timelineDirtyRev = 11;
   h.sandbox.toggleSplitView(true);
   await new Promise((r) => setTimeout(r, 20));
-  assert.equal(h.calls.api.filter((c) => c.url === "/api/chats/chat_a").length, 3);
+  assert.equal(h.calls.api.filter((c) => c.url === "/api/chats/chat_a?tail=50&includeWorkLog=0").length, 3);
 });
 
 test("Scenario 2: background message_updated (same timeline.length and same updatedAt) marks stale, bypasses ensureChatHydrated guard, and re-renders updated message", async () => {
@@ -403,7 +403,7 @@ test("Scenario 2: background message_updated (same timeline.length and same upda
   };
   const h = createSyncHarness({
     apiImpl: async (url) => {
-      if (url === "/api/chats/chat_a") return { chat: structuredClone(updatedServerChatA) };
+      if (url === "/api/chats/chat_a?tail=50&includeWorkLog=0") return { chat: structuredClone(updatedServerChatA) };
       return { ok: true };
     },
   });
@@ -490,7 +490,7 @@ test("Scenario 3: visible chat missing message_appended or message_updated self-
 
   const h = createSyncHarness({
     apiImpl: async (url) => {
-      if (url === "/api/chats/chat_a") return { chat: structuredClone(serverChat) };
+      if (url === "/api/chats/chat_a?tail=50&includeWorkLog=0") return { chat: structuredClone(serverChat) };
       return { ok: true };
     },
   });
@@ -518,7 +518,7 @@ test("Scenario 3: visible chat missing message_appended or message_updated self-
     updatedAt: 1200,
   });
   await new Promise((r) => setTimeout(r, 85));
-  assert.equal(h.calls.api.filter((c) => c.url === "/api/chats/chat_a").length, 0, "timer must cancel when message_appended arrives in time");
+  assert.equal(h.calls.api.filter((c) => c.url === "/api/chats/chat_a?tail=50&includeWorkLog=0").length, 0, "timer must cancel when message_appended arrives in time");
 
   // 3b) message_appended truly missed -> 60ms timer triggers ensureChatHydrated(force: true)
   h.sandbox.handleSseChatMetaDeltaEvent({
@@ -526,7 +526,7 @@ test("Scenario 3: visible chat missing message_appended or message_updated self-
     patch: { lastMessageId: "m_missed", lastMessagePreview: { id: "m_missed", ts: 2000, text: "漏掉的消息" } },
   });
   await new Promise((r) => setTimeout(r, 110));
-  assert.equal(h.calls.api.filter((c) => c.url === "/api/chats/chat_a").length, 1);
+  assert.equal(h.calls.api.filter((c) => c.url === "/api/chats/chat_a?tail=50&includeWorkLog=0").length, 1);
   assert.ok(h.sandbox.state.chats[0].timeline.some((m) => m.id === "m_missed"));
 
   // 3c) message_updated ALREADY received with matching messageUpdatedAt -> 0 self-heal GETs!
@@ -541,7 +541,7 @@ test("Scenario 3: visible chat missing message_appended or message_updated self-
     patch: { lastUpdatedMessageId: "m_missed", lastMessageUpdatedAt: 3001 },
   });
   await new Promise((r) => setTimeout(r, 90));
-  assert.equal(h.calls.api.filter((c) => c.url === "/api/chats/chat_a").length, 1, "already-applied message_updated must not trigger self-heal");
+  assert.equal(h.calls.api.filter((c) => c.url === "/api/chats/chat_a?tail=50&includeWorkLog=0").length, 1, "already-applied message_updated must not trigger self-heal");
 
   // 3d) Newer message_updated missed on visible chat -> 60ms self-heal GETs!
   serverChat.timeline[1].text = "自愈拉回的新更新";
@@ -550,7 +550,7 @@ test("Scenario 3: visible chat missing message_appended or message_updated self-
     patch: { lastUpdatedMessageId: "m_missed", lastMessageUpdatedAt: 3002 },
   });
   await new Promise((r) => setTimeout(r, 110));
-  assert.equal(h.calls.api.filter((c) => c.url === "/api/chats/chat_a").length, 2);
+  assert.equal(h.calls.api.filter((c) => c.url === "/api/chats/chat_a?tail=50&includeWorkLog=0").length, 2);
   assert.equal(h.sandbox.state.chats[0].timeline[1].text, "自愈拉回的新更新");
 });
 
@@ -701,7 +701,7 @@ test("Scenario 6 & 7 & 8: skeleton guard, in-flight dirtyRev follow-up hydrate, 
   const h = createSyncHarness({
     paneQuery: (id, sel) => (id === "primaryPane" && sel === '[data-chat-loading-skeleton="1"]' ? {} : null),
     apiImpl: async (url) => {
-      if (url === "/api/chats/chat_s") {
+      if (url === "/api/chats/chat_s?tail=50&includeWorkLog=0") {
         return {
           chat: {
             id: "chat_s",
@@ -742,7 +742,7 @@ test("Scenario 6 & 7 & 8: skeleton guard, in-flight dirtyRev follow-up hydrate, 
   let resolveFetch1 = null;
   const h2 = createSyncHarness({
     apiImpl: async (url) => {
-      if (url === "/api/chats/chat_f") {
+      if (url === "/api/chats/chat_f?tail=50&includeWorkLog=0") {
         fetchCount++;
         if (fetchCount === 1) {
           return await new Promise((resolve) => { resolveFetch1 = resolve; });
@@ -951,7 +951,7 @@ test("Scenario 10: focus switch hydrates busy non-summary chats without sseClien
         return { ok: true, updated: true };
       }
       if (url.startsWith("/api/chats/")) {
-        const cid = url.slice("/api/chats/".length);
+        const cid = url.split("?")[0].slice("/api/chats/".length);
         return {
           chat: {
             id: cid,
@@ -994,18 +994,18 @@ test("Scenario 10: focus switch hydrates busy non-summary chats without sseClien
   h.sandbox.navigateTo({ kind: "chat", id: "chat_busy_a" });
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(h.calls.api.filter((c) => c.url === "/api/events/focus").length, 0);
-  assert.equal(h.calls.api.filter((c) => c.url === "/api/chats/chat_busy_a").length, 1);
+  assert.equal(h.calls.api.filter((c) => c.url === "/api/chats/chat_busy_a?tail=50&includeWorkLog=0").length, 1);
 
   h.sandbox.openInSplitView({ kind: "chat", id: "chat_busy_b" });
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(h.calls.api.filter((c) => c.url === "/api/events/focus").length, 0);
-  assert.equal(h.calls.api.filter((c) => c.url === "/api/chats/chat_busy_b").length, 1);
+  assert.equal(h.calls.api.filter((c) => c.url === "/api/chats/chat_busy_b?tail=50&includeWorkLog=0").length, 1);
 
   h.sandbox.toggleSplitView(false);
   h.sandbox.toggleSplitView(true);
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(h.calls.api.filter((c) => c.url === "/api/events/focus").length, 0);
-  assert.equal(h.calls.api.filter((c) => c.url === "/api/chats/chat_busy_b").length, 2);
+  assert.equal(h.calls.api.filter((c) => c.url === "/api/chats/chat_busy_b?tail=50&includeWorkLog=0").length, 2);
 
   // 10b) With sseClientId set, POST /api/events/focus returning { updated: false } triggers hydrate fallback for visible busy chat
   h.sandbox.toggleSplitView(false);
@@ -1015,7 +1015,7 @@ test("Scenario 10: focus switch hydrates busy non-summary chats without sseClien
   h.sandbox.navigateTo({ kind: "chat", id: "chat_busy_a" });
   await new Promise((r) => setTimeout(r, 25));
   assert.equal(h.calls.api.filter((c) => c.url === "/api/events/focus").length, 1);
-  assert.equal(h.calls.api.filter((c) => c.url === "/api/chats/chat_busy_a").length, 2);
+  assert.equal(h.calls.api.filter((c) => c.url === "/api/chats/chat_busy_a?tail=50&includeWorkLog=0").length, 2);
 
   // 10c) POST /api/events/focus throwing triggers hydrate fallback for visible busy chat
   h.sandbox.getFocusReporter().reset();
@@ -1023,7 +1023,7 @@ test("Scenario 10: focus switch hydrates busy non-summary chats without sseClien
   h.sandbox.navigateTo({ kind: "chat", id: "chat_busy_b" });
   await new Promise((r) => setTimeout(r, 25));
   assert.equal(h.calls.api.filter((c) => c.url === "/api/events/focus").length, 2);
-  assert.equal(h.calls.api.filter((c) => c.url === "/api/chats/chat_busy_b").length, 3);
+  assert.equal(h.calls.api.filter((c) => c.url === "/api/chats/chat_busy_b?tail=50&includeWorkLog=0").length, 3);
 });
 
 test("Scenario 11: QA P1 #1 cross-turn startedAt advance wins in merge/preserve, and QA P2 #3 keeps _streamGapped until BOTH liveStreamingText and finite liveStreamSeq exist", () => {

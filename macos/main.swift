@@ -2123,8 +2123,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     private var stopServerOnQuit = false
     private var serverVersionOutdated = false
 
-    // Power management (App Nap suppression + task-scoped idle system sleep prevention)
-    private var appNapActivityToken: NSObjectProtocol?
+    // Power management (on-demand App Nap & task-scoped idle system sleep prevention)
     private var activeTaskSleepAssertionToken: NSObjectProtocol?
     private var sleepAssertionReleaseWorkItem: DispatchWorkItem?
     private let sleepAssertionGraceInterval: TimeInterval = 60.0
@@ -2133,6 +2132,11 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     private var activeNativeBrowserCommandCount: Int { activeNativeBrowserCommandIds.count }
     private var serverActiveAgentRuns: Int = 0
     private var serverPendingBrowserCommands: Int = 0
+    private var isRemoteStreamActive: Bool = false
+    private var consecutiveIdlePolls: Int = 0
+    private var lastStatusPollInterval: TimeInterval?
+    private var lastApprovalPollInterval: TimeInterval?
+    private var evictedSlotURLs = NativePerfPolicy.EvictedURLCache()
 
     // Screen lock & display/system sleep awareness
     private var isScreenLocked: Bool = false
@@ -2236,7 +2240,6 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSWindow.allowsAutomaticWindowTabbing = false
-        acquireBaseAppNapActivity()
         setupScreenAndPowerObservers()
         _ = ensureLockScreenGuardian()
         setupTerminationSignalHandlers()
@@ -2248,17 +2251,11 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         setupNotifications()
         setupQuickEntryHotkey()
         ensureAdminServerThenLoad()
-
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
-            self?.refreshStatus()
-        }
-        floatingApprovalPollTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
-            self?.pollFloatingApprovalInboxIfNeeded()
-        }
+        rescheduleAdaptivePollTimers()
     }
 
-    func applicationDidBecomeActive(_ notification: Notification) { floatingApprovalController?.hide() }
-    func applicationDidResignActive(_ notification: Notification) { pollFloatingApprovalInboxIfNeeded() }
+    func applicationDidBecomeActive(_ notification: Notification) { floatingApprovalController?.hide(); handleAppActiveStateChanged(active: true) }
+    func applicationDidResignActive(_ notification: Notification) { handleAppActiveStateChanged(active: false) }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         showMainWindow()
@@ -3016,14 +3013,6 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
 
     // MARK: - Power Management (App Nap Suppression & Task-Scoped Sleep Prevention) + Screen Lock Observers
 
-    private func acquireBaseAppNapActivity() {
-        guard appNapActivityToken == nil else { return }
-        appNapActivityToken = ProcessInfo.processInfo.beginActivity(
-            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
-            reason: "Keep AgentWorkbench built-in browser responsive while locked or hidden"
-        )
-    }
-
     private func releasePowerAssertions() {
         sleepAssertionReleaseWorkItem?.cancel()
         sleepAssertionReleaseWorkItem = nil
@@ -3034,18 +3023,51 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         activeNativeBrowserCommandIds.removeAll()
         serverActiveAgentRuns = 0
         serverPendingBrowserCommands = 0
+        isRemoteStreamActive = false
         if let token = activeTaskSleepAssertionToken {
             ProcessInfo.processInfo.endActivity(token)
             activeTaskSleepAssertionToken = nil
         }
-        if let token = appNapActivityToken {
-            ProcessInfo.processInfo.endActivity(token)
-            appNapActivityToken = nil
-        }
     }
 
     private var hasActiveWorkbenchTask: Bool {
-        activeNativeBrowserCommandCount > 0 || serverActiveAgentRuns > 0 || serverPendingBrowserCommands > 0
+        NativePerfPolicy.AdaptivePollSchedule.shouldHoldHighPriorityActivity(
+            hasActiveAgentRuns: serverActiveAgentRuns > 0,
+            hasPendingBrowserCommands: serverPendingBrowserCommands > 0,
+            hasActiveNativeBrowserCommands: activeNativeBrowserCommandCount > 0,
+            isRemoteStreamActive: isRemoteStreamActive,
+            lockedUseActive: lockScreenGuardian?.isLockedUseActive ?? false
+        )
+    }
+
+    private func handleAppActiveStateChanged(active: Bool) {
+        consecutiveIdlePolls = 0
+        rescheduleAdaptivePollTimers()
+        if active { refreshStatus() } else { pollFloatingApprovalInboxIfNeeded() }
+    }
+
+    private func syncPollScheduleOnSystemEvent(wake: Bool) {
+        if wake { consecutiveIdlePolls = 0 }
+        rescheduleAdaptivePollTimers()
+        if wake { refreshStatus(); pollFloatingApprovalInboxIfNeeded() }
+    }
+
+    private func advancePollBackoff(hasWork: Bool) {
+        consecutiveIdlePolls = NativePerfPolicy.AdaptivePollSchedule.nextConsecutiveIdlePolls(current: consecutiveIdlePolls, hasActiveWork: hasWork, isAppActive: NSApp.isActive)
+        rescheduleAdaptivePollTimers()
+    }
+
+    private func rescheduleAdaptivePollTimers() {
+        if !Thread.isMainThread { DispatchQueue.main.async { [weak self] in self?.rescheduleAdaptivePollTimers() }; return }
+        let plan = NativePerfPolicy.AdaptivePollSchedule.computePlan(.init(isAppActive: NSApp.isActive, isScreenLocked: isScreenLocked, isDisplayAsleep: isDisplayAsleep, hasActiveAgentRuns: serverActiveAgentRuns > 0, hasPendingBrowserCommands: serverPendingBrowserCommands > 0, hasActiveNativeBrowserCommands: activeNativeBrowserCommandCount > 0, isRemoteStreamActive: isRemoteStreamActive, lockedUseActive: lockScreenGuardian?.isLockedUseActive ?? false, isSseHealthy: isNativeBrowserSSEConnected, floatingApprovalEnabled: floatingApprovalEnabled, consecutiveIdlePolls: consecutiveIdlePolls))
+        if plan.statusInterval != lastStatusPollInterval || (plan.statusInterval != nil && pollTimer == nil) {
+            pollTimer?.invalidate(); pollTimer = nil; lastStatusPollInterval = plan.statusInterval
+            if let iv = plan.statusInterval { let t = Timer.scheduledTimer(withTimeInterval: iv, repeats: true) { [weak self] _ in self?.refreshStatus() }; t.tolerance = NativePerfPolicy.AdaptivePollSchedule.tolerance(for: iv); pollTimer = t }
+        }
+        if plan.approvalInterval != lastApprovalPollInterval || (plan.approvalInterval != nil && floatingApprovalPollTimer == nil) {
+            floatingApprovalPollTimer?.invalidate(); floatingApprovalPollTimer = nil; lastApprovalPollInterval = plan.approvalInterval
+            if let iv = plan.approvalInterval { let t = Timer.scheduledTimer(withTimeInterval: iv, repeats: true) { [weak self] _ in self?.pollFloatingApprovalInboxIfNeeded() }; t.tolerance = NativePerfPolicy.AdaptivePollSchedule.tolerance(for: iv); floatingApprovalPollTimer = t }
+        }
     }
 
     private func beginActiveNativeBrowserCommand(cmdId: String) {
@@ -3131,6 +3153,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 self.logNativeBrowser("screen locked (isDisplayAsleep=\(self.isDisplayAsleep), sseConnected=\(self.isNativeBrowserSSEConnected))")
                 self.ensureBackgroundAutomationWebViewsHealthy()
                 self.notifyRemoteDisplayStateChanged()
+                self.syncPollScheduleOnSystemEvent(wake: false)
             }
         )
         distributedObservers.append(
@@ -3150,6 +3173,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 if self.lastBrowserVisible {
                     self.applyBrowserBounds()
                 }
+                self.syncPollScheduleOnSystemEvent(wake: true)
             }
         )
 
@@ -3166,6 +3190,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 self.logNativeBrowser("display did sleep (isScreenLocked=\(self.isScreenLocked), sseConnected=\(self.isNativeBrowserSSEConnected))")
                 self.ensureBackgroundAutomationWebViewsHealthy()
                 self.notifyRemoteDisplayStateChanged()
+                self.syncPollScheduleOnSystemEvent(wake: false)
             }
         )
         workspaceObservers.append(
@@ -3182,6 +3207,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 self.remoteViewportController?.reconnectIfNeeded(force: false, reason: "display-did-wake")
                 self.notifyRemoteDisplayStateChanged()
                 self.reloadMainWebViewIfNeeded(reason: "display-did-wake")
+                self.syncPollScheduleOnSystemEvent(wake: true)
             }
         )
         workspaceObservers.append(
@@ -3195,6 +3221,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 self.lockScreenGuardian?.handleDisplayStateChanged()
                 self.logNativeBrowser("system will sleep (isScreenLocked=\(self.isScreenLocked))")
                 self.notifyRemoteDisplayStateChanged()
+                self.syncPollScheduleOnSystemEvent(wake: false)
             }
         )
         workspaceObservers.append(
@@ -3220,7 +3247,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 }
                 self.notifyRemoteDisplayStateChanged()
                 self.reloadMainWebViewIfNeeded(reason: "system-did-wake")
-                self.refreshStatus()
+                self.syncPollScheduleOnSystemEvent(wake: true)
             }
         )
     }
@@ -3282,9 +3309,8 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             onConnectionChange: { [weak self] sender, connected in
                 guard let self = self, self.nativeBrowserSSEClient === sender else { return }
                 self.isNativeBrowserSSEConnected = connected
-                if connected {
-                    self.consecutiveZeroNativeSSEPolls = 0
-                }
+                if connected { self.consecutiveZeroNativeSSEPolls = 0 }
+                self.rescheduleAdaptivePollTimers()
             },
             log: { [weak self] msg in
                 self?.logNativeBrowser(msg)
@@ -3746,6 +3772,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                     self.serverPendingBrowserCommands = 0
                     self.consecutiveZeroNativeSSEPolls = 0
                     self.updateDynamicSleepAssertion()
+                    self.advancePollBackoff(hasWork: false)
                     self.statusHeaderItem.title = "状态：管理服务未连接"
                     self.updateStatusIcon(symbolName: "exclamationmark.circle", tooltip: "\(self.appDisplayName) (:\(self.adminPort)) — 未连接")
                 }
@@ -3782,6 +3809,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 self.serverActiveAgentRuns = activeAgentRuns
                 self.serverPendingBrowserCommands = pendingBrowserCommands
                 self.updateDynamicSleepAssertion()
+                self.advancePollBackoff(hasWork: self.hasActiveWorkbenchTask)
                 if self.nativeBrowserSSEClient == nil {
                     self.consecutiveZeroNativeSSEPolls = 0
                     self.startNativeBrowserSSE()
@@ -3946,6 +3974,11 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         let normChat = normalizedChatId(chatId)
         let normTab = normalizedTabId(tabId)
         guard !normTab.isEmpty else { return }
+        if let bgSlot = automationSlots["\(normChat)::\(normTab)"] {
+            foregroundSlotActiveSeq &+= 1
+            bgSlot.lastActiveAt = ProcessInfo.processInfo.systemUptime
+            bgSlot.lastActiveSeq = foregroundSlotActiveSeq
+        }
         var order = backgroundTabOrderByChat[normChat] ?? []
         order.removeAll { $0 == normTab }
         order.append(normTab)
@@ -3990,7 +4023,30 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             evicted.append(victimTabId)
             chatBgSlots = automationSlots.values.filter { $0.chatId == normChat }
         }
+        let globalLimit = NativePerfPolicy.WebViewSlotLRUPolicy.defaultMaxBackgroundSlots
+        if automationSlots.count > globalLimit {
+            let activeBgKey = "\(normalizedChatId(activeChatId))::\(displayedBackgroundTabId)"
+            let protectedKeys = Set(protectedTabIds.map { "\(normChat)::\($0)" })
+            let snaps = automationSlots.map { k, s in NativePerfPolicy.WebViewSlotLRUPolicy.SlotSnapshot(key: k, lastActiveSeq: s.lastActiveSeq, lastActiveAt: s.lastActiveAt, isProtected: NativePerfPolicy.WebViewSlotLRUPolicy.isProtected(isVisible: !s.webView.isHidden, isDisplayedSlot: lastDisplayedSlotSource == .background && lastBrowserVisible && k == activeBgKey, hasActiveCommands: !s.activeAutomationCommandIds.isEmpty, hasPendingNav: !s.pendingNavWaiters.isEmpty, hasAgentCursor: s.hasAgentCursorOverlay, isExplicitlyProtected: protectedKeys.contains(k))) }
+            for victimKey in NativePerfPolicy.WebViewSlotLRUPolicy.selectEvictionKeys(slots: snaps, maxSlots: globalLimit) {
+                logNativeBrowser("evicting global LRU background slot \(victimKey) (limit=\(globalLimit))")
+                teardownAutomationSlot(slotKey: victimKey)
+                evicted.append(victimKey)
+            }
+        }
         return evicted
+    }
+
+    private func evictExcessForegroundSlots(protectedKeys: Set<String> = []) {
+        let limit = NativePerfPolicy.WebViewSlotLRUPolicy.defaultMaxForegroundSlots
+        guard browserSlots.count > limit else { return }
+        let activeFgKey = foregroundSlotKey(chatId: activeChatId, tabId: activeBrowserTabId)
+        let snaps = browserSlots.map { k, s in NativePerfPolicy.WebViewSlotLRUPolicy.SlotSnapshot(key: k, lastActiveSeq: s.lastActiveSeq, lastActiveAt: s.lastActiveAt, isProtected: NativePerfPolicy.WebViewSlotLRUPolicy.isProtected(isVisible: !s.webView.isHidden, isDisplayedSlot: lastDisplayedSlotSource == .foreground && lastBrowserVisible && k == activeFgKey, hasActiveCommands: !s.activeAutomationCommandIds.isEmpty, hasPendingNav: !s.pendingNavWaiters.isEmpty, hasAgentCursor: s.hasAgentCursorOverlay, isExplicitlyProtected: protectedKeys.contains(k))) }
+        for victimKey in NativePerfPolicy.WebViewSlotLRUPolicy.selectEvictionKeys(slots: snaps, maxSlots: limit) {
+            if let victim = browserSlots[victimKey] { evictedSlotURLs.store(key: victimKey, urlString: victim.lastLoadedURL) }
+            logNativeBrowser("evicting global LRU foreground slot \(victimKey) (limit=\(limit))")
+            teardownBrowserSlot(slotKey: victimKey)
+        }
     }
 
     private func isBackgroundTabIdentifier(_ raw: String, chatId: String) -> Bool {
@@ -4301,6 +4357,11 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         attachNavObservers(to: slot)
 
         browserSlots[key] = slot
+        evictExcessForegroundSlots(protectedKeys: [key])
+        if let saved = evictedSlotURLs.take(key: key), let url = normalizeBrowserURL(saved, allowAbout: true) {
+            slot.lastLoadedURL = url.absoluteString
+            slot.webView.load(URLRequest(url: url))
+        }
         return slot
     }
 
@@ -4430,7 +4491,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         let activeFgKey = foregroundSlotKey(chatId: normActiveChat, tabId: activeBrowserTabId)
         let wasActiveTab = (normChat == normActiveChat && key == activeFgKey)
         let hadForegroundSlot = (browserSlots[key] != nil)
-
+        evictedSlotURLs.remove(key: key)
         teardownBrowserSlot(slotKey: key)
 
         if wasActiveTab {
@@ -4459,6 +4520,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             fg.passThroughMouseEvents = false
         }
         bwv.stopLoading()
+        bwv.configuration.userContentController.removeAllUserScripts()
         bwv.configuration.userContentController.removeScriptMessageHandler(forName: innerBrowserHandlerName)
         bwv.navigationDelegate = nil
         bwv.uiDelegate = nil
@@ -4533,6 +4595,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             bg.clearUserInteraction()
         }
         bwv.stopLoading()
+        bwv.configuration.userContentController.removeAllUserScripts()
         bwv.configuration.userContentController.removeScriptMessageHandler(forName: innerBrowserHandlerName)
         bwv.navigationDelegate = nil
         bwv.uiDelegate = nil
@@ -4625,6 +4688,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         lastActiveForegroundTabIdByChat.removeAll()
         activeBackgroundTabIdByChat.removeAll()
         backgroundTabOrderByChat.removeAll()
+        evictedSlotURLs.removeAll()
         lastBrowserVisible = false
         lastDisplayedSlotSource = .foreground
         lastBrowserBoundsCSS = nil
@@ -9729,6 +9793,7 @@ try {
         floatingApprovalEnabled.toggle()
         UserDefaults.standard.set(floatingApprovalEnabled, forKey: floatingApprovalDefaultsKey)
         floatingApprovalMenuItem?.state = floatingApprovalEnabled ? .on : .off
+        rescheduleAdaptivePollTimers()
         if floatingApprovalEnabled { pollFloatingApprovalInboxIfNeeded() } else { floatingApprovalController?.setEnabled(false) }
     }
 
@@ -18550,7 +18615,7 @@ extension BridgeAdminAppDelegate {
                 self?.normalizeBrowserURL(raw, allowAbout: false)
             },
             onStreamingActiveChanged: { [weak self] active in
-                self?.setRemoteControlBannerVisible(active)
+                self?.isRemoteStreamActive = active; self?.updateDynamicSleepAssertion(); self?.rescheduleAdaptivePollTimers(); self?.setRemoteControlBannerVisible(active)
             },
             onSoftLockCommand: { [weak self] action, style, autoLockMinutes in
                 guard let self = self else { return }

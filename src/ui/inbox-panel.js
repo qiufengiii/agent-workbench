@@ -28,18 +28,8 @@
 
   const HARD_BLOCKING_TYPES = new Set(["pending_question", "pending_approval"]);
 
-  const RISK_LABELS = {
-    critical: "极高风险",
-    high: "高风险",
-    medium: "中风险",
-    low: "低风险",
-  };
-
-  const DECISION_TOAST = {
-    allow_once: "已允许该操作",
-    allow_session: "已在本会话内允许",
-    deny: "已拒绝该操作",
-  };
+  const RISK_LABELS = { critical: "极高风险", high: "高风险", medium: "中风险", low: "低风险" };
+  const DECISION_TOAST = { allow_once: "已允许该操作", allow_session: "已在本会话内允许", deny: "已拒绝该操作" };
 
   const UNDO_BANNER_TTL_MS = 9000;
 
@@ -76,17 +66,29 @@
     lastSyncedBadge: -1,
     refreshDebounceTimer: null,
     requestSeq: 0,
+    _dirtyWhileClosed: false,
   };
 
   function createEmptyCounts() {
-    return {
-      pending_question: 0,
-      pending_approval: 0,
-      mr_attention: 0,
-      member_error: 0,
-      batch_done: 0,
-      automation_failed: 0,
-    };
+    return { pending_question: 0, pending_approval: 0, mr_attention: 0, member_error: 0, batch_done: 0, automation_failed: 0 };
+  }
+
+  function isHostAttached(host = state.hostEl) {
+    if (!host) return false;
+    if (host.isConnected === false) {
+      if (host.innerHTML) host.innerHTML = "";
+      if (state.hostEl === host) state.hostEl = null;
+      return false;
+    }
+    return true;
+  }
+
+  function isInboxOpen() {
+    const host = state.hostEl;
+    if (!isHostAttached(host)) return false;
+    if (host.classList?.contains?.("hidden")) return false;
+    if (typeof host.closest === "function" && host.closest(".hidden")) return false;
+    return true;
   }
 
   function hasFiniteNum(val) {
@@ -545,7 +547,7 @@
 
   function render() {
     const host = state.hostEl;
-    if (!host) return;
+    if (!isHostAttached(host)) return;
 
     const dismissibleVisible = getDismissibleVisibleItems();
     const clearBatchBtnHtml =
@@ -597,65 +599,34 @@
       const filterBtn = ev.target.closest("[data-inbox-filter]");
       if (filterBtn) {
         const nextType = filterBtn.getAttribute("data-inbox-filter") || "all";
-        if (TYPE_META[nextType]) {
-          state.filterType = nextType;
-          render();
-        }
+        if (TYPE_META[nextType]) { state.filterType = nextType; render(); }
         return;
       }
-
-      if (ev.target.closest("[data-inbox-refresh]")) {
-        refresh({ silent: false });
-        return;
-      }
-
-      if (ev.target.closest("[data-inbox-dismiss-batch]")) {
-        ev.stopPropagation();
-        dismissBatch();
-        return;
-      }
-
-      if (ev.target.closest("[data-inbox-undo]")) {
-        ev.stopPropagation();
-        undoLastDismiss();
-        return;
-      }
-
-      if (ev.target.closest("[data-inbox-undo-close]")) {
-        ev.stopPropagation();
-        clearUndoBanner({ rerender: true });
-        return;
-      }
-
+      if (ev.target.closest("[data-inbox-refresh]")) { refresh({ silent: false }); return; }
+      if (ev.target.closest("[data-inbox-dismiss-batch]")) { ev.stopPropagation(); dismissBatch(); return; }
+      if (ev.target.closest("[data-inbox-undo]")) { ev.stopPropagation(); undoLastDismiss(); return; }
+      if (ev.target.closest("[data-inbox-undo-close]")) { ev.stopPropagation(); clearUndoBanner({ rerender: true }); return; }
       const approveBtn = ev.target.closest("[data-inbox-approve-decision]");
       if (approveBtn) {
         ev.stopPropagation();
         const decision = approveBtn.getAttribute("data-inbox-approve-decision") || "";
         const itemId = approveBtn.getAttribute("data-inbox-item-id") || "";
-        if (decision && itemId) {
-          decideApproval(itemId, decision);
-        }
+        if (decision && itemId) decideApproval(itemId, decision);
         return;
       }
-
       // Check dismiss before open so inline row dismiss never triggers navigation
       const dismissBtn = ev.target.closest("[data-inbox-dismiss]");
       if (dismissBtn) {
         ev.stopPropagation();
         const itemId = dismissBtn.getAttribute("data-inbox-dismiss");
-        if (itemId) {
-          dismissItem(itemId);
-        }
+        if (itemId) dismissItem(itemId);
         return;
       }
-
       const openTarget = ev.target.closest("[data-inbox-open]");
       if (openTarget) {
         const itemId = openTarget.getAttribute("data-inbox-open");
         const item = state.items.find((it) => it && it.id === itemId);
-        if (item) {
-          handleOpenItem(item);
-        }
+        if (item) handleOpenItem(item);
       }
     });
 
@@ -919,9 +890,21 @@
   }
 
   function scheduleSilentRefresh(delayMs = 260) {
+    if (!isInboxOpen()) {
+      if (state.refreshDebounceTimer) {
+        clearTimeout(state.refreshDebounceTimer);
+        state.refreshDebounceTimer = null;
+      }
+      state._dirtyWhileClosed = true;
+      return;
+    }
     if (state.refreshDebounceTimer) clearTimeout(state.refreshDebounceTimer);
     state.refreshDebounceTimer = setTimeout(() => {
       state.refreshDebounceTimer = null;
+      if (!isInboxOpen()) {
+        state._dirtyWhileClosed = true;
+        return;
+      }
       refresh({ silent: true });
     }, delayMs);
   }
@@ -938,34 +921,30 @@
       ev.snapshot
     ) {
       applySnapshot(ev.payload || ev.data || ev);
-      render();
+      if (isInboxOpen()) render();
+      else state._dirtyWhileClosed = true;
       return;
     }
 
     if (evType === "inbox_item_dismissed" && ev.itemId) {
       const next = state.items.filter((it) => it && it.id !== ev.itemId);
       const computed = recomputeCountsFromItems(next);
-      applySnapshot({
-        items: next,
-        counts: computed.counts,
-        priorityCounts: computed.priorityCounts,
-        total: computed.total,
-        badgeCount: computed.badgeCount,
-      });
-      render();
+      applySnapshot({ items: next, counts: computed.counts, priorityCounts: computed.priorityCounts, total: computed.total, badgeCount: computed.badgeCount });
+      if (isInboxOpen()) render();
+      else state._dirtyWhileClosed = true;
       return;
     }
 
-    if (
-      evType === "inbox_item_undismissed" ||
-      evType === "inbox_batch_dismissed" ||
-      evType === "inbox_chat_seen"
-    ) {
+    if (evType === "inbox_item_undismissed" || evType === "inbox_batch_dismissed" || evType === "inbox_chat_seen") {
+      if (!isInboxOpen()) {
+        state._dirtyWhileClosed = true;
+        return;
+      }
       scheduleSilentRefresh(180);
       return;
     }
 
-    // Trigger debounced silent refresh for relevant domain lifecycle events
+    // Only poll GET /api/inbox on domain events while the Inbox view is actually open.
     if (
       evType.includes("chat") ||
       evType.includes("question") ||
@@ -976,6 +955,10 @@
       evType.includes("mr") ||
       evType.includes("member")
     ) {
+      if (!isInboxOpen()) {
+        state._dirtyWhileClosed = true;
+        return;
+      }
       scheduleSilentRefresh(280);
     }
   }
@@ -998,12 +981,16 @@
   }
 
   function renderInto(hostEl) {
-    if (hostEl && state.hostEl !== hostEl) {
-      state.hostEl = hostEl;
-    }
+    if (hostEl && state.hostEl !== hostEl) state.hostEl = hostEl;
     render();
-    if (!state.loadedOnce && !state.loading) {
-      refresh({ silent: false });
+    if (isInboxOpen() && !state.loading) {
+      if (!state.loadedOnce) {
+        state._dirtyWhileClosed = false;
+        refresh({ silent: false });
+      } else if (state._dirtyWhileClosed) {
+        state._dirtyWhileClosed = false;
+        refresh({ silent: true });
+      }
     }
     return publicApi;
   }

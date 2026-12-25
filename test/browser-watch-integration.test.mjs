@@ -178,7 +178,7 @@ describe("browser-watch end-to-end integration", () => {
     const modA = chatA.members.find((m) => m.role === "moderator");
 
     // 0. Static UI assets carry ?v=<mtime> in GET / HTML and serve HTTP 200
-    const indexRes = await fetch(`${base}/`);
+    const indexRes = await fetch(`${base}/?unbundled=1`);
     assert.equal(indexRes.status, 200);
     const indexHtml = await indexRes.text();
     assert.match(indexHtml, /href="\/browser-watch-ui\.css\?v=\d+"/);

@@ -96,20 +96,20 @@ function getChatTitle(chat) {
   return cleanText(chat?.title || chat?.name || chat?.id || "未命名对话", 120);
 }
 
-function isMemberBusy(member) {
+function isMemberBusy(member, runtime = null) {
   if (!member || typeof member !== "object") return false;
-  if (member.runtime?.busy === true || member.busy === true) return true;
+  const rt = runtime || member.runtime;
+  if (rt?.busy === true || member.busy === true) return true;
   const status = String(member.status || "").trim().toLowerCase();
   return status === "busy" || status === "running" || status === "working";
 }
-
-function isModeratorBusy(chat) {
+function isModeratorBusy(chat, getMemberRuntime = null) {
   const members = Array.isArray(chat?.members) ? chat.members : [];
   for (const m of members) {
     if (!m || typeof m !== "object") continue;
-    if (String(m.role || "").trim().toLowerCase() === "moderator" && isMemberBusy(m)) {
-      return true;
-    }
+    if (String(m.role || "").trim().toLowerCase() !== "moderator") continue;
+    const rt = m.runtime || (getMemberRuntime ? getMemberRuntime(String(chat.id || ""), String(m.id || ""), m) : null) || chat.runtimeByMember?.[m.id] || null;
+    if (isMemberBusy(m, rt)) return true;
   }
   return false;
 }
@@ -143,6 +143,7 @@ function getLastOwnerMessageAt(chat) {
     if (!isOwnerTimelineEntry(entry)) continue;
     const ts = toTimestamp(entry.ts || entry.createdAt);
     if (ts > latest) latest = ts;
+    if (ts > 0) break;
   }
   return latest;
 }
@@ -280,22 +281,12 @@ function evaluateMrMemberAttention(member) {
   }
 
   return {
-    mrTag,
-    mrId,
-    repoName,
-    mrTitle,
-    mrUrl,
-    reason,
-    priority,
-    actionLabel,
-    isPeer,
-    status,
+    mrTag, mrId, repoName, mrTitle, mrUrl, reason, priority, actionLabel, isPeer, status,
     allPass: Boolean(cp?.allPass),
     autoMerge: mr.autoMerge !== undefined ? Boolean(mr.autoMerge) : undefined,
     round: Number(mr.round || 0),
   };
 }
-
 function classifyAutomationRunStatus(run) {
   if (!run || typeof run !== "object") return "other";
   const status = String(run.status || "").trim().toLowerCase();
@@ -304,96 +295,60 @@ function classifyAutomationRunStatus(run) {
   if (AUTOMATION_SUCCESS_STATUSES.has(status) || run.ok === true) return "success";
   return "other";
 }
-
-function getAutomationRunTs(run) {
-  return toTimestamp(run?.finishedAt || run?.completedAt || run?.updatedAt || run?.startedAt || run?.ts);
-}
+function getAutomationRunTs(run) { return toTimestamp(run?.finishedAt || run?.completedAt || run?.updatedAt || run?.startedAt || run?.ts); }
 
 export class InboxAggregator {
   constructor(options = {}) {
     this._getChats = typeof options.getChats === "function" ? options.getChats : () => [];
-    this._getPendingApprovals =
-      typeof options.getPendingApprovals === "function" ? options.getPendingApprovals : () => [];
-    this._getRecentAutomationRuns =
-      typeof options.getRecentAutomationRuns === "function"
-        ? options.getRecentAutomationRuns
-        : () => [];
+    this._getPendingApprovals = typeof options.getPendingApprovals === "function" ? options.getPendingApprovals : () => [];
+    this._getRecentAutomationRuns = typeof options.getRecentAutomationRuns === "function" ? options.getRecentAutomationRuns : () => [];
+    this._getMemberRuntime = typeof options.getMemberRuntime === "function" ? options.getMemberRuntime : null;
+    this._getRevision = typeof options.getRevision === "function" ? options.getRevision : null;
+    this._cacheTtlMs = hasFiniteNumber(options.cacheTtlMs) && Number(options.cacheTtlMs) >= 0 ? Number(options.cacheTtlMs) : 500;
     this._now = typeof options.now === "function" ? options.now : () => Date.now();
     this._logger = options.logger || null;
-
-    this._storagePath =
-      typeof options.storagePath === "string" && options.storagePath.trim()
-        ? path.resolve(options.storagePath.trim())
-        : "";
-    this._staleErrorTtlMs =
-      hasFiniteNumber(options.staleErrorTtlMs) && Number(options.staleErrorTtlMs) >= 0
-        ? Number(options.staleErrorTtlMs)
-        : DEFAULT_STALE_ERROR_TTL_MS;
-
-    this._dismissedMeta = new Map(); // itemId -> { ts, snoozeUntil }
-    this._chatSeenAt = new Map(); // chatId -> ts
+    this._storagePath = typeof options.storagePath === "string" && options.storagePath.trim() ? path.resolve(options.storagePath.trim()) : "";
+    this._staleErrorTtlMs = hasFiniteNumber(options.staleErrorTtlMs) && Number(options.staleErrorTtlMs) >= 0 ? Number(options.staleErrorTtlMs) : DEFAULT_STALE_ERROR_TTL_MS;
+    this._dismissedMeta = new Map();
+    this._chatSeenAt = new Map();
     this._externalDismissedSet = options.dismissedSet instanceof Set ? options.dismissedSet : null;
+    this._internalRev = 0;
+    this._dirty = true;
+    this._snapshotCache = new Map();
+    this._cacheStats = { hits: 0, misses: 0, builds: 0 };
 
     this._loadFromDisk();
-
-    if (options.dismissedSet instanceof Set) {
+    if (options.dismissedSet instanceof Set || Array.isArray(options.dismissedSet)) {
       const now = this._now();
       for (const raw of options.dismissedSet) {
         const key = String(raw || "").trim();
-        if (key && !this._dismissedMeta.has(key)) {
-          this._dismissedMeta.set(key, { ts: now, snoozeUntil: 0 });
-        }
+        if (key && !this._dismissedMeta.has(key)) this._dismissedMeta.set(key, { ts: now, snoozeUntil: 0 });
       }
-      // Sync any persisted ids back into external Set if both were supplied
-      for (const key of this._dismissedMeta.keys()) {
-        this._externalDismissedSet.add(key);
-      }
-    } else if (Array.isArray(options.dismissedSet)) {
-      const now = this._now();
-      for (const raw of options.dismissedSet) {
-        const key = String(raw || "").trim();
-        if (key && !this._dismissedMeta.has(key)) {
-          this._dismissedMeta.set(key, { ts: now, snoozeUntil: 0 });
-        }
+      if (this._externalDismissedSet) {
+        for (const key of this._dismissedMeta.keys()) this._externalDismissedSet.add(key);
       }
     }
   }
-
   _loadFromDisk() {
-    if (!this._storagePath) return;
-    if (!fs.existsSync(this._storagePath)) return;
+    if (!this._storagePath || !fs.existsSync(this._storagePath)) return;
     try {
-      const rawText = fs.readFileSync(this._storagePath, "utf8");
-      const parsed = JSON.parse(rawText);
+      const parsed = JSON.parse(fs.readFileSync(this._storagePath, "utf8"));
       if (!isPlainObject(parsed)) return;
       const now = this._now();
-
       if (isPlainObject(parsed.dismissed)) {
         for (const [rawId, entry] of Object.entries(parsed.dismissed)) {
           const key = String(rawId || "").trim();
-          if (!key) continue;
-          let ts = now;
-          let snoozeUntil = 0;
-          if (isPlainObject(entry)) {
-            ts = toTimestamp(entry.ts) || now;
-            snoozeUntil = toTimestamp(entry.snoozeUntil);
-          } else if (entry) {
-            ts = toTimestamp(entry) || now;
-          } else {
-            continue;
-          }
+          if (!key || !entry) continue;
+          const ts = (isPlainObject(entry) ? toTimestamp(entry.ts) : toTimestamp(entry)) || now;
+          const snoozeUntil = isPlainObject(entry) ? toTimestamp(entry.snoozeUntil) : 0;
           if (snoozeUntil > 0 && now >= snoozeUntil) continue;
           this._dismissedMeta.set(key, { ts, snoozeUntil });
         }
       }
-
       if (isPlainObject(parsed.chatSeenAt)) {
         for (const [rawChatId, rawTs] of Object.entries(parsed.chatSeenAt)) {
-          const cid = String(rawChatId || "").trim();
-          const ts = toTimestamp(rawTs);
-          if (!cid || ts <= 0) continue;
-          if (now - ts > GC_RETENTION_MS) continue;
-          this._chatSeenAt.set(cid, ts);
+          const cid = String(rawChatId || "").trim(), ts = toTimestamp(rawTs);
+          if (cid && ts > 0 && now - ts <= GC_RETENTION_MS) this._chatSeenAt.set(cid, ts);
         }
       }
     } catch (err) {
@@ -440,14 +395,33 @@ export class InboxAggregator {
     }
   }
 
+  markDirty() {
+    this._internalRev += 1;
+    this._dirty = true;
+    this._snapshotCache.clear();
+  }
+  getCacheStats() {
+    return { ...this._cacheStats, dirty: this._dirty, revision: this._internalRev, cacheTtlMs: this._cacheTtlMs };
+  }
+  _readRevision() {
+    if (!this._getRevision) return null;
+    try { return this._getRevision(); } catch { return Symbol("rev_err"); }
+  }
+  _nextSnoozeExpiry(now) {
+    let minExpiry = Infinity;
+    for (const entry of this._dismissedMeta.values()) {
+      if (entry?.snoozeUntil > now && entry.snoozeUntil < minExpiry) minExpiry = entry.snoozeUntil;
+    }
+    return minExpiry;
+  }
   dismiss(itemId, { snoozeMs = 0 } = {}) {
     const key = String(itemId || "").trim();
     if (!key) return false;
     const now = this._now();
     const snooze = hasFiniteNumber(snoozeMs) && Number(snoozeMs) > 0 ? Math.floor(Number(snoozeMs)) : 0;
-    const snoozeUntil = snooze > 0 ? now + snooze : 0;
-    this._dismissedMeta.set(key, { ts: now, snoozeUntil });
+    this._dismissedMeta.set(key, { ts: now, snoozeUntil: snooze > 0 ? now + snooze : 0 });
     this._externalDismissedSet?.add(key);
+    this.markDirty();
     this._persist(now);
     return true;
   }
@@ -469,21 +443,17 @@ export class InboxAggregator {
       dismissedIds.push(key);
     }
     if (dismissedIds.length > 0) {
+      this.markDirty();
       this._persist(now);
     }
-    return {
-      dismissedIds,
-      dismissedCount: dismissedIds.length,
-    };
+    return { dismissedIds, dismissedCount: dismissedIds.length };
   }
-
   undismiss(itemId) {
     const key = String(itemId || "").trim();
     if (!key) return false;
-    const deletedMeta = this._dismissedMeta.delete(key);
-    const deletedExt = this._externalDismissedSet ? this._externalDismissedSet.delete(key) : false;
-    const changed = deletedMeta || deletedExt;
+    const changed = this._dismissedMeta.delete(key) || (this._externalDismissedSet ? this._externalDismissedSet.delete(key) : false);
     if (changed) {
+      this.markDirty();
       this._persist();
     }
     return changed;
@@ -512,27 +482,23 @@ export class InboxAggregator {
     if (!cid) return 0;
     const now = this._now();
     const resolvedTs = ts === undefined || ts === null ? now : toTimestamp(ts) || now;
-    const prev = this._chatSeenAt.get(cid) || 0;
-    const nextTs = Math.max(prev, resolvedTs);
-    this._chatSeenAt.set(cid, nextTs);
+    this._chatSeenAt.set(cid, Math.max(this._chatSeenAt.get(cid) || 0, resolvedTs));
+    this.markDirty();
     this._persist(now);
-    return nextTs;
+    return this._chatSeenAt.get(cid);
   }
-
   getChatSeenAt(chatId) {
     const cid = String(chatId || "").trim();
-    if (!cid) return 0;
-    return this._chatSeenAt.get(cid) || 0;
+    return cid ? this._chatSeenAt.get(cid) || 0 : 0;
   }
-
   clearDismissed() {
     const now = this._now();
     const hadEntries = this._dismissedMeta.size > 0 || (this._externalDismissedSet?.size || 0) > 0;
-    const activeIds = this.getDismissedIds(now);
-    const prevSize = activeIds.length;
+    const prevSize = this.getDismissedIds(now).length;
     this._dismissedMeta.clear();
     this._externalDismissedSet?.clear();
     if (hadEntries) {
+      this.markDirty();
       this._persist(now);
     }
     return prevSize;
@@ -559,6 +525,18 @@ export class InboxAggregator {
 
   buildSnapshot({ includeDismissed = false } = {}) {
     const now = this._now();
+    const cacheKey = includeDismissed ? "all" : "active";
+    const extRev = this._readRevision();
+    const extDismissedSize = this._externalDismissedSet ? this._externalDismissedSet.size : -1;
+    const cached = this._snapshotCache.get(cacheKey);
+    const revMatches = extRev === null ? true : typeof extRev !== "symbol" && Object.is(extRev, cached?.extRev);
+    const ttlValid = cached && now >= cached.builtAt && (this._cacheTtlMs > 0 ? now - cached.builtAt < this._cacheTtlMs : extRev !== null && typeof extRev !== "symbol");
+    if (cached && !this._dirty && cached.internalRev === this._internalRev && revMatches && ttlValid && cached.extDismissedSize === extDismissedSize && now < cached.nextSnoozeExpiry) {
+      this._cacheStats.hits += 1;
+      return cached.snapshot;
+    }
+    this._cacheStats.misses += 1;
+    this._cacheStats.builds += 1;
     const chats = safeCallList(this._getChats);
     const externalApprovals = safeCallList(this._getPendingApprovals);
     const automationRuns = safeCallList(this._getRecentAutomationRuns);
@@ -594,12 +572,13 @@ export class InboxAggregator {
     for (const chat of activeChats) {
       const chatId = String(chat.id);
       const chatTitle = getChatTitle(chat);
-      const chatUpdatedAt = toTimestamp(chat.updatedAt || chat.lastMessagePreview?.ts || chat.createdAt);
+      const lastTl = Array.isArray(chat.timeline) && chat.timeline.length > 0 ? chat.timeline[chat.timeline.length - 1] : null;
+      const chatUpdatedAt = toTimestamp(chat.updatedAt || chat.lastMessagePreview?.ts || lastTl?.ts || lastTl?.createdAt || chat.createdAt);
       const chatSeenAt = this.getChatSeenAt(chatId);
       const lastOwnerMessageAt = getLastOwnerMessageAt(chat);
       const recoveryStatus = String(chat.recovery?.status || "").trim().toLowerCase();
       const isResuming = recoveryStatus === "resuming";
-      const moderatorBusy = isModeratorBusy(chat);
+      const moderatorBusy = isModeratorBusy(chat, this._getMemberRuntime);
       const automationChat = isAutomationChat(chat);
 
       // 1a. pending_question (AskUserQuestion — never auto-decays via chatSeenAt or TTL)
@@ -721,17 +700,13 @@ export class InboxAggregator {
           const status = String(m.status || "").trim().toLowerCase();
           if (!MEMBER_ERROR_STATUSES.has(status)) continue;
 
-          const errorTs =
-            toTimestamp(m.lastErrorAt || m.updatedAt || m.runtime?.startedAt || m.createdAt) || chatUpdatedAt;
+          const memberRt = m.runtime || (this._getMemberRuntime ? this._getMemberRuntime(chatId, memberId, m) : null) || chat.runtimeByMember?.[memberId] || null;
+          const errorTs = toTimestamp(m.lastErrorAt || m.updatedAt || memberRt?.startedAt || m.createdAt) || chatUpdatedAt;
           if (chatSeenAt > 0 && errorTs <= chatSeenAt) continue;
           if (lastOwnerMessageAt > 0 && errorTs > 0 && lastOwnerMessageAt > errorTs) continue;
           if (this._staleErrorTtlMs > 0 && errorTs > 0 && now - errorTs > this._staleErrorTtlMs) continue;
-
           const memberLabel = cleanText(m.label || m.roleTag || m.role || "角色", 60);
-          const errDetail = cleanText(
-            m.lastError || m.error || m.runtime?.lastError || m.runtime?.lastActivity || "",
-            220,
-          );
+          const errDetail = cleanText(m.lastError || m.error || memberRt?.lastError || memberRt?.lastActivity || "", 220);
           const isInterrupted = status === "interrupted";
           const title = isInterrupted ? `@${memberLabel} 执行中断` : `@${memberLabel} 执行报错`;
           const subtitle =
@@ -1028,15 +1003,17 @@ export class InboxAggregator {
       }
     }
 
-    return {
-      items: rawItems,
-      counts,
-      priorityCounts,
-      total: rawItems.length,
-      badgeCount,
-      dismissedCount,
-      updatedAt: now,
-    };
+    const snapshot = { items: rawItems, counts, priorityCounts, total: rawItems.length, badgeCount, dismissedCount, updatedAt: now };
+    this._dirty = false;
+    this._snapshotCache.set(cacheKey, {
+      snapshot,
+      builtAt: now,
+      internalRev: this._internalRev,
+      extRev: typeof extRev === "symbol" ? null : extRev,
+      extDismissedSize: this._externalDismissedSet ? this._externalDismissedSet.size : -1,
+      nextSnoozeExpiry: this._nextSnoozeExpiry(now),
+    });
+    return snapshot;
   }
 }
 

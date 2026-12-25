@@ -554,6 +554,7 @@ function createLivePatchSandbox() {
   const sandbox = {
     window: {},
     document: dom.document,
+    getPerfBridge: () => null,
     CSS: { escape: (s) => String(s ?? "") },
     state: {
       chats: [],
