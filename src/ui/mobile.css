@@ -2401,36 +2401,21 @@ html.dark .remote-lan-row.is-selected {
     max-width: 100%;
   }
 
-  /* Flat Live Stream */
-  .gc-main-flat .gc-live-flat-head {
-    font-size: 13px;
-    line-height: 1.45;
-    gap: 5px;
+  /* Flat Live Stream: single-line ellipsis so timer & queue pill never wrap or squeeze */
+  .gc-main-flat .gc-live-flat-head { font-size: 13px; line-height: 1.45; gap: 5px; flex-wrap: nowrap; }
+  .gc-main-flat .gc-live-flat-head .gc-live-flat-toggle,
+  .gc-main-flat .worklog-group.is-live:not(.collapsed) .gc-live-flat-toggle.is-flat {
+    align-items: center; flex: 0 1 auto; min-width: 0; max-width: 100%; min-height: 26px; padding: 3px 0; gap: 5px;
   }
-  .gc-main-flat .gc-live-flat-sep {
-    font-size: 12px;
+  .gc-main-flat .gc-live-flat-head .gc-live-flat-toggle .gc-live-flat-status {
+    flex: 0 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
-  .gc-main-flat .gc-live-flat-elapsed {
-    font-size: 12px;
-  }
-  .gc-main-flat .gc-typing-line.is-flat {
-    align-items: flex-start;
-    font-size: 13px;
-    line-height: 1.48;
-  }
-  .gc-main-flat .gc-typing-line.is-flat .wl-flat-lead-icon {
-    margin-top: 3px;
-    flex-shrink: 0;
-  }
-  .gc-main-flat .gc-typing-line.is-flat .gc-typing-flat-text {
-    flex: 1 1 0;
-    min-width: 0;
-    white-space: normal;
-    overflow: visible;
-    text-overflow: clip;
-    overflow-wrap: anywhere;
-    word-break: break-word;
-  }
+  .gc-main-flat .gc-live-flat-head .gc-live-flat-toggle.worklog-summary-btn.is-flat .wl-chevron,
+  .gc-main-flat .gc-live-flat-head .gc-live-flat-toggle .wl-chevron { margin-top: 0; }
+  .gc-main-flat .gc-live-flat-sep,
+  .gc-main-flat .gc-live-flat-elapsed { font-size: 12px; flex-shrink: 0; white-space: nowrap; }
+  .gc-main-flat .gc-live-flat-head .gc-queue-pill,
+  .gc-main-flat .gc-live-flat-head .gc-live-head-actions { flex-shrink: 0; white-space: nowrap; }
 
   /* Flat Allocation Tree & Action Strips: wrap cleanly without squeezing into single-char columns */
   .gc-main-flat .gc-alloc-flat-head {

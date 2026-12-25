@@ -10830,84 +10830,47 @@ html.dark .rewind-cp-card.is-highlighted {
   color: var(--red-fg);
 }
 
-/* Flat Live Stream (no avatar, no header bar, no card shell) */
+/* Flat Live Stream (single-line collapsible process header, no avatar/card shell) */
+.gc-main-flat .gc-live-flat-proc { display: flex; flex-direction: column; gap: 2px; min-width: 0; max-width: 100%; }
 .gc-main-flat .gc-live-flat-head {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  min-height: 18px;
-  font-size: 12px;
-  color: var(--text-muted);
+  display: flex; align-items: center; flex-wrap: nowrap; gap: 6px;
+  min-height: 20px; min-width: 0; max-width: 100%; font-size: 13px; color: var(--text-muted);
 }
-.gc-main-flat .gc-live-flat-status {
-  font-weight: 500;
-  color: var(--text-secondary);
+.gc-main-flat .gc-live-flat-head.hidden,
+.gc-main-flat .gc-live-flat-chev.hidden,
+.gc-main-flat .gc-live-flat-diff:empty { display: none; }
+.gc-main-flat .gc-live-flat-toggle {
+  display: inline-flex; align-items: center; flex: 0 1 auto; min-width: 0; max-width: 100%;
+  overflow: hidden; gap: 5px; padding: 2px 4px 2px 0; border: none; border-radius: 5px;
+  background: transparent; color: var(--text-muted); font: inherit; font-size: 13px;
+  line-height: 1.45; text-align: left; white-space: nowrap; cursor: pointer;
 }
-.gc-main-flat .gc-live-flat-sep {
-  color: var(--text-muted);
-  user-select: none;
+.gc-main-flat .gc-live-flat-toggle.is-empty { cursor: default; }
+.gc-main-flat .gc-live-flat-toggle:not(.is-empty):hover { color: var(--text); }
+.gc-main-flat .gc-live-flat-head .gc-live-flat-toggle .gc-live-flat-status {
+  flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-weight: 400; color: var(--text-muted);
 }
+.gc-main-flat .gc-live-flat-status.shimmer-text { color: var(--text-muted); -webkit-text-fill-color: transparent; }
+.gc-main-flat .gc-live-flat-sep { color: var(--text-muted); user-select: none; flex-shrink: 0; }
 .gc-main-flat .gc-live-flat-elapsed {
-  font-size: 11px;
-  color: var(--text-muted);
-  font-variant-numeric: tabular-nums;
+  font-size: 12px; color: var(--text-muted); font-variant-numeric: tabular-nums; flex-shrink: 0; white-space: nowrap;
 }
+.gc-main-flat .gc-live-flat-diff,
+.gc-main-flat .gc-live-flat-head .gc-live-head-actions { flex-shrink: 0; white-space: nowrap; }
+.gc-main-flat .gc-live-flat-chev { display: inline-flex; align-items: center; flex-shrink: 0; }
 .gc-main-flat .gc-live-prog-slot:empty,
 .gc-main-flat .gc-live-task-slot:empty,
-.gc-main-flat .gc-live-wl-slot:empty {
-  display: none;
-}
-.gc-main-flat .gc-live-flat-body {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-  max-width: 100%;
-}
+.gc-main-flat .gc-live-wl-slot:empty { display: none; }
+.gc-main-flat .gc-live-flat-body { display: flex; flex-direction: column; gap: 6px; min-width: 0; max-width: 100%; }
 .gc-main-flat .gc-flat-thinking {
-  margin: 2px 0;
-  padding: 1px 0 2px;
-  border: none;
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: 13px;
-  line-height: 1.62;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  word-break: break-word;
-  min-width: 0;
-  max-width: 100%;
+  margin: 2px 0; padding: 1px 0 2px; border: none; background: transparent;
+  color: var(--text-secondary); font-size: 13px; line-height: 1.62;
+  white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; min-width: 0; max-width: 100%;
 }
-.gc-main-flat .gc-live-flat-prose:empty {
-  display: none;
-}
-.gc-main-flat .gc-live-flat-prose {
-  min-width: 0;
-  max-width: 100%;
-  background: transparent;
-  border: none;
-  padding: 0;
-}
-.gc-main-flat .gc-typing-line.is-flat {
-  padding: 2px 0;
-  gap: 6px;
-  font-size: 13px;
-  color: var(--text-muted);
-  min-width: 0;
-  max-width: 100%;
-}
-.gc-main-flat .gc-typing-line.is-flat .gc-typing-flat-text {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.gc-main-flat .gc-live-progress {
-  padding: 2px 0 4px;
-  border: none;
-  background: transparent;
-}
+.gc-main-flat .gc-live-flat-prose:empty { display: none; }
+.gc-main-flat .gc-live-flat-prose { min-width: 0; max-width: 100%; background: transparent; border: none; padding: 0; }
+.gc-main-flat .gc-live-progress { padding: 2px 0 4px; border: none; background: transparent; }
 
 /* Flat Collaboration Actions & Allocation Tree (1px neutral hairline guide) */
 .gc-main-flat .action-strip-list.is-flat {
