@@ -35,6 +35,8 @@ function savePref(key, value) {
   } catch {}
 }
 
+const SIDEBAR_PROJECT_DEFAULT_LIMIT = window.WorkbenchProjectGrouping?.DEFAULT_GROUP_CHAT_LIMIT || 6;
+
 const state = {
   status: null,
   workspaces: [],
@@ -82,8 +84,10 @@ const state = {
   pendingSearchJump: null, // { token, kind, id, messageId, entryId, role, query, applied, suppressAutoScrollUntil, expiresAt }
   collapsedCategories: { collab: false, autoreply: false },
   collapsedWorkspaces: loadJsonPref("workbench_collapsed_workspaces", {}),
+  expandedWorkspaceLists: {},
   sidebarGroupMode: window.WorkbenchProjectGrouping?.getGroupMode?.() || "flat",
   collapsedProjects: loadJsonPref("workbench_collapsed_projects", {}),
+  expandedProjectLists: {},
   composerCatalogCache: new Map(),
   hashMenu: { open: false, draftKey: "", query: "", startIndex: -1, activeIndex: 0, items: [] },
 
@@ -4047,6 +4051,18 @@ function ensureComposerCatalog(cwd = "", { force = false, onLoaded = null } = {}
   }).catch(() => state.composerCatalogCache.get(key) || null);
 }
 
+const getSidebarGroupListSlice = (chats, key, map) => window.WorkbenchProjectGrouping?.sliceGroupChats?.(chats, key, map, SIDEBAR_PROJECT_DEFAULT_LIMIT) || { visibleChats: Array.isArray(chats) ? chats : [], hasOverflow: false, isExpanded: false, hiddenCount: 0, limit: SIDEBAR_PROJECT_DEFAULT_LIMIT };
+const renderSidebarGroupMoreHtml = (kind, key, slice) => window.WorkbenchProjectGrouping?.renderGroupMoreHtml?.(kind, key, slice, esc) || "";
+
+function toggleSidebarGroupListExpanded(mapKey, groupKey) {
+  if (!groupKey) return;
+  const cur = state[mapKey] && typeof state[mapKey] === "object" ? state[mapKey] : {};
+  if (window.WorkbenchProjectGrouping?.toggleExpandedKey) state[mapKey] = window.WorkbenchProjectGrouping.toggleExpandedKey(cur, groupKey);
+  else { if (cur[groupKey]) delete cur[groupKey]; else cur[groupKey] = true; state[mapKey] = cur; }
+  _lastCollabSidebarStructSig = "";
+  renderSidebar();
+}
+
 function toggleProjectCollapsed(projectId) {
   if (!projectId) return;
   if (!state.collapsedProjects || typeof state.collapsedProjects !== "object") state.collapsedProjects = {};
@@ -5276,6 +5292,7 @@ async function deleteWorkspaceFromModal() {
       if (c.workspaceId === deletedId) c.workspaceId = "";
     }
     delete state.collapsedWorkspaces[deletedId];
+    if (state.expandedWorkspaceLists) delete state.expandedWorkspaceLists[deletedId];
     persistCollapsedWorkspaces();
     const nextList = Array.isArray(res?.workspaces)
       ? res.workspaces
@@ -6271,9 +6288,9 @@ function renderSidebar() {
     ? state.workspaces
         .map(
           (ws) =>
-            `${ws.id}:${ws.name}:${ws.color || ""}:${state.collapsedWorkspaces?.[ws.id] ? 1 : 0}:${(ws.folders || []).join(";")}`,
+            `${ws.id}:${ws.name}:${ws.color || ""}:${state.collapsedWorkspaces?.[ws.id] ? 1 : 0}:${state.expandedWorkspaceLists?.[ws.id] ? 1 : 0}:${(ws.folders || []).join(";")}`,
         )
-        .join(",") + `|ug:${state.collapsedWorkspaces?.__ungrouped__ ? 1 : 0}`
+        .join(",") + `|ug:${state.collapsedWorkspaces?.__ungrouped__ ? 1 : 0}:${state.expandedWorkspaceLists?.__ungrouped__ ? 1 : 0}`
     : "no-ws";
   const collabRowsSig = collabFiltered
     .map((c) => {
@@ -6295,7 +6312,7 @@ function renderSidebar() {
     })
     .join(";");
   const projSig = state.sidebarGroupMode === "project"
-    ? `proj:${Object.keys(state.collapsedProjects || {}).filter((k) => state.collapsedProjects[k]).sort().join(",")}`
+    ? `proj:${Object.keys(state.collapsedProjects || {}).filter((k) => state.collapsedProjects[k]).sort().join(",")}|exp:${Object.keys(state.expandedProjectLists || {}).filter((k) => state.expandedProjectLists[k]).sort().join(",")}`
     : "flat";
   const collabStructSig = `${state.showArchivedChats ? 1 : 0}#${projSig}#${wsSig}#${collabRowsSig}`;
 
@@ -6328,6 +6345,7 @@ function renderSidebar() {
         });
         const renderProjSection = (id, label, chats, hasWt) => {
           const isCollapsed = Boolean(state.collapsedProjects?.[id]);
+          const slice = getSidebarGroupListSlice(chats, id, state.expandedProjectLists);
           return `
             <div class="ws-group ${isCollapsed ? "collapsed" : ""}" data-proj-id="${esc(id)}">
               <div class="ws-header pg-project-header">
@@ -6339,8 +6357,9 @@ function renderSidebar() {
                 </button>
               </div>
               <div class="ws-list">
-                ${chats.map((c) => renderCollabChatRowHtml(c, { showMoveAction: false })).join("")}
+                ${slice.visibleChats.map((c) => renderCollabChatRowHtml(c, { showMoveAction: false })).join("")}
               </div>
+              ${renderSidebarGroupMoreHtml("project", id, slice)}
             </div>`;
         };
         const htmlParts = groupedProj.groups.map((g) => renderProjSection(g.projectId, g.projectLabel || g.projectId, g.chats, g.hasWorktree));
@@ -6363,101 +6382,17 @@ function renderSidebar() {
             .join("");
         }
       } else {
-        const grouped = new Map();
-        for (const ws of state.workspaces) grouped.set(ws.id, []);
-        const ungrouped = [];
-        for (const c of collabFiltered) {
-          const ws = resolveChatWorkspace(c);
-          if (ws && grouped.has(ws.id)) grouped.get(ws.id).push(c);
-          else ungrouped.push(c);
-        }
-
-        const groupHtmls = state.workspaces.map((ws) => {
-          const chats = grouped.get(ws.id) || [];
-          const isCollapsed = Boolean(state.collapsedWorkspaces?.[ws.id]);
-          const folderTip = formatWorkspaceFoldersTooltip(ws);
-          const wsBusy = chats.some((c) => Boolean(c.busy));
-          const wsPendingQ = chats.reduce((acc, c) => acc + getChatPendingQuestionCount(c), 0);
-          const wsUnread = chats.reduce((acc, c) => {
-            const isCurrent =
-              (state.activeView?.kind === "chat" && state.activeView.id === c.id) ||
-              (state.splitView && state.secondaryView?.kind === "chat" && state.secondaryView.id === c.id);
-            return acc + (!isCurrent && c.unreadCount > 0 ? Number(c.unreadCount) || 0 : 0);
-          }, 0);
-          const activeChatsInWs = chats.filter((c) => c.status !== "archived").length;
-          const shownCount = state.showArchivedChats ? chats.length : activeChatsInWs;
-          const collapsedHint = isCollapsed
-            ? wsPendingQ > 0
-              ? `<span class="ws-collapsed-pending" title="${wsPendingQ} 个问题待确认"><span class="status-dot amber"></span>${wsPendingQ}</span>`
-              : wsUnread > 0
-                ? `<span class="count-pill accent">${wsUnread}</span>`
-                : wsBusy
-                  ? `<span class="status-dot is-running"></span>`
-                  : ""
-            : "";
-
-          return `
-      <div class="ws-group ${isCollapsed ? "collapsed" : ""}" data-ws-id="${esc(ws.id)}">
-        <div class="ws-header">
-          <button type="button" class="ws-toggle" data-toggle-ws="${esc(ws.id)}" title="${esc(folderTip)}" aria-expanded="${!isCollapsed}">
-            <span class="ws-chevron-wrap" aria-hidden="true">${SVG.wsChevron}</span>
-            <span class="ws-name">${esc(ws.name)}</span>
-            <span class="ws-meta-right">
-              ${collapsedHint}
-              ${shownCount > 0 ? `<span class="ws-count">${shownCount}</span>` : ""}
-            </span>
-          </button>
-          <div class="ws-actions">
-            <button type="button" class="ws-act-btn" data-ws-new-chat="${esc(ws.id)}" title="在「${esc(ws.name)}」下新建协作对话" aria-label="在工作区下新建协作对话">${SVG.plus}</button>
-            <button type="button" class="ws-act-btn" data-ws-edit="${esc(ws.id)}" title="管理工作区与多文件夹" aria-label="管理工作区">${SVG.gearSm}</button>
-          </div>
-        </div>
-        <div class="ws-list">
-          ${
-            chats.length
-              ? chats.map((c) => renderCollabChatRowHtml(c, { showMoveAction: true })).join("")
-              : `<div class="ws-empty"><span>暂无对话</span><button type="button" class="ws-empty-new-btn" data-ws-new-chat="${esc(ws.id)}">+ 新建</button></div>`
-          }
-        </div>
-      </div>`;
+        const groupHtmls = buildWorkspaceGroupEntries(collabFiltered).map((entry) => {
+          const h = buildWorkspaceGroupHeader(entry);
+          const slice = getSidebarGroupListSlice(entry.chats, entry.id, state.expandedWorkspaceLists);
+          const headerHtml = entry.isUngrouped
+            ? `<button type="button" class="ws-toggle" data-toggle-ws="__ungrouped__" aria-expanded="${!h.isCollapsed}">${SVG.wsChevron}<span class="ws-name">${esc(h.name)}</span><span class="ws-meta-right">${h.metaRightHtml}</span></button>`
+            : `<button type="button" class="ws-toggle" data-toggle-ws="${esc(entry.id)}" title="${esc(h.folderTip)}" aria-expanded="${!h.isCollapsed}"><span class="ws-chevron-wrap" aria-hidden="true">${SVG.wsChevron}</span><span class="ws-name">${esc(h.name)}</span><span class="ws-meta-right">${h.metaRightHtml}</span></button><div class="ws-actions"><button type="button" class="ws-act-btn" data-ws-new-chat="${esc(entry.id)}" title="在「${esc(h.name)}」下新建协作对话" aria-label="在工作区下新建协作对话">${SVG.plus}</button><button type="button" class="ws-act-btn" data-ws-edit="${esc(entry.id)}" title="管理工作区与多文件夹" aria-label="管理工作区">${SVG.gearSm}</button></div>`;
+          const listBody = entry.chats.length
+            ? slice.visibleChats.map((c) => renderCollabChatRowHtml(c, { showMoveAction: true })).join("")
+            : `<div class="ws-empty"><span>暂无对话</span><button type="button" class="ws-empty-new-btn" data-ws-new-chat="${esc(entry.id)}">+ 新建</button></div>`;
+          return `<div class="ws-group${entry.isUngrouped ? " ws-ungrouped" : ""} ${h.isCollapsed ? "collapsed" : ""}" data-ws-id="${esc(entry.id)}"><div class="ws-header">${headerHtml}</div><div class="ws-list">${listBody}</div>${entry.chats.length ? renderSidebarGroupMoreHtml("workspace", entry.id, slice) : ""}</div>`;
         });
-
-        if (ungrouped.length > 0) {
-          const isUgCollapsed = Boolean(state.collapsedWorkspaces?.__ungrouped__);
-          const ugUnread = ungrouped.reduce((acc, c) => {
-            const isCurrent =
-              (state.activeView?.kind === "chat" && state.activeView.id === c.id) ||
-              (state.splitView && state.secondaryView?.kind === "chat" && state.secondaryView.id === c.id);
-            return acc + (!isCurrent && c.unreadCount > 0 ? Number(c.unreadCount) || 0 : 0);
-          }, 0);
-          const ugBusy = ungrouped.some((c) => Boolean(c.busy));
-          const ugPendingQ = ungrouped.reduce((acc, c) => acc + getChatPendingQuestionCount(c), 0);
-          const ugHint = isUgCollapsed
-            ? ugPendingQ > 0
-              ? `<span class="ws-collapsed-pending" title="${ugPendingQ} 个问题待确认"><span class="status-dot amber"></span>${ugPendingQ}</span>`
-              : ugUnread > 0
-                ? `<span class="count-pill accent">${ugUnread}</span>`
-                : ugBusy
-                  ? `<span class="status-dot is-running"></span>`
-                  : ""
-            : "";
-          groupHtmls.push(`
-      <div class="ws-group ws-ungrouped ${isUgCollapsed ? "collapsed" : ""}" data-ws-id="__ungrouped__">
-        <div class="ws-header">
-          <button type="button" class="ws-toggle" data-toggle-ws="__ungrouped__" aria-expanded="${!isUgCollapsed}">
-            ${SVG.wsChevron}
-            <span class="ws-name">未分组 / 通用对话</span>
-            <span class="ws-meta-right">
-              ${ugHint}
-              <span class="ws-count">${ungrouped.length}</span>
-            </span>
-          </button>
-        </div>
-        <div class="ws-list">
-          ${ungrouped.map((c) => renderCollabChatRowHtml(c, { showMoveAction: true })).join("")}
-        </div>
-      </div>`);
-        }
 
         collabListEl.innerHTML = `<div class="ws-groups-wrap">${groupHtmls.join("")}</div>`;
       }
@@ -22954,6 +22889,46 @@ function createCollabSidebarRowEl(c, { showMoveAction = false } = {}) {
   return el;
 }
 
+function buildWorkspaceGroupEntries(collabFiltered) {
+  const grouped = new Map();
+  for (const ws of state.workspaces) grouped.set(ws.id, []);
+  const ungrouped = [];
+  for (const c of collabFiltered) {
+    const ws = resolveChatWorkspace(c);
+    if (ws && grouped.has(ws.id)) grouped.get(ws.id).push(c);
+    else ungrouped.push(c);
+  }
+  const groups = state.workspaces.map((ws) => ({ id: ws.id, ws, chats: grouped.get(ws.id) || [], isUngrouped: false }));
+  if (ungrouped.length > 0) groups.push({ id: "__ungrouped__", ws: null, chats: ungrouped, isUngrouped: true });
+  return groups;
+}
+
+function buildWorkspaceGroupHeader(entry) {
+  const chats = entry.chats;
+  const isCollapsed = Boolean(state.collapsedWorkspaces?.[entry.id]);
+  const wsBusy = chats.some((c) => Boolean(c.busy));
+  const wsPendingQ = chats.reduce((acc, c) => acc + getChatPendingQuestionCount(c), 0);
+  const wsUnread = chats.reduce((acc, c) => {
+    const isCurrent =
+      (state.activeView?.kind === "chat" && state.activeView.id === c.id) ||
+      (state.splitView && state.secondaryView?.kind === "chat" && state.secondaryView.id === c.id);
+    return acc + (!isCurrent && c.unreadCount > 0 ? Number(c.unreadCount) || 0 : 0);
+  }, 0);
+  const activeChatsInWs = chats.filter((c) => c.status !== "archived").length;
+  const shownCount = entry.isUngrouped || state.showArchivedChats ? chats.length : activeChatsInWs;
+  const collapsedHint = isCollapsed
+    ? wsPendingQ > 0
+      ? `<span class="ws-collapsed-pending" title="${wsPendingQ} 个问题待确认"><span class="status-dot amber"></span>${wsPendingQ}</span>`
+      : wsUnread > 0 ? `<span class="count-pill accent">${wsUnread}</span>` : wsBusy ? `<span class="status-dot is-running"></span>` : ""
+    : "";
+  return {
+    isCollapsed,
+    metaRightHtml: `${collapsedHint}${shownCount > 0 ? `<span class="ws-count">${shownCount}</span>` : ""}`,
+    folderTip: entry.ws ? formatWorkspaceFoldersTooltip(entry.ws) : "",
+    name: entry.isUngrouped ? "未分组 / 通用对话" : entry.ws.name,
+  };
+}
+
 function renderCollabSidebarWithKeyedPatch(collabListEl, collabFiltered, { hasWorkspaces = false } = {}) {
   const mods = getWorkbenchModules();
   if (!collabListEl || !mods?.patchKeyedList) return false;
@@ -22975,23 +22950,7 @@ function renderCollabSidebarWithKeyedPatch(collabListEl, collabFiltered, { hasWo
     return true;
   }
 
-  const grouped = new Map();
-  for (const ws of state.workspaces) grouped.set(ws.id, []);
-  const ungrouped = [];
-  for (const c of collabFiltered) {
-    const ws = resolveChatWorkspace(c);
-    if (ws && grouped.has(ws.id)) grouped.get(ws.id).push(c);
-    else ungrouped.push(c);
-  }
-
-  const groups = state.workspaces.map((ws) => {
-    const chats = grouped.get(ws.id) || [];
-    return { id: ws.id, ws, chats, isUngrouped: false };
-  });
-  if (ungrouped.length > 0) {
-    groups.push({ id: "__ungrouped__", ws: null, chats: ungrouped, isUngrouped: true });
-  }
-
+  const groups = buildWorkspaceGroupEntries(collabFiltered);
   let wrap = collabListEl.querySelector(":scope > .ws-groups-wrap");
   if (!wrap) {
     collabListEl.innerHTML = `<div class="ws-groups-wrap"></div>`;
@@ -22999,41 +22958,11 @@ function renderCollabSidebarWithKeyedPatch(collabListEl, collabFiltered, { hasWo
   }
   if (!wrap) return false;
 
-  const buildGroupHeaderData = (entry) => {
-    const chats = entry.chats;
-    const isCollapsed = Boolean(state.collapsedWorkspaces?.[entry.id]);
-    const wsBusy = chats.some((c) => Boolean(c.busy));
-    const wsPendingQ = chats.reduce((acc, c) => acc + getChatPendingQuestionCount(c), 0);
-    const wsUnread = chats.reduce((acc, c) => {
-      const isCurrent =
-        (state.activeView?.kind === "chat" && state.activeView.id === c.id) ||
-        (state.splitView && state.secondaryView?.kind === "chat" && state.secondaryView.id === c.id);
-      return acc + (!isCurrent && c.unreadCount > 0 ? Number(c.unreadCount) || 0 : 0);
-    }, 0);
-    const activeChatsInWs = chats.filter((c) => c.status !== "archived").length;
-    const shownCount = entry.isUngrouped ? chats.length : state.showArchivedChats ? chats.length : activeChatsInWs;
-    const collapsedHint = isCollapsed
-      ? wsPendingQ > 0
-        ? `<span class="ws-collapsed-pending" title="${wsPendingQ} 个问题待确认"><span class="status-dot amber"></span>${wsPendingQ}</span>`
-        : wsUnread > 0
-          ? `<span class="count-pill accent">${wsUnread}</span>`
-          : wsBusy
-            ? `<span class="status-dot is-running"></span>`
-            : ""
-      : "";
-    const metaRightHtml = `${collapsedHint}${shownCount > 0 ? `<span class="ws-count">${shownCount}</span>` : ""}`;
-    return {
-      isCollapsed,
-      metaRightHtml,
-      folderTip: entry.ws ? formatWorkspaceFoldersTooltip(entry.ws) : "",
-      name: entry.isUngrouped ? "未分组 / 通用对话" : entry.ws.name,
-    };
-  };
-
   const syncWsGroupList = (groupEl, entry) => {
     const listEl = groupEl.querySelector(":scope > .ws-list");
     if (!listEl) return;
     if (!entry.chats.length) {
+      window.WorkbenchProjectGrouping?.syncGroupMoreEl?.(groupEl, listEl, "workspace", entry.id, null, mods, parseSingleElementFromHtml);
       if (!listEl.querySelector(".ws-empty")) {
         listEl.innerHTML = `<div class="ws-empty"><span>暂无对话</span><button type="button" class="ws-empty-new-btn" data-ws-new-chat="${esc(entry.id)}">+ 新建</button></div>`;
       }
@@ -23041,19 +22970,21 @@ function renderCollabSidebarWithKeyedPatch(collabListEl, collabFiltered, { hasWo
     }
     const emptyEl = listEl.querySelector(".ws-empty");
     if (emptyEl) emptyEl.remove();
-    mods.patchKeyedList(listEl, entry.chats, {
+    const slice = getSidebarGroupListSlice(entry.chats, entry.id, state.expandedWorkspaceLists);
+    mods.patchKeyedList(listEl, slice.visibleChats, {
       keyAttr: "data-chat-key",
       getKey: (c) => c.id,
       createNode: (c) => createCollabSidebarRowEl(c, { showMoveAction: true }),
       updateNode: (node, c) => updateCollabSidebarRowEl(node, c, { showMoveAction: true }),
     });
+    window.WorkbenchProjectGrouping?.syncGroupMoreEl?.(groupEl, listEl, "workspace", entry.id, slice, mods, parseSingleElementFromHtml);
   };
 
   mods.patchKeyedList(wrap, groups, {
     keyAttr: "data-ws-group-key",
     getKey: (entry) => entry.id,
     createNode: (entry) => {
-      const h = buildGroupHeaderData(entry);
+      const h = buildWorkspaceGroupHeader(entry);
       const html = entry.isUngrouped
         ? `<div class="ws-group ws-ungrouped ${h.isCollapsed ? "collapsed" : ""}" data-ws-id="__ungrouped__">
             <div class="ws-header">
@@ -23084,7 +23015,7 @@ function renderCollabSidebarWithKeyedPatch(collabListEl, collabFiltered, { hasWo
       return groupEl;
     },
     updateNode: (groupEl, entry) => {
-      const h = buildGroupHeaderData(entry);
+      const h = buildWorkspaceGroupHeader(entry);
       mods.toggleClassIfChanged(groupEl, "collapsed", h.isCollapsed);
       const toggleBtn = groupEl.querySelector(":scope > .ws-header .ws-toggle");
       if (toggleBtn) {
@@ -25068,6 +24999,13 @@ function bindEvents() {
     if (projToggleBtn) {
       ev.stopPropagation();
       toggleProjectCollapsed(projToggleBtn.getAttribute("data-toggle-project") || "");
+      return;
+    }
+    const moreBtn = ev.target.closest("[data-toggle-ws-more],[data-toggle-project-more]");
+    if (moreBtn) {
+      ev.stopPropagation();
+      const isProj = moreBtn.hasAttribute("data-toggle-project-more");
+      toggleSidebarGroupListExpanded(isProj ? "expandedProjectLists" : "expandedWorkspaceLists", moreBtn.getAttribute(isProj ? "data-toggle-project-more" : "data-toggle-ws-more") || "");
       return;
     }
     const btn = ev.target.closest("[data-nav-kind]");

@@ -1345,10 +1345,7 @@
         previewServers: null, // override/fetched list; falls back to chat.previewServers
         previewDetected: null,
         previewDomain: "",
-        editingDomain: false,
-        serverLogs: new Map(), // serverId -> { open, logs, loading }
         addResourceOpen: false,
-        startServerOpen: false,
         browserShared: {
           bgUrl: "",
           bgTitle: "",
@@ -4795,7 +4792,6 @@
               <button type="button" class="wb-ov-menu-item" data-ov-act="expand">${WB_SVG.panel}<span>展开工作台</span></button>
               <button type="button" class="wb-ov-menu-item" data-ov-open="resources">${WB_SVG.resources}<span>资源中心</span></button>
               <button type="button" class="wb-ov-menu-item" data-ov-act="add-resource">${WB_SVG.plus}<span>手动添加资源</span></button>
-              <button type="button" class="wb-ov-menu-item" data-ov-act="start-server">${WB_SVG.server}<span>启动本地服务</span></button>
               <button type="button" class="wb-ov-menu-item" data-ov-act="collapse">${WB_SVG.close}<span>收起</span></button>
             </div>
           </div>
@@ -4876,10 +4872,6 @@
         else if (act === "add-resource") {
           const st = getOrCreateChatState(chat.id);
           st.addResourceOpen = true;
-          openWorkbenchTab(chat.id, { kind: "resources", title: "资源中心" });
-        } else if (act === "start-server") {
-          const st = getOrCreateChatState(chat.id);
-          st.startServerOpen = true;
           openWorkbenchTab(chat.id, { kind: "resources", title: "资源中心" });
         } else if (act === "collapse") {
           setOverviewPinned(false);
@@ -6198,7 +6190,7 @@
     const displayedUrl = getDisplayedBrowserUrl(b);
     const viewingBg = isViewingBackground(b);
     const remoteNativeActive = isRemoteNativeStreamActive(bt);
-    const wantMode = b.serversDrawerOpen ? "servers" : remoteNativeActive ? "remote-native" : displayedUrl ? "live" : "empty";
+    const wantMode = remoteNativeActive ? "remote-native" : displayedUrl ? "live" : "empty";
     if (paneEntry.viewportMode && paneEntry.viewportMode !== wantMode) {
       renderWorkbenchShell({ forceBody: true });
       return;
@@ -6308,7 +6300,7 @@
       const bt = ensureBrowserTabState(cs, tab.id);
       const b = bt.view;
       const remoteNativeActive = isRemoteNativeStreamActive(bt);
-      const viewportMode = b.serversDrawerOpen ? "servers" : remoteNativeActive ? "remote-native" : getDisplayedBrowserUrl(b) ? "live" : "empty";
+      const viewportMode = remoteNativeActive ? "remote-native" : getDisplayedBrowserUrl(b) ? "live" : "empty";
       const paneKey = [chat.id, tab.id, b.navNonce, viewportMode].join("|");
 
       unmountTerminalHostForSlot(slot);
@@ -6378,7 +6370,7 @@
       tab.kind,
       tab.path || "",
       tab.resourceId || "",
-      tab.kind === "resources" ? `${cs.addResourceOpen ? 1 : 0}:${cs.startServerOpen ? 1 : 0}` : "",
+      tab.kind === "resources" ? `${cs.addResourceOpen ? 1 : 0}` : "",
     ].join("|");
     slot.bodyRenderKey = stageKey;
 
@@ -6721,7 +6713,7 @@
       const cmds = [
         { kind: "review", icon: WB_SVG.review, title: "变更评审", sub: "工作区与目标分支差异", keywords: "review diff git" },
         { kind: "files", icon: WB_SVG.files, title: "文件", sub: "目录树与多格式预览", keywords: "files open file tree" },
-        { kind: "browser", icon: WB_SVG.browser, title: "浏览器", sub: "内置浏览器与本地预览服务", keywords: "browser url preview" },
+        { kind: "browser", icon: WB_SVG.browser, title: "浏览器", sub: "内置浏览器", keywords: "browser url preview" },
         { kind: "terminal", icon: WB_SVG.terminal, title: "终端", sub: "内置交互式 PTY 终端", keywords: "terminal pty shell bash zsh cmd" },
         { kind: "resources", icon: WB_SVG.resources, title: "资源中心", sub: "文档 / 测试 / 佐证", keywords: "resources docs tests" },
         { kind: "members", icon: WB_SVG.members, title: "群成员", sub: "角色分工与 MR 控制", keywords: "members roles agents" },
@@ -6901,7 +6893,6 @@
           <button type="button" class="icon-btn" data-wb-omni-menu-btn title="快捷操作" aria-label="快捷操作">${WB_SVG.dots}</button>
           <div class="wb-ov-menu hidden" data-wb-omni-menu style="top:44px;right:0;">
             <button type="button" class="wb-ov-menu-item" data-omni-act="add-resource">${WB_SVG.plus}<span>手动添加资源</span></button>
-            <button type="button" class="wb-ov-menu-item" data-omni-act="start-server">${WB_SVG.server}<span>启动本地服务</span></button>
             <button type="button" class="wb-ov-menu-item" data-omni-act="toggle-ov-pin">${WB_SVG.pin}<span>${wb.overviewPinned ? "取消固定概览卡片" : "固定概览卡片"}</span></button>
             <button type="button" class="wb-ov-menu-item" data-omni-act="refresh">${WB_SVG.reload}<span>刷新工作区与资源</span></button>
           </div>
@@ -7040,9 +7031,6 @@
         const act = btn.getAttribute("data-omni-act");
         if (act === "add-resource") {
           cs.addResourceOpen = true;
-          openWorkbenchTab(chat.id, { kind: "resources", title: "资源中心" });
-        } else if (act === "start-server") {
-          cs.startServerOpen = true;
           openWorkbenchTab(chat.id, { kind: "resources", title: "资源中心" });
         } else if (act === "toggle-ov-pin") {
           wb.overviewPinned = !wb.overviewPinned;
@@ -8814,443 +8802,10 @@
     }
   }
 
-  // ==================== View 5: Session Resources + Preview Servers ====================
-
-  function renderPreviewServersBoxHtml(chat, cs) {
-    const servers = getChatPreviewServers(chat, cs);
-    const detected = cs.previewDetected;
-    const scripts = Array.isArray(detected?.scripts) ? detected.scripts : [];
-    const blockedScripts = Array.isArray(detected?.blockedScripts) ? detected.blockedScripts : [];
-    const staticCandidates = Array.isArray(detected?.staticCandidates) ? detected.staticCandidates : [];
-    const cwd = getPrimaryCwd(chat, cs);
-    const boundDomain = getChatPreviewDomain(chat, cs);
-    const boundUrl = getChatBoundPreviewUrl(chat, cs);
-    const portless = detected?.portless || null;
-    const portlessRunning = Boolean(portless?.running);
-
-    const portlessBadgeHtml = portlessRunning
-      ? '<span class="tag">HTTPS 代理</span>'
-      : portless?.available
-        ? '<span class="tag" title="本机 portless 代理未运行，将回退至本地端口">代理未运行</span>'
-        : '<span class="tag" title="未检测到 portless，将使用本地端口预览">本地端口模式</span>';
-
-    const domainCardHtml = boundDomain
-      ? `<div class="wb-domain-card" data-wb-domain-card>
-           <div class="wb-domain-card-head">
-             <span class="wb-domain-card-label">${WB_SVG.browser}<span>本对话专属域名</span></span>
-             ${portlessBadgeHtml}
-           </div>
-           ${
-             cs.editingDomain
-               ? `<div class="wb-inline-form-row">
-                    <input type="text" class="input mono" data-wb-domain-input value="${esc(boundDomain)}" placeholder="my-feature.localhost" spellcheck="false" />
-                    <button type="button" class="wb-btn primary" data-wb-domain-save>保存</button>
-                    <button type="button" class="wb-btn" data-wb-domain-cancel>取消</button>
-                  </div>`
-               : `<div class="wb-domain-url-row">
-                    <button type="button" class="wb-domain-url-btn" data-wb-srv-open="${esc(boundUrl)}" data-wb-srv-label="${esc(boundDomain)}" title="在浏览器标签页打开 ${esc(boundUrl)}">${esc(boundUrl)}</button>
-                    <div class="wb-domain-ops">
-                      <button type="button" class="wb-btn primary" style="height:22px;padding:0 7px;font-size:10.8px;" data-wb-srv-open="${esc(boundUrl)}" data-wb-srv-label="${esc(boundDomain)}">打开预览</button>
-                      <button type="button" class="wb-btn" style="height:22px;padding:0 6px;" data-wb-domain-copy="${esc(boundUrl)}" title="复制预览地址">${WB_SVG.copy}</button>
-                      <button type="button" class="wb-btn" style="height:22px;padding:0 7px;font-size:10.8px;" data-wb-domain-edit>修改域名</button>
-                    </div>
-                  </div>`
-           }
-         </div>`
-      : "";
-
-    // Pick target role label for 1-click delegate CTA (prefer existing dev member, fallback to moderator)
-    const devMember = (chat.members || []).find((m) => m.role === "dev") || (chat.members || []).find((m) => m.role === "moderator");
-    const delegateRoleLabel = devMember?.label || "研发";
-
-    const blockedNoticeHtml = blockedScripts.length
-      ? `<div class="wb-blocked-dev-box">
-           <div class="wb-blocked-dev-msg">
-             已禁用直接执行默认 ${blockedScripts
-               .slice(0, 3)
-               .map((b) => `<code>${esc(b.command || b.name)}</code>`)
-               .join(" / ")}（${esc(blockedScripts[0]?.reason || "硬编码全局域名或多服务并发，无法隔离预览")}）。
-           </div>
-           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-             <button type="button" class="wb-btn primary" data-wb-ask-dev-preview="${esc(delegateRoleLabel)}">
-               ${WB_SVG.quote}<span>让 @${esc(delegateRoleLabel)} 按本对话域名启动</span>
-             </button>
-           </div>
-         </div>`
-      : "";
-
-    const safeScriptsHtml = scripts.length
-      ? `<div class="wb-script-chips">
-           ${scripts
-             .slice(0, 6)
-             .map(
-               (sc) =>
-                 `<button type="button" class="wb-btn" data-wb-start-script="${esc(sc.command || `npm run ${sc.name}`)}" data-wb-start-label="${esc(sc.name || sc.command)}" title="${esc(sc.label || sc.command || "")}">${WB_SVG.play}<span>${esc(sc.name || sc.command)}</span></button>`,
-             )
-             .join("")}
-         </div>`
-      : "";
-
-    const staticButtonsHtml = staticCandidates.length
-      ? `<div class="wb-script-chips">
-           ${staticCandidates
-             .slice(0, 4)
-             .map(
-               (cand) =>
-                 `<button type="button" class="wb-btn" data-wb-start-static="${esc(cand.path)}" data-wb-start-static-label="${esc(cand.label || "静态预览")}" title="${esc(cand.path)}">${WB_SVG.play}<span>静态预览 · ${esc(cand.label || B.shortDirLabel(cand.path))}</span></button>`,
-             )
-             .join("")}
-         </div>`
-      : detected?.hasStaticIndex
-        ? `<div class="wb-script-chips">
-             <button type="button" class="wb-btn" data-wb-start-static="${esc(detected.staticDefaultDir || cwd)}" data-wb-start-static-label="静态目录预览">${WB_SVG.play}<span>静态目录预览</span></button>
-           </div>`
-        : "";
-
-    const bindPortRowHtml = `
-      <div class="wb-bind-port-row">
-        <input type="number" class="wb-bind-port-input" data-wb-bind-port min="1024" max="65535" placeholder="本地端口 (如 5173)" />
-        <button type="button" class="wb-btn" data-wb-bind-port-btn title="将本机已监听端口绑定到 ${esc(boundUrl || "本对话域名")}">绑定到本对话域名</button>
-      </div>`;
-
-    const customForm = cs.startServerOpen
-      ? `<div class="wb-inline-form" style="margin:2px 0 0;">
-           <div class="wb-inline-form-row">
-             <input type="text" class="input mono" data-wb-srv-cmd placeholder="命令（支持 {{domain}} / {{port}}）" />
-           </div>
-           <div class="wb-inline-form-row">
-             <input type="text" class="input" data-wb-srv-name placeholder="服务名称（可选）" />
-             <button type="button" class="wb-btn primary" data-wb-srv-submit>按域名启动</button>
-             <button type="button" class="wb-btn" data-wb-srv-static-now title="零配置静态文件服务">静态预览</button>
-           </div>
-         </div>`
-      : "";
-
-    const serverRows = servers.length
-      ? servers
-          .map((s) => {
-            const isUp = s.status === "running" || s.status === "starting";
-            const logState = cs.serverLogs.get(s.id);
-            const displayUrl = s.url || s.localUrl || "";
-            const localSub =
-              s.localUrl && s.localUrl !== displayUrl
-                ? `→ ${s.localUrl.replace(/^https?:\/\//i, "")}`
-                : s.port && !String(displayUrl).includes(`:${s.port}`)
-                  ? `→ 127.0.0.1:${s.port}`
-                  : "";
-            const modeLabel = s.mode === "bind-port" ? "端口绑定" : s.mode === "static" ? "静态服务" : "命令启动";
-            const statusLabel =
-              s.status === "running"
-                ? "运行中"
-                : s.status === "starting"
-                  ? "启动中"
-                  : s.status === "error"
-                    ? "异常"
-                    : "已停止";
-            return `
-            <div>
-              <div class="wb-server-row">
-                <div class="wb-server-info">
-                  <div style="display:flex;align-items:center;gap:6px;min-width:0;">
-                    <span class="wb-ov-status-dot ${s.status === "error" ? "is-error" : s.status === "running" || s.status === "starting" ? "is-active" : ""}"></span>
-                    <strong style="font-size:12px;font-weight:540;" class="truncate">${esc(cleanSingleLineText(s.label || s.domain || s.command || "本地服务", 48))}</strong>
-                    <span class="wb-res-inline-meta">${esc(modeLabel)} · ${esc(statusLabel)}</span>
-                  </div>
-                  ${
-                    displayUrl
-                      ? `<button type="button" class="wb-server-url" data-wb-srv-open="${esc(displayUrl)}" data-wb-srv-label="${esc(s.label || s.domain || "预览")}">${esc(displayUrl)}</button>`
-                      : `<span class="mono muted" style="font-size:11px;">${esc(s.command || "等待监听端口...")}</span>`
-                  }
-                  ${localSub ? `<span class="wb-server-sub">${esc(localSub)}</span>` : ""}
-                </div>
-                <div style="display:flex;gap:4px;flex-shrink:0;">
-                  ${displayUrl ? `<button type="button" class="wb-btn primary" data-wb-srv-open="${esc(displayUrl)}" data-wb-srv-label="${esc(s.label || s.domain || "预览")}">预览</button>` : ""}
-                  ${s.mode !== "bind-port" ? `<button type="button" class="wb-btn ${logState?.open ? "active" : ""}" data-wb-srv-logs="${esc(s.id)}">日志</button>` : ""}
-                  ${s.mode !== "bind-port" ? `<button type="button" class="wb-btn" data-wb-srv-restart="${esc(s.id)}" title="重启服务">${WB_SVG.reload}</button>` : ""}
-                  ${isUp ? `<button type="button" class="wb-btn danger" data-wb-srv-stop="${esc(s.id)}" title="${s.mode === "bind-port" ? "解除端口绑定并清理域名路由" : "停止服务"}">${WB_SVG.stop}</button>` : ""}
-                </div>
-              </div>
-              ${
-                logState?.open
-                  ? `<div class="wb-server-logs">${logState.loading ? "加载日志中..." : esc(stripAnsi(logState.logs || "(暂无日志输出)"))}</div>`
-                  : ""
-              }
-            </div>`;
-          })
-          .join("")
-      : '<div class="muted" style="font-size:11.6px;">暂无运行中的服务</div>';
-
-    return `
-      <div class="wb-server-box" data-wb-servers-box>
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-          <span style="display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:600;">${WB_SVG.server}<span>隔离预览服务（按对话域名）</span></span>
-          <button type="button" class="wb-btn ${cs.startServerOpen ? "active" : ""}" data-wb-toggle-srv-form>${WB_SVG.plus}<span>自定义命令</span></button>
-        </div>
-        ${domainCardHtml}
-        ${blockedNoticeHtml}
-        ${safeScriptsHtml}
-        ${bindPortRowHtml}
-        ${staticButtonsHtml}
-        ${customForm}
-        ${serverRows}
-      </div>`;
-  }
-
-  function bindPreviewServersBox(chat, cs, rootEl) {
-    if (!rootEl) return;
-    const cwd = getPrimaryCwd(chat, cs);
-    const boundDomain = getChatPreviewDomain(chat, cs);
-    const boundUrl = getChatBoundPreviewUrl(chat, cs);
-
-    rootEl.querySelector("[data-wb-toggle-srv-form]")?.addEventListener("click", () => {
-      cs.startServerOpen = !cs.startServerOpen;
-      renderWorkbenchShell({ forceBody: true });
-    });
-
-    // Domain card actions: copy / edit / save / cancel
-    rootEl.querySelector("[data-wb-domain-copy]")?.addEventListener("click", async (ev) => {
-      const u = ev.currentTarget.getAttribute("data-wb-domain-copy") || boundUrl;
-      try {
-        await navigator.clipboard.writeText(u);
-        B.showToast(`已复制 ${u}`);
-      } catch {
-        B.showToast(u);
-      }
-    });
-
-    rootEl.querySelector("[data-wb-domain-edit]")?.addEventListener("click", () => {
-      cs.editingDomain = true;
-      renderWorkbenchShell({ forceBody: true });
-      setTimeout(() => {
-        const inp = queryActiveTabContainer(chat.id, "[data-wb-domain-input]");
-        inp?.focus();
-        inp?.select();
-      }, 10);
-    });
-
-    rootEl.querySelector("[data-wb-domain-cancel]")?.addEventListener("click", () => {
-      cs.editingDomain = false;
-      renderWorkbenchShell({ forceBody: true });
-    });
-
-    const savePreviewDomain = async () => {
-      const inp = rootEl.querySelector("[data-wb-domain-input]");
-      const nextDomain = inp?.value?.trim() || "";
-      if (!nextDomain) {
-        B.showToast("请输入有效的预览域名", true);
-        return;
-      }
-      try {
-        const res = await B.api(`/api/chats/${encodeURIComponent(chat.id)}`, {
-          method: "PATCH",
-          body: JSON.stringify({ previewDomain: nextDomain }),
-        });
-        cs.editingDomain = false;
-        if (res.chat) {
-          cs.previewDomain = res.chat.previewDomain || nextDomain;
-          B.upsertChatInState(res.chat);
-        } else {
-          cs.previewDomain = nextDomain;
-        }
-        B.showToast(`预览域名已更新为 https://${cs.previewDomain}`);
-        await loadResourcesAndServers(chat.id, { force: true });
-        renderWorkbenchShell({ forceBody: true });
-      } catch (err) {
-        B.showToast(`修改域名失败: ${err.message}`, true);
-      }
-    };
-
-    rootEl.querySelector("[data-wb-domain-save]")?.addEventListener("click", () => void savePreviewDomain());
-    rootEl.querySelector("[data-wb-domain-input]")?.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter") {
-        ev.preventDefault();
-        void savePreviewDomain();
-      } else if (ev.key === "Escape") {
-        cs.editingDomain = false;
-        renderWorkbenchShell({ forceBody: true });
-      }
-    });
-
-    // 1-click CTA: insert ready-to-send prompt for @研发 / @主管理 to start isolated preview bound to this chat's domain
-    rootEl.querySelector("[data-wb-ask-dev-preview]")?.addEventListener("click", (ev) => {
-      const roleLabel = ev.currentTarget.getAttribute("data-wb-ask-dev-preview") || "研发";
-      const urlLabel = boundUrl || (boundDomain ? `https://${boundDomain}` : "本对话专属预览域名");
-      const promptText = [
-        `@${roleLabel} 请在工作区 \`${cwd || "当前仓库"}\` 启动隔离的本地预览服务，并绑定到本对话专属域名 \`${urlLabel}\`：`,
-        "1. 严禁直接执行仓库默认 `pnpm run dev` / `yarn dev`（会硬编码全局域名或并发多服务导致无法预览）；",
-        `2. 请启动单应用隔离服务监听独立空闲端口，并用 \`bind_preview_port\` 或 \`start_preview_server\` 绑定到 \`${urlLabel}\`。`,
-      ].join("\n");
-      B.insertTextIntoChatComposer(chat.id, promptText);
-      B.showToast(`已填入给 @${roleLabel} 的隔离预览启动指令，确认后发送即可`);
-    });
-
-    const doStartServer = async ({ command = "", mode = "command", port = 0, label = "", targetCwd = "" }) => {
-      try {
-        B.showToast(mode === "bind-port" ? `正在将端口 ${port} 绑定到本对话域名...` : `正在按本对话域名启动服务${label ? `「${label}」` : ""}...`);
-        const payload = { cwd: targetCwd || cwd, mode, label };
-        if (boundDomain) payload.domain = boundDomain;
-        if (command) payload.command = command;
-        if (port) payload.port = Number(port);
-        const res = await B.api(`/api/chats/${encodeURIComponent(chat.id)}/preview-servers/start`, {
-          method: "POST",
-          body: JSON.stringify(payload),
-        });
-        if (Array.isArray(res.servers)) cs.previewServers = res.servers;
-        if (Array.isArray(res.resources)) cs.resourcesList = res.resources;
-        cs.startServerOpen = false;
-        B.showToast(res.server?.url ? `预览服务已就绪: ${res.server.url}` : "预览服务启动中...");
-        renderWorkbenchShell({ forceBody: true });
-        refreshOverviewIfCurrent(chat.id);
-        if (res.server && !res.server.url) {
-          setTimeout(() => void loadResourcesAndServers(chat.id, { force: true }), 1600);
-        }
-      } catch (err) {
-        B.showToast(`启动服务失败: ${err.message}`, true);
-      }
-    };
-
-    // Bind existing local port to this chat's preview domain
-    const submitBindPort = () => {
-      const portInp = rootEl.querySelector("[data-wb-bind-port]");
-      const portNum = Number(portInp?.value || 0);
-      if (!Number.isInteger(portNum) || portNum < 1024 || portNum > 65535) {
-        B.showToast("请输入有效的本地端口号（1024-65535）", true);
-        portInp?.focus();
-        return;
-      }
-      void doStartServer({
-        mode: "bind-port",
-        port: portNum,
-        label: `端口 ${portNum}`,
-      });
-    };
-    rootEl.querySelector("[data-wb-bind-port-btn]")?.addEventListener("click", submitBindPort);
-    rootEl.querySelector("[data-wb-bind-port]")?.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter") {
-        ev.preventDefault();
-        submitBindPort();
-      }
-    });
-
-    rootEl.querySelectorAll("[data-wb-start-script]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        void doStartServer({
-          command: btn.getAttribute("data-wb-start-script"),
-          label: btn.getAttribute("data-wb-start-label"),
-          mode: "command",
-        });
-      });
-    });
-
-    rootEl.querySelectorAll("[data-wb-start-static]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const staticDir = btn.getAttribute("data-wb-start-static") || "";
-        const staticLabel = btn.getAttribute("data-wb-start-static-label") || "静态预览";
-        void doStartServer({
-          mode: "static",
-          label: staticLabel,
-          command: "",
-          targetCwd: staticDir,
-        });
-      });
-    });
-
-    rootEl.querySelector("[data-wb-srv-static-now]")?.addEventListener("click", () => {
-      void doStartServer({
-        mode: "static",
-        label: "静态目录预览",
-        targetCwd: cs.previewDetected?.staticDefaultDir || cwd,
-      });
-    });
-
-    rootEl.querySelector("[data-wb-srv-submit]")?.addEventListener("click", () => {
-      const cmd = rootEl.querySelector("[data-wb-srv-cmd]")?.value?.trim() || "";
-      const label = rootEl.querySelector("[data-wb-srv-name]")?.value?.trim() || "";
-      if (!cmd) {
-        B.showToast("请输入隔离启动命令", true);
-        return;
-      }
-      void doStartServer({ command: cmd, label: label || cmd.slice(0, 24), mode: "command" });
-    });
-
-    rootEl.querySelectorAll("[data-wb-srv-open]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const u = btn.getAttribute("data-wb-srv-open");
-        const label = btn.getAttribute("data-wb-srv-label") || shortUrlTitle(u);
-        if (u) openWorkbenchTab(chat.id, { kind: "browser", url: u, title: label });
-      });
-    });
-
-    rootEl.querySelectorAll("[data-wb-srv-stop]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const sid = btn.getAttribute("data-wb-srv-stop");
-        try {
-          const res = await B.api(`/api/chats/${encodeURIComponent(chat.id)}/preview-servers/${encodeURIComponent(sid)}/stop`, { method: "POST", body: "{}" });
-          if (Array.isArray(res.servers)) cs.previewServers = res.servers;
-          else await loadResourcesAndServers(chat.id, { force: true });
-          B.showToast("已停止预览服务并清理域名绑定");
-          renderWorkbenchShell({ forceBody: true });
-          refreshOverviewIfCurrent(chat.id);
-        } catch (err) {
-          B.showToast(err.message, true);
-        }
-      });
-    });
-
-    rootEl.querySelectorAll("[data-wb-srv-restart]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const sid = btn.getAttribute("data-wb-srv-restart");
-        try {
-          const res = await B.api(`/api/chats/${encodeURIComponent(chat.id)}/preview-servers/${encodeURIComponent(sid)}/restart`, { method: "POST", body: "{}" });
-          if (Array.isArray(res.servers)) cs.previewServers = res.servers;
-          else await loadResourcesAndServers(chat.id, { force: true });
-          B.showToast("已重启本地服务");
-          renderWorkbenchShell({ forceBody: true });
-        } catch (err) {
-          B.showToast(err.message, true);
-        }
-      });
-    });
-
-    rootEl.querySelectorAll("[data-wb-srv-logs]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const sid = btn.getAttribute("data-wb-srv-logs");
-        const cur = cs.serverLogs.get(sid);
-        if (cur?.open) {
-          cs.serverLogs.set(sid, { ...cur, open: false });
-          renderWorkbenchShell({ forceBody: true });
-          return;
-        }
-        cs.serverLogs.set(sid, { open: true, logs: cur?.logs || "", loading: true });
-        renderWorkbenchShell({ forceBody: true });
-        try {
-          const res = await B.api(`/api/chats/${encodeURIComponent(chat.id)}/preview-servers/${encodeURIComponent(sid)}/logs`);
-          const formatted = Array.isArray(res.logs)
-            ? res.logs
-                .map((item) => {
-                  if (typeof item === "string") return item;
-                  if (!item || typeof item !== "object") return "";
-                  const prefix = item.ts ? `[${B.fmtTime(item.ts)}] ` : "";
-                  return `${prefix}${item.text || ""}`;
-                })
-                .filter(Boolean)
-                .join("\n")
-            : String(res.logs || "");
-          cs.serverLogs.set(sid, { open: true, logs: formatted, loading: false });
-        } catch (err) {
-          cs.serverLogs.set(sid, { open: true, logs: `读取日志失败: ${err.message}`, loading: false });
-        }
-        renderWorkbenchShell({ forceBody: true });
-      });
-    });
-  }
+  // ==================== View 5: Session Resources ====================
 
   function renderResourcesBody(chat, cs, bodyEl) {
     const all = getChatResources(chat, cs);
-    const servers = getChatPreviewServers(chat, cs);
-    const runningServerIdSet = new Set(
-      servers.filter((s) => s.status === "running" || s.status === "starting").map((s) => s.id),
-    );
     const filter = cs.resourcesFilter || "all";
     const sortByRecency = (list) =>
       [...list].sort(
@@ -9374,15 +8929,10 @@
          </div>`
       : "";
 
-    const showServerBox =
-      filter === "browser" ||
-      (filter === "all" && (cs.startServerOpen || cs.editingDomain || runningServerIdSet.size > 0));
-
     bodyEl.innerHTML = `
       <div class="wb-subbar">
         <div class="wb-subbar-left">
           <button type="button" class="wb-btn ${cs.addResourceOpen ? "active" : ""}" data-wb-toggle-add-res>${WB_SVG.plus}<span>添加资源</span></button>
-          <button type="button" class="wb-btn ${cs.startServerOpen ? "active" : ""}" data-wb-toggle-srv-top>${WB_SVG.server}<span>启动本地服务</span></button>
         </div>
         <div class="wb-subbar-right">
           <button type="button" class="wb-btn" data-wb-res-refresh title="刷新">${WB_SVG.reload}</button>
@@ -9398,12 +8948,9 @@
       </div>
       <div class="wb-scroll">
         ${addFormHtml}
-        ${showServerBox ? renderPreviewServersBoxHtml(chat, cs) : ""}
         ${primaryListHtml}
         ${processSectionHtml}
       </div>`;
-
-    bindPreviewServersBox(chat, cs, bodyEl.querySelector("[data-wb-servers-box]"));
 
     bodyEl.querySelector("[data-wb-res-toggle-process]")?.addEventListener("click", () => {
       cs.resourcesProcessOpen = !cs.resourcesProcessOpen;
@@ -9412,11 +8959,6 @@
 
     bodyEl.querySelector("[data-wb-toggle-add-res]")?.addEventListener("click", () => {
       cs.addResourceOpen = !cs.addResourceOpen;
-      renderWorkbenchShell({ forceBody: true });
-    });
-    bodyEl.querySelector("[data-wb-toggle-srv-top]")?.addEventListener("click", () => {
-      cs.startServerOpen = !cs.startServerOpen;
-      if (cs.resourcesFilter !== "all" && cs.resourcesFilter !== "browser") cs.resourcesFilter = "browser";
       renderWorkbenchShell({ forceBody: true });
     });
     bodyEl.querySelector("[data-wb-res-refresh]")?.addEventListener("click", () => {
@@ -10500,7 +10042,7 @@
       b.devtoolsOpen = false;
       drawer.classList.add("hidden");
       paneEl.querySelector("[data-wb-browser-devtools]")?.classList.remove("active");
-      paneEl.querySelector("[data-wb-browser-more-btn]")?.classList.toggle("active", Boolean(b.devtoolsOpen || b.serversDrawerOpen));
+      paneEl.querySelector("[data-wb-browser-more-btn]")?.classList.toggle("active", Boolean(b.devtoolsOpen));
       scheduleNativeBrowserBoundsSync({ force: true, defer: true });
     });
 
@@ -10699,7 +10241,6 @@
 
     const chat = getChatById(cid);
     const canInspect = canInspectDisplayedBrowser(chat, cs, targetTid);
-    const runningServers = getChatPreviewServers(chat, cs).filter((s) => s.status === "running" || s.status === "starting");
     const inspectBtn = q("[data-wb-browser-inspect]");
     if (inspectBtn) {
       inspectBtn.classList.toggle("hidden", remoteNativeActive);
@@ -10718,20 +10259,11 @@
     }
     const moreBtn = q("[data-wb-browser-more-btn]");
     if (moreBtn) {
-      moreBtn.classList.toggle("active", Boolean(b.devtoolsOpen || b.serversDrawerOpen));
+      moreBtn.classList.toggle("active", Boolean(b.devtoolsOpen));
     }
     const devtoolsBtn = q("[data-wb-browser-devtools]");
     if (devtoolsBtn) {
       devtoolsBtn.classList.toggle("active", Boolean(b.devtoolsOpen));
-    }
-    const serversBtn = q("[data-wb-browser-servers]");
-    if (serversBtn) {
-      serversBtn.classList.toggle("active", Boolean(b.serversDrawerOpen));
-    }
-    const serversCountEl = q("[data-wb-servers-count]");
-    if (serversCountEl) {
-      serversCountEl.textContent = String(runningServers.length);
-      serversCountEl.classList.toggle("hidden", runningServers.length === 0);
     }
     qAll("[data-wb-browser-snap]").forEach((btn) => {
       btn.disabled = !displayedUrl;
@@ -10840,26 +10372,21 @@
       ? "点击页面元素添加备注"
       : defaultHelperText;
 
-    const viewportMode = b.serversDrawerOpen
-      ? "servers"
-      : remoteNativeActive
-        ? "remote-native"
-        : displayedUrl
-          ? "live"
-          : "empty";
+    const viewportMode = remoteNativeActive
+      ? "remote-native"
+      : displayedUrl
+        ? "live"
+        : "empty";
     let viewportInner = "";
-    if (b.serversDrawerOpen) {
-      viewportInner = `<div class="wb-scroll">${renderPreviewServersBoxHtml(chat, cs)}</div>`;
-    } else if (remoteNativeActive) {
+    if (remoteNativeActive) {
       viewportInner = `<div class="rbs-host" data-wb-remote-stage-host></div>`;
     } else if (!displayedUrl) {
       viewportInner = `
         <div class="wb-scroll" data-wb-browser-empty="1">
           <div class="wb-native-stage-placeholder" style="padding:18px 12px 14px;">
             <span style="color:var(--text-secondary);">${WB_SVG.browser}</span>
-            <strong style="color:var(--text);font-size:13px;">输入网址、搜索或启动预览服务</strong>
+            <strong style="color:var(--text);font-size:13px;">输入网址或搜索</strong>
           </div>
-          ${renderPreviewServersBoxHtml(chat, cs)}
         </div>`;
     } else if (native) {
       viewportInner = `
@@ -11008,7 +10535,7 @@
             <div class="wb-browser-more-wrap">
               <button
                 type="button"
-                class="wb-btn wb-browser-more-btn${b.devtoolsOpen || b.serversDrawerOpen ? " active" : ""}"
+                class="wb-btn wb-browser-more-btn${b.devtoolsOpen ? " active" : ""}"
                 data-wb-browser-more-btn
                 title="${dtCounts.problemCount > 0 ? `更多操作（${dtCounts.problemCount} 项控制台/网络异常）` : "更多操作"}"
                 aria-label="更多操作"
@@ -11057,11 +10584,6 @@
                 <button type="button" class="wb-ov-menu-item wb-more-item" data-wb-browser-snap ${!displayedUrl ? "disabled" : ""} role="menuitem" title="截取当前页面并收录为本对话佐证">
                   <span class="wb-more-icon">${WB_SVG.camera}</span>
                   <span class="wb-more-label">截取页面佐证</span>
-                </button>
-                <button type="button" class="wb-ov-menu-item wb-more-item ${b.serversDrawerOpen ? "active" : ""}" data-wb-browser-servers role="menuitem" title="管理本对话隔离本地预览服务">
-                  <span class="wb-more-icon">${WB_SVG.server}</span>
-                  <span class="wb-more-label">本地预览服务</span>
-                  <span class="wb-more-meta ${runningServers.length ? "" : "hidden"}" data-wb-servers-count>${runningServers.length}</span>
                 </button>
                 <button type="button" class="wb-ov-menu-item wb-more-item" data-wb-browser-external ${!displayedUrl ? "disabled" : ""} role="menuitem" title="在系统浏览器打开">
                   <span class="wb-more-icon">${WB_SVG.external}</span>
@@ -11120,7 +10642,6 @@
         </section>
       </div>`;
 
-    bindPreviewServersBox(chat, cs, bodyEl.querySelector("[data-wb-servers-box]"));
     bindDevtoolsDrawer(chat, cs, bodyEl, tab.id);
 
     const urlInput = bodyEl.querySelector("[data-wb-browser-url]");
@@ -11614,7 +11135,7 @@
       const drawer = bodyEl.querySelector("[data-wb-devtools-drawer]");
       drawer?.classList.toggle("hidden", !bt.devtoolsOpen);
       bodyEl.querySelector("[data-wb-browser-devtools]")?.classList.toggle("active", bt.devtoolsOpen);
-      moreBtn?.classList.toggle("active", Boolean(bt.devtoolsOpen || bt.serversDrawerOpen));
+      moreBtn?.classList.toggle("active", Boolean(bt.devtoolsOpen));
       if (bt.devtoolsOpen) {
         void hydrateTelemetryIfNeeded(chat.id);
         updateDevtoolsInPlace(chat.id, tab.id);
@@ -11654,13 +11175,6 @@
     bodyEl.querySelector("[data-wb-exit-inspect]")?.addEventListener("click", () => {
       if (!bt.inspectMode) return;
       applyInspectToggle(false);
-    });
-
-    bodyEl.querySelector("[data-wb-browser-servers]")?.addEventListener("click", () => {
-      closeMoreMenu({ syncBounds: false });
-      bt.serversDrawerOpen = !bt.serversDrawerOpen;
-      if (bt.serversDrawerOpen) hideNativeBrowserImmediately(chat.id);
-      renderWorkbenchShell({ forceBody: true });
     });
 
     bodyEl.querySelectorAll("[data-wb-browser-external]").forEach((btn) => {
@@ -13652,8 +13166,6 @@
     }, 1000);
   }
 
-  const _SERVER_LOG_MAX_LINES = 2000;
-
   function onPreviewServerEvent(payload) {
     if (!payload || !payload.chatId) return;
     const cs = wb.chatStates.get(payload.chatId);
@@ -13666,71 +13178,17 @@
       else list.unshift(payload.server);
       cs.previewServers = list;
     }
-    // Live log append when server log drawer is open (ring-capped at 2000 lines, O(1) incremental DOM append)
     const sid = payload.serverId || payload.server?.id;
     if (sid && (payload.event === "log" || payload.line || payload.text)) {
-      const ls = cs.serverLogs.get(sid);
-      if (ls?.open) {
-        const lineText = typeof payload.line === "object" ? payload.line.text : payload.line || payload.text || "";
-        if (lineText) {
-          const cleanLine = stripAnsi(lineText);
-          if (!Array.isArray(ls._lines)) {
-            ls._lines = ls.logs ? stripAnsi(ls.logs).split("\n") : [];
-          }
-          ls._lines.push(cleanLine);
-          let trimmed = false;
-          if (ls._lines.length > _SERVER_LOG_MAX_LINES) {
-            ls._lines = ls._lines.slice(-_SERVER_LOG_MAX_LINES);
-            trimmed = true;
-          }
-          ls.logs = ls._lines.join("\n");
-          const el = isVisibleWorkbenchForChat(payload.chatId)
-            ? queryActiveTabContainer(payload.chatId, ".wb-server-logs")
-            : null;
-          if (el) {
-            if (trimmed || !el.textContent) {
-              el.textContent = ls.logs;
-            } else {
-              el.appendChild(document.createTextNode(`\n${cleanLine}`));
-            }
-            if (!ls._scrollRaf && typeof requestAnimationFrame === "function") {
-              ls._scrollRaf = requestAnimationFrame(() => {
-                ls._scrollRaf = 0;
-                const curEl = isVisibleWorkbenchForChat(payload.chatId)
-                  ? queryActiveTabContainer(payload.chatId, ".wb-server-logs")
-                  : null;
-                if (curEl) curEl.scrollTop = curEl.scrollHeight;
-              });
-            } else if (typeof requestAnimationFrame !== "function") {
-              el.scrollTop = el.scrollHeight;
-            }
-          }
-        }
-      }
       return;
     }
     if (isVisibleWorkbenchForChat(payload.chatId)) {
       const activeTab = cs.tabs.find((t) => t.id === cs.activeTabId);
       const activeBt = activeTab?.kind === "browser" ? ensureBrowserTabState(cs, activeTab.id) : null;
       const activeBView = activeBt ? activeBt.view : cs.browser;
-      if (activeTab?.kind === "resources" || (activeTab?.kind === "browser" && (!getDisplayedBrowserUrl(activeBView) || activeBView.serversDrawerOpen))) {
+      if (activeTab?.kind === "resources" || (activeTab?.kind === "browser" && !getDisplayedBrowserUrl(activeBView))) {
         renderWorkbenchShell({ forceBody: true });
       } else if (activeTab?.kind === "browser") {
-        const runningCount = getChatPreviewServers(getChatById(payload.chatId), cs).filter(
-          (s) => s.status === "running" || s.status === "starting",
-        ).length;
-        const slot = getChatSlot(payload.chatId);
-        const updateSrvCount = (rootEl) => {
-          const el = rootEl?.querySelector?.("[data-wb-servers-count]");
-          if (!el) return;
-          el.textContent = String(runningCount);
-          el.classList.toggle("hidden", runningCount === 0);
-        };
-        if (slot?.browserPanes?.size > 0) {
-          for (const pe of slot.browserPanes.values()) updateSrvCount(pe.paneEl);
-        } else {
-          updateSrvCount(getChatSlotEl(payload.chatId));
-        }
         if (!isNativeBrowser() && !isViewingBackground(activeBView) && activeBt?.url) {
           const matched = matchPreviewServerForUrl(activeBt.url, cs.previewServers);
           const iframe = queryBrowserPane(payload.chatId, activeTab.id, "[data-wb-browser-iframe]");

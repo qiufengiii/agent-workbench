@@ -459,20 +459,22 @@ function createIsolationHarness({
         snapBtn.setAttribute("data-wb-browser-snap", "");
         moreMenu.appendChild(snapBtn);
 
-        const serversBtn = createMockElement("button", elementOpts);
-        serversBtn.setAttribute("data-wb-browser-servers", "");
-        const serversCount = createMockElement("span", elementOpts);
-        serversCount.classList.add("wb-more-meta");
-        const srvCountTag = s.match(/<span[^>]*data-wb-servers-count[^>]*>([^<]*)</i);
-        if (srvCountTag) {
-          if (/\bhidden\b/.test(srvCountTag[0])) serversCount.classList.add("hidden");
-          serversCount.textContent = srvCountTag[1];
-        } else {
-          serversCount.classList.add("hidden");
+        if (s.includes("data-wb-browser-servers")) {
+          const serversBtn = createMockElement("button", elementOpts);
+          serversBtn.setAttribute("data-wb-browser-servers", "");
+          const serversCount = createMockElement("span", elementOpts);
+          serversCount.classList.add("wb-more-meta");
+          const srvCountTag = s.match(/<span[^>]*data-wb-servers-count[^>]*>([^<]*)</i);
+          if (srvCountTag) {
+            if (/\bhidden\b/.test(srvCountTag[0])) serversCount.classList.add("hidden");
+            serversCount.textContent = srvCountTag[1];
+          } else {
+            serversCount.classList.add("hidden");
+          }
+          serversCount.setAttribute("data-wb-servers-count", "");
+          serversBtn.appendChild(serversCount);
+          moreMenu.appendChild(serversBtn);
         }
-        serversCount.setAttribute("data-wb-servers-count", "");
-        serversBtn.appendChild(serversCount);
-        moreMenu.appendChild(serversBtn);
 
         const externalBtn = createMockElement("button", elementOpts);
         externalBtn.setAttribute("data-wb-browser-external", "");
@@ -2040,15 +2042,17 @@ test("Slim browser top-right toolbar: 2 pure icon buttons, '···' menu with na
   const moreDot = slotA.querySelector("[data-wb-browser-more-dot]");
   const moreMenu = slotA.querySelector("[data-wb-browser-more-menu]");
   const badge = slotA.querySelector("[data-wb-devtools-badge]");
+  const serversBtn = slotA.querySelector("[data-wb-browser-servers]");
   const serversCount = slotA.querySelector("[data-wb-servers-count]");
   const bgPill = slotA.querySelector("[data-wb-bg-pill]");
   const bgMenuSync = slotA.querySelector("[data-wb-bg-menu-sync]");
-  assert.ok(moreBtn && moreDot && moreMenu && badge && serversCount && bgPill && bgMenuSync);
+  assert.ok(moreBtn && moreDot && moreMenu && badge && bgPill && bgMenuSync);
+  assert.equal(serversBtn, null, "More menu must NOT render [data-wb-browser-servers]");
+  assert.equal(serversCount, null, "More menu must NOT render [data-wb-servers-count]");
+  assert.doesNotMatch(html, /data-wb-browser-servers|data-wb-servers-box|隔离预览服务|启动预览服务/);
 
   assert.equal(moreMenu.classList.contains("wb-browser-dropdown"), true);
   assert.equal(moreDot.classList.contains("hidden"), true, "6px error dot stays hidden when zero errors");
-  assert.equal(serversCount.classList.contains("hidden"), false);
-  assert.equal(serversCount.textContent, "1");
   assert.equal(bgPill.classList.contains("hidden"), true, "Inline bg pill stays hidden when idle");
   assert.equal(bgMenuSync.classList.contains("hidden"), true, "Menu bg sync item stays hidden when no bg context");
 
@@ -2101,7 +2105,9 @@ test("Slim browser top-right toolbar: 2 pure icon buttons, '···' menu with na
     chatId: "chat_a",
     server: { id: "srv_2", status: "running", url: "https://ui2.localhost", domain: "ui2.localhost", port: 4322 },
   });
-  assert.equal(serversCount.textContent, "2", "Running server count inside '···' menu updates live");
+  assert.equal(slotA.querySelector("[data-wb-servers-count]"), null, "Removed preview server UI must stay absent after preview server events");
+  assert.equal(slotA.querySelector("[data-wb-browser-servers]"), null, "Removed preview server menu item must stay absent after preview server events");
+  assert.equal(h.wb._automation.getChatState("chat_a").previewServers.length, 2, "Preview server event state stays updated for address bar dropdown");
 });
 
 test("Zero-noise browser helper bar: hidden during normal Web/Native browsing, only visible in inspectMode (with exit button) or displayedError", async () => {
@@ -2390,7 +2396,8 @@ test("Web fallback UX & capabilities: IME Enter guard, back/forward/reload sync,
   // 1. Blank browser tab in Web mode shows updated same-origin proxy hint & inspect tooltip
   h.wb.openTab("chat_a", { kind: "browser", title: "浏览器" });
   const emptyHtml = h.getActiveBodyHtml("chat_a");
-  assert.match(emptyHtml, /输入网址、搜索或启动预览服务/);
+  assert.match(emptyHtml, /输入网址或搜索/);
+  assert.doesNotMatch(emptyHtml, /输入网址、搜索或启动预览服务|data-wb-servers-box|data-wb-browser-servers|隔离预览服务|启动预览服务/);
   const blankInspectBtn = h.getSlotEl("chat_a").querySelector("[data-wb-browser-inspect]");
   assert.equal(blankInspectBtn.disabled, true);
   assert.match(blankInspectBtn.title, /同源代理/);
@@ -5030,7 +5037,9 @@ test("Browser address bar & launcher Omnibox: non-URL defaults to Google search,
   const pane = h.wb._automation.getBrowserTabPane("chat_a", browserTab.id).paneEl;
   const urlInput = pane.querySelector("[data-wb-browser-url]");
   assert.equal(urlInput.getAttribute("placeholder"), "搜索 Google 或输入网址...");
-  assert.match(h.getActiveBodyHtml("chat_a"), /输入网址、搜索或启动预览服务/);
+  const activeBodyHtml = h.getActiveBodyHtml("chat_a");
+  assert.match(activeBodyHtml, /输入网址或搜索/);
+  assert.doesNotMatch(activeBodyHtml, /输入网址、搜索或启动预览服务|data-wb-servers-box|data-wb-browser-servers|隔离预览服务|启动预览服务/);
 
   // Dangerous scheme in address bar shows toast and does not navigate
   urlInput.value = "javascript:alert(1)";

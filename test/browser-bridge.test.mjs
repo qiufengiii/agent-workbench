@@ -3570,8 +3570,8 @@ function createMultiTabWorkbenchHarness({
     devtoolsBtn.appendChild(devtoolsBadge);
     const snapBtn = mkEl("button");
     snapBtn.setAttribute("data-wb-browser-snap", "");
-    const serversBtn = mkEl("button");
-    serversBtn.setAttribute("data-wb-browser-servers", "");
+    const serversBtn = s.includes("data-wb-browser-servers") ? mkEl("button") : null;
+    if (serversBtn) serversBtn.setAttribute("data-wb-browser-servers", "");
     const externalBtn = mkEl("button");
     externalBtn.setAttribute("data-wb-browser-external", "");
 
@@ -3659,7 +3659,7 @@ function createMultiTabWorkbenchHarness({
       moreMenu,
       devtoolsBtn,
       snapBtn,
-      serversBtn,
+      ...(serversBtn ? [serversBtn] : []),
       externalBtn,
       helperBar,
       viewport,
@@ -7670,11 +7670,13 @@ test("Full 5-area tab interaction audit regressions: bound-tab URL/dropdown nav,
   assert.equal(resyncAfterDrop.bgTabId, "bg-1");
   assert.equal(resyncAfterDrop.url, "https://manual-new.example/path");
 
-  // Servers drawer open on tabA1 -> hides WKWebView synchronously; entering URL closes servers drawer & restores live stage
-  const serversBtnA1 = paneA1.querySelector("[data-wb-browser-servers]");
+  // Preview servers drawer button/card are removed from browser UI; programmatic serversDrawerOpen guard still hides WKWebView & clears on manual URL nav
+  assert.equal(paneA1.querySelector("[data-wb-browser-servers]"), null, "More menu must NOT expose [data-wb-browser-servers]");
+  assert.equal(paneA1.querySelector("[data-wb-servers-box]"), null, "Browser pane must NOT render [data-wb-servers-box]");
+  assert.doesNotMatch(paneA1.innerHTML || "", /data-wb-servers-box|data-wb-browser-servers|隔离预览服务|启动预览服务/);
   const msgBeforeSrv = h.nativeMessages.length;
-  serversBtnA1.dispatchEvent({ type: "click" });
-  assert.equal(btA1.serversDrawerOpen, true);
+  btA1.serversDrawerOpen = true;
+  h.wb.syncNativeBrowserBounds();
   assert.equal(h.nativeMessages.slice(msgBeforeSrv).some((m) => m.action === "syncBounds" && m.visible === false), true);
   const paneA1AfterSrv = h.wb._automation.getBrowserTabPane("chat_audit_a", tabA1.id).paneEl;
   const urlInputA1Srv = paneA1AfterSrv.querySelector("[data-wb-browser-url]");
