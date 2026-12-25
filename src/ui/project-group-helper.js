@@ -5,6 +5,7 @@
   "use strict";
 
   const MODE_STORAGE_KEY = "workbench_sidebar_group_mode";
+  const DEFAULT_GROUP_CHAT_LIMIT = 6;
   const STATE_WORKTREE_RE = /^(.*)\/state\/worktrees\/([^/]+)(?:\/.*)?$/;
   const GIT_WORKTREE_RE = /^(.*)\/\.git\/worktrees\/[^/]+(?:\/.*)?$/;
   const MANAGED_WT_SUFFIX_RE = /-(?:mr-[A-Za-z0-9._-]+|\d{4,}_\d+|\d{6,})$/;
@@ -168,8 +169,62 @@
     return opts.join("");
   }
 
+  function sliceGroupChats(chats, groupKey, expandedMap, limit = DEFAULT_GROUP_CHAT_LIMIT) {
+    const list = Array.isArray(chats) ? chats : [];
+    const cap = Math.max(1, Number(limit) || DEFAULT_GROUP_CHAT_LIMIT);
+    const hasOverflow = list.length > cap;
+    const isExpanded = Boolean(hasOverflow && expandedMap?.[groupKey]);
+    return { visibleChats: hasOverflow && !isExpanded ? list.slice(0, cap) : list, hasOverflow, isExpanded, hiddenCount: hasOverflow ? Math.max(0, list.length - cap) : 0, limit: cap };
+  }
+
+  function toggleExpandedKey(expandedMap, groupKey) {
+    const next = expandedMap && typeof expandedMap === "object" ? expandedMap : {};
+    if (!groupKey) return next;
+    if (next[groupKey]) delete next[groupKey];
+    else next[groupKey] = true;
+    return next;
+  }
+
+  const getGroupMoreMeta = (slice) => {
+    const cap = Math.max(1, Number(slice?.limit) || DEFAULT_GROUP_CHAT_LIMIT);
+    return { label: slice.isExpanded ? "收起" : "展开", expanded: slice.isExpanded ? "true" : "false", title: slice.isExpanded ? `收起至前 ${cap} 个对话` : `展开其余 ${slice.hiddenCount} 个对话` };
+  };
+
+  function renderGroupMoreHtml(kind, groupKey, slice, escFn = esc) {
+    if (!slice?.hasOverflow) return "";
+    const attr = kind === "project" ? "data-toggle-project-more" : "data-toggle-ws-more";
+    const meta = getGroupMoreMeta(slice);
+    return `<div class="ws-list-more"><button type="button" class="ws-list-more-btn" ${attr}="${escFn(groupKey)}" aria-expanded="${meta.expanded}" title="${escFn(meta.title)}">${meta.label}</button></div>`;
+  }
+
+  function syncGroupMoreEl(groupEl, listEl, kind, groupKey, slice, mods, parseEl) {
+    if (!groupEl || !listEl) return;
+    const moreEl = groupEl.querySelector(":scope > .ws-list-more");
+    if (!slice?.hasOverflow) { moreEl?.remove(); return; }
+    const attr = kind === "project" ? "data-toggle-project-more" : "data-toggle-ws-more";
+    const meta = getGroupMoreMeta(slice);
+    const btn = moreEl?.querySelector(`[${attr}]`);
+    if (btn && mods?.setAttrIfChanged && mods?.setTextIfChanged) {
+      mods.setAttrIfChanged(btn, attr, groupKey);
+      mods.setAttrIfChanged(btn, "aria-expanded", meta.expanded);
+      mods.setAttrIfChanged(btn, "title", meta.title);
+      mods.setTextIfChanged(btn, meta.label);
+      return;
+    }
+    moreEl?.remove();
+    const nextEl = parseEl?.(renderGroupMoreHtml(kind, groupKey, slice));
+    if (!nextEl) return;
+    if (listEl.nextSibling && typeof groupEl.insertBefore === "function") groupEl.insertBefore(nextEl, listEl.nextSibling);
+    else groupEl.appendChild(nextEl);
+  }
+
   const publicApi = {
     MODE_STORAGE_KEY,
+    DEFAULT_GROUP_CHAT_LIMIT,
+    sliceGroupChats,
+    toggleExpandedKey,
+    renderGroupMoreHtml,
+    syncGroupMoreEl,
     normalizeProjectPath,
     extractLabel,
     stripWorktreeSuffix,
