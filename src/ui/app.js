@@ -2726,23 +2726,21 @@ function renderWorkLogRowsHtml(entries, groupId, { lazyDetails = true, flat = fa
     .join("");
 }
 
-function formatFlatThinkingPreview(text, { isLive = false } = {}) {
-  const lines = String(text || "")
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-  if (!lines.length) return "";
-  if (!isLive) {
-    return lines[0].length > 120 ? `${lines[0].slice(0, 120)}…` : lines[0];
+function computeWorkLogDiffStats(entries, explicitDiffStats = null) {
+  if (explicitDiffStats && (explicitDiffStats.added || explicitDiffStats.removed)) return explicitDiffStats;
+  let added = 0;
+  let removed = 0;
+  for (let i = 0; i < entries.length; i++) {
+    const d = entries[i]?.diffStats;
+    if (d) { added += Number(d.added || 0); removed += Number(d.removed || 0); }
   }
-  const latest = lines[lines.length - 1];
-  return latest.length > 72 ? `…${latest.slice(-72)}` : latest;
+  return added > 0 || removed > 0 ? { added, removed } : null;
 }
 
 function reconcileFlatLiveWorkLog(entries, liveThinkingText) {
   const list = Array.isArray(entries) ? entries.filter(Boolean).map((e) => ({ ...e })) : [];
   const rawStream = String(liveThinkingText || "").replace(/\r/g, "").trim();
-  if (!rawStream) return list;
+  if (!rawStream) return list.filter((e) => e.kind !== "thinking" || Boolean(String(e.text || "").trim()));
 
   const thinkIdxs = [];
   for (let i = 0; i < list.length; i++) {
@@ -2806,22 +2804,18 @@ function reconcileFlatLiveWorkLog(entries, liveThinkingText) {
   if (rem) {
     list.push({ id: "__stream__", kind: "thinking", state: "running", text: rem, _isStreamTail: true });
   }
-  return list;
+  return list.filter((e) => e.kind !== "thinking" || Boolean(String(e.text || "").trim()));
 }
 
-function formatFlatLiveSummaryInfo(entries, { fallbackActivity = "", titlePrefix = "正在思考与执行..." } = {}) {
+function formatFlatLiveSummaryInfo(entries, { fallbackActivity = "", titlePrefix = "正在思考..." } = {}) {
   const list = Array.isArray(entries) ? entries.filter(Boolean) : [];
-  const hasRunningTool = list.some((e) => e.kind !== "thinking" && e.state === "running");
-  const last = list.length ? list[list.length - 1] : null;
-  if (!hasRunningTool && last && last.kind === "thinking" && String(last.text || "").trim()) {
-    const preview = formatFlatThinkingPreview(last.text, { isLive: true });
-    return { text: preview ? `思考 · ${preview}` : "正在思考...", isThinking: true };
+  const runningTools = list.filter((e) => e.kind !== "thinking" && e.state === "running");
+  if (runningTools.length > 0) {
+    return { text: formatLiveWorkLogSummary(runningTools, { fallbackActivity, defaultText: titlePrefix || "正在思考..." }), isThinking: false };
   }
-  const summaryPlain = formatLiveWorkLogSummary(list, {
-    fallbackActivity,
-    defaultText: titlePrefix || "正在思考与执行...",
-  });
-  return { text: summaryPlain, isThinking: false };
+  const last = list.length ? list[list.length - 1] : null;
+  if (!last || last.kind === "thinking") return { text: "正在思考...", isThinking: true };
+  return { text: formatLiveWorkLogSummary([last], { fallbackActivity, defaultText: titlePrefix || "正在思考..." }), isThinking: false };
 }
 
 function renderWorkLogGroup(
@@ -2847,22 +2841,15 @@ function renderWorkLogGroup(
 
   let thinkCount = 0;
   let toolCount = 0;
-  let added = 0;
-  let removed = 0;
   let sumMs = totalDurationMs;
-  const needAggDiff = !diffStats;
   const needSumMs = !sumMs;
   for (let i = 0; i < entries.length; i++) {
     const e = entries[i];
     if (e.kind === "thinking") thinkCount++;
     else if (e.kind === "tool") toolCount++;
-    if (needAggDiff && e.diffStats) {
-      added += Number(e.diffStats.added || 0);
-      removed += Number(e.diffStats.removed || 0);
-    }
     if (needSumMs) sumMs += Number(e.durationMs || 0);
   }
-  const aggDiff = diffStats || (added > 0 || removed > 0 ? { added, removed } : null);
+  const aggDiff = computeWorkLogDiffStats(entries, diffStats);
 
   const groupOpen = state.workGroupState.has(groupId)
     ? state.workGroupState.get(groupId)
@@ -2880,20 +2867,20 @@ function renderWorkLogGroup(
 
   let summaryText = "";
   let summaryPlain = "";
-  let isThinkingLive = false;
   if (isLive) {
     if (flat) {
-      const info = formatFlatLiveSummaryInfo(entries, { fallbackActivity, titlePrefix });
-      summaryPlain = info.text;
-      isThinkingLive = info.isThinking;
-      summaryText = `<span class="worklog-summary-text">${esc(summaryPlain)}</span>`;
+      summaryPlain = formatFlatLiveSummaryInfo(entries, { fallbackActivity, titlePrefix }).text;
+      summaryText = `<span class="worklog-summary-text shimmer-text">${esc(summaryPlain)}</span>`;
     } else {
-      summaryPlain = formatLiveWorkLogSummary(entries, {
-        fallbackActivity,
-        defaultText: titlePrefix || "正在思考与执行...",
-      });
+      summaryPlain = formatLiveWorkLogSummary(entries, { fallbackActivity, defaultText: titlePrefix || "正在思考与执行..." });
       summaryText = `<span class="worklog-summary-text shimmer-text">${esc(summaryPlain)}</span>`;
     }
+  } else if (flat) {
+    if (thinkCount > 0 && toolCount === 0) summaryPlain = sumMs > 0 ? `已思考 ${fmtDuration(sumMs)}` : "已思考";
+    else if (thinkCount > 0 && toolCount > 0) summaryPlain = sumMs > 0 ? `已思考 ${fmtDuration(sumMs)} · 执行 ${toolCount} 项操作` : `已思考 · 执行 ${toolCount} 项操作`;
+    else if (toolCount > 0) summaryPlain = sumMs > 0 ? `已执行 ${toolCount} 项操作 · ${fmtDuration(sumMs)}` : `已执行 ${toolCount} 项操作`;
+    else summaryPlain = sumMs > 0 ? `已处理 · ${fmtDuration(sumMs)}` : "已处理";
+    summaryText = `<span class="worklog-summary-text">${esc(summaryPlain)}</span>`;
   } else {
     const parts = [];
     if (titlePrefix) parts.push(titlePrefix);
@@ -2905,18 +2892,10 @@ function renderWorkLogGroup(
     summaryText = `<span class="worklog-summary-text">${esc(summaryPlain)}</span>`;
   }
 
-  const flatLeadIcon = flat
-    ? isLive
-      ? `<span class="wl-flat-lead-icon" aria-hidden="true">${isThinkingLive ? SVG.brain : SVG.terminal}</span>`
-      : thinkCount > 0 && toolCount === 0
-        ? `<span class="wl-flat-lead-icon" aria-hidden="true">${SVG.brain}</span>`
-        : `<span class="wl-flat-lead-icon" aria-hidden="true">${SVG.fileText}</span>`
-    : "";
-
   return `
     <div class="worklog-group ${isLive ? "is-live " : ""}${groupOpen ? "" : "collapsed"}" data-wl-group="${esc(groupId)}"${flat ? ' data-wl-flat="1"' : ""}>
       <button type="button" class="worklog-summary-btn${isLive ? " is-live" : ""}${flat ? " is-flat" : ""}" data-toggle-workgroup="${esc(groupId)}" aria-expanded="${groupOpen ? "true" : "false"}" title="${esc(summaryPlain)}">
-        ${flat ? flatLeadIcon : SVG.chevronDown}
+        ${flat ? "" : SVG.chevronDown}
         ${summaryText}
         ${renderDiffStatHtml(aggDiff)}
         ${flat ? SVG.chevronRight : ""}
@@ -9336,30 +9315,8 @@ function renderLiveMemberBubbleHtml(chat, m, { isParallel = false, idPrefix = "g
   const displayStreamText = flatMainStream
     ? stripMainStreamProtocolTail(String(rt.liveStreamingText || ""))
     : "";
+  const hasVisibleProse = Boolean(displayStreamText);
   const fallbackTypingText = normalizeLiveActivityText(rt.lastActivity) || "正在思考与执行...";
-  const renderedWl =
-    wl.length || (flatMainStream && liveThinkingText.trim())
-      ? renderWorkLogGroup(wl, {
-          groupId: `live:chat:${chat.id}:${m.id}`,
-          isLive: true,
-          titlePrefix: "正在思考与执行...",
-          fallbackActivity: rt.lastActivity || "",
-          diffStats: rt.diffStats,
-          compactDefault: !flatMainStream,
-          flat: flatMainStream,
-          liveThinkingText,
-        })
-      : "";
-  const wlHtml = renderedWl
-    ? renderedWl
-    : flatMainStream
-      ? displayStreamText
-        ? ""
-        : renderFlatLiveTypingLineHtml(fallbackTypingText)
-      : `<div class="gc-typing-line">
-           <span class="gc-typing-dots"><span></span><span></span><span></span></span>
-           <span class="shimmer-text" title="${esc(fallbackTypingText)}">${esc(fallbackTypingText)}</span>
-         </div>`;
   const proseSig = displayStreamText ? `${displayStreamText.length}:${displayStreamText.slice(-24)}` : "";
   const streamProseHtml = displayStreamText
     ? `<div class="prose">${renderMainStreamMarkdownSafe(displayStreamText)}</div>`
@@ -9377,31 +9334,67 @@ function renderLiveMemberBubbleHtml(chat, m, { isParallel = false, idPrefix = "g
       state.openQueuePopover.memberId === m.id,
   );
   if (flatMainStream) {
+    const liveGroupId = `live:chat:${chat.id}:${m.id}`;
+    const mergedEntries = (
+      typeof reconcileFlatLiveWorkLog === "function"
+        ? reconcileFlatLiveWorkLog(wl, liveThinkingText)
+        : liveThinkingText.trim()
+          ? [...wl, { id: "__stream__", kind: "thinking", state: "running", text: liveThinkingText.trim(), _isStreamTail: true }]
+          : wl
+    ).filter((e) => e && (e.kind !== "thinking" || Boolean(String(e.text || "").trim())));
+    const hasEntries = mergedEntries.length > 0;
+    const isGroupOpen = hasEntries && state.workGroupState.has(liveGroupId) ? Boolean(state.workGroupState.get(liveGroupId)) : false;
+    const summaryPlain = hasEntries
+      ? (typeof formatFlatLiveSummaryInfo === "function"
+          ? formatFlatLiveSummaryInfo(mergedEntries, { fallbackActivity: rt.lastActivity || "", titlePrefix: "正在思考..." }).text
+          : normalizeLiveActivityText(rt.lastActivity) || "正在思考...")
+      : "正在思考...";
+    const aggDiff = typeof computeWorkLogDiffStats === "function" ? computeWorkLogDiffStats(mergedEntries, rt.diffStats) : rt.diffStats;
+    const diffSig = aggDiff && (aggDiff.added || aggDiff.removed) ? `${Number(aggDiff.added || 0)}/${Number(aggDiff.removed || 0)}` : "";
+    const diffHtml = renderDiffStatHtml(aggDiff);
+    const hideHead = hasVisibleProse && !hasEntries && pendingCount === 0 && !isParallel;
+    const entriesHtml = hasEntries
+      ? `<div class="worklog-entries">${renderWorkLogRowsHtml(mergedEntries, liveGroupId, { lazyDetails: false, flat: true })}</div>`
+      : "";
     return `
   <div class="gc-row gc-row-member gc-row-live gc-row-live-flat" id="${esc(idPrefix)}${esc(m.id)}" data-role="${esc(m.role || "moderator")}">
     <div class="gc-msg-col gc-msg-col-flat">
-      <div class="gc-live-flat-head">
-        <span class="gc-live-flat-status">思考中</span>
-        <span class="gc-live-flat-sep${elapsed ? "" : " hidden"}" data-elapsed-sep aria-hidden="true">·</span>
-        <span class="gc-live-flat-elapsed mono${elapsed ? "" : " hidden"}" data-elapsed-chat="${esc(chat.id)}" data-elapsed-member="${esc(m.id)}">${esc(elapsed)}</span>
-        ${pendingCount > 0 ? `<button type="button" class="gc-queue-pill${isQueuePopOpen ? " is-open" : ""}" data-open-queue-popover="${esc(m.id)}" data-queue-chat-id="${esc(chat.id)}" title="点击查看并管理排队消息" aria-expanded="${isQueuePopOpen ? "true" : "false"}">排队 ${pendingCount} ▾</button>` : ""}
-        ${
-          isParallel
-            ? `<div class="gc-live-head-actions">
-                 <button type="button" class="gc-live-abort-x" data-abort-member="${esc(m.id)}" data-clear-queue="1" title="定向打断 ${esc(m.label)}${pendingCount > 0 ? " 并清空排队" : ""}" aria-label="定向打断 ${esc(m.label)}">${SVG.close}</button>
-               </div>`
-            : ""
-        }
+      <div class="gc-live-flat-proc${hasEntries ? ` worklog-group is-live ${isGroupOpen ? "" : "collapsed"}` : ""}" data-live-proc${hasEntries ? ` data-wl-group="${esc(liveGroupId)}" data-wl-flat="1"` : ""}>
+        <div class="gc-live-flat-head${hideHead ? " hidden" : ""}">
+          <button type="button" class="gc-live-flat-toggle${hasEntries ? " worklog-summary-btn is-live is-flat" : " is-empty"}"${hasEntries ? ` data-toggle-workgroup="${esc(liveGroupId)}" aria-expanded="${isGroupOpen ? "true" : "false"}"` : ' aria-disabled="true" tabindex="-1"'} title="${esc(summaryPlain)}">
+            <span class="gc-live-flat-status worklog-summary-text${hasVisibleProse ? "" : " shimmer-text"}">${esc(summaryPlain)}</span>
+            <span class="gc-live-flat-sep${elapsed ? "" : " hidden"}" data-elapsed-sep aria-hidden="true">·</span>
+            <span class="gc-live-flat-elapsed mono${elapsed ? "" : " hidden"}" data-elapsed-chat="${esc(chat.id)}" data-elapsed-member="${esc(m.id)}">${esc(elapsed)}</span>
+            <span class="gc-live-flat-diff" data-live-diff-slot data-diff-sig="${esc(diffSig)}">${diffHtml}</span>
+            <span class="gc-live-flat-chev${hasEntries ? "" : " hidden"}" data-live-chev aria-hidden="true">${SVG.chevronRight}</span>
+          </button>
+          ${pendingCount > 0 ? `<button type="button" class="gc-queue-pill${isQueuePopOpen ? " is-open" : ""}" data-open-queue-popover="${esc(m.id)}" data-queue-chat-id="${esc(chat.id)}" title="点击查看并管理排队消息" aria-expanded="${isQueuePopOpen ? "true" : "false"}">排队 ${pendingCount} ▾</button>` : ""}
+          ${isParallel ? `<div class="gc-live-head-actions"><button type="button" class="gc-live-abort-x" data-abort-member="${esc(m.id)}" data-clear-queue="1" title="定向打断 ${esc(m.label)}${pendingCount > 0 ? " 并清空排队" : ""}" aria-label="定向打断 ${esc(m.label)}">${SVG.close}</button></div>` : ""}
+        </div>
+        <div class="gc-live-wl-slot" data-live-wl-slot>${entriesHtml}</div>
       </div>
       <div class="gc-live-prog-slot" data-live-prog-slot data-prog-sig="${esc(progSig)}">${progressHtml}</div>
       <div class="gc-live-flat-body">
         <div class="gc-live-task-slot" data-live-task-slot data-task-text="${esc(m.currentTask || "")}">${taskStripHtml}</div>
-        <div class="gc-live-wl-slot" data-live-wl-slot>${wlHtml}</div>
         <div class="gc-live-flat-prose" data-live-prose-slot data-prose-sig="${esc(proseSig)}">${streamProseHtml}</div>
       </div>
     </div>
   </div>`;
   }
+  const wlHtml = wl.length
+    ? renderWorkLogGroup(wl, {
+        groupId: `live:chat:${chat.id}:${m.id}`,
+        isLive: true,
+        titlePrefix: "正在思考与执行...",
+        fallbackActivity: rt.lastActivity || "",
+        diffStats: rt.diffStats,
+        compactDefault: true,
+        flat: false,
+      })
+    : `<div class="gc-typing-line">
+         <span class="gc-typing-dots"><span></span><span></span><span></span></span>
+         <span class="shimmer-text" title="${esc(fallbackTypingText)}">${esc(fallbackTypingText)}</span>
+       </div>`;
   return `
   <div class="gc-row gc-row-member gc-row-live" id="${esc(idPrefix)}${esc(m.id)}" data-role="${esc(m.role || "moderator")}">
     ${renderRoleAvatar(m.role, { size: "md", label: m.label, busy: true, instanceBadge, title: getMemberTooltip(m) })}
@@ -9516,13 +9509,6 @@ function renderMainStreamMarkdownSafe(text) {
   return `<p>${esc(text).replace(/\n/g, "<br>")}</p>`;
 }
 
-function renderFlatLiveTypingLineHtml(fallbackTypingText) {
-  return `<div class="gc-typing-line is-flat">
-           <span class="wl-flat-lead-icon" aria-hidden="true">${SVG.terminal}</span>
-           <span class="gc-typing-flat-text" title="${esc(fallbackTypingText)}">${esc(fallbackTypingText)}</span>
-         </div>`;
-}
-
 const _pendingLiveFlatThinkOpen = new Map();
 const PENDING_LIVE_FLAT_THINK_TTL_MS = 30_000;
 
@@ -9535,9 +9521,10 @@ function parseFirstHtmlElement(html) {
 
 function patchFlatLiveMemberElement(existingEl, container, chat, m, { isParallel = false, patchProse = true } = {}) {
   if (!existingEl || typeof existingEl.querySelector !== "function") return { patched: false, dirty: false };
+  const procEl = existingEl.querySelector("[data-live-proc]");
   const headEl = existingEl.querySelector(".gc-live-flat-head");
   const wlSlot = existingEl.querySelector("[data-live-wl-slot]");
-  if (!headEl || !wlSlot) return { patched: false, dirty: false };
+  if (!procEl || !headEl || !wlSlot) return { patched: false, dirty: false };
 
   const rt = m.runtime || {};
   const elapsed = rt.startedAt ? fmtDuration(Math.max(0, Date.now() - rt.startedAt)) : "";
@@ -9665,85 +9652,97 @@ function patchFlatLiveMemberElement(existingEl, container, chat, m, { isParallel
     }
   }
 
-  // WorkLog & unified collapsible process area (single worklog-group containing thinking text + tool rows)
+  // Unified single-line live head & collapsible process drawer (default collapsed)
   const wl = Array.isArray(rt.liveWorkLog) ? rt.liveWorkLog : [];
   const liveThinkText = String(rt.liveThinkingText || "");
   const liveGroupId = `live:chat:${chat.id}:${m.id}`;
-  const mergedEntries =
+  const mergedEntries = (
     typeof reconcileFlatLiveWorkLog === "function"
       ? reconcileFlatLiveWorkLog(wl, liveThinkText)
       : liveThinkText.trim()
         ? [...wl, { id: "__stream__", kind: "thinking", state: "running", text: liveThinkText.trim(), _isStreamTail: true }]
-        : wl;
+        : wl
+  ).filter((e) => e && (e.kind !== "thinking" || Boolean(String(e.text || "").trim())));
+  const hasEntries = mergedEntries.length > 0;
+  const isGroupOpen = hasEntries && state.workGroupState.has(liveGroupId) ? Boolean(state.workGroupState.get(liveGroupId)) : false;
+  const summaryPlain = hasEntries
+    ? (typeof formatFlatLiveSummaryInfo === "function"
+        ? formatFlatLiveSummaryInfo(mergedEntries, { fallbackActivity: rt.lastActivity || "", titlePrefix: "正在思考..." }).text
+        : normalizeLiveActivityText(rt.lastActivity) || "正在思考...")
+    : "正在思考...";
+  const aggDiff = typeof computeWorkLogDiffStats === "function" ? computeWorkLogDiffStats(mergedEntries, rt.diffStats) : rt.diffStats;
+  const nextDiffSig = aggDiff && (aggDiff.added || aggDiff.removed) ? `${Number(aggDiff.added || 0)}/${Number(aggDiff.removed || 0)}` : "";
+  const nextDiffHtml = renderDiffStatHtml(aggDiff);
 
-  if (!mergedEntries.length) {
-    if (hasVisibleProse) {
-      if (wlSlot.innerHTML) {
-        wlSlot.innerHTML = "";
-        dirty = true;
-      }
+  headEl.classList?.toggle?.("hidden", hasVisibleProse && !hasEntries && pendingCount === 0 && !isParallel);
+  procEl.classList?.toggle?.("worklog-group", hasEntries);
+  procEl.classList?.toggle?.("is-live", hasEntries);
+  procEl.classList?.toggle?.("collapsed", hasEntries && !isGroupOpen);
+  if (hasEntries) {
+    procEl.setAttribute?.("data-wl-group", liveGroupId);
+    procEl.setAttribute?.("data-wl-flat", "1");
+  } else {
+    procEl.removeAttribute?.("data-wl-group");
+    procEl.removeAttribute?.("data-wl-flat");
+  }
+
+  const toggleBtn = headEl.querySelector(".gc-live-flat-toggle");
+  const statusEl = headEl.querySelector(".gc-live-flat-status");
+  const diffSlot = headEl.querySelector("[data-live-diff-slot]");
+  const chevEl = headEl.querySelector("[data-live-chev]");
+  if (toggleBtn) {
+    toggleBtn.classList?.toggle?.("is-empty", !hasEntries);
+    toggleBtn.classList?.toggle?.("worklog-summary-btn", hasEntries);
+    toggleBtn.classList?.toggle?.("is-live", hasEntries);
+    toggleBtn.classList?.toggle?.("is-flat", hasEntries);
+    if (toggleBtn.getAttribute?.("title") !== summaryPlain) toggleBtn.setAttribute?.("title", summaryPlain);
+    if (hasEntries) {
+      toggleBtn.setAttribute?.("data-toggle-workgroup", liveGroupId);
+      toggleBtn.setAttribute?.("aria-expanded", isGroupOpen ? "true" : "false");
+      toggleBtn.removeAttribute?.("aria-disabled");
+      toggleBtn.removeAttribute?.("tabindex");
+      bindWorkLogInteractions(headEl);
     } else {
-      const fallbackTypingText = normalizeLiveActivityText(rt.lastActivity) || "正在思考与执行...";
-      const typingEl = wlSlot.querySelector(".gc-typing-line.is-flat");
-      const textEl = typingEl?.querySelector(".gc-typing-flat-text");
-      if (typingEl && textEl && !wlSlot.querySelector(".worklog-group")) {
-        if (textEl.textContent !== fallbackTypingText) {
-          textEl.textContent = fallbackTypingText;
-          textEl.setAttribute?.("title", fallbackTypingText);
-          dirty = true;
-        }
-      } else {
-        wlSlot.innerHTML = renderFlatLiveTypingLineHtml(fallbackTypingText);
-        dirty = true;
-      }
+      toggleBtn.removeAttribute?.("data-toggle-workgroup");
+      toggleBtn.removeAttribute?.("aria-expanded");
+      toggleBtn.setAttribute?.("aria-disabled", "true");
+      toggleBtn.setAttribute?.("tabindex", "-1");
     }
+  }
+  if (statusEl) {
+    if (statusEl.textContent !== summaryPlain) { statusEl.textContent = summaryPlain; dirty = true; }
+    statusEl.classList?.toggle?.("shimmer-text", !hasVisibleProse);
+  }
+  if (diffSlot) {
+    const prevDiffSig = diffSlot._lastDiffSig !== undefined ? diffSlot._lastDiffSig : (diffSlot.getAttribute?.("data-diff-sig") || "");
+    if (prevDiffSig !== nextDiffSig) {
+      diffSlot._lastDiffSig = nextDiffSig;
+      diffSlot.setAttribute?.("data-diff-sig", nextDiffSig);
+      diffSlot.innerHTML = nextDiffHtml;
+      if (nextDiffHtml && typeof bindWorkbenchChatLinks === "function") bindWorkbenchChatLinks(diffSlot, chat.id);
+      dirty = true;
+    } else if (diffSlot._lastDiffSig === undefined) {
+      diffSlot._lastDiffSig = nextDiffSig;
+    }
+  }
+  if (chevEl) chevEl.classList?.toggle?.("hidden", !hasEntries);
+
+  if (!hasEntries) {
+    if (wlSlot.innerHTML) { wlSlot.innerHTML = ""; dirty = true; }
     return { patched: true, dirty };
   }
 
-  let groupEl = wlSlot.querySelector(`.worklog-group`);
-  const entriesEl = groupEl?.querySelector?.(".worklog-entries");
-  if (!groupEl || !entriesEl || typeof document === "undefined" || typeof document.createElement !== "function") {
-    wlSlot.innerHTML = renderWorkLogGroup(wl, {
-      groupId: liveGroupId,
-      isLive: true,
-      titlePrefix: "正在思考与执行...",
-      fallbackActivity: rt.lastActivity || "",
-      diffStats: rt.diffStats,
-      compactDefault: false,
-      flat: true,
-      liveThinkingText: liveThinkText,
-    });
+  let entriesEl = wlSlot.querySelector(".worklog-entries");
+  if (!entriesEl && typeof document !== "undefined" && typeof document.createElement === "function") {
+    entriesEl = document.createElement("div");
+    entriesEl.className = "worklog-entries";
+    wlSlot.appendChild?.(entriesEl);
+    dirty = true;
+  }
+  if (!entriesEl) {
+    wlSlot.innerHTML = `<div class="worklog-entries">${renderWorkLogRowsHtml(mergedEntries, liveGroupId, { lazyDetails: false, flat: true })}</div>`;
     bindWorkLogInteractions(wlSlot);
     return { patched: true, dirty: true };
-  }
-
-  // Keep user's explicit expand/collapse choice intact; default open while live so streaming thinking is visible
-  const isGroupOpen = state.workGroupState.has(liveGroupId)
-    ? Boolean(state.workGroupState.get(liveGroupId))
-    : true;
-  groupEl.classList?.toggle?.("collapsed", !isGroupOpen);
-  const summaryBtn = groupEl.querySelector("[data-toggle-workgroup]");
-  if (summaryBtn) {
-    summaryBtn.setAttribute?.("aria-expanded", isGroupOpen ? "true" : "false");
-    const info =
-      typeof formatFlatLiveSummaryInfo === "function"
-        ? formatFlatLiveSummaryInfo(mergedEntries, {
-            fallbackActivity: rt.lastActivity || "",
-            titlePrefix: "正在思考与执行...",
-          })
-        : { text: normalizeLiveActivityText(rt.lastActivity) || "正在思考与执行...", isThinking: false };
-    if (summaryBtn.getAttribute?.("title") !== info.text) summaryBtn.setAttribute?.("title", info.text);
-    const sumTextEl = summaryBtn.querySelector(".worklog-summary-text");
-    if (sumTextEl && sumTextEl.textContent !== info.text) {
-      sumTextEl.textContent = info.text;
-      dirty = true;
-    }
-    const leadIconEl = summaryBtn.querySelector(".wl-flat-lead-icon");
-    const wantIconKind = info.isThinking ? "brain" : "terminal";
-    if (leadIconEl && leadIconEl.dataset?.iconKind !== wantIconKind) {
-      if (leadIconEl.dataset) leadIconEl.dataset.iconKind = wantIconKind;
-      leadIconEl.innerHTML = info.isThinking ? SVG.brain : SVG.terminal;
-    }
   }
 
   // Reconcile children inside the single .worklog-entries in chronological order

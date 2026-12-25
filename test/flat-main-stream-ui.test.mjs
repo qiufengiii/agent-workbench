@@ -235,6 +235,8 @@ test("flatMainStream removes avatars, persistent headers, prose folding, and car
   assert.ok(!liveHtml.includes("gc-msg-head"), "flat live row must not render sender header");
   assert.ok(!liveHtml.includes("gc-bubble-live"), "flat live row must not render bubble/card shell");
   assert.match(liveHtml, /正在读取 src\/ui\/app\.js/);
+  assert.match(liveHtml, /shimmer-text/);
+  assert.ok(!liveHtml.includes("gc-typing-line"), "flat live row must never render duplicate typing line");
   assert.doesNotMatch(liveHtml, /（\d+\s*步）/);
 });
 
@@ -315,7 +317,7 @@ test("mobile flat main chat enforces text-size-adjust, unified type scale, flex 
   assert.match(mobileFlat, /\.gc-main-flat \.wl-label\s*\{[^}]*flex-wrap:\s*wrap;[^}]*white-space:\s*normal;[^}]*overflow-wrap:\s*anywhere;/s);
   assert.match(mobileFlat, /\.gc-main-flat \.gc-alloc-flat-desc\s*\{[^}]*flex:\s*1 1 100%;[^}]*white-space:\s*normal;[^}]*overflow-wrap:\s*anywhere;/s);
   assert.match(mobileFlat, /\.gc-main-flat \.action-strip-flat-summary\s*\{[^}]*white-space:\s*normal;[^}]*overflow-wrap:\s*anywhere;/s);
-  assert.match(mobileFlat, /\.gc-main-flat \.gc-typing-line\.is-flat \.gc-typing-flat-text\s*\{[^}]*white-space:\s*normal;[^}]*overflow-wrap:\s*anywhere;/s);
+  assert.match(mobileFlat, /\.gc-main-flat \.gc-live-flat-head \.gc-live-flat-toggle \.gc-live-flat-status\s*\{[^}]*white-space:\s*nowrap;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;/s);
   assert.match(mobileFlat, /\.gc-main-flat \.gc-flat-thinking\s*\{[^}]*font-size:\s*14px;[^}]*line-height:\s*1\.6;[^}]*overflow-wrap:\s*anywhere;/s);
 
   // No regressions against Calm Monochrome or composer 16px zoom protection
@@ -636,19 +638,20 @@ test("flat main chat puts thinking and tools inside one collapsible worklog-grou
     { id: "tl_2", kind: "tool", state: "done", toolName: "grep_search", verb: "Search", target: "gc-live-flat" },
   ];
 
-  // Live flat stream: · separator outside [data-elapsed-member], zero shimmer-text, ONE unified worklog-group (collapsed by default)
+  // Live flat stream: unified single-line collapsible header (DEFAULT COLLAPSED), shimmer-text, zero duplicate rows
   const liveHtml = sb.renderLiveMemberBubbleHtml(chat, mod, { flatMainStream: true });
-  assert.match(liveHtml, /<span class="gc-live-flat-status">思考中<\/span>/);
+  assert.match(liveHtml, /class="gc-live-flat-status worklog-summary-text shimmer-text">已搜索 gc-live-flat，继续处理中<\/span>/);
   assert.match(liveHtml, /<span class="gc-live-flat-sep" data-elapsed-sep aria-hidden="true">·<\/span>/);
   assert.match(liveHtml, /<span class="gc-live-flat-elapsed mono" data-elapsed-chat="c1" data-elapsed-member="m_mod">\d+s<\/span>/);
-  assert.ok(!liveHtml.includes("shimmer-text"), "flat live stream must not contain shimmer-text animation class");
   assert.ok(!liveHtml.includes(">实时思考<") && !liveHtml.includes(">思考过程<"), "thinking must not be wrapped in legacy 思考过程/实时思考 row");
   assert.ok(!liveHtml.includes("gc-flat-think-group"), "must not split thinking into separate .gc-flat-think-group boxes");
-  assert.equal((liveHtml.match(/class="worklog-group /g) || []).length, 1, "exactly ONE unified worklog-group per live turn");
+  assert.ok(!liveHtml.includes("gc-typing-line"), "flat live stream must not render duplicate typing line");
+  assert.equal((liveHtml.match(/worklog-group is-live/g) || []).length, 1, "exactly ONE unified worklog-group per live turn");
+  assert.equal((liveHtml.match(/worklog-summary-btn/g) || []).length, 1, "exactly ONE summary toggle button (zero duplicate rows)");
   assert.match(liveHtml, /data-wl-group="live:chat:c1:m_mod" data-wl-flat="1"/);
-  assert.match(liveHtml, /class="worklog-summary-btn is-live is-flat" data-toggle-workgroup="live:chat:c1:m_mod" aria-expanded="true"/, "live flat main chat defaults OPEN while running");
-  assert.match(liveHtml, /class="worklog-group is-live " data-wl-group="live:chat:c1:m_mod"/);
-  // Thinking and tool entries interleaved directly inside .worklog-entries
+  assert.match(liveHtml, /data-toggle-workgroup="live:chat:c1:m_mod" aria-expanded="false"/, "live flat main chat defaults COLLAPSED while running");
+  assert.match(liveHtml, /class="gc-live-flat-proc worklog-group is-live collapsed" data-live-proc data-wl-group="live:chat:c1:m_mod"/);
+  // Thinking and tool entries interleaved directly inside .worklog-entries (mounted hidden until expanded)
   const entriesHtml = liveHtml.slice(liveHtml.indexOf('<div class="worklog-entries">'));
   const idxTh1 = entriesHtml.indexOf("第一段分析");
   const idxTl1 = entriesHtml.indexOf('data-wl-row="live:chat:c1:m_mod:tl_1"');
@@ -657,25 +660,59 @@ test("flat main chat puts thinking and tools inside one collapsible worklog-grou
   assert.ok(idxTh1 > 0 && idxTl1 > idxTh1 && idxTh2 > idxTl1 && idxTl2 > idxTh2, "live thinking and tool entries stay chronologically interleaved");
   assert.equal((entriesHtml.match(/class="gc-flat-thinking"/g) || []).length, 2, "both thinking entries render directly as .gc-flat-thinking");
 
-  // When thinking is the latest active entry and no tool is running, summary shows 思考 · <latest line preview>
+  // Thinking phase with English原文: summary stays strictly「正在思考...」with zero English preview leak
   const thinkLiveHtml = sb.renderLiveMemberBubbleHtml(
     chat,
-    { ...mod, runtime: { busy: true, startedAt: Date.now() - 2000, liveWorkLog: [{ id: "th_x", kind: "thinking", state: "running", text: "第一行\n最新流式思考预览" }] } },
+    { ...mod, runtime: { busy: true, startedAt: Date.now() - 2000, liveWorkLog: [{ id: "th_x", kind: "thinking", state: "running", text: "Let me inspect the DOM layout carefully\nChecking English preview leak" }] } },
     { flatMainStream: true },
   );
-  assert.match(thinkLiveHtml, /思考 · 最新流式思考预览/);
-  assert.ok(!thinkLiveHtml.includes("shimmer-text"));
+  assert.match(thinkLiveHtml, /class="gc-live-flat-status worklog-summary-text shimmer-text">正在思考\.\.\.<\/span>/);
+  assert.ok(!thinkLiveHtml.includes("思考 · "), "must never show 思考 · <preview>");
+  assert.ok(!thinkLiveHtml.includes("title=\"Let me inspect") && !thinkLiveHtml.includes("title=\"思考 ·"));
 
-  // Empty liveWorkLog typing line also has zero shimmer-text
-  const typingHtml = sb.renderLiveMemberBubbleHtml(chat, { ...mod, runtime: { busy: true, startedAt: Date.now() - 3000, lastActivity: "正在定位代码", liveWorkLog: [] } }, { flatMainStream: true });
-  assert.ok(!typingHtml.includes("shimmer-text"), "flat typing line must not use shimmer-text");
-  assert.match(typingHtml, /gc-typing-flat-text/);
+  // Interleaving edge cases: running tool beats trailing running thinking; trailing done tool beats earlier running thinking
+  const interleave1 = sb.formatFlatLiveSummaryInfo([
+    { id: "tl_r", kind: "tool", state: "running", toolName: "read_file", verb: "Read", target: "src/ui/styles.css" },
+    { id: "th_r", kind: "thinking", state: "running", text: "English thinking text must not leak" },
+  ]);
+  assert.equal(interleave1.text, "正在读取 src/ui/styles.css");
+  assert.equal(interleave1.isThinking, false);
+  const interleave2 = sb.formatFlatLiveSummaryInfo([
+    { id: "th_r", kind: "thinking", state: "running", text: "English thinking text must not leak" },
+    { id: "tl_d", kind: "tool", state: "done", toolName: "read_file", verb: "Read", target: "src/ui/styles.css" },
+  ]);
+  assert.equal(interleave2.text, "已读取 src/ui/styles.css，继续处理中");
+  assert.equal(interleave2.isThinking, false);
 
-  // Settled flat main chat message: ONE unified collapsed worklog-group summarizing full turn count
+  // Empty liveWorkLog startup state: single shimmer row「正在思考...」, empty [data-live-wl-slot], zero duplicate typing line
+  const startupHtml = sb.renderLiveMemberBubbleHtml(chat, { ...mod, runtime: { busy: true, startedAt: Date.now() - 3000, lastActivity: "主管理 正在思考与准备上下文...", liveWorkLog: [] } }, { flatMainStream: true });
+  assert.match(startupHtml, /class="gc-live-flat-status worklog-summary-text shimmer-text">正在思考\.\.\.<\/span>/);
+  assert.match(startupHtml, /<div class="gc-live-wl-slot" data-live-wl-slot><\/div>/);
+  assert.ok(!startupHtml.includes("gc-typing-line"), "must not render duplicate typing line");
+  assert.ok(!startupHtml.includes("worklog-summary-btn"), "startup with zero entries is not a toggle button");
+  assert.ok(!startupHtml.includes("正在思考与准备上下文"));
+
+  // Visible prose with zero entries hides empty head (unless queue/parallel abort present)
+  const proseOnlyHtml = sb.renderLiveMemberBubbleHtml(
+    chat,
+    { ...mod, runtime: { busy: true, startedAt: Date.now() - 3000, liveWorkLog: [], liveStreamingText: "正式正文已开始输出" } },
+    { flatMainStream: true },
+  );
+  assert.match(proseOnlyHtml, /class="gc-live-flat-head hidden"/);
+  const proseWithQueueHtml = sb.renderLiveMemberBubbleHtml(
+    chat,
+    { ...mod, runtime: { busy: true, startedAt: Date.now() - 3000, pendingCount: 1, liveWorkLog: [], liveStreamingText: "正式正文已开始输出" } },
+    { flatMainStream: true },
+  );
+  assert.match(proseWithQueueHtml, /class="gc-live-flat-head"/);
+  assert.ok(!proseWithQueueHtml.includes("shimmer-text"), "shimmer drops once visible prose starts");
+
+  // Settled flat main chat messages: ChatGPT-style single-line collapsed summaries
   const settledItem = {
     id: "m_settled",
     kind: "member",
     ts: 4000,
+    meta: { elapsedMs: 9000 },
     sender: { memberId: "m_mod", role: "moderator", label: "主管理", roleTag: "主管理" },
     text: "最终回复",
     workLog: [
@@ -696,11 +733,19 @@ test("flat main chat puts thinking and tools inside one collapsible worklog-grou
   }).html;
   assert.equal((settledHtml.match(/class="worklog-group /g) || []).length, 1, "exactly ONE unified worklog-group per settled turn");
   assert.match(settledHtml, /data-wl-group="chat:c1:m_settled" data-wl-flat="1"/);
-  assert.match(settledHtml, /思考 2 次 · 工具 3 次/);
+  assert.match(settledHtml, /已思考 9s · 执行 3 项操作/);
   assert.ok(!settledHtml.includes("思考过程"), "settled flat message must not nest thinking under 思考过程");
   assert.ok(!settledHtml.includes("gc-flat-think-group"), "no separate gc-flat-think-group wrapper");
   assert.match(settledHtml, /worklog-group collapsed/);
   assert.match(settledHtml, /data-wl-group-lazy="chat:c1:m_settled"/, "collapsed settled unified group stays lazy until expanded");
+  assert.match(settledHtml, /data-icon="chevronRight"/, "retains subtle right chevron");
+
+  // All settled flat summary variants (with and without duration, even when hideDuration: true)
+  assert.match(sb.renderWorkLogGroup([{ id: "th", kind: "thinking", state: "done", text: "x" }], { groupId: "s1", flat: true }), />已思考</);
+  assert.match(sb.renderWorkLogGroup([{ id: "th", kind: "thinking", state: "done", durationMs: 9000, text: "x" }], { groupId: "s2", flat: true, hideDuration: true }), />已思考 9s</);
+  assert.match(sb.renderWorkLogGroup([{ id: "th", kind: "thinking", state: "done", text: "x" }, { id: "t", kind: "tool", state: "done", toolName: "read_file" }], { groupId: "s3", flat: true }), />已思考 · 执行 1 项操作</);
+  assert.match(sb.renderWorkLogGroup([{ id: "t1", kind: "tool", state: "done", toolName: "read_file" }, { id: "t2", kind: "tool", state: "done", toolName: "edit_file" }], { groupId: "s4", flat: true }), />已执行 2 项操作</);
+  assert.match(sb.renderWorkLogGroup([{ id: "t1", kind: "tool", state: "done", durationMs: 4000, toolName: "read_file" }], { groupId: "s5", flat: true, hideDuration: true }), />已执行 1 项操作 · 4s</);
 
   // Global expandTraces=true expands the unified worklog-group and renders thinking & tools interleaved directly
   sb.state.expandTraces = true;
@@ -865,13 +910,18 @@ test("turn_stream hides group-actions protocol blocks, isolates sub-roles, prese
   const inline = makeContainer(true);
   sb._visiblePanes = { c1: [{ slotName: "primary", container: inline.root }] };
   sb.updateLiveAreaForSlot("primary", inline.root, { kind: "chat", id: "c1" });
+  const proc1 = inline.slotEl.querySelector("[data-live-proc]");
   const head1 = inline.slotEl.querySelector(".gc-live-flat-head");
   const status1 = inline.slotEl.querySelector(".gc-live-flat-status");
   const sep1 = inline.slotEl.querySelector("[data-elapsed-sep]");
   const elapsed1 = inline.slotEl.querySelector("[data-elapsed-member]");
-  assert.ok(head1 && status1 && sep1 && elapsed1);
+  assert.ok(proc1 && head1 && status1 && sep1 && elapsed1);
+  assert.equal(status1.textContent, "正在思考...");
+  assert.equal(status1.classList.contains("shimmer-text"), true);
   assert.equal(sep1.textContent, "·");
-  assert.ok(inline.slotEl.querySelector(".gc-typing-line.is-flat"), "typing placeholder visible before streaming starts");
+  assert.equal(inline.slotEl.querySelector("[data-live-wl-slot]").innerHTML, "", "wlSlot empty during startup (no duplicate typing line)");
+  assert.equal(inline.slotEl.querySelector(".gc-typing-line"), null, "no duplicate typing line");
+  assert.equal(inline.slotEl.querySelector(".worklog-group"), null, "no empty worklog-group before entries arrive");
 
   // Non-moderator sub-role turn_stream MUST be ignored completely
   assert.equal(sb.handleSseTurnStreamEvent({ chatId: "c1", memberId: "m_dev", seq: 1, reset: true, textDelta: "子角色泄漏" }), false);
@@ -881,8 +931,8 @@ test("turn_stream hides group-actions protocol blocks, isolates sub-roles, prese
   elapsed1.textContent = "6s";
   assert.equal(sep1.textContent, "·");
 
-  // Moderator turn_stream thinking delta (seq 1, reset true)
-  assert.equal(sb.handleSseTurnStreamEvent({ chatId: "c1", memberId: "m_mod", seq: 1, reset: true, thinkingDelta: "先分析" }), true);
+  // Moderator turn_stream thinking delta (seq 1, reset true) -> upgrades SAME head/proc in-place, DEFAULT COLLAPSED
+  assert.equal(sb.handleSseTurnStreamEvent({ chatId: "c1", memberId: "m_mod", seq: 1, reset: true, thinkingDelta: "Let me analyze first" }), true);
   sb.cancelFlatStreamFlush("c1", "m_mod");
   sb.flushFlatMainStreamForChat("c1", "m_mod");
 
@@ -890,39 +940,43 @@ test("turn_stream hides group-actions protocol blocks, isolates sub-roles, prese
   const sumText = inline.slotEl.querySelector(".worklog-summary-text");
   const thinkBody = inline.slotEl.querySelector(".gc-flat-thinking");
   assert.ok(wlGroup && sumText && thinkBody);
-  assert.equal(wlGroup.classList.contains("collapsed"), false, "live unified process group defaults OPEN so streaming thinking is visible");
-  assert.equal(sumText.textContent, "思考 · 先分析");
-  assert.equal(thinkBody.textContent, "先分析");
-  assert.equal(inline.slotEl.querySelector(".gc-typing-line.is-flat"), null, "typing placeholder hidden once thinking streams");
+  assert.equal(wlGroup, proc1, "head wrapper upgrades in-place to unified worklog-group");
+  assert.equal(inline.slotEl.querySelectorAll(".worklog-summary-btn").length, 1, "still exactly ONE row");
+  assert.equal(wlGroup.classList.contains("collapsed"), true, "live unified process group defaults COLLAPSED");
+  assert.equal(sumText.textContent, "正在思考...", "thinking summary must stay concise without English preview");
+  assert.equal(sumText.classList.contains("shimmer-text"), true);
+  assert.equal(thinkBody.textContent, "Let me analyze first");
+  assert.equal(inline.slotEl.querySelector("[data-live-chev]").classList.contains("hidden"), false, "chevron shown once entries exist");
 
   // Duplicate / out-of-order seq ignored
   assert.equal(sb.handleSseTurnStreamEvent({ chatId: "c1", memberId: "m_mod", seq: 1, thinkingDelta: "重复" }), false);
-  assert.equal(mod.runtime.liveThinkingText, "先分析");
+  assert.equal(mod.runtime.liveThinkingText, "Let me analyze first");
 
-  // User manually COLLAPSES during live streaming -> stays collapsed across subsequent deltas & tool updates!
-  sb.state.workGroupState.set("live:chat:c1:m_mod", false);
-  assert.equal(sb.handleSseTurnStreamEvent({ chatId: "c1", memberId: "m_mod", seq: 2, thinkingDelta: "根因\n再原地 patch" }), true);
+  // Still collapsed across subsequent thinking deltas when user has NOT expanded
+  assert.equal(sb.handleSseTurnStreamEvent({ chatId: "c1", memberId: "m_mod", seq: 2, thinkingDelta: " 根因\n再原地 patch" }), true);
   sb.cancelFlatStreamFlush("c1", "m_mod");
   sb.flushFlatMainStreamForChat("c1", "m_mod");
   assert.equal(inline.slotEl.querySelector(".worklog-group"), wlGroup, "unified worklog-group DOM instance reused");
   assert.equal(inline.slotEl.querySelector(".gc-flat-thinking"), thinkBody, "thinking body DOM instance reused");
-  assert.equal(wlGroup.classList.contains("collapsed"), true, "manual collapse choice preserved across SSE deltas");
-  assert.equal(sumText.textContent, "思考 · 再原地 patch", "summary updates to latest streaming line");
-  assert.equal(thinkBody.textContent, "先分析根因\n再原地 patch");
+  assert.equal(wlGroup.classList.contains("collapsed"), true, "remains collapsed by default across SSE deltas");
+  assert.equal(sumText.textContent, "正在思考...", "summary stays concise without preview");
+  assert.equal(thinkBody.textContent, "Let me analyze first 根因\n再原地 patch");
 
-  // User explicitly RE-OPENS unified live group -> stays open across tool calls and liveWorkLog catch-up!
+  // User explicitly EXPANDS unified live group -> stays open across tool calls and liveWorkLog catch-up!
   sb.state.workGroupState.set("live:chat:c1:m_mod", true);
   mod.runtime.liveWorkLog = [
-    { id: "think_0", kind: "thinking", state: "done", text: "先分析根因\n再原地 patch" },
-    { id: "tool_1", kind: "tool", state: "running", toolName: "read_file", verb: "Read", target: "src/ui/app.js" },
+    { id: "think_0", kind: "thinking", state: "done", text: "Let me analyze first 根因\n再原地 patch" },
+    { id: "tool_1", kind: "tool", state: "running", toolName: "read_file", verb: "Read", target: "src/ui/app.js", diffStats: { added: 5, removed: 2 } },
   ];
   sb.updateLiveAreaForSlot("primary", inline.root, { kind: "chat", id: "c1" });
   assert.equal(inline.slotEl.querySelectorAll(".worklog-group").length, 1, "still exactly ONE unified worklog-group");
+  assert.equal(inline.slotEl.querySelectorAll(".worklog-summary-btn").length, 1, "still exactly ONE summary button");
   assert.equal(inline.slotEl.querySelector(".worklog-group"), wlGroup, "same unified worklog-group instance");
-  assert.equal(wlGroup.classList.contains("collapsed"), false, "explicit reopen persists when tools interleave");
+  assert.equal(wlGroup.classList.contains("collapsed"), false, "explicit expand persists when tools interleave");
   assert.equal(inline.slotEl.querySelectorAll(".gc-flat-thinking").length, 1, "zero duplicate thinking after workLog catches up");
   assert.equal(inline.slotEl.querySelectorAll(".wl-row").length, 1, "tool row placed inside same .worklog-entries");
   assert.equal(sumText.textContent, "正在读取 src/ui/app.js", "summary updates to active running tool");
+  assert.match(inline.slotEl.querySelector("[data-live-diff-slot]").innerHTML, /\+5\/-2/);
 
   // Result prose streaming with hidden group-actions tail & zero head teardown
   assert.equal(sb.handleSseTurnStreamEvent({ chatId: "c1", memberId: "m_mod", seq: 3, textDelta: "已完成修复。\n\n```group" }), true);
@@ -931,12 +985,40 @@ test("turn_stream hides group-actions protocol blocks, isolates sub-roles, prese
   const proseSlot = inline.slotEl.querySelector("[data-live-prose-slot]");
   assert.ok(proseSlot);
   assert.match(proseSlot.innerHTML, /已完成修复。/);
+  assert.equal(sumText.classList.contains("shimmer-text"), false, "shimmer stops once visible prose begins");
   assert.ok(!proseSlot.innerHTML.includes("group"), "partial ```group fence must be hidden");
   const writesBeforeProtocolJson = proseSlot.innerHTML;
   assert.equal(sb.handleSseTurnStreamEvent({ chatId: "c1", memberId: "m_mod", seq: 4, textDelta: "-actions\n[{\"type\":\"handoff\"}]\n```" }), true);
   sb.cancelFlatStreamFlush("c1", "m_mod");
   sb.flushFlatMainStreamForChat("c1", "m_mod");
   assert.equal(proseSlot.innerHTML, writesBeforeProtocolJson, "hidden protocol JSON must not trigger visible prose change");
+
+  // User manually collapses back & re-expands via real bindWorkLogInteractions -> persists across updates
+  const bindChunk = sliceBetween(appSrc, "function bindWorkLogInteractions(", "// ==================== Retroactive Conversation Trace Loader ====================");
+  const realBindSandbox = { state: sb.state, hydrateWorkLogGroupElement() {}, hydrateWorkLogRowElement() {} };
+  vm.runInNewContext(bindChunk, realBindSandbox, { filename: "bind-wl.vm.js" });
+  let clickCb = null;
+  let ariaVal = wlGroup.classList.contains("collapsed") ? "false" : "true";
+  const toggleBtnMock = {
+    dataset: {},
+    getAttribute: (k) => (k === "data-toggle-workgroup" ? "live:chat:c1:m_mod" : ""),
+    setAttribute: (k, v) => { if (k === "aria-expanded") ariaVal = v; },
+    closest: (sel) => (sel === ".worklog-group" ? wlGroup : null),
+    addEventListener: (ev, fn) => { if (ev === "click") clickCb = fn; },
+  };
+  realBindSandbox.bindWorkLogInteractions({ querySelectorAll: (sel) => (sel === "[data-toggle-workgroup]" ? [toggleBtnMock] : []) });
+  assert.equal(typeof clickCb, "function");
+  assert.equal(wlGroup.classList.contains("collapsed"), false, "starts expanded from explicit reopen");
+  clickCb(); // collapse
+  assert.equal(wlGroup.classList.contains("collapsed"), true, "click collapses drawer");
+  assert.equal(ariaVal, "false");
+  assert.equal(sb.state.workGroupState.get("live:chat:c1:m_mod"), false);
+  sb.updateLiveAreaForSlot("primary", inline.root, { kind: "chat", id: "c1" });
+  assert.equal(wlGroup.classList.contains("collapsed"), true, "manual re-collapse persists");
+  clickCb(); // re-expand
+  assert.equal(wlGroup.classList.contains("collapsed"), false, "click re-expands drawer");
+  assert.equal(ariaVal, "true");
+  assert.equal(sb.state.workGroupState.get("live:chat:c1:m_mod"), true);
 
   // Sync liveKey after turn_stream fast path, then unrelated sub-role progress update must NOT invalidate moderator live key
   sb.updateLiveAreaForSlot("primary", inline.root, { kind: "chat", id: "c1" });
@@ -1028,20 +1110,20 @@ test("manual expand state on unified worklog-group survives busy:false before me
   pane.appendChild(liveStream);
   sb._visiblePanes = { c1: [{ slotName: "primary", container: root }] };
 
-  // 0. Untouched default-open live turn AUTO-COLLAPSES on settle (no explicit manual open stored)
+  // 0. Untouched default-collapsed live turn STAYS COLLAPSED on settle (no explicit manual open stored)
   sb.state.workGroupState.delete("live:chat:c1:m_mod");
   sb.updateLiveAreaForSlot("primary", root, { kind: "chat", id: "c1" });
-  assert.equal(slotEl.querySelector(".worklog-group")?.classList?.contains("collapsed"), false, "untouched live turn renders open");
+  assert.equal(slotEl.querySelector(".worklog-group")?.classList?.contains("collapsed"), true, "untouched live turn renders collapsed");
   mod.runtime.busy = false;
   mod.runtime.inTurn = false;
   sb.updateLiveAreaForSlot("primary", root, { kind: "chat", id: "c1" });
   const autoSettledMsg = {
     id: "msg_autocollapse",
     kind: "member",
-    workLog: [{ id: "think_0", kind: "thinking", state: "done", text: "默认展开后自动收起" }],
+    workLog: [{ id: "think_0", kind: "thinking", state: "done", text: "默认折叠后落盘仍收起" }],
   };
   sb.transferLiveFlatThinkState(chat, "m_mod", autoSettledMsg);
-  assert.equal(sb.state.workGroupState.has("chat:c1:msg_autocollapse"), false, "default-open live turn must NOT force settled message open");
+  assert.equal(sb.state.workGroupState.has("chat:c1:msg_autocollapse"), false, "default-collapsed live turn must NOT force settled message open");
   const autoSettledHtml = sb.renderWorkLogGroup(autoSettledMsg.workLog, { groupId: "chat:c1:msg_autocollapse", flat: true, compactDefault: !sb.state.expandTraces });
   assert.match(autoSettledHtml, /class="worklog-group collapsed"/);
 
@@ -1518,4 +1600,122 @@ test("QA P1 #1: cross-turn startedAt advance resets Turn 1 stale buffers via mem
   assert.equal(mod.runtime.liveThinkingText, "");
   assert.equal(mod.runtime.liveStreamSeq, 0);
   assert.equal(mod.runtime._streamGapped, false);
+});
+
+test("QA P2 regressions: mobile chevron/desktop flex specificity, whitespace-only thinking filtered, and diffSlot keeps Review binding across turn_stream deltas", () => {
+  // 1. CSS specificity overrides
+  assert.match(
+    mobileCss,
+    /\.gc-main-flat \.gc-live-flat-head \.gc-live-flat-toggle\.worklog-summary-btn\.is-flat \.wl-chevron,\s*\.gc-main-flat \.gc-live-flat-head \.gc-live-flat-toggle \.wl-chevron\s*\{\s*margin-top:\s*0;\s*\}/,
+  );
+  assert.match(
+    stylesCss,
+    /\.gc-main-flat \.gc-live-flat-head \.gc-live-flat-toggle \.gc-live-flat-status\s*\{[^}]*flex:\s*0 1 auto;/s,
+  );
+
+  // 2. Whitespace-only thinking entries must NOT produce expandable empty drawer
+  const { sb, dom } = createLivePatchSandbox();
+  assert.equal(sb.reconcileFlatLiveWorkLog([{ id: "th_ws", kind: "thinking", state: "running", text: "   \n  " }], "").length, 0);
+  assert.equal(sb.reconcileFlatLiveWorkLog([{ id: "th_ws", kind: "thinking", state: "running", text: "   \n  " }], "   \n ").length, 0);
+
+  const wsMod = {
+    id: "m_mod",
+    role: "moderator",
+    label: "主管理",
+    roleTag: "主管理",
+    runtime: {
+      busy: true,
+      inTurn: true,
+      startedAt: Date.now() - 3000,
+      liveWorkLog: [{ id: "th_ws", kind: "thinking", state: "running", text: "   \n  " }],
+      liveThinkingText: "  \n ",
+      liveStreamingText: "",
+      liveStreamSeq: 0,
+    },
+  };
+  const chat = { id: "c1", members: [wsMod], timeline: [] };
+  sb.state.chats = [chat];
+
+  const wsHtml = sb.renderLiveMemberBubbleHtml(chat, wsMod, { flatMainStream: true });
+  assert.ok(!wsHtml.includes("worklog-group"), "whitespace-only thinking must not render .worklog-group");
+  assert.ok(!wsHtml.includes("data-toggle-workgroup"), "whitespace-only thinking must not be expandable");
+  assert.match(wsHtml, /<span class="gc-live-flat-chev hidden" data-live-chev/);
+  assert.match(wsHtml, /<div class="gc-live-wl-slot" data-live-wl-slot><\/div>/);
+
+  // Patching from empty/real into whitespace-only thinking stays non-expandable
+  const root = dom.document.createElement("div");
+  const pane = dom.document.createElement("div");
+  pane.className = "gc-pane";
+  pane.setAttribute("data-chat-pane-id", "c1");
+  root.appendChild(pane);
+  const slotEl = dom.document.createElement("div");
+  slotEl.setAttribute("data-live-member-slot", "m_mod");
+  pane.appendChild(slotEl);
+  sb._visiblePanes = { c1: [{ slotName: "primary", container: root }] };
+  sb.updateLiveAreaForSlot("primary", root, { kind: "chat", id: "c1" });
+  const liveEl = slotEl.querySelector("#gc-live-m_mod");
+  assert.ok(liveEl);
+  assert.equal(slotEl.querySelector(".worklog-group"), null);
+  assert.equal(slotEl.querySelector("[data-live-chev]").classList.contains("hidden"), true);
+
+  // 3. diffSlot signature gate preserves is-clickable & click listener across unchanged deltas and rebinds on change
+  const reviewOpens = [];
+  const bindLinksChunk = sliceBetween(appSrc, "function bindWorkbenchChatLinks(", "function bindCollabMemberDrawer(");
+  const linkCtx = { window: { AgentWorkbench: { openReview: (cid) => reviewOpens.push(cid), openFile() {}, openUrl() {} } } };
+  vm.runInNewContext(bindLinksChunk, linkCtx, { filename: "bind-links.vm.js" });
+  let bindCalls = 0;
+  sb.bindWorkbenchChatLinks = (rootEl, cid) => {
+    bindCalls++;
+    const orig = rootEl.querySelectorAll.bind(rootEl);
+    rootEl.querySelectorAll = (sel) =>
+      orig(sel).map((el) => {
+        if (!el._clickListeners) el._clickListeners = [];
+        el.addEventListener = (ev, fn) => { if (ev === "click") el._clickListeners.push(fn); };
+        return el;
+      });
+    try {
+      linkCtx.bindWorkbenchChatLinks(rootEl, cid);
+    } finally {
+      delete rootEl.querySelectorAll;
+    }
+  };
+
+  wsMod.runtime.liveWorkLog = [
+    { id: "th_1", kind: "thinking", state: "running", text: "分析中" },
+    { id: "tl_1", kind: "tool", state: "done", toolName: "edit_file", verb: "Edited", target: "src/ui/app.js", diffStats: { added: 5, removed: 2 } },
+  ];
+  wsMod.runtime.liveThinkingText = "分析中";
+  sb.state.liveRenderKeys.primary = "";
+  sb.updateLiveAreaForSlot("primary", root, { kind: "chat", id: "c1" });
+  const diffSlot = slotEl.querySelector("[data-live-diff-slot]");
+  assert.equal(diffSlot.getAttribute("data-diff-sig"), "5/2");
+  const initialStatEl = diffSlot.querySelector(".diff-stat");
+  assert.ok(initialStatEl);
+  sb.bindWorkbenchChatLinks(diffSlot, "c1");
+  assert.equal(initialStatEl.classList.contains("is-clickable"), true);
+  assert.equal(initialStatEl.dataset.boundWbLink, "1");
+  const bindsAfterInit = bindCalls;
+
+  // Subsequent turn_stream thinking delta (same 5/2 diff): diffSlot DOM node & listener MUST stay intact
+  assert.equal(sb.handleSseTurnStreamEvent({ chatId: "c1", memberId: "m_mod", seq: 1, reset: true, thinkingDelta: "分析中，继续定位" }), true);
+  sb.cancelFlatStreamFlush("c1", "m_mod");
+  sb.flushFlatMainStreamForChat("c1", "m_mod");
+  assert.equal(diffSlot.querySelector(".diff-stat"), initialStatEl, "unchanged diff must not rewrite diffSlot DOM");
+  assert.equal(initialStatEl.classList.contains("is-clickable"), true);
+  assert.equal(initialStatEl.dataset.boundWbLink, "1");
+  assert.equal(bindCalls, bindsAfterInit);
+  initialStatEl._clickListeners[0]({ stopPropagation() {} });
+  assert.deepEqual(reviewOpens, ["c1"]);
+
+  // Diff actually changes (5/2 -> 8/3): diffSlot updates AND automatically rebinds bindWorkbenchChatLinks
+  wsMod.runtime.liveWorkLog[1] = { ...wsMod.runtime.liveWorkLog[1], diffStats: { added: 8, removed: 3 } };
+  sb.patchFlatLiveMemberElement(liveEl, root, chat, wsMod, { isParallel: false });
+  assert.equal(diffSlot.getAttribute("data-diff-sig"), "8/3");
+  const nextStatEl = diffSlot.querySelector(".diff-stat");
+  assert.notEqual(nextStatEl, initialStatEl);
+  assert.equal(bindCalls, bindsAfterInit + 1, "changed diff must rebind workbench links on diffSlot");
+  assert.equal(nextStatEl.classList.contains("is-clickable"), true);
+  assert.equal(nextStatEl.dataset.boundWbLink, "1");
+  nextStatEl._clickListeners[0]({ stopPropagation() {} });
+  assert.deepEqual(reviewOpens, ["c1", "c1"]);
 });
