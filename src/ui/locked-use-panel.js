@@ -37,64 +37,18 @@
   });
 
   const DEFAULT_COMMANDS = Object.freeze([
-    {
-      id: "preflight",
-      label: "只读预检",
-      command: "bash macos/locked-use-plugin/preflight.sh --json",
-    },
-    {
-      id: "build",
-      label: "构建插件",
-      command: "bash macos/locked-use-plugin/build-plugin.sh",
-    },
-    {
-      id: "install",
-      label: "安装插件 (sudo)",
-      command: "sudo bash macos/locked-use-plugin/install.sh --confirm-system-install",
-    },
-    {
-      id: "rollback",
-      label: "回滚卸载 (sudo)",
-      command: "sudo bash macos/locked-use-plugin/uninstall.sh",
-    },
+    { id: "preflight", label: "只读预检", command: "bash macos/locked-use-plugin/preflight.sh --json" },
+    { id: "build", label: "构建插件", command: "bash macos/locked-use-plugin/build-plugin.sh" },
+    { id: "install", label: "安装插件 (sudo)", command: "sudo bash macos/locked-use-plugin/install.sh --confirm-system-install" },
+    { id: "rollback", label: "回滚卸载 (sudo)", command: "sudo bash macos/locked-use-plugin/uninstall.sh" },
   ]);
 
   const DEFAULT_CHECKS = Object.freeze([
-    {
-      id: "plugin_installed",
-      label: "AuthorizationPlugin 安装",
-      ok: false,
-      status: "unknown",
-      detail: "",
-    },
-    {
-      id: "universal_arch",
-      label: "Universal 架构 (arm64 / x86_64)",
-      ok: false,
-      status: "unknown",
-      detail: "",
-    },
-    {
-      id: "code_signature",
-      label: "代码签名",
-      ok: false,
-      status: "unknown",
-      detail: "",
-    },
-    {
-      id: "authorization_db",
-      label: "authorizationdb 原生回退",
-      ok: false,
-      status: "unknown",
-      detail: "",
-    },
-    {
-      id: "curtain_keychain_boundary",
-      label: "防窥遮罩与 login.keychain-db 边界",
-      ok: false,
-      status: "unknown",
-      detail: "",
-    },
+    { id: "plugin_installed", label: "AuthorizationPlugin 安装", ok: false, status: "unknown", detail: "" },
+    { id: "universal_arch", label: "Universal 架构 (arm64 / x86_64)", ok: false, status: "unknown", detail: "" },
+    { id: "code_signature", label: "代码签名", ok: false, status: "unknown", detail: "" },
+    { id: "authorization_db", label: "authorizationdb 原生回退", ok: false, status: "unknown", detail: "" },
+    { id: "curtain_keychain_boundary", label: "防窥遮罩与 login.keychain-db 边界", ok: false, status: "unknown", detail: "" },
   ]);
 
   function esc(str) {
@@ -140,18 +94,9 @@
     const src = raw && typeof raw === "object" ? raw : {};
     return {
       enabled: typeof src.enabled === "boolean" ? src.enabled : DEFAULT_CONFIG.enabled,
-      autoUnlockForAutomations:
-        typeof src.autoUnlockForAutomations === "boolean"
-          ? src.autoUnlockForAutomations
-          : DEFAULT_CONFIG.autoUnlockForAutomations,
-      autoUnlockForRemoteBrowser:
-        typeof src.autoUnlockForRemoteBrowser === "boolean"
-          ? src.autoUnlockForRemoteBrowser
-          : DEFAULT_CONFIG.autoUnlockForRemoteBrowser,
-      autoUnlockForRemoteChat:
-        typeof src.autoUnlockForRemoteChat === "boolean"
-          ? src.autoUnlockForRemoteChat
-          : DEFAULT_CONFIG.autoUnlockForRemoteChat,
+      autoUnlockForAutomations: typeof src.autoUnlockForAutomations === "boolean" ? src.autoUnlockForAutomations : DEFAULT_CONFIG.autoUnlockForAutomations,
+      autoUnlockForRemoteBrowser: typeof src.autoUnlockForRemoteBrowser === "boolean" ? src.autoUnlockForRemoteBrowser : DEFAULT_CONFIG.autoUnlockForRemoteBrowser,
+      autoUnlockForRemoteChat: typeof src.autoUnlockForRemoteChat === "boolean" ? src.autoUnlockForRemoteChat : DEFAULT_CONFIG.autoUnlockForRemoteChat,
       curtainStyle: src.curtainStyle === "wallpaper" ? "wallpaper" : "black",
       maxSessionMinutes: Number.isFinite(Number(src.maxSessionMinutes))
         ? Math.min(240, Math.max(1, Math.round(Number(src.maxSessionMinutes))))
@@ -186,6 +131,8 @@
     error: "",
     notice: "",
     copiedId: "",
+    _settingsDirty: false,
+    _lastSettingsSig: "",
   };
 
   let copiedTimer = null;
@@ -439,10 +386,45 @@
     });
   }
 
-  function renderSettingsPanel() {
+  function isSettingsPanelVisible(mount) {
+    if (!mount || mount.isConnected === false) return false;
+    const modal = document.getElementById("settingsModal");
+    if (modal && !isBannerVisible(modal)) return false;
+    const panel = document.getElementById("settings-panel-remote");
+    if (panel && !(panel.classList?.contains?.("active") ?? panel.classList?.classes?.has?.("active") ?? panel.classes?.has?.("active"))) return false;
+    return !(typeof mount.closest === "function" && mount.closest(".modal-backdrop.hidden, .settings-panel:not(.active)"));
+  }
+
+  function computeSettingsSig() {
+    const st = state.status;
+    const pf = st?.preflight;
+    const checksSig = Array.isArray(pf?.checks)
+      ? pf.checks.map((c) => `${c.id}:${c.ok ? 1 : 0}:${c.status || ""}:${c.detail || ""}`).join(",")
+      : "";
+    const cmdsSig = Array.isArray(st?.commands)
+      ? st.commands.map((c) => `${c.id}:${c.label || ""}:${c.command || ""}`).join(",")
+      : "";
+    return [
+      st?.enabled ? 1 : 0, st?.ready ? 1 : 0, st?.nativeConnected ? 1 : 0,
+      st?.screenLocked ? 1 : 0, st?.lockedUseActive ? 1 : 0, String(st?.keychainLocked ?? ""),
+      Number(st?.activeLeaseCount || 0), st?.pluginInstalled ? 1 : 0, st?.pluginVersion || "",
+      st?.lastError || "", pf?.checkedAt || "", pf?.summary || "", checksSig, cmdsSig,
+      JSON.stringify(state.draft), state.dirty ? 1 : 0, state.saving ? 1 : 0,
+      state.preflighting ? 1 : 0, state.relocking ? 1 : 0, state.commandsOpen ? 1 : 0,
+      state.error || "", state.notice || "", state.copiedId || "",
+    ].join("|");
+  }
+
+  function renderSettingsPanel(opts) {
     if (typeof document === "undefined") return;
     const mount = document.getElementById("lockedUseSettingsMount");
-    if (!mount) return;
+    if (!mount) { state._settingsDirty = true; return; }
+    const force = Boolean(opts?.force);
+    if (!force && !isSettingsPanelVisible(mount)) { state._settingsDirty = true; return; }
+    const sig = computeSettingsSig();
+    if (!force && !state._settingsDirty && mount.innerHTML && sig === state._lastSettingsSig) return;
+    state._settingsDirty = false;
+    state._lastSettingsSig = sig;
 
     const st = state.status;
     const d = state.draft;
@@ -632,6 +614,7 @@
   function applySummary(summary, displayState) {
     if (!summary && !displayState) return;
     const prev = state.status && typeof state.status === "object" ? state.status : {};
+    const prevBannerActive = prev.lockedUseActive === true;
     const merged = {
       ...prev,
       ...(summary && typeof summary === "object" ? summary : {}),
@@ -658,7 +641,10 @@
     if (merged.lockedUseActive === true && !(typeof merged.lastError === "string" && merged.lastError.trim())) {
       state.error = "";
     }
-    renderGlobalBanner();
+    const nextBannerActive = merged.lockedUseActive === true;
+    if (prevBannerActive !== nextBannerActive) {
+      renderGlobalBanner();
+    }
     renderSettingsPanel();
     notifyListeners();
   }
@@ -867,7 +853,7 @@
 
   function onOpenTab() {
     init();
-    renderSettingsPanel();
+    renderSettingsPanel({ force: true });
     void refreshStatus();
   }
 

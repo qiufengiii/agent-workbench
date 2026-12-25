@@ -5,6 +5,14 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import {
+  cleanupChatResourcesDir as gcCleanupChatResourcesDir,
+  prepareEvidenceWrite,
+  pruneAutoScreenshots,
+  pruneAutoScreenshotsSync,
+  pruneOrphanResourceDirs as gcPruneOrphanResourceDirs,
+  removeResourceFileSafeSync,
+} from "./transport/resource-gc.mjs";
 
 const DEFAULT_BRAIN_DIRS = [
   path.join(os.homedir(), ".gemini", "antigravity-cli", "brain"),
@@ -4864,6 +4872,7 @@ export class ResourceManager {
     const idx = chat.resources.findIndex((r) => r.id === resourceId);
     if (idx < 0) return false;
     const [removed] = chat.resources.splice(idx, 1);
+    removeResourceFileSafeSync(this.resourcesBaseDir, sanitizeChatId(chat.id), removed);
     if (removed?.dedupeKey && !removed.manual) {
       let set = this._dismissedKeys.get(chat.id);
       if (!set) {
@@ -6485,93 +6494,39 @@ export class ResourceManager {
 
   // MARK: - Evidence Files & Headless Snapshot
 
-  saveEvidenceFile(
-    chat,
-    {
-      name = "",
-      dataBase64 = "",
-      buffer = null,
-      mimeType = "",
-      kind = "evidence",
-      title = "",
-      url = "",
-      summary = "",
-      linkedTestId = "",
-      meta = {},
-    } = {},
-  ) {
-    if (!chat || !chat.id) throw makeHttpError("Invalid chat", 400);
-
-    let resolvedMime = String(mimeType || "").trim();
-    let bytes = null;
-    if (Buffer.isBuffer(buffer)) {
-      bytes = buffer;
-    } else if (typeof dataBase64 === "string" && dataBase64.trim()) {
-      let rawB64 = dataBase64.trim();
-      const dataUrlM = rawB64.match(/^data:([^;]+);base64,(.*)$/is);
-      if (dataUrlM) {
-        if (!resolvedMime) resolvedMime = dataUrlM[1].trim().toLowerCase();
-        rawB64 = dataUrlM[2];
-      }
-      bytes = Buffer.from(rawB64, "base64");
+  async cleanupChatResourcesDir(chatId) {
+    const rawId = String(chatId || "").trim();
+    if (rawId) this._ensuredChatDirs.delete(path.join(this.resourcesBaseDir, rawId));
+    return gcCleanupChatResourcesDir(this.resourcesBaseDir, rawId);
+  }
+  async pruneOrphanResourceDirs(activeChatIds = [], opts = {}) {
+    return gcPruneOrphanResourceDirs(this.resourcesBaseDir, activeChatIds, opts);
+  }
+  _prepareEvidence(chat, payload = {}) {
+    return prepareEvidenceWrite(chat, payload, { maxEvidenceBytes: MAX_EVIDENCE_BYTES, extByMime: EXT_BY_MIME, guessMimeType, imageExts: IMAGE_EXTS, videoExts: VIDEO_EXTS, makeError: makeHttpError });
+  }
+  saveEvidenceFile(chat, payload = {}) {
+    const plan = this._prepareEvidence(chat, payload);
+    const savedPath = path.join(this._chatResourceDir(chat.id), plan.safeFileName);
+    fs.writeFileSync(savedPath, plan.bytes);
+    const registered = this.registerExplicitResource(chat, { ...plan.record, path: savedPath }, { source: "snapshot" });
+    if (plan.isAutoScreenshot) {
+      pruneAutoScreenshotsSync(this.resourcesBaseDir, sanitizeChatId(chat.id), chat.resources, { protectFileName: plan.safeFileName, mutateResources: true });
     }
-
-    if (!bytes || bytes.length === 0) {
-      throw makeHttpError("Empty evidence file payload", 400);
+    return registered;
+  }
+  async saveEvidenceFileAsync(chat, payload = {}) {
+    const plan = this._prepareEvidence(chat, payload);
+    const dir = path.join(this.resourcesBaseDir, sanitizeChatId(chat.id));
+    await fs.promises.mkdir(dir, { recursive: true });
+    this._ensuredChatDirs.add(dir);
+    const savedPath = path.join(dir, plan.safeFileName);
+    await fs.promises.writeFile(savedPath, plan.bytes);
+    const registered = this.registerExplicitResource(chat, { ...plan.record, path: savedPath }, { source: "snapshot" });
+    if (plan.isAutoScreenshot) {
+      await pruneAutoScreenshots(this.resourcesBaseDir, sanitizeChatId(chat.id), chat.resources, { protectFileName: plan.safeFileName, mutateResources: true });
     }
-    if (bytes.length > MAX_EVIDENCE_BYTES) {
-      throw makeHttpError(`Evidence file exceeds ${Math.round(MAX_EVIDENCE_BYTES / (1024 * 1024))}MB limit`, 413);
-    }
-
-    const origExt = path.extname(String(name || "")).toLowerCase();
-    const ext =
-      (origExt && /^[.][a-z0-9]{1,8}$/.test(origExt) ? origExt : "") ||
-      EXT_BY_MIME[resolvedMime.toLowerCase()] ||
-      ".png";
-    if (!resolvedMime) resolvedMime = guessMimeType(ext);
-
-    const baseSlug = path
-      .basename(String(name || "evidence"), origExt)
-      .replace(/[^a-zA-Z0-9._-]+/g, "_")
-      .replace(/^[._-]+|[._-]+$/g, "")
-      .slice(0, 40) || "evidence";
-    const safeFileName = `${baseSlug}_${Date.now()}_${crypto.randomBytes(3).toString("hex")}${ext}`;
-
-    const dir = this._chatResourceDir(chat.id);
-    const savedPath = path.join(dir, safeFileName);
-    fs.writeFileSync(savedPath, bytes);
-
-    const serveUrl = `/api/resource-files/${encodeURIComponent(chat.id)}/${encodeURIComponent(safeFileName)}`;
-    const subtype = VIDEO_EXTS.has(ext) || resolvedMime.startsWith("video/")
-      ? "video"
-      : IMAGE_EXTS.has(ext) || resolvedMime.startsWith("image/")
-        ? "image"
-        : "file";
-
-    const sizeKb = Math.max(1, Math.round(bytes.length / 1024));
-    return this.registerExplicitResource(
-      chat,
-      {
-        dedupeKey: `evidence:file:${sanitizeChatId(chat.id)}:${safeFileName}`,
-        kind: kind || "evidence",
-        subtype,
-        title: String(title || name || safeFileName).trim(),
-        path: savedPath,
-        url: serveUrl,
-        rawUrl: serveUrl,
-        mimeType: resolvedMime,
-        summary: String(summary || "").trim() || `${sizeKb} KB`,
-        status: "info",
-        linkedTestId: String(linkedTestId || "").trim(),
-        meta: {
-          ...(meta && typeof meta === "object" ? meta : {}),
-          fileName: safeFileName,
-          size: bytes.length,
-          ...(url ? { sourceUrl: String(url) } : {}),
-        },
-      },
-      { source: "snapshot" },
-    );
+    return registered;
   }
 
   async captureUrlSnapshot(chat, { url = "", width = 1280, height = 800, title = "", linkedTestId = "" } = {}) {

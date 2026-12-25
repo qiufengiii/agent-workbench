@@ -1931,7 +1931,8 @@ test("Static contract: app.js drag regions support multi-slot, workbench.css def
   assert.match(appSrc, /window\.AgentWorkbench\?\.isOpen\?\.\(chat\.id\)/);
   assert.match(appSrc, /wbPane\.querySelectorAll\("\.wb-tabbar"\)/, "app.js ensureWorkbenchDragRegions must cover all per-chat slot tabbars");
   const suspendMatches = appSrc.match(/\(window\.AgentWorkbench\?\.suspend \|\| window\.AgentWorkbench\?\.close\)\?\.\(\)/g) || [];
-  assert.ok(suspendMatches.length >= 6, `Expected >=6 suspend() call sites in app.js (non-chat + split views), got ${suspendMatches.length}`);
+  assert.ok(suspendMatches.length >= 5, `Expected >=5 suspend() call sites in app.js (shared openLazyStandalonePage + non-chat + split views), got ${suspendMatches.length}`);
+  assert.match(appSrc, /function openLazyStandalonePage[\s\S]*?AgentWorkbench\?\.suspend[\s\S]*?openInboxPage[\s\S]*?openAutomationsPage[\s\S]*?openUsagePage/);
   assert.match(
     appSrc,
     /if \(!secView \|\| !state\.activeView\) \{[\s\S]*?state\.splitView = false;[\s\S]*?window\.AgentWorkbench\?\.onWorkspaceRendered\?\.\(\);[\s\S]*?return;/,
@@ -2848,8 +2849,8 @@ test("Overview card subtraction & Resources Flat List: idle hides progress/tool-
 
   // 4. CSS tokens alignment check
   const wbCss = fs.readFileSync(WORKBENCH_CSS_PATH, "utf8");
-  assert.match(wbCss, /\.wb-overview-card\s*\{[^}]*rgba\(255,\s*255,\s*255,\s*0\.90\)/s);
-  assert.match(wbCss, /html\.dark\s+\.wb-overview-card\s*\{[^}]*rgba\(40,\s*40,\s*40,\s*0\.88\)/s);
+  assert.match(wbCss, /\.wb-overview-card\s*\{[^}]*var\(--surface,\s*#ffffff\)/s);
+  assert.match(wbCss, /html\.dark\s+\.wb-overview-card\s*\{[^}]*var\(--surface,\s*#282828\)/s);
   assert.match(wbCss, /\.wb-filter-pills\s*\{[^}]*flex-wrap:\s*wrap;/s, "Filter pills container must allow wrapping without clipping");
   assert.match(wbCss, /\.wb-res-row\s*\{/);
   assert.doesNotMatch(wbCss, /\.wb-res-card\s*\{/);

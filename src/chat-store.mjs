@@ -125,11 +125,12 @@ export function buildChatIndexEntry(chat, fileName = "") {
   const pinned = Boolean(chat?.pinned);
   const pinnedAt = normalizePinnedAt(chat);
   const cp = isPlainObject(chat?.checkpoint) ? chat.checkpoint : null;
-  const hasCheckpoint = Boolean(
-    cp &&
-      ((isPlainObject(cp.inFlight) && Object.keys(cp.inFlight).length > 0) ||
-        (isPlainObject(cp.queues) && Object.values(cp.queues).some((q) => Array.isArray(q) && q.length > 0))),
-  );
+  const hasCheckpoint = cp
+    ? Boolean(
+        (isPlainObject(cp.inFlight) && Object.keys(cp.inFlight).length > 0) ||
+          (isPlainObject(cp.queues) && Object.values(cp.queues).some((q) => Array.isArray(q) && q.length > 0)),
+      )
+    : Boolean(chat?.hasCheckpoint);
   const rawPermMode = String(chat?.permissionMode || "").trim();
   const permissionMode = ["readonly", "safe_auto", "full_auto"].includes(rawPermMode) ? rawPermMode : "";
   const projectId = String(chat?.projectId || "").trim();
@@ -432,43 +433,30 @@ export class ChatStore {
     this._indexWriteTimer.unref?.();
   }
 
-  _readChatFileAtPath(filePath, fileName, warnings = null) {
-    let rawText;
-    try {
-      rawText = fs.readFileSync(filePath, "utf8");
-    } catch (err) {
-      this._warn(`failed to read chat file ${fileName}: ${err.message}`, warnings);
-      return null;
-    }
-
+  _parseChatPayload(rawText, fileName, warnings = null) {
     let parsed;
-    try {
-      parsed = JSON.parse(rawText);
-    } catch (err) {
-      this._warn(`corrupted JSON in chat file ${fileName}: ${err.message}`, warnings);
-      return null;
-    }
-
-    if (!isPlainObject(parsed)) {
-      this._warn(`invalid chat payload in ${fileName}: expected JSON object`, warnings);
-      return null;
-    }
-
+    try { parsed = JSON.parse(rawText); }
+    catch (err) { this._warn(`corrupted JSON in chat file ${fileName}: ${err.message}`, warnings); return null; }
+    if (!isPlainObject(parsed)) { this._warn(`invalid chat payload in ${fileName}: expected JSON object`, warnings); return null; }
     const id = String(parsed.id ?? "").trim() || path.basename(fileName, ".json");
-    if (!id) {
-      this._warn(`chat file ${fileName} has no valid id`, warnings);
-      return null;
-    }
-    if (parsed.id !== id) {
-      return { ...parsed, id };
-    }
-    return parsed;
+    if (!id) { this._warn(`chat file ${fileName} has no valid id`, warnings); return null; }
+    return parsed.id !== id ? { ...parsed, id } : parsed;
   }
 
-  _ensureIndexLoaded() {
-    if (this._indexLoaded) return;
-    this._indexMap.clear();
+  _readChatFileAtPath(filePath, fileName, warnings = null) {
+    let rawText;
+    try { rawText = fs.readFileSync(filePath, "utf8"); }
+    catch (err) { this._warn(`failed to read chat file ${fileName}: ${err.message}`, warnings); return null; }
+    return this._parseChatPayload(rawText, fileName, warnings);
+  }
 
+  /**
+   * Load chat metadata entries from index.json without parsing individual full chat files.
+   * Falls back to scanning chatsDir when index.json is missing/corrupt, or migrating legacy state.
+   */
+  loadMetadataIndex() {
+    const warnings = [];
+    this._indexMap.clear();
     const existingIndex = this.readIndex();
     if (existingIndex) {
       for (const entry of existingIndex.chats) {
@@ -476,33 +464,28 @@ export class ChatStore {
         const id = String(entry.id ?? "").trim();
         if (!id) continue;
         const fileName = String(entry.fileName || "").trim() || getChatFileName(id);
-        try {
-          this._resolveSafeFileInChatsDir(fileName);
-        } catch {
-          continue;
-        }
+        try { this._resolveSafeFileInChatsDir(fileName); } catch { continue; }
         this._indexMap.set(id, buildChatIndexEntry(entry, fileName));
       }
-      this._indexLoaded = true;
-      this._indexPersisted = true;
-      return;
+      this._indexLoaded = true; this._indexPersisted = true;
+      return { entries: Array.from(this._indexMap.values()).sort(compareChatsDesc), migratedFromMonolithic: false, fromIndex: true, warnings };
     }
-
-    // Fallback: populate index map from any chat files already in chatsDir
     const diskFiles = this._listChatFileNames();
+    if (diskFiles.length === 0 && fs.existsSync(this.statePath)) {
+      const migrated = this._migrateFromMonolithic(warnings);
+      return { entries: Array.from(this._indexMap.values()).sort(compareChatsDesc), migratedFromMonolithic: migrated.migratedFromMonolithic, fromIndex: false, warnings };
+    }
     for (const fileName of diskFiles) {
       let filePath;
-      try {
-        filePath = this._resolveSafeFileInChatsDir(fileName);
-      } catch {
-        continue;
-      }
-      const chat = this._readChatFileAtPath(filePath, fileName);
-      if (!chat) continue;
-      this._indexMap.set(chat.id, buildChatIndexEntry(chat, fileName));
+      try { filePath = this._resolveSafeFileInChatsDir(fileName); } catch { continue; }
+      const chat = this._readChatFileAtPath(filePath, fileName, warnings);
+      if (chat) this._indexMap.set(chat.id, buildChatIndexEntry(chat, fileName));
     }
     this._indexLoaded = true;
+    return { entries: Array.from(this._indexMap.values()).sort(compareChatsDesc), migratedFromMonolithic: false, fromIndex: false, warnings };
   }
+
+  _ensureIndexLoaded() { if (!this._indexLoaded) this.loadMetadataIndex(); }
 
   _backupAndRemoveMonolithicState() {
     const defaultBak = `${this.statePath}.bak`;
@@ -1148,39 +1131,46 @@ export class ChatStore {
     return deletedFile || existedInIndex;
   }
 
+  _resolveFallbackChatPath(id) {
+    let entry = this._indexLoaded ? this._indexMap.get(id) : null;
+    if (!entry && !this._indexLoaded) {
+      const idx = this.readIndex();
+      if (idx) entry = idx.chats.find((c) => isPlainObject(c) && c.id === id) || null;
+    }
+    if (!entry?.fileName) return null;
+    try { return { filePath: this._resolveSafeFileInChatsDir(entry.fileName), fileName: entry.fileName }; } catch { return null; }
+  }
+
   readChatFile(chatId) {
     const id = String(chatId ?? "").trim();
     if (!id) return null;
-
     let filePath;
-    try {
-      filePath = this.getChatFilePath(id);
-    } catch {
-      return null;
-    }
+    try { filePath = this.getChatFilePath(id); } catch { return null; }
+    if (fs.existsSync(filePath)) return this._readChatFileAtPath(filePath, path.basename(filePath));
+    const alt = this._resolveFallbackChatPath(id);
+    return alt && fs.existsSync(alt.filePath) ? this._readChatFileAtPath(alt.filePath, alt.fileName) : null;
+  }
 
-    if (!fs.existsSync(filePath)) {
-      // Fallback to recorded filename in index if available
-      let entry = this._indexLoaded ? this._indexMap.get(id) : null;
-      if (!entry && !this._indexLoaded) {
-        const idx = this.readIndex();
-        if (idx) {
-          entry = idx.chats.find((c) => isPlainObject(c) && c.id === id) || null;
-        }
+  async readChatFileAsync(chatId) {
+    const id = String(chatId ?? "").trim();
+    if (!id) return null;
+    let filePath;
+    try { filePath = this.getChatFilePath(id); } catch { return null; }
+    const tryRead = async (p, name) => {
+      let rawText;
+      try {
+        rawText = await fs.promises.readFile(p, "utf8");
+      } catch (err) {
+        if (err?.code === "ENOENT") return { missing: true, chat: null };
+        this._warn(`failed to read chat file ${name}: ${err.message}`);
+        return { missing: false, chat: null };
       }
-      if (entry?.fileName) {
-        try {
-          const altPath = this._resolveSafeFileInChatsDir(entry.fileName);
-          if (fs.existsSync(altPath)) {
-            return this._readChatFileAtPath(altPath, entry.fileName);
-          }
-        } catch {
-          // Ignore unsafe filename
-        }
-      }
-      return null;
-    }
-
-    return this._readChatFileAtPath(filePath, path.basename(filePath));
+      return { missing: false, chat: this._parseChatPayload(rawText, name) };
+    };
+    const primary = await tryRead(filePath, path.basename(filePath));
+    if (!primary.missing) return primary.chat;
+    const alt = this._resolveFallbackChatPath(id);
+    if (!alt) return null;
+    return (await tryRead(alt.filePath, alt.fileName)).chat;
   }
 }

@@ -2174,7 +2174,6 @@ html.dark .tb-more-menu {
 }
 .worklog-summary-text.shimmer-text {
   color: var(--text-muted);
-  -webkit-text-fill-color: transparent;
 }
 .worklog-summary-btn:hover { color: var(--text); background: var(--topbar-hover); opacity: 1; }
 .worklog-group:not(.collapsed) .worklog-summary-btn {
@@ -2295,16 +2294,13 @@ html.dark .tb-more-menu {
 }
 
 .shimmer-text {
-  background: linear-gradient(90deg, var(--text-muted) 0%, var(--text) 45%, var(--text-muted) 90%);
-  background-size: 220% 100%;
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-  animation: shimmer 2.2s linear infinite;
+  color: var(--text-muted);
+  will-change: opacity;
+  animation: shimmer 1.8s ease-in-out infinite;
 }
 @keyframes shimmer {
-  0% { background-position: 100% 0; }
-  100% { background-position: -100% 0; }
+  0%, 100% { opacity: 0.56; }
+  50% { opacity: 1; }
 }
 
 .tool-panel {
@@ -4962,7 +4958,6 @@ html.dark .gc-live-who {
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--text-muted);
-  -webkit-text-fill-color: transparent;
 }
 .gc-typing-dots {
   display: inline-flex;
@@ -10023,7 +10018,12 @@ html.dark .ar-composer-box.is-agent-mode:focus-within {
 
 .gc-row[data-prose-hydrated="1"]:not(.gc-row-live):not(.actions-open):not(.search-jump-highlight) {
   content-visibility: auto;
-  contain-intrinsic-size: auto 96px;
+  contain-intrinsic-size: auto 120px;
+}
+
+.gc-row.gc-row-streaming,
+.gc-row.has-dispatch-open {
+  content-visibility: visible;
 }
 
 .audit-item {
@@ -10851,7 +10851,7 @@ html.dark .rewind-cp-card.is-highlighted {
   flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   font-weight: 400; color: var(--text-muted);
 }
-.gc-main-flat .gc-live-flat-status.shimmer-text { color: var(--text-muted); -webkit-text-fill-color: transparent; }
+.gc-main-flat .gc-live-flat-status.shimmer-text { color: var(--text-muted); }
 .gc-main-flat .gc-live-flat-sep { color: var(--text-muted); user-select: none; flex-shrink: 0; }
 .gc-main-flat .gc-live-flat-elapsed {
   font-size: 12px; color: var(--text-muted); font-variant-numeric: tabular-nums; flex-shrink: 0; white-space: nowrap;

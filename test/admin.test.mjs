@@ -886,7 +886,7 @@ test("Admin server supports static asset ETag/304, br/gzip compression, immutabl
 
   try {
     // 1. /index.html stamps ?v= on memory-panel.{css,js} and app.js, returns ETag & 304 on If-None-Match
-    const idx1 = await rawHttpGet(port, "/", { "Accept-Encoding": "gzip" });
+    const idx1 = await rawHttpGet(port, "/?unbundled=1", { "Accept-Encoding": "gzip" });
     assert.equal(idx1.status, 200);
     assert.ok(idx1.headers.etag, "index.html should include ETag");
     const htmlStr = idx1.buf.toString("utf8");
@@ -895,7 +895,7 @@ test("Admin server supports static asset ETag/304, br/gzip compression, immutabl
     assert.match(htmlStr, /href="\/memory-panel\.css\?v=\d+"/);
     assert.match(htmlStr, /src="\/memory-panel\.js\?v=\d+"/);
 
-    const idx304 = await rawHttpGet(port, "/", { "If-None-Match": idx1.headers.etag });
+    const idx304 = await rawHttpGet(port, "/?unbundled=1", { "If-None-Match": idx1.headers.etag });
     assert.equal(idx304.status, 304);
     assert.equal(idx304.buf.length, 0);
 

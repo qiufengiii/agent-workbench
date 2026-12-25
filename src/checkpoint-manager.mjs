@@ -1,58 +1,17 @@
-import { execFile } from "node:child_process";
-import crypto from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { sanitizeChatId, writeJsonAtomic } from "./chat-store.mjs";
+import {
+  cleanupFileQuietly,
+  makeTempIndexPath,
+  runGit,
+  writeWorkingTreeObject,
+} from "./transport/checkpoint-fast-index.mjs";
 
 export const MAX_CHECKPOINTS_PER_CHAT = 50;
 
 const EMPTY_TREE_HASH = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const MAX_PATCH_BYTES = 512 * 1024;
-const GIT_TIMEOUT_MS = 30_000;
-
-function runGit(args, { cwd, env = process.env, timeoutMs = GIT_TIMEOUT_MS, maxBuffer = 16 * 1024 * 1024 } = {}) {
-  return new Promise((resolve, reject) => {
-    execFile(
-      "git",
-      args,
-      {
-        cwd,
-        env,
-        timeout: timeoutMs,
-        maxBuffer,
-        encoding: "utf8",
-      },
-      (err, stdout, stderr) => {
-        if (err) {
-          const wrapped = new Error(
-            `git ${args.slice(0, 3).join(" ")} failed: ${String(stderr || err.message || "").trim()}`,
-          );
-          wrapped.code = err.code;
-          wrapped.stdout = String(stdout || "");
-          wrapped.stderr = String(stderr || "");
-          reject(wrapped);
-          return;
-        }
-        resolve({ stdout: String(stdout || ""), stderr: String(stderr || "") });
-      },
-    );
-  });
-}
-
-function makeTempIndexPath(prefix = "workbench-cp-idx") {
-  // Important: do NOT create the file beforehand — Git requires a non-existent path when initializing a fresh index.
-  return path.join(os.tmpdir(), `${prefix}-${process.pid}-${crypto.randomBytes(8).toString("hex")}`);
-}
-
-function cleanupFileQuietly(filePath) {
-  if (!filePath) return;
-  try {
-    if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
-  } catch {
-    // Ignore cleanup error
-  }
-}
 
 function parseNullDelimitedPaths(raw) {
   if (!raw) return [];
@@ -122,18 +81,6 @@ async function detectGitRepo(cwd) {
   }
 }
 
-async function writeWorkingTreeObject(repoRoot) {
-  const tmpIndexPath = makeTempIndexPath("workbench-cp-write");
-  const env = { ...process.env, GIT_INDEX_FILE: tmpIndexPath };
-  try {
-    await runGit(["-c", "core.quotepath=false", "add", "-A"], { cwd: repoRoot, env });
-    const res = await runGit(["write-tree"], { cwd: repoRoot, env });
-    return res.stdout.trim();
-  } finally {
-    cleanupFileQuietly(tmpIndexPath);
-  }
-}
-
 async function listTreeFiles(repoRoot, treeHash) {
   if (!treeHash || treeHash === EMPTY_TREE_HASH) return [];
   const res = await runGit(["-c", "core.quotepath=false", "ls-tree", "-r", "-z", "--name-only", treeHash], {
@@ -180,6 +127,7 @@ export class CheckpointManager {
     this.checkpointsRoot = path.join(this.stateDir, "checkpoints");
     this.maxPerChat = Math.max(1, Number(maxPerChat) || MAX_CHECKPOINTS_PER_CHAT);
     this._seq = 0;
+    this._indexCache = new Map(); // safeChatId -> { exists, mtimeMs, size, items }
   }
 
   _chatDir(chatId) {
@@ -190,20 +138,54 @@ export class CheckpointManager {
     return path.join(this._chatDir(chatId), "index.json");
   }
 
+  invalidateCache(chatId = "") {
+    const clean = String(chatId || "").trim();
+    if (!clean) {
+      this._indexCache.clear();
+      return;
+    }
+    this._indexCache.delete(sanitizeChatId(clean));
+  }
+
   _readIndex(chatId) {
-    const idxPath = this._indexPath(chatId);
-    if (!fs.existsSync(idxPath)) return [];
+    const key = sanitizeChatId(chatId);
+    const idxPath = path.join(this.checkpointsRoot, key, "index.json");
+    const cached = this._indexCache.get(key);
+    let stat = null;
+    try {
+      stat = fs.statSync(idxPath);
+    } catch {
+      stat = null;
+    }
+    if (!stat) {
+      if (cached && !cached.exists) return cached.items;
+      const empty = [];
+      this._indexCache.set(key, { exists: false, mtimeMs: 0, size: 0, items: empty });
+      return empty;
+    }
+    if (cached && cached.exists && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      return cached.items;
+    }
     try {
       const parsed = JSON.parse(fs.readFileSync(idxPath, "utf8"));
-      return Array.isArray(parsed?.items) ? parsed.items : Array.isArray(parsed) ? parsed : [];
+      const items = Array.isArray(parsed?.items) ? parsed.items : Array.isArray(parsed) ? parsed : [];
+      this._indexCache.set(key, { exists: true, mtimeMs: stat.mtimeMs, size: stat.size, items });
+      return items;
     } catch {
       return [];
     }
   }
 
   _writeIndex(chatId, items) {
-    const idxPath = this._indexPath(chatId);
+    const key = sanitizeChatId(chatId);
+    const idxPath = path.join(this.checkpointsRoot, key, "index.json");
     writeJsonAtomic(idxPath, { version: 1, chatId: String(chatId), updatedAt: Date.now(), items });
+    try {
+      const stat = fs.statSync(idxPath);
+      this._indexCache.set(key, { exists: true, mtimeMs: stat.mtimeMs, size: stat.size, items: items.slice() });
+    } catch {
+      this._indexCache.delete(key);
+    }
   }
 
   async captureSnapshot({
@@ -268,7 +250,7 @@ export class CheckpointManager {
       createdAt: now,
     };
 
-    const items = this._readIndex(cleanChatId);
+    const items = this._readIndex(cleanChatId).slice();
     items.push(record);
 
     // Enforce maxPerChat limit (default 50) by pruning oldest snapshots & their patch files
@@ -404,6 +386,7 @@ export class CheckpointManager {
   pruneChat(chatId) {
     const cleanChatId = String(chatId || "").trim();
     if (!cleanChatId) return false;
+    this.invalidateCache(cleanChatId);
     const chatDir = this._chatDir(cleanChatId);
     if (!fs.existsSync(chatDir)) return false;
     fs.rmSync(chatDir, { recursive: true, force: true });

@@ -4386,7 +4386,7 @@ test("Admin REST API PATCH /api/chats/:id pinned/archive contract and GET /api/c
     }
 
     // 5. Static index.html injects ?v=<mtime> cache-buster for /sidebar-context-menu.js
-    const indexHtml = await (await fetch(`${base}/`)).text();
+    const indexHtml = await (await fetch(`${base}/?unbundled=1`)).text();
     assert.match(indexHtml, /src="\/sidebar-context-menu\.js\?v=\d+"/);
   } finally {
     await admin.stop();

@@ -566,13 +566,13 @@ test("Static serving for /modules/* sets no-cache + ETag (304) and VERSIONED_UI_
   });
   const customBase = `http://${customAddr.host}:${customAddr.port}`;
 
-  const htmlResp = await fetch(`${customBase}/`);
+  const htmlResp = await fetch(`${customBase}/?unbundled=1`);
   assert.equal(htmlResp.status, 200);
   assert.equal(htmlResp.headers.get("cache-control"), "no-cache");
   const html = await htmlResp.text();
 
   assert.match(html, /href="\/modules\/stream-bubble\.css\?v=\d+"/);
-  assert.match(html, /src="\/modules\/bootstrap\.js\?v=\d+"/);
+  assert.match(html, /src="\/modules\/bootstrap\.js\?v=[0-9a-f]+"/);
   assert.match(html, /src="\/modules\/sse-delta-client\.js\?v=\d+"/);
   assert.match(html, /src="\/modules\/stream-bubble\.js\?v=\d+"/);
   assert.match(html, /src="\/modules\/timeline-virtualizer\.js\?v=\d+"/);

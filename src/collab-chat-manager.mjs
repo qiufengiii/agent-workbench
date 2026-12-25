@@ -95,6 +95,7 @@ import { SessionPoolManager, buildProfileKey } from "./runtime/session-pool-mana
 import { AsyncCheckpointScheduler } from "./transport/async-checkpoint.mjs";
 import { PerfMetricsCollector } from "./transport/perf-metrics.mjs";
 import { computeWorkLogPatch } from "./transport/sse-delta-bus.mjs";
+import { createCollabPerfBridge } from "./transport/collab-perf-bridge.mjs";
 import { createTurnUsageDeltaTracker, resolveLedgerTurnMetrics } from "./usage/index.mjs";
 
 export const ACTIVE_MR_STATUSES = new Set(["queued", "preparing", "reviewing", "fixing", "merging"]);
@@ -2551,7 +2552,10 @@ export class CollabChatManager {
     };
     this._chatById = new Map(); // chatId -> raw chat object (O(1) lookup)
     this._dirtyChatIds = new Set(); // chatIds with unpersisted state changes
-
+    this._perfBridge = createCollabPerfBridge(this, {
+      lazyLoad: options.lazyLoad,
+      maxHotChats: options.maxHotChats,
+    });
     this._loadOrMigrateState();
 
     const sweepMs = Number(this._config.zombieSweepIntervalMs ?? 15_000);
@@ -3954,36 +3958,7 @@ export class CollabChatManager {
   _loadOrMigrateState() {
     if (this.chatStore.hasPersistedData()) {
       try {
-        const loaded = this.chatStore.loadAll();
-        const rawChats = Array.isArray(loaded?.chats) ? loaded.chats : [];
-        const seenDomains = new Set();
-        for (const c of rawChats) {
-          if (c && c.status !== "archived" && c.previewDomain) {
-            try {
-              seenDomains.add(
-                normalizePreviewDomain(c.previewDomain, this._config.previewDomainSuffix).toLowerCase(),
-              );
-            } catch {
-              // Ignore invalid persisted domain; _normalizeLoadedChat will regenerate it
-            }
-          }
-        }
-        this.state.chats = rawChats.map((c) => {
-          const norm = this._normalizeLoadedChat(c, seenDomains);
-          if (norm.status !== "archived" && norm.previewDomain) {
-            seenDomains.add(norm.previewDomain.toLowerCase());
-          }
-          return norm;
-        });
-        this.state.chats.sort(compareChatsDesc);
-        this._rebuildChatIndex();
-        this._rehydrateActiveBatchesFromLoadedChats();
-        if (loaded?.migratedFromMonolithic) {
-          this._persistState({ forceAll: true });
-          this.logger.log?.(
-            `[collab] migrated ${this.state.chats.length} conversation(s) from monolithic chats.json into state/chats/`,
-          );
-        }
+        this._perfBridge.loadPersistedChats();
       } catch (err) {
         this.logger.warn?.(`[collab] failed to load state: ${err.message}`);
       }
@@ -4570,43 +4545,24 @@ export class CollabChatManager {
   }
 
   _persistChat(chat, { urgent = true, debounceMs = 150 } = {}) {
-    if (!this._isChatLive(chat)) return;
+    if (!this._isChatLive(chat) || chat?._lazyStub) return;
     this._dirtyChatIds.add(chat.id);
     try {
-      if (urgent) {
-        this.chatStore.saveChat(chat);
-        this._dirtyChatIds.delete(chat.id);
-      } else {
-        this.chatStore.scheduleSaveChat(chat, { debounceMs });
-        this._dirtyChatIds.delete(chat.id);
-      }
+      if (urgent) this.chatStore.saveChat(chat);
+      else this.chatStore.scheduleSaveChat(chat, { debounceMs });
+      this._dirtyChatIds.delete(chat.id);
     } catch (err) {
       this.logger.warn?.(`[collab] failed to persist chat ${chat.id}: ${err.message}`);
     }
   }
-
-  /**
-   * Public single-chat persistence helper (coalesced async by default; pass `{ urgent: true }` for sync flush).
-   * Prevents callers like `admin-server.mjs` resource/preview listeners from rewriting all sibling chats.
-   */
   persistChatById(chatId, { urgent = false, debounceMs = 150 } = {}) {
     const chat = this._getRawChat(chatId);
     if (!chat) return false;
     this._persistChat(chat, { urgent, debounceMs });
     return true;
   }
-
   _persistState({ forceAll = false } = {}) {
-    try {
-      if (forceAll || this._dirtyChatIds.size === 0) {
-        this.chatStore.saveAll(this.state.chats);
-      } else {
-        this.chatStore.saveAll(this.state.chats, { dirtyIds: this._dirtyChatIds });
-      }
-      this._dirtyChatIds.clear();
-    } catch (err) {
-      this.logger.warn?.(`[collab] failed to persist state: ${err.message}`);
-    }
+    this._perfBridge.persistState({ forceAll });
   }
 
   // MARK: - Formatting & Introspection
@@ -5056,47 +5012,12 @@ export class CollabChatManager {
       .map((c) => this._formatChatForApi(c, { includeTimeline }));
   }
 
-  /**
-   * Lightweight search projection of raw chats without full `_formatChatForApi` or `fs.statSync` calls.
-   * Preserves live `busy` state from `_runtimes` so `searchConversations()` produces 100% identical results.
-   */
-  getRawChatsForSearch({ includeArchived = true } = {}) {
-    const out = [];
-    for (const c of this.state.chats || []) {
-      if (!c || !c.id) continue;
-      if (!includeArchived && c.status === "archived") continue;
-      let busy = false;
-      for (const m of c.members || []) {
-        if (this._runtimes.get(this._runtimeKey(c.id, m.id))?.busy) {
-          busy = true;
-          break;
-        }
-      }
-      out.push({
-        id: c.id,
-        title: c.title,
-        status: c.status,
-        pinned: Boolean(c.pinned),
-        pinnedAt: c.pinned ? Number(c.pinnedAt || 0) : 0,
-        updatedAt: c.updatedAt,
-        createdAt: c.createdAt,
-        defaultCwd: c.defaultCwd,
-        projectId: c.projectId || "",
-        projectLabel: c.projectLabel || "",
-        linkedSession: c.linkedSession || null,
-        lastMessagePreview: c.lastMessagePreview || null,
-        members: c.members,
-        timeline: c.timeline,
-        busy,
-      });
-    }
-    return out;
-  }
-
-  getChat(chatId) {
-    const c = this._getRawChat(chatId);
-    return c ? this._formatChatForApi(c) : null;
-  }
+  getRawChatsForSearch(opts = {}) { return this._perfBridge.getRawChatsForSearch(opts); }
+  getRawActiveChatsForInbox() { return this._perfBridge.getRawActiveChatsForInbox(); }
+  getChat(chatId, opts = undefined) { return this._perfBridge.getFormattedChat(chatId, opts); }
+  getMessageWorkLog(chatId, messageId) { return this._perfBridge.getMessageWorkLog(chatId, messageId); }
+  getLazyLoaderStats() { return this._perfBridge.getLazyLoaderStats(); }
+  evictColdChats(opts) { return this._perfBridge.evictColdChats(opts); }
 
   getRawChat(chatId) {
     return this._getRawChat(chatId);
@@ -5138,12 +5059,7 @@ export class CollabChatManager {
   }
 
   _getRawChat(chatId) {
-    if (!chatId) return null;
-    const hit = this._chatById.get(chatId);
-    if (hit) return hit;
-    const found = this.state.chats.find((x) => x.id === chatId) || null;
-    if (found) this._chatById.set(found.id, found);
-    return found;
+    return this._perfBridge.getRawChat(chatId);
   }
 
   getSummary() {
@@ -5254,29 +5170,8 @@ export class CollabChatManager {
     });
   }
 
-  _emitChatUpdated(
-    chat,
-    { persist = true, legacyOnly = false, deltaCovered = false, metaOnly = true, timelineChanged = false, metaPatch = null } = {},
-  ) {
-    if (!this._isChatLive(chat)) return;
-    if (persist === "async") {
-      this._persistChat(chat, { urgent: false });
-    } else if (persist !== false) {
-      this._persistChat(chat, { urgent: true });
-    }
-    const useMetaOnly = Boolean(!deltaCovered && !legacyOnly && !timelineChanged && metaOnly);
-    if (useMetaOnly) {
-      const patch = metaPatch && typeof metaPatch === "object" ? metaPatch : this._buildChatMetaPatch(chat);
-      if (patch) {
-        this._emitChatMetaDelta(chat, patch, patch.updatedAt ?? chat.updatedAt);
-      }
-    }
-    this._emit("chat_updated", {
-      chat: this._formatChatForApi(chat),
-      ...(legacyOnly || useMetaOnly ? { legacyOnly: true } : {}),
-      ...(deltaCovered ? { deltaCovered: true } : {}),
-      ...(timelineChanged ? { timelineChanged: true } : {}),
-    });
+  _emitChatUpdated(chat, opts = {}) {
+    return this._perfBridge.emitChatUpdated(chat, opts);
   }
 
   _appendTimeline(chat, entry, { incrementUnread = false, persist = true } = {}) {
@@ -5465,6 +5360,7 @@ export class CollabChatManager {
     this.state.chats.unshift(chat);
     this.state.chats.sort(compareChatsDesc);
     this._chatById.set(chat.id, chat);
+    this._perfBridge.registerChat(chat);
 
     // Optional initial roles (e.g., ["dev", "qa"] or structured objects)
     const invitedAsync = [];
@@ -5770,6 +5666,8 @@ export class CollabChatManager {
     } catch (err) {
       this.logger.warn?.(`[collab] failed to delete persisted chat ${chatId}: ${err.message}`);
     }
+    this._perfBridge.unregisterChat(chatId);
+    await this._perfBridge.cleanupDeletedChatResources(chatId);
     await this._releaseChatResources(chat, { cleanupWorktree });
     this._emit("chat_removed", { chatId });
     return true;

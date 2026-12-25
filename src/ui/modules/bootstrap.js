@@ -12,6 +12,9 @@ import * as streamBubble from "./stream-bubble.js";
 import * as timelineVirtualizer from "./timeline-virtualizer.js";
 import * as domPatcher from "./dom-patcher.js";
 import * as perfHud from "./perf-hud.js";
+import * as streamMarkdownEngine from "./stream-markdown-engine.js";
+import * as timelineWindowController from "./timeline-window-controller.js";
+import * as appPerfBridgeModule from "./app-perf-bridge.js";
 
 /**
  * Compatibility adapter translating a `turn_stream` / `stream_delta` payload
@@ -101,12 +104,18 @@ export const WORKBENCH_MODULES = Object.freeze({
   ...timelineVirtualizer,
   ...domPatcher,
   ...perfHud,
+  ...streamMarkdownEngine,
+  ...timelineWindowController,
+  appPerfBridge: appPerfBridgeModule.appPerfBridge,
   handleStreamEvent,
   sseDeltaClient,
   streamBubble: { ...streamBubble, handleStreamEvent },
   timelineVirtualizer,
   domPatcher,
   perfHud,
+  streamMarkdownEngine,
+  timelineWindowController,
+  appPerfBridgeModule,
 });
 
 /**
@@ -148,3 +157,6 @@ export * from "./stream-bubble.js";
 export * from "./timeline-virtualizer.js";
 export * from "./dom-patcher.js";
 export * from "./perf-hud.js";
+export * from "./stream-markdown-engine.js";
+export * from "./timeline-window-controller.js";
+export * from "./app-perf-bridge.js";

@@ -586,7 +586,7 @@ test("Login, Cookie & Bearer auth, CSRF protection, SSE header, QR pairing repla
     // Authenticated GET / version-busts /mobile.css
     const indexRes = await rawRequest({
       port,
-      path: "/",
+      path: "/?unbundled=1",
       headers: { Cookie: cookie.cookieHeader },
     });
     assert.equal(indexRes.status, 200);

@@ -92,6 +92,7 @@ import { StandardHooksManager, STANDARD_HOOK_EVENTS } from "./hooks/standard-hoo
 import { DeliveryJournal } from "./runtime/delivery-journal.mjs";
 import { LocalMcpSocketServer } from "./mcp/local-mcp-socket.mjs";
 import { CursorChangeLog, projectChatListForScope } from "./transport/sync-protocol.mjs";
+import { createAdminPerfRoutes } from "./transport/admin-perf-routes.mjs";
 import { buildCapabilityMatrix, listProviderCapabilities } from "./runtime/provider-capabilities.mjs";
 import { buildComposerCatalog, resolveDynamicContext } from "./composer-context.mjs";
 import {
@@ -2199,6 +2200,10 @@ export function createAdminServer(options = {}) {
   let chatsRev = 0;
   let workspacesRev = 0;
   let auditRev = 0;
+  let inboxRev = 0;
+  let mrRev = 0;
+  let permRev = 0;
+  let autoRev = 0;
 
   let sseDeltaBusRef = null;
   let sseBackpressureFallback = createSseBackpressureController({
@@ -2781,6 +2786,7 @@ export function createAdminServer(options = {}) {
       });
     } catch {}
     chatsRev++;
+    permRev++;
     recordSyncChange(evType, { chatId: String(ev.chatId || ""), requestId: reqKey });
     broadcastSse(evType, ev);
     scheduleInboxBroadcast();
@@ -2848,92 +2854,14 @@ export function createAdminServer(options = {}) {
     };
   };
 
-  const broadcastChatCreated = (chat, explicitSummary = null) => {
-    if (!chat || typeof chat !== "object") return;
-    const chatId = String(chat.id || "").trim();
-    recordSyncChange("chat_created", { chatId, title: chat.title || "" });
-    const busStats = sseDeltaBus.getStats();
-    if (busStats.clientCount === 0) {
-      if (sseClients.size > 0) {
-        broadcastSse("chat_updated", { chat });
-      }
-      return;
-    }
-    if (chatId) {
-      sseDeltaBus.setChatFullSizeEstimate(chatId, chat);
-    }
-    if (busStats.legacyClientCount > 0) {
-      sseDeltaBus.emitLegacyFullChat(chat, { forceAll: false });
-    }
-    if (busStats.deltaClientCount > 0) {
-      const summary = toChatSummaryForDelta(chat, explicitSummary);
-      if (summary) {
-        const frame = `event: chat_created\ndata: ${JSON.stringify({ chat: summary })}\n\n`;
-        sseDeltaBus.writeRawToAll(frame, {
-          droppable: false,
-          isLegacy: false,
-          trackBytes: true,
-          filter: (c) => c.supportsDelta,
-        });
-      }
-    }
-  };
-
+  let perfRoutesRef = null;
+  const broadcastChatCreated = (chat, explicitSummary = null) => perfRoutesRef.broadcastChatCreated(chat, explicitSummary);
   const stripChatMetaForDelta = (chat) => {
     if (!chat || typeof chat !== "object") return null;
-    const {
-      id: _id,
-      timeline: _timeline,
-      _summary: _omitSummary,
-      timelineCount: _omitTimelineCount,
-      checkpointsCount: _omitCheckpointsCount,
-      ...rest
-    } = chat;
+    const { id: _id, timeline: _timeline, _summary: _omitSummary, timelineCount: _omitTimelineCount, checkpointsCount: _omitCheckpointsCount, ...rest } = chat;
     return rest;
   };
-
-  const broadcastChatUpdated = (
-    chat,
-    { legacyOnly = false, metaOnly = false, timelineChanged = false } = {},
-  ) => {
-    if (!chat || typeof chat !== "object") return;
-    const chatId = String(chat.id || "").trim();
-    recordSyncChange("chat_updated", { chatId, updatedAt: chat.updatedAt || Date.now(), metaOnly: Boolean(metaOnly) });
-    const busStats = sseDeltaBus.getStats();
-    if (busStats.clientCount === 0) {
-      if (sseClients.size > 0) {
-        broadcastSse("chat_updated", { chat });
-      }
-      return;
-    }
-    if (legacyOnly) {
-      if (busStats.legacyClientCount > 0) {
-        sseDeltaBus.emitLegacyFullChat(chat, { forceAll: false });
-      } else if (chatId) {
-        sseDeltaBus.setChatFullSizeEstimate(chatId, chat);
-      }
-      return;
-    }
-    if (metaOnly) {
-      if (busStats.legacyClientCount > 0) {
-        sseDeltaBus.emitLegacyFullChat(chat, { forceAll: false });
-      } else if (chatId) {
-        sseDeltaBus.setChatFullSizeEstimate(chatId, chat);
-      }
-      if (busStats.deltaClientCount > 0 && chatId) {
-        const patch = stripChatMetaForDelta(chat);
-        if (patch && Object.keys(patch).length > 0) {
-          sseDeltaBus.emitChatMetaDelta({ chatId, patch, updatedAt: chat.updatedAt });
-        }
-      }
-      return;
-    }
-    sseDeltaBus.emitLegacyFullChat(chat, {
-      forceAll: false,
-      includeFocusedDelta: true,
-      notifyUnfocusedResync: Boolean(timelineChanged),
-    });
-  };
+  const broadcastChatUpdated = (chatOrEvent, opts = {}) => perfRoutesRef.broadcastChatUpdated(chatOrEvent, opts);
 
   const perfMetrics =
     options.perfMetrics ||
@@ -3243,6 +3171,7 @@ export function createAdminServer(options = {}) {
           evType === "automation_run_started" ||
           evType === "automation_run_finished"
         ) {
+          autoRev++;
           broadcastSse(evType, ev);
           if (evType === "automation_run_finished") {
             scheduleInboxBroadcast();
@@ -3256,20 +3185,25 @@ export function createAdminServer(options = {}) {
     options.inboxAggregator ||
     new InboxAggregator({
       storagePath: path.join(stateDirPath, "inbox-state.json"),
-      getChats: () => collabChats.listChats({ includeArchived: false, includeTimeline: false }),
+      getChats: () =>
+        typeof collabChats.getRawActiveChatsForInbox === "function"
+          ? collabChats.getRawActiveChatsForInbox()
+          : collabChats.listChats({ includeArchived: false, includeTimeline: false }),
       getPendingApprovals: () => (typeof permissionGuard.listAllPending === "function" ? permissionGuard.listAllPending() : []),
       getRecentAutomationRuns: () => (typeof automationStore.listRuns === "function" ? automationStore.listRuns("", { limit: 50 }) : []),
+      getRevision: () => `${chatsRev}:${inboxRev}:${mrRev}:${permRev}:${autoRev}`,
+      cacheTtlMs: 1000,
       logger,
     });
 
-  const emitInboxNow = () => {
+  const emitInboxNow = (precomputedSnapshot = null) => {
     if (inboxBroadcastTimer) {
       clearTimeout(inboxBroadcastTimer);
       inboxBroadcastTimer = null;
     }
     if (sseClients.size === 0) return;
     try {
-      const snapshot = inboxAggregator.buildSnapshot();
+      const snapshot = precomputedSnapshot || inboxAggregator.buildSnapshot();
       recordSyncChange("inbox_updated", { itemCount: Array.isArray(snapshot?.items) ? snapshot.items.length : 0 });
       broadcastSse("inbox_updated", snapshot);
     } catch (err) {
@@ -3277,6 +3211,12 @@ export function createAdminServer(options = {}) {
     }
   };
   emitInboxNowRef = emitInboxNow;
+
+  const perfRoutes = createAdminPerfRoutes({
+    uiDir, mode: profile.isDev ? "dev" : "release", collabChats, sseDeltaBus, sseClients,
+    getChatsRev: () => chatsRev, recordSyncChange, broadcastSse, toChatSummaryForDelta, stripChatMetaForDelta, sendJson,
+  });
+  perfRoutesRef = perfRoutes;
 
   const localMcpSocket =
     options.localMcpSocket ||
@@ -4606,11 +4546,12 @@ export function createAdminServer(options = {}) {
           ev.reason === "member_progress" ||
           ev.reason === "chat_meta_delta",
       );
-      broadcastChatUpdated(ev.chat, {
+      broadcastChatUpdated(ev, {
         legacyOnly: isLegacyOnly,
         metaOnly: Boolean(!isLegacyOnly && ev.metaOnly),
         timelineChanged: Boolean(ev.timelineChanged),
       });
+      mrRev++;
       scheduleInboxBroadcast();
     } else if (ev.type === "chat_created" || ev.type === "chat_forked") {
       if (ev.chat) {
@@ -4626,6 +4567,7 @@ export function createAdminServer(options = {}) {
       terminalManager.closeChatTerminals?.(ev.chatId);
       permissionGuard.cancelChatApprovals?.(ev.chatId, "协作对话已删除");
       asyncCheckpointScheduler.cancel(ev.chatId);
+      perfRoutes.invalidateChatCaches(ev.chatId);
       sseDeltaBus.clearChatState(ev.chatId);
       recordSyncChange("chat_removed", { chatId: ev.chatId || "" });
       broadcastSse("chat_removed", { chatId: ev.chatId });
@@ -5773,8 +5715,9 @@ export function createAdminServer(options = {}) {
 
     if (method === "POST" && pathname === "/api/inbox/clear-dismissed") {
       const clearedCount = inboxAggregator.clearDismissed();
+      inboxRev++;
       const snapshot = inboxAggregator.buildSnapshot();
-      emitInboxNow();
+      emitInboxNow(snapshot);
       scheduleStatusBroadcast();
       return sendJson(res, 200, { ok: true, clearedCount, ...snapshot });
     }
@@ -5787,8 +5730,9 @@ export function createAdminServer(options = {}) {
       const rawSnooze = body?.snoozeMs !== undefined ? Number(body.snoozeMs) : 0;
       const snoozeMs = Number.isFinite(rawSnooze) && rawSnooze > 0 ? rawSnooze : 0;
       const { dismissedIds, dismissedCount } = inboxAggregator.dismissMany(body.itemIds, { snoozeMs });
+      inboxRev++;
       const snapshot = inboxAggregator.buildSnapshot();
-      emitInboxNow();
+      emitInboxNow(snapshot);
       scheduleStatusBroadcast();
       return sendJson(res, 200, { ok: true, dismissedIds, dismissedCount, ...snapshot });
     }
@@ -5801,8 +5745,9 @@ export function createAdminServer(options = {}) {
       }
       const ts = body?.ts !== undefined && body?.ts !== null ? body.ts : undefined;
       const seenAt = inboxAggregator.markChatSeen(chatId, ts);
+      inboxRev++;
       const snapshot = inboxAggregator.buildSnapshot();
-      emitInboxNow();
+      emitInboxNow(snapshot);
       scheduleStatusBroadcast();
       return sendJson(res, 200, { ok: true, chatId, seenAt, ...snapshot });
     }
@@ -5822,8 +5767,9 @@ export function createAdminServer(options = {}) {
       const rawSnooze = body?.snoozeMs !== undefined ? Number(body.snoozeMs) : 0;
       const snoozeMs = Number.isFinite(rawSnooze) && rawSnooze > 0 ? rawSnooze : 0;
       const dismissed = inboxAggregator.dismiss(itemId, { snoozeMs });
+      inboxRev++;
       const snapshot = inboxAggregator.buildSnapshot();
-      emitInboxNow();
+      emitInboxNow(snapshot);
       scheduleStatusBroadcast();
       return sendJson(res, 200, { ok: true, itemId, dismissed, ...snapshot });
     }
@@ -5840,8 +5786,9 @@ export function createAdminServer(options = {}) {
         return sendJson(res, 400, { ok: false, error: "itemId 不能为空" });
       }
       const undismissed = inboxAggregator.undismiss(itemId);
+      inboxRev++;
       const snapshot = inboxAggregator.buildSnapshot();
-      emitInboxNow();
+      emitInboxNow(snapshot);
       scheduleStatusBroadcast();
       return sendJson(res, 200, { ok: true, itemId, undismissed, ...snapshot });
     }
@@ -8530,14 +8477,15 @@ export function createAdminServer(options = {}) {
       return sendJson(res, 200, { ok: true, ...ctx });
     }
 
+    const chatMsgWorkLogMatch = pathname.match(/^\/api\/chats\/([^/]+)\/messages\/([^/]+)\/worklog$/);
+    if (method === "GET" && chatMsgWorkLogMatch) {
+      return perfRoutes.handleGetMessageWorkLog(req, res, decodeURIComponent(chatMsgWorkLogMatch[1]), decodeURIComponent(chatMsgWorkLogMatch[2]));
+    }
     const chatSingleMatch = pathname.match(/^\/api\/chats\/([^/]+)$/);
     if (chatSingleMatch) {
       const chatId = decodeURIComponent(chatSingleMatch[1]);
       if (method === "GET") {
-        const chat = collabChats.getChat(chatId);
-        if (!chat) return sendJson(res, 404, { ok: false, error: `Chat not found: ${chatId}` });
-        sseDeltaBus.setChatFullSizeEstimate(chatId, chat);
-        return sendJson(res, 200, { ok: true, chat });
+        return perfRoutes.handleGetChatSingle(req, res, urlObj, chatId);
       }
       if (method === "PATCH") {
         const body = await readJsonBody(req);
@@ -9391,6 +9339,7 @@ export function createAdminServer(options = {}) {
   };
 
   const serveStatic = async (req, res, urlObj) => {
+    if (await perfRoutes.tryServeStaticBundleOrIndex(req, res, urlObj)) return;
     let relPath = urlObj.pathname === "/" ? "/index.html" : urlObj.pathname;
     if (relPath.includes("..")) {
       res.writeHead(403);
@@ -10049,6 +9998,8 @@ export function createAdminServer(options = {}) {
     await collabChats.stop();
     asyncCheckpointScheduler.dispose();
     collabChats?.chatStore?.flushSync?.();
+    try { usageLedger?.flushSync?.(); } catch {}
+    try { deliveryJournal?.flushSync?.(); } catch {}
     memoryStore?.flush?.();
     await resourceManager.stopAll();
     sseDeltaBus.dispose();
@@ -10124,6 +10075,7 @@ export function createAdminServer(options = {}) {
     standardHooks,
     deliveryJournal,
     cursorChangeLog,
+    perfRoutes,
     localMcpSocket,
     profile,
     getRuntimeInfo,

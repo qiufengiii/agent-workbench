@@ -761,6 +761,8 @@ function loadSettingsAndPluginHostHarness() {
       mobileDrawerClosed++;
     },
     renderSidebar: () => sidebarRenders.push(true),
+    getPerfBridge: () => null,
+    ensureLazyGroup: () => Promise.resolve({ loaded: false }),
     renderWorkspace: (opts) => workspaceRenders.push(opts || {}),
     JSON,
     Date,

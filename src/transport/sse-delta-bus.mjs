@@ -165,71 +165,67 @@ export function createSseBackpressureController({
   };
 }
 
-function isPlainObject(value) {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-
+function isPlainObject(v) { return Boolean(v) && typeof v === "object" && !Array.isArray(v); }
 function deepEqual(a, b, depth = 0) {
   if (Object.is(a, b)) return true;
-  if (depth > 8) return false;
-  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
-  const aIsArr = Array.isArray(a);
-  const bIsArr = Array.isArray(b);
-  if (aIsArr !== bIsArr) return false;
-  if (aIsArr) {
-    if (a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i++) {
-      if (!deepEqual(a[i], b[i], depth + 1)) return false;
-    }
-    return true;
-  }
-  const keysA = Object.keys(a);
-  const keysB = Object.keys(b);
-  if (keysA.length !== keysB.length) return false;
-  for (let i = 0; i < keysA.length; i++) {
-    const k = keysA[i];
-    if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
-    if (!deepEqual(a[k], b[k], depth + 1)) return false;
-  }
-  return true;
+  if (depth > 8 || !a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  const aArr = Array.isArray(a);
+  if (aArr !== Array.isArray(b)) return false;
+  if (aArr) return a.length === b.length && a.every((v, i) => deepEqual(v, b[i], depth + 1));
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && deepEqual(a[k], b[k], depth + 1));
 }
-
-function cloneSafe(value) {
-  if (value === null || value === undefined || typeof value !== "object") return value;
-  try {
-    return structuredClone(value);
-  } catch {
-    return JSON.parse(JSON.stringify(value));
-  }
+function cloneSafe(v) {
+  if (v === null || v === undefined || typeof v !== "object") return v;
+  try { return structuredClone(v); } catch { return JSON.parse(JSON.stringify(v)); }
 }
-
 function normalizeChatIdSet(chatIds) {
   const out = new Set();
   if (!Array.isArray(chatIds) && !(chatIds instanceof Set)) return out;
-  for (const raw of chatIds) {
-    const id = String(raw || "").trim();
-    if (id) out.add(id);
-  }
+  for (const raw of chatIds) { const id = String(raw || "").trim(); if (id) out.add(id); }
   return out;
 }
 
-function formatSseFrame(eventName, data) {
-  return `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
+function estimateObjectBytesFast(chatObj) {
+  const pre = Number(chatObj._estimatedJsonBytes || chatObj._byteSize || chatObj.byteSize || 0);
+  if (Number.isFinite(pre) && pre > 0) return Math.floor(pre);
+  let bytes = 256 + (typeof chatObj.title === "string" ? chatObj.title.length * 2 : 0);
+  const tl = Array.isArray(chatObj.timeline) ? chatObj.timeline : null;
+  if (tl && tl.length > 0) {
+    const limit = Math.min(tl.length, 128);
+    const step = tl.length > limit ? tl.length / limit : 1;
+    let sampleBytes = 0;
+    for (let s = 0; s < limit; s++) {
+      const m = tl[Math.floor(s * step)];
+      if (!m || typeof m !== "object") continue;
+      sampleBytes += 160 + (m.content?.length || 0) + (m.text?.length || 0) + (m.thinking?.length || 0) + (m.summary?.length || 0) + (m.output?.length || 0);
+      if (Array.isArray(m.workLog) && m.workLog.length > 0) {
+        const wLen = m.workLog.length;
+        const wLim = Math.min(wLen, 16);
+        let wBytes = wLen * 120;
+        let wStr = 0;
+        for (let w = 0; w < wLim; w++) {
+          const wi = m.workLog[w];
+          if (wi) wStr += (wi.label?.length || 0) + (wi.target?.length || 0) + (wi.outputPreview?.length || 0) + (wi.fullOutput?.length || 0) + (wi.rawCommand?.length || 0);
+        }
+        sampleBytes += wBytes + (wLim < wLen ? Math.round((wStr / wLim) * wLen) : wStr);
+      }
+    }
+    bytes += Math.round((sampleBytes / limit) * tl.length);
+  }
+  if (Array.isArray(chatObj.members)) {
+    for (const mem of chatObj.members) {
+      if (!mem) continue;
+      bytes += 220 + (mem.label?.length || 0) + (mem.currentTask?.length || 0) + (Array.isArray(mem.runtime?.liveWorkLog) ? mem.runtime.liveWorkLog.length * 160 : 0);
+    }
+  }
+  if (Array.isArray(chatObj.resources)) bytes += chatObj.resources.length * 180;
+  if (Array.isArray(chatObj.checkpoints)) bytes += chatObj.checkpoints.length * 180;
+  return bytes;
 }
 
-function roundPct(value) {
-  if (!Number.isFinite(value)) return 0;
-  return Math.round(value * 100) / 100;
-}
-
-/**
- * Compute a compact incremental patch between two workLog arrays.
- *
- * Returns `{ mode: 'noop' | 'patch' | 'replace', ops: [...], totalLength }`.
- * - `mode: 'noop'`    -> arrays are identical, nothing to send.
- * - `mode: 'patch'`   -> `ops` contains only `update`, `set`, or `append` operations.
- * - `mode: 'replace'` -> `ops` contains `[{ op: 'replace', items }]` (used on reset/shrink/ID mismatch).
- */
+function formatSseFrame(eventName, data) { return `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`; }
+function roundPct(value) { return Number.isFinite(value) ? Math.round(value * 100) / 100 : 0; }
 export function computeWorkLogPatch(prevWorkLog = [], nextWorkLog = []) {
   const prev = Array.isArray(prevWorkLog) ? prevWorkLog : [];
   const next = Array.isArray(nextWorkLog) ? nextWorkLog : [];
@@ -587,10 +583,6 @@ export class SseDeltaBus {
     return true;
   }
 
-  /**
-   * Record or update the serialized full-chat SSE frame byte size for a chatId,
-   * used to compute accurate `legacyEquivalentBytes` and `bandwidthSavedPct`.
-   */
   setChatFullSizeEstimate(chatId, bytesOrChatPayload) {
     const cleanChatId = String(chatId || "").trim();
     if (!cleanChatId) return 0;
@@ -598,13 +590,10 @@ export class SseDeltaBus {
     if (typeof bytesOrChatPayload === "number" && Number.isFinite(bytesOrChatPayload) && bytesOrChatPayload > 0) {
       bytes = Math.floor(bytesOrChatPayload);
     } else if (bytesOrChatPayload && typeof bytesOrChatPayload === "object") {
-      const wrapped =
-        bytesOrChatPayload.chat && !bytesOrChatPayload.id ? bytesOrChatPayload : { chat: bytesOrChatPayload };
-      bytes = Buffer.byteLength(formatSseFrame("chat_updated", wrapped), "utf8");
+      const chatObj = bytesOrChatPayload.chat && !bytesOrChatPayload.id ? bytesOrChatPayload.chat : bytesOrChatPayload;
+      bytes = estimateObjectBytesFast(chatObj);
     }
-    if (bytes > 0) {
-      this._chatFullSizeBytes.set(cleanChatId, bytes);
-    }
+    if (bytes > 0) this._chatFullSizeBytes.set(cleanChatId, bytes);
     return bytes;
   }
 

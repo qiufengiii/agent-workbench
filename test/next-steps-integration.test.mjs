@@ -341,7 +341,7 @@ test("admin-server serves /next-steps.js, /next-steps.css, index.html tags, and 
     assert.match(cssBody, /\.gc-next-steps/);
 
     // 3. Index HTML includes versioned /next-steps.css and /next-steps.js before /app.js
-    const htmlRes = await fetch(`${base}/`);
+    const htmlRes = await fetch(`${base}/?unbundled=1`);
     assert.equal(htmlRes.status, 200);
     const html = await htmlRes.text();
     const cssIdx = html.search(/href="\/next-steps\.css\?v=/);

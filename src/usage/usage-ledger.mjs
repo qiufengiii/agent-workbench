@@ -97,6 +97,18 @@ function writeFileAtomic(filePath, content) {
   }
 }
 
+async function writeFileAtomicAsync(filePath, content) {
+  await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`;
+  try {
+    await fs.promises.writeFile(tmpPath, content, "utf8");
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    await fs.promises.unlink(tmpPath).catch(() => {});
+    throw err;
+  }
+}
+
 /**
  * Create a UsageLedger instance rooted at `<dataDir>/state/usage-ledger.jsonl`.
  */
@@ -108,6 +120,7 @@ export function createUsageLedger({
   pricingCatalog = null,
   overrides = null,
   usdToCny = undefined,
+  asyncAppend = false,
 } = {}) {
   const filePath = ledgerFile || path.join(String(dataDir || "."), "state", "usage-ledger.jsonl");
   const pricing = pricingCatalog || createPricingCatalog({ overrides, usdToCny });
@@ -115,16 +128,107 @@ export function createUsageLedger({
 
   let entries = [];
   let byEventKey = new Map();
+  let dirEnsured = false;
+  let pendingLines = [];
+  let appendInFlight = false;
+  let needsRewriteAfterDrain = false;
+  let appendChain = Promise.resolve();
+
+  function buildFullContent() {
+    return entries.length > 0 ? `${entries.map((e) => JSON.stringify(e)).join("\n")}\n` : "";
+  }
+
+  function ensureDirSync() {
+    if (dirEnsured) return;
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    dirEnsured = true;
+  }
 
   function persist() {
-    const content = entries.length > 0 ? `${entries.map((e) => JSON.stringify(e)).join("\n")}\n` : "";
-    writeFileAtomic(filePath, content);
+    pendingLines.length = 0;
+    writeFileAtomic(filePath, buildFullContent());
+    dirEnsured = true;
+    // If an async append is currently in flight, rewrite cleanly after it lands so no stale line lingers
+    if (appendInFlight) needsRewriteAfterDrain = true;
+  }
+
+  function appendBatchSync(batch) {
+    if (!batch) return;
+    try {
+      ensureDirSync();
+      fs.appendFileSync(filePath, batch, "utf8");
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        dirEnsured = false;
+        ensureDirSync();
+        fs.appendFileSync(filePath, batch, "utf8");
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  function drainAsync() {
+    if (appendInFlight) return appendChain;
+    appendInFlight = true;
+    const run = async () => {
+      try {
+        while (pendingLines.length > 0 || needsRewriteAfterDrain) {
+          if (needsRewriteAfterDrain) {
+            needsRewriteAfterDrain = false;
+            pendingLines.length = 0;
+            await writeFileAtomicAsync(filePath, buildFullContent());
+            dirEnsured = true;
+            continue;
+          }
+          const batch = pendingLines.splice(0).join("");
+          if (!batch) continue;
+          try {
+            if (!dirEnsured) {
+              await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
+              dirEnsured = true;
+            }
+            await fs.promises.appendFile(filePath, batch, "utf8");
+          } catch (err) {
+            if (err?.code === "ENOENT") {
+              dirEnsured = false;
+              await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
+              dirEnsured = true;
+              await fs.promises.appendFile(filePath, batch, "utf8");
+            } else {
+              throw err;
+            }
+          }
+        }
+      } finally {
+        appendInFlight = false;
+      }
+    };
+    appendChain = appendChain.catch(() => {}).then(run);
+    return appendChain;
+  }
+
+  function flushSync() {
+    if (pendingLines.length === 0 && !needsRewriteAfterDrain && !appendInFlight) return;
+    if (appendInFlight || needsRewriteAfterDrain) {
+      persist();
+      return;
+    }
+    const batch = pendingLines.splice(0).join("");
+    appendBatchSync(batch);
+  }
+
+  async function flush() {
+    while (pendingLines.length > 0 || needsRewriteAfterDrain || appendInFlight) {
+      await drainAsync();
+    }
   }
 
   function pruneInternal(nowMs) {
     const cutoff = nowMs - retentionMs;
     const before = entries.length;
-    if (before === 0) return 0;
+    // entries is sorted ascending by ts, so head check is O(1) when nothing has expired
+    if (before === 0 || entries[0].ts >= cutoff) return 0;
     const kept = [];
     const nextMap = new Map();
     for (const e of entries) {
@@ -176,7 +280,7 @@ export function createUsageLedger({
 
   load();
 
-  function recordTurnUsage(rawEntry, { flush = true } = {}) {
+  function recordTurnUsage(rawEntry, { flush: shouldFlush = true, async: useAsync = undefined, sync: forceSync = false } = {}) {
     const nowMs = nowFn();
     const norm = normalizeEntry(rawEntry, nowMs);
     const existing = byEventKey.get(norm.eventKey);
@@ -192,7 +296,7 @@ export function createUsageLedger({
 
     const prunedCount = pruneInternal(nowMs);
     if (norm.ts < nowMs - retentionMs) {
-      if (prunedCount > 0 && flush) persist();
+      if (prunedCount > 0 && shouldFlush) persist();
       return { ok: true, recorded: false, expired: true, entry: norm };
     }
 
@@ -204,7 +308,34 @@ export function createUsageLedger({
       while (idx > 0 && entries[idx - 1].ts > norm.ts) idx -= 1;
       entries.splice(idx, 0, norm);
     }
-    if (flush) persist();
+
+    const line = `${JSON.stringify(norm)}\n`;
+    const runAsync = !forceSync && (useAsync !== undefined ? Boolean(useAsync) : Boolean(asyncAppend));
+    if (prunedCount > 0) {
+      // Retention expiry requires atomic rewrite (rare path)
+      if (shouldFlush) {
+        if (runAsync) {
+          needsRewriteAfterDrain = true;
+          pendingLines.length = 0;
+          drainAsync().catch(() => {});
+        } else {
+          persist();
+        }
+      } else {
+        needsRewriteAfterDrain = true;
+        pendingLines.length = 0;
+      }
+    } else if (!shouldFlush) {
+      pendingLines.push(line);
+    } else if (runAsync) {
+      pendingLines.push(line);
+      drainAsync().catch(() => {});
+    } else if (appendInFlight || needsRewriteAfterDrain) {
+      persist();
+    } else {
+      const batch = pendingLines.length > 0 ? `${pendingLines.splice(0).join("")}${line}` : line;
+      appendBatchSync(batch);
+    }
 
     const cost = pricing.estimateCost(norm, norm.model, { recached: norm.recached });
     return {
@@ -224,6 +355,8 @@ export function createUsageLedger({
     recordTurnUsage,
     querySummary,
     queryChatDetail: (chatId) => buildChatDetail(entries, pricing, chatId),
+    flush,
+    flushSync,
     prune(nowMs = nowFn()) {
       const dropped = pruneInternal(nowMs);
       if (dropped > 0) persist();
