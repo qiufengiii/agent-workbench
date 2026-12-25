@@ -7,7 +7,7 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="default" id="appleStatusBarStyleMeta" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="color-scheme" content="dark" id="colorSchemeMeta" />
-  <meta name="theme-color" content="#141518" id="themeColorMeta" />
+  <meta name="theme-color" content="#212121" id="themeColorMeta" />
   <title>Agent Workbench</title>
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" type="image/svg+xml" href="/icon.svg" />
@@ -20,7 +20,7 @@
         var saved = localStorage.getItem("workbench_theme");
         var isLight = saved === "light";
         var mode = isLight ? "light" : "dark";
-        var themeColor = isLight ? "#ffffff" : "#141518";
+        var themeColor = isLight ? "#ffffff" : "#212121";
         if (isLight) docEl.classList.remove("dark");
         else docEl.classList.add("dark");
         docEl.style.colorScheme = mode;

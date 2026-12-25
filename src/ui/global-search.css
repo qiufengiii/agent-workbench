@@ -105,8 +105,8 @@ html.dark .modal-sheet.modal-search {
   background: transparent;
   color: var(--text);
   font-family: var(--font-sans);
-  font-size: 14.5px;
-  font-weight: 450;
+  font-size: 15px;
+  font-weight: 400;
   line-height: 1.4;
   letter-spacing: -0.01em;
   outline: none;
@@ -145,7 +145,7 @@ html.dark .modal-sheet.modal-search {
 }
 
 .gs-clear-btn:hover {
-  background: rgba(24, 24, 27, 0.09);
+  background: var(--topbar-active);
   color: var(--text);
 }
 
@@ -155,7 +155,7 @@ html.dark .gs-clear-btn:hover {
 
 .gs-clear-btn:focus-visible {
   outline: none;
-  box-shadow: 0 0 0 1.5px rgba(24, 24, 27, 0.22);
+  box-shadow: 0 0 0 1.5px var(--border-strong);
 }
 
 html.dark .gs-clear-btn:focus-visible {
@@ -170,7 +170,7 @@ html.dark .gs-clear-btn:focus-visible {
   background: var(--surface-subtle);
   color: var(--text-muted);
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 500;
   line-height: 1;
   display: inline-flex;
@@ -182,7 +182,7 @@ html.dark .gs-clear-btn:focus-visible {
 
 .gs-esc-btn:hover {
   color: var(--text);
-  background: rgba(24, 24, 27, 0.09);
+  background: var(--topbar-active);
 }
 
 html.dark .gs-esc-btn:hover {
@@ -191,7 +191,7 @@ html.dark .gs-esc-btn:hover {
 
 .gs-esc-btn:focus-visible {
   outline: none;
-  box-shadow: 0 0 0 1.5px rgba(24, 24, 27, 0.22);
+  box-shadow: 0 0 0 1.5px var(--border-strong);
 }
 
 html.dark .gs-esc-btn:focus-visible {
@@ -224,12 +224,12 @@ html.dark .gs-esc-btn:focus-visible {
   height: 24px;
   padding: 0 9px;
   border: none;
-  border-radius: 6.5px;
+  border-radius: 6px;
   background: transparent;
   color: var(--text-muted);
   font-family: var(--font-sans);
-  font-size: 11.5px;
-  font-weight: 500;
+  font-size: 12px;
+  font-weight: 400;
   line-height: 1;
   display: inline-flex;
   align-items: center;
@@ -246,8 +246,8 @@ html.dark .gs-esc-btn:focus-visible {
 .gs-seg-btn.active {
   background: var(--surface);
   color: var(--text);
-  font-weight: 560;
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+  font-weight: 500;
+  box-shadow: var(--shadow-sm);
 }
 
 html.dark .gs-seg-btn.active {
@@ -260,7 +260,7 @@ html.dark .gs-seg-btn.active {
 .gs-toggle-chip:focus-visible,
 .gs-action-btn:focus-visible {
   outline: none;
-  box-shadow: 0 0 0 1.5px rgba(24, 24, 27, 0.22);
+  box-shadow: 0 0 0 1.5px var(--border-strong);
 }
 
 html.dark .gs-seg-btn:focus-visible,
@@ -291,8 +291,8 @@ html.dark .gs-action-btn:focus-visible {
   background: transparent;
   color: var(--text-muted);
   font-family: var(--font-sans);
-  font-size: 11.5px;
-  font-weight: 500;
+  font-size: 12px;
+  font-weight: 400;
   line-height: 1;
   display: inline-flex;
   align-items: center;
@@ -308,9 +308,9 @@ html.dark .gs-action-btn:focus-visible {
 }
 
 .gs-tab-btn.active {
-  background: rgba(24, 24, 27, 0.085);
+  background: var(--topbar-active);
   color: var(--text);
-  font-weight: 560;
+  font-weight: 500;
 }
 
 html.dark .gs-tab-btn.active {
@@ -319,7 +319,7 @@ html.dark .gs-tab-btn.active {
 }
 
 .gs-filter-count {
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
   opacity: 0.78;
@@ -339,7 +339,7 @@ html.dark .gs-tab-btn.active {
   background: var(--surface-subtle);
   color: var(--text-muted);
   font-family: var(--font-sans);
-  font-size: 11.3px;
+  font-size: 11px;
   font-weight: 500;
   line-height: 1;
   display: inline-flex;
@@ -352,7 +352,7 @@ html.dark .gs-tab-btn.active {
 
 .gs-toggle-chip:hover {
   color: var(--text);
-  background: rgba(24, 24, 27, 0.085);
+  background: var(--topbar-active);
 }
 
 html.dark .gs-toggle-chip:hover {
@@ -361,7 +361,7 @@ html.dark .gs-toggle-chip:hover {
 
 .gs-toggle-chip.active {
   color: var(--text);
-  background: rgba(24, 24, 27, 0.085);
+  background: var(--topbar-active);
 }
 
 html.dark .gs-toggle-chip.active {
@@ -372,9 +372,9 @@ html.dark .gs-toggle-chip.active {
 .gs-toggle-check {
   width: 13px;
   height: 13px;
-  border-radius: 3.5px;
+  border-radius: 3px;
   border: none;
-  background: rgba(24, 24, 27, 0.12);
+  background: rgba(0, 0, 0, 0.12);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -415,7 +415,7 @@ html.dark .gs-toggle-check {
 }
 
 .gs-section-meta {
-  font-weight: 450;
+  font-weight: 400;
   font-variant-numeric: tabular-nums;
   opacity: 0.85;
 }
@@ -440,11 +440,11 @@ html.dark .gs-toggle-check {
 }
 
 html.dark .gs-card {
-  background: var(--surface-raised, rgba(255, 255, 255, 0.045));
+  background: var(--surface-raised);
 }
 
 .gs-card:has(.gs-item.active) {
-  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.06);
+  box-shadow: var(--shadow-sm);
 }
 
 html.dark .gs-card:has(.gs-item.active) {
@@ -473,7 +473,7 @@ html.dark .gs-card:has(.gs-item.active) {
 
 /* Recent Mode Row */
 .gs-recent-row {
-  padding: 9px 11px;
+  padding: 11px 14px;
   border-radius: 10px;
 }
 
@@ -482,7 +482,7 @@ html.dark .gs-card:has(.gs-item.active) {
 }
 
 .gs-recent-row.active {
-  background: rgba(24, 24, 27, 0.065);
+  background: rgba(0, 0, 0, 0.06);
 }
 
 html.dark .gs-recent-row.active {
@@ -491,14 +491,14 @@ html.dark .gs-recent-row.active {
 
 /* Search Mode Conversation Header Row */
 .gs-conv-row {
-  padding: 10px 12px;
+  padding: 12px 14px;
   border: none;
   border-radius: 10px;
   background: transparent;
 }
 
 .gs-conv-row:hover {
-  background: rgba(24, 24, 27, 0.045);
+  background: var(--topbar-hover);
 }
 
 html.dark .gs-conv-row:hover {
@@ -506,7 +506,7 @@ html.dark .gs-conv-row:hover {
 }
 
 .gs-conv-row.active {
-  background: rgba(24, 24, 27, 0.075);
+  background: rgba(0, 0, 0, 0.07);
   box-shadow: none;
 }
 
@@ -570,7 +570,7 @@ html.dark .gs-conv-row.active {
 .gs-title {
   flex: 0 1 auto;
   font-size: 13px;
-  font-weight: 560;
+  font-weight: 500;
   color: var(--text);
   line-height: 1.38;
   min-width: 0;
@@ -615,7 +615,7 @@ html.dark .gs-conv-row.active {
   border-radius: 5px;
   background: var(--surface);
   border: none;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+  box-shadow: var(--shadow-sm);
   color: var(--text-secondary);
   font-size: 10px;
   font-weight: 500;
@@ -642,7 +642,7 @@ html.dark .gs-enter-hint {
 }
 
 .gs-preview {
-  font-size: 11.8px;
+  font-size: 12px;
   color: var(--text-muted);
   line-height: 1.42;
   min-width: 0;
@@ -653,7 +653,7 @@ html.dark .gs-enter-hint {
 }
 
 .gs-meta-sub {
-  font-size: 10.8px;
+  font-size: 11px;
   color: var(--text-muted);
   opacity: 0.82;
   flex-shrink: 0;
@@ -665,11 +665,11 @@ html.dark .gs-enter-hint {
 .gs-pill {
   display: inline-flex;
   align-items: center;
-  height: 17px;
+  height: 18px;
   padding: 0 6px;
   border-radius: 999px;
-  font-size: 10.2px;
-  font-weight: 540;
+  font-size: 11px;
+  font-weight: 500;
   line-height: 1;
   white-space: nowrap;
   flex-shrink: 0;
@@ -681,7 +681,7 @@ html.dark .gs-enter-hint {
 .gs-pill-match-content,
 .gs-pill-mr,
 .gs-pill-channel {
-  background: rgba(24, 24, 27, 0.06);
+  background: rgba(0, 0, 0, 0.055);
   color: var(--text-secondary);
 }
 
@@ -695,7 +695,7 @@ html.dark .gs-pill-channel {
 }
 
 .gs-pill-match-title {
-  background: rgba(24, 24, 27, 0.09);
+  background: var(--topbar-active);
   color: var(--text);
 }
 
@@ -710,7 +710,7 @@ html.dark .gs-pill-match-title {
 }
 
 .gs-pill-archived {
-  background: rgba(24, 24, 27, 0.055);
+  background: rgba(0, 0, 0, 0.05);
   color: var(--text-muted);
 }
 
@@ -749,7 +749,7 @@ html.dark .gs-pill-archived {
 }
 
 .gs-snippet-row:hover {
-  background: rgba(24, 24, 27, 0.045);
+  background: var(--topbar-hover);
 }
 
 html.dark .gs-snippet-row:hover {
@@ -757,7 +757,7 @@ html.dark .gs-snippet-row:hover {
 }
 
 .gs-snippet-row.active {
-  background: rgba(24, 24, 27, 0.065);
+  background: rgba(0, 0, 0, 0.06);
 }
 
 html.dark .gs-snippet-row.active {
@@ -788,8 +788,8 @@ html.dark .gs-snippet-row.active::before {
 }
 
 .gs-snippet-author {
-  font-size: 11.4px;
-  font-weight: 560;
+  font-size: 11px;
+  font-weight: 500;
   color: var(--text-secondary);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -799,18 +799,18 @@ html.dark .gs-snippet-row.active::before {
 .gs-role-tag {
   display: inline-flex;
   align-items: center;
-  height: 15px;
-  padding: 0 4px;
-  border-radius: 3.5px;
-  font-size: 9.8px;
-  font-weight: 540;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 500;
   line-height: 1;
   flex-shrink: 0;
 }
 
 .gs-role-reply,
 .gs-role-owner {
-  background: rgba(24, 24, 27, 0.07);
+  background: rgba(0, 0, 0, 0.065);
   color: var(--text-secondary);
 }
 
@@ -821,7 +821,7 @@ html.dark .gs-role-owner {
 }
 
 .gs-role-incoming {
-  background: rgba(24, 24, 27, 0.06);
+  background: rgba(0, 0, 0, 0.055);
   color: var(--text-muted);
   border: none;
 }
@@ -836,7 +836,7 @@ html.dark .gs-role-incoming {
 }
 
 .gs-snippet-text {
-  font-size: 12.2px;
+  font-size: 12px;
   color: var(--text);
   line-height: 1.48;
   display: -webkit-box;
@@ -857,11 +857,11 @@ html.dark .gs-role-incoming {
 
 /* ==================== Highlight Mark ==================== */
 .gs-mark {
-  background: rgba(24, 24, 27, 0.1);
+  background: rgba(0, 0, 0, 0.1);
   color: var(--text);
   border-radius: 3px;
   padding: 0 2px;
-  font-weight: 560;
+  font-weight: 500;
 }
 
 html.dark .gs-mark {
@@ -888,13 +888,13 @@ html.dark .gs-mark {
 }
 
 html.dark .gs-skeleton-row {
-  background: var(--surface-raised, rgba(255, 255, 255, 0.045));
+  background: var(--surface-raised);
 }
 
 .gs-skeleton-bar {
   height: 10px;
   border-radius: 4px;
-  background: rgba(24, 24, 27, 0.07);
+  background: rgba(0, 0, 0, 0.07);
 }
 
 html.dark .gs-skeleton-bar {
@@ -930,18 +930,18 @@ html.dark .gs-skeleton-bar {
 }
 
 .gs-state-icon.is-error {
-  background: rgba(220, 38, 38, 0.08);
+  background: var(--red-soft);
   color: var(--red-fg);
 }
 
 html.dark .gs-state-icon.is-error {
-  background: rgba(251, 65, 74, 0.13);
+  background: var(--red-soft);
   color: var(--red-fg);
 }
 
 .gs-state-title {
-  font-size: 13.2px;
-  font-weight: 560;
+  font-size: 13px;
+  font-weight: 500;
   color: var(--text);
   max-width: 440px;
   word-break: break-word;
@@ -970,13 +970,13 @@ html.dark .gs-state-icon.is-error {
   color: var(--text);
   font-family: var(--font-sans);
   font-size: 12px;
-  font-weight: 520;
+  font-weight: 500;
   cursor: pointer;
   transition: background 0.12s ease;
 }
 
 .gs-action-btn:hover {
-  background: rgba(24, 24, 27, 0.09);
+  background: var(--topbar-active);
 }
 
 html.dark .gs-action-btn:hover {
@@ -1035,7 +1035,7 @@ html.dark .gs-footer {
   border-radius: 5px;
   border: none;
   background: var(--surface);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.07);
+  box-shadow: var(--shadow-sm);
   color: var(--text-secondary);
   font-family: var(--font-mono);
   font-size: 10px;

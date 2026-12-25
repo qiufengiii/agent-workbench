@@ -38,16 +38,16 @@
 .auq-card {
   display: flex;
   flex-direction: column;
-  border-radius: 12px;
+  border-radius: 16px;
   border: 1px solid rgba(24, 24, 27, 0.085);
   background: var(--surface);
-  box-shadow: 0 2px 10px -2px rgba(15, 23, 42, 0.05), 0 1px 2px rgba(15, 23, 42, 0.025);
+  box-shadow: 0 2px 10px -2px rgba(0, 0, 0, 0.05), 0 1px 2px rgba(0, 0, 0, 0.025);
   overflow: hidden;
   color: var(--text);
 }
 html.dark .auq-card {
   border-color: rgba(255, 255, 255, 0.085);
-  background: #17171c;
+  background: var(--surface);
   box-shadow: 0 4px 16px -4px rgba(0, 0, 0, 0.36);
 }
 .auq-card.auq-animate-in {
@@ -70,7 +70,7 @@ html.dark .auq-card {
   align-items: flex-start;
   justify-content: space-between;
   gap: 10px;
-  padding: 12px 10px 6px 14px;
+  padding: 14px 14px 8px 16px;
 }
 
 .auq-question-heading {
@@ -83,16 +83,16 @@ html.dark .auq-card {
 }
 
 .auq-question-text {
-  font-size: 13.8px;
-  font-weight: 560;
+  font-size: 14px;
+  font-weight: 500;
   line-height: 1.45;
   color: var(--text);
   word-break: break-word;
 }
 
 .auq-inline-hint {
-  font-size: 11.8px;
-  font-weight: 450;
+  font-size: 12px;
+  font-weight: 400;
   color: var(--text-muted);
   white-space: nowrap;
 }
@@ -103,7 +103,7 @@ html.dark .auq-card {
   display: inline-flex;
   align-items: center;
   gap: 1px;
-  font-size: 11.6px;
+  font-size: 12px;
   color: var(--text-muted);
   opacity: 0.78;
   white-space: nowrap;
@@ -228,7 +228,7 @@ html.dark .auq-icon-btn {
 /* ==================== Flat Borderless Option List ==================== */
 
 .auq-body {
-  padding: 2px 6px 4px;
+  padding: 2px 8px 6px;
   max-height: min(44vh, 340px);
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -245,9 +245,9 @@ html.dark .auq-icon-btn {
   align-items: flex-start;
   gap: 10px;
   width: 100%;
-  padding: 7px 10px 7px 8px;
+  padding: 7px 10px;
   border: none;
-  border-radius: 8px;
+  border-radius: 10px;
   background: transparent;
   color: var(--text);
   font: inherit;
@@ -331,21 +331,21 @@ html.dark .auq-checkbox {
 }
 
 .auq-option-label {
-  font-size: 13.2px;
-  font-weight: 460;
+  font-size: 13px;
+  font-weight: 400;
   line-height: 1.5;
   color: var(--text);
   word-break: break-word;
 }
 .auq-option.is-selected .auq-option-label {
-  font-weight: 540;
+  font-weight: 500;
 }
 
 /* Borderless muted "推荐" text tag */
 
 .auq-rec-tag {
-  font-size: 11.4px;
-  font-weight: 450;
+  font-size: 11px;
+  font-weight: 400;
   color: var(--text-muted);
   white-space: nowrap;
 }
@@ -389,8 +389,8 @@ html.dark .auq-checkbox {
   background: transparent;
   color: var(--text);
   font: inherit;
-  font-size: 13.2px;
-  font-weight: 460;
+  font-size: 13px;
+  font-weight: 400;
   line-height: 1.5;
   outline: none;
   box-shadow: none;
@@ -404,7 +404,7 @@ html.dark .auq-checkbox {
 .auq-other-input::placeholder {
   color: var(--text-muted);
   opacity: 0.76;
-  font-weight: 420;
+  font-weight: 400;
 }
 .auq-other-input:disabled {
   cursor: not-allowed;
@@ -413,12 +413,12 @@ html.dark .auq-checkbox {
 /* Inline Error Banner (Preserves Red Alert Semantics in Light & Dark) */
 
 .auq-error-bar {
-  margin: 2px 14px 4px;
+  margin: 2px 16px 4px;
   padding: 5px 9px;
   border-radius: 7px;
   background: var(--red-soft);
   color: var(--red-fg);
-  font-size: 11.8px;
+  font-size: 12px;
   line-height: 1.4;
 }
 
@@ -429,7 +429,7 @@ html.dark .auq-checkbox {
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
-  padding: 4px 12px 10px 14px;
+  padding: 4px 14px 12px 16px;
 }
 
 .auq-btn-text {
@@ -443,8 +443,8 @@ html.dark .auq-checkbox {
   background: transparent;
   color: var(--text-muted);
   font: inherit;
-  font-size: 12.4px;
-  font-weight: 480;
+  font-size: 12px;
+  font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
   transition: background 0.12s ease, color 0.12s ease, opacity 0.12s ease;
@@ -470,8 +470,8 @@ html.dark .auq-checkbox {
   background: var(--ink);
   color: var(--ink-inverse);
   font: inherit;
-  font-size: 12.4px;
-  font-weight: 560;
+  font-size: 12px;
+  font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
   transition: opacity 0.12s ease;
@@ -501,14 +501,14 @@ html.dark .auq-checkbox {
   justify-content: space-between;
   gap: 6px;
   padding: 6px 8px 6px 12px;
-  border-radius: 10px;
+  border-radius: 12px;
   border: 1px solid rgba(24, 24, 27, 0.085);
   background: var(--surface);
   color: var(--text);
 }
 html.dark .auq-collapsed-bar {
   border-color: rgba(255, 255, 255, 0.085);
-  background: #17171c;
+  background: var(--surface);
 }
 
 .auq-collapsed-main {
@@ -538,7 +538,7 @@ html.dark .auq-collapsed-dot {
 }
 
 .auq-collapsed-title {
-  font-size: 12.8px;
+  font-size: 13px;
   font-weight: 500;
   color: var(--text);
   white-space: nowrap;
@@ -548,7 +548,7 @@ html.dark .auq-collapsed-dot {
 }
 
 .auq-collapsed-meta {
-  font-size: 11.6px;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
   color: var(--text-muted);
   white-space: nowrap;
@@ -586,7 +586,7 @@ html.dark .auq-collapsed-dot {
   display: flex;
   align-items: center;
   gap: 5px;
-  font-size: 11.8px;
+  font-size: 12px;
   color: var(--text-muted);
 }
 
@@ -602,13 +602,13 @@ html.dark .auq-collapsed-dot {
 }
 
 .auq-ans-title {
-  font-weight: 560;
+  font-weight: 500;
   color: var(--text-secondary);
 }
 
 .auq-ans-target {
   margin-left: auto;
-  font-size: 11.4px;
+  font-size: 11px;
   color: var(--text-muted);
   white-space: nowrap;
 }
@@ -637,8 +637,8 @@ html.dark .auq-collapsed-dot {
 }
 
 .auq-ans-a {
-  font-size: 12.8px;
-  font-weight: 520;
+  font-size: 13px;
+  font-weight: 500;
   color: var(--text);
   word-break: break-word;
   min-width: 0;
@@ -656,7 +656,7 @@ html.dark .auq-collapsed-dot {
 }
 
 .auq-ans-note {
-  font-size: 11.8px;
+  font-size: 12px;
   color: var(--text-muted);
   padding-top: 2px;
 }

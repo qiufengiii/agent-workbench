@@ -2842,7 +2842,7 @@ test("Overview card subtraction & Resources Flat List: idle hides progress/tool-
   // 4. CSS tokens alignment check
   const wbCss = fs.readFileSync(WORKBENCH_CSS_PATH, "utf8");
   assert.match(wbCss, /\.wb-overview-card\s*\{[^}]*rgba\(255,\s*255,\s*255,\s*0\.90\)/s);
-  assert.match(wbCss, /html\.dark\s+\.wb-overview-card\s*\{[^}]*rgba\(26,\s*27,\s*31,\s*0\.88\)/s);
+  assert.match(wbCss, /html\.dark\s+\.wb-overview-card\s*\{[^}]*rgba\(40,\s*40,\s*40,\s*0\.88\)/s);
   assert.match(wbCss, /\.wb-filter-pills\s*\{[^}]*flex-wrap:\s*wrap;/s, "Filter pills container must allow wrapping without clipping");
   assert.match(wbCss, /\.wb-res-row\s*\{/);
   assert.doesNotMatch(wbCss, /\.wb-res-card\s*\{/);

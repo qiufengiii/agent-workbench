@@ -106,7 +106,7 @@ html.dark .cref-sheet {
   color: var(--text);
   font-family: var(--font-sans);
   font-size: 14px;
-  font-weight: 450;
+  font-weight: 400;
   line-height: 1.4;
   letter-spacing: -0.01em;
   outline: none;
@@ -178,7 +178,7 @@ html.dark .cref-action-btn:focus-visible {
   background: var(--surface-subtle);
   color: var(--text-muted);
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 500;
   line-height: 1;
   display: inline-flex;
@@ -217,7 +217,7 @@ html.dark .cref-esc-btn:hover {
 }
 
 .cref-toolbar-title {
-  font-size: 11.4px;
+  font-size: 11px;
   font-weight: 600;
   color: var(--text-secondary);
   white-space: nowrap;
@@ -240,7 +240,7 @@ html.dark .cref-esc-btn:hover {
   background: var(--surface-subtle);
   color: var(--text-muted);
   font-family: var(--font-sans);
-  font-size: 11.2px;
+  font-size: 11px;
   font-weight: 500;
   line-height: 1;
   display: inline-flex;
@@ -305,7 +305,7 @@ html.dark .cref-toggle-check {
   border-radius: 9px;
   background: var(--surface-subtle);
   color: var(--text-secondary);
-  font-size: 11.2px;
+  font-size: 11px;
   line-height: 1.35;
   flex-shrink: 0;
 }
@@ -445,7 +445,7 @@ html.dark .cref-item:hover .cref-check {
   flex: 0 1 auto;
   min-width: 0;
   font-size: 13px;
-  font-weight: 560;
+  font-weight: 500;
   color: var(--text);
   line-height: 1.38;
   overflow: hidden;
@@ -471,7 +471,7 @@ html.dark .cref-item:hover .cref-check {
   padding: 0 6px;
   border-radius: 999px;
   font-size: 10px;
-  font-weight: 540;
+  font-weight: 500;
   line-height: 1;
   white-space: nowrap;
   flex-shrink: 0;
@@ -545,7 +545,7 @@ html.dark .cref-badge-match {
 
 .cref-cwd {
   font-family: var(--font-mono);
-  font-size: 10.4px;
+  font-size: 11px;
   color: var(--text-muted);
   opacity: 0.85;
   min-width: 0;
@@ -555,7 +555,7 @@ html.dark .cref-badge-match {
 }
 
 .cref-snippet {
-  font-size: 11.7px;
+  font-size: 12px;
   color: var(--text-secondary);
   line-height: 1.44;
   display: -webkit-box;
@@ -567,7 +567,7 @@ html.dark .cref-badge-match {
 }
 
 .cref-snippet-author {
-  font-weight: 560;
+  font-weight: 500;
   color: var(--text);
   margin-right: 4px;
 }
@@ -583,7 +583,7 @@ html.dark .cref-badge-match {
   color: var(--text);
   border-radius: 3px;
   padding: 0 2px;
-  font-weight: 560;
+  font-weight: 500;
 }
 
 html.dark .cref-mark {
@@ -617,12 +617,12 @@ html.dark .cref-mark {
 
 .cref-state-title {
   font-size: 13px;
-  font-weight: 560;
+  font-weight: 500;
   color: var(--text);
 }
 
 .cref-state-desc {
-  font-size: 11.8px;
+  font-size: 12px;
   color: var(--text-muted);
   max-width: 380px;
   line-height: 1.5;
@@ -643,8 +643,8 @@ html.dark .cref-mark {
   background: var(--surface-subtle);
   color: var(--text);
   font-family: var(--font-sans);
-  font-size: 11.8px;
-  font-weight: 520;
+  font-size: 12px;
+  font-weight: 500;
   cursor: pointer;
   transition: background 0.12s ease;
 }
@@ -699,7 +699,7 @@ html.dark .cref-footer {
   border-radius: 5px;
   border: none;
   background: var(--surface);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.07);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.07);
   color: var(--text-secondary);
   font-family: var(--font-mono);
   font-size: 10px;
@@ -720,8 +720,8 @@ html.dark .cref-kbd {
 }
 
 .cref-selected-count {
-  font-size: 11.2px;
-  font-weight: 540;
+  font-size: 11px;
+  font-weight: 500;
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -739,8 +739,8 @@ html.dark .cref-kbd {
   background: var(--ink);
   color: var(--ink-inverse);
   font-family: var(--font-sans);
-  font-size: 11.8px;
-  font-weight: 560;
+  font-size: 12px;
+  font-weight: 500;
   line-height: 1;
   cursor: pointer;
   white-space: nowrap;
@@ -802,17 +802,17 @@ html.dark .t3-att-chat-ref-icon {
 
 .t3-att-chat-ref-title {
   color: var(--text);
-  font-weight: 560;
+  font-weight: 500;
 }
 
 .t3-att-chat-ref-badge {
   display: inline-flex;
   align-items: center;
-  height: 15px;
+  height: 17px;
   padding: 0 5px;
   border-radius: 999px;
-  font-size: 9.6px;
-  font-weight: 540;
+  font-size: 11px;
+  font-weight: 500;
   line-height: 1;
   white-space: nowrap;
   flex-shrink: 0;
@@ -826,7 +826,7 @@ html.dark .t3-att-chat-ref-badge {
 }
 
 .t3-att-chat-ref-meta {
-  font-size: 10.2px;
+  font-size: 11px;
   color: var(--text-secondary);
 }
 
@@ -847,10 +847,10 @@ html.dark .t3-att-chat-ref-badge {
   border-radius: 10px;
   border: none;
   background: var(--surface);
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
   color: var(--text);
   font-family: var(--font-sans);
-  font-size: 11.4px;
+  font-size: 11px;
   text-align: left;
   cursor: pointer;
   transition: background 0.12s ease, box-shadow 0.12s ease, transform 0.12s ease;
@@ -863,7 +863,7 @@ html.dark .t3-msg-att-chat-ref {
 
 .t3-msg-att-chat-ref:hover {
   background: var(--surface);
-  box-shadow: 0 3px 10px rgba(15, 23, 42, 0.1);
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.1);
   transform: translateY(-1px);
 }
 
@@ -930,8 +930,8 @@ html.dark .t3-msg-att-chat-ref-icon {
 }
 
 .t3-msg-att-chat-ref-title {
-  font-size: 11.6px;
-  font-weight: 560;
+  font-size: 12px;
+  font-weight: 500;
   color: var(--text);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -941,11 +941,11 @@ html.dark .t3-msg-att-chat-ref-icon {
 .t3-msg-att-chat-ref-badge {
   display: inline-flex;
   align-items: center;
-  height: 15px;
+  height: 17px;
   padding: 0 5px;
   border-radius: 999px;
-  font-size: 9.6px;
-  font-weight: 540;
+  font-size: 11px;
+  font-weight: 500;
   line-height: 1;
   white-space: nowrap;
   flex-shrink: 0;
@@ -955,7 +955,7 @@ html.dark .t3-msg-att-chat-ref-icon {
 }
 
 .t3-msg-att-chat-ref-meta {
-  font-size: 10.2px;
+  font-size: 11px;
   color: var(--text-muted);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -997,7 +997,7 @@ html.dark .t3-msg-att-chat-ref-icon {
   justify-content: space-between;
   gap: 8px;
   padding: 5px 8px 3px;
-  font-size: 10.2px;
+  font-size: 11px;
   font-weight: 600;
   color: var(--text-muted);
   letter-spacing: 0.02em;
@@ -1057,11 +1057,11 @@ html.dark .gc-mention-chatref-icon {
 .gc-mention-chatref-badge {
   display: inline-flex;
   align-items: center;
-  height: 15px;
+  height: 17px;
   padding: 0 4px;
-  border-radius: 3.5px;
-  font-size: 9.8px;
-  font-weight: 540;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 500;
   line-height: 1;
   white-space: nowrap;
   flex-shrink: 0;
@@ -1085,13 +1085,13 @@ html.dark .gc-mention-chatref-badge {
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  height: 16px;
+  height: 18px;
   padding: 0 5px;
   border-radius: 4px;
   background: rgba(24, 24, 27, 0.09);
   color: var(--text);
-  font-size: 9.8px;
-  font-weight: 560;
+  font-size: 11px;
+  font-weight: 500;
   white-space: nowrap;
   flex-shrink: 0;
 }

@@ -522,7 +522,7 @@ function renderSidebarExpandBtnHtml() {
 
 const THEME_CHROME_COLORS = {
   light: "#ffffff",
-  dark: "#141518",
+  dark: "#212121",
 };
 
 let pendingMobileChromeResync = false;

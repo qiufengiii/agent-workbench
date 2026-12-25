@@ -7,7 +7,7 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="default" id="appleStatusBarStyleMeta" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="color-scheme" content="dark" id="colorSchemeMeta" />
-  <meta name="theme-color" content="#0d0d10" id="themeColorMeta" />
+  <meta name="theme-color" content="#212121" id="themeColorMeta" />
   <title>登录 · Agent Workbench</title>
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" type="image/svg+xml" href="/icon.svg" />
@@ -19,7 +19,7 @@
         var saved = localStorage.getItem("workbench_theme");
         var isLight = saved === "light";
         var mode = isLight ? "light" : "dark";
-        var themeColor = isLight ? "#ffffff" : "#0d0d10";
+        var themeColor = isLight ? "#ffffff" : "#212121";
         if (isLight) docEl.classList.remove("dark");
         else docEl.classList.add("dark");
         docEl.style.colorScheme = mode;
@@ -42,13 +42,13 @@
       color-scheme: light;
       --canvas: #ffffff;
       --surface: #ffffff;
-      --surface-subtle: #f2f3f5;
-      --surface-hover: #e7e9ef;
-      --border: rgba(24, 24, 27, 0.06);
-      --border-strong: rgba(24, 24, 27, 0.10);
-      --text: #27272a;
-      --text-secondary: #52525b;
-      --text-muted: #71717b;
+      --surface-subtle: #f3f3f3;
+      --surface-hover: #ebebeb;
+      --border: rgba(0, 0, 0, 0.07);
+      --border-strong: rgba(0, 0, 0, 0.12);
+      --text: #171717;
+      --text-secondary: #525252;
+      --text-muted: #787878;
       --accent: #1b4ed8;
       --accent-hover: #1e40af;
       --accent-fg: #ffffff;
@@ -57,31 +57,33 @@
       --red: #dc2626;
       --red-fg: #c10007;
       --red-soft: #fcebec;
-      --shadow-card: 0 18px 48px -12px rgba(15, 23, 42, 0.11), 0 4px 16px -4px rgba(15, 23, 42, 0.05);
+      --shadow-card: 0 18px 48px -12px rgba(0, 0, 0, 0.10), 0 4px 16px -4px rgba(0, 0, 0, 0.045);
       --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Text", "PingFang SC", "Hiragino Sans GB", sans-serif;
       --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
     }
 
     html.dark {
       color-scheme: dark;
-      --canvas: #0d0d10;
-      --surface: #131316;
-      --surface-subtle: #16161a;
-      --surface-hover: #1e1e25;
-      --border: rgba(255, 255, 255, 0.06);
-      --border-strong: rgba(255, 255, 255, 0.10);
-      --text: #f5f5f5;
-      --text-secondary: #b4b4b8;
-      --text-muted: #86868d;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+      --canvas: #212121;
+      --surface: #282828;
+      --surface-subtle: #2c2c2c;
+      --surface-hover: #2f2f2f;
+      --border: rgba(255, 255, 255, 0.075);
+      --border-strong: rgba(255, 255, 255, 0.13);
+      --text: #ececec;
+      --text-secondary: #b4b4b4;
+      --text-muted: #8e8e8e;
       --accent: #346bf1;
       --accent-hover: #2d5ed8;
       --accent-fg: #ffffff;
-      --amber-fg: #ffb900;
-      --amber-soft: #312108;
-      --red: #fb414a;
+      --amber-fg: #fbbf24;
+      --amber-soft: rgba(245, 158, 11, 0.14);
+      --red: #ef4444;
       --red-fg: #ff6467;
-      --red-soft: #301214;
-      --shadow-card: 0 24px 64px -14px rgba(0, 0, 0, 0.78), 0 6px 20px -4px rgba(0, 0, 0, 0.45);
+      --red-soft: rgba(239, 68, 68, 0.14);
+      --shadow-card: 0 24px 64px -14px rgba(0, 0, 0, 0.58), 0 6px 20px -4px rgba(0, 0, 0, 0.30);
     }
 
     * { box-sizing: border-box; }
@@ -96,7 +98,6 @@
       font-family: var(--font-sans);
       font-size: 14px;
       line-height: 1.5;
-      -webkit-font-smoothing: antialiased;
     }
 
     .login-shell {
@@ -169,7 +170,7 @@
     .brand-title {
       margin: 0;
       font-size: 20px;
-      font-weight: 620;
+      font-weight: 600;
       letter-spacing: -0.02em;
       color: var(--text);
     }
@@ -206,8 +207,8 @@
 
     .field-label {
       display: block;
-      font-size: 12.5px;
-      font-weight: 560;
+      font-size: 13px;
+      font-weight: 500;
       color: var(--text-secondary);
       margin-bottom: 6px;
     }
@@ -278,7 +279,7 @@
       color: var(--accent-fg);
       font-family: var(--font-sans);
       font-size: 15px;
-      font-weight: 560;
+      font-weight: 500;
       cursor: pointer;
       display: inline-flex;
       align-items: center;
@@ -481,7 +482,7 @@
       function syncThemeBtn() {
         var isDark = document.documentElement.classList.contains("dark");
         var mode = isDark ? "dark" : "light";
-        var color = isDark ? "#0d0d10" : "#ffffff";
+        var color = isDark ? "#212121" : "#ffffff";
         document.documentElement.style.colorScheme = mode;
         document.documentElement.style.backgroundColor = color;
         if (document.body) {
