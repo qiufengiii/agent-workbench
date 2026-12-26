@@ -43,9 +43,10 @@ test("estimateTokenCount is deterministic, monotonic, and handles CJK/ASCII/JSON
   assert.ok(mixed > 10);
 });
 
-test("CAPABILITY_PACKS exposes all 7 expected L1 capability packs", () => {
+test("CAPABILITY_PACKS exposes all 8 expected L1 capability packs", () => {
   assert.deepEqual(new Set(Object.values(CAPABILITY_PACKS)), new Set([
     "browser",
+    "locked_use",
     "mr_review",
     "automation",
     "external_reply",
@@ -53,7 +54,7 @@ test("CAPABILITY_PACKS exposes all 7 expected L1 capability packs", () => {
     "memory_tools",
     "worktree_mr",
   ]));
-  assert.equal(CAPABILITY_PACK_ORDER.length, 7);
+  assert.equal(CAPABILITY_PACK_ORDER.length, 8);
 });
 
 test("L0 core kernels stay strictly <= 700 chars for every role and omit heavy schemas", () => {
@@ -86,8 +87,10 @@ test("L0 core kernels stay strictly <= 700 chars for every role and omit heavy s
     );
     // Must keep capability index without dumping verbose browser/automation/MR details
     assert.match(l0, /按需能力/);
+    assert.match(l0, /locked_use/);
     assert.match(l0, /group-actions/);
     assert.equal(l0.includes("WORKBENCH_BROWSER_CTL"), false);
+    assert.equal(l0.includes("WORKBENCH_LOCKED_USE_CTL"), false);
     assert.equal(l0.includes("create_automation"), false);
     assert.equal(l0.includes("prepare_mr_worktree"), false);
     assert.equal(l0.includes("mr_control"), false);
@@ -310,8 +313,8 @@ test("compileRoleSystemPrompt respects workspace instructions, permissionMode, e
     triggerPrompt: "你好",
     compactMode: false,
   });
-  assert.equal(fullFallback.neededPacks.length, 7);
-  assert.equal(fullFallback.newlyInjectedPacks.length, 7);
+  assert.equal(fullFallback.neededPacks.length, 8);
+  assert.equal(fullFallback.newlyInjectedPacks.length, 8);
 });
 
 test("compileIncrementalCapabilityPrompt injects newly triggered L1 packs once on warm sessions", () => {
@@ -717,4 +720,156 @@ test("All 6 role variants enforce AI-full-execution, bold root-cause design, end
   }).prompt;
   assert.match(mrPackPrompt, /核准全绿后遵守合并前汇报确认门禁/);
   assert.match(mrPackPrompt, /仅本 MR 显式授权免确认直合且自动合并开启时/);
+});
+
+test("LOCKED_USE L1 capability pack triggers accurately, avoids false positives, links with locked screen, and deduplicates incrementally", () => {
+  // 1. Trigger prompts cover CLI/MCP/GUI/lock-screen/privacy-curtain/external-browser cues
+  const positivePrompts = [
+    "cua-driver 执行点击时提示 screen_locked",
+    "检查 CGSSessionScreenIsLocked 并调用 WORKBENCH_LOCKED_USE_CTL",
+    "排查 locked_use 策略与 lockedUse 状态同步",
+    "当前 Mac 锁屏了，需要自动解锁并开启防窥隐私屏",
+    "防窥屏和防窥遮罩为什么没亮起来",
+    "请操控外部 Chrome 完成回归测试",
+    "打开外部浏览器进行桌面操控与 GUI 自动化验证",
+    "调用 launch_app 和 bring_to_front 切换目标窗口",
+    "请帮我解锁当前 Mac 屏幕",
+    "Mac 自动解锁功能为什么没生效",
+  ];
+  for (const prompt of positivePrompts) {
+    const packs = detectNeededCapabilities({
+      chat: BASE_CHAT,
+      member: BASE_CHAT.members[1],
+      triggerPrompt: prompt,
+    });
+    assert.equal(packs.has(CAPABILITY_PACKS.LOCKED_USE), true, `Expected locked_use for: ${prompt}`);
+  }
+
+  // 2. Plain Q&A, pure backend coding, and non-desktop "解锁" wording must NOT false-trigger
+  const negativePrompts = [
+    "Node 22 原生 ESM 和 CommonJS 的主要差异是什么？",
+    "给 src/utils/date.mjs 补一个格式化函数并写单元测试",
+    "实现 Redis 分布式锁的获取和解锁逻辑",
+    "实现加锁和解锁逻辑",
+    "帮玩家解锁新技能和关卡成就",
+    "排查 Redis setnx 死锁后怎么解锁",
+    "用户账号连续输错密码被锁定，后台怎么解锁用户",
+    "MySQL 表被锁了，怎么解锁",
+    "帮我看看 iOS 代码里指纹解锁的逻辑",
+    "帮我写一个 React 表单组件，支持自动解锁编辑按钮",
+    "优化 SQL 查询并排查 HTTP 500 报错",
+    "打开 https://demo-chat.localhost 排查 console 报错并截屏",
+  ];
+  for (const prompt of negativePrompts) {
+    const packs = detectNeededCapabilities({
+      chat: BASE_CHAT,
+      member: BASE_CHAT.members[1],
+      triggerPrompt: prompt,
+    });
+    assert.equal(packs.has(CAPABILITY_PACKS.LOCKED_USE), false, `Unexpected locked_use for: ${prompt}`);
+  }
+
+  // 3. pluginHints containing WORKBENCH_LOCKED_USE_CTL or workbench_locked_use_ trigger pack
+  const fromCtlHint = detectNeededCapabilities({
+    chat: BASE_CHAT,
+    member: BASE_CHAT.members[0],
+    triggerPrompt: "继续当前任务",
+    pluginHints: ["- 可调用 $WORKBENCH_LOCKED_USE_CTL status"],
+  });
+  assert.equal(fromCtlHint.has(CAPABILITY_PACKS.LOCKED_USE), true);
+
+  const fromMcpHint = detectNeededCapabilities({
+    chat: BASE_CHAT,
+    member: BASE_CHAT.members[1],
+    triggerPrompt: "继续当前任务",
+    pluginHints: ["- MCP: workbench_locked_use_acquire"],
+  });
+  assert.equal(fromMcpHint.has(CAPABILITY_PACKS.LOCKED_USE), true);
+
+  // 4. lockedUseStatus linkage: only auto-injects when enabled=true && screenLocked=true && BROWSER pack active
+  const linkedBoth = detectNeededCapabilities({
+    chat: BASE_CHAT,
+    member: BASE_CHAT.members[1],
+    triggerPrompt: "打开 https://demo-chat.localhost 检查页面截屏",
+    lockedUseStatus: { enabled: true, screenLocked: true },
+  });
+  assert.equal(linkedBoth.has(CAPABILITY_PACKS.BROWSER), true);
+  assert.equal(linkedBoth.has(CAPABILITY_PACKS.LOCKED_USE), true);
+
+  const disabledStatus = detectNeededCapabilities({
+    chat: BASE_CHAT,
+    member: BASE_CHAT.members[1],
+    triggerPrompt: "打开 https://demo-chat.localhost 检查页面截屏",
+    lockedUseStatus: { enabled: false, screenLocked: true },
+  });
+  assert.equal(disabledStatus.has(CAPABILITY_PACKS.BROWSER), true);
+  assert.equal(disabledStatus.has(CAPABILITY_PACKS.LOCKED_USE), false);
+
+  const unlockedStatus = detectNeededCapabilities({
+    chat: BASE_CHAT,
+    member: BASE_CHAT.members[1],
+    triggerPrompt: "打开 https://demo-chat.localhost 检查页面截屏",
+    lockedUseStatus: { enabled: true, screenLocked: false },
+  });
+  assert.equal(unlockedStatus.has(CAPABILITY_PACKS.BROWSER), true);
+  assert.equal(unlockedStatus.has(CAPABILITY_PACKS.LOCKED_USE), false);
+
+  const noBrowserStatus = detectNeededCapabilities({
+    chat: BASE_CHAT,
+    member: BASE_CHAT.members[1],
+    triggerPrompt: "给 src/math.mjs 补充单元测试",
+    lockedUseStatus: { enabled: true, screenLocked: true },
+  });
+  assert.equal(noBrowserStatus.has(CAPABILITY_PACKS.BROWSER), false);
+  assert.equal(noBrowserStatus.has(CAPABILITY_PACKS.LOCKED_USE), false);
+
+  // 5. Full pack rendering & incremental injection deduplication across moderator and sub-role
+  for (const member of [BASE_CHAT.members[0], BASE_CHAT.members[1]]) {
+    const compiled = compileRoleSystemPrompt({
+      chat: BASE_CHAT,
+      member,
+      triggerPrompt: "打开 https://demo-chat.localhost 截屏验证",
+      lockedUseStatus: { enabled: true, screenLocked: true },
+    });
+    assert.ok(compiled.newlyInjectedPacks.includes(CAPABILITY_PACKS.LOCKED_USE));
+    assert.match(compiled.prompt, /【L1 能力包 · 锁屏受控解锁与隐私屏】/);
+    assert.match(compiled.prompt, /\$WORKBENCH_LOCKED_USE_CTL/);
+    assert.match(compiled.prompt, /acquire --reason/);
+    assert.match(compiled.prompt, /release \[--reason/);
+    assert.match(compiled.prompt, /workbench_locked_use_status/);
+    assert.match(compiled.prompt, /workbench_locked_use_acquire/);
+    assert.match(compiled.prompt, /workbench_locked_use_release/);
+    assert.match(compiled.prompt, /autoUnlockForAgentGui=true/);
+    assert.match(compiled.prompt, /HUMAN_TAKEOVER_COOLDOWN/);
+    assert.match(compiled.prompt, /AUTO_UNLOCK_SUPPRESSED/);
+    assert.match(compiled.prompt, /LOCKED_USE_DISABLED/);
+    assert.match(compiled.prompt, /AGENT_GUI_UNLOCK_DISABLED/);
+    assert.match(compiled.prompt, /READONLY_FORBIDDEN/);
+    assert.match(compiled.prompt, /login\.keychain-db/);
+    assert.match(compiled.prompt, /alreadyUnlockedByUser:true/);
+
+    // Second turn must NOT re-inject locked_use
+    const injected = new Set(compiled.newlyInjectedPacks);
+    const incAgain = compileIncrementalCapabilityPrompt({
+      chat: BASE_CHAT,
+      member,
+      triggerPrompt: "继续处理锁屏与外部 Chrome 操控",
+      injectedPacks: injected,
+      lockedUseStatus: { enabled: true, screenLocked: true },
+    });
+    assert.equal(incAgain.prompt, "");
+    assert.deepEqual(incAgain.newlyInjectedPacks, []);
+  }
+
+  // Warm session transitions from unlocked to locked -> incrementally injects locked_use once
+  const warmInjected = new Set([CAPABILITY_PACKS.BROWSER, CAPABILITY_PACKS.PREVIEW]);
+  const incLocked = compileIncrementalCapabilityPrompt({
+    chat: BASE_CHAT,
+    member: BASE_CHAT.members[2],
+    triggerPrompt: "继续验收页面截屏",
+    injectedPacks: warmInjected,
+    lockedUseStatus: { enabled: true, screenLocked: true },
+  });
+  assert.deepEqual(incLocked.newlyInjectedPacks, [CAPABILITY_PACKS.LOCKED_USE]);
+  assert.match(incLocked.prompt, /【L1 能力包 · 锁屏受控解锁与隐私屏】/);
 });

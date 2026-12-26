@@ -112,6 +112,36 @@ test("semantic validator reports all invalid fields and suggestions in a single 
     listConflict.errors.map((e) => e.code).sort(),
     ["CONFLICTING_OPTIONS", "OUT_OF_RANGE"],
   );
+
+  const luStatusBad = validateToolArguments("workbench_locked_use_status", { extra: true });
+  assert.equal(luStatusBad.valid, false);
+  assert.equal(luStatusBad.errors[0].code, "UNKNOWN_FIELD");
+
+  const luAcqBad = validateToolArguments("workbench_locked_use_acquire", {
+    chatId: " ",
+    ttlMinutes: 0,
+    bogus: 1,
+  });
+  assert.equal(luAcqBad.valid, false);
+  const luFields = luAcqBad.errors.map((e) => e.field);
+  assert.ok(luFields.includes("chatId"));
+  assert.ok(luFields.includes("memberId"));
+  assert.ok(luFields.includes("ttlMinutes"));
+  assert.ok(luFields.includes("bogus"));
+
+  const luRelOk = validateToolArguments("workbench_locked_use_release", {
+    chatId: "chat_1",
+    memberId: "mem_1",
+    leaseId: "agent_gui:chat_1:mem_1",
+    reason: "done",
+  });
+  assert.equal(luRelOk.valid, true);
+  assert.deepEqual(luRelOk.args, {
+    chatId: "chat_1",
+    memberId: "mem_1",
+    leaseId: "agent_gui:chat_1:mem_1",
+    reason: "done",
+  });
 });
 
 test("LocalMcpSocketServer enforces 0o600 permissions, cleans stale socket, and exposes client snippets", async () => {
@@ -190,6 +220,25 @@ test("end-to-end stdio MCP server round-trip over Unix Domain Socket with idempo
         sentMessages.push(args);
         return { accepted: true, turnId: `turn_${sentMessages.length}`, channel: "local-mcp" };
       },
+      getLockedUseStatus: async () => ({
+        ok: true,
+        enabled: true,
+        autoUnlockForAgentGui: true,
+        ready: true,
+        activeLeaseCount: 0,
+      }),
+      acquireLockedUse: async (args) => ({
+        ok: true,
+        leaseId: `agent_gui:${args.chatId}:${args.memberId}`,
+        activeLeaseCount: 1,
+      }),
+      releaseLockedUse: async (args) => ({
+        ok: true,
+        released: true,
+        relocked: true,
+        leaseId: args.leaseId || `agent_gui:${args.chatId}:${args.memberId}`,
+        activeLeaseCount: 0,
+      }),
     },
   });
 
@@ -247,6 +296,27 @@ test("end-to-end stdio MCP server round-trip over Unix Domain Socket with idempo
       arguments: { unreadOnly: true, limit: 5 },
     });
     assert.equal(parseTool(inboxRes).items.length, 1);
+
+    const luStatusRes = await client.request("tools/call", {
+      name: "workbench_locked_use_status",
+      arguments: {},
+    });
+    assert.equal(luStatusRes.result.isError, false);
+    assert.equal(parseTool(luStatusRes).autoUnlockForAgentGui, true);
+
+    const luAcqRes = await client.request("tools/call", {
+      name: "workbench_locked_use_acquire",
+      arguments: { chatId: "chat_1", memberId: "m1", reason: "gui check", ttlMinutes: 5 },
+    });
+    assert.equal(luAcqRes.result.isError, false);
+    assert.equal(parseTool(luAcqRes).leaseId, "agent_gui:chat_1:m1");
+
+    const luRelRes = await client.request("tools/call", {
+      name: "workbench_locked_use_release",
+      arguments: { chatId: "chat_1", memberId: "m1", reason: "done" },
+    });
+    assert.equal(luRelRes.result.isError, false);
+    assert.equal(parseTool(luRelRes).relocked, true);
 
     // Multi-field semantic validation catches all errors upfront
     const invalidSend = await client.request("tools/call", {

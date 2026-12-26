@@ -371,6 +371,12 @@ export class LocalMcpSocketServer {
           ok: false,
           code: err?.code || "TOOL_EXECUTION_FAILED",
           message: err?.message || String(err),
+          ...(err?.cooldownUntil !== undefined ? { cooldownUntil: err.cooldownUntil } : {}),
+          ...(err?.cooldownRemainingMs !== undefined
+            ? { cooldownRemainingMs: err.cooldownRemainingMs }
+            : {}),
+          ...(err?.cooldownReason !== undefined ? { cooldownReason: err.cooldownReason } : {}),
+          ...(err?.cooldown !== undefined ? { cooldown: err.cooldown } : {}),
         },
       };
     }

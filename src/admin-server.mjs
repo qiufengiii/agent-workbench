@@ -48,7 +48,12 @@ import {
   LockedUseManager,
   normalizeLockedUseConfig,
 } from "./locked-use-manager.mjs";
-import { handleLockedUseRoute } from "./locked-use-routes.mjs";
+import {
+  executeAgentLockedUseAcquire,
+  executeAgentLockedUseRelease,
+  executeAgentLockedUseStatus,
+  handleLockedUseRoute,
+} from "./locked-use-routes.mjs";
 import { createWebPushManager } from "./web-push-manager.mjs";
 import { ensureSocketErrorGuard, writeHttpRejection } from "./ws-codec.mjs";
 import {
@@ -3269,6 +3274,37 @@ export function createAdminServer(options = {}) {
           });
           return { accepted: true, ...res };
         },
+        getLockedUseStatus: async () => {
+          const res = executeAgentLockedUseStatus({ lockedUseManager });
+          if (!res.ok) throw Object.assign(new Error(res.error || "Locked Use unavailable"), { code: res.code, statusCode: res.statusCode });
+          return { ok: true, ...res.status };
+        },
+        acquireLockedUse: async ({ chatId, memberId, reason, ttlMinutes } = {}) => {
+          const res = await executeAgentLockedUseAcquire({
+            lockedUseManager, collabChats, getBrowserStreamWsServer: () => browserStreamWsServer,
+            chatId, memberId, reason, ttlMinutes,
+          });
+          if (!res.ok) {
+            throw Object.assign(new Error(res.error || "Locked Use acquire failed"), {
+              code: res.code,
+              statusCode: res.statusCode,
+              ...(res.cooldownUntil !== undefined ? { cooldownUntil: res.cooldownUntil } : {}),
+              ...(res.cooldownRemainingMs !== undefined ? { cooldownRemainingMs: res.cooldownRemainingMs } : {}),
+              ...(res.cooldownReason !== undefined ? { cooldownReason: res.cooldownReason } : {}),
+              ...(res.cooldown !== undefined ? { cooldown: res.cooldown } : {}),
+            });
+          }
+          const { statusCode: _sc, ...payload } = res;
+          return payload;
+        },
+        releaseLockedUse: async ({ chatId, memberId, leaseId, reason } = {}) => {
+          const res = await executeAgentLockedUseRelease({
+            lockedUseManager, chatId, memberId, leaseId, reason,
+          });
+          if (!res.ok) throw Object.assign(new Error(res.error || "Locked Use release failed"), { code: res.code, statusCode: res.statusCode });
+          const { statusCode: _sc, ...payload } = res;
+          return payload;
+        },
       },
     });
 
@@ -4079,6 +4115,8 @@ export function createAdminServer(options = {}) {
     resourceManager,
     browserBridge,
     browserWatcher,
+    lockedUseManager,
+    ensureRemoteBrowserLockedUseLease,
     memoryStore,
     memoryDistiller,
     workspaceStore,
@@ -8508,6 +8546,7 @@ export function createAdminServer(options = {}) {
         readJsonBody,
         sendJson,
         lockedUseManager,
+        collabChats,
         getRawConfig: () => rawConfig,
         saveAndReloadConfig,
         getBrowserStreamWsServer: () => browserStreamWsServer,

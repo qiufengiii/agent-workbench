@@ -23,6 +23,7 @@ export const DEFAULT_LOCKED_USE_CONFIG = Object.freeze({
   autoUnlockForAutomations: true,
   autoUnlockForRemoteBrowser: true,
   autoUnlockForRemoteChat: false,
+  autoUnlockForAgentGui: true,
   curtainStyle: "black",
   maxSessionMinutes: 30,
   idleRelockMinutes: 5,
@@ -67,6 +68,10 @@ export function normalizeLockedUseConfig(raw, fallback = DEFAULT_LOCKED_USE_CONF
     autoUnlockForRemoteChat: toBool(
       src.autoUnlockForRemoteChat,
       toBool(base.autoUnlockForRemoteChat, DEFAULT_LOCKED_USE_CONFIG.autoUnlockForRemoteChat),
+    ),
+    autoUnlockForAgentGui: toBool(
+      src.autoUnlockForAgentGui,
+      toBool(base.autoUnlockForAgentGui, DEFAULT_LOCKED_USE_CONFIG.autoUnlockForAgentGui),
     ),
     curtainStyle,
     maxSessionMinutes: toClampedInt(
@@ -121,6 +126,7 @@ export function validateLockedUseConfigPatch(patch, currentConfig = DEFAULT_LOCK
     "autoUnlockForAutomations",
     "autoUnlockForRemoteBrowser",
     "autoUnlockForRemoteChat",
+    "autoUnlockForAgentGui",
     "relockOnTaskFinish",
     "virtualDisplayFallback",
   ]) {

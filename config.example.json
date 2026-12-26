@@ -190,6 +190,7 @@
     "autoUnlockForAutomations": true,
     "autoUnlockForRemoteBrowser": true,
     "autoUnlockForRemoteChat": false,
+    "autoUnlockForAgentGui": true,
     "curtainStyle": "black",
     "maxSessionMinutes": 30,
     "idleRelockMinutes": 5,

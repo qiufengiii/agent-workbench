@@ -28,6 +28,7 @@
     autoUnlockForAutomations: true,
     autoUnlockForRemoteBrowser: true,
     autoUnlockForRemoteChat: false,
+    autoUnlockForAgentGui: true,
     curtainStyle: "black",
     maxSessionMinutes: 30,
     idleRelockMinutes: 5,
@@ -97,6 +98,7 @@
       autoUnlockForAutomations: typeof src.autoUnlockForAutomations === "boolean" ? src.autoUnlockForAutomations : DEFAULT_CONFIG.autoUnlockForAutomations,
       autoUnlockForRemoteBrowser: typeof src.autoUnlockForRemoteBrowser === "boolean" ? src.autoUnlockForRemoteBrowser : DEFAULT_CONFIG.autoUnlockForRemoteBrowser,
       autoUnlockForRemoteChat: typeof src.autoUnlockForRemoteChat === "boolean" ? src.autoUnlockForRemoteChat : DEFAULT_CONFIG.autoUnlockForRemoteChat,
+      autoUnlockForAgentGui: typeof src.autoUnlockForAgentGui === "boolean" ? src.autoUnlockForAgentGui : DEFAULT_CONFIG.autoUnlockForAgentGui,
       curtainStyle: src.curtainStyle === "wallpaper" ? "wallpaper" : "black",
       maxSessionMinutes: Number.isFinite(Number(src.maxSessionMinutes))
         ? Math.min(240, Math.max(1, Math.round(Number(src.maxSessionMinutes))))
@@ -539,6 +541,10 @@
               <div class="toggle-title">远程对话自动解锁</div>
             </label>
             <label class="toggle-row">
+              <input type="checkbox" data-lu-field="autoUnlockForAgentGui"${d.autoUnlockForAgentGui ? " checked" : ""} />
+              <div class="toggle-title">Agent 桌面任务自动解锁</div>
+            </label>
+            <label class="toggle-row">
               <input type="checkbox" data-lu-field="relockOnTaskFinish"${d.relockOnTaskFinish ? " checked" : ""} />
               <div class="toggle-title">任务结束立即回锁</div>
             </label>
@@ -679,6 +685,7 @@
         autoUnlockForAutomations: Boolean(state.draft.autoUnlockForAutomations),
         autoUnlockForRemoteBrowser: Boolean(state.draft.autoUnlockForRemoteBrowser),
         autoUnlockForRemoteChat: Boolean(state.draft.autoUnlockForRemoteChat),
+        autoUnlockForAgentGui: Boolean(state.draft.autoUnlockForAgentGui),
         curtainStyle: state.draft.curtainStyle === "wallpaper" ? "wallpaper" : "black",
         maxSessionMinutes: Number(state.draft.maxSessionMinutes),
         idleRelockMinutes: Number(state.draft.idleRelockMinutes),

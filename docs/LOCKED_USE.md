@@ -195,3 +195,37 @@ sudo bash macos/locked-use-plugin/uninstall.sh --restore-apple-default
    sudo bash macos/locked-use-plugin/uninstall.sh --restore-apple-default
    ```
    确认 `security authorizationdb read system.login.screensaver` 仅包含 `use-login-window-ui` 且 `k-of-n` 为 `1`。
+
+## 7. Agent 受控解锁与隐私屏调用
+
+当用户显式开启 `lockedUse.enabled` 后，Agent 可通过独立开关 `lockedUse.autoUnlockForAgentGui`（boolean，默认 `true`；总开关 `enabled` 仍严格默认 `false`）在锁屏状态下受控申请解锁并启用防窥隐私屏（对截屏与点击透明）。设置面板「触发策略与时长」提供对应的「Agent 桌面任务自动解锁」开关。
+
+### 按需能力包注入（L1 `locked_use`）
+
+Prompt 引擎已将 L1 能力包抽离至 `src/collab/capability-packs.mjs`，新增 `CAPABILITY_PACKS.LOCKED_USE = "locked_use"`。为避免普通问答或纯后端开发任务膨胀上下文，仅在以下任一条件成立时按需注入 `【L1 能力包 · 锁屏受控解锁与隐私屏】`（同一会话内自动去重）：
+
+1. 任务文本命中锁屏/解锁/隐私屏/防窥遮罩、外部浏览器/Chrome、`cua-driver`、`screen_locked`、`CGSSessionScreenIsLocked`、`WORKBENCH_LOCKED_USE_CTL`、`locked_use`/`lockedUse`、桌面操控/GUI 自动化或 `launch_app`/`bring_to_front` 等触发词；
+2. `pluginHints` 包含 `WORKBENCH_LOCKED_USE_CTL` 或 `workbench_locked_use_`；
+3. 当前状态满足 `lockedUseStatus.enabled === true && lockedUseStatus.screenLocked === true` 且已命中 `browser` 能力包。
+
+### CLI 与 Local MCP 契约
+
+主管理与所有子角色运行时均自动注入 `WORKBENCH_LOCKED_USE_CTL`（与 `WORKBENCH_BRIDGE_URL`、`WORKBENCH_CHAT_ID`、`WORKBENCH_MEMBER_ID` 同注），同时暴露对应 Local MCP 工具：
+
+| 操作 | CLI 用法 | Local MCP 工具 |
+| --- | --- | --- |
+| 查询状态 | `node "$WORKBENCH_LOCKED_USE_CTL" status` | `workbench_locked_use_status` |
+| 申请解锁与隐私屏 | `node "$WORKBENCH_LOCKED_USE_CTL" acquire --reason "..." [--ttl <min>]` | `workbench_locked_use_acquire` |
+| 释放租约并回锁 | `node "$WORKBENCH_LOCKED_USE_CTL" release [--reason "..."]` | `workbench_locked_use_release` |
+
+### 权限、冷却期与返回码边界
+
+- **推荐流程**：外部浏览器或 `cua-driver` 遇到 `screen_locked` 或执行桌面操作前，先调用 `status`，确认 `screenLocked=true && enabled=true && autoUnlockForAgentGui=true && ready=true` 后再调用 `acquire`。
+- **`403` 拒绝语义**：`LOCKED_USE_DISABLED`（总开关未启用）、`AGENT_GUI_UNLOCK_DISABLED`（Agent 桌面任务自动解锁已关闭）、`READONLY_FORBIDDEN`（只读成员禁止申请解锁）。
+- **`409` 抑制语义**：`HUMAN_TAKEOVER_COOLDOWN`（处于人工接管冷却期内）、`AUTO_UNLOCK_SUPPRESSED`（手动锁屏抑制自动解锁）。
+- **`alreadyUnlockedByUser: true`**：表示主人当前正在使用桌面，系统不建立 Agent 租约且后续不触发自动回锁。
+- **安全红线与钥匙串边界**：遇 `403` 或 `409` 必须立即停止桌面操作并如实回报主人，严禁绕过锁屏或探测系统认证；受控解锁期间 `login.keychain-db` 仍保持锁定状态边界。
+
+### 任务结束自动回锁兜底
+
+Agent 完成桌面操作后应立即调用 `release` 主动释放租约。除主动释放外，系统还在回合结束、任务中止或成员移出等生命周期节点自动清理残留租约并按策略触发回锁，避免长时间停留在未锁屏状态。
