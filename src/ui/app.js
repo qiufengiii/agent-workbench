@@ -7505,77 +7505,42 @@ function renderNewChatPane(container) {
   });
 
   const submitNewChat = async () => {
-    if (state.newChat.submitting) return;
-    t3Ctrl?.cancelVoiceRefine?.();
-    t3Ctrl?.stopVoice?.();
+    if (state.newChat.submitting || _sendingDraftKeys.has(draftKey)) return;
+    t3Ctrl?.cancelVoiceRefine?.(); t3Ctrl?.stopVoice?.({ triggerRefine: false, cancelRefine: true });
     newMentionCtrl.close();
-    const liveInput = container.querySelector("[data-composer-input]");
-    const text = (
-      liveInput && liveInput.getAttribute("data-draft-key") === draftKey
-        ? liveInput.value
-        : state.drafts.get(draftKey) || ""
-    ).trim();
-    const attachments = getDraftAttachments(draftKey);
+    const liveInp = resolveLiveComposerInputs(draftKey, container)[0];
+    const text = (liveInp ? liveInp.value : state.drafts.get(draftKey) || "").trim();
+    const attachments = [...getDraftAttachments(draftKey)];
     if (!text && !attachments.length) return;
-
+    const composerContexts = window.WorkbenchComposerPro?.getDraftContexts?.(draftKey) || [];
     const curEff = getEffectiveNewChatSettings();
-    state.newChat.submitting = true;
+    _sendingDraftKeys.add(draftKey); state.newChat.submitting = true;
+    clearComposerDraft(draftKey, { container, clearAttachments: true, clearContexts: true });
     renderWorkspace();
-
     try {
-      const effectiveSubmitWsId =
-        curEff.workspaceId === WORKSPACE_NONE
-          ? WORKSPACE_NONE
-          : curEff.workspaceId || "";
-      const composerContexts = window.WorkbenchComposerPro?.getDraftContexts?.(draftKey) || [];
+      const effectiveSubmitWsId = curEff.workspaceId === WORKSPACE_NONE ? WORKSPACE_NONE : curEff.workspaceId || "";
       const delivery = window.WorkbenchComposerPro?.getDeliveryMode?.() || "queue";
       const res = await api("/api/chats", {
         method: "POST",
         body: JSON.stringify({
-          workspaceId: effectiveSubmitWsId,
-          defaultCwd: curEff.cwd,
-          initialRoles: [...state.newChat.roles],
-          initialPrompt: text,
-          initialAttachments: attachments.map(({ localText, ...rest }) => rest),
-          composerContexts,
-          delivery,
-          ...(state.newChat?.permissionMode ? { permissionMode: state.newChat.permissionMode } : {}),
-          requestId: makeClientRequestId(),
-          provider: curEff.provider,
-          moderatorProvider: curEff.provider,
-          model: curEff.model,
-          moderatorModel: curEff.model,
-          effort: curEff.effort || "",
-          moderatorEffort: curEff.effort || "",
-          mode: curEff.mode || "auto",
-          moderatorMode: curEff.mode || "auto",
+          workspaceId: effectiveSubmitWsId, defaultCwd: curEff.cwd, initialRoles: [...state.newChat.roles],
+          initialPrompt: text, initialAttachments: attachments.map(({ localText, ...rest }) => rest),
+          composerContexts, delivery, ...(state.newChat?.permissionMode ? { permissionMode: state.newChat.permissionMode } : {}),
+          requestId: makeClientRequestId(), provider: curEff.provider, moderatorProvider: curEff.provider,
+          model: curEff.model, moderatorModel: curEff.model, effort: curEff.effort || "", moderatorEffort: curEff.effort || "",
+          mode: curEff.mode || "auto", moderatorMode: curEff.mode || "auto",
         }),
       });
-      const curInput = container.querySelector("[data-composer-input]");
-      if (curInput && curInput.getAttribute("data-draft-key") === draftKey) {
-        curInput.value = "";
-      }
-      state.drafts.delete(draftKey);
-      window.WorkbenchComposerPro?.clearDraftContexts?.(draftKey);
-      window.WorkbenchComposerSnippets?.clearDraft?.(draftKey);
-      setDraftAttachments(draftKey, []);
-      state.newChat.roles.clear();
-      state.newChat.submitting = false;
+      state.newChat.roles.clear(); _sendingDraftKeys.delete(draftKey); state.newChat.submitting = false;
       if (res.chat) {
-        if (res.chat.workspaceId && res.chat.workspaceId !== WORKSPACE_NONE) {
-          uncollapseWorkspace(res.chat.workspaceId);
-        } else if (res.chat.workspaceId === WORKSPACE_NONE) {
-          uncollapseWorkspace("__ungrouped__");
-        }
-        upsertChatInState(res.chat);
-        navigateTo({ kind: "chat", id: res.chat.id }, { force: true });
-      } else {
-        renderWorkspace();
-      }
+        if (res.chat.workspaceId && res.chat.workspaceId !== WORKSPACE_NONE) uncollapseWorkspace(res.chat.workspaceId);
+        else if (res.chat.workspaceId === WORKSPACE_NONE) uncollapseWorkspace("__ungrouped__");
+        upsertChatInState(res.chat); navigateTo({ kind: "chat", id: res.chat.id }, { force: true });
+      } else renderWorkspace();
     } catch (err) {
-      state.newChat.submitting = false;
-      renderWorkspace();
-      showToast(`创建失败: ${err.message}`, true);
+      _sendingDraftKeys.delete(draftKey); state.newChat.submitting = false;
+      restoreComposerDraftIfEmpty(draftKey, text, { container, attachments, contexts: composerContexts });
+      renderWorkspace(); showToast(`创建失败: ${err.message}`, true);
     }
   };
 
@@ -9062,13 +9027,19 @@ function renderLiveProgressBlockHtml(chat, m) {
   const stepsExpanded = hasSteps && !state.liveStepsCollapsed?.has(stepKey);
   if (targetPct !== null) state.liveLastPercent.set(stepKey, targetPct);
   const headline = formatMemberStepHeadline(prog) || (hasActiveVer ? (ver.status === "retrying" ? "自检未达预期，自动续跑中" : ver.status === "checking" ? "正在核验执行结果" : ver.summary || "处理中") : "处理中");
-  const hasRatio = Boolean(prog && prog.totalSteps > 0 && prog.currentStepIndex > 0 && prog.status !== "done");
-  const pctParts = [];
-  if (hasRatio) pctParts.push(`${prog.currentStepIndex}/${prog.totalSteps}`);
-  if (targetPct !== null) pctParts.push(`${targetPct}%`);
-  const pctLabel = pctParts.join(" · ");
-  const stepTitle = hasRatio ? prog.currentStepTitle || prog.currentDetail || "处理中" : headline;
-  const remText = prog?.remainingSummary && prog.remainingSummary !== headline && prog.remainingSummary !== stepTitle ? prog.remainingSummary : "";
+  const hasRatio = Boolean(hasSteps && prog.totalSteps > 0);
+  const ratioLabel = hasRatio
+    ? `${prog.status === "done" ? prog.totalSteps : prog.currentStepIndex > 0 ? prog.currentStepIndex : prog.completedSteps}/${prog.totalSteps}`
+    : "";
+  const pctLabel = hasSteps ? ratioLabel : targetPct !== null ? `${targetPct}%` : "";
+  const stepTitle =
+    hasRatio && prog.status !== "done" && prog.currentStepIndex > 0
+      ? prog.currentStepTitle || prog.currentDetail || "处理中"
+      : headline;
+  const remText =
+    !hasSteps && prog?.remainingSummary && prog.remainingSummary !== headline && prog.remainingSummary !== stepTitle
+      ? prog.remainingSummary
+      : "";
   const showVerNote = Boolean(
     ver &&
       (ver.status === "retrying" || ver.status === "checking" || ver.status === "failed") &&
@@ -14619,22 +14590,63 @@ function renderT3ComposerHtml({
     </div>`;
 }
 
+const _sendingDraftKeys = new Set();
+function resolveLiveComposerInputs(draftKey, container = null) {
+  const key = String(draftKey || "").trim(), seen = new Set(), out = [];
+  const add = (el) => { if (el && el.isConnected !== false && !seen.has(el) && el.getAttribute?.("data-draft-key") === key) { seen.add(el); out.push(el); } };
+  if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") document.querySelectorAll("[data-composer-input]").forEach(add);
+  add(container?.querySelector?.("[data-composer-input]"));
+  return out;
+}
+function setLiveComposerButtonsSending(draftKey, sending, container = null) {
+  const key = String(draftKey || "").trim();
+  const apply = (btn) => { if (!btn) return; if (sending) { if (btn.dataset) btn.dataset.sending = "1"; btn.disabled = true; } else if (btn.dataset) delete btn.dataset.sending; };
+  if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") document.querySelectorAll("[data-composer-input]").forEach((inp) => { if (inp.getAttribute?.("data-draft-key") === key) apply(inp.closest?.("[data-t3-box]")?.querySelector?.(".send-circle-btn")); });
+  apply(container?.querySelector?.("[data-send-chat], [data-send-ar], [data-send-new-chat]"));
+}
+function clearComposerDraft(draftKey, { container = null, chatId = "", clearAttachments = false, clearContexts = false, clearMention = false, clearReplyTo = false } = {}) {
+  const key = String(draftKey || "").trim(), cid = chatId || (key.startsWith("chat:") ? key.slice(5) : "");
+  const live = cid ? state.chatComposerCtrls.get(cid) : null;
+  live?.t3Ctrl?.cancelVoiceRefine?.(); live?.t3Ctrl?.stopVoice?.({ triggerRefine: false, cancelRefine: true });
+  window.WorkbenchComposerSnippets?.clearDraft?.(key);
+  if (clearContexts) window.WorkbenchComposerPro?.clearDraftContexts?.(key);
+  state.drafts.set(key, "");
+  if (clearAttachments) setDraftAttachments(key, []);
+  if (clearMention && cid) state.chatSelectedMentions.delete(cid);
+  if (clearReplyTo && cid) state.chatReplyTo.delete(cid);
+  for (const inp of resolveLiveComposerInputs(key, container)) { inp.value = ""; autoResizeTextarea(inp); }
+  live?.refreshRoutePreview?.(); live?.t3Ctrl?.refreshAttachments?.(); live?.t3Ctrl?.syncExpandBtnVisibility?.(); live?.t3Ctrl?.syncVoiceUi?.();
+  if (clearContexts) live?.t3Ctrl?.refreshComposerPro?.();
+  syncComposerSendStateForDraft(key);
+}
+function restoreComposerDraftIfEmpty(draftKey, rawText, { container = null, chatId = "", attachments = null, replyTo = null, comments = null, contexts = null } = {}) {
+  const key = String(draftKey || "").trim(), cid = chatId || (key.startsWith("chat:") ? key.slice(5) : "");
+  const inputs = resolveLiveComposerInputs(key, container);
+  if (String(state.drafts.get(key) || "") || inputs.some((el) => String(el.value || ""))) return false;
+  state.drafts.set(key, rawText);
+  if (rawText) window.WorkbenchComposerSnippets?.saveDraft?.(key, rawText, { immediate: true });
+  for (const inp of inputs) { inp.value = rawText; autoResizeTextarea(inp); }
+  if (Array.isArray(attachments)) setDraftAttachments(key, attachments);
+  if (replyTo && cid) state.chatReplyTo.set(cid, replyTo);
+  if (Array.isArray(comments) && comments.length) { const sc = window.WorkbenchSelectionComment; sc?.setDraftComments?.(key, comments); sc?.syncComposerComments?.(container || (cid ? state.chatComposerCtrls.get(cid)?.container : null), key, { force: true }); }
+  if (Array.isArray(contexts) && contexts.length && window.WorkbenchComposerPro?.addDraftContext) for (const c of contexts) window.WorkbenchComposerPro.addDraftContext(key, c);
+  const live = cid ? state.chatComposerCtrls.get(cid) : null;
+  live?.refreshRoutePreview?.(); live?.t3Ctrl?.refreshAttachments?.(); live?.t3Ctrl?.syncExpandBtnVisibility?.(); live?.t3Ctrl?.syncVoiceUi?.();
+  if (Array.isArray(contexts) && contexts.length) live?.t3Ctrl?.refreshComposerPro?.();
+  syncComposerSendStateForDraft(key);
+  return true;
+}
 function syncComposerSendStateForDraft(draftKey) {
   const key = String(draftKey || "").trim();
   if (!key || typeof document === "undefined") return;
-  const hasAtt = getDraftAttachments(key).length > 0;
-  const hasComments = Boolean(window.WorkbenchSelectionComment?.hasDraftComments?.(key));
+  const hasAtt = getDraftAttachments(key).length > 0, hasComments = Boolean(window.WorkbenchSelectionComment?.hasDraftComments?.(key));
+  const locked = _sendingDraftKeys.has(key) || (key === "new-chat" && state.newChat.submitting);
   document.querySelectorAll("[data-composer-input]").forEach((inp) => {
     if (inp.getAttribute("data-draft-key") !== key) return;
-    const box = inp.closest?.("[data-t3-box]");
-    const sendBtn = box?.querySelector?.(".send-circle-btn");
+    const sendBtn = inp.closest?.("[data-t3-box]")?.querySelector?.(".send-circle-btn");
     if (!sendBtn) return;
-    if (sendBtn.dataset?.sending === "1" || (key === "new-chat" && state.newChat.submitting)) {
-      sendBtn.disabled = true;
-      return;
-    }
-    const hasText = Boolean(String(inp.value || "").trim());
-    sendBtn.disabled = !(hasText || hasAtt || hasComments);
+    if (sendBtn.dataset?.sending === "1" || locked) { sendBtn.disabled = true; return; }
+    sendBtn.disabled = !(String(inp.value || "").trim() || hasAtt || hasComments);
   });
 }
 
@@ -15988,13 +16000,10 @@ function bindT3Composer(
     if (!item) return;
     voiceCtrl?.cancelRefine?.();
     if (item.immediate) {
-      input.value = "";
-      state.drafts.set(draftKey, "");
-      autoResizeTextarea(input);
-      syncExpandBtnVisibility();
-      refreshCharMeta();
-      syncT3SendState();
-      onInputChange?.();
+      if (_sendingDraftKeys.has(draftKey)) return;
+      voiceCtrl?.stop?.({ triggerRefine: false, cancelRefine: true });
+      clearComposerDraft(draftKey, { container, chatId });
+      syncExpandBtnVisibility(); refreshCharMeta(); syncT3SendState(); onInputChange?.();
       await onSlashCommand?.(item.cmd.trim(), "");
       return;
     }
@@ -16103,43 +16112,32 @@ function bindT3Composer(
 
   const handleSubmit = async () => {
     voiceCtrl?.cancelRefine?.();
-    voiceCtrl?.stop?.();
-    const raw = input.value.trim();
-    // Intercept parameterized or bare slash commands when submitted
+    voiceCtrl?.stop?.({ triggerRefine: false, cancelRefine: true });
+    const liveInp = resolveLiveComposerInputs(draftKey, container)[0] || input;
+    const raw = String(liveInp?.value ?? "").trim();
     if (raw.startsWith("/") && onSlashCommand) {
       const m = raw.match(/^(\/[a-z-]+)(?:\s+([\s\S]*))?$/i);
       if (m) {
-        const cmd = m[1].toLowerCase();
-        const arg = (m[2] || "").trim();
+        const cmd = m[1].toLowerCase(), arg = (m[2] || "").trim();
         const known = getLiveCommands().find((c) => c.cmd.trim().toLowerCase() === cmd);
         if (known) {
           if (known.isTemplate && known.prompt) {
             const expanded = arg ? `${known.prompt}\n\n${arg}` : known.prompt;
-            input.value = expanded;
+            if (liveInp) liveInp.value = expanded;
             state.drafts.set(draftKey, expanded);
-            closeAllPopovers();
-            pushInputHistory(draftKey, expanded);
-            await onSend?.();
-            return;
+            closeAllPopovers(); pushInputHistory(draftKey, expanded);
+            await onSend?.(); return;
           }
+          if (_sendingDraftKeys.has(draftKey)) return;
           closeAllPopovers();
-          input.value = "";
-          state.drafts.set(draftKey, "");
-          autoResizeTextarea(input);
-          syncExpandBtnVisibility();
-          refreshCharMeta();
-          syncT3SendState();
-          onInputChange?.();
-          await onSlashCommand(cmd, arg);
-          return;
+          clearComposerDraft(draftKey, { container, chatId });
+          syncExpandBtnVisibility(); refreshCharMeta(); syncT3SendState(); onInputChange?.();
+          await onSlashCommand(cmd, arg); return;
         }
       }
     }
     closeAllPopovers();
-    if (raw) {
-      pushInputHistory(draftKey, raw);
-      window.WorkbenchComposerSnippets?.pushHistory?.(raw);
-    }
+    if (raw) { pushInputHistory(draftKey, raw); window.WorkbenchComposerSnippets?.pushHistory?.(raw); }
     await onSend?.();
   };
 
@@ -16280,7 +16278,7 @@ function bindT3Composer(
   });
 
   // Restore persisted draft when empty + attach smart editor & toolbar triggers
-  if (!input.value && !state.drafts.get(draftKey) && window.WorkbenchComposerSnippets?.loadDraft) {
+  if (!input.value && !state.drafts.has(draftKey) && window.WorkbenchComposerSnippets?.loadDraft) {
     const savedDraft = window.WorkbenchComposerSnippets.loadDraft(draftKey);
     if (savedDraft) {
       input.value = savedDraft;
@@ -16324,7 +16322,7 @@ function bindT3Composer(
     syncExpandBtnVisibility,
     syncSendState: syncT3SendState,
     syncModelSettings,
-    stopVoice: () => voiceCtrl?.stop?.(),
+    stopVoice: (opts) => voiceCtrl?.stop?.(opts),
     cancelVoiceRefine: () => voiceCtrl?.cancelRefine?.(),
     syncVoiceUi: () => voiceCtrl?._syncUi?.(),
     handleSubmit,
@@ -17833,14 +17831,6 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
               ? `<button type="button" class="gc-linked-channel-pill" data-open-linked-channel title="分屏对照关联外部会话">${SVG.chat}<span>${esc(linkedSession.sessionTitle || linkedSession.sessionId)}</span></button>`
               : ""
           }
-          ${
-            Array.isArray(chat.injectedMemories) && chat.injectedMemories.length > 0
-              ? `<button type="button" class="gc-memory-pill" data-open-injected-memories title="查看本对话已自动注入的长期记忆">
-                   <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a7 7 0 0 1 7 7c0 2.4-1.2 4.5-3 5.7V17a2 2 0 0 1-2 2h-4a2 2 0 0 1-2-2v-2.3C6.2 13.5 5 11.4 5 9a7 7 0 0 1 7-7z"/></svg>
-                   <span>${chat.injectedMemories.length} 记忆</span>
-                 </button>`
-              : ""
-          }
           ${chat.status === "archived" ? '<span class="tag">已归档</span>' : ""}
         </div>
         <div class="topbar-actions">
@@ -17885,6 +17875,15 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
                        <input type="checkbox" data-toggle-auto-reply-channel ${linkedSession.autoReplyOnComplete ? "checked" : ""} />
                        <span>收口自动回发</span>
                      </label>`
+                  : ""
+              }
+              ${
+                Array.isArray(chat.injectedMemories) && chat.injectedMemories.length > 0
+                  ? `<button type="button" class="tb-more-item" role="menuitem" data-open-injected-memories title="查看本对话已自动注入的长期记忆">
+                       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a7 7 0 0 1 7 7c0 2.4-1.2 4.5-3 5.7V17a2 2 0 0 1-2 2h-4a2 2 0 0 1-2-2v-2.3C6.2 13.5 5 11.4 5 9a7 7 0 0 1 7-7z"/></svg>
+                       <span>已注入记忆</span>
+                       <span class="tb-more-pill">${chat.injectedMemories.length}</span>
+                     </button>`
                   : ""
               }
               <button type="button" class="tb-more-item" role="menuitem" data-distill-memory title="从本对话增量提炼可复用工作流与避坑经验（按住 Shift 点击可全量重扫）">
@@ -18339,15 +18338,16 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
   container.querySelector("[data-close-split]")?.addEventListener("click", () => toggleSplitView(false));
 
   container.querySelector("[data-open-injected-memories]")?.addEventListener("click", () => {
-    const latestChat = state.chats.find((c) => c.id === chat.id) || chat;
-    window.WorkbenchMemoryPanel?.openInjectedMemoriesModal?.(latestChat);
+    closeAllTopbarMoreMenus();
+    void ensureLazyGroup("memory").then(() => {
+      const latestChat = state.chats.find((c) => c.id === chat.id) || chat;
+      window.WorkbenchMemoryPanel?.openInjectedMemoriesModal?.(latestChat);
+    });
   });
 
   container.querySelector("[data-distill-memory]")?.addEventListener("click", (ev) => {
-    void window.WorkbenchMemoryPanel?.distillChat?.(chat.id, {
-      force: Boolean(ev.shiftKey),
-      buttonEl: ev.currentTarget,
-    });
+    const force = Boolean(ev.shiftKey), buttonEl = ev.currentTarget;
+    void ensureLazyGroup("memory").then(() => window.WorkbenchMemoryPanel?.distillChat?.(chat.id, { force, buttonEl }));
   });
 
   container.querySelector("[data-open-terminal-tab]")?.addEventListener("click", () => {
@@ -18456,139 +18456,57 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
       onCancel = null,
     } = {},
   ) => {
+    if (!overrideText && _sendingDraftKeys.has(draftKey)) return;
     const latestChat = state.chats.find((c) => c.id === chat.id) || chat;
-    const rawText = (overrideText || input?.value || "").trim();
+    const liveInp = overrideText ? null : resolveLiveComposerInputs(draftKey, container)[0] || input;
+    const rawText = (overrideText || liveInp?.value || "").trim();
     const attachmentsToSend = overrideText ? [] : [...getDraftAttachments(draftKey)];
     const scApi = window.WorkbenchSelectionComment;
     const hasComments = !overrideText && Boolean(scApi?.hasDraftComments?.(draftKey));
-    if (!rawText && attachmentsToSend.length === 0 && !hasComments) {
-      onCancel?.();
-      return;
-    }
-
-    const previewComments =
-      hasComments && typeof scApi?.getDraftComments === "function" ? scApi.getDraftComments(draftKey) : [];
-    const previewText =
-      hasComments && typeof scApi?.formatCommentsForMessage === "function"
-        ? scApi.formatCommentsForMessage(previewComments, rawText)
-        : rawText;
-
-    const mentionsToSend = Array.isArray(overrideMentions)
-      ? overrideMentions
-      : overrideText
-        ? []
-        : collectChatMentionsFromInput(latestChat, rawText);
+    if (!rawText && attachmentsToSend.length === 0 && !hasComments) { onCancel?.(); return; }
+    const previewComments = hasComments && typeof scApi?.getDraftComments === "function" ? scApi.getDraftComments(draftKey) : [];
+    const previewText = hasComments && typeof scApi?.formatCommentsForMessage === "function" ? scApi.formatCommentsForMessage(previewComments, rawText) : rawText;
+    const mentionsToSend = Array.isArray(overrideMentions) ? overrideMentions : overrideText ? [] : collectChatMentionsFromInput(latestChat, rawText);
     const replyToToSend = overrideText ? null : state.chatReplyTo.get(chat.id) || null;
-
     const dispatchNow = async ({ interrupt = false, clearQueue = false } = {}) => {
-      const btn = container.querySelector("[data-send-chat]");
-      if (btn) {
-        if (btn.dataset) btn.dataset.sending = "1";
-        btn.disabled = true;
-      }
+      if (_sendingDraftKeys.has(draftKey)) return;
+      _sendingDraftKeys.add(draftKey); setLiveComposerButtonsSending(draftKey, true, container);
       const hadComments = !overrideText && Boolean(scApi?.hasDraftComments?.(draftKey));
-      const prevComments =
-        hadComments && typeof scApi?.getDraftComments === "function" ? scApi.getDraftComments(draftKey) : [];
-      const finalText =
-        hadComments && typeof scApi?.consumeDraftCommentsForSend === "function"
-          ? scApi.consumeDraftCommentsForSend(draftKey, rawText)
-          : rawText;
+      const prevComments = hadComments && typeof scApi?.getDraftComments === "function" ? scApi.getDraftComments(draftKey) : [];
+      const finalText = hadComments && typeof scApi?.consumeDraftCommentsForSend === "function" ? scApi.consumeDraftCommentsForSend(draftKey, rawText) : rawText;
       if (!finalText && attachmentsToSend.length === 0) {
-        if (btn) {
-          if (btn.dataset) delete btn.dataset.sending;
-        }
-        t3Ctrl?.syncSendState?.();
-        syncComposerSendStateForDraft(draftKey);
-        onCancel?.();
-        return;
+        _sendingDraftKeys.delete(draftKey); setLiveComposerButtonsSending(draftKey, false, container);
+        state.chatComposerCtrls.get(chat.id)?.t3Ctrl?.syncSendState?.(); syncComposerSendStateForDraft(draftKey); onCancel?.(); return;
       }
+      const composerContextsToSend = overrideText ? [] : (window.WorkbenchComposerPro?.getDraftContexts?.(draftKey) || []);
       try {
         closeMentionMenu();
-        if (!overrideText && input) {
-          t3Ctrl?.cancelVoiceRefine?.();
-          input.value = "";
-          state.drafts.set(draftKey, "");
-          setDraftAttachments(draftKey, []);
-          state.chatSelectedMentions.delete(chat.id);
-          state.chatReplyTo.delete(chat.id);
-          autoResizeTextarea(input);
-          refreshRoutePreview();
-          t3Ctrl?.refreshAttachments();
-          t3Ctrl?.syncExpandBtnVisibility?.();
-          t3Ctrl?.syncVoiceUi?.();
-        }
-        const activeSendTarget =
-          mentionsToSend.length > 0
-            ? (latestChat.members || []).find((m) => m.id === mentionsToSend[0].memberId) ||
-              resolveTargetComposerMember(latestChat, finalText)
-            : resolveTargetComposerMember(latestChat, finalText);
-        const composerContextsToSend = overrideText ? [] : (window.WorkbenchComposerPro?.getDraftContexts?.(draftKey) || []);
+        if (!overrideText) clearComposerDraft(draftKey, { container, chatId: chat.id, clearAttachments: true, clearContexts: true, clearMention: true, clearReplyTo: true });
+        const activeSendTarget = mentionsToSend.length > 0 ? (latestChat.members || []).find((m) => m.id === mentionsToSend[0].memberId) || resolveTargetComposerMember(latestChat, finalText) : resolveTargetComposerMember(latestChat, finalText);
         const deliveryMode = window.WorkbenchComposerPro?.getDeliveryMode?.() || "queue";
         const res = await api(`/api/chats/${encodeURIComponent(chat.id)}/messages`, {
           method: "POST",
           body: JSON.stringify({
-            text: finalText,
-            interrupt: Boolean(interrupt),
-            clearQueue: Boolean(clearQueue),
-            delivery: deliveryMode,
-            requestId: makeClientRequestId(),
-            composerContexts: composerContextsToSend,
-            mentions: mentionsToSend,
-            replyTo: replyToToSend,
-            attachments: attachmentsToSend.map(({ localText, ...rest }) => rest),
-            mode: getTargetComposerSettings(activeSendTarget).mode,
-            async: true,
+            text: finalText, interrupt: Boolean(interrupt), clearQueue: Boolean(clearQueue), delivery: deliveryMode,
+            requestId: makeClientRequestId(), composerContexts: composerContextsToSend, mentions: mentionsToSend,
+            replyTo: replyToToSend, attachments: attachmentsToSend.map(({ localText, ...rest }) => rest),
+            mode: getTargetComposerSettings(activeSendTarget).mode, async: true,
           }),
         });
-        if (!overrideText) {
-          window.WorkbenchComposerPro?.clearDraftContexts?.(draftKey);
-          window.WorkbenchComposerSnippets?.clearDraft?.(draftKey);
-          t3Ctrl?.refreshComposerPro?.();
-        }
         onSuccess?.(res);
         if (res.chat) upsertChatInState(res.chat);
-        const subMentionTarget = mentionsToSend.find((ref) => {
-          const live = (res.chat?.members || latestChat.members || []).find((m) => m.id === ref.memberId);
-          const role = String(live?.role || ref.role || "").trim();
-          return role && role !== "moderator";
-        });
-        if (!isSecondary && subMentionTarget?.memberId && window.AgentWorkbench?.openRoleMessages) {
-          window.AgentWorkbench.openRoleMessages(chat.id, subMentionTarget.memberId);
-        }
+        const subMentionTarget = mentionsToSend.find((ref) => { const live = (res.chat?.members || latestChat.members || []).find((m) => m.id === ref.memberId); const role = String(live?.role || ref.role || "").trim(); return role && role !== "moderator"; });
+        if (!isSecondary && subMentionTarget?.memberId && window.AgentWorkbench?.openRoleMessages) window.AgentWorkbench.openRoleMessages(chat.id, subMentionTarget.memberId);
         if (scrollToBottomOnSend) {
           const activeScroller = container.querySelector("[data-timeline-scroll]");
-          if (activeScroller) {
-            if (typeof setTimelineScrollTopProgrammatic === "function") {
-              setTimelineScrollTopProgrammatic(activeScroller, activeScroller.scrollHeight, { toBottom: true });
-            } else {
-              activeScroller.scrollTop = activeScroller.scrollHeight;
-            }
-          }
+          if (activeScroller) { if (typeof setTimelineScrollTopProgrammatic === "function") setTimelineScrollTopProgrammatic(activeScroller, activeScroller.scrollHeight, { toBottom: true }); else activeScroller.scrollTop = activeScroller.scrollHeight; }
         }
       } catch (err) {
-        if (!overrideText) {
-          if (input) input.value = rawText;
-          state.drafts.set(draftKey, rawText);
-          setDraftAttachments(draftKey, attachmentsToSend);
-          if (replyToToSend) state.chatReplyTo.set(chat.id, replyToToSend);
-          if (prevComments.length > 0) {
-            scApi?.setDraftComments?.(draftKey, prevComments);
-            scApi?.syncComposerComments?.(container, draftKey, { force: true });
-          }
-          if (input) {
-            autoResizeTextarea(input);
-            refreshRoutePreview();
-            t3Ctrl?.refreshAttachments();
-            t3Ctrl?.syncExpandBtnVisibility?.();
-            t3Ctrl?.syncVoiceUi?.();
-          }
-        }
-        onError?.(err);
-        showToast(`发送失败: ${err.message}`, true);
+        if (!overrideText) restoreComposerDraftIfEmpty(draftKey, rawText, { container, chatId: chat.id, attachments: attachmentsToSend, replyTo: replyToToSend, comments: prevComments, contexts: composerContextsToSend });
+        onError?.(err); showToast(`发送失败: ${err.message}`, true);
       } finally {
-        if (btn?.dataset) delete btn.dataset.sending;
-        t3Ctrl?.syncSendState?.();
-        syncComposerSendStateForDraft(draftKey);
+        _sendingDraftKeys.delete(draftKey); setLiveComposerButtonsSending(draftKey, false, container);
+        state.chatComposerCtrls.get(chat.id)?.t3Ctrl?.syncSendState?.(); syncComposerSendStateForDraft(draftKey);
       }
     };
 
@@ -18802,7 +18720,7 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
         return;
       }
       if (cmd === "/distill") {
-        void window.WorkbenchMemoryPanel?.distillChat?.(chat.id, { force: false });
+        void ensureLazyGroup("memory").then(() => window.WorkbenchMemoryPanel?.distillChat?.(chat.id, { force: false }));
         return;
       }
       if (cmd === "/archive") {
@@ -19961,67 +19879,43 @@ function renderAutoReplyPane(container, chat, { slotName = "", isSecondary = fal
   });
 
   const sendAr = async () => {
-    const input = container.querySelector("[data-composer-input]");
-    const rawText = input?.value?.trim() || "";
-    const scApi = window.WorkbenchSelectionComment;
-    const hadComments = Boolean(scApi?.hasDraftComments?.(draftKey));
+    const hasGuard = typeof _sendingDraftKeys !== "undefined";
+    if (hasGuard && _sendingDraftKeys.has(draftKey)) return;
+    const liveInp = (typeof resolveLiveComposerInputs === "function" ? resolveLiveComposerInputs(draftKey, container)[0] : null) || container.querySelector("[data-composer-input]");
+    const rawText = liveInp?.value?.trim() || "";
+    const scApi = window.WorkbenchSelectionComment, hadComments = Boolean(scApi?.hasDraftComments?.(draftKey));
     if (!rawText && !hadComments) return;
+    if (hasGuard) _sendingDraftKeys.add(draftKey);
     const btn = container.querySelector("[data-send-ar]");
-    if (btn) {
-      if (btn.dataset) btn.dataset.sending = "1";
-      btn.disabled = true;
-    }
-    const prevComments =
-      hadComments && typeof scApi?.getDraftComments === "function" ? scApi.getDraftComments(draftKey) : [];
-    const text =
-      hadComments && typeof scApi?.consumeDraftCommentsForSend === "function"
-        ? scApi.consumeDraftCommentsForSend(draftKey, rawText)
-        : rawText;
+    if (typeof setLiveComposerButtonsSending === "function") setLiveComposerButtonsSending(draftKey, true, container);
+    else if (btn) { if (btn.dataset) btn.dataset.sending = "1"; btn.disabled = true; }
+    const prevComments = hadComments && typeof scApi?.getDraftComments === "function" ? scApi.getDraftComments(draftKey) : [];
+    const text = hadComments && typeof scApi?.consumeDraftCommentsForSend === "function" ? scApi.consumeDraftCommentsForSend(draftKey, rawText) : rawText;
     if (!text) {
-      if (btn?.dataset) delete btn.dataset.sending;
-      syncArSendState();
-      return;
+      if (hasGuard) _sendingDraftKeys.delete(draftKey);
+      if (typeof setLiveComposerButtonsSending === "function") setLiveComposerButtonsSending(draftKey, false, container);
+      else if (btn?.dataset) delete btn.dataset.sending;
+      syncArSendState(); return;
     }
     try {
-      const mode = state.autoReplyComposerMode;
-      const sendPayload = { mode, text, async: mode === "agent" };
-      const channelMeta = getAutoReplyChannelMeta(chat);
-      if (channelMeta.bindingId) {
-        sendPayload.bindingId = channelMeta.bindingId;
-      }
-      if (channelMeta.isPluginChannel && channelMeta.channel && channelMeta.channel !== "default") {
-        sendPayload.channel = channelMeta.channel;
-      }
-      const res = await api(`/api/autoreply-chats/${encodeURIComponent(chat.sessionId)}/send`, {
-        method: "POST",
-        body: JSON.stringify(sendPayload),
-      });
-      if (input) input.value = "";
-      state.drafts.set(draftKey, "");
-      autoResizeTextarea(input);
-      syncExpandBtnVisibility();
-      refreshCharMeta();
-      if (res.chats) {
-        state.autoReplyChats = res.chats;
-        renderSidebar();
-        renderWorkspace();
-      }
-      showToast(
-        mode === "agent"
-          ? "已触发 Agent 生成回复"
-          : channelMeta.isPluginChannel
-            ? `已通过 ${channelMeta.label || "插件通道"} 发送`
-            : "已发送至外部通道",
-      );
+      if (typeof clearComposerDraft === "function") clearComposerDraft(draftKey, { container });
+      else { window.WorkbenchComposerSnippets?.clearDraft?.(draftKey); state.drafts.set(draftKey, ""); if (liveInp) { liveInp.value = ""; autoResizeTextarea(liveInp); } }
+      syncExpandBtnVisibility(); refreshCharMeta();
+      const mode = state.autoReplyComposerMode, sendPayload = { mode, text, async: mode === "agent" }, channelMeta = getAutoReplyChannelMeta(chat);
+      if (channelMeta.bindingId) sendPayload.bindingId = channelMeta.bindingId;
+      if (channelMeta.isPluginChannel && channelMeta.channel && channelMeta.channel !== "default") sendPayload.channel = channelMeta.channel;
+      const res = await api(`/api/autoreply-chats/${encodeURIComponent(chat.sessionId)}/send`, { method: "POST", body: JSON.stringify(sendPayload) });
+      if (res.chats) { state.autoReplyChats = res.chats; renderSidebar(); renderWorkspace(); }
+      showToast(mode === "agent" ? "已触发 Agent 生成回复" : channelMeta.isPluginChannel ? `已通过 ${channelMeta.label || "插件通道"} 发送` : "已发送至外部通道");
     } catch (err) {
-      if (prevComments.length > 0) {
-        scApi?.setDraftComments?.(draftKey, prevComments);
-        scApi?.syncComposerComments?.(container, draftKey, { force: true });
-      }
-      showToast(`发送失败: ${err.message}`, true);
+      if (typeof restoreComposerDraftIfEmpty === "function") restoreComposerDraftIfEmpty(draftKey, rawText, { container, comments: prevComments });
+      else if (prevComments.length > 0) { scApi?.setDraftComments?.(draftKey, prevComments); scApi?.syncComposerComments?.(container, draftKey, { force: true }); }
+      syncExpandBtnVisibility(); refreshCharMeta(); showToast(`发送失败: ${err.message}`, true);
     } finally {
-      if (btn?.dataset) delete btn.dataset.sending;
-      syncArSendState();
+      if (hasGuard) _sendingDraftKeys.delete(draftKey);
+      if (typeof setLiveComposerButtonsSending === "function") setLiveComposerButtonsSending(draftKey, false, container);
+      else if (btn?.dataset) delete btn.dataset.sending;
+      syncArSendState(); if (typeof syncComposerSendStateForDraft === "function") syncComposerSendStateForDraft(draftKey);
     }
   };
 
@@ -25185,11 +25079,11 @@ function bindEvents() {
             void copySidebarTextWithToast(url, "预览链接");
             break;
           }
-          case "distill_memory":
-            void window.WorkbenchMemoryPanel?.distillChat?.(chat.id, {
-              force: Boolean(ctx.event?.shiftKey),
-            });
+          case "distill_memory": {
+            const force = Boolean(ctx.event?.shiftKey);
+            void ensureLazyGroup("memory").then(() => window.WorkbenchMemoryPanel?.distillChat?.(chat.id, { force }));
             break;
+          }
           case "toggle_archive":
             void toggleArchiveCollabChat(chat.id);
             break;
