@@ -351,6 +351,7 @@ test("config.example.json and normalizeLockedUseConfig default to strict opt-in 
     autoUnlockForAutomations: true,
     autoUnlockForRemoteBrowser: true,
     autoUnlockForRemoteChat: false,
+    autoUnlockForAgentGui: true,
     curtainStyle: "black",
     maxSessionMinutes: 30,
     idleRelockMinutes: 5,
@@ -2557,4 +2558,92 @@ test("humanTakeoverCooldownSeconds config, isHumanTakeoverRelockReason, cooldown
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("autoUnlockForAgentGui defaults to true and validates strictly as boolean", () => {
+  assert.equal(DEFAULT_LOCKED_USE_CONFIG.enabled, false);
+  assert.equal(DEFAULT_LOCKED_USE_CONFIG.autoUnlockForAgentGui, true);
+  assert.equal(normalizeLockedUseConfig(undefined).autoUnlockForAgentGui, true);
+  assert.equal(normalizeLockedUseConfig({ autoUnlockForAgentGui: false }).autoUnlockForAgentGui, false);
+  assert.equal(normalizeLockedUseConfig({ autoUnlockForAgentGui: "yes" }).autoUnlockForAgentGui, true);
+  assert.equal(validateLockedUseConfigPatch({ autoUnlockForAgentGui: "yes" }).ok, false);
+  assert.equal(validateLockedUseConfigPatch({ autoUnlockForAgentGui: false }).ok, true);
+  assert.equal(
+    validateLockedUseConfigPatch({ autoUnlockForAgentGui: false }, DEFAULT_LOCKED_USE_CONFIG).config.autoUnlockForAgentGui,
+    false,
+  );
+  assert.equal(
+    validateLockedUseConfigPatch({ autoUnlockForAgentGui: true }, { ...DEFAULT_LOCKED_USE_CONFIG, autoUnlockForAgentGui: false }).config.autoUnlockForAgentGui,
+    true,
+  );
+});
+
+test("locked-use-panel renders autoUnlockForAgentGui toggle in Calm Monochrome .toggle-row and persists changes via PUT", async () => {
+  const mountEl = { innerHTML: "" };
+  const bannerEl = {
+    innerHTML: "",
+    classes: new Set(["hidden"]),
+    classList: {
+      toggle(cls, force) {
+        const next = force === undefined ? !this.classes.has(cls) : Boolean(force);
+        if (next) this.classes.add(cls);
+        else this.classes.delete(cls);
+      },
+    },
+  };
+  bannerEl.classList.classes = bannerEl.classes;
+  const listeners = new Map();
+  const savedPayloads = [];
+  const fakeDoc = {
+    readyState: "complete",
+    getElementById: (id) =>
+      id === "lockedUseSettingsMount" ? mountEl : id === "lockedUseActiveBanner" ? bannerEl : null,
+    addEventListener(type, fn) {
+      const list = listeners.get(type) || [];
+      list.push(fn);
+      listeners.set(type, list);
+    },
+    querySelector: () => null,
+  };
+  const panel = loadUmdModule("src/ui/locked-use-panel.js", {
+    document: fakeDoc,
+    fetch: async (url, init = {}) => {
+      if (url === "/api/locked-use/config" && init.method === "PUT") {
+        const body = JSON.parse(init.body);
+        savedPayloads.push(body);
+        return { ok: true, status: 200, json: async () => ({ ok: true, config: body, status: { enabled: body.enabled, config: body } }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    },
+  });
+
+  // Default checked
+  panel.applyStatus({ enabled: false, nativeConnected: true, config: { enabled: false } });
+  assert.match(
+    mountEl.innerHTML,
+    /<label class="toggle-row">\s*<input type="checkbox" data-lu-field="autoUnlockForAgentGui" checked \/>\s*<div class="toggle-title">Agent 桌面任务自动解锁<\/div>\s*<\/label>/,
+  );
+  assert.doesNotMatch(mountEl.innerHTML, /border-left\s*:\s*[2-9]px/i);
+
+  // Explicit false renders unchecked and persists false
+  panel.applyStatus({ enabled: true, nativeConnected: true, config: { enabled: true, autoUnlockForAgentGui: false } });
+  assert.match(
+    mountEl.innerHTML,
+    /<input type="checkbox" data-lu-field="autoUnlockForAgentGui" \/>/,
+  );
+  await panel.saveConfig();
+  assert.equal(savedPayloads.at(-1).autoUnlockForAgentGui, false);
+
+  // Toggle back to true via DOM change listener and save
+  for (const fn of listeners.get("change") || []) {
+    fn({
+      target: {
+        type: "checkbox",
+        checked: true,
+        getAttribute: (k) => (k === "data-lu-field" ? "autoUnlockForAgentGui" : null),
+      },
+    });
+  }
+  await panel.saveConfig();
+  assert.equal(savedPayloads.at(-1).autoUnlockForAgentGui, true);
 });

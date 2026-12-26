@@ -634,9 +634,10 @@ const PROTECTED_ENV_KEYS = new Set([
   "WORKBENCH_MEMBER_ID",
   "WORKBENCH_PREVIEW_DOMAIN",
   "WORKBENCH_BROWSER_CTL",
+  "WORKBENCH_LOCKED_USE_CTL",
 ]);
 const PROTECTED_ENV_SUFFIX_RE =
-  /_(BRIDGE_URL|BRIDGE_ENV|BRIDGE_DATA_DIR|BRIDGE_CODE_DIR|ADMIN_PORT|CHAT_ID|MEMBER_ID|PREVIEW_DOMAIN|BROWSER_CTL)$/i;
+  /_(BRIDGE_URL|BRIDGE_ENV|BRIDGE_DATA_DIR|BRIDGE_CODE_DIR|ADMIN_PORT|CHAT_ID|MEMBER_ID|PREVIEW_DOMAIN|BROWSER_CTL|LOCKED_USE_CTL)$/i;
 const PERM_GUARD_BOUND_SYMBOL = Symbol("workbenchCollabPermGuardBound");
 
 function normalizeProviderId(raw, fallback = DEFAULT_PROVIDER_ID) {
@@ -1809,6 +1810,7 @@ export function buildRoleSystemPrompt(
     activeWatches = undefined,
     retrievedMemories = undefined,
     injectedPacks = undefined,
+    lockedUseStatus = undefined,
     compactMode = undefined,
     returnMeta = false,
   } = {},
@@ -1914,6 +1916,7 @@ export function buildRoleSystemPrompt(
     injectedPacks !== undefined ||
     activeWatches !== undefined ||
     retrievedMemories !== undefined ||
+    lockedUseStatus !== undefined ||
     returnMeta === true ||
     hasExplicitLegacyFlag;
   const useCompactLayered =
@@ -2006,6 +2009,7 @@ export function buildRoleSystemPrompt(
       activeWatches: Array.isArray(activeWatches) ? activeWatches : [],
       retrievedMemories: retrievedMemories ?? null,
       injectedPacks: injectedPacks ?? null,
+      ...(lockedUseStatus !== undefined ? { lockedUseStatus } : {}),
       compactMode: true,
       externalRoleRulesBlock: repoRuleResolution.matched ? repoRuleResolution.promptText : "",
       pluginRoleRulesBlock: combinedPluginRules,
@@ -2466,6 +2470,11 @@ export class CollabChatManager {
       resourceManager: options.resourceManager || null,
       browserBridge: options.browserBridge || null,
       browserWatcher: options.browserWatcher || null,
+      lockedUseManager: options.lockedUseManager || null,
+      ensureRemoteBrowserLockedUseLease:
+        typeof options.ensureRemoteBrowserLockedUseLease === "function"
+          ? options.ensureRemoteBrowserLockedUseLease
+          : null,
       memoryStore: options.memoryStore || null,
       memoryDistiller: options.memoryDistiller || null,
       workspaceStore: options.workspaceStore || null,
@@ -2772,6 +2781,14 @@ export class CollabChatManager {
         this._emitChatMetaDelta(chat, { pendingApprovals, pendingPermissions: pendingApprovals }, chat.updatedAt);
         this._emitChatUpdated(chat, { persist: false, deltaCovered: true });
       }
+    }
+  }
+
+  setLockedUseBridge({ lockedUseManager, ensureRemoteBrowserLockedUseLease } = {}) {
+    if (lockedUseManager !== undefined) this.deps.lockedUseManager = lockedUseManager || null;
+    if (ensureRemoteBrowserLockedUseLease !== undefined) {
+      this.deps.ensureRemoteBrowserLockedUseLease =
+        typeof ensureRemoteBrowserLockedUseLease === "function" ? ensureRemoteBrowserLockedUseLease : null;
     }
   }
 
@@ -3533,11 +3550,16 @@ export class CollabChatManager {
     const browserCtlPath = fs.existsSync(rootBrowserCtl)
       ? rootBrowserCtl
       : path.join(this.codeDir, "src", "browser-ctl.mjs");
+    const rootLockedUseCtl = path.join(this.rootDir, "src", "locked-use-ctl.mjs");
+    const lockedUseCtlPath = fs.existsSync(rootLockedUseCtl)
+      ? rootLockedUseCtl
+      : path.join(this.codeDir, "src", "locked-use-ctl.mjs");
     merged.WORKBENCH_BRIDGE_URL = adminBaseUrl;
     merged.WORKBENCH_CHAT_ID = chat.id;
     merged.WORKBENCH_MEMBER_ID = member.id;
     merged.WORKBENCH_PREVIEW_DOMAIN = String(chat.previewDomain || "");
     merged.WORKBENCH_BROWSER_CTL = browserCtlPath;
+    merged.WORKBENCH_LOCKED_USE_CTL = lockedUseCtlPath;
     return merged;
   }
 
@@ -5562,6 +5584,7 @@ export class CollabChatManager {
           if (m.engine === "agy" && m.status === "interrupted") m.status = "idle";
         }
         this.deps.browserWatcher?.cancelWatchesForChat?.(chat.id, { reason: "chat_archived" });
+        void this.deps.lockedUseManager?.releaseLeasesByOwner?.({ chatId: chat.id, reason: "chat_closed" })?.catch?.(() => {});
         void this._releaseChatResources(chat, { cleanupWorktree: true });
         if (prevStatus !== "archived") {
           this._scheduleMemoryDistill(chat, "archive", { delayMs: 500 });
@@ -5687,6 +5710,7 @@ export class CollabChatManager {
     this._perfBridge.unregisterChat(chatId);
     await this._perfBridge.cleanupDeletedChatResources(chatId);
     await this._releaseChatResources(chat, { cleanupWorktree });
+    try { await this.deps.lockedUseManager?.releaseLeasesByOwner?.({ chatId, reason: "chat_closed" }); } catch {}
     this._emit("chat_removed", { chatId });
     return true;
   }
@@ -6792,6 +6816,7 @@ export class CollabChatManager {
     }
     this._runtimes.delete(key);
     this._resetMemberPromptState(key, member);
+    try { await this.deps.lockedUseManager?.releaseLeasesByOwner?.({ chatId, memberId, reason: "agent_dismissed" }); } catch {}
 
     if (member.ownedWorktree && member.worktreePath && this.deps.worktreeManager) {
       const removedWtPath = member.worktreePath;
@@ -6963,6 +6988,7 @@ export class CollabChatManager {
         pAbort.abort(reason);
       } catch {}
     }
+    try { await this.deps.lockedUseManager?.releaseLeasesByOwner?.({ chatId, memberId, reason: "agent_aborted" }); } catch {}
 
     // Only reset runtime if _drainMemberQueue has not already started a newer turn
     const latestRt = this._runtimes.get(key);
@@ -9512,6 +9538,7 @@ export class CollabChatManager {
                 activeWatches: activeBrowserWatches,
                 retrievedMemories: memRes?.retrieved || null,
                 injectedPacks: packSet,
+                lockedUseStatus: this.deps.lockedUseManager?.getStatusSummary?.() || null,
                 compactMode: !legacyFullPrompt,
                 returnMeta: true,
               });
@@ -9548,6 +9575,7 @@ export class CollabChatManager {
               const incCap = compileIncrementalCapabilityPrompt({
                 chat, member, workspace, triggerPrompt: effectiveTriggerText,
                 activeWatches: activeBrowserWatches, retrievedMemories: incMemRes?.retrieved || null, injectedPacks: packSet,
+                lockedUseStatus: this.deps.lockedUseManager?.getStatusSummary?.() || null,
               });
               if (incCap.prompt) {
                 promptParts.push(incCap.prompt);
@@ -10827,6 +10855,9 @@ export class CollabChatManager {
       this._draining.delete(key);
       if (!this._stopping && !this._stopped && !this.isMemberBusy(chatId, memberId)) {
         this.deps.browserWatcher?.notifyMemberTurnFinished?.(chatId, memberId);
+        if ((this._queues.get(key) || []).length === 0) {
+          void this.deps.lockedUseManager?.releaseLeasesByOwner?.({ chatId, memberId, reason: "agent_turn_finished" })?.catch?.(() => {});
+        }
         const finishedChat = this._getRawChat(chatId);
         const finishedMember = finishedChat?.members?.find((m) => m.id === memberId);
         if (finishedChat && finishedMember?.role === "moderator" && (this._queues.get(key) || []).length === 0) {
@@ -12389,6 +12420,16 @@ export class CollabChatManager {
           }
           let navigated = false;
           if (this.deps.browserBridge?.dispatchCommand) {
+            if (
+              typeof this.deps.ensureRemoteBrowserLockedUseLease === "function" &&
+              this._getEffectivePermissionMode(chat, actor) !== "readonly"
+            ) {
+              try {
+                await this.deps.ensureRemoteBrowserLockedUseLease(`Agent browser_open: ${chat.id}`);
+              } catch {
+                // Non-fatal
+              }
+            }
             try {
               await this.deps.browserBridge.dispatchCommand(chat.id, {
                 action: "navigate",

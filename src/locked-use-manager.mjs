@@ -83,6 +83,11 @@ const MAX_TIMER_DELAY_MS = 2_147_483_000; // ~24.8 days (Node setTimeout limit)
 const DEFAULT_COMMAND_TIMEOUT_MS = 15_000;
 const DEFAULT_PREFLIGHT_TIMEOUT_MS = 10_000;
 
+export function buildAgentGuiLeaseId(chatId, memberId) {
+  const enc = (value) => encodeURIComponent(String(value || "").trim());
+  return `agent_gui:${enc(chatId)}:${enc(memberId)}`;
+}
+
 export function buildLockedUseCommands() {
   return LOCKED_USE_COMMANDS.map((item) => ({ ...item }));
 }
@@ -814,6 +819,8 @@ export class LockedUseManager extends EventEmitter {
       reason: lease.reason,
       acquiredAt: lease.acquiredAt,
       expiresAt: lease.expiresAt,
+      ...(lease.chatId ? { chatId: lease.chatId } : {}),
+      ...(lease.memberId ? { memberId: lease.memberId } : {}),
     }));
 
     let sessionExpiresAt = Number(nativeLu?.sessionExpiresAt) || null;
@@ -884,6 +891,7 @@ export class LockedUseManager extends EventEmitter {
       autoUnlockForAutomations: full.config.autoUnlockForAutomations,
       autoUnlockForRemoteBrowser: full.config.autoUnlockForRemoteBrowser,
       autoUnlockForRemoteChat: full.config.autoUnlockForRemoteChat,
+      autoUnlockForAgentGui: full.config.autoUnlockForAgentGui,
       lastError: full.lastError,
       updatedAt: full.updatedAt,
     };
@@ -1273,6 +1281,7 @@ export class LockedUseManager extends EventEmitter {
     reason = "",
     ttlMinutes = null,
     allowDuringCooldown = false,
+    owner = null,
   } = {}) {
     return this._runExclusive(async () => {
       if (!this._config.enabled) {
@@ -1290,6 +1299,14 @@ export class LockedUseManager extends EventEmitter {
           : `lease_${this._now()}_${crypto.randomBytes(5).toString("hex")}`;
       const cleanSource = String(source || "manual").trim().slice(0, 48) || "manual";
       const cleanReason = String(reason || "").trim().slice(0, 200);
+      const ownerChatId =
+        owner && typeof owner === "object" && typeof owner.chatId === "string"
+          ? owner.chatId.trim().slice(0, 128)
+          : "";
+      const ownerMemberId =
+        owner && typeof owner === "object" && typeof owner.memberId === "string"
+          ? owner.memberId.trim().slice(0, 128)
+          : "";
       const expiresAt = this._computeExpiryMs(ttlMinutes);
       const isAutoSource = !allowDuringCooldown && cleanSource.toLowerCase() !== "manual";
 
@@ -1319,6 +1336,8 @@ export class LockedUseManager extends EventEmitter {
         const existing = this._leases.get(cleanId);
         existing.expiresAt = expiresAt;
         if (cleanReason) existing.reason = cleanReason;
+        if (ownerChatId && !existing.chatId) existing.chatId = ownerChatId;
+        if (ownerMemberId && !existing.memberId) existing.memberId = ownerMemberId;
         this._scheduleLeaseExpiry(existing);
         const status = this._emitUpdate({ force: true });
         return {
@@ -1337,6 +1356,8 @@ export class LockedUseManager extends EventEmitter {
           leaseId: cleanId,
           source: cleanSource,
           reason: cleanReason,
+          ...(ownerChatId ? { chatId: ownerChatId } : {}),
+          ...(ownerMemberId ? { memberId: ownerMemberId } : {}),
           acquiredAt: this._now(),
           expiresAt,
           timer: null,
@@ -1504,6 +1525,8 @@ export class LockedUseManager extends EventEmitter {
         leaseId: cleanId,
         source: cleanSource,
         reason: cleanReason,
+        ...(ownerChatId ? { chatId: ownerChatId } : {}),
+        ...(ownerMemberId ? { memberId: ownerMemberId } : {}),
         acquiredAt: this._now(),
         expiresAt,
         timer: null,
@@ -1682,6 +1705,49 @@ export class LockedUseManager extends EventEmitter {
         status,
       };
     });
+  }
+
+  async releaseLeasesByOwner({ chatId = "", memberId = "", reason = "agent_task_finished" } = {}) {
+    const cleanChatId = String(chatId || "").trim();
+    const cleanMemberId = String(memberId || "").trim();
+    if (!cleanChatId) {
+      return { ok: true, releasedCount: 0, relocked: false };
+    }
+    const matchingIds = [...this._leases.values()]
+      .filter(
+        (lease) =>
+          lease.source === "agent_gui" &&
+          lease.chatId === cleanChatId &&
+          (!cleanMemberId || lease.memberId === cleanMemberId),
+      )
+      .map((lease) => lease.leaseId);
+    if (matchingIds.length === 0) {
+      return { ok: true, releasedCount: 0, relocked: false };
+    }
+    let releasedCount = 0;
+    let relocked = false;
+    let ok = true;
+    let lastError = "";
+    const releasedLeaseIds = [];
+    for (const id of matchingIds) {
+      const res = await this.releaseLease(id, { relockNow: false, reason });
+      if (res?.released) {
+        releasedCount += 1;
+        releasedLeaseIds.push(id);
+      }
+      if (res?.relocked) relocked = true;
+      if (!res?.ok) {
+        ok = false;
+        lastError = String(res?.error || lastError || "释放租约失败").trim();
+      }
+    }
+    return {
+      ok,
+      releasedCount,
+      relocked,
+      ...(releasedLeaseIds.length > 0 ? { leaseIds: releasedLeaseIds } : {}),
+      ...(lastError ? { error: lastError } : {}),
+    };
   }
 
   async forceRelock(reason = "manual_relock", { timeoutMs = null } = {}) {

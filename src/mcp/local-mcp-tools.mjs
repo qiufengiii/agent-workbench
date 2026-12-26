@@ -15,6 +15,9 @@ export const MCP_TOOL_NAMES = Object.freeze([
   "workbench_quota_status",
   "workbench_inbox_list",
   "workbench_send_message",
+  "workbench_locked_use_status",
+  "workbench_locked_use_acquire",
+  "workbench_locked_use_release",
 ]);
 
 export const LOCAL_MCP_TOOLS = Object.freeze([
@@ -104,6 +107,45 @@ export const LOCAL_MCP_TOOLS = Object.freeze([
       },
     },
   },
+  {
+    name: "workbench_locked_use_status",
+    description: "Inspect current Locked Use readiness, lock state, cooldown, and active lease count.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {},
+    },
+  },
+  {
+    name: "workbench_locked_use_acquire",
+    description: "Acquire a controlled Agent GUI Locked Use lease for a non-readonly chat member.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["chatId", "memberId"],
+      properties: {
+        chatId: { type: "string", minLength: 1, maxLength: 256, description: "Collaborative chat identifier." },
+        memberId: { type: "string", minLength: 1, maxLength: 256, description: "Chat member identifier." },
+        reason: { type: "string", maxLength: 200, description: "Optional short reason for unlocking." },
+        ttlMinutes: { type: "integer", minimum: 1, maximum: 240, description: "Optional lease TTL in minutes." },
+      },
+    },
+  },
+  {
+    name: "workbench_locked_use_release",
+    description: "Release the caller member's own Agent GUI Locked Use lease.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["chatId", "memberId"],
+      properties: {
+        chatId: { type: "string", minLength: 1, maxLength: 256, description: "Collaborative chat identifier." },
+        memberId: { type: "string", minLength: 1, maxLength: 256, description: "Chat member identifier." },
+        leaseId: { type: "string", maxLength: 128, description: "Optional lease ID (must match caller ownership)." },
+        reason: { type: "string", maxLength: 200, description: "Optional release reason." },
+      },
+    },
+  },
 ]);
 
 export const MCP_TOOL_MAP = new Map(LOCAL_MCP_TOOLS.map((tool) => [tool.name, tool]));
@@ -114,6 +156,9 @@ export const MCP_HANDLER_MAP = Object.freeze({
   workbench_quota_status: "getQuotaStatus",
   workbench_inbox_list: "listInbox",
   workbench_send_message: "sendMessage",
+  workbench_locked_use_status: "getLockedUseStatus",
+  workbench_locked_use_acquire: "acquireLockedUse",
+  workbench_locked_use_release: "releaseLockedUse",
 });
 
 function addErr(errors, field, code, message, suggestion) {
@@ -342,6 +387,40 @@ export function validateToolArguments(toolName, rawArgs) {
       checkEnum(errors, args, "delivery", ["queue", "steer"], normalized, "queue");
       checkString(errors, args, "targetMemberId", { maxLength: 256 }, normalized);
       checkString(errors, args, "sender", { maxLength: 128 }, normalized);
+      break;
+    case "workbench_locked_use_status":
+      break;
+    case "workbench_locked_use_acquire":
+      checkString(errors, args, "chatId", {
+        required: true,
+        minLength: 1,
+        maxLength: 256,
+        suggestion: "Provide a valid chatId returned by workbench_list_chats.",
+      }, normalized);
+      checkString(errors, args, "memberId", {
+        required: true,
+        minLength: 1,
+        maxLength: 256,
+        suggestion: "Provide the active memberId for this collaborative chat.",
+      }, normalized);
+      checkString(errors, args, "reason", { maxLength: 200 }, normalized);
+      checkInteger(errors, args, "ttlMinutes", { min: 1, max: 240 }, normalized);
+      break;
+    case "workbench_locked_use_release":
+      checkString(errors, args, "chatId", {
+        required: true,
+        minLength: 1,
+        maxLength: 256,
+        suggestion: "Provide a valid chatId returned by workbench_list_chats.",
+      }, normalized);
+      checkString(errors, args, "memberId", {
+        required: true,
+        minLength: 1,
+        maxLength: 256,
+        suggestion: "Provide the active memberId for this collaborative chat.",
+      }, normalized);
+      checkString(errors, args, "leaseId", { maxLength: 128 }, normalized);
+      checkString(errors, args, "reason", { maxLength: 200 }, normalized);
       break;
   }
 
