@@ -369,31 +369,37 @@ test("send <200ms after input + re-render during in-flight request keeps textare
   assert.equal(apiCalls.length, 1);
 });
 
-test("openSendDeliveryModal re-render before confirm clears the NEW live textarea and localStorage", async () => {
+test("busy target send dispatches directly without modal and clears re-rendered live textarea and localStorage", async () => {
   let modalOpts = null;
+  const apiBodies = [];
   const h = createComposerSandbox({
-    apiImpl: async () => ({ ok: true }),
+    apiImpl: async (_url, opts) => {
+      apiBodies.push(JSON.parse(opts.body));
+      return { ok: true };
+    },
     onDeliveryModal: (opts) => { modalOpts = opts; },
   });
   const chat = { id: "c2", members: [{ id: "m1", role: "moderator", runtime: { busy: true } }] };
   h.state.chats.push(chat);
+  h.win.WorkbenchComposerPro.setDeliveryMode("steer");
 
   const dom1 = h.mountDom(makeComposerDom("chat:c2", "data-send-chat", { initialValue: "interrupt me" }));
   h.state.drafts.set("chat:c2", "interrupt me");
   h.win.WorkbenchComposerSnippets.saveDraft("chat:c2", "interrupt me", { immediate: true });
   const sendMsg = h.makeSendMessage(dom1.container, chat, "chat:c2", dom1.input, () => null);
-  await sendMsg();
-  assert.ok(modalOpts, "delivery modal must open for busy target");
 
-  // Re-render happens while confirmation modal is open
+  // Simulate re-render replacing DOM before send fires from an earlier handler reference
   h.unmountDom(dom1);
   const dom2 = h.mountDom(makeComposerDom("chat:c2", "data-send-chat", { initialValue: "interrupt me" }));
   const t3Ctrl2 = h.sandbox.bindT3Composer(dom2.container, { draftKey: "chat:c2", paneKind: "chat", chatId: "c2", onSend: sendMsg });
   h.state.chatComposerCtrls.set("c2", { container: dom2.container, input: dom2.input, t3Ctrl: t3Ctrl2, draftKey: "chat:c2" });
 
-  // User confirms queue/interrupt -> must clear dom2.input (the NEW live textarea) and localStorage
-  await modalOpts.onChoose({ interrupt: true, clearQueue: false });
-  assert.equal(dom2.input.value, "", "NEW live textarea must be cleared after confirm");
+  await sendMsg();
+  assert.equal(modalOpts, null, "busy target send must NOT open legacy delivery modal");
+  assert.equal(apiBodies.length, 1);
+  assert.equal(apiBodies[0].delivery, "steer");
+  assert.equal(apiBodies[0].interrupt, true);
+  assert.equal(dom2.input.value, "", "NEW live textarea must be cleared after direct busy send");
   assert.equal(h.state.drafts.get("chat:c2"), "");
   assert.equal(h.win.WorkbenchComposerSnippets.loadDraft("chat:c2"), "");
 });
