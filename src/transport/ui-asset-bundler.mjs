@@ -22,12 +22,12 @@ export const NO_CACHE_CONTROL = "no-cache";
 export const CORE_CSS_FILES = Object.freeze([
   "styles.css", "workbench.css", "permission-dock.css", "context-meter.css",
   "ask-user-question.css", "next-steps.css", "selection-comment.css",
-  "modules/stream-bubble.css", "composer-pro.css", "mobile.css",
+  "modules/stream-bubble.css", "composer-pro.css", "modules/queued-messages-tray.css", "mobile.css",
 ]);
 export const CORE_JS_FILES = Object.freeze([
   "project-group-helper.js", "sidebar-context-menu.js", "permission-dock.js",
   "context-meter.js", "ask-user-question.js", "next-steps.js", "selection-comment.js",
-  "file-mention-picker.js", "composer-snippets.js", "composer-pro.js", "workbench.js", "app.js",
+  "file-mention-picker.js", "composer-snippets.js", "composer-pro.js", "modules/queued-messages-tray.js", "workbench.js", "app.js",
 ]);
 export const LAZY_GROUPS = Object.freeze({
   terminal: Object.freeze({ css: Object.freeze(["vendor/xterm/xterm.css", "terminal-tab.css"]), js: Object.freeze(["vendor/xterm/xterm.js", "vendor/xterm/addon-fit.js", "vendor/xterm/addon-web-links.js", "terminal-tab.js"]) }),

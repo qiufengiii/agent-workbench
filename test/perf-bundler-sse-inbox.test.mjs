@@ -173,12 +173,12 @@ test("ui-asset-bundler rewrites ESM child imports with ?v=<mtime> and rewrites i
   assert.ok(bundledHtml.includes(`"/bundle/lazy/terminal.js?v=`));
   assert.ok(bundledHtml.includes(`<link rel="manifest" href="/manifest.json" />`));
 
-  // ?unbundled=1 preserves all 25 stylesheets and 32 scripts (31 classic + bootstrap module) with ?v=
+  // ?unbundled=1 preserves all 26 stylesheets and 33 scripts (32 classic + bootstrap module) with ?v=
   const unbundledHtml = rewriteIndexHtmlForBundles(rawHtml, manifest, { unbundled: true });
   const rawCssLinks = [...unbundledHtml.matchAll(/<link[^>]*rel="stylesheet"[^>]*href="([^"]+)"/g)].map((m) => m[1]);
   const rawScripts = [...unbundledHtml.matchAll(/<script[^>]*src="([^"]+)"[^>]*><\/script>/g)].map((m) => m[1]);
-  assert.equal(rawCssLinks.length, 25);
-  assert.equal(rawScripts.length, 32);
+  assert.equal(rawCssLinks.length, 26);
+  assert.equal(rawScripts.length, 33);
   assert.ok(rawCssLinks.every((u) => u.includes("?v=")));
   assert.ok(rawScripts.every((u) => u.includes("?v=")));
 });

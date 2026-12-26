@@ -151,7 +151,6 @@ const state = {
   inviteRoleModalChatId: "",
   inviteRoleModalRole: "dev",
   sendChannelModalChatId: "",
-  pendingSendDelivery: null, // { chatId, dispatch: async ({ interrupt, clearQueue }) => void }
   manualInterruptModalChatId: "",
   workspaceModal: {
     mode: "create",
@@ -8469,6 +8468,8 @@ function getNormalizedPendingJobs(rt) {
     snippet: String(j?.snippet || ""),
     queuedAt: Number(j?.queuedAt || 0),
     isAutoHandoff: Boolean(j?.isAutoHandoff),
+    delivery: j?.delivery === "steer" ? "steer" : "queue",
+    pendingOwnerMessage: Boolean(j?.pendingOwnerMessage),
   }));
 }
 
@@ -8479,7 +8480,7 @@ function computePendingJobsSig(rt) {
   return `${count}:${jobs
     .map((j, i) => {
       const snip = String(j?.snippet || "");
-      return `${j?.id ?? ""}@${typeof j?.index === "number" ? j.index : i}@${snip.length}@${snip.slice(0, 16)}@${j?.queuedAt || 0}`;
+      return `${j?.id ?? ""}@${typeof j?.index === "number" ? j.index : i}@${j?.delivery === "steer" ? "s" : "q"}@${j?.pendingOwnerMessage ? 1 : 0}@${snip.length}@${snip.slice(0, 16)}@${j?.queuedAt || 0}`;
     })
     .join(";")}`;
 }
@@ -8492,7 +8493,7 @@ function formatPendingJobsTooltip(rt) {
     .join("\n");
 }
 
-async function performMemberQueueAction(chatId, memberId, { action, jobId = "", index, label = "" } = {}) {
+async function performMemberQueueAction(chatId, memberId, { action, jobId = "", index, label = "", silentToast = false } = {}) {
   const payload = { action };
   const normalizedJobId = jobId != null ? String(jobId).trim() : "";
   if (normalizedJobId) {
@@ -8508,16 +8509,18 @@ async function performMemberQueueAction(chatId, memberId, { action, jobId = "", 
     },
   );
   if (res.chat) upsertChatInState(res.chat);
-  const who = label ? `「${label}」` : "该角色";
-  if (action === "run_now") {
-    showToast(`已打断${who}当前轮次，立即执行该条排队消息`);
-  } else if (action === "promote") {
-    showToast(`已将该条消息置顶到${who}队首`);
-  } else if (action === "remove") {
-    showToast(`已取消${who}的 1 条排队消息`);
-  } else if (action === "clear") {
-    const n = Number(res.clearedCount || 0);
-    showToast(n > 0 ? `已清空${who}的 ${n} 条排队消息` : `已清空${who}的全部排队消息`);
+  if (!silentToast) {
+    const who = label ? `「${label}」` : "该角色";
+    if (action === "run_now") {
+      showToast(`已打断${who}当前轮次，立即执行该条排队消息`);
+    } else if (action === "promote") {
+      showToast(`已将该条消息置顶到${who}队首`);
+    } else if (action === "remove") {
+      showToast(`已取消${who}的 1 条排队消息`);
+    } else if (action === "clear") {
+      const n = Number(res.clearedCount || 0);
+      showToast(n > 0 ? `已清空${who}的 ${n} 条排队消息` : `已清空${who}的全部排队消息`);
+    }
   }
   return res;
 }
@@ -9913,10 +9916,62 @@ function updateLiveAreaForSlot(slotName, container, view, { skipAutoScroll = fal
   }
   const delivSlot = container.querySelector("[data-cp-deliv-slot]");
   if (delivSlot) {
-    const pillHtml = (chat.busy || busyMembers.length > 0) ? (window.WorkbenchComposerPro?.renderBusyDeliveryPillHtml?.({ busy: true }) || "") : "";
-    delivSlot.classList.toggle("hidden", !pillHtml);
-    delivSlot.innerHTML = pillHtml;
+    const showDeliv = Boolean(chat.busy || busyMembers.length > 0 || subBusyMembers.length > 0);
+    const curMode = window.WorkbenchComposerPro?.getDeliveryMode?.() || "queue";
+    const delivSig = showDeliv ? `1:${curMode}` : "0";
+    if (!delivSlot.dataset || delivSlot.dataset.delivSig !== delivSig) {
+      if (delivSlot.dataset) delivSlot.dataset.delivSig = delivSig;
+      const pillHtml = showDeliv ? (window.WorkbenchComposerPro?.renderBusyDeliveryPillHtml?.({ busy: true, deliveryMode: curMode }) || "") : "";
+      delivSlot.classList.toggle("hidden", !pillHtml);
+      delivSlot.innerHTML = pillHtml;
+    }
   }
+  window.WorkbenchQueuedMessagesTray?.syncMainTray?.(container, chat, {
+    api,
+    showToast,
+    performQueueAction: (cid, mid, payload) => performMemberQueueAction(cid, mid, payload),
+    onChatUpdated: (u) => { if (u?.id) upsertChatInState(u); },
+    onEditText: (restoredText, _rowMeta, res) => {
+      const ctrl = state.chatComposerCtrls.get(chat.id);
+      const inp = container.querySelector("[data-composer-input]") || ctrl?.input;
+      if (!inp) return;
+      const dKey = inp.getAttribute?.("data-draft-key") || ctrl?.draftKey || `chat:${chat.id}`;
+      if (restoredText) {
+        const cur = String(inp.value || "").trim();
+        const nextVal = cur ? `${restoredText}\n${cur}` : restoredText;
+        inp.value = nextVal;
+        state.drafts.set(dKey, nextVal);
+        autoResizeTextarea(inp);
+      }
+      if (Array.isArray(res?.removedAttachments) && res.removedAttachments.length > 0) {
+        const existingAtts = getDraftAttachments(dKey);
+        const seenAttIds = new Set(existingAtts.map((a) => a?.id).filter(Boolean));
+        const mergedAtts = [...existingAtts];
+        for (const att of res.removedAttachments) {
+          if (!att || typeof att !== "object") continue;
+          if (att.id && seenAttIds.has(att.id)) continue;
+          if (att.id) seenAttIds.add(att.id);
+          mergedAtts.push(att);
+        }
+        setDraftAttachments(dKey, mergedAtts);
+        ctrl?.t3Ctrl?.refreshAttachments?.();
+      }
+      if (Array.isArray(res?.removedComposerContexts) && res.removedComposerContexts.length > 0) {
+        for (const ctxItem of res.removedComposerContexts) {
+          window.WorkbenchComposerPro?.addDraftContext?.(dKey, ctxItem);
+        }
+        ctrl?.t3Ctrl?.refreshComposerPro?.();
+      }
+      ctrl?.refreshRoutePreview?.();
+      ctrl?.t3Ctrl?.syncExpandBtnVisibility?.();
+      ctrl?.t3Ctrl?.syncSendState?.();
+      inp.focus?.();
+      try {
+        const len = String(inp.value || "").length;
+        inp.setSelectionRange?.(len, len);
+      } catch {}
+    },
+  });
 
   const liveSig = [
     isBarExpanded ? "e1" : "e0",
@@ -14508,6 +14563,7 @@ function renderT3ComposerHtml({
   showAtButton = false,
   showRefChatButton = false,
   showAttachedBar = false,
+  showQueueTray = false,
   permissionDockHostHtml = "",
   askQuestionHostHtml = "",
   replyBarHtml = "",
@@ -14570,6 +14626,7 @@ function renderT3ComposerHtml({
         ${permissionDockHostHtml}
         ${askQuestionHostHtml}
         ${showAttachedBar ? '<div class="composer-attached-bar hidden" data-attached-bar></div>' : ""}
+        ${showQueueTray ? '<div class="composer-queue-tray hidden" data-composer-queue-tray></div>' : ""}
         ${replyBarHtml}
         ${targetHintBarHtml}
         <div class="composer-box t3-composer-box ${hasVisibleTopBar ? "has-reply-bar" : ""} ${isExpanded ? "is-expanded" : ""} ${isPlan ? "is-plan-mode" : ""}" data-t3-box>
@@ -15921,10 +15978,20 @@ function bindT3Composer(
     if (delivSlot) {
       const liveChat = paneKind === "chat" ? state.chats.find((c) => c.id === chatId) : null;
       const isBusy = Boolean(liveChat?.busy || (liveChat?.members || []).some((m) => m.runtime?.busy || m.runtime?.inTurn));
-      const pillHtml = isBusy ? (pro.renderBusyDeliveryPillHtml?.({ busy: true }) || "") : "";
-      delivSlot.classList.toggle("hidden", !pillHtml);
-      delivSlot.innerHTML = pillHtml;
-      pro.bindQuickBar?.(delivSlot, { onDeliveryModeChange: () => refreshComposerPro() });
+      const curMode = pro.getDeliveryMode?.() || "queue";
+      const delivSig = isBusy ? `1:${curMode}` : "0";
+      if (!delivSlot.dataset || delivSlot.dataset.delivSig !== delivSig) {
+        if (delivSlot.dataset) delivSlot.dataset.delivSig = delivSig;
+        const pillHtml = isBusy ? (pro.renderBusyDeliveryPillHtml?.({ busy: true, deliveryMode: curMode }) || "") : "";
+        delivSlot.classList.toggle("hidden", !pillHtml);
+        delivSlot.innerHTML = pillHtml;
+      }
+      pro.bindQuickBar?.(delivSlot, {
+        onDeliveryModeChange: (next) => {
+          window.WorkbenchQueuedMessagesTray?.syncDeliverySlots?.(next);
+          refreshComposerPro();
+        },
+      });
     }
     refreshCharMeta(contexts);
     syncSendBtnTitle();
@@ -17789,6 +17856,7 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
     showAtButton: true,
     showRefChatButton: true,
     showAttachedBar: true,
+    showQueueTray: true,
     permissionDockHostHtml: '<div class="perm-dock-host hidden" data-permission-dock-host></div>',
     askQuestionHostHtml: '<div class="auq-dock-host hidden" data-ask-user-question-host></div>',
     replyBarHtml,
@@ -18480,7 +18548,7 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
         : collectChatMentionsFromInput(latestChat, rawText);
     const replyToToSend = overrideText ? null : state.chatReplyTo.get(chat.id) || null;
 
-    const dispatchNow = async ({ interrupt = false, clearQueue = false } = {}) => {
+    const dispatchNow = async ({ interrupt = false, clearQueue = false, delivery = "" } = {}) => {
       const btn = container.querySelector("[data-send-chat]");
       if (btn) {
         if (btn.dataset) btn.dataset.sending = "1";
@@ -18523,12 +18591,13 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
               resolveTargetComposerMember(latestChat, finalText)
             : resolveTargetComposerMember(latestChat, finalText);
         const composerContextsToSend = overrideText ? [] : (window.WorkbenchComposerPro?.getDraftContexts?.(draftKey) || []);
-        const deliveryMode = window.WorkbenchComposerPro?.getDeliveryMode?.() || "queue";
+        const deliveryMode = delivery === "steer" || delivery === "queue" ? delivery : "queue";
+        const effectiveInterrupt = Boolean(interrupt) || deliveryMode === "steer";
         const res = await api(`/api/chats/${encodeURIComponent(chat.id)}/messages`, {
           method: "POST",
           body: JSON.stringify({
             text: finalText,
-            interrupt: Boolean(interrupt),
+            interrupt: effectiveInterrupt,
             clearQueue: Boolean(clearQueue),
             delivery: deliveryMode,
             requestId: makeClientRequestId(),
@@ -18592,38 +18661,21 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
       }
     };
 
-    // Never silently default to queuing when a target AI member is currently running:
-    // require explicit sender confirmation (direct interrupt vs queue)
     const targetMembers =
       Array.isArray(overrideMentions) && overrideMentions.length > 0
         ? overrideMentions
             .map((ref) => (latestChat.members || []).find((m) => m.id === ref.memberId))
             .filter(Boolean)
         : resolveOwnerTargetMembers(latestChat, rawText, replyToToSend);
-    const busyTargets = targetMembers.filter(
-      (m) => m.engine !== "mr_gateway" && (m.runtime?.busy || m.runtime?.inTurn),
+    const hasBusyOrQueuedTarget = targetMembers.some(
+      (m) => m && m.engine !== "mr_gateway" && (m.runtime?.busy || m.runtime?.inTurn || (m.runtime?.pendingCount || 0) > 0),
     );
-    if (busyTargets.length > 0) {
-      closeMentionMenu();
-      const chatRefCount = attachmentsToSend.filter((a) => a && a.kind === "chat_ref").length;
-      const otherAttCount = attachmentsToSend.length - chatRefCount;
-      const attSummary =
-        chatRefCount > 0 && otherAttCount > 0
-          ? `[引用 ${chatRefCount} 个对话 · ${otherAttCount} 个附件]`
-          : chatRefCount > 0
-            ? `[引用 ${chatRefCount} 个对话]`
-            : `[${attachmentsToSend.length} 个附件]`;
-      openSendDeliveryModal({
-        chat: latestChat,
-        busyTargets,
-        text: previewText || attSummary,
-        onChoose: dispatchNow,
-        onCancel,
-      });
-      return;
-    }
-
-    await dispatchNow({ interrupt: false, clearQueue: false });
+    const deliveryMode = hasBusyOrQueuedTarget ? (window.WorkbenchComposerPro?.getDeliveryMode?.() || "queue") : "queue";
+    await dispatchNow({
+      interrupt: hasBusyOrQueuedTarget && deliveryMode === "steer",
+      clearQueue: false,
+      delivery: deliveryMode,
+    });
   };
 
   const handleNextStepClick = async (btn, ev) => {
@@ -21122,52 +21174,6 @@ function openSendChannelModal(chatId, prefillText = "") {
   setTimeout(() => (sidEl?.value ? textEl?.focus() : sidEl?.focus()), 40);
 }
 
-function openSendDeliveryModal({ chat, busyTargets, text, onChoose, onCancel = null }) {
-  state.pendingSendDelivery = {
-    chatId: chat.id,
-    onChoose,
-    onCancel: typeof onCancel === "function" ? onCancel : null,
-  };
-  const listEl = document.getElementById("sendDeliveryTargets");
-  const previewEl = document.getElementById("sendDeliveryPreview");
-  const clearWrap = document.getElementById("sendDeliveryClearQueueWrap");
-  const clearChk = document.getElementById("sendDeliveryClearQueue");
-
-  const hasAnyQueue = busyTargets.some((m) => (m.runtime?.pendingCount || 0) > 0);
-  if (listEl) {
-    listEl.innerHTML = busyTargets
-      .map((m) => {
-        const rt = m.runtime || {};
-        const elapsed = rt.startedAt ? fmtDuration(Math.max(0, Date.now() - rt.startedAt)) : "";
-        const qCount = rt.pendingCount || 0;
-        const instIdx = getMemberInstanceBadge(m, chat.members);
-        return `
-        <div class="delivery-target-card">
-          <div class="delivery-target-info">
-            ${renderRoleAvatar(m.role, { size: "sm", label: m.label, busy: true, instanceBadge: instIdx })}
-            <div class="delivery-target-meta">
-              <div class="delivery-target-title">
-                <span>${esc(m.label)}</span>
-                <span class="gc-role-badge gc-role-${esc(m.role)}">${esc(m.roleTag || m.role)}</span>
-                ${renderSpecialtyPillHtml(m.specialty, { compact: true })}
-                ${elapsed ? `<span class="tag mono">${esc(elapsed)}</span>` : ""}
-                ${qCount > 0 ? `<span class="tag" title="${esc(formatPendingJobsTooltip(rt))}">已有排队 ${qCount}</span>` : ""}
-              </div>
-              <div class="delivery-target-sub">${esc(rt.lastActivity || m.currentTask || "正在思考与执行...")}</div>
-            </div>
-          </div>
-        </div>`;
-      })
-      .join("");
-  }
-  if (previewEl) previewEl.textContent = text;
-  if (clearWrap) clearWrap.classList.toggle("hidden", !hasAnyQueue);
-  if (clearChk) clearChk.checked = false;
-
-  openModal("sendDeliveryModal");
-  setTimeout(() => document.getElementById("btnConfirmInterruptSend")?.focus(), 40);
-}
-
 function renderManualInterruptModalList(chat) {
   const listEl = document.getElementById("manualInterruptList");
   if (!listEl) return;
@@ -21284,15 +21290,6 @@ function closeModal(modalId) {
     clearRemotePairCountdown();
     if (typeof pauseMonitorPerfHud === "function") pauseMonitorPerfHud();
     if (wasExtTab) void loadExtensionTemplates();
-  }
-  if (modalId === "sendDeliveryModal") {
-    const cancelled = state.pendingSendDelivery;
-    state.pendingSendDelivery = null;
-    if (typeof cancelled?.onCancel === "function") {
-      try {
-        cancelled.onCancel();
-      } catch {}
-    }
   }
   if (modalId === "manualInterruptModal") state.manualInterruptModalChatId = "";
   if (modalId === "workspaceModal") state.workspaceModal.onCreated = null;
@@ -25459,18 +25456,6 @@ function bindEvents() {
     }
   });
 
-  // Confirm send delivery (direct interrupt vs queue) modal buttons
-  const handleDeliveryChoice = async (interrupt) => {
-    const pending = state.pendingSendDelivery;
-    if (!pending) return;
-    const clearQueue = interrupt ? Boolean(document.getElementById("sendDeliveryClearQueue")?.checked) : false;
-    state.pendingSendDelivery = null;
-    closeModal("sendDeliveryModal");
-    await pending.onChoose({ interrupt, clearQueue });
-  };
-  document.getElementById("btnConfirmInterruptSend").addEventListener("click", () => void handleDeliveryChoice(true));
-  document.getElementById("btnConfirmQueueSend").addEventListener("click", () => void handleDeliveryChoice(false));
-
   // Manual interrupt all active/queued members in modal
   document.getElementById("btnInterruptAllMembers").addEventListener("click", async () => {
     const chatId = state.manualInterruptModalChatId;
@@ -26386,7 +26371,6 @@ if (window.AgentWorkbench) {
     computePendingJobsSig,
     normalizeLiveActivityText,
     collectChatMentionsFromInput,
-    openSendDeliveryModal,
     syncAllTopbarMembersPillsForChat,
     clearRoleUnread,
     getUnreadSubRoleIds,
