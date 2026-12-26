@@ -17,6 +17,7 @@
 
   const memStore = new Map();
   const draftTimers = new Map();
+  const draftSeq = new Map();
 
   const esc = (s) =>
     String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
@@ -50,7 +51,10 @@
 
   function saveDraft(draftKey, text, { immediate = false, delayMs = 200, storage = null } = {}) {
     const k = String(draftKey || "default");
+    const seq = (draftSeq.get(k) || 0) + 1;
+    draftSeq.set(k, seq);
     const flush = () => {
+      if (draftSeq.get(k) !== seq) return;
       draftTimers.delete(k);
       const map = readJson(DRAFT_KEY, {}, storage);
       const next = map && typeof map === "object" ? { ...map } : {};
@@ -62,7 +66,7 @@
         return Object.fromEntries(entries);
       });
     };
-    if (draftTimers.has(k)) clearTimeout(draftTimers.get(k));
+    if (draftTimers.has(k)) { clearTimeout(draftTimers.get(k)); draftTimers.delete(k); }
     if (immediate) flush();
     else draftTimers.set(k, setTimeout(flush, delayMs));
   }

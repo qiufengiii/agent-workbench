@@ -138,7 +138,7 @@ class MiniElement {
   }
 }
 
-function createSandbox() {
+function createSandbox({ timerFns = null } = {}) {
   const storeMap = new Map();
   const body = new MiniElement("body");
   const docListeners = new Map();
@@ -147,8 +147,8 @@ function createSandbox() {
     window: win,
     globalThis: win,
     console,
-    setTimeout,
-    clearTimeout,
+    setTimeout: timerFns?.setTimeout || setTimeout,
+    clearTimeout: timerFns?.clearTimeout || clearTimeout,
     localStorage: {
       getItem: (k) => (storeMap.has(k) ? storeMap.get(k) : null),
       setItem: (k, v) => storeMap.set(k, String(v)),
@@ -328,6 +328,24 @@ test("ComposerSnippets handles drafts, history Ctrl+R search, templates, smart e
   assert.equal(sn.loadDraft("k1"), "hello draft");
   sn.clearDraft("k1");
   assert.equal(sn.loadDraft("k1"), "");
+
+  // Debounced saveDraft cancelled by clearDraft must never resurrect (even if a stale timer callback fires late)
+  const scheduled = [];
+  const clearedIds = [];
+  const raceBox = createSandbox({
+    timerFns: {
+      setTimeout: (fn) => { const id = scheduled.length + 1; scheduled.push({ id, fn }); return id; },
+      clearTimeout: (id) => { clearedIds.push(id); },
+    },
+  });
+  const rsn = raceBox.win.WorkbenchComposerSnippets;
+  rsn.saveDraft("k-race", "stale draft", { delayMs: 200 });
+  assert.equal(scheduled.length, 1);
+  rsn.clearDraft("k-race");
+  assert.ok(clearedIds.includes(1), "clearDraft must cancel pending debounce timer");
+  assert.equal(rsn.loadDraft("k-race"), "");
+  scheduled[0].fn();
+  assert.equal(rsn.loadDraft("k-race"), "", "stale debounce callback must never resurrect cleared draft");
 
   for (let i = 0; i < 210; i++) sn.pushHistory(`cmd_${i}`);
   assert.equal(sn.getHistory().length, 200, "history capped at 200");

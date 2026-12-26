@@ -862,14 +862,22 @@ test("moderator activity-only progress preserves percent=null, skips live progre
   };
   const stepsLiveHtml = sb.renderLiveProgressBlockHtml(chat, modWithSteps);
   assert.match(stepsLiveHtml, /class="gc-live-progress"/);
-  assert.match(stepsLiveHtml, /2\/3 · 48%/);
+  assert.match(stepsLiveHtml, /<span class="gc-prog-pct">2\/3<\/span>/);
   assert.match(stepsLiveHtml, /分派并行研发/);
-  assert.match(stepsLiveHtml, /还差 1 步：验收汇总/);
+  assert.doesNotMatch(stepsLiveHtml, /gc-live-prog-rem|还差\s*\d+\s*步|48%/, "steps checklist header must not duplicate remaining summary or noisy estimate percent");
   assert.match(stepsLiveHtml, /data-toggle-live-steps="chat_mod_1:m_mod"/);
   // Steps checklist defaults to expanded
   assert.match(stepsLiveHtml, /data-toggle-live-steps="chat_mod_1:m_mod"\s+aria-expanded="true"/);
   assert.match(stepsLiveHtml, /class="gc-live-prog-chev is-open"/);
   assert.match(stepsLiveHtml, /class="gc-steps-panel\s*"\s+data-live-steps-panel="chat_mod_1:m_mod"/);
+
+  // Completed step list displays 3/3 without redundant percent or remaining summary
+  const doneStepsHtml = sb.renderLiveProgressBlockHtml(chat, {
+    ...modWithSteps,
+    runtime: { ...modWithSteps.runtime, progress: { ...modStepsProg, status: "done", completedSteps: 3, currentStepIndex: 3 } },
+  });
+  assert.match(doneStepsHtml, /<span class="gc-prog-pct">3\/3<\/span>/);
+  assert.doesNotMatch(doneStepsHtml, /gc-live-prog-rem|还差|100%/);
 
   // Manual collapse hides the panel and re-expanding restores it via bindLiveProgressInteractions
   let clickHandler = null;
@@ -973,6 +981,15 @@ test("moderator activity-only progress preserves percent=null, skips live progre
   };
   const devLiveHtml = sb.renderLiveProgressBlockHtml(chat, devMember);
   assert.match(devLiveHtml, /class="gc-live-progress"/);
-  assert.match(devLiveHtml, /2\/5 · \d+%/);
+  assert.match(devLiveHtml, /<span class="gc-prog-pct">2\/5<\/span>/);
+  assert.doesNotMatch(devLiveHtml, /gc-live-prog-rem|还差|\d+%/);
   assert.match(devLiveHtml, /勘察代码/);
+
+  // 6. No-step progress with real numeric percent still displays percent cleanly
+  const pctOnlyHtml = sb.renderLiveProgressBlockHtml(chat, {
+    ...modRunning,
+    runtime: { ...modRunning.runtime, progress: { status: "running", source: "explicit", percent: 45, totalSteps: 0, completedSteps: 0, currentStepIndex: 0, steps: [], currentDetail: "执行构建" } },
+  });
+  assert.match(pctOnlyHtml, /<span class="gc-prog-pct">45%<\/span>/);
+  assert.doesNotMatch(pctOnlyHtml, /data-toggle-live-steps/);
 });

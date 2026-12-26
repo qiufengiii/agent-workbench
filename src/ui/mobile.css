@@ -1024,13 +1024,13 @@ html.dark .remote-lan-row.is-selected {
     height: 16px;
     padding: 0 4px;
     border-radius: 999px;
-    background: var(--ink);
-    color: var(--ink-inverse);
+    background: var(--surface-subtle);
+    color: var(--text);
     font-size: 10px;
     font-weight: 600;
-    line-height: 16px;
+    line-height: 14px;
     text-align: center;
-    border: 1.5px solid var(--toolbar);
+    border: 1px solid var(--border);
     font-variant-numeric: tabular-nums;
   }
   .mobile-nav-badge.is-dot {
@@ -1125,55 +1125,16 @@ html.dark .remote-lan-row.is-selected {
     padding: 0 9px;
     font-size: 12px;
   }
-  .topbar-actions .tb-wb-btn {
-    position: relative;
-    width: 36px;
-    min-width: 36px;
-    padding: 0;
-    justify-content: center;
+  .topbar-actions .tb-wb-btn, .topbar-actions .ar-threads-btn {
+    position: relative; width: auto; min-width: 34px; height: 34px; padding: 0 8px; gap: 4px; justify-content: center;
   }
-  .topbar-actions .tb-wb-btn .tb-wb-label {
-    display: none;
+  .topbar-actions .tb-wb-btn .tb-wb-label, .topbar-actions .ar-escalate-btn .ar-btn-label, .topbar-actions .ar-threads-btn .ar-btn-label { display: none; }
+  .topbar-actions .tb-wb-btn .tb-wb-badge, .topbar-actions .ar-threads-btn .tb-wb-badge {
+    position: static; background: transparent; color: var(--text-secondary); box-shadow: none; border: none;
+    min-width: auto; height: auto; padding: 0; font-size: 11.5px; font-weight: 500; font-variant-numeric: tabular-nums; line-height: 1;
   }
-  .topbar-actions .tb-wb-btn .tb-wb-badge {
-    position: absolute;
-    top: 1px;
-    right: 1px;
-    min-width: 15px;
-    height: 15px;
-    padding: 0 4px;
-    font-size: 10px;
-    font-weight: 600;
-    border: none;
-    box-shadow: 0 0 0 1.5px var(--toolbar);
-    background: var(--ink);
-    color: var(--ink-inverse);
-  }
-  .topbar-actions .ar-escalate-btn,
-  .topbar-actions .ar-threads-btn {
-    position: relative;
-    width: 36px;
-    min-width: 36px;
-    padding: 0;
-    justify-content: center;
-  }
-  .topbar-actions .ar-escalate-btn .ar-btn-label,
-  .topbar-actions .ar-threads-btn .ar-btn-label {
-    display: none;
-  }
-  .topbar-actions .ar-threads-btn .tb-wb-badge {
-    position: absolute;
-    top: 1px;
-    right: 1px;
-    min-width: 15px;
-    height: 15px;
-    padding: 0 4px;
-    font-size: 10px;
-    font-weight: 600;
-    border: none;
-    box-shadow: 0 0 0 1.5px var(--toolbar);
-    background: var(--ink);
-    color: var(--ink-inverse);
+  .topbar-actions .ar-escalate-btn {
+    position: relative; width: 34px; min-width: 34px; height: 34px; padding: 0; justify-content: center;
   }
   .topbar-actions .ar-cooldown-btn {
     padding: 0 8px;
@@ -1896,16 +1857,8 @@ html.dark .remote-lan-row.is-selected {
   .gc-team-summary-controls {
     align-items: flex-start;
   }
-
-  .gc-live-prog-summary {
-    flex-wrap: wrap;
-    row-gap: 2px;
-  }
-
-  .gc-live-prog-rem {
-    flex-basis: 100%;
-    white-space: normal;
-  }
+  .gc-live-prog-summary { flex-wrap: nowrap; }
+  .gc-step-item { font-size: 13.5px; line-height: 1.48; }
 }
 
 /* AskUserQuestion Dock — Touch Devices: Soften Default Keyboard Highlight */
@@ -1933,6 +1886,8 @@ html.dark .remote-lan-row.is-selected {
 
 /* Wave 2 Mobile & Narrow Viewport Ergonomics */
 @media (max-width: 768px) {
+  .gc-live-prog-summary { flex-wrap: nowrap; }
+  .gc-step-item { font-size: 13.5px; line-height: 1.48; }
   .gc-governance-bar {
     gap: 6px;
   }
