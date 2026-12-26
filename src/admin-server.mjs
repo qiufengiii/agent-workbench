@@ -9256,6 +9256,8 @@ export function createAdminServer(options = {}) {
     { name: "composer-snippets.js", attr: "src", re: /src="\/composer-snippets\.js(?:\?[^"]*)?"/ },
     { name: "composer-pro.css", attr: "href", re: /href="\/composer-pro\.css(?:\?[^"]*)?"/ },
     { name: "composer-pro.js", attr: "src", re: /src="\/composer-pro\.js(?:\?[^"]*)?"/ },
+    { name: "modules/queued-messages-tray.css", attr: "href", re: /href="\/modules\/queued-messages-tray\.css(?:\?[^"]*)?"/ },
+    { name: "modules/queued-messages-tray.js", attr: "src", re: /src="\/modules\/queued-messages-tray\.js(?:\?[^"]*)?"/ },
   ];
 
   const sendCachedStaticAsset = async (req, res, asset, { cacheControl = "no-cache", extraHeaders = null } = {}) => {

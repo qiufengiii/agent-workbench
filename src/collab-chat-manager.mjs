@@ -28,6 +28,17 @@ import {
 } from "./resource-manager.mjs";
 import { ChatStore, compareChatsDesc } from "./chat-store.mjs";
 import { compileComposerContextBlock } from "./composer-context.mjs";
+import {
+  areAllTargetsBusyOrQueued,
+  commitDeferredOwnerEntry,
+  createDeferredOwnerState,
+  getRemovedQueuedJobEditPayload,
+  hasAnyBusyOrQueuedTarget,
+  isMemberBusyOrQueued,
+  normalizeQueueDeliveryMode,
+  restoreDeferredOwnerStateFromCheckpoint,
+  serializeDeferredOwnerEntry,
+} from "./collab/deferred-owner-message.mjs";
 import { resolveProjectGroup } from "./project-grouping.mjs";
 import { WORKSPACE_NONE, invalidateDirCache, isExistingDir, isPathInsideFolder, normalizeWorkspaceFolderPath } from "./workspace-store.mjs";
 import { computeMemberProgress, formatProgressInlineSummary, normalizePlanSteps } from "./member-progress.mjs";
@@ -992,6 +1003,8 @@ function isRetryableFailedMemberMessage(msg) {
 function serializeQueuedJobForCheckpoint(job) {
   if (!job || typeof job !== "object") return null;
   const triggerPrompt = String(job.originalTriggerPrompt || job.triggerPrompt || "");
+  const delivery = job.delivery === "steer" ? "steer" : job.delivery === "queue" ? "queue" : "";
+  const deferredOwnerEntry = serializeDeferredOwnerEntry(job);
   return {
     id: String(job.id || "").trim(),
     triggerPrompt,
@@ -1007,6 +1020,8 @@ function serializeQueuedJobForCheckpoint(job) {
     batchTaskSummary: normalizeCurrentTask(job.batchTaskSummary),
     queuedAt: Number(job.queuedAt || Date.now()),
     snippet: String(job.snippet || triggerPrompt).replace(/\s+/g, " ").trim().slice(0, 300),
+    ...(delivery ? { delivery } : {}),
+    ...(deferredOwnerEntry ? { deferredOwnerEntry } : {}),
   };
 }
 
@@ -3164,6 +3179,7 @@ export class CollabChatManager {
         busyCount: meta.busyCount,
         teamStats: meta.teamStats,
         members: meta.members,
+        activeDispatch: meta.activeDispatch,
         recovery: meta.recovery,
         ...extraPatch,
       },
@@ -4612,6 +4628,8 @@ export class CollabChatManager {
       snippet: String(rawSnippet).replace(/\s+/g, " ").trim().slice(0, 300),
       queuedAt: Number(job.queuedAt || 0),
       isAutoHandoff: Boolean(job.isAutoHandoff),
+      delivery: normalizeQueueDeliveryMode(job.delivery),
+      pendingOwnerMessage: Boolean(job.deferredOwnerState),
     };
   }
 
@@ -7028,7 +7046,8 @@ export class CollabChatManager {
       });
     }
 
-    this._emitChatUpdated(chat);
+    this._emitChatBusyMetaDelta(chat);
+    this._emitChatUpdated(chat, { deltaCovered: true });
     return { aborted: hadSession || wasBusy, clearedCount, chat: this._formatChatForApi(chat) };
   }
 
@@ -7077,6 +7096,7 @@ export class CollabChatManager {
         level: "info",
       });
       this._emitChatBusyMetaDelta(chat);
+      this._emitChatUpdated(chat, { deltaCovered: true });
     } else {
       this._emitChatUpdated(chat);
     }
@@ -7156,6 +7176,8 @@ export class CollabChatManager {
     });
     const [removedRaw] = queue.splice(targetIdx, 1);
     const removedJob = this._formatQueuedJobForApi(removedRaw, targetIdx);
+    const isDeferredOwner = Boolean(removedRaw.deferredOwnerState);
+    const removedPayload = getRemovedQueuedJobEditPayload(removedRaw);
     if (queue.length === 0) {
       this._queues.delete(key);
     }
@@ -7168,20 +7190,27 @@ export class CollabChatManager {
       this._settleBatchTask(chat, removedRaw.batchId, removedRaw.batchTaskId, "aborted", "排队任务已取消");
     }
 
-    const preview = removedJob.snippet.length > 48 ? `${removedJob.snippet.slice(0, 48)}…` : removedJob.snippet;
-    this._appendTimeline(chat, {
-      kind: "system",
-      sender: { memberId: "system", role: "system", label: "系统", roleTag: "" },
-      text: preview
-        ? `已移出「${member.label}」的排队消息：「${preview}」`
-        : `已移出「${member.label}」的 1 条排队消息`,
-      level: "info",
-    });
+    if (!isDeferredOwner) {
+      const preview = removedJob.snippet.length > 48 ? `${removedJob.snippet.slice(0, 48)}…` : removedJob.snippet;
+      this._appendTimeline(chat, {
+        kind: "system",
+        sender: { memberId: "system", role: "system", label: "系统", roleTag: "" },
+        text: preview
+          ? `已移出「${member.label}」的排队消息：「${preview}」`
+          : `已移出「${member.label}」的 1 条排队消息`,
+        level: "info",
+      });
+    }
+    this._emitChatBusyMetaDelta(chat);
+    this._emitChatUpdated(chat, { deltaCovered: true });
 
     const pendingCount = (this._queues.get(key) || []).length;
     return {
       removed: true,
       removedJob,
+      removedText: removedPayload.text,
+      removedAttachments: removedPayload.attachments,
+      removedComposerContexts: removedPayload.composerContexts,
       pendingCount,
       chat: this._formatChatForApi(chat),
     };
@@ -7197,7 +7226,8 @@ export class CollabChatManager {
       queue.unshift(targetJob);
     }
     this._syncCheckpointQueues(chat, memberId);
-    this._emitChatUpdated(chat);
+    this._emitChatBusyMetaDelta(chat);
+    this._emitChatUpdated(chat, { deltaCovered: true });
     const pendingCount = (this._queues.get(key) || []).length;
     return {
       promoted: true,
@@ -7229,7 +7259,8 @@ export class CollabChatManager {
         void this._drainMemberQueue(chatId, memberId);
       }
       this._syncCheckpointQueues(chat, memberId);
-      this._emitChatUpdated(chat);
+      this._emitChatBusyMetaDelta(chat);
+      this._emitChatUpdated(chat, { deltaCovered: true });
     }
 
     const latestChat = this._getRawChat(chatId) || chat;
@@ -7554,17 +7585,35 @@ export class CollabChatManager {
       chat.pendingQuestions = kept;
     }
 
-    const ownerEntry = this._appendTimeline(chat, {
+    const targetCtx = {
+      chatId: chat.id,
+      runtimes: this._runtimes,
+      draining: this._draining,
+      queues: this._queues,
+      runtimeKey: (cid, mid) => this._runtimeKey(cid, mid),
+    };
+    const anyTargetBusyOrQueued = hasAnyBusyOrQueuedTarget(targets, targetCtx);
+    const allTargetsBusyOrQueued = areAllTargetsBusyOrQueued(targets, targetCtx);
+    const effectiveOwnerDelivery = anyTargetBusyOrQueued && deliveryMode === "steer" ? "steer" : "queue";
+    const ownerEntryDraft = {
       kind: "owner",
       sender: { memberId: "owner", role: "owner", label: "我", roleTag: "" },
       text: cleanRaw,
       ...(cleanAttachments.length ? { attachments: cleanAttachments } : {}),
       ...(composerContextSummaries.length ? { composerContexts: composerContextSummaries } : {}),
-      ...(deliveryMode === "steer" ? { delivery: "steer" } : {}),
+      ...(effectiveOwnerDelivery === "steer" ? { delivery: "steer" } : {}),
       ...(mode && VALID_MODES.has(mode) && mode !== "auto" ? { mode } : {}),
       ...(resolvedMentions.length ? { mentions: resolvedMentions } : {}),
       ...(normalizedReplyTo ? { replyTo: normalizedReplyTo } : {}),
-    });
+    };
+    const deferredOwnerState = allTargetsBusyOrQueued
+      ? createDeferredOwnerState({
+          commitKey: cleanRequestId || this._nextId("defer"),
+          entryDraft: ownerEntryDraft,
+          rawComposerContexts: cleanComposerContexts,
+        })
+      : null;
+    const ownerEntry = allTargetsBusyOrQueued ? null : this._appendTimeline(chat, ownerEntryDraft);
 
     const snippetBase =
       cleanRaw ||
@@ -7579,7 +7628,7 @@ export class CollabChatManager {
         .join(" ") ||
       composerContextSummaries.map((c) => `[${c.kind}:${c.label || c.name}]`).join(" ");
     const answerReplyTo = {
-      id: ownerEntry.id,
+      id: ownerEntry ? ownerEntry.id : "",
       author: "我",
       senderMemberId: "owner",
       senderRole: "owner",
@@ -7623,8 +7672,11 @@ export class CollabChatManager {
           effectiveMode === "plan"
             ? "[执行模式：Plan 规划模式 — 请先调研分析并输出结构化方案与步骤，暂不要直接修改代码]\n"
             : "";
+        const targetBusyOrQueued = isMemberBusyOrQueued(target, targetCtx);
+        const targetDelivery = targetBusyOrQueued && deliveryMode === "steer" ? "steer" : "queue";
+        const targetInterrupt = targetBusyOrQueued && (effectiveInterrupt || targetDelivery === "steer");
         const steerHeader =
-          deliveryMode === "steer"
+          targetDelivery === "steer"
             ? "[优先纠偏消息（Steer）— 请优先按最新指令调整当前工作方向]\n"
             : "";
         const promptBody = `${steerHeader}${planHeader}${quotePrefix}${effectiveUserText}${extraBlocks ? `\n\n${extraBlocks}` : ""}`;
@@ -7633,12 +7685,14 @@ export class CollabChatManager {
             triggerPrompt: promptBody,
             originalTriggerPrompt: stripped,
             fromLabel: "我",
-            ownerEntryId: ownerEntry.id,
+            ownerEntryId: ownerEntry ? ownerEntry.id : "",
             replyToForAnswer: targets.length > 1 || Boolean(normalizedReplyTo) ? answerReplyTo : null,
-            interrupt: effectiveInterrupt,
+            interrupt: targetInterrupt,
             clearQueue: Boolean(clearQueue),
+            delivery: targetDelivery,
+            deferredOwnerState,
             interruptReason:
-              deliveryMode === "steer" ? "收到主人发出的优先纠偏消息（Steer）" : "收到主人发出的优先打断消息",
+              targetDelivery === "steer" ? "收到主人发出的优先纠偏消息（Steer）" : "收到主人发出的优先打断消息",
             isAutoHandoff: false,
             modeOverride: effectiveMode,
             attachments: cleanAttachments,
@@ -7653,11 +7707,12 @@ export class CollabChatManager {
       }
     }
 
+    const deliveryTurnKey = ownerEntry?.id || deferredOwnerState?.commitKey || "";
     if (enqueuedCount > 0) {
       if (cleanRequestId && this.deliveryJournal && typeof this.deliveryJournal.markDelivered === "function") {
         try {
           journalReceipt = this.deliveryJournal.markDelivered(cleanRequestId, {
-            turnId: ownerEntry.id,
+            turnId: deliveryTurnKey,
             channel: deliveryMode,
           });
         } catch {
@@ -7669,7 +7724,7 @@ export class CollabChatManager {
         projectId: chat.projectId || "",
         requestId: cleanRequestId,
         delivery: deliveryMode,
-        ownerEntryId: ownerEntry.id,
+        ownerEntryId: deliveryTurnKey,
         targetMemberIds: targets.map((t) => t.id),
       });
     } else {
@@ -7695,11 +7750,13 @@ export class CollabChatManager {
     }
 
     await Promise.allSettled(promises);
+    const resolvedOwnerEntry = ownerEntry || deferredOwnerState?.committedEntry || null;
     return {
-      ownerEntry,
+      ownerEntry: resolvedOwnerEntry,
+      queued: Boolean(allTargetsBusyOrQueued && !deferredOwnerState?.committedEntry),
       ...(cleanRequestId ? { requestId: cleanRequestId } : {}),
       ...(journalReceipt ? { receipt: journalReceipt } : {}),
-      delivery: deliveryMode,
+      delivery: effectiveOwnerDelivery,
       ...(composerContextSummaries.length ? { composerContexts: composerContextSummaries } : {}),
       routedTargets: targets.map((t) => ({ memberId: t.id, role: t.role, label: t.label })),
       chat: this._formatChatForApi(chat),
@@ -8916,6 +8973,8 @@ export class CollabChatManager {
       tierClassificationPrompt = "",
       skipIncrementalMemoryRecall = false,
       deferDrain = false,
+      delivery = "queue",
+      deferredOwnerState = null,
     } = {},
   ) {
     const chat = this._getRawChat(chatId);
@@ -8986,6 +9045,8 @@ export class CollabChatManager {
         mentionedMembers: Array.isArray(mentionedMembers) ? mentionedMembers : [],
         tierClassificationPrompt: String(tierClassificationPrompt || ""),
         skipIncrementalMemoryRecall: Boolean(skipIncrementalMemoryRecall),
+        delivery: normalizeQueueDeliveryMode(delivery),
+        deferredOwnerState: deferredOwnerState || null,
         queuedAt: resolvedQueuedAt,
         snippet: cleanOriginalPrompt.replace(/\s+/g, " ").trim().slice(0, 300),
         resolve,
@@ -8999,7 +9060,8 @@ export class CollabChatManager {
       }
       if (!deferDrain) {
         this._syncCheckpointQueues(chat, memberId);
-        this._emitChatUpdated(chat);
+        this._emitChatUpdated(chat, { deltaCovered: true });
+        this._emitChatBusyMetaDelta(chat);
       }
     });
 
@@ -9023,8 +9085,9 @@ export class CollabChatManager {
     this._draining.add(key);
 
     try {
-      const queue = this._queues.get(key);
-      while (!this._stopping && !this._stopped && queue && queue.length > 0) {
+      while (!this._stopping && !this._stopped) {
+        const queue = this._queues.get(key);
+        if (!queue || queue.length === 0) break;
         const activeCompact = this._activeCompacts.get(key);
         if (activeCompact?.promise) {
           await activeCompact.promise.catch(() => {});
@@ -9037,6 +9100,9 @@ export class CollabChatManager {
           break;
         }
         const job = queue.shift();
+        if (job.deferredOwnerState) {
+          commitDeferredOwnerEntry(chat, job, (draft) => this._appendTimeline(chat, draft));
+        }
         const trigger = job.ownerEntryId && chat.timeline.findLast((entry) => entry.id === job.ownerEntryId);
         const scheduled = chat.automationMeta && trigger === chat.timeline.find((entry) => entry.kind === "owner");
         const ownerEntry = trigger?.kind === "owner" && !trigger.meta?.externalInbound && !scheduled ? trigger : null;
@@ -15493,6 +15559,7 @@ export class CollabChatManager {
     });
 
     const scheduledPromises = [];
+    const sharedDeferredByCommitKey = new Map();
     for (const mid of candidateMemberIds) {
       const member = chat.members.find((x) => x.id === mid);
       if (!member) continue;
@@ -15535,6 +15602,7 @@ export class CollabChatManager {
       }
 
       for (const qItem of savedQueue) {
+        const restoredDeferred = restoreDeferredOwnerStateFromCheckpoint(qItem, sharedDeferredByCommitKey);
         const p = this._enqueueMemberTurn(chat.id, mid, {
           jobId: qItem.id || "",
           queuedAt: Number(qItem.queuedAt || 0),
@@ -15545,6 +15613,8 @@ export class CollabChatManager {
           replyToForAnswer: qItem.replyToForAnswer || null,
           interrupt: false,
           clearQueue: false,
+          delivery: normalizeQueueDeliveryMode(qItem.delivery),
+          deferredOwnerState: restoredDeferred,
           isAutoHandoff: Boolean(qItem.isAutoHandoff),
           isVerificationEscalation: Boolean(qItem.isVerificationEscalation),
           modeOverride: qItem.modeOverride || "",

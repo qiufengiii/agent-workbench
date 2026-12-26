@@ -11777,6 +11777,29 @@
     });
   }
 
+  function syncRoleQueueTray(chat, cs, stageEl, selectedMember = null) {
+    const trayTarget = selectedMember || resolveRoleQuickTarget(chat, cs);
+    window.WorkbenchQueuedMessagesTray?.syncRoleTray?.(stageEl, chat, {
+      targetMember: trayTarget,
+      api: B.api,
+      showToast: B.showToast,
+      onChatUpdated: (u) => { if (u?.id) B?.upsertChatInState?.(u); },
+      onEditText: (restoredText) => {
+        const inputEl = stageEl.querySelector("[data-wb-role-input]");
+        if (!inputEl) return;
+        const cur = String(inputEl.value || "").trim();
+        const nextVal = cur ? `${restoredText}\n${cur}` : restoredText;
+        inputEl.value = nextVal;
+        const curTarget = resolveRoleQuickTarget(getChatById(chat.id) || chat, cs);
+        cs.roleMsgDrafts.set(getRoleDraftKey(cs, curTarget), nextVal);
+        autoResizeRoleInput(inputEl);
+        syncRoleComposerUi(getChatById(chat.id) || chat, cs, stageEl);
+        inputEl.focus?.();
+        try { inputEl.setSelectionRange?.(nextVal.length, nextVal.length); } catch {}
+      },
+    });
+  }
+
   function syncRoleComposerUi(chat, cs, stageEl, { restoreDraft = false } = {}) {
     const subMembers = getSubRoleMembers(chat);
     const activeFilter = cs.membersRoleFilter || "";
@@ -11837,6 +11860,25 @@
       const hasVal = Boolean(inputEl && inputEl.value.trim());
       sendBtn.disabled = !subMembers.length || !targetMember || Boolean(cs.roleMsgSending) || !hasVal;
     }
+    const delivSlot = stageEl.querySelector("[data-cp-deliv-slot]");
+    if (delivSlot) {
+      const pro = window.WorkbenchComposerPro;
+      const isBusy = Boolean(targetMember && targetMember.engine !== "mr_gateway" && (targetMember.runtime?.busy || targetMember.runtime?.inTurn));
+      const curMode = pro?.getDeliveryMode?.() || "queue";
+      const delivSig = isBusy ? `1:${curMode}` : "0";
+      if (!delivSlot.dataset || delivSlot.dataset.delivSig !== delivSig) {
+        if (delivSlot.dataset) delivSlot.dataset.delivSig = delivSig;
+        const pillHtml = isBusy ? (pro?.renderBusyDeliveryPillHtml?.({ busy: true, deliveryMode: curMode }) || "") : "";
+        delivSlot.classList.toggle("hidden", !pillHtml);
+        delivSlot.innerHTML = pillHtml;
+      }
+      pro?.bindQuickBar?.(delivSlot, {
+        onDeliveryModeChange: (next) => {
+          window.WorkbenchQueuedMessagesTray?.syncDeliverySlots?.(next);
+          syncRoleComposerUi(getChatById(chat.id) || chat, cs, stageEl);
+        },
+      });
+    }
   }
 
   function autoResizeRoleInput(el) {
@@ -11866,7 +11908,7 @@
     const mentions = [{ memberId: targetMember.id, role: targetMember.role, label }];
     const draftKey = getRoleDraftKey(cs, targetMember);
 
-    const dispatchNow = async ({ interrupt = false, clearQueue = false } = {}) => {
+    const dispatchNow = async ({ interrupt = false, clearQueue = false, delivery = "" } = {}) => {
       cs.roleMsgSending = true;
       const sendBtn = stageEl.querySelector("[data-wb-role-send]");
       if (sendBtn) sendBtn.disabled = true;
@@ -11878,12 +11920,14 @@
         const mode = typeof B?.getTargetComposerSettings === "function"
           ? B.getTargetComposerSettings(targetMember).mode
           : targetMember.mode || "auto";
+        const resolvedDelivery = delivery === "steer" || delivery === "queue" ? delivery : "queue";
         const res = await B.api(`/api/chats/${encodeURIComponent(chat.id)}/messages`, {
           method: "POST",
           body: JSON.stringify({
             text: finalText,
-            interrupt: Boolean(interrupt),
+            interrupt: Boolean(interrupt) || resolvedDelivery === "steer",
             clearQueue: Boolean(clearQueue),
+            delivery: resolvedDelivery,
             mentions,
             mode,
             async: true,
@@ -11907,20 +11951,15 @@
       }
     };
 
-    const isBusy =
+    const isTargetBusyOrQueued =
       targetMember.engine !== "mr_gateway" &&
-      Boolean(targetMember.runtime?.busy || targetMember.runtime?.inTurn);
-    if (isBusy && typeof B?.openSendDeliveryModal === "function") {
-      B.openSendDeliveryModal({
-        chat,
-        busyTargets: [targetMember],
-        text: finalText,
-        onChoose: dispatchNow,
-        onCancel: () => inputEl.focus?.(),
-      });
-      return;
-    }
-    await dispatchNow({ interrupt: false, clearQueue: false });
+      Boolean(targetMember.runtime?.busy || targetMember.runtime?.inTurn || (targetMember.runtime?.pendingCount || 0) > 0);
+    const deliveryMode = isTargetBusyOrQueued ? (window.WorkbenchComposerPro?.getDeliveryMode?.() || "queue") : "queue";
+    await dispatchNow({
+      interrupt: isTargetBusyOrQueued && deliveryMode === "steer",
+      clearQueue: false,
+      delivery: deliveryMode,
+    });
   }
 
   function patchRoleMessagesView(chat, cs, stageEl, { forceScrollBottom = false, restoreDraft = false } = {}) {
@@ -12149,7 +12188,8 @@
       if (cs.roleMsgMeta) cs.roleMsgMeta.liveSigs = liveSigs;
     }
 
-    // 6. Sync composer metadata without touching active textarea draft or IME composition
+    // 6. Sync queued messages tray & composer metadata without touching active textarea draft or IME composition
+    syncRoleQueueTray(chat, cs, stageEl, selectedMember);
     syncRoleComposerUi(chat, cs, stageEl, { restoreDraft });
 
     // 7. Highlight jumped message or restore/stick scroll
@@ -12253,6 +12293,7 @@
               <div class="wb-role-msg-list" data-wb-role-msg-list></div>
               <div class="wb-role-live-area hidden" data-wb-role-live-area></div>
             </div>
+            <div class="composer-queue-tray wb-role-queue-tray hidden" data-wb-role-queue-tray></div>
             <div class="wb-role-composer" data-wb-role-composer>
               <div class="wb-role-composer-target${!cs.membersRoleFilter && subMembers.length > 0 ? "" : " hidden"}" data-wb-role-composer-target>
                 <span class="wb-role-composer-target-label">发给</span>
@@ -12260,6 +12301,7 @@
               </div>
               <div class="wb-role-composer-row">
                 <textarea class="wb-role-input" data-wb-role-input rows="1" placeholder="输入消息发给角色..." ${subMembers.length ? "" : "disabled"}>${esc(initialDraft)}</textarea>
+                <span class="cp-deliv-slot hidden" data-cp-deliv-slot></span>
                 <button type="button" class="wb-btn primary wb-role-send-btn" data-wb-role-send disabled>发送</button>
               </div>
             </div>
@@ -12421,6 +12463,7 @@
           cs.roleMsgDrafts.set(getRoleDraftKey(cs, prevTarget), inputEl.value);
         }
         cs.membersQuickTargetId = selectEl.value || "";
+        syncRoleQueueTray(latestChat, cs, bodyEl, null);
         syncRoleComposerUi(latestChat, cs, bodyEl, { restoreDraft: true });
       });
 
