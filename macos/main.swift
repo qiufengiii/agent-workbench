@@ -1272,7 +1272,7 @@ private final class QuickEntryWindowController: NSObject, NSTextViewDelegate {
     private var sendButton: NSButton?
     private var clipboardButton: NSButton?
     private var captureButton: NSButton?
-    private var currentTheme: String = "dark"
+    private var currentTheme: String = "system"
 
     private var workspaces: [QuickEntryWorkspaceOption] = []
     private var attachments: [QuickEntryAttachment] = []
@@ -1306,12 +1306,11 @@ private final class QuickEntryWindowController: NSObject, NSTextViewDelegate {
 
     func applyTheme(_ theme: String) {
         let norm = theme.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard norm == "dark" || norm == "light" else { return }
+        guard norm == "system" || norm == "dark" || norm == "light" else { return }
         currentTheme = norm
-        let isDark = (norm == "dark")
-        let appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
-        panel?.appearance = appearance
-        effectView?.appearance = appearance
+        let appearance = norm == "system" ? nil : NSAppearance(named: norm == "dark" ? .darkAqua : .aqua)
+        panel?.appearance = appearance; effectView?.appearance = appearance
+        let isDark = norm == "system" ? ((effectView?.effectiveAppearance ?? NSApp?.effectiveAppearance)?.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua) : (norm == "dark")
         effectView?.layer?.borderColor = (isDark ? NSColor.white.withAlphaComponent(0.14) : NSColor.black.withAlphaComponent(0.10)).cgColor
         textView?.textColor = NSColor.labelColor
         textView?.insertionPointColor = NSColor.labelColor
@@ -2042,20 +2041,20 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     private let trafficLightStartX: CGFloat = 16.0
     private let trafficLightSpacing: CGFloat = 20.0
     private let windowThemeDefaultsKey = "WorkbenchLastWindowTheme"
+    private let windowThemeSourceDefaultsKey = "WorkbenchLastWindowThemeSource"
+    private var effectiveAppearanceObservation: NSKeyValueObservation?
     private var isFullScreen = false
     private var isAdjustingTrafficLights = false
     private var trafficLightRepositionScheduled = false
     private weak var observedTitlebarView: NSView?
     private var titlebarFrameObserver: NSObjectProtocol?
-    private var currentWindowTheme: String = {
-        if let saved = UserDefaults.standard.string(forKey: "WorkbenchLastWindowTheme")?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased(),
-           saved == "light" || saved == "dark" {
-            return saved
-        }
-        return "dark"
+    private var currentWindowThemeMode: String = {
+        let ud = UserDefaults.standard, saved = ud.string(forKey: "WorkbenchLastWindowTheme")?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "", src = ud.string(forKey: "WorkbenchLastWindowThemeSource")?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if saved == "light" || (saved == "dark" && src == "user") { return saved }
+        if saved == "dark" { ud.set("system", forKey: "WorkbenchLastWindowTheme"); if !src.isEmpty { ud.removeObject(forKey: "WorkbenchLastWindowThemeSource") } }
+        return "system"
     }()
+    private var currentWindowTheme: String = "light"
 
     // Embedded native child WKWebView pool (per chatId) for the Right Resource Workbench Browser tab
     private let mainBrowserHandlerName = "nativeBrowser"
@@ -2248,6 +2247,9 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         setupMainMenu()
         setupStatusBar()
         setupWindow()
+        effectiveAppearanceObservation = NSApp.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+            DispatchQueue.main.async { guard let self = self, self.currentWindowThemeMode == "system" else { return }; self.applyWindowTheme("system", persist: false) }
+        }
         setupNotifications()
         setupQuickEntryHotkey()
         ensureAdminServerThenLoad()
@@ -2264,6 +2266,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
 
     func applicationWillTerminate(_ notification: Notification) {
         cancelTerminationSignalHandlers()
+        effectiveAppearanceObservation?.invalidate(); effectiveAppearanceObservation = nil
         pollTimer?.invalidate()
         pollTimer = nil
         floatingApprovalPollTimer?.invalidate(); floatingApprovalPollTimer = nil
@@ -2756,7 +2759,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         let modeBadgeHtml = isDevMode
             ? "<span style=\"display:inline-block;padding:2px 8px;margin-right:8px;border-radius:4px;background:#f59e0b;color:#111;font-weight:700;font-size:12px;\">DEV</span>"
             : ""
-        let initialBg = currentWindowTheme == "light" ? "#fcfcfc" : "#0a0a0a"
+        currentWindowTheme = resolveWindowTheme(for: currentWindowThemeMode); let initialBg = currentWindowTheme == "light" ? "#fcfcfc" : "#0a0a0a"
         let initialFg = currentWindowTheme == "light" ? "#71717b" : "#a1a1aa"
         wv.loadHTMLString(
             """
@@ -2774,7 +2777,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         self.webView = wv
 
         setupRemoteControlBannerIfNeeded()
-        applyWindowTheme(currentWindowTheme, persist: false)
+        applyWindowTheme(currentWindowThemeMode, persist: false)
         showMainWindow()
     }
 
@@ -2905,30 +2908,27 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         }
     }
 
-    private func applyWindowTheme(_ rawTheme: String, persist: Bool = true) {
-        let normalized = rawTheme.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard normalized == "dark" || normalized == "light" else { return }
-        currentWindowTheme = normalized
+    private func resolvedNSAppearance(for mode: String) -> NSAppearance? { mode == "system" ? nil : NSAppearance(named: mode == "dark" ? .darkAqua : .aqua) }
+    private func resolveWindowTheme(for mode: String, hint: String? = nil) -> String {
+        if mode == "light" || mode == "dark" { return mode }
+        if let match = NSApp?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) { return match == .darkAqua ? "dark" : "light" }
+        return (hint?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "") == "dark" ? "dark" : "light"
+    }
+    private func applyWindowTheme(_ rawMode: String, persist: Bool = true, markUserSource: Bool = false, resolvedHint: String? = nil) {
+        let mode = rawMode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard mode == "system" || mode == "light" || mode == "dark" else { return }
+        let normalized = resolveWindowTheme(for: mode, hint: resolvedHint)
+        currentWindowThemeMode = mode; currentWindowTheme = normalized
         if persist {
-            UserDefaults.standard.set(normalized, forKey: windowThemeDefaultsKey)
+            let ud = UserDefaults.standard; ud.set(mode, forKey: windowThemeDefaultsKey)
+            if markUserSource && (mode == "dark" || mode == "light") { ud.set("user", forKey: windowThemeSourceDefaultsKey) }
+            else if mode == "system" { ud.removeObject(forKey: windowThemeSourceDefaultsKey) }
         }
-
-        let isDark = (normalized == "dark")
-        let appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
-        let bgColor = isDark
-            ? NSColor(srgbRed: 10.0 / 255.0, green: 10.0 / 255.0, blue: 10.0 / 255.0, alpha: 1.0)
-            : NSColor(srgbRed: 252.0 / 255.0, green: 252.0 / 255.0, blue: 252.0 / 255.0, alpha: 1.0)
-
-        window?.appearance = appearance
-        window?.backgroundColor = bgColor
-        containerView?.layer?.backgroundColor = bgColor.cgColor
-        webView?.underPageBackgroundColor = bgColor
-        remoteControlBannerView?.applyTheme(normalized)
-        quickEntryController?.applyTheme(normalized)
-        floatingApprovalController?.setAppearance(theme: normalized)
-        for popup in popupWindows.values {
-            popup.window.appearance = appearance
-        }
+        let isDark = (normalized == "dark"), appearance = resolvedNSAppearance(for: mode)
+        let bgColor = isDark ? NSColor(srgbRed: 10.0 / 255.0, green: 10.0 / 255.0, blue: 10.0 / 255.0, alpha: 1.0) : NSColor(srgbRed: 252.0 / 255.0, green: 252.0 / 255.0, blue: 252.0 / 255.0, alpha: 1.0)
+        window?.appearance = appearance; window?.backgroundColor = bgColor; containerView?.layer?.backgroundColor = bgColor.cgColor; webView?.underPageBackgroundColor = bgColor
+        remoteControlBannerView?.applyTheme(normalized); quickEntryController?.applyTheme(mode); floatingApprovalController?.setAppearance(theme: mode)
+        for popup in popupWindows.values { popup.window.appearance = appearance }
     }
 
     @objc private func showMainWindow() {
@@ -5424,9 +5424,9 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             handleWindowToggleZoom()
 
         case "setWindowTheme":
-            if let theme = dict["theme"] as? String {
-                applyWindowTheme(theme)
-            }
+            let explicitMode = (dict["mode"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let rawTheme = dict["theme"] as? String
+            if let target = (explicitMode?.isEmpty == false ? explicitMode : rawTheme) { applyWindowTheme(target, persist: explicitMode?.isEmpty == false || rawTheme?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "light", markUserSource: explicitMode?.isEmpty == false, resolvedHint: rawTheme) }
 
         case "execCommand":
             let cmdId = (dict["cmdId"] as? String) ?? ""
@@ -9783,7 +9783,7 @@ try {
                 self.dispatchNativeDesktopEvent(["type": "openChat", "chatId": chatId, "source": "floatingApproval"])
             }
         )
-        ctrl.setAppearance(theme: currentWindowTheme)
+        ctrl.setAppearance(theme: currentWindowThemeMode)
         ctrl.setEnabled(floatingApprovalEnabled)
         floatingApprovalController = ctrl
         return ctrl
@@ -9824,7 +9824,7 @@ try {
         }
         let ctrl = QuickEntryWindowController(
             isDevMode: isDevMode,
-            initialTheme: currentWindowTheme,
+            initialTheme: currentWindowThemeMode,
             adminBaseURLProvider: { [weak self] in self?.adminBaseURL ?? "http://127.0.0.1:18765" },
             onOpenCreatedChat: { [weak self] chatId in
                 guard let self = self else { return }
@@ -10917,7 +10917,7 @@ try {
         popupWin.minSize = NSSize(width: 360, height: 280)
         popupWin.isReleasedWhenClosed = false
         popupWin.delegate = self
-        popupWin.appearance = NSAppearance(named: currentWindowTheme == "light" ? .aqua : .darkAqua)
+        popupWin.appearance = resolvedNSAppearance(for: currentWindowThemeMode)
         if let initialHost = navigationAction.request.url?.host, !initialHost.isEmpty {
             popupWin.title = initialHost
         } else {
