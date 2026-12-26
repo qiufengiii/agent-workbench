@@ -35,6 +35,49 @@ function savePref(key, value) {
   } catch {}
 }
 
+const THEME_STORAGE_KEY = "workbench_theme";
+const THEME_SOURCE_KEY = "workbench_theme_source";
+
+function normalizeThemeMode(raw) {
+  return raw === "light" || raw === "dark" || raw === "system" ? raw : "system";
+}
+
+function getSystemTheme() {
+  try {
+    if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+      const mq = window.matchMedia("(prefers-color-scheme: dark)");
+      return mq && mq.matches ? "dark" : "light";
+    }
+  } catch {}
+  return "light";
+}
+
+function resolveTheme(mode, systemOverride) {
+  if (mode === "light" || mode === "dark") return mode;
+  if (systemOverride === "light" || systemOverride === "dark") return systemOverride;
+  return getSystemTheme();
+}
+
+function readStoredThemeMode({ migrate = false } = {}) {
+  try {
+    const saved = localStorage.getItem(THEME_STORAGE_KEY);
+    const source = localStorage.getItem(THEME_SOURCE_KEY);
+    if (saved === "light") return "light";
+    if (saved === "dark" && source === "user") return "dark";
+    if (saved === "dark" && migrate) {
+      if (typeof localStorage.setItem === "function") {
+        localStorage.setItem(THEME_STORAGE_KEY, "system");
+      }
+      if (source !== null && typeof localStorage.removeItem === "function") {
+        localStorage.removeItem(THEME_SOURCE_KEY);
+      }
+    }
+  } catch {}
+  return "system";
+}
+
+const INITIAL_THEME_MODE = readStoredThemeMode({ migrate: true });
+
 const SIDEBAR_PROJECT_DEFAULT_LIMIT = window.WorkbenchProjectGrouping?.DEFAULT_GROUP_CHAT_LIMIT || 6;
 
 const state = {
@@ -63,13 +106,8 @@ const state = {
   },
 
   // Theme & T3 Code UI Preferences
-  theme: (() => {
-    try {
-      return localStorage.getItem("workbench_theme") === "light" ? "light" : "dark";
-    } catch {
-      return "dark";
-    }
-  })(),
+  themeMode: INITIAL_THEME_MODE,
+  theme: resolveTheme(INITIAL_THEME_MODE),
   expandTraces: loadBoolPref("workbench_expand_traces", false),
   chatStreamMode: loadStrPref("workbench_chat_stream_mode", "focus") === "full" ? "full" : "focus",
   hideNoiseGroups: loadBoolPref("workbench_hide_noise", true),
@@ -225,6 +263,7 @@ const SVG = {
   x: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>',
   arrowRight: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>',
   external: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>',
+  monitor: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>',
   sun: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>',
   moon: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>',
   sidebarToggle: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><line x1="9" y1="4" x2="9" y2="20"/></svg>',
@@ -586,31 +625,73 @@ function flushPendingMobileChromeResync() {
   });
 }
 
-function applyTheme(theme) {
-  state.theme = theme === "light" ? "light" : "dark";
-  const isLight = state.theme === "light";
-  document.documentElement.classList.add("theme-switching");
-  document.documentElement.classList.toggle("dark", !isLight);
-  syncBrowserThemeChrome(state.theme, { refreshMeta: true });
-  void document.documentElement.offsetHeight;
+function nextThemeMode(mode) {
+  if (mode === "system") return "light";
+  if (mode === "light") return "dark";
+  return "system";
+}
+
+function describeThemeState(mode, resolved) {
+  const resolvedLabel = resolved === "dark" ? "深色" : "浅色";
+  const nextMode = nextThemeMode(mode);
+  const nextLabel = nextMode === "system" ? "跟随系统" : nextMode === "light" ? "浅色" : "深色";
+  if (mode === "system") {
+    return {
+      detail: `跟随系统（当前${resolvedLabel}）`,
+      label: `外观：跟随系统（当前${resolvedLabel}）· 点击切换${nextLabel}`,
+    };
+  }
+  const modeLabel = mode === "dark" ? "深色" : "浅色";
+  return {
+    detail: modeLabel,
+    label: `外观：${modeLabel} · 点击切换${nextLabel}`,
+  };
+}
+
+function applyTheme(nextMode, { persist = false, systemOverride } = {}) {
+  const mode = normalizeThemeMode(nextMode);
+  const resolved = resolveTheme(mode, systemOverride);
+  const isLight = resolved === "light";
+  state.themeMode = mode;
+  state.theme = resolved;
+  const docEl = document.documentElement;
+  docEl.classList.add("theme-switching");
+  docEl.classList.toggle("dark", !isLight);
+  if (docEl.dataset) docEl.dataset.themeMode = mode;
+  if (typeof docEl.setAttribute === "function") docEl.setAttribute("data-theme-mode", mode);
+  syncBrowserThemeChrome(resolved, { refreshMeta: true });
+  void docEl.offsetHeight;
   requestAnimationFrame(() => {
-    document.documentElement.classList.remove("theme-switching");
+    docEl.classList.remove("theme-switching");
     syncBrowserThemeChrome(state.theme, { refreshMeta: false });
   });
   if (hasVisibleThemeOverlay()) {
     pendingMobileChromeResync = true;
   }
-  savePref("workbench_theme", state.theme);
-  const btn = document.getElementById("btnToggleTheme");
-  if (btn) {
-    btn.innerHTML = isLight ? SVG.moon : SVG.sun;
-    btn.title = isLight ? "切换至深色模式 (Dark)" : "切换至浅色模式 (Light)";
+  if (persist) {
+    savePref(THEME_STORAGE_KEY, mode);
+    savePref(THEME_SOURCE_KEY, "user");
   }
-  postNativeWindowMessage({ action: "setWindowTheme", theme: isLight ? "light" : "dark" });
+  const btn = document.getElementById("btnToggleTheme");
+  const info = describeThemeState(mode, resolved);
+  if (btn) {
+    btn.innerHTML = mode === "system" ? SVG.monitor : isLight ? SVG.sun : SVG.moon;
+    btn.title = info.label;
+    if (typeof btn.setAttribute === "function") {
+      btn.setAttribute("aria-label", info.label);
+      btn.setAttribute("data-theme-mode", mode);
+    }
+    if (btn.dataset) btn.dataset.themeMode = mode;
+  }
+  postNativeWindowMessage({ action: "setWindowTheme", theme: resolved, mode });
+  return info;
 }
 
 function toggleTheme() {
-  applyTheme(state.theme === "dark" ? "light" : "dark");
+  const info = applyTheme(nextThemeMode(state.themeMode), { persist: true });
+  if (typeof showToast === "function") {
+    showToast(`外观已切换为：${info.detail}`, false, { duration: 1800 });
+  }
 }
 
 function syncPreferenceControls() {
@@ -24754,7 +24835,12 @@ function bindEvents() {
   document.getElementById("btnToggleTheme")?.addEventListener("click", toggleTheme);
   window.addEventListener("pageshow", (ev) => {
     if (ev?.persisted) {
-      syncBrowserThemeChrome(state.theme, { refreshMeta: true });
+      applyTheme(readStoredThemeMode({ migrate: false }), { persist: false });
+    }
+  });
+  window.addEventListener("storage", (ev) => {
+    if (!ev || ev.key === null || ev.key === THEME_STORAGE_KEY || ev.key === THEME_SOURCE_KEY) {
+      applyTheme(readStoredThemeMode({ migrate: false }), { persist: false });
     }
   });
 
@@ -24847,6 +24933,18 @@ function bindEvents() {
   });
 
   if (typeof window.matchMedia === "function") {
+    const themeMq = window.matchMedia("(prefers-color-scheme: dark)");
+    const handleSystemThemeChange = (ev) => {
+      if (state.themeMode !== "system") return;
+      const systemOverride = typeof ev?.matches === "boolean" ? (ev.matches ? "dark" : "light") : undefined;
+      applyTheme("system", { persist: false, systemOverride });
+    };
+    if (themeMq && typeof themeMq.addEventListener === "function") {
+      themeMq.addEventListener("change", handleSystemThemeChange);
+    } else if (themeMq && typeof themeMq.addListener === "function") {
+      themeMq.addListener(handleSystemThemeChange);
+    }
+
     const mobileMq = window.matchMedia("(max-width: 900px)");
     const handleViewportChange = (ev) => {
       if (ev.matches) {
@@ -26457,7 +26555,7 @@ window.__WORKBENCH_ON_NATIVE_DESKTOP_EVENT__ = function handleNativeDesktopEvent
 syncNativeMacWindowClasses();
 applySidebarCollapsed(state.sidebarCollapsed, { persist: false, notifyLayout: false });
 ensureWorkbenchDragRegions();
-applyTheme(state.theme);
+applyTheme(state.themeMode, { persist: false });
 syncPreferenceControls();
 bindEvents();
 window.WorkbenchSelectionComment?.init?.({

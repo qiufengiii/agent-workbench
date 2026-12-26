@@ -1,13 +1,14 @@
 <!DOCTYPE html>
-<html lang="zh-CN" class="dark">
+<html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" id="appleStatusBarStyleMeta" />
   <meta name="mobile-web-app-capable" content="yes" />
-  <meta name="color-scheme" content="dark" id="colorSchemeMeta" />
-  <meta name="theme-color" content="#212121" id="themeColorMeta" />
+  <meta name="color-scheme" content="light dark" id="colorSchemeMeta" />
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#212121" media="(prefers-color-scheme: dark)" />
   <title>Agent Workbench</title>
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" type="image/svg+xml" href="/icon.svg" />
@@ -17,24 +18,51 @@
     (function () {
       try {
         var docEl = document.documentElement;
+        var head = document.head || document.getElementsByTagName("head")[0];
         var saved = localStorage.getItem("workbench_theme");
-        var isLight = saved === "light";
-        var mode = isLight ? "light" : "dark";
-        var themeColor = isLight ? "#ffffff" : "#212121";
-        if (isLight) docEl.classList.remove("dark");
-        else docEl.classList.add("dark");
-        docEl.style.colorScheme = mode;
-        docEl.style.backgroundColor = themeColor;
-        var schemeMeta = document.getElementById("colorSchemeMeta");
-        if (schemeMeta) schemeMeta.setAttribute("content", mode);
-        var meta = document.getElementById("themeColorMeta");
-        if (meta && meta.parentNode) {
-          var freshMeta = document.createElement("meta");
-          freshMeta.setAttribute("name", "theme-color");
-          freshMeta.setAttribute("id", "themeColorMeta");
-          freshMeta.setAttribute("content", themeColor);
-          meta.parentNode.replaceChild(freshMeta, meta);
+        var source = localStorage.getItem("workbench_theme_source");
+        var themeMode = "system";
+        if (saved === "light") {
+          themeMode = "light";
+        } else if (saved === "dark" && source === "user") {
+          themeMode = "dark";
+        } else if (saved === "dark") {
+          themeMode = "system";
+          try {
+            if (typeof localStorage.setItem === "function") localStorage.setItem("workbench_theme", "system");
+            if (source !== null && typeof localStorage.removeItem === "function") localStorage.removeItem("workbench_theme_source");
+          } catch (e) {}
         }
+        var systemDark = false;
+        try {
+          if (typeof window.matchMedia === "function") {
+            var mq = window.matchMedia("(prefers-color-scheme: dark)");
+            systemDark = Boolean(mq && mq.matches);
+          }
+        } catch (e) {}
+        var resolved = themeMode === "system" ? (systemDark ? "dark" : "light") : themeMode;
+        var isDark = resolved === "dark";
+        var themeColor = isDark ? "#212121" : "#ffffff";
+        if (isDark) docEl.classList.add("dark");
+        else docEl.classList.remove("dark");
+        if (docEl.dataset) docEl.dataset.themeMode = themeMode;
+        if (typeof docEl.setAttribute === "function") docEl.setAttribute("data-theme-mode", themeMode);
+        docEl.style.colorScheme = resolved;
+        docEl.style.backgroundColor = themeColor;
+        var replaceMeta = function (name, id, content) {
+          if (!head) return;
+          var existing = document.querySelectorAll('meta[name="' + name + '"]');
+          for (var i = 0; i < existing.length; i += 1) {
+            if (existing[i] && typeof existing[i].remove === "function") existing[i].remove();
+          }
+          var fresh = document.createElement("meta");
+          fresh.setAttribute("name", name);
+          if (id) fresh.setAttribute("id", id);
+          fresh.setAttribute("content", content);
+          head.appendChild(fresh);
+        };
+        replaceMeta("color-scheme", "colorSchemeMeta", resolved);
+        replaceMeta("theme-color", "themeColorMeta", themeColor);
         if (window.__WORKBENCH_NATIVE_MAC_TITLEBAR__ === true) {
           docEl.classList.add("native-mac-titlebar");
         }
@@ -47,7 +75,8 @@
         if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.nativeBrowser) {
           window.webkit.messageHandlers.nativeBrowser.postMessage({
             action: "setWindowTheme",
-            theme: mode,
+            theme: resolved,
+            mode: themeMode,
           });
         }
       } catch (e) {}
@@ -101,8 +130,8 @@
         </button>
         <div class="sidebar-head-spacer" aria-hidden="true"></div>
         <div class="head-actions">
-          <button type="button" class="icon-btn" id="btnToggleTheme" title="切换深色 / 浅色主题" aria-label="切换主题">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          <button type="button" class="icon-btn" id="btnToggleTheme" data-theme-mode="system" title="外观：跟随系统" aria-label="外观：跟随系统">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
           </button>
           <button type="button" class="icon-btn mobile-only-btn" id="btnCloseMobileDrawer" title="收起侧边栏" aria-label="收起侧边栏">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>

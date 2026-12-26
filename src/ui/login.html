@@ -1,13 +1,14 @@
 <!DOCTYPE html>
-<html lang="zh-CN" class="dark">
+<html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" id="appleStatusBarStyleMeta" />
   <meta name="mobile-web-app-capable" content="yes" />
-  <meta name="color-scheme" content="dark" id="colorSchemeMeta" />
-  <meta name="theme-color" content="#212121" id="themeColorMeta" />
+  <meta name="color-scheme" content="light dark" id="colorSchemeMeta" />
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#212121" media="(prefers-color-scheme: dark)" />
   <title>登录 · Agent Workbench</title>
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" type="image/svg+xml" href="/icon.svg" />
@@ -16,24 +17,51 @@
     (function () {
       try {
         var docEl = document.documentElement;
+        var head = document.head || document.getElementsByTagName("head")[0];
         var saved = localStorage.getItem("workbench_theme");
-        var isLight = saved === "light";
-        var mode = isLight ? "light" : "dark";
-        var themeColor = isLight ? "#ffffff" : "#212121";
-        if (isLight) docEl.classList.remove("dark");
-        else docEl.classList.add("dark");
-        docEl.style.colorScheme = mode;
-        docEl.style.backgroundColor = themeColor;
-        var schemeMeta = document.getElementById("colorSchemeMeta");
-        if (schemeMeta) schemeMeta.setAttribute("content", mode);
-        var meta = document.getElementById("themeColorMeta");
-        if (meta && meta.parentNode) {
-          var freshMeta = document.createElement("meta");
-          freshMeta.setAttribute("name", "theme-color");
-          freshMeta.setAttribute("id", "themeColorMeta");
-          freshMeta.setAttribute("content", themeColor);
-          meta.parentNode.replaceChild(freshMeta, meta);
+        var source = localStorage.getItem("workbench_theme_source");
+        var themeMode = "system";
+        if (saved === "light") {
+          themeMode = "light";
+        } else if (saved === "dark" && source === "user") {
+          themeMode = "dark";
+        } else if (saved === "dark") {
+          themeMode = "system";
+          try {
+            if (typeof localStorage.setItem === "function") localStorage.setItem("workbench_theme", "system");
+            if (source !== null && typeof localStorage.removeItem === "function") localStorage.removeItem("workbench_theme_source");
+          } catch (e) {}
         }
+        var systemDark = false;
+        try {
+          if (typeof window.matchMedia === "function") {
+            var mq = window.matchMedia("(prefers-color-scheme: dark)");
+            systemDark = Boolean(mq && mq.matches);
+          }
+        } catch (e) {}
+        var resolved = themeMode === "system" ? (systemDark ? "dark" : "light") : themeMode;
+        var isDark = resolved === "dark";
+        var themeColor = isDark ? "#212121" : "#ffffff";
+        if (isDark) docEl.classList.add("dark");
+        else docEl.classList.remove("dark");
+        if (docEl.dataset) docEl.dataset.themeMode = themeMode;
+        if (typeof docEl.setAttribute === "function") docEl.setAttribute("data-theme-mode", themeMode);
+        docEl.style.colorScheme = resolved;
+        docEl.style.backgroundColor = themeColor;
+        var replaceMeta = function (name, id, content) {
+          if (!head) return;
+          var existing = document.querySelectorAll('meta[name="' + name + '"]');
+          for (var i = 0; i < existing.length; i += 1) {
+            if (existing[i] && typeof existing[i].remove === "function") existing[i].remove();
+          }
+          var fresh = document.createElement("meta");
+          fresh.setAttribute("name", name);
+          if (id) fresh.setAttribute("id", id);
+          fresh.setAttribute("content", content);
+          head.appendChild(fresh);
+        };
+        replaceMeta("color-scheme", "colorSchemeMeta", resolved);
+        replaceMeta("theme-color", "themeColorMeta", themeColor);
       } catch (e) {}
     })();
   </script>
@@ -327,7 +355,7 @@
 </head>
 <body>
   <div class="login-shell">
-    <button type="button" class="theme-btn" id="btnLoginTheme" title="切换深色 / 浅色主题" aria-label="切换主题"></button>
+    <button type="button" class="theme-btn" id="btnLoginTheme" data-theme-mode="system" title="外观：跟随系统" aria-label="外观：跟随系统"></button>
 
     <main class="login-card" role="main">
       <div class="brand-head">
@@ -378,6 +406,7 @@
     (function () {
       "use strict";
 
+      var MONITOR_SVG = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>';
       var SUN_SVG = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>';
       var MOON_SVG = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
       var EYE_SVG = '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>';
@@ -465,6 +494,68 @@
         lockoutTimer = setInterval(tick, 1000);
       }
 
+      var THEME_STORAGE_KEY = "workbench_theme";
+      var THEME_SOURCE_KEY = "workbench_theme_source";
+
+      function normalizeThemeMode(raw) {
+        return raw === "light" || raw === "dark" || raw === "system" ? raw : "system";
+      }
+
+      function readStoredThemeMode(migrate) {
+        try {
+          var saved = localStorage.getItem(THEME_STORAGE_KEY);
+          var source = localStorage.getItem(THEME_SOURCE_KEY);
+          if (saved === "light") return "light";
+          if (saved === "dark" && source === "user") return "dark";
+          if (saved === "dark" && migrate) {
+            if (typeof localStorage.setItem === "function") localStorage.setItem(THEME_STORAGE_KEY, "system");
+            if (source !== null && typeof localStorage.removeItem === "function") localStorage.removeItem(THEME_SOURCE_KEY);
+          }
+        } catch (e) {}
+        return "system";
+      }
+
+      function getSystemTheme() {
+        try {
+          if (typeof window.matchMedia === "function") {
+            var mq = window.matchMedia("(prefers-color-scheme: dark)");
+            return mq && mq.matches ? "dark" : "light";
+          }
+        } catch (e) {}
+        return "light";
+      }
+
+      function resolveTheme(mode, systemOverride) {
+        if (mode === "light" || mode === "dark") return mode;
+        if (systemOverride === "light" || systemOverride === "dark") return systemOverride;
+        return getSystemTheme();
+      }
+
+      function nextThemeMode(mode) {
+        if (mode === "system") return "light";
+        if (mode === "light") return "dark";
+        return "system";
+      }
+
+      function describeThemeState(mode, resolved) {
+        var resolvedLabel = resolved === "dark" ? "深色" : "浅色";
+        var nextMode = nextThemeMode(mode);
+        var nextLabel = nextMode === "system" ? "跟随系统" : (nextMode === "light" ? "浅色" : "深色");
+        if (mode === "system") {
+          return {
+            detail: "跟随系统（当前" + resolvedLabel + "）",
+            label: "外观：跟随系统（当前" + resolvedLabel + "）· 点击切换" + nextLabel,
+          };
+        }
+        var modeLabel = mode === "dark" ? "深色" : "浅色";
+        return {
+          detail: modeLabel,
+          label: "外观：" + modeLabel + " · 点击切换" + nextLabel,
+        };
+      }
+
+      var themeMode = readStoredThemeMode(true);
+
       function replaceHeadMeta(name, id, content) {
         var head = document.head || document.getElementsByTagName("head")[0];
         if (!head) return;
@@ -479,37 +570,83 @@
         head.appendChild(fresh);
       }
 
-      function syncThemeBtn() {
-        var isDark = document.documentElement.classList.contains("dark");
-        var mode = isDark ? "dark" : "light";
+      function applyLoginTheme(nextMode, opts) {
+        var persist = Boolean(opts && opts.persist);
+        var systemOverride = opts && opts.systemOverride;
+        themeMode = normalizeThemeMode(nextMode);
+        var resolved = resolveTheme(themeMode, systemOverride);
+        var isDark = resolved === "dark";
         var color = isDark ? "#212121" : "#ffffff";
-        document.documentElement.style.colorScheme = mode;
-        document.documentElement.style.backgroundColor = color;
+        var docEl = document.documentElement;
+        docEl.classList.toggle("dark", isDark);
+        if (docEl.dataset) docEl.dataset.themeMode = themeMode;
+        if (typeof docEl.setAttribute === "function") docEl.setAttribute("data-theme-mode", themeMode);
+        docEl.style.colorScheme = resolved;
+        docEl.style.backgroundColor = color;
         if (document.body) {
-          document.body.style.colorScheme = mode;
+          document.body.style.colorScheme = resolved;
           document.body.style.backgroundColor = color;
         }
-        if (themeBtn) {
-          themeBtn.innerHTML = isDark ? SUN_SVG : MOON_SVG;
-          themeBtn.title = isDark ? "切换浅色主题" : "切换深色主题";
+        if (persist) {
+          try {
+            localStorage.setItem(THEME_STORAGE_KEY, themeMode);
+            localStorage.setItem(THEME_SOURCE_KEY, "user");
+          } catch (e) {}
         }
-        replaceHeadMeta("color-scheme", "colorSchemeMeta", mode);
+        if (themeBtn) {
+          var info = describeThemeState(themeMode, resolved);
+          themeBtn.innerHTML = themeMode === "system" ? MONITOR_SVG : (isDark ? MOON_SVG : SUN_SVG);
+          themeBtn.title = info.label;
+          if (typeof themeBtn.setAttribute === "function") {
+            themeBtn.setAttribute("aria-label", info.label);
+            themeBtn.setAttribute("data-theme-mode", themeMode);
+          }
+          if (themeBtn.dataset) themeBtn.dataset.themeMode = themeMode;
+        }
+        replaceHeadMeta("color-scheme", "colorSchemeMeta", resolved);
         replaceHeadMeta("theme-color", "themeColorMeta", color);
+        if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.nativeBrowser) {
+          try {
+            window.webkit.messageHandlers.nativeBrowser.postMessage({
+              action: "setWindowTheme",
+              theme: resolved,
+              mode: themeMode,
+            });
+          } catch (e) {}
+        }
       }
 
-      syncThemeBtn();
+      applyLoginTheme(themeMode, { persist: false });
+
+      if (typeof window.matchMedia === "function") {
+        var loginThemeMq = window.matchMedia("(prefers-color-scheme: dark)");
+        var handleLoginSystemThemeChange = function (ev) {
+          if (themeMode !== "system") return;
+          var override = ev && typeof ev.matches === "boolean" ? (ev.matches ? "dark" : "light") : undefined;
+          applyLoginTheme("system", { persist: false, systemOverride: override });
+        };
+        if (loginThemeMq && typeof loginThemeMq.addEventListener === "function") {
+          loginThemeMq.addEventListener("change", handleLoginSystemThemeChange);
+        } else if (loginThemeMq && typeof loginThemeMq.addListener === "function") {
+          loginThemeMq.addListener(handleLoginSystemThemeChange);
+        }
+      }
+
+      window.addEventListener("storage", function (ev) {
+        if (!ev || ev.key === null || ev.key === THEME_STORAGE_KEY || ev.key === THEME_SOURCE_KEY) {
+          applyLoginTheme(readStoredThemeMode(false), { persist: false });
+        }
+      });
+
       window.addEventListener("pageshow", function (ev) {
-        if (ev && ev.persisted) syncThemeBtn();
+        if (ev && ev.persisted) {
+          applyLoginTheme(readStoredThemeMode(false), { persist: false });
+        }
       });
 
       if (themeBtn) {
         themeBtn.addEventListener("click", function () {
-          var nextDark = !document.documentElement.classList.contains("dark");
-          document.documentElement.classList.toggle("dark", nextDark);
-          try {
-            localStorage.setItem("workbench_theme", nextDark ? "dark" : "light");
-          } catch (e) {}
-          syncThemeBtn();
+          applyLoginTheme(nextThemeMode(themeMode), { persist: true });
         });
       }
 
