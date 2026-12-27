@@ -89,6 +89,7 @@ import {
   estimateTokenCount,
 } from "./collab/prompt-engine.mjs";
 import { ContextDeltaTracker } from "./collab/context-delta.mjs";
+import { CORE_GROUP_ACTION_TYPES, buildUnknownActionResult, collectPluginGroupActionTypes, findExecutablePluginGroupAction } from "./collab/group-action-catalog.mjs";
 import {
   buildAllocateDedupResult,
   checkAllocateRolesSpawnCap,
@@ -10001,6 +10002,8 @@ export class CollabChatManager {
               summary: "正在执行完工自检...",
               checkedAt: Date.now(),
             });
+            const pluginActionTypes = collectPluginGroupActionTypes(this.pluginHost);
+            const knownActionTypes = new Set([...CORE_GROUP_ACTION_TYPES, ...pluginActionTypes]);
             const busyBeforeActions = this._collectBusyOrQueuedMemberIds(chat);
             const preCheck = inspectTurnCompletion({
               member,
@@ -10010,7 +10013,7 @@ export class CollabChatManager {
               ownerText: ownerEntry?.text,
               turnResult: result,
               progress: preTerminalProgress,
-              parsedActions: actions,
+              parsedActions: rawActions,
               actionResults: [],
               parseErrors,
               abortedByUser: false,
@@ -10018,6 +10021,8 @@ export class CollabChatManager {
               busyMemberIds: busyBeforeActions,
               cleanText: checkCleanText,
               rawResponse,
+              knownActionTypes,
+              pluginActionTypes,
             });
 
             if (!preCheck.ok && preCheck.retryable && verifyAttempts < maxVerifyAttempts) {
@@ -10248,7 +10253,7 @@ export class CollabChatManager {
                     ownerText: ownerEntry?.text,
                     turnResult: result,
                     progress: preTerminalProgress,
-                    parsedActions: actions,
+                    parsedActions: rawActions,
                     actionResults,
                     parseErrors,
                     abortedByUser: false,
@@ -10256,6 +10261,8 @@ export class CollabChatManager {
                     busyMemberIds: busyAfterActions,
                     cleanText: checkCleanText,
                     rawResponse,
+                    knownActionTypes,
+                    pluginActionTypes,
                   })
                 : preCheck;
 
@@ -12704,37 +12711,14 @@ export class CollabChatManager {
         }
 
         default: {
-          const extensions = this.pluginHost?.getCollabExtensions?.() || [];
-          for (const ext of extensions) {
-            const actionList = Array.isArray(ext?.groupActions) ? ext.groupActions : [];
-            const matched = actionList.find((item) => item && item.type === type);
-            const execFn =
-              typeof matched?.execute === "function"
-                ? matched.execute
-                : typeof matched?.handler === "function"
-                  ? matched.handler
-                  : null;
-            if (execFn) {
-              const pluginRes = await execFn(action, {
-                chat,
-                actor,
-                sourceEntry,
-                turnCtx,
-                collabChats: this,
-                bridge: this.deps.bridge,
-                pluginHost: this.pluginHost,
-                config: this.deps.getRawConfig?.() || {},
-              });
-              return {
-                ...base,
-                ok: pluginRes?.ok !== false,
-                label: String(pluginRes?.label || `已执行插件动作 (${type})`),
-                summary: String(pluginRes?.summary || ""),
-                ...(pluginRes && typeof pluginRes === "object" ? pluginRes : {}),
-              };
-            }
+          const execFn = findExecutablePluginGroupAction(this.pluginHost, type);
+          if (execFn) {
+            const pluginRes = await execFn(action, { chat, actor, sourceEntry, turnCtx, collabChats: this, bridge: this.deps.bridge, pluginHost: this.pluginHost, config: this.deps.getRawConfig?.() || {} });
+            return { ...base, ok: pluginRes?.ok !== false, label: String(pluginRes?.label || `已执行插件动作 (${type})`), summary: String(pluginRes?.summary || ""), ...(pluginRes && typeof pluginRes === "object" ? pluginRes : {}) };
           }
-          return { ...base, ok: false, label: `未知动作: ${type}`, summary: "已忽略" };
+          const unknownRes = buildUnknownActionResult(type, { role: actor.role, member: actor, pluginActionTypes: collectPluginGroupActionTypes(this.pluginHost) });
+          this.logger.warn?.(`[collab] unknown group-action "${type}" from ${actor.label} (${chat.id}): suggested=${unknownRes.suggestedTypes.join(",") || "none"}`);
+          return { ...base, ...unknownRes };
         }
       }
     } catch (err) {
