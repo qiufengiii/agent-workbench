@@ -1,35 +1,30 @@
 import { NEXT_STEPS_ACTION_TYPES } from "./next-steps.mjs";
+import { buildUnknownActionRepairLines, detectUnknownGroupActions, formatUnknownActionIssueText } from "./collab/group-action-catalog.mjs";
 
 export const DEFAULT_VERIFY_MAX_ATTEMPTS = 2;
 
 const VALID_VERIFICATION_STATUSES = new Set(["idle", "checking", "passed", "retrying", "failed"]);
-
 const CRITICAL_ACTION_TYPES = new Set(["invite_role", "handoff", "allocate_roles"]);
 const DISPATCH_ACTION_TYPES = new Set(["invite_role", "handoff", "allocate_roles", "mr_control", "abort_member"]);
-const HANDOFF_OR_WAIT_ACTION_TYPES = new Set([
-  "allocate_roles",
-  "invite_role",
-  "handoff",
-  "ask_user_question",
-  "ask_user_questions",
-  "askuserquestion",
-  "browser_watch",
-]);
-
-const BLOCKED_OR_WAITING_RE =
-  /等待(?:用户|主人|你|外部|确认|授权|登录|审批|拍板|回复|输入|提供|人工)|请(?:先)?(?:确认|授权|登录|提供|拍板|决定|审批|回复)|需要(?:你|主人|用户)(?:确认|授权|提供|拍板|登录|审批)|受阻|阻塞(?:于|原因|无法)|无法继续|暂无法|等待\s*SSO|SSO\s*登录|缺少(?:凭据|权限|信息)/i;
-
-const MODERATOR_DISPATCH_CLAIM_RE =
-  /(?:已|已经)(?:成功)?(?:拉入|派发|交接|分配|委派|指派|交由|转交|唤醒|安排|通知)|(?:马上|立刻|现在)?(?:拉入|派发给|交接给|分配给|委派给|指派给|交由)[^\n。！？；]{0,20}(?:推进|处理|实现|开发|排查|验证|验收|修复|评审|执行|负责|开工|开始)/;
-
-const MODERATOR_NEGATION_RE =
-  /(?:暂未|尚未|还未|未曾|没有|无需|无须|不需要|不用|不必|暂不|不要|停止|取消)(?:拉入|派发|交接|分配|委派|指派|唤醒|安排|通知)/;
-
-const ROLE_MENTION_RE =
-  /@?(?:研发|测试|MR\s*评审|MR评审|前端|后端|原生壳|验收|回归|dev|qa|mr_review)(?:[·_-][^\s，。、；：！？)"'」】]*)?/i;
-
-const NON_RETRYABLE_ERROR_RE =
-  /ENOENT|EACCES|Failed to spawn|invalid api key|unauthorized|forbidden|authentication failed|permission denied/i;
+const ASK_USER_QUESTION_ACTION_TYPES = new Set(["ask_user_question", "askUserQuestion", "ask_question"]);
+const HANDOFF_OR_WAIT_ACTION_TYPES = new Set(["allocate_roles", "invite_role", "handoff", "ask_user_question", "askuserquestion", "ask_question", "browser_watch"]);
+const BLOCKED_OR_WAITING_RE = /等待(?:用户|主人|你|外部|确认|授权|登录|审批|拍板|回复|输入|提供|人工)|请(?:先)?(?:确认|授权|登录|提供|拍板|决定|审批|回复)|需要(?:你|主人|用户)(?:确认|授权|提供|拍板|登录|审批)|受阻|阻塞(?:于|原因|无法)|无法继续|暂无法|等待\s*SSO|SSO\s*登录|缺少(?:凭据|权限|信息)/i;
+const DISPATCH_VERB_GROUP = "推进|处理|实现|开发|排查|验证|验收|修复|评审|执行|负责|开工|开始|修正|修改|补齐|补充|同步|更新|调整|完善|跟进|接手|跑通|运行|测试|复测|复审|核查|核对|检查|解决|收口|合入|发布|落地|完成";
+const STRONG_DISPATCH_CLAIM_RE = new RegExp(`(?:已|已经)(?:成功)?(?:拉入|派发|交接|分配|委派|指派|交由|交给|转交|唤醒|安排|通知)|(?:马上|立刻|现在|直接|立即|下面|接下来|先)(?:拉入|派发给|交接给|分配给|委派给|指派给)[^\\n。！？；]{0,48}(?:${DISPATCH_VERB_GROUP})`);
+const DELEGATION_LEAD_RE = new RegExp(`(?:先由|现由|直接由|立即由|马上由|立刻由|下面由|接下来由|转由|先交由|现交由|直接交由|立即交由|马上交由|交由|先交给|直接交给|立即交给|马上交给|交给|先安排|立即安排|马上安排|下面安排)[^\\n。！？；]{0,48}(?:${DISPATCH_VERB_GROUP})`);
+const COMPLETED_TAIL_RE = /(?:(?:已|已经)(?:完成|通过|验证|修复|解决|收口|合入|发布|落地|跑通)|全部(?:通过|完成|修复|解决|收口|合入|落地)(?:了)?|均已(?:通过|完成|修复|解决|收口|合入)|已收口|已完成|已通过|已验证)/;
+const REL_COMPLETED_CLAUSE_RE = new RegExp(`(?:负责|处理|实现|修改|修正|开发|排查|跟进|接手|维护|编写|补齐|补充|同步|更新|调整|完善)的[^，。；\\n]{0,16}${COMPLETED_TAIL_RE.source}`);
+const DELEGATION_PAST_VERB_RE = /(?:已|已经)(?:成功)?(?:推进|处理|实现|开发|排查|验证|验收|修复|评审|执行|修正|修改|补齐|补充|同步|更新|调整|完善|跟进|接手|跑通|运行|测试|复测|复审|核查|核对|检查|解决|收口|合入|发布|落地|完成)(?![^，。；\n]{0,4}的)/;
+const BARE_COMPLETION_CLAUSE_RE = /^(?:现|目前|现在|均|也都|都)?(?:已|已经)?(?:成功)?(?:验证通过|验证完成|全部通过|全部完成|测试通过|复测通过|验收通过|通过|完成|验证|修复|解决|收口|合入)(?:了)?$/;
+const MODERATOR_NEGATION_PREFIX_RE = /(?:暂未|尚未|还未|未曾|并未|没有|未|无需|无须|不需要|不用|不必|暂不|不再|不要|不|别|禁止|停止|取消)(?:先|再|立即|马上|直接|把[^，。；\n]{0,8}|将[^，。；\n]{0,8})?\s*$/;
+const MODERATOR_NON_COMMIT_PREFIX_RE = /(?:如果|若|假如|要是|一旦|如需|如有|待(?:你|主人|用户)?确认|确认后|请(?:先)?确认|确认再|先确认|同意后|批准后|审批后|是否|要不要|需不需要|能不能|可否|能否|怎么|如何|建议|拟(?:于|先|直接|立即|马上|由|交|安排|派发|让)?|(?:计划|准备|打算)(?:先|直接|立即|马上)?(?:由|交|派|安排|让)?|(?:备选|候选|可选|参考|讨论|建议|拟定|初步|本|此|该|推荐|改造|修复|执行|实施)方案|方案\s*(?:如下|[:：])|不妨|(?:可以|可先|可由|可交由|可交给)|(?:还是|或者|抑或)(?:先)?(?:由|交|安排)?)/;
+const MODERATOR_GATE_CONDITIONAL_RE = /(?:如果|若|假如|要是|一旦|如需|如有|待(?:你|主人|用户)?确认|确认后|请(?:先)?确认|确认再|先确认|同意后|批准后|审批后|是否|要不要|需不需要|能不能|可否|能否)/;
+const MODERATOR_SIDE_NOTE_CONSEQUENT_RE = /(?:请|可|欢迎)?(?:随时)?(?:告诉我|告知|通知我|联系我|反馈|提一声|说一声|喊我)$/;
+const MODERATOR_PROPOSAL_HEADER_RE = /(?:建议|方案|计划|待确认|可选步骤|后续计划)(?:如下)?[:：]\s*$/;
+const PROPOSAL_LIST_ITEM_RE = /^(?:[-*+•]|\d+[.)、]|[（(]?\d+[）)]|[a-zA-Z][.)])\s+/;
+const QUOTE_MASK_RE = /「[^」\n]{1,120}」|『[^』\n]{1,120}』|《[^》\n]{1,120}》|“[^”\n]{1,120}”|‘[^’\n]{1,120}’|"[^"\n]{1,120}"|'[^'\n]{1,120}'/g;
+const ROLE_MENTION_RE = /@?(?:研发|测试|MR\s*评审|MR评审|前端|后端|原生壳|验收|回归|dev|qa|mr_review)(?:[·_-][^\s，。、；：！？)"'」】]*)?/i;
+const NON_RETRYABLE_ERROR_RE = /ENOENT|EACCES|Failed to spawn|invalid api key|unauthorized|forbidden|authentication failed|permission denied/i;
 
 export function createVerificationState({
   status = "idle",
@@ -118,17 +113,73 @@ function stripCodeFencesAndQuotes(text) {
   return out.join("\n");
 }
 
-function hasPositiveDispatchClaim(proseText) {
-  if (!proseText) return false;
-  const clauses = proseText.split(/[。！？；，,;\n]+/);
-  for (const rawClause of clauses) {
-    const clause = rawClause.trim();
-    if (!clause) continue;
-    if (MODERATOR_DISPATCH_CLAIM_RE.test(clause) && !MODERATOR_NEGATION_RE.test(clause)) {
-      return true;
+function classifyModeratorDispatchClaim(proseText, chatMembers = []) {
+  if (!proseText) return "";
+  const sentenceRe = /([^。！？；;!?]+)([。！？；;!?]*)/g;
+  const lines = proseText.split(/\n/);
+  let listProposalMode = false;
+  let proposalSawListItem = false;
+  let hasDelegation = false;
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) { listProposalMode = false; proposalSawListItem = false; continue; }
+    if (MODERATOR_PROPOSAL_HEADER_RE.test(line)) { listProposalMode = true; proposalSawListItem = false; continue; }
+    if (listProposalMode) {
+      if (PROPOSAL_LIST_ITEM_RE.test(line)) { proposalSawListItem = true; continue; }
+      const maskedLine = line.replace(QUOTE_MASK_RE, "「」");
+      if (!proposalSawListItem && !STRONG_DISPATCH_CLAIM_RE.test(maskedLine)) {
+        listProposalMode = false;
+        continue;
+      }
+      listProposalMode = false;
+      proposalSawListItem = false;
+    }
+    let sSeg;
+    sentenceRe.lastIndex = 0;
+    while ((sSeg = sentenceRe.exec(line)) !== null) {
+      if (!sSeg[0]) break;
+      const sentence = sSeg[1].trim();
+      const sDelim = sSeg[2] || "";
+      if (!sentence || /[？?]/.test(sDelim)) continue;
+      const sentenceHasRole = hasRoleOrMemberMention(sentence, chatMembers);
+      const clauses = sentence.split(/[，,]+/).map((c) => c.trim()).filter(Boolean);
+      let sentenceConditional = false;
+      for (let i = 0; i < clauses.length; i++) {
+        const clause = clauses[i];
+        const masked = clause.replace(QUOTE_MASK_RE, "「」");
+        const nextClause = clauses[i + 1] || "";
+        const nextIsCompleted = Boolean(nextClause && BARE_COMPLETION_CLAUSE_RE.test(nextClause));
+        const strongMatch = STRONG_DISPATCH_CLAIM_RE.exec(masked);
+        if (strongMatch) {
+          const prefix = masked.slice(0, strongMatch.index);
+          const negated = MODERATOR_NEGATION_PREFIX_RE.test(prefix);
+          const framed = MODERATOR_NON_COMMIT_PREFIX_RE.test(prefix);
+          const completedReport = REL_COMPLETED_CLAUSE_RE.test(masked.slice(strongMatch.index + strongMatch[0].length)) || nextIsCompleted;
+          if (!negated && !framed && !completedReport) return "strong";
+        }
+        if (sentenceHasRole && !sentenceConditional) {
+          const delMatch = DELEGATION_LEAD_RE.exec(masked);
+          if (delMatch) {
+            const prefix = masked.slice(0, delMatch.index);
+            const negated = MODERATOR_NEGATION_PREFIX_RE.test(prefix);
+            const framed = MODERATOR_NON_COMMIT_PREFIX_RE.test(prefix);
+            const pastReport = REL_COMPLETED_CLAUSE_RE.test(masked) || DELEGATION_PAST_VERB_RE.test(masked.slice(delMatch.index)) || nextIsCompleted;
+            if (!negated && !framed && !pastReport) hasDelegation = true;
+          }
+        }
+        if (MODERATOR_GATE_CONDITIONAL_RE.test(masked) && !MODERATOR_SIDE_NOTE_CONSEQUENT_RE.test(masked)) {
+          sentenceConditional = true;
+        }
+      }
     }
   }
-  return false;
+  return hasDelegation ? "delegation" : "";
+}
+
+function hasRoleOrMemberMention(prose, chatMembers = []) {
+  if (ROLE_MENTION_RE.test(prose)) return true;
+  if (!Array.isArray(chatMembers)) return false;
+  return chatMembers.some((m) => m && m.role !== "moderator" && String(m.label || "").trim() && prose.includes(`@${String(m.label).trim()}`));
 }
 
 const AUTOMATION_CLAUSES = /[。！？；，,;!?\n]+/;
@@ -536,100 +587,27 @@ function findLazyDeferralSnippet(proseText) {
   return "";
 }
 
-function buildRepairPrompt({
-  member = {},
-  issues = [],
-  parseErrors = [],
-  unfinishedSteps = [],
-  missedDispatch = false,
-  missedAutomation = false,
-  lazyDeferral = false,
-  failedActions = [],
-  hadError = false,
-  truncated = false,
-} = {}) {
-  const lines = [
-    "【系统完工自检未通过 · 请立即续跑补救】",
-    "上一轮输出经系统自检发现以下未闭环问题：",
-    ...issues.map((item, idx) => `${idx + 1}. ${item}`),
-    "",
-    "请按以下要求立即修复并输出完整结果：",
-  ];
-
-  if (hadError || truncated) {
-    lines.push("- 你上一轮在输出过程中异常中断/为空/被截断；请基于当前上下文继续完成并输出完整、闭合的回复（确保代码块均已正确闭合）。");
-  }
-  if (unfinishedSteps.length > 0) {
-    const titles = unfinishedSteps.slice(0, 4).map((s) => s.title).join("、");
-    lines.push(
-      `- 请继续完成剩余步骤（${titles}）并通过 update_steps 将所有步骤更新为 done；若确实因外部凭据/人工授权阻塞，请在正文中明确说明阻塞原因与需确认事项。`,
-    );
-  }
-  if (parseErrors.length > 0) {
-    lines.push(
-      "- 请重新输出合法完整的 ```group-actions JSON 数组块；严禁在 JSON 字符串内残留未转义引号，尽量避免在任务字符串中嵌套三反引号代码块。",
-    );
-  }
-  if (failedActions.length > 0) {
-    const details = failedActions.map((a) => `${a.type}: ${a.summary || a.label || "失败"}`).join("；");
-    lines.push(
-      `- 上一轮关键协作动作执行失败（${details}）；请核对 [当前群成员] 中的精确标签与参数格式后重新补发正确的 group-actions。`,
-    );
-  }
-  if (missedDispatch && member.role === "moderator") {
-    lines.push(
-      "- 你在正文中声明已拉入/派发/交接给对应角色，但系统未检测到生效的 group-actions 动作且目标角色并未启动；请立即在末尾补充合法的 ```group-actions JSON 块（invite_role / allocate_roles / handoff）真正唤醒目标角色！",
-    );
-  }
-  if (missedAutomation) {
-    lines.push("- 请核对主人本轮的创建指令。时间明确后用 create_automation 提交到 App，指定多个日期时逐个提交 once。仅讨论或信息不足时请说明情况，勿宣称已创建。");
-  }
-  if (lazyDeferral) {
-    lines.push(
-      "- 你上一轮将本职改动或验证工作推给用户自行完成（偷懒甩手）；请直接调用工具完成全部剩余代码改动与必要测试并给出实测输出证据，严禁留 TODO/占位/省略或甩给用户；若确实受外部权限/凭据/人工操作阻塞，请明确说明阻塞原因与所需确认事项。",
-    );
-  }
-  lines.push(
-    "- 核验与诚实红线：所有补救改动与校验必须基于真实工具核验并完整落地，严禁占位省略（如其余同上）或虚报未运行校验已通过；未覆盖或受阻项须明示。",
-  );
-  lines.push("- 完成后请给出简洁明确的最终结论。");
+function buildRepairPrompt({ member = {}, issues = [], parseErrors = [], unfinishedSteps = [], missedDispatch = false, missedAutomation = false, lazyDeferral = false, failedActions = [], unknownActions = [], pluginActionTypes = [], hadError = false, truncated = false } = {}) {
+  const lines = ["【系统完工自检未通过 · 请立即续跑补救】", "上一轮输出经系统自检发现以下未闭环问题：", ...issues.map((item, idx) => `${idx + 1}. ${item}`), "", "请按以下要求立即修复并输出完整结果："];
+  if (hadError || truncated) lines.push("- 你上一轮在输出过程中异常中断/为空/被截断；请基于当前上下文继续完成并输出完整、闭合的回复（确保代码块均已正确闭合）。");
+  if (unfinishedSteps.length > 0) lines.push(`- 请继续完成剩余步骤（${unfinishedSteps.slice(0, 4).map((s) => s.title).join("、")}）并通过 update_steps 将所有步骤更新为 done；若确实因外部凭据/人工授权阻塞，请在正文中明确说明阻塞原因与需确认事项。`);
+  if (parseErrors.length > 0) lines.push("- 请重新输出合法完整的 ```group-actions JSON 数组块；严禁在 JSON 字符串内残留未转义引号，尽量避免在任务字符串中嵌套三反引号代码块。");
+  if (unknownActions.length > 0) lines.push(...buildUnknownActionRepairLines(unknownActions, { role: member?.role, member, pluginActionTypes }));
+  if (failedActions.length > 0) lines.push(`- 上一轮关键协作动作执行失败（${failedActions.map((a) => `${a.type}: ${a.summary || a.label || "失败"}`).join("；")}）；请核对 [当前群成员] 中的精确标签与参数格式后重新补发正确的 group-actions。`);
+  if (missedDispatch && member.role === "moderator") lines.push("- 你在正文中声明已拉入/派发/交接给对应角色，但系统未检测到生效的 group-actions 动作且目标角色并未启动；请立即在末尾补充合法的 ```group-actions JSON 块（invite_role / allocate_roles / handoff）真正唤醒目标角色！");
+  if (missedAutomation) lines.push("- 请核对主人本轮的创建指令。时间明确后用 create_automation 提交到 App，指定多个日期时逐个提交 once。仅讨论或信息不足时请说明情况，勿宣称已创建。");
+  if (lazyDeferral) lines.push("- 你上一轮将本职改动或验证工作推给用户自行完成（偷懒甩手）；请直接调用工具完成全部剩余代码改动与必要测试并给出实测输出证据，严禁留 TODO/占位/省略或甩给用户；若确实受外部权限/凭据/人工操作阻塞，请明确说明阻塞原因与所需确认事项。");
+  lines.push("- 核验与诚实红线：所有补救改动与校验必须基于真实工具核验并完整落地，严禁占位省略（如其余同上）或虚报未运行校验已通过；未覆盖或受阻项须明示。", "- 完成后请给出简洁明确的最终结论。");
   return lines.join("\n");
 }
 
 /**
  * Pure completion verification inspector for a collaboration member turn.
- *
- * Returns:
- *   { ok: boolean, retryable: boolean, issues: string[], summary: string, repairPrompt: string }
+ * Returns: { ok, retryable, issues, summary, repairPrompt, unknownActions?, missedAutomation?, lazyDeferral? }
  */
-export function inspectTurnCompletion({
-  member = {},
-  mode = "",
-  permissionMode = "",
-  chatPermissionMode = "",
-  ownerText = "",
-  turnResult = null,
-  error = null,
-  progress = null,
-  parsedActions = [],
-  actionResults = [],
-  parseErrors = [],
-  abortedByUser = false,
-  chatMembers = [],
-  busyMemberIds = null,
-  cleanText = "",
-  rawResponse = "",
-} = {}) {
+export function inspectTurnCompletion({ member = {}, mode = "", permissionMode = "", chatPermissionMode = "", ownerText = "", turnResult = null, error = null, progress = null, parsedActions = [], actionResults = [], parseErrors = [], abortedByUser = false, chatMembers = [], busyMemberIds = null, cleanText = "", rawResponse = "", knownActionTypes = null, pluginActionTypes = null } = {}) {
   // 0. Explicit manual/user abort: never auto-retry
-  if (abortedByUser === true) {
-    return {
-      ok: true,
-      retryable: false,
-      issues: [],
-      summary: "已由人工中止，跳过自检续跑",
-      repairPrompt: "",
-    };
-  }
+  if (abortedByUser === true) return { ok: true, retryable: false, issues: [], summary: "已由人工中止，跳过自检续跑", repairPrompt: "" };
 
   const issues = [];
   let retryable = false;
@@ -776,6 +754,13 @@ export function inspectTurnCompletion({
     retryable = true;
   }
 
+  const safePluginTypes = Array.isArray(pluginActionTypes) ? pluginActionTypes : pluginActionTypes instanceof Set ? [...pluginActionTypes] : [];
+  const unknownActions = error ? [] : detectUnknownGroupActions({ parsedActions: safeActions, actionResults: safeResults, knownActionTypes, role: member?.role, member, pluginActionTypes: safePluginTypes });
+  if (unknownActions.length > 0) {
+    issues.push(formatUnknownActionIssueText(unknownActions));
+    retryable = true;
+  }
+
   for (const r of safeResults) {
     if (!r || typeof r !== "object") continue;
     if (r.type === "create_automation" && r.ok === false) {
@@ -788,12 +773,18 @@ export function inspectTurnCompletion({
     }
   }
 
-  // Moderator silent missed dispatch detection (clause-level negation, ignoring quoted/code blocks)
-  if (!error && member?.role === "moderator" && effectiveClean) {
+  // Moderator silent missed dispatch detection (ask_user_question exempts all; suggest_next_steps only exempts delegation claims)
+  const hasAskUserQuestionOk =
+    safeActions.some((a) => ASK_USER_QUESTION_ACTION_TYPES.has(String(a?.type || "").trim())) &&
+    !safeResults.some((r) => r && ASK_USER_QUESTION_ACTION_TYPES.has(String(r.type || "").trim()) && r.ok === false);
+  const hasSuggestNextSteps = safeActions.some((a) => NEXT_STEPS_ACTION_TYPES.has(String(a?.type || "").trim().toLowerCase()));
+  if (!error && member?.role === "moderator" && effectiveClean && !hasAskUserQuestionOk) {
     const prose = getProseClean();
-    const claimsDispatch = hasPositiveDispatchClaim(prose);
-    const mentionsRole = ROLE_MENTION_RE.test(prose);
-    if (claimsDispatch && mentionsRole) {
+    const claimKind = BLOCKED_OR_WAITING_RE.test(prose) ? "" : classifyModeratorDispatchClaim(prose, chatMembers);
+    const hasMissedClaim =
+      (claimKind === "strong" && hasRoleOrMemberMention(prose, chatMembers)) ||
+      (claimKind === "delegation" && !hasSuggestNextSteps);
+    if (hasMissedClaim) {
       const hasSucceededDispatch = safeResults.some(
         (r) => r && DISPATCH_ACTION_TYPES.has(r.type) && (r.ok === true || isGuardrailPausedAction(r)),
       );
@@ -863,31 +854,10 @@ export function inspectTurnCompletion({
     };
   }
 
-  // A repair turn can repeat the full action block, including tasks already saved for other dates.
-  if (safeResults.some((r) => r?.type === "create_automation" && r.ok)) retryable = false;
-
+  // A repair turn can repeat the full action block, causing duplicate external side effects.
+  if (safeResults.some((r) => (r?.type === "create_automation" || r?.type === "send_external_reply") && r.ok)) retryable = false;
   const repairPrompt = retryable
-    ? buildRepairPrompt({
-        member,
-        issues,
-        parseErrors: safeParseErrors,
-        unfinishedSteps,
-        missedDispatch,
-        missedAutomation,
-        lazyDeferral,
-        failedActions,
-        hadError,
-        truncated,
-      })
+    ? buildRepairPrompt({ member, issues, parseErrors: safeParseErrors, unfinishedSteps, missedDispatch, missedAutomation, lazyDeferral, failedActions, unknownActions, pluginActionTypes: safePluginTypes, hadError, truncated })
     : "";
-
-  return {
-    ok: false,
-    retryable,
-    missedAutomation,
-    lazyDeferral,
-    issues,
-    summary: issues.length === 1 ? issues[0] : `检出 ${issues.length} 项异常：${issues[0]}`,
-    repairPrompt,
-  };
+  return { ok: false, retryable, missedAutomation, lazyDeferral, unknownActions, issues, summary: issues.length === 1 ? issues[0] : `检出 ${issues.length} 项异常：${issues[0]}`, repairPrompt };
 }

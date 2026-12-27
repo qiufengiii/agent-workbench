@@ -12,6 +12,19 @@ import {
   hasUnclosedCodeFence,
   inspectTurnCompletion,
 } from "../src/turn-completion-guard.mjs";
+import {
+  CORE_GROUP_ACTION_TYPES,
+  UNKNOWN_GROUP_ACTION_CODE,
+  buildUnknownActionResult,
+  collectKnownGroupActionTypes,
+  collectPluginGroupActionTypes,
+  detectUnknownGroupActions,
+  findExecutablePluginGroupAction,
+  formatRoleValidActionsGuide,
+  isKnownGroupActionType,
+  suggestValidGroupActions,
+} from "../src/collab/group-action-catalog.mjs";
+import { NEXT_STEPS_ACTION_TYPES } from "../src/next-steps.mjs";
 import { CollabChatManager, extractGroupActionsFromText } from "../src/collab-chat-manager.mjs";
 
 function makeTempDir(prefix = "workbench-guard-test-") {
@@ -950,4 +963,616 @@ test("inspectTurnCompletion catches high-confidence lazy deferral for execution 
     });
     assert.equal(actRes.ok, true, `Expected valid ${actType} to skip lazy deferral`);
   }
+});
+
+test("group-action-catalog stays aligned with CollabChatManager._executeGroupAction cases, enforces exact vs next-steps matching, and validates plugin actions", () => {
+  const managerSrc = fs.readFileSync(
+    path.join(process.cwd(), "src/collab-chat-manager.mjs"),
+    "utf8",
+  );
+  const startIdx = managerSrc.indexOf("async _executeGroupAction(");
+  const endIdx = managerSrc.indexOf("// MARK: - MR Gateway Bidirectional Integration", startIdx);
+  assert.ok(startIdx > 0 && endIdx > startIdx, "Expected to locate _executeGroupAction body");
+  const execBody = managerSrc.slice(startIdx, endIdx);
+  const switchCases = [...execBody.matchAll(/^\s*case "([^"]+)":/gm)].map((m) => m[1]);
+  assert.ok(switchCases.length >= 25, "Expected all _executeGroupAction switch cases");
+
+  const expectedTypes = new Set([...switchCases, ...NEXT_STEPS_ACTION_TYPES]);
+  assert.deepEqual([...CORE_GROUP_ACTION_TYPES].sort(), [...expectedTypes].sort());
+
+  // Exact matching for core actions and aliases; lowercased matching only for NEXT_STEPS_ACTION_TYPES
+  for (const alias of ["ask_user_question", "askUserQuestion", "ask_question", "handoff", "allocate_roles"]) {
+    assert.equal(isKnownGroupActionType(alias, CORE_GROUP_ACTION_TYPES), true, `Expected ${alias} known`);
+  }
+  for (const wrongCase of ["ASK_USER_QUESTION", "Handoff", "ALLOCATE_ROLES", ""]) {
+    assert.equal(isKnownGroupActionType(wrongCase, CORE_GROUP_ACTION_TYPES), false, `Expected ${wrongCase} unknown`);
+  }
+  for (const nextStepVariant of ["suggest_next_steps", "SUGGEST_NEXT_STEPS", "Next_Steps"]) {
+    assert.equal(isKnownGroupActionType(nextStepVariant, CORE_GROUP_ACTION_TYPES), true);
+  }
+
+  // Dynamic plugin host collection only includes entries with callable execute/handler
+  const mockPluginHost = {
+    getCollabExtensions() {
+      return [
+        {
+          id: "ext-test",
+          groupActions: [
+            { type: "custom_exec_action", execute: async () => ({ ok: true }) },
+            { type: "custom_handler_action", handler: async () => ({ ok: true }) },
+            { type: "missing_fn_action" },
+            { type: "  ", execute: async () => ({ ok: true }) },
+          ],
+        },
+      ];
+    },
+  };
+  const pluginTypes = collectPluginGroupActionTypes(mockPluginHost);
+  assert.deepEqual(pluginTypes, ["custom_exec_action", "custom_handler_action"]);
+  const knownTypes = collectKnownGroupActionTypes(mockPluginHost);
+  assert.equal(isKnownGroupActionType("custom_exec_action", knownTypes), true);
+  assert.equal(isKnownGroupActionType("custom_handler_action", knownTypes), true);
+  assert.equal(isKnownGroupActionType("missing_fn_action", knownTypes), false);
+
+  // Alias & fuzzy suggestions strictly respect role permissions
+  assert.deepEqual(suggestValidGroupActions("dispatch_parallel", { role: "moderator" }), [
+    "allocate_roles",
+    "invite_role",
+    "handoff",
+  ]);
+  assert.deepEqual(suggestValidGroupActions("parallel_dispatch", { role: "moderator" }), [
+    "allocate_roles",
+    "invite_role",
+    "handoff",
+  ]);
+  assert.deepEqual(suggestValidGroupActions("assign_roles", { role: "moderator" }), [
+    "allocate_roles",
+    "invite_role",
+    "handoff",
+  ]);
+  assert.deepEqual(suggestValidGroupActions("dispatch", { role: "moderator" }), [
+    "handoff",
+    "allocate_roles",
+    "invite_role",
+  ]);
+  assert.deepEqual(suggestValidGroupActions("delegate", { role: "moderator" }), [
+    "handoff",
+    "allocate_roles",
+    "invite_role",
+  ]);
+  assert.deepEqual(suggestValidGroupActions("add_role", { role: "moderator" }), [
+    "invite_role",
+    "allocate_roles",
+    "handoff",
+  ]);
+  assert.deepEqual(suggestValidGroupActions("remove_role", { role: "moderator" }), [
+    "dismiss_role",
+    "abort_member",
+    "handoff",
+  ]);
+  assert.deepEqual(suggestValidGroupActions("ask_user_questions", { role: "dev" }), ["ask_user_question"]);
+  assert.deepEqual(suggestValidGroupActions("suggest_next_step", { role: "qa" }), ["suggest_next_steps"]);
+  assert.ok(suggestValidGroupActions("hand_off", { role: "dev" }).includes("handoff"));
+  assert.ok(
+    suggestValidGroupActions("custom_exec_act", {
+      role: "dev",
+      pluginActionTypes: ["custom_exec_action"],
+    }).includes("custom_exec_action"),
+  );
+  assert.equal(suggestValidGroupActions("completely_unrelated_xyz", { role: "moderator" }).length, 0);
+  assert.ok(!suggestValidGroupActions("remove_worker", { role: "moderator" }).includes("prepare_mr_worktree"));
+  assert.ok(!suggestValidGroupActions("ext_valid", { role: "dev", pluginActionTypes: ["ext_valid"] }).includes("ext_valid"));
+
+  // Strict string check parity between collectPluginGroupActionTypes and findExecutablePluginGroupAction
+  const nonStringPluginHost = {
+    getCollabExtensions() {
+      return [
+        {
+          id: "non-str-ext",
+          groupActions: [
+            { type: { toString: () => "spoofed_action" }, execute: async () => ({ ok: true }) },
+            { type: 12345, handler: async () => ({ ok: true }) },
+            { type: "strict_valid", execute: async () => ({ ok: true }) },
+          ],
+        },
+      ];
+    },
+  };
+  assert.deepEqual(collectPluginGroupActionTypes(nonStringPluginHost), ["strict_valid"]);
+  assert.equal(findExecutablePluginGroupAction(nonStringPluginHost, "spoofed_action"), null);
+  assert.equal(findExecutablePluginGroupAction(nonStringPluginHost, "12345"), null);
+  assert.equal(typeof findExecutablePluginGroupAction(nonStringPluginHost, "strict_valid"), "function");
+
+  for (const nonModRole of ["dev", "qa", "mr_review", "custom"]) {
+    const sug = suggestValidGroupActions("dispatch_parallel", { role: nonModRole });
+    assert.ok(!sug.includes("allocate_roles"), `${nonModRole} must not be suggested allocate_roles`);
+    assert.ok(!sug.includes("dismiss_role"), `${nonModRole} must not be suggested dismiss_role`);
+    assert.ok(!sug.includes("update_role"), `${nonModRole} must not be suggested update_role`);
+    const remSug = suggestValidGroupActions("remove_role", { role: nonModRole });
+    assert.ok(!remSug.includes("dismiss_role"), `${nonModRole} must not be suggested dismiss_role`);
+    const guide = formatRoleValidActionsGuide({ role: nonModRole, pluginActionTypes: ["custom_exec_action"] });
+    assert.ok(!guide.includes("allocate_roles"), `${nonModRole} guide must not list allocate_roles`);
+    assert.ok(!guide.includes("dismiss_role"), `${nonModRole} guide must not list dismiss_role`);
+    assert.ok(!guide.includes("update_role"), `${nonModRole} guide must not list update_role`);
+    assert.ok(guide.includes("custom_exec_action"), `${nonModRole} guide should include dynamic plugin action`);
+  }
+
+  const modGuide = formatRoleValidActionsGuide({ role: "moderator", pluginActionTypes: ["custom_exec_action"] });
+  for (const act of ["allocate_roles", "handoff", "invite_role", "dismiss_role", "update_role", "abort_member", "update_chat", "register_resource", "ask_user_question", "suggest_next_steps", "custom_exec_action"]) {
+    assert.ok(modGuide.includes(act), `moderator guide missing ${act}`);
+  }
+  assert.ok(modGuide.includes('"kind":"doc|test|browser|evidence|artifact"'), "register_resource snippet must use real protocol kinds");
+  assert.ok(modGuide.includes('"options":[{"label":"选项A","description":"说明"}]'), "ask_user_question snippet must show object option format");
+  const peerMrGuide = formatRoleValidActionsGuide({ role: "mr_review", member: { role: "mr_review", engine: "agy" } });
+  assert.ok(peerMrGuide.includes("send_external_reply"));
+  assert.ok(!peerMrGuide.includes("allocate_roles"));
+
+  const unknownRes = buildUnknownActionResult("dispatch_parallel", { role: "moderator" });
+  assert.equal(unknownRes.ok, false);
+  assert.equal(unknownRes.unknownAction, true);
+  assert.equal(unknownRes.errorCode, UNKNOWN_GROUP_ACTION_CODE);
+  assert.deepEqual(unknownRes.suggestedTypes, ["allocate_roles", "invite_role", "handoff"]);
+  assert.equal(unknownRes.label, "未知动作: dispatch_parallel");
+  assert.match(unknownRes.summary, /未执行（非法动作名 dispatch_parallel.*allocate_roles/);
+});
+
+test("inspectTurnCompletion catches unknown group-actions in Stage 1 and Stage 2, allows plugin actions, guards role guides, and prevents side-effect replay", () => {
+  // Stage 1: unknown action dispatch_parallel caught before execution
+  const s1 = inspectTurnCompletion({
+    member: { role: "moderator" },
+    cleanText: "我已准备并行推进。",
+    parsedActions: [{ type: "dispatch_parallel", workers: [] }],
+    actionResults: [],
+  });
+  assert.equal(s1.ok, false);
+  assert.equal(s1.retryable, true);
+  assert.equal(s1.unknownActions.length, 1);
+  assert.equal(s1.unknownActions[0].type, "dispatch_parallel");
+  assert.match(s1.issues[0], /dispatch_parallel/);
+  assert.match(s1.repairPrompt, /dispatch_parallel/);
+  assert.match(s1.repairPrompt, /allocate_roles/);
+  assert.match(s1.repairPrompt, /handoff/);
+  assert.match(s1.repairPrompt, /当前角色（主管理）合法 group-actions 动作/);
+
+  // Stage 1: empty action type caught cleanly
+  const s1EmptyType = inspectTurnCompletion({
+    member: { role: "dev" },
+    cleanText: "处理完成。",
+    parsedActions: [{ type: "  " }],
+    actionResults: [],
+  });
+  assert.equal(s1EmptyType.ok, false);
+  assert.equal(s1EmptyType.retryable, true);
+  assert.ok(!s1EmptyType.repairPrompt.includes("allocate_roles"));
+
+  // Stage 2: catches explicit unknownAction flag, legacy label prefix, and unrecognized failed type
+  for (const resultItem of [
+    { type: "dispatch_parallel", ok: false, unknownAction: true, label: "失败", summary: "未知", suggestedTypes: ["allocate_roles"] },
+    { type: "dispatch_parallel", ok: false, label: "未知动作: dispatch_parallel", summary: "已忽略" },
+    { type: "legacy_hallucinated_act", ok: false, label: "旧格式报错", summary: "无法识别" },
+  ]) {
+    const s2 = inspectTurnCompletion({
+      member: { role: "qa" },
+      cleanText: "已汇报。",
+      parsedActions: [{ type: resultItem.type }],
+      actionResults: [resultItem],
+    });
+    assert.equal(s2.ok, false, `Stage 2 should fail for ${JSON.stringify(resultItem)}`);
+    assert.equal(s2.retryable, true);
+    assert.equal(s2.unknownActions.length, 1);
+    assert.ok(!s2.repairPrompt.includes("allocate_roles"), `qa repairPrompt must never leak allocate_roles for ${JSON.stringify(resultItem)}`);
+    assert.match(s2.repairPrompt, /当前角色（测试）合法 group-actions 动作/);
+    assert.ok(!s2.repairPrompt.includes("dismiss_role"));
+  }
+
+  // Known plugin action returning { ok: false, label: "未知动作: 远端返回错误" } must NOT be misclassified as unknown
+  const validExtKnown = new Set([...CORE_GROUP_ACTION_TYPES, "ext_valid"]);
+  assert.deepEqual(
+    detectUnknownGroupActions({
+      actionResults: [{ type: "ext_valid", ok: false, label: "未知动作: 远端返回错误", summary: "remote 400" }],
+      knownActionTypes: validExtKnown,
+      role: "dev",
+      pluginActionTypes: ["ext_valid"],
+    }),
+    [],
+  );
+  const s2ValidPluginErr = inspectTurnCompletion({
+    member: { role: "dev" },
+    cleanText: "插件远端调用返回错误。",
+    parsedActions: [{ type: "ext_valid" }],
+    actionResults: [{ type: "ext_valid", ok: false, label: "未知动作: 远端返回错误", summary: "remote 400" }],
+    knownActionTypes: validExtKnown,
+    pluginActionTypes: ["ext_valid"],
+  });
+  assert.equal(s2ValidPluginErr.ok, true, "Known plugin action error with '未知动作:' label must not trigger unknown-action retry");
+
+  // Explicit r.suggestedTypes must filter out unauthorized actions and self-suggestions
+  const filteredRes = detectUnknownGroupActions({
+    actionResults: [{ type: "ext_bad", ok: false, unknownAction: true, suggestedTypes: ["allocate_roles", "dismiss_role", "ext_bad", "handoff"] }],
+    knownActionTypes: CORE_GROUP_ACTION_TYPES,
+    role: "dev",
+  });
+  assert.deepEqual(filteredRes[0].suggestedTypes, ["handoff"]);
+
+  // Dynamic plugin action recognized via knownActionTypes does NOT trigger false retry
+  const pluginKnown = new Set([...CORE_GROUP_ACTION_TYPES, "custom_plugin_op"]);
+  const s1PluginOk = inspectTurnCompletion({
+    member: { role: "dev" },
+    cleanText: "已调用自定义扩展动作。",
+    parsedActions: [{ type: "custom_plugin_op" }],
+    actionResults: [],
+    knownActionTypes: pluginKnown,
+    pluginActionTypes: ["custom_plugin_op"],
+  });
+  assert.equal(s1PluginOk.ok, true);
+
+  const s1PluginMiss = inspectTurnCompletion({
+    member: { role: "dev" },
+    cleanText: "已调用自定义扩展动作。",
+    parsedActions: [{ type: "custom_plugin_op" }],
+    actionResults: [],
+  });
+  assert.equal(s1PluginMiss.ok, false);
+  assert.equal(s1PluginMiss.retryable, true);
+
+  // Side-effect replay protection: create_automation / send_external_reply already succeeded -> ok=false, retryable=false
+  for (const sideEffectType of ["create_automation", "send_external_reply"]) {
+    const mixed = inspectTurnCompletion({
+      member: { role: "moderator" },
+      cleanText: "已处理。",
+      parsedActions: [{ type: sideEffectType }, { type: "dispatch_parallel" }],
+      actionResults: [
+        { type: sideEffectType, ok: true, label: "已执行", summary: "ok" },
+        buildUnknownActionResult("dispatch_parallel", { role: "moderator" }),
+      ],
+    });
+    assert.equal(mixed.ok, false, `Expected failure for mixed ${sideEffectType} + unknown action`);
+    assert.equal(mixed.retryable, false, `Must not replay ${sideEffectType} after it already succeeded`);
+    assert.equal(mixed.unknownActions.length, 1);
+  }
+
+  // HANDOFF_OR_WAIT_ACTION_TYPES alignment: legal ask_question exempts unfinished update_steps; illegal ask_user_questions is rejected
+  const unfinishedProgress = {
+    source: "steps",
+    totalSteps: 2,
+    steps: [
+      { title: "阅读代码", status: "done" },
+      { title: "等待确认后改码", status: "pending" },
+    ],
+  };
+  const askAliasOk = inspectTurnCompletion({
+    member: { role: "dev" },
+    cleanText: "需要确认方案细节。",
+    progress: unfinishedProgress,
+    parsedActions: [{ type: "ask_question", questions: [{ question: "确认吗？", options: [{ label: "是", description: "继续" }] }] }],
+    actionResults: [],
+  });
+  assert.equal(askAliasOk.ok, true, "ask_question must exempt unfinished steps in Check B");
+
+  const askIllegalPlural = inspectTurnCompletion({
+    member: { role: "dev" },
+    cleanText: "需要确认方案细节。",
+    progress: unfinishedProgress,
+    parsedActions: [{ type: "ask_user_questions", questions: [] }],
+    actionResults: [],
+  });
+  assert.equal(askIllegalPlural.ok, false, "ask_user_questions must be rejected as unknown action");
+  assert.equal(askIllegalPlural.unknownActions.length, 1);
+  assert.equal(askIllegalPlural.unknownActions[0].type, "ask_user_questions");
+  assert.ok(askIllegalPlural.issues.some((x) => /步骤清单尚未闭环/.test(x)), "ask_user_questions must not exempt unfinished steps in Check B");
+});
+
+test("inspectTurnCompletion missedDispatch catches long-label dispatch verbs and custom member labels with zero false positives", () => {
+  const members = [
+    { id: "m1", role: "moderator", label: "主管理" },
+    { id: "m2", role: "dev", label: "研发·服务端对比页埋点反噪与SSR同步" },
+    { id: "m3", role: "custom", label: "接口核查专家" },
+  ];
+
+  const positives = [
+    "先由 @研发·服务端对比页埋点反噪与SSR同步 同步修正该处长度断言并验证服务端全量单测全绿。",
+    "现由 @研发·前端 更新按钮文案。",
+    "直接由 @测试·回归 复测并核对边界。",
+    "立即由 @研发·后端 补齐参数校验。",
+    "下面由 @研发·接口层 跟进并解决超时。",
+    "接下来由 @测试·全链路 跑通验收。",
+    "先交由 @研发·核心服务 调整配置并收口。",
+    "交给 @研发·发布 核查合入。",
+    "先安排 @研发·后端 接手并发布。",
+    "先由 @接口核查专家 核查参数并修正。",
+    // QA P2-2 strong / delegation claims that must NEVER be swallowed by task-object words or prior list proposals
+    "已派发给 @研发 处理不由前端负责的接口。",
+    "已派发给 @研发 修复未通知用户的问题。",
+    "已派发 @研发 执行本修复方案。",
+    "已拉入 @研发 修复「如何排查 OOM」的问题。",
+    "已派发给 @研发 排查是否兼容低版本。",
+    "已派发给 @研发 处理建议的改动。",
+    "接下来先由 @研发 排查推荐方案中的并发竞争。",
+    "方案：\n1. 改 A\n2. 改 B\n已派发 @研发·后端 开始实现。",
+    "如需回滚请告诉我，目前先由 @研发 修复根因。",
+    // QA round-2 regression: attributive 已<动词>...的 inside task objects must NOT suppress dispatch claims
+    "已派发 @研发 复测已修复的 bug。",
+    "已派发 @研发 核查已合入的变更。",
+    "已派发 @研发 排查已发布的版本。",
+    "已派发 @研发 修复已完成一半的逻辑。",
+    "先交由 @研发 复测已修复的 bug。",
+  ];
+
+  for (const text of positives) {
+    const res = inspectTurnCompletion({
+      member: { role: "moderator" },
+      cleanText: text,
+      parsedActions: [],
+      actionResults: [],
+      chatMembers: members,
+      busyMemberIds: new Set(),
+    });
+    assert.equal(res.ok, false, `Expected missedDispatch for "${text}"`);
+    assert.equal(res.retryable, true);
+    assert.match(res.issues[0], /静默漏派/);
+  }
+
+  const negatives = [
+    "暂未交由 @研发·后端 修正。",
+    "无需交给 @研发·后端 跟进。",
+    "不要转交 @研发·后端 复审。",
+    "不用由 @研发·后端 调整。",
+    "没有把任务交给 @研发·后端 处理。",
+    "建议先由 @研发·后端 同步修正该处长度断言。",
+    "方案：先由 @研发·后端 修改接口，再由 @测试·回归 复测。",
+    "改造方案如下：\n先由 @研发·后端 修改接口。",
+    "拟先由 @研发·后端 补齐单测。",
+    "计划先由 @研发·后端 调整配置。",
+    "准备先交由 @研发·后端 处理。",
+    "打算交给 @研发·后端 跟进。",
+    "可以先由 @研发·后端 核查日志。",
+    "如果主流程没问题，先由 @研发·后端 修正。",
+    "若需兼容旧格式，先由 @研发·后端 补充。",
+    "如需上线前复核，交给 @测试·回归 复测。",
+    "待确认后，先由 @研发·后端 修正。",
+    "确认后先由 @研发·后端 修改。",
+    "请确认是否先由 @研发·后端 修改。",
+    "要不要先由 @研发·后端 修正？",
+    "接下来由 @研发·后端 修正吗？",
+    "受阻于登录态过期，先由 @研发·后端 等待用户确认。",
+    // Bare 由 / past-tense completed reports (must NEVER trigger false positives)
+    "由于研发·前端已完成登录页修复",
+    "本次接口路由修改已由 @研发·后端 完成",
+    "原模块由 @研发·后端 实现，现已收口",
+    "交由 @研发·后端 负责的模块已验证通过",
+    "交由 @研发·后端 负责的部分已完成",
+    // QA P2-1 cross-clause past-tense completion reports
+    "交由 @研发 负责的部分，已验证通过。",
+    "直接由 @研发 负责修复，现已验证通过。",
+    "已经交由 @研发 处理的部分全部通过了。",
+    "如果确认没问题，先由 @研发 推进修复。",
+    // Delegation phrase without any role/member mention in the same sentence
+    "先安排好环境。",
+    "已与 @研发·后端 对齐。先安排跑通。",
+  ];
+
+  for (const text of negatives) {
+    const res = inspectTurnCompletion({
+      member: { role: "moderator" },
+      cleanText: text,
+      parsedActions: [],
+      actionResults: [],
+      chatMembers: members,
+      busyMemberIds: new Set(),
+    });
+    assert.equal(res.ok, true, `Unexpected missedDispatch false positive for "${text}": ${JSON.stringify(res.issues)}`);
+  }
+
+  // Pure discussion delegation turns carrying ask_user_question or suggest_next_steps never false-positive
+  for (const discussionAction of [
+    { type: "ask_user_question", questions: [{ question: "是否立即开始？", options: [{ label: "开始", description: "立即执行" }, { label: "先等等", description: "暂缓" }] }] },
+    { type: "suggest_next_steps", items: [{ label: "开始修正", prompt: "启动修正" }] },
+  ]) {
+    const res = inspectTurnCompletion({
+      member: { role: "moderator" },
+      cleanText: "先由 @研发·服务端对比页埋点反噪与SSR同步 同步修正该处长度断言。",
+      parsedActions: [discussionAction],
+      actionResults: [],
+      chatMembers: members,
+      busyMemberIds: new Set(),
+    });
+    assert.equal(res.ok, true, `Expected discussion turn with ${discussionAction.type} to pass`);
+  }
+
+  // Strong dispatch claims MUST NOT be exempted by suggest_next_steps; ask_user_question (ok) still exempts
+  const strongWithNextSteps = inspectTurnCompletion({
+    member: { role: "moderator" },
+    cleanText: "已拉入 @研发·后端 并派发任务。",
+    parsedActions: [{ type: "suggest_next_steps", items: [{ label: "查看进度", prompt: "检查状态" }] }],
+    actionResults: [],
+    chatMembers: members,
+    busyMemberIds: new Set(),
+  });
+  assert.equal(strongWithNextSteps.ok, false, "suggest_next_steps must not exempt strong missed dispatch claim");
+  assert.equal(strongWithNextSteps.retryable, true);
+  assert.match(strongWithNextSteps.issues[0], /静默漏派/);
+
+  const strongWithAskOk = inspectTurnCompletion({
+    member: { role: "moderator" },
+    cleanText: "已拉入 @研发·后端 并派发任务。",
+    parsedActions: [{ type: "ask_user_question", questions: [{ question: "确认继续？", options: [{ label: "确认", description: "继续" }] }] }],
+    actionResults: [],
+    chatMembers: members,
+    busyMemberIds: new Set(),
+  });
+  assert.equal(strongWithAskOk.ok, true, "ask_user_question (not failed) exempts missedDispatch");
+});
+
+test("CollabChatManager intercepts unknown dispatch_parallel in Stage 1, retries to allocate_roles, trips circuit breaker cleanly, and allows dynamic plugin actions", async (t) => {
+  const tmpDir = makeTempDir("workbench-unknown-action-");
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const warnings = [];
+  const logger = {
+    log() {},
+    warn(msg) { warnings.push(String(msg)); },
+    error() {},
+  };
+
+  let pluginExecCount = 0;
+  let pluginHandlerCount = 0;
+  const pluginHost = {
+    getCollabExtensions() {
+      return [
+        {
+          id: "test-ext",
+          groupActions: [
+            {
+              type: "ext_ping_exec",
+              async execute() {
+                pluginExecCount += 1;
+                return { ok: true, label: "扩展 ping 已执行", summary: "exec ok" };
+              },
+            },
+            {
+              type: "ext_ping_handler",
+              async handler() {
+                pluginHandlerCount += 1;
+                return { ok: true, label: "扩展 handler 已执行", summary: "handler ok" };
+              },
+            },
+            {
+              type: "ext_no_fn",
+            },
+          ],
+        },
+      ];
+    },
+  };
+
+  const modPrompts = [];
+  let retryScenarioCalls = 0;
+  let breakerCalls = 0;
+  let pluginBrokenCalls = 0;
+  let devStarted = false;
+  let releaseDev = null;
+
+  const sessionFactory = (opts) => ({
+    alive: true,
+    conversationId: `conv_${opts.role}`,
+    async sendTurn(prompt) {
+      if (opts.role === "dev") {
+        devStarted = true;
+        await new Promise((resolve) => {
+          releaseDev = resolve;
+        });
+        return { conversation_id: "conv_dev", response: "研发已收到批次任务并完成修正。", workLog: [] };
+      }
+      modPrompts.push(prompt);
+      if (prompt.includes("场景一：误发并行动作")) {
+        retryScenarioCalls += 1;
+        if (retryScenarioCalls === 1) {
+          return {
+            conversation_id: "conv_mod",
+            response: '准备并行派发。\n```group-actions\n[{"type":"dispatch_parallel","workers":[{"role":"dev","task":"修复"}]}]\n```',
+            workLog: [],
+          };
+        }
+        return {
+          conversation_id: "conv_mod",
+          response: '改用合法 allocate_roles 派发。\n```group-actions\n[{"type":"allocate_roles","planTitle":"修复测试","workers":[{"role":"dev","label":"研发·修复","ownedPaths":["src/a.mjs"],"task":"修复并跑测"}]}]\n```',
+          workLog: [],
+        };
+      }
+      if (prompt.includes("场景二：持续输出未知动作")) {
+        breakerCalls += 1;
+        return {
+          conversation_id: "conv_mod",
+          response: '尝试并行派发。\n```group-actions\n[{"type":"dispatch_parallel","workers":[]}]\n```',
+          workLog: [],
+        };
+      }
+      if (prompt.includes("场景三：调用合法插件动作")) {
+        return {
+          conversation_id: "conv_mod",
+          response: '执行扩展动作。\n```group-actions\n[{"type":"ext_ping_exec"},{"type":"ext_ping_handler"}]\n```',
+          workLog: [],
+        };
+      }
+      if (prompt.includes("场景四：调用无实现插件动作")) {
+        pluginBrokenCalls += 1;
+        return {
+          conversation_id: "conv_mod",
+          response: '尝试无效插件动作。\n```group-actions\n[{"type":"ext_no_fn"}]\n```',
+          workLog: [],
+        };
+      }
+      return { conversation_id: "conv_mod", response: "收到。", workLog: [] };
+    },
+    async abortTurn() {},
+    close() {},
+    async closeAndWait() {},
+  });
+
+  const mgr = new CollabChatManager({
+    rootDir: tmpDir,
+    sessionFactory,
+    pluginHost,
+    config: { verifyMaxAttempts: 2, zombieSweepIntervalMs: 0 },
+    logger,
+  });
+  t.after(async () => {
+    await mgr.stop();
+  });
+
+  // Scenario 1: Stage 1 catches dispatch_parallel -> retries -> allocate_roles succeeds & wakes dev
+  const chat1 = mgr.createChat({ title: "未知动作自动纠偏" });
+  await mgr.sendOwnerMessage(chat1.id, "场景一：误发并行动作");
+  await waitFor(() => devStarted);
+  assert.equal(retryScenarioCalls, 2);
+  const retryPrompt = modPrompts.find((p) => p.includes("系统完工自检续跑指令") && p.includes("场景一"));
+  assert.ok(retryPrompt, "Expected Stage 1 repair prompt");
+  assert.match(retryPrompt, /dispatch_parallel/);
+  assert.match(retryPrompt, /allocate_roles/);
+  assert.match(retryPrompt, /handoff/);
+  const c1After = mgr.getChat(chat1.id);
+  const c1Mod = c1After.members.find((m) => m.role === "moderator");
+  assert.equal(c1Mod.runtime.verification.status, "passed");
+  assert.equal(c1Mod.runtime.verification.attempts, 1);
+  assert.equal(
+    c1After.timeline.some((e) => e.sender?.role === "moderator" && e.text.includes("准备并行派发")),
+    false,
+    "intercepted Stage 1 turn must not pollute timeline",
+  );
+  releaseDev?.();
+
+  // Scenario 2: Always emits dispatch_parallel -> trips maxVerifyAttempts=2 circuit breaker (3 calls total)
+  const chat2 = mgr.createChat({ title: "未知动作熔断" });
+  await mgr.sendOwnerMessage(chat2.id, "场景二：持续输出未知动作");
+  assert.equal(breakerCalls, 3, "1 initial + 2 retries = 3 total attempts");
+  const c2After = mgr.getChat(chat2.id);
+  const c2Mod = c2After.members.find((m) => m.role === "moderator");
+  assert.equal(c2Mod.runtime.verification.status, "failed");
+  assert.equal(c2Mod.runtime.verification.attempts, 2);
+  const failedMsg = c2After.timeline.find((e) => e.sender?.role === "moderator" && Array.isArray(e.actions) && e.actions.length > 0);
+  assert.ok(failedMsg, "Expected final persisted moderator message with failed action strip");
+  assert.equal(failedMsg.actions[0].ok, false);
+  assert.equal(failedMsg.actions[0].unknownAction, true);
+  assert.equal(failedMsg.actions[0].errorCode, UNKNOWN_GROUP_ACTION_CODE);
+  assert.deepEqual(failedMsg.actions[0].suggestedTypes, ["allocate_roles", "invite_role", "handoff"]);
+  assert.match(failedMsg.actions[0].label, /未知动作: dispatch_parallel/);
+  assert.match(failedMsg.actions[0].summary, /未执行（非法动作名 dispatch_parallel/);
+  assert.ok(c2After.timeline.some((e) => e.meta?.eventType === "turn_verification_failed"));
+  assert.ok(warnings.some((w) => w.includes("unknown group-action") && w.includes("dispatch_parallel")));
+
+  // Scenario 3: Executable plugin actions pass cleanly without false retry
+  const chat3 = mgr.createChat({ title: "动态插件动作通过" });
+  await mgr.sendOwnerMessage(chat3.id, "场景三：调用合法插件动作");
+  assert.equal(pluginExecCount, 1);
+  assert.equal(pluginHandlerCount, 1);
+  const c3Mod = mgr.getChat(chat3.id).members.find((m) => m.role === "moderator");
+  assert.equal(c3Mod.runtime.verification.status, "passed");
+  assert.equal(c3Mod.runtime.verification.attempts, 0);
+
+  // Scenario 4: Plugin entry without execute/handler is rejected as unknown action
+  const chat4 = mgr.createChat({ title: "无实现插件动作拦截" });
+  await mgr.sendOwnerMessage(chat4.id, "场景四：调用无实现插件动作");
+  assert.equal(pluginBrokenCalls, 3);
+  const c4Mod = mgr.getChat(chat4.id).members.find((m) => m.role === "moderator");
+  assert.equal(c4Mod.runtime.verification.status, "failed");
 });
