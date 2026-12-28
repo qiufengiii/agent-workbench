@@ -867,7 +867,8 @@ html.dark .wb-ov-verify-pill.is-failed {
   border-left: none;
   box-shadow: inset 1px 0 0 var(--border);
   overflow: visible;
-  z-index: 26;
+  /* Keep desktop .wb-shell non-stacking so .wb-resizer (z=35) and .wb-devtools-resizer (z=29)
+     participate directly above body-level Web bgIframe (z=28) in the root stacking context. */
 }
 html.dark .wb-shell {
   background: var(--sidebar);
@@ -894,11 +895,11 @@ html.dark .wb-shell {
 .wb-resizer {
   position: absolute;
   top: 0;
-  left: 0;
+  left: -3px;
   bottom: 0;
-  width: 6px;
+  width: 11px;
   cursor: col-resize;
-  z-index: 30;
+  z-index: 35;
   background: transparent;
   touch-action: none;
   user-select: none;
@@ -909,17 +910,18 @@ html.dark .wb-shell {
   position: absolute;
   top: 0;
   bottom: 0;
-  left: 0;
+  left: 3px;
   width: 2px;
   border-radius: 999px;
   background: transparent;
   pointer-events: none;
-  transition: background 0.14s ease, width 0.14s ease;
+  transition: background 0.14s ease, width 0.14s ease, left 0.14s ease;
 }
 .wb-resizer:hover::after {
   background: rgba(24, 24, 27, 0.16);
 }
 .wb-resizer.dragging::after {
+  left: 2px;
   width: 3px;
   background: rgba(24, 24, 27, 0.3);
 }
@@ -927,6 +929,7 @@ html.dark .wb-resizer:hover::after {
   background: rgba(255, 255, 255, 0.18);
 }
 html.dark .wb-resizer.dragging::after {
+  left: 2px;
   width: 3px;
   background: rgba(255, 255, 255, 0.34);
 }
@@ -934,7 +937,7 @@ html.dark .wb-resizer.dragging::after {
 /* Tab Bar (48px matching .sidebar-head & .chat-topbar) */
 .wb-tabbar {
   position: relative;
-  z-index: 25;
+  z-index: 31;
   height: var(--topbar-height, 48px);
   flex-shrink: 0;
   display: flex;
@@ -2351,6 +2354,15 @@ html.dark .wb-inline-form-row .input:focus {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+}
+
+/* Scope container queries and toolbar dropdown stacking to the bar host so .wb-browser-wrap
+   does not trap .wb-devtools-resizer (z=29) below body-level Web bgIframe (z=28). */
+.wb-browser-bar-host {
+  flex-shrink: 0;
+  width: 100%;
+  position: relative;
+  z-index: 30;
   container-type: inline-size;
 }
 
@@ -2953,8 +2965,7 @@ html.dark .wb-dt-badge.is-err {
   background: var(--sidebar);
   box-shadow: none;
   min-height: 130px;
-  overflow: hidden;
-  z-index: 10;
+  overflow: visible;
 }
 html.dark .wb-devtools-drawer {
   background: var(--surface);
@@ -2966,22 +2977,44 @@ html.dark .wb-devtools-drawer {
 
 .wb-devtools-resizer {
   position: absolute;
-  top: -3px;
+  top: -4px;
   left: 0;
   right: 0;
-  height: 7px;
+  height: 9px;
   cursor: row-resize;
-  z-index: 15;
+  z-index: 29;
   background: transparent;
-  transition: background 0.12s ease;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
 }
-.wb-devtools-resizer:hover,
-.wb-devtools-resizer.dragging {
-  background: rgba(24, 24, 27, 0.14);
+.wb-devtools-resizer::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 0;
+  right: 0;
+  height: 2px;
+  border-radius: 999px;
+  background: transparent;
+  pointer-events: none;
+  transition: background 0.14s ease, height 0.14s ease, top 0.14s ease;
 }
-html.dark .wb-devtools-resizer:hover,
-html.dark .wb-devtools-resizer.dragging {
+.wb-devtools-resizer:hover::after {
+  background: rgba(24, 24, 27, 0.16);
+}
+.wb-devtools-resizer.dragging::after {
+  top: 2px;
+  height: 3px;
+  background: rgba(24, 24, 27, 0.3);
+}
+html.dark .wb-devtools-resizer:hover::after {
   background: rgba(255, 255, 255, 0.18);
+}
+html.dark .wb-devtools-resizer.dragging::after {
+  top: 2px;
+  height: 3px;
+  background: rgba(255, 255, 255, 0.34);
 }
 
 .wb-devtools-head {
