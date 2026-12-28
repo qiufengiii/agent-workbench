@@ -1,0 +1,286 @@
+/* ==========================================================================
+   Agent Workbench — Single-Role Flat Stream & Unified T3 Composer Styles
+   Calm Monochrome (Light & html.dark) · Narrow Drawer (400px–760px) & Mobile
+   ========================================================================== */
+
+/* Single-role scroll container matches main chat .chat-scroll + .gc-main-flat */
+.wb-role-msg-view.is-single-role {
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: hidden;
+}
+
+.wb-role-msg-view.is-single-role .wb-role-single-scroll {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  max-width: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 12px 14px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  border-top: 1px solid rgba(0, 0, 0, 0.04);
+}
+html.dark .wb-role-msg-view.is-single-role .wb-role-single-scroll {
+  border-top-color: rgba(255, 255, 255, 0.05);
+}
+
+.wb-role-msg-view.is-single-role .wb-role-flat-col {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 0 0 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+}
+
+.wb-role-msg-view.is-single-role .wb-role-msg-list,
+.wb-role-msg-view.is-single-role .wb-role-live-area {
+  gap: 22px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* Ensure flat single-role messages match main chat without legacy card padding */
+.wb-role-single-scroll .gc-main-flat .gc-bubble-worker.is-flat,
+.wb-role-single-scroll .gc-main-flat .gc-bubble-member.is-flat,
+.wb-role-single-scroll .gc-bubble-worker.is-flat,
+.wb-role-single-scroll .gc-bubble-member.is-flat {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  padding: 0;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.wb-role-single-scroll .gc-bubble-member.is-flat.is-error {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--red-soft);
+}
+
+.wb-role-single-scroll .gc-bubble-member.is-flat.is-warn {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--amber-soft);
+}
+
+.wb-role-single-scroll .gc-bubble-owner {
+  max-width: 88%;
+  min-width: 0;
+  padding: 10px 16px;
+  border-radius: 20px;
+}
+
+.wb-role-single-scroll .gc-flat-meta-bar.is-member {
+  left: 0;
+  justify-content: flex-start;
+}
+
+.wb-role-single-scroll .prose {
+  font-size: 15px;
+  line-height: 1.68;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.wb-role-single-scroll .prose .md-table-wrap,
+.wb-role-single-scroll .prose pre {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.wb-role-single-scroll .gc-row-flat,
+.wb-role-single-scroll .gc-row-live-flat,
+.wb-role-single-scroll .gc-msg-col-flat {
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* Single-role T3 Composer host & narrow drawer adaptations */
+.wb-role-t3-mount {
+  flex-shrink: 0;
+  min-width: 0;
+  background: var(--canvas);
+}
+
+.wb-role-t3-mount .composer-dock,
+.wb-role-t3-mount .t3-dock {
+  padding: 6px 10px 10px;
+  background: var(--canvas);
+}
+
+.wb-role-t3-mount .composer-dock::before {
+  top: -16px;
+  height: 16px;
+}
+
+.wb-role-t3-mount .wb-role-t3-container {
+  max-width: 100%;
+  min-width: 0;
+  margin: 0;
+}
+
+/* Protect T3 Composer inputs & badges from #workbenchPane generic focus/tag rules */
+#workbenchPane .wb-role-t3-mount .composer-textarea:focus {
+  outline: none;
+  box-shadow: none;
+}
+
+#workbenchPane .wb-role-t3-mount .t3-mc-search-input:focus {
+  outline: none;
+  box-shadow: none;
+}
+
+#workbenchPane .wb-role-t3-mount .t3-composer-box {
+  border-radius: 24px;
+}
+
+#workbenchPane .wb-role-t3-mount .t3-composer-box.has-reply-bar,
+#workbenchPane .wb-role-t3-mount .composer-queue-tray:not(.hidden):not(:empty) ~ .composer-box {
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
+
+#workbenchPane .wb-role-t3-mount .gc-reply-bar,
+#workbenchPane .wb-role-t3-mount .composer-queue-tray {
+  border-radius: 24px 24px 0 0;
+}
+
+#workbenchPane .wb-role-t3-mount .composer-queue-tray:not(.hidden):not(:empty) ~ .gc-reply-bar {
+  border-radius: 0;
+}
+
+/* Drawer toolbar & subfooter wrapping without horizontal overflow (390px–760px) */
+.wb-role-t3-mount .t3-composer-bar {
+  gap: 8px;
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+
+.wb-role-t3-mount .t3-bar-left {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+  gap: 4px;
+  padding-right: 4px;
+}
+
+.wb-role-t3-mount .t3-plus-btn,
+.wb-role-t3-mount .t3-mode-badge,
+.wb-role-t3-mount .cp-perm-trigger {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.wb-role-t3-mount .t3-model-pill {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.wb-role-t3-mount .t3-model-pill .t3-pill-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wb-role-t3-mount .t3-model-pill .chevron {
+  flex-shrink: 0;
+}
+
+.wb-role-t3-mount .cp-perm-trigger {
+  max-width: none;
+  padding: 0 6px;
+}
+
+.wb-role-t3-mount .t3-bar-right {
+  flex: 0 0 auto;
+  gap: 4px;
+}
+
+.wb-role-t3-mount .t3-subfooter {
+  padding: 6px 4px 0;
+  gap: 6px;
+}
+
+.wb-role-t3-mount .t3-subfooter-left {
+  width: 100%;
+  min-width: 0;
+  flex-wrap: wrap;
+  overflow: visible;
+  gap: 6px 8px;
+}
+
+.wb-role-t3-mount .gc-governance-bar {
+  width: 100%;
+  min-width: 0;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.wb-role-t3-mount .gc-ctx-meter-host {
+  min-width: 0;
+  margin-left: auto;
+}
+
+/* Keep composer popovers inside narrow drawer bounds */
+.wb-role-t3-mount .t3-popover,
+.wb-role-t3-mount .t3-slash-popover,
+.wb-role-t3-mount .cp-hash-popover,
+.wb-role-t3-mount .gc-mention-popover,
+.wb-role-t3-mount .gc-queue-popover {
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.wb-role-t3-mount .t3-popover.is-model-popover {
+  width: min(360px, 100%);
+}
+
+.wb-role-t3-mount .perm-dock-host,
+.wb-role-t3-mount .auq-dock-host {
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.wb-role-t3-mount .t3-inline-stop.hidden {
+  display: none !important;
+}
+
+/* Dark theme balance — strictly aligned with .wb-members-shell and main chat var(--canvas) */
+html.dark .wb-role-t3-mount,
+html.dark .wb-role-t3-mount .composer-dock,
+html.dark .wb-role-t3-mount .t3-dock {
+  background: var(--canvas);
+}
+
+html.dark .wb-role-t3-mount .composer-dock::before {
+  background: linear-gradient(to top, var(--canvas), transparent);
+}
+
+html.dark .wb-role-single-scroll .gc-flat-meta-bar {
+  background: var(--canvas);
+}
+
+html.dark .wb-role-msg-view.is-single-role .wb-role-single-scroll {
+  background: var(--canvas);
+}

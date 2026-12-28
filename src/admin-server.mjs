@@ -9297,6 +9297,8 @@ export function createAdminServer(options = {}) {
     { name: "composer-pro.js", attr: "src", re: /src="\/composer-pro\.js(?:\?[^"]*)?"/ },
     { name: "modules/queued-messages-tray.css", attr: "href", re: /href="\/modules\/queued-messages-tray\.css(?:\?[^"]*)?"/ },
     { name: "modules/queued-messages-tray.js", attr: "src", re: /src="\/modules\/queued-messages-tray\.js(?:\?[^"]*)?"/ },
+    { name: "modules/role-chat-view.css", attr: "href", re: /href="\/modules\/role-chat-view\.css(?:\?[^"]*)?"/ },
+    { name: "modules/role-chat-view.js", attr: "src", re: /src="\/modules\/role-chat-view\.js(?:\?[^"]*)?"/ },
     { name: "image-lightbox.css", attr: "href", re: /href="\/image-lightbox\.css(?:\?[^"]*)?"/ },
     { name: "image-lightbox.js", attr: "src", re: /src="\/image-lightbox\.js(?:\?[^"]*)?"/ },
   ];

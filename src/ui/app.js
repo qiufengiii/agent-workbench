@@ -14739,32 +14739,32 @@ function setLiveComposerButtonsSending(draftKey, sending, container = null) {
   apply(container?.querySelector?.("[data-send-chat], [data-send-ar], [data-send-new-chat]"));
 }
 function clearComposerDraft(draftKey, { container = null, chatId = "", clearAttachments = false, clearContexts = false, clearMention = false, clearReplyTo = false } = {}) {
-  const key = String(draftKey || "").trim(), cid = chatId || (key.startsWith("chat:") ? key.slice(5) : "");
-  const live = cid ? state.chatComposerCtrls.get(cid) : null;
+  const key = String(draftKey || "").trim(), cid = chatId || (key.startsWith("chat:") ? key.slice(5) : ""), isMain = !key || key === `chat:${cid}`;
+  const live = isMain && cid ? state.chatComposerCtrls.get(cid) : null;
   live?.t3Ctrl?.cancelVoiceRefine?.(); live?.t3Ctrl?.stopVoice?.({ triggerRefine: false, cancelRefine: true });
   window.WorkbenchComposerSnippets?.clearDraft?.(key);
   if (clearContexts) window.WorkbenchComposerPro?.clearDraftContexts?.(key);
   state.drafts.set(key, "");
   if (clearAttachments) setDraftAttachments(key, []);
-  if (clearMention && cid) state.chatSelectedMentions.delete(cid);
-  if (clearReplyTo && cid) state.chatReplyTo.delete(cid);
+  if (clearMention && isMain && cid) state.chatSelectedMentions.delete(cid);
+  if (clearReplyTo && isMain && cid) state.chatReplyTo.delete(cid);
   for (const inp of resolveLiveComposerInputs(key, container)) { inp.value = ""; autoResizeTextarea(inp); }
   live?.refreshRoutePreview?.(); live?.t3Ctrl?.refreshAttachments?.(); live?.t3Ctrl?.syncExpandBtnVisibility?.(); live?.t3Ctrl?.syncVoiceUi?.();
   if (clearContexts) live?.t3Ctrl?.refreshComposerPro?.();
   syncComposerSendStateForDraft(key);
 }
 function restoreComposerDraftIfEmpty(draftKey, rawText, { container = null, chatId = "", attachments = null, replyTo = null, comments = null, contexts = null } = {}) {
-  const key = String(draftKey || "").trim(), cid = chatId || (key.startsWith("chat:") ? key.slice(5) : "");
+  const key = String(draftKey || "").trim(), cid = chatId || (key.startsWith("chat:") ? key.slice(5) : ""), isMain = !key || key === `chat:${cid}`;
   const inputs = resolveLiveComposerInputs(key, container);
   if (String(state.drafts.get(key) || "") || inputs.some((el) => String(el.value || ""))) return false;
   state.drafts.set(key, rawText);
   if (rawText) window.WorkbenchComposerSnippets?.saveDraft?.(key, rawText, { immediate: true });
   for (const inp of inputs) { inp.value = rawText; autoResizeTextarea(inp); }
   if (Array.isArray(attachments)) setDraftAttachments(key, attachments);
-  if (replyTo && cid) state.chatReplyTo.set(cid, replyTo);
-  if (Array.isArray(comments) && comments.length) { const sc = window.WorkbenchSelectionComment; sc?.setDraftComments?.(key, comments); sc?.syncComposerComments?.(container || (cid ? state.chatComposerCtrls.get(cid)?.container : null), key, { force: true }); }
+  if (replyTo && isMain && cid) state.chatReplyTo.set(cid, replyTo);
+  if (Array.isArray(comments) && comments.length) { const sc = window.WorkbenchSelectionComment; sc?.setDraftComments?.(key, comments); sc?.syncComposerComments?.(container || (isMain && cid ? state.chatComposerCtrls.get(cid)?.container : null), key, { force: true }); }
   if (Array.isArray(contexts) && contexts.length && window.WorkbenchComposerPro?.addDraftContext) for (const c of contexts) window.WorkbenchComposerPro.addDraftContext(key, c);
-  const live = cid ? state.chatComposerCtrls.get(cid) : null;
+  const live = isMain && cid ? state.chatComposerCtrls.get(cid) : null;
   live?.refreshRoutePreview?.(); live?.t3Ctrl?.refreshAttachments?.(); live?.t3Ctrl?.syncExpandBtnVisibility?.(); live?.t3Ctrl?.syncVoiceUi?.();
   if (Array.isArray(contexts) && contexts.length) live?.t3Ctrl?.refreshComposerPro?.();
   syncComposerSendStateForDraft(key);
@@ -14809,6 +14809,7 @@ function bindT3Composer(
     onOpenRefChatPicker = null,
     onInputChange = null,
     onBeforeKeydown = null,
+    getIsBusy = null,
   },
 ) {
   const box = container.querySelector("[data-t3-box]");
@@ -16066,7 +16067,7 @@ function bindT3Composer(
     }
     if (delivSlot) {
       const liveChat = paneKind === "chat" ? state.chats.find((c) => c.id === chatId) : null;
-      const isBusy = Boolean(liveChat?.busy || (liveChat?.members || []).some((m) => m.runtime?.busy || m.runtime?.inTurn));
+      const isBusy = typeof getIsBusy === "function" ? Boolean(getIsBusy()) : Boolean(liveChat?.busy || (liveChat?.members || []).some((m) => m.runtime?.busy || m.runtime?.inTurn));
       const curMode = pro.getDeliveryMode?.() || "queue";
       const delivSig = isBusy ? `1:${curMode}` : "0";
       if (!delivSlot.dataset || delivSlot.dataset.delivSig !== delivSig) {
@@ -17335,7 +17336,7 @@ function renderCollabTimelineItemsHtml({
     const rowRoleCls = isModerator ? "gc-row-moderator" : "gc-row-worker";
     const bubbleRoleCls = isModerator ? "gc-bubble-moderator" : "gc-bubble-worker";
 
-    if (flatMainStream && isModerator) {
+    if (flatMainStream) {
       const cp = typeof findCheckpointForMessage === "function" ? findCheckpointForMessage(chat, item.id) : null;
       const alertStripHtml =
         subtitleHtml || retryBtnHtml
@@ -17352,7 +17353,7 @@ function renderCollabTimelineItemsHtml({
             ${proseHtml}
           </div>
           ${nextStepsHtml}
-          <div class="gc-flat-meta-bar is-moderator">
+          <div class="gc-flat-meta-bar ${isModerator ? "is-moderator" : "is-member"}">
             <span class="gc-msg-time" title="${esc(fmtTime(item.ts))}">${fmtTimeShort(item.ts)}</span>
             ${elapsedHtml}
             ${renderDiffStatHtml(wlMeta.diffStats)}
@@ -23228,7 +23229,7 @@ function flushFlatMainStreamForChat(chatId, memberId, { patchProse = true } = {}
   const localChat = state.chats.find((c) => c.id === cid);
   const member = localChat?.members?.find((m) => m && m.id === mid);
   if (!localChat || !member) return false;
-  if (member.role && member.role !== "moderator") return false;
+  if (member.role && member.role !== "moderator") return Boolean(window.AgentWorkbench?.flushRoleStream?.(cid, mid, { patchProse }));
   const rt = member.runtime || {};
   if (!rt.busy && !rt.inTurn) return false;
 
@@ -23335,7 +23336,7 @@ function handleSseTurnStreamEvent(payload) {
   const member = (localChat.members || []).find((m) => m && m.id === mid);
   if (!member) return false;
   // Strictly isolate sub-role streams out of main chat
-  if (member.role && member.role !== "moderator") return false;
+  if (member.role && member.role !== "moderator" && !window.AgentWorkbench?.isViewingSingleRole?.(cid, mid)) return false;
 
   if (!member.runtime) member.runtime = { liveWorkLog: [] };
   const rt = member.runtime;
@@ -25526,8 +25527,8 @@ function bindEvents() {
         if (p.style) Object.assign(p.style, { left: "", right: "", top: "", bottom: "", maxHeight: "" });
         p.innerHTML = "";
       });
-      document.querySelectorAll("[data-t3-ws-cwd-btn].is-open").forEach((btn) => {
-        btn.classList.remove("is-open");
+      document.querySelectorAll("[data-t3-ws-cwd-btn].is-open, [data-t3-plus-btn].active, [data-cp-perm-btn].active, [data-t3-model-btn].active").forEach((btn) => {
+        btn.classList.remove("is-open", "active");
         btn.setAttribute("aria-expanded", "false");
       });
       window.AgentWorkbench?.syncNativeBrowserBounds?.({ force: true });
@@ -26344,7 +26345,9 @@ if (window.AgentWorkbench) {
     renderCollabMemberDrawerHtml,
     bindCollabMemberDrawer,
     renderCollabTimelineItemsHtml,
-    renderLiveMemberBubbleHtml,
+    renderLiveMemberBubbleHtml, patchFlatLiveMemberElement,
+    renderT3ComposerHtml, bindT3Composer, createChatMentionController, openChatRefPickerForDraft,
+    describeActiveModel, resolveChatWorkspace, resolveChatPermissionMode, setChatPermissionMode, PERMISSION_MODE_OPTIONS, MODE_META, EFFORT_LABELS, SVG, makeClientRequestId, normalizeCliProviderId, formatProviderModelDisplay, getProviderDefaultModel, getProviderDefaultEffort, performMemberAbort, performClearMemberQueue, closeQueuePopover, syncNextStepButtonsInContainer, syncComposerSendStateForDraft, autoResizeTextarea, exportCollabChatReport, toggleArchiveCollabChat, ensureChatHydrated,
     renderRoleAvatar,
     shouldShowInMainTimeline,
     shouldShowInRoleDrawerTimeline,

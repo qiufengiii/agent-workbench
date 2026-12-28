@@ -10577,7 +10577,7 @@ html.dark .rewind-cp-card.is-highlighted {
   align-items: flex-end;
 }
 
-.gc-main-flat .gc-bubble-moderator.is-flat {
+.gc-main-flat .gc-bubble-moderator.is-flat, .gc-main-flat .gc-bubble-worker.is-flat, .gc-main-flat .gc-bubble-member.is-flat {
   width: 100%;
   min-width: 0;
   max-width: 100%;
@@ -10590,12 +10590,12 @@ html.dark .rewind-cp-card.is-highlighted {
   flex-direction: column;
   gap: 8px;
 }
-.gc-main-flat .gc-bubble-moderator.is-flat.is-error {
+.gc-main-flat .gc-bubble-moderator.is-flat.is-error, .gc-main-flat .gc-bubble-member.is-flat.is-error {
   padding: 10px 12px;
   border-radius: 10px;
   background: var(--red-soft);
 }
-.gc-main-flat .gc-bubble-moderator.is-flat.is-warn {
+.gc-main-flat .gc-bubble-moderator.is-flat.is-warn, .gc-main-flat .gc-bubble-member.is-flat.is-warn {
   padding: 10px 12px;
   border-radius: 10px;
   background: var(--amber-soft);
@@ -10667,7 +10667,7 @@ html.dark .rewind-cp-card.is-highlighted {
   right: 2px;
   justify-content: flex-end;
 }
-.gc-main-flat .gc-flat-meta-bar.is-moderator {
+.gc-main-flat .gc-flat-meta-bar.is-moderator, .gc-main-flat .gc-flat-meta-bar.is-member {
   left: 0;
   justify-content: flex-start;
 }

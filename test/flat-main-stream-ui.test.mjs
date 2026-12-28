@@ -1720,3 +1720,84 @@ test("QA P2 regressions: mobile chevron/desktop flex specificity, whitespace-onl
   nextStatEl._clickListeners[0]({ stopPropagation() {} });
   assert.deepEqual(reviewOpens, ["c1", "c1"]);
 });
+
+test("single-role flat stream renders worker messages flat, accepts turn_stream only while viewed, and never leaks to main chat", () => {
+  const sb = createFlatRenderSandbox();
+  const chat = makeChat();
+  const memberById = new Map(chat.members.map((m) => [m.id, m]));
+
+  // Non-moderator message with flatMainStream: true uses flat layout (.gc-bubble-worker.is-flat + .gc-flat-meta-bar.is-member)
+  const workerFlat = sb.renderCollabTimelineItemsHtml({
+    chat,
+    items: [
+      {
+        id: "w1",
+        kind: "member",
+        ts: 3500,
+        sender: { memberId: "m_dev", role: "dev", label: "研发·前端", roleTag: "研发" },
+        text: "w".repeat(900),
+        workLog: [{ id: "wt1", kind: "tool", state: "done", toolName: "read_file", verb: "Read", target: "workbench.js" }],
+        actions: [{ type: "invite_role", ok: true, memberId: "m_qa", label: "拉入", summary: "测试" }],
+      },
+    ],
+    members: chat.members,
+    memberById,
+    inRoleDrawer: true,
+    msgIdPrefix: "wb-role-msg-",
+    flatMainStream: true,
+  });
+  assert.ok(!workerFlat.html.includes("gc-avatar"), "flat single-role must omit avatars");
+  assert.ok(!workerFlat.html.includes("gc-msg-head"), "flat single-role must omit persistent headers");
+  assert.ok(!workerFlat.html.includes("gc-prose-wrap"), "flat single-role must expand prose directly");
+  assert.ok(workerFlat.html.includes("w".repeat(900)), "full worker text rendered");
+  assert.match(workerFlat.html, /gc-bubble gc-bubble-member gc-bubble-worker is-flat/);
+  assert.match(workerFlat.html, /gc-flat-meta-bar is-member/);
+  assert.match(workerFlat.html, /data-wl-flat="1"/);
+  assert.match(workerFlat.html, /action-strip-flat/);
+
+  // Live sub-role turn_stream routes exclusively to workbench single-role flush, never main chat
+  const { sb: liveSb, dom } = createLivePatchSandbox();
+  const dev = {
+    id: "m_dev",
+    role: "dev",
+    label: "研发·前端",
+    roleTag: "研发",
+    runtime: { busy: true, inTurn: true, startedAt: Date.now() - 2000, liveWorkLog: [], liveStreamingText: "", liveThinkingText: "", liveStreamSeq: 0 },
+  };
+  const mod = {
+    id: "m_mod",
+    role: "moderator",
+    label: "主管理",
+    roleTag: "主管理",
+    runtime: { busy: false, inTurn: false, liveWorkLog: [] },
+  };
+  liveSb.state.chats = [{ id: "c1", members: [mod, dev], timeline: [] }];
+  const mainPane = dom.document.createElement("div");
+  mainPane.innerHTML = `<div class="gc-pane" data-chat-pane-id="c1"><div data-live-stream></div></div>`;
+  liveSb._visiblePanes = { c1: [{ slotName: "primary", container: mainPane }] };
+  const flushedCalls = [];
+  let viewingSingle = false;
+  liveSb.window.AgentWorkbench = {
+    isViewingSingleRole: (cid, mid) => viewingSingle && cid === "c1" && mid === "m_dev",
+    flushRoleStream: (cid, mid, opts) => { flushedCalls.push({ cid, mid, opts }); return true; },
+  };
+
+  // Closed or All-roles mode: sub-role turn_stream is dropped
+  assert.equal(liveSb.handleSseTurnStreamEvent({ chatId: "c1", memberId: "m_dev", seq: 1, reset: true, textDelta: "忽略" }), false);
+  assert.equal(dev.runtime.liveStreamingText, "");
+  assert.equal(flushedCalls.length, 0);
+
+  // Viewing exact single role: delta accepted, flushed to workbench only, main chat untouched
+  viewingSingle = true;
+  assert.equal(liveSb.handleSseTurnStreamEvent({ chatId: "c1", memberId: "m_dev", seq: 1, reset: true, thinkingDelta: "分析单角色流", textDelta: "单角色输出中" }), true);
+  assert.equal(dev.runtime.liveThinkingText, "分析单角色流");
+  assert.equal(dev.runtime.liveStreamingText, "单角色输出中");
+  assert.equal(liveSb.flushFlatMainStreamForChat("c1", "m_dev", { patchProse: true }), true);
+  assert.equal(flushedCalls.length, 1);
+  assert.deepEqual({ cid: flushedCalls[0].cid, mid: flushedCalls[0].mid, patchProse: flushedCalls[0].opts.patchProse }, { cid: "c1", mid: "m_dev", patchProse: true });
+  assert.equal(mainPane.querySelector("[data-live-stream]").innerHTML, "", "main chat live area stays empty");
+
+  // Styles guard: .gc-bubble-worker.is-flat and .gc-flat-meta-bar.is-member covered
+  assert.match(stylesCss, /\.gc-main-flat \.gc-bubble-moderator\.is-flat,\s*\.gc-main-flat \.gc-bubble-worker\.is-flat,\s*\.gc-main-flat \.gc-bubble-member\.is-flat/);
+  assert.match(stylesCss, /\.gc-main-flat \.gc-flat-meta-bar\.is-moderator,\s*\.gc-main-flat \.gc-flat-meta-bar\.is-member/);
+});

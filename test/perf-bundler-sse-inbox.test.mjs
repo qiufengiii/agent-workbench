@@ -87,6 +87,13 @@ test("ui-asset-bundler builds valid core & lazy bundles, beats gzip with brotli 
   assert.ok(coreCss && coreCss.raw.length > 100_000);
   assert.ok(coreJs && coreJs.raw.length > 300_000);
   assert.ok(coreCss.raw.toString("utf8").includes("/* modules/stream-bubble.css */"));
+  assert.ok(coreCss.raw.toString("utf8").includes("/* modules/role-chat-view.css */"));
+  assert.ok(coreCss.raw.toString("utf8").indexOf("/* modules/role-chat-view.css */") < coreCss.raw.toString("utf8").indexOf("/* mobile.css */"), "role-chat-view.css must precede mobile.css in core.css");
+  assert.ok(coreJs.raw.toString("utf8").includes("/* modules/role-chat-view.js */"));
+  assert.ok(coreJs.raw.toString("utf8").indexOf("/* modules/role-chat-view.js */") < coreJs.raw.toString("utf8").indexOf("/* workbench.js */"), "role-chat-view.js must precede workbench.js in core.js");
+  assert.ok(coreCss.raw.toString("utf8").includes("/* image-lightbox.css */"));
+  assert.ok(coreCss.raw.toString("utf8").indexOf("/* image-lightbox.css */") < coreCss.raw.toString("utf8").indexOf("/* mobile.css */"), "image-lightbox.css must precede mobile.css in core.css");
+  assert.ok(coreJs.raw.toString("utf8").includes("/* image-lightbox.js */"));
 
   const cssBr = await coreCss.getCompressed("br");
   const cssGz = await coreCss.getCompressed("gzip");
@@ -173,14 +180,24 @@ test("ui-asset-bundler rewrites ESM child imports with ?v=<mtime> and rewrites i
   assert.ok(bundledHtml.includes(`"/bundle/lazy/terminal.js?v=`));
   assert.ok(bundledHtml.includes(`<link rel="manifest" href="/manifest.json" />`));
 
-  // ?unbundled=1 preserves all 27 stylesheets and 34 scripts (33 classic + bootstrap module) with ?v=
+  // ?unbundled=1 preserves all 28 stylesheets and 35 scripts (34 classic + bootstrap module) with ?v=
   const unbundledHtml = rewriteIndexHtmlForBundles(rawHtml, manifest, { unbundled: true });
   const rawCssLinks = [...unbundledHtml.matchAll(/<link[^>]*rel="stylesheet"[^>]*href="([^"]+)"/g)].map((m) => m[1]);
   const rawScripts = [...unbundledHtml.matchAll(/<script[^>]*src="([^"]+)"[^>]*><\/script>/g)].map((m) => m[1]);
-  assert.equal(rawCssLinks.length, 27);
-  assert.equal(rawScripts.length, 34);
+  assert.equal(rawCssLinks.length, 28);
+  assert.equal(rawScripts.length, 35);
   assert.ok(rawCssLinks.every((u) => u.includes("?v=")));
   assert.ok(rawScripts.every((u) => u.includes("?v=")));
+  const roleCssIdx = rawCssLinks.findIndex((u) => u.startsWith("/modules/role-chat-view.css?v="));
+  const lightboxCssIdx = rawCssLinks.findIndex((u) => u.startsWith("/image-lightbox.css?v="));
+  const mobileCssIdx = rawCssLinks.findIndex((u) => u.startsWith("/mobile.css?v="));
+  assert.ok(roleCssIdx >= 0 && roleCssIdx < mobileCssIdx, "unbundled role-chat-view.css must be versioned and precede mobile.css");
+  assert.ok(lightboxCssIdx >= 0 && lightboxCssIdx < mobileCssIdx, "unbundled image-lightbox.css must be versioned and precede mobile.css");
+  const roleJsIdx = rawScripts.findIndex((u) => u.startsWith("/modules/role-chat-view.js?v="));
+  const lightboxJsIdx = rawScripts.findIndex((u) => u.startsWith("/image-lightbox.js?v="));
+  const wbJsIdx = rawScripts.findIndex((u) => u.startsWith("/workbench.js?v="));
+  assert.ok(roleJsIdx >= 0 && roleJsIdx < wbJsIdx, "unbundled role-chat-view.js must be versioned and precede workbench.js");
+  assert.ok(lightboxJsIdx >= 0, "unbundled image-lightbox.js must be versioned");
 });
 
 test("lazy-loader.js deduplicates parallel loads, retries failures, respects already-loaded globals, and prefetches on idle", async () => {

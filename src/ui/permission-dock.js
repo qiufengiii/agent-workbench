@@ -86,7 +86,8 @@
     };
   }
 
-  function getPendingRequests(chat) {
+  function getPendingRequests(chat, memberId = "") {
+    const filterMid = String(memberId || "").trim();
     const rawList = Array.isArray(chat?.pendingPermissions)
       ? chat.pendingPermissions
       : Array.isArray(chat?.pendingApprovals)
@@ -95,21 +96,21 @@
     const out = [];
     for (let i = 0; i < rawList.length; i++) {
       const norm = normalizePendingRequest(rawList[i], chat?.id);
-      if (norm) out.push(norm);
+      if (norm && (!filterMid || norm.memberId === filterMid)) out.push(norm);
     }
     return out;
   }
 
-  function getPendingCount(chat) {
+  function getPendingCount(chat, memberId = "") {
     if (Array.isArray(chat?.pendingPermissions) || Array.isArray(chat?.pendingApprovals)) {
-      return getPendingRequests(chat).length;
+      return getPendingRequests(chat, memberId).length;
     }
     const n = Number(chat?.pendingPermissionCount || 0);
     return Number.isFinite(n) && n > 0 ? n : 0;
   }
 
-  function ensureChatState(chatId, pendingList) {
-    const cid = String(chatId || "__default__");
+  function ensureChatState(scopeKey, pendingList) {
+    const cid = String(scopeKey || "__default__");
     let st = stateByChatId.get(cid);
     if (!st) {
       st = {
@@ -134,9 +135,10 @@
     return st;
   }
 
-  function computeSignature(chatId, list) {
+  function computeSignature(chatId, list, memberId = "") {
     if (!list.length) return "";
-    return `${String(chatId || "")}::${list
+    const mid = String(memberId || "").trim();
+    return `${String(chatId || "")}${mid ? `::${mid}` : ""}::${list
       .map((r) => `${r.id}|${r.memberLabel}|${r.riskLevel}|${r.category}|${r.toolName}|${r.summary}|${r.reason}`)
       .join("||")}`;
   }
@@ -305,7 +307,7 @@
         hostRecords.delete(record.host);
       } else {
         chatState.activeReqId = record.pendingList[0].id;
-        record.sig = computeSignature(targetChatId, record.pendingList);
+        record.sig = computeSignature(targetChatId, record.pendingList, record.memberId);
         if (record.host.dataset) record.host.dataset.permSig = record.sig;
         paintHost(record);
       }
@@ -380,7 +382,9 @@
     if (!host) return false;
 
     const chatId = String(chat?.id || "").trim();
-    const pendingList = getPendingRequests(chat);
+    const memberId = String(deps?.memberId || "").trim();
+    const scopeKey = memberId ? `${chatId}::${memberId}` : chatId;
+    const pendingList = getPendingRequests(chat, memberId);
 
     if (!pendingList.length) {
       hostRecords.delete(host);
@@ -392,13 +396,15 @@
     }
 
     bindHostEvents(host);
-    const chatState = ensureChatState(chatId, pendingList);
-    const nextSig = computeSignature(chatId, pendingList);
+    const chatState = ensureChatState(scopeKey, pendingList);
+    const nextSig = computeSignature(chatId, pendingList, memberId);
     const prevRecord = hostRecords.get(host);
     const wasHidden = Boolean(host.classList?.contains("hidden")) || !host.innerHTML;
 
-    const record = prevRecord || { host, chatId, pendingList, chatState, sig: "", deps };
+    const record = prevRecord || { host, chatId, memberId, scopeKey, pendingList, chatState, sig: "", deps };
     record.chatId = chatId;
+    record.memberId = memberId;
+    record.scopeKey = scopeKey;
     record.pendingList = pendingList;
     record.chatState = chatState;
     record.deps = deps || record.deps || {};

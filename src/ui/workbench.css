@@ -3652,7 +3652,7 @@ html.dark .wb-overview-card button:focus-visible {
 }
 
 #workbenchPane input:focus,
-#workbenchPane textarea:focus,
+#workbenchPane textarea:not(.composer-textarea):focus,
 #workbenchPane select:focus,
 #workbenchPane .input:focus,
 #workbenchPane .textarea:focus,
@@ -3662,7 +3662,7 @@ html.dark .wb-overview-card button:focus-visible {
 }
 
 html.dark #workbenchPane input:focus,
-html.dark #workbenchPane textarea:focus,
+html.dark #workbenchPane textarea:not(.composer-textarea):focus,
 html.dark #workbenchPane select:focus,
 html.dark #workbenchPane .input:focus,
 html.dark #workbenchPane .textarea:focus,
@@ -4515,6 +4515,9 @@ html.dark .wb-members-view-seg.active {
   border: none;
   background: var(--surface-subtle);
   flex-shrink: 0;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
 }
 .wb-role-info-strip.hidden {
   display: none !important;
@@ -4542,16 +4545,26 @@ html.dark .wb-role-info-strip {
   font-weight: 600;
   color: var(--text);
   min-width: 0;
+  flex: 0 1 auto;
 }
 .wb-role-info-act {
   font-size: 11px;
   color: var(--text-muted);
   min-width: 0;
+  flex: 1 1 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .wb-role-info-meta {
   font-size: 11px;
   color: var(--text-muted);
   line-height: 1.35;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .wb-role-info-actions {
   display: flex;
@@ -4589,7 +4602,7 @@ html.dark .wb-role-info-strip {
 }
 
 /* Adapt shared timeline rows cleanly inside narrow right workbench drawer */
-.wb-role-msg-scroll .gc-row {
+.wb-role-msg-scroll:not(.wb-role-single-scroll) .gc-row {
   max-width: 100%;
   gap: 8px;
   padding: 0;
@@ -4599,17 +4612,17 @@ html.dark .wb-role-info-strip {
   max-width: 100%;
   min-width: 0;
 }
-.wb-role-msg-scroll .gc-bubble-worker,
+.wb-role-msg-scroll .gc-bubble-worker:not(.is-flat),
 .wb-role-msg-scroll .gc-bubble-owner,
-.wb-role-msg-scroll .gc-bubble-member {
+.wb-role-msg-scroll .gc-bubble-member:not(.is-flat) {
   max-width: 100%;
   box-sizing: border-box;
 }
-.wb-role-msg-scroll .gc-bubble-worker {
+.wb-role-msg-scroll .gc-bubble-worker:not(.is-flat) {
   padding: 9px 11px;
   border-radius: 10px;
 }
-.wb-role-msg-scroll .gc-bubble-owner {
+.wb-role-msg-scroll:not(.wb-role-single-scroll) .gc-bubble-owner {
   padding: 7px 11px;
   border-radius: 12px 4px 12px 12px;
 }
@@ -4619,7 +4632,7 @@ html.dark .wb-role-info-strip {
 .wb-role-msg-scroll .gc-time-divider {
   margin: 4px 0;
 }
-.wb-role-msg-scroll .prose {
+.wb-role-msg-scroll:not(.wb-role-single-scroll) .prose {
   font-size: 13px;
   line-height: 1.56;
   overflow-wrap: anywhere;
