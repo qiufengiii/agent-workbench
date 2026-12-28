@@ -13449,19 +13449,15 @@ function pushInputHistory(draftKey, text) {
 }
 
 function openImageLightbox(url, name = "图片预览") {
+  if (window.WorkbenchImageLightbox?.open?.(url, name)) return;
   let lb = document.getElementById("t3ImageLightbox");
   if (!lb) {
     lb = document.createElement("div");
     lb.id = "t3ImageLightbox";
     lb.className = "t3-lightbox hidden";
-    lb.innerHTML = `
-      <div class="t3-lightbox-inner">
-        <div class="t3-lightbox-head">
-          <span class="t3-lightbox-title"></span>
-          <button type="button" class="icon-btn" data-close-lightbox aria-label="关闭">${SVG.close}</button>
-        </div>
-        <img class="t3-lightbox-img" alt="" />
-      </div>`;
+    lb.setAttribute("role", "dialog");
+    lb.setAttribute("aria-modal", "true");
+    lb.innerHTML = `<div class="t3-lightbox-bar"><span class="t3-lightbox-title"></span><button type="button" class="icon-btn" data-close-lightbox aria-label="关闭">${SVG.close}</button></div><div class="t3-lightbox-stage"><img class="t3-lightbox-img" alt="" /></div>`;
     lb.addEventListener("click", (ev) => {
       if (ev.target === lb || ev.target.closest("[data-close-lightbox]")) {
         lb.classList.add("hidden");
@@ -25497,10 +25493,22 @@ function bindEvents() {
       if (ev.target === backdrop) closeModal(backdrop.id);
     });
   });
+  document.addEventListener("click", (ev) => {
+    const pv = ev.target?.closest?.("[data-preview-img]");
+    if (!pv || ev.defaultPrevented || pv.dataset?.boundPreview || pv.dataset?.mdImgFailed || window.WorkbenchImageLightbox?.isOpen?.()) return;
+    const url = pv.getAttribute("data-preview-img");
+    if (!url) return;
+    ev.stopPropagation();
+    openImageLightbox(url, pv.getAttribute("data-preview-name") || pv.getAttribute("alt") || "图片预览");
+  });
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") {
       if (state.mobileDrawerOpen) {
         closeMobileDrawer();
+      }
+      if (window.WorkbenchImageLightbox?.isOpen?.()) {
+        window.WorkbenchImageLightbox.close();
+        return;
       }
       const lb = document.getElementById("t3ImageLightbox");
       if (lb && !lb.classList.contains("hidden")) {

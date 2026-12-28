@@ -6754,47 +6754,7 @@ html.dark .t3-slash-opt:hover, html.dark .t3-slash-opt.active { background: var(
 }
 .t3-msg-att-meta { font-size: 10px; color: var(--text-muted); flex-shrink: 0; }
 
-/* Full-Screen Image Lightbox */
-.t3-lightbox {
-  position: fixed;
-  inset: 0;
-  z-index: 500;
-  background: rgba(0, 0, 0, 0.8);
-  backdrop-filter: blur(6px);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
-}
-.t3-lightbox.hidden { display: none !important; }
-.t3-lightbox-inner {
-  max-width: 90vw;
-  max-height: 88vh;
-  border-radius: 14px;
-  border: none;
-  background: var(--surface);
-  box-shadow: var(--shadow-lg);
-  overflow: hidden;
-  display: flex;
-  flex-direction: column;
-}
-.t3-lightbox-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 10px 14px;
-  border-bottom: none;
-  font-size: 12px;
-  font-weight: 500;
-}
-.t3-lightbox-img {
-  max-width: 88vw;
-  max-height: 78vh;
-  object-fit: contain;
-  display: block;
-  background: var(--canvas);
-}
+/* Full-Screen Image Lightbox styles moved to image-lightbox.css */
 
 /* Keep narrow split panes uncluttered */
 .workspace-main.split-active .t3-sub-item {
