@@ -899,7 +899,7 @@
     const endContent = endEl.closest(ALLOWED_CONTENT_SELECTOR);
     if (!startContent || !endContent) return null;
 
-    const pane = startScroll.closest(".chat-pane") || startScroll.closest(".pane-slot");
+    const pane = startScroll.closest(".wb-role-msg-view") || startScroll.closest(".chat-pane") || startScroll.closest(".pane-slot");
     const draftKey = extractDraftKeyFromPane(pane, startEl);
     if (!draftKey) return null;
 

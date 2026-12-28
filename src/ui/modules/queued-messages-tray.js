@@ -313,7 +313,7 @@
           if (restored || removedAttachments.length > 0 || removedComposerContexts.length > 0) {
             applyEditedTextToInput(ctx, restored, rowMeta, res);
           }
-          const toastMsg = ctx.scope !== "main" && removedAttachments.length > 0
+          const toastMsg = !ctx.supportsAttachments && ctx.scope !== "main" && removedAttachments.length > 0
             ? "已移回输入框编辑（原消息含附件，请在主聊天中重新挂载）"
             : "已移回输入框编辑";
           ctx.showToast?.(toastMsg);
@@ -378,7 +378,9 @@
 
   function syncRoleTray(stageEl, chat, opts = {}) {
     if (!stageEl || !chat) return false;
-    const trayEl = stageEl.querySelector("[data-wb-role-queue-tray]");
+    const trayEl = opts.traySelector
+      ? stageEl.querySelector(opts.traySelector)
+      : stageEl.querySelector("[data-wb-role-queue-tray]") || stageEl.querySelector("[data-composer-queue-tray]");
     if (!trayEl) return false;
     const targetMember = opts.targetMember || null;
     const data = collectRoleTrayJobs(targetMember);

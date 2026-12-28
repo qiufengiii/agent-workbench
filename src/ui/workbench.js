@@ -5271,6 +5271,7 @@
     cs.tabs.splice(idx, 1);
 
     const slot = getChatSlot(chatId);
+    if (closedTab?.kind === "members") window.WorkbenchRoleChatView?.destroy?.(slot?.nonBrowserStageEl);
     if (closedTab?.kind === "browser") {
       if (wasActive || closingBt?.inspectMode) {
         resetInspectModeForChat(chatId, tabId);
@@ -5506,6 +5507,29 @@
     if ((cs.membersView || "messages") !== "messages") return false;
     if (!memberId) return true;
     return !cs.membersRoleFilter || cs.membersRoleFilter === memberId;
+  }
+
+  function isViewingSingleRole(chatId, memberId) {
+    const mid = String(memberId || "").trim();
+    if (!chatId || !mid || !isViewingRoleMessages(chatId, mid)) return false;
+    const cs = wb.chatStates.get(chatId);
+    return Boolean(cs && cs.membersRoleFilter === mid);
+  }
+
+  function flushRoleStream(chatId, memberId, { patchProse = true } = {}) {
+    if (!isViewingSingleRole(chatId, memberId)) return false;
+    const cs = wb.chatStates.get(chatId), chat = getChatById(chatId);
+    const member = chat?.members?.find((m) => m && m.id === memberId) || null;
+    const stageEl = getChatSlot(chatId)?.nonBrowserStageEl;
+    if (!cs || !chat || !member || !stageEl) return false;
+    const view = window.WorkbenchRoleChatView;
+    if (view?.flushSingleRoleLive?.(stageEl, chat, member, B, { patchProse })) {
+      const liveSigs = cs.roleMsgMeta?.liveSigs;
+      if (liveSigs instanceof Map && view.computeLiveSig) liveSigs.set(member.id, view.computeLiveSig(chat, member, B));
+      return true;
+    }
+    patchRoleMessagesView(chat, cs, stageEl);
+    return true;
   }
 
   function openRoleMessages(chatId, memberId = "", { messageId = "" } = {}) {
@@ -11698,6 +11722,7 @@
         streamMode: "full",
         activeFilter: "",
         inRoleDrawer: true,
+        flatMainStream: Boolean(roleFilter),
         msgIdPrefix: "wb-role-msg-",
         lastOwnerMsgId,
         lastMemberMsgId,
@@ -11975,6 +12000,15 @@
     }
     const roleFilter = cs.membersRoleFilter || "";
     const selectedMember = roleFilter ? subMembers.find((m) => m.id === roleFilter) || null : null;
+    const isSingleMode = Boolean(selectedMember && window.WorkbenchRoleChatView);
+    const curMode = viewEl.getAttribute("data-wb-role-mode") === "single"
+      ? `single:${viewEl.getAttribute("data-wb-role-member-id") || ""}`
+      : "all";
+    const desiredMode = isSingleMode ? `single:${selectedMember.id}` : "all";
+    if (curMode !== desiredMode) {
+      renderMembersBody(chat, cs, stageEl);
+      return;
+    }
 
     // 1. Update dual-view toggle metadata
     const manageCountEl = stageEl.querySelector("[data-wb-manage-count]");
@@ -12096,6 +12130,7 @@
               streamMode: "full",
               activeFilter: "",
               inRoleDrawer: true,
+              flatMainStream: isSingleMode,
               msgIdPrefix: "wb-role-msg-",
               lastOwnerMsgId,
               lastMemberMsgId,
@@ -12149,7 +12184,7 @@
           slotNode.remove();
         }
       });
-      const isParallel = busySubs.length >= 2;
+      const isParallel = !isSingleMode && busySubs.length >= 2;
       for (const m of busySubs) {
         const rt = m.runtime || {};
         const wl = Array.isArray(rt.liveWorkLog) ? rt.liveWorkLog : [];
@@ -12160,7 +12195,9 @@
         const progSig = typeof B?.computeMemberProgressSig === "function" ? B.computeMemberProgressSig(m) : "";
         const wlSig = typeof B?.computeLiveWorkLogSig === "function" ? B.computeLiveWorkLogSig(wl, rt.lastActivity) : `${wl.length}:${rt.lastActivity || ""}`;
         const pendingSig = typeof B?.computePendingJobsSig === "function" ? B.computePendingJobsSig(rt) : String(rt.pendingCount || 0);
-        const memberSig = `${isParallel ? 1 : 0}|${m.label}|${m.currentTask || ""}|${rt.startedAt || 0}|${pendingSig}|${rt.lastActivity || ""}|${diffSig}|${isGroupOpen}|${stepsOpen}|${progSig}|${wlSig}`;
+        const memberSig = isSingleMode && window.WorkbenchRoleChatView?.computeLiveSig
+          ? window.WorkbenchRoleChatView.computeLiveSig(chat, m, B)
+          : `${isParallel ? 1 : 0}|${m.label}|${m.currentTask || ""}|${rt.startedAt || 0}|${pendingSig}|${rt.lastActivity || ""}|${diffSig}|${isGroupOpen}|${stepsOpen}|${progSig}|${wlSig}`;
 
         const escMid = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(m.id) : m.id.replace(/["\\]/g, "\\$&");
         let slotNode = liveEl.querySelector(`[data-wb-role-live-slot="${escMid}"]`);
@@ -12172,9 +12209,16 @@
         }
         if (liveSigs.get(m.id) !== memberSig || !slotNode.innerHTML) {
           liveSigs.set(m.id, memberSig);
+          const existingFlat = isSingleMode && typeof slotNode.querySelector === "function"
+            ? slotNode.querySelector(`#wb-role-live-${escMid}.gc-row-live-flat`)
+            : null;
+          if (existingFlat && typeof B?.patchFlatLiveMemberElement === "function") {
+            const patchRes = B.patchFlatLiveMemberElement(existingFlat, stageEl, chat, m, { isParallel: false });
+            if (patchRes?.patched) continue;
+          }
           const bubbleHtml =
             typeof B?.renderLiveMemberBubbleHtml === "function"
-              ? B.renderLiveMemberBubbleHtml(chat, m, { isParallel, idPrefix: "wb-role-live-" })
+              ? B.renderLiveMemberBubbleHtml(chat, m, { isParallel, idPrefix: "wb-role-live-", flatMainStream: isSingleMode })
               : `<div class="gc-row gc-row-live" id="wb-role-live-${B.esc(m.id)}">${B.esc(m.label)}: ${B.esc(rt.lastActivity || "运行中...")}</div>`;
           slotNode.innerHTML = bubbleHtml;
           B?.bindWorkLogInteractions?.(slotNode);
@@ -12189,8 +12233,12 @@
     }
 
     // 6. Sync queued messages tray & composer metadata without touching active textarea draft or IME composition
-    syncRoleQueueTray(chat, cs, stageEl, selectedMember);
-    syncRoleComposerUi(chat, cs, stageEl, { restoreDraft });
+    if (isSingleMode) {
+      window.WorkbenchRoleChatView.syncComposerState(stageEl, chat, selectedMember, B);
+    } else {
+      syncRoleQueueTray(chat, cs, stageEl, selectedMember);
+      syncRoleComposerUi(chat, cs, stageEl, { restoreDraft });
+    }
 
     // 7. Highlight jumped message or restore/stick scroll
     if (scroller) {
@@ -12264,6 +12312,7 @@
       </div>`;
 
     if (viewMode === "manage") {
+      window.WorkbenchRoleChatView?.destroy?.(bodyEl);
       cs.roleMsgMeta = null;
       const drawerHtml =
         typeof B.renderCollabMemberDrawerHtml === "function"
@@ -12280,13 +12329,19 @@
     } else {
       clearVisibleRoleUnread(chat, cs);
       const subMembers = getSubRoleMembers(chat);
+      if (cs.membersRoleFilter && !subMembers.some((m) => m.id === cs.membersRoleFilter)) {
+        cs.membersRoleFilter = "";
+      }
+      const selectedMember = cs.membersRoleFilter ? subMembers.find((m) => m.id === cs.membersRoleFilter) || null : null;
+      const useSingleView = Boolean(selectedMember && window.WorkbenchRoleChatView);
       const targetMember = resolveRoleQuickTarget(chat, cs);
       const initialDraft = cs.roleMsgDrafts.get(getRoleDraftKey(cs, targetMember)) || "";
       cs.roleMsgMeta = null;
-      bodyEl.innerHTML = `
-        <div class="wb-members-shell" data-wb-members-shell data-view="messages">
-          ${subbarHtml}
-          <div class="wb-role-msg-view" data-wb-role-msg-view>
+      window.WorkbenchRoleChatView?.destroy?.(bodyEl);
+      const messagesInnerHtml = useSingleView
+        ? window.WorkbenchRoleChatView.buildShellHtml(chat, selectedMember, B)
+        : `
+          <div class="wb-role-msg-view" data-wb-role-msg-view data-wb-role-mode="all">
             <div class="wb-role-chips-bar" data-wb-role-chips-bar></div>
             <div class="wb-role-info-strip hidden" data-wb-role-info-strip></div>
             <div class="wb-role-msg-scroll" data-wb-role-msg-scroll>
@@ -12305,7 +12360,11 @@
                 <button type="button" class="wb-btn primary wb-role-send-btn" data-wb-role-send disabled>发送</button>
               </div>
             </div>
-          </div>
+          </div>`;
+      bodyEl.innerHTML = `
+        <div class="wb-members-shell" data-wb-members-shell data-view="messages">
+          ${subbarHtml}
+          ${messagesInnerHtml}
         </div>`;
 
       bodyEl.querySelectorAll("[data-open-invite-role]").forEach((btn) => {
@@ -12328,6 +12387,8 @@
         const target = ev.target instanceof Element ? ev.target : null;
         if (!target) return;
         const latestChat = getChatById(chat.id) || chat;
+        const liveSelected = useSingleView && selectedMember ? (latestChat.members || []).find((m) => m && m.id === selectedMember.id) || selectedMember : null;
+        if (liveSelected && window.WorkbenchRoleChatView?.handleTimelineClick?.(ev, bodyEl, latestChat, liveSelected, B)) return;
 
         const focusBtn = target.closest("[data-focus-member]");
         if (focusBtn) {
@@ -12345,8 +12406,8 @@
           const mid = mentionBtn.getAttribute("data-mention-id") || "";
           if (mid && getSubRoleMembers(latestChat).some((m) => m.id === mid)) {
             cs.membersQuickTargetId = mid;
-            syncRoleComposerUi(latestChat, cs, bodyEl);
-            bodyEl.querySelector("[data-wb-role-input]")?.focus?.();
+            if (!useSingleView) syncRoleComposerUi(latestChat, cs, bodyEl);
+            (bodyEl.querySelector("[data-composer-input]") || bodyEl.querySelector("[data-wb-role-input]"))?.focus?.();
           }
           return;
         }
@@ -12452,48 +12513,57 @@
         }
       });
 
-      const selectEl = bodyEl.querySelector("[data-wb-role-target-select]");
-      const inputEl = bodyEl.querySelector("[data-wb-role-input]");
-      const sendBtn = bodyEl.querySelector("[data-wb-role-send]");
+      if (useSingleView) {
+        window.WorkbenchRoleChatView.mountComposer(bodyEl, chat, selectedMember, B, {
+          onAfterSend: (latest) => {
+            cs.roleMsgWasAtBottom = true;
+            if (isVisibleWorkbenchForChat(chat.id) && bodyEl.querySelector("[data-wb-role-msg-view]")) {
+              patchRoleMessagesView(latest, cs, bodyEl, { forceScrollBottom: true });
+            }
+          },
+        });
+        patchRoleMessagesView(chat, cs, bodyEl, { forceScrollBottom: !cs.roleMsgPendingHighlightId, restoreDraft: true });
+      } else {
+        const selectEl = bodyEl.querySelector("[data-wb-role-target-select]");
+        const inputEl = bodyEl.querySelector("[data-wb-role-input]");
+        const sendBtn = bodyEl.querySelector("[data-wb-role-send]");
 
-      selectEl?.addEventListener("change", () => {
-        const latestChat = getChatById(chat.id) || chat;
-        if (inputEl) {
-          const prevTarget = resolveRoleQuickTarget(latestChat, cs);
-          cs.roleMsgDrafts.set(getRoleDraftKey(cs, prevTarget), inputEl.value);
-        }
-        cs.membersQuickTargetId = selectEl.value || "";
-        syncRoleQueueTray(latestChat, cs, bodyEl, null);
-        syncRoleComposerUi(latestChat, cs, bodyEl, { restoreDraft: true });
-      });
+        selectEl?.addEventListener("change", () => {
+          const latestChat = getChatById(chat.id) || chat;
+          if (inputEl) {
+            const prevTarget = resolveRoleQuickTarget(latestChat, cs);
+            cs.roleMsgDrafts.set(getRoleDraftKey(cs, prevTarget), inputEl.value);
+          }
+          cs.membersQuickTargetId = selectEl.value || "";
+          syncRoleQueueTray(latestChat, cs, bodyEl, null);
+          syncRoleComposerUi(latestChat, cs, bodyEl, { restoreDraft: true });
+        });
 
-      inputEl?.addEventListener("input", () => {
-        const latestChat = getChatById(chat.id) || chat;
-        const targetMember = resolveRoleQuickTarget(latestChat, cs);
-        // Lock the selected target once the user starts typing so incoming SSE messages from another role never hijack the recipient
-        if (!cs.membersRoleFilter && !cs.membersQuickTargetId && targetMember?.id && inputEl.value.trim()) {
-          cs.membersQuickTargetId = targetMember.id;
-        }
-        cs.roleMsgDrafts.set(getRoleDraftKey(cs, targetMember), inputEl.value);
-        autoResizeRoleInput(inputEl);
-        if (sendBtn) {
-          sendBtn.disabled = !targetMember || Boolean(cs.roleMsgSending) || !inputEl.value.trim();
-        }
-      });
+        inputEl?.addEventListener("input", () => {
+          const latestChat = getChatById(chat.id) || chat;
+          const targetMember = resolveRoleQuickTarget(latestChat, cs);
+          if (!cs.membersRoleFilter && !cs.membersQuickTargetId && targetMember?.id && inputEl.value.trim()) {
+            cs.membersQuickTargetId = targetMember.id;
+          }
+          cs.roleMsgDrafts.set(getRoleDraftKey(cs, targetMember), inputEl.value);
+          autoResizeRoleInput(inputEl);
+          if (sendBtn) sendBtn.disabled = !targetMember || Boolean(cs.roleMsgSending) || !inputEl.value.trim();
+        });
 
-      inputEl?.addEventListener("keydown", (ev) => {
-        if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing && ev.keyCode !== 229) {
-          ev.preventDefault();
+        inputEl?.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing && ev.keyCode !== 229) {
+            ev.preventDefault();
+            void sendRoleDrawerMessage(chat.id, cs, bodyEl);
+          }
+        });
+
+        sendBtn?.addEventListener("click", () => {
           void sendRoleDrawerMessage(chat.id, cs, bodyEl);
-        }
-      });
+        });
 
-      sendBtn?.addEventListener("click", () => {
-        void sendRoleDrawerMessage(chat.id, cs, bodyEl);
-      });
-
-      patchRoleMessagesView(chat, cs, bodyEl, { forceScrollBottom: !cs.roleMsgPendingHighlightId, restoreDraft: true });
-      if (inputEl && inputEl.value) autoResizeRoleInput(inputEl);
+        patchRoleMessagesView(chat, cs, bodyEl, { forceScrollBottom: !cs.roleMsgPendingHighlightId, restoreDraft: true });
+        if (inputEl && inputEl.value) autoResizeRoleInput(inputEl);
+      }
     }
 
     bodyEl.querySelectorAll("[data-wb-members-view]").forEach((btn) => {
@@ -16260,6 +16330,8 @@
     openTab: openWorkbenchTab,
     openRoleMessages,
     isViewingRoleMessages,
+    isViewingSingleRole,
+    flushRoleStream,
     hide: hideWorkbench,
     hideWorkbench,
     close: hideWorkbench,

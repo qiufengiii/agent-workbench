@@ -2573,6 +2573,23 @@ html.dark .remote-lan-row.is-selected {
     white-space: normal;
     font-size: 12px;
   }
+
+  /* Single-role drawer flat stream & T3 Composer mobile bounds */
+  .wb-role-msg-view.is-single-role,
+  .wb-role-msg-view.is-single-role .wb-role-single-scroll { min-width: 0; max-width: 100%; overflow-x: hidden; }
+  .wb-role-msg-view.is-single-role .wb-role-single-scroll { padding: 8px 12px 14px; }
+  .wb-role-msg-view.is-single-role .wb-role-flat-col,
+  .wb-role-msg-view.is-single-role .wb-role-msg-list,
+  .wb-role-msg-view.is-single-role .wb-role-live-area { gap: 16px; min-width: 0; max-width: 100%; }
+  .wb-role-t3-mount .composer-dock, .wb-role-t3-mount .t3-dock { padding: 6px 8px max(10px, env(safe-area-inset-bottom, 0px)); }
+  .wb-role-t3-mount .t3-composer-bar { gap: 6px; padding: 3px 6px 8px; }
+  .wb-role-t3-mount .t3-bar-left { gap: 2px; padding-right: 2px; }
+  .wb-role-t3-mount .t3-model-pill { padding: 0 5px; }
+  .wb-role-t3-mount .t3-mode-badge { padding: 0 5px; }
+  .wb-role-t3-mount .cp-perm-trigger { padding: 0 5px; font-size: 11px; flex: 0 0 auto; }
+  .wb-role-t3-mount .gc-perm-switch { flex-wrap: wrap; }
+  .wb-role-t3-mount .gc-ctx-meter-host { margin-left: 0; }
+  .wb-role-t3-mount .t3-popover.is-model-popover { width: 100%; }
 }
 
 /* Touch tablets wider than 768px: keep action bar tappable without hovering */

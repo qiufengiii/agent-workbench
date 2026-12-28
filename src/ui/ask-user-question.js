@@ -111,37 +111,27 @@
     };
   }
 
-  function getPendingPrompts(chat) {
-    const rawList = Array.isArray(chat?.pendingQuestions) ? chat.pendingQuestions : [];
-    const out = [];
+  function getPendingPrompts(chat, memberId = "") {
+    const mid = String(memberId || "").trim(), rawList = Array.isArray(chat?.pendingQuestions) ? chat.pendingQuestions : [], out = [];
     for (let i = 0; i < rawList.length; i++) {
       const norm = normalizePendingPrompt(rawList[i], chat?.id);
-      if (norm) out.push(norm);
+      if (norm && (!mid || norm.memberId === mid)) out.push(norm);
     }
     return out;
   }
 
-  function getPendingCount(chat) {
-    if (Array.isArray(chat?.pendingQuestions)) {
-      return getPendingPrompts(chat).length;
-    }
+  function getPendingCount(chat, memberId = "") {
+    if (Array.isArray(chat?.pendingQuestions)) return getPendingPrompts(chat, memberId).length;
     const n = Number(chat?.pendingQuestionCount || 0);
     return Number.isFinite(n) && n > 0 ? n : 0;
   }
 
-  function computePendingSignature(chatId, pendingList) {
-    const list = Array.isArray(pendingList) ? pendingList : [];
+  function computePendingSignature(chatId, pendingList, memberId = "") {
+    const list = Array.isArray(pendingList) ? pendingList : [], mid = String(memberId || "").trim();
     if (!list.length) return "";
-    return `${String(chatId || "")}::${list
+    return `${String(chatId || "")}${mid ? `::${mid}` : ""}::${list
       .map((p) => {
-        const qs = (p.questions || [])
-          .map((q) => {
-            const opts = (q.options || [])
-              .map((o) => `${o.id}~${o.label}~${o.description}~${o.recommended ? 1 : 0}`)
-              .join(",");
-            return `${q.id}^${q.header}^${q.question}^${q.multiSelect ? 1 : 0}^${q.allowOther ? 1 : 0}^${q.otherPlaceholder}^[${opts}]`;
-          })
-          .join(";");
+        const qs = (p.questions || []).map((q) => `${q.id}^${q.header}^${q.question}^${q.multiSelect ? 1 : 0}^${q.allowOther ? 1 : 0}^${q.otherPlaceholder}^[${(q.options || []).map((o) => `${o.id}~${o.label}~${o.description}~${o.recommended ? 1 : 0}`).join(",")}]`).join(";");
         return `${p.id}|${p.memberId}|${p.memberLabel}|${p.memberRole}|${p.title}|${p.context}|${p.status}|(${qs})`;
       })
       .join("||")}`;
@@ -275,19 +265,19 @@
     };
   }
 
-  function pruneStaleDraftsForChat(chatId, livePromptIds) {
-    const cid = String(chatId || "").trim();
+  function pruneStaleDraftsForChat(chatId, livePromptIds, scopedMemberId = "") {
+    const cid = String(chatId || "").trim(), mid = String(scopedMemberId || "").trim();
     if (!cid) return;
-    for (const [pid, draft] of draftByPromptId.entries()) {
-      if (draft.chatId === cid && !livePromptIds.has(pid)) {
-        clearAutoAdvanceTimer(draft);
-        draftByPromptId.delete(pid);
+    if (!mid) {
+      for (const [pid, draft] of draftByPromptId.entries()) {
+        if (draft.chatId === cid && !livePromptIds.has(pid)) { clearAutoAdvanceTimer(draft); draftByPromptId.delete(pid); }
       }
+      const activePid = activePromptByChatId.get(cid);
+      if (activePid && !livePromptIds.has(activePid)) activePromptByChatId.delete(cid);
+      return;
     }
-    const activePid = activePromptByChatId.get(cid);
-    if (activePid && !livePromptIds.has(activePid)) {
-      activePromptByChatId.delete(cid);
-    }
+    const scopedKey = `${cid}::${mid}`, scopedPid = activePromptByChatId.get(scopedKey);
+    if (scopedPid && !livePromptIds.has(scopedPid)) activePromptByChatId.delete(scopedKey);
   }
 
   function clearChatDrafts(chatId) {
@@ -538,7 +528,7 @@
       }
     }
 
-    const { prompt, index } = resolveActivePrompt(chatId, pendingList);
+    const { prompt, index } = resolveActivePrompt(record.scopeKey || chatId, pendingList);
     if (!prompt) {
       host.classList.add("hidden");
       host.innerHTML = "";
@@ -600,7 +590,7 @@
   }
 
   function activateOtherRowInPlace(host, record, inp, { syncValue = false } = {}) {
-    const { prompt } = resolveActivePrompt(record.chatId, record.pendingList);
+    const { prompt } = resolveActivePrompt(record.scopeKey || record.chatId, record.pendingList);
     if (!prompt) return;
     const draft = ensureDraft(prompt);
     if (draft.submitting || draft.dismissing) return;
@@ -654,7 +644,7 @@
   // ==================== Actions ====================
 
   function selectOptionByIndex(record, rowIdx, { viaKeyboard = false } = {}) {
-    const { prompt } = resolveActivePrompt(record.chatId, record.pendingList);
+    const { prompt } = resolveActivePrompt(record.scopeKey || record.chatId, record.pendingList);
     if (!prompt) return;
     const draft = ensureDraft(prompt);
     if (draft.submitting || draft.dismissing) return;
@@ -725,7 +715,7 @@
   }
 
   function goToStep(record, nextStep) {
-    const { prompt } = resolveActivePrompt(record.chatId, record.pendingList);
+    const { prompt } = resolveActivePrompt(record.scopeKey || record.chatId, record.pendingList);
     if (!prompt) return;
     const draft = ensureDraft(prompt);
     if (draft.submitting || draft.dismissing) return;
@@ -741,19 +731,19 @@
   function switchQueuedPrompt(record, delta) {
     const list = record.pendingList;
     if (list.length <= 1) return;
-    const { prompt, index } = resolveActivePrompt(record.chatId, list);
+    const { prompt, index } = resolveActivePrompt(record.scopeKey || record.chatId, list);
     if (prompt) {
       const oldDraft = draftByPromptId.get(prompt.id);
       if (oldDraft?.submitting || oldDraft?.dismissing) return;
       clearAutoAdvanceTimer(oldDraft);
     }
     const nextIdx = (index + delta + list.length) % list.length;
-    activePromptByChatId.set(record.chatId, list[nextIdx].id);
+    activePromptByChatId.set(record.scopeKey || record.chatId, list[nextIdx].id);
     renderHost(record);
   }
 
   function setCollapsed(record, collapsed) {
-    const { prompt } = resolveActivePrompt(record.chatId, record.pendingList);
+    const { prompt } = resolveActivePrompt(record.scopeKey || record.chatId, record.pendingList);
     if (!prompt) return;
     const draft = ensureDraft(prompt);
     clearAutoAdvanceTimer(draft);
@@ -762,7 +752,7 @@
   }
 
   async function submitActivePrompt(record) {
-    const { prompt } = resolveActivePrompt(record.chatId, record.pendingList);
+    const { prompt } = resolveActivePrompt(record.scopeKey || record.chatId, record.pendingList);
     if (!prompt) return;
     const draft = ensureDraft(prompt);
     if (draft.submitting || draft.dismissing) return;
@@ -792,14 +782,14 @@
         body: JSON.stringify(payload),
       });
       draftByPromptId.delete(prompt.id);
-      if (activePromptByChatId.get(record.chatId) === prompt.id) {
-        activePromptByChatId.delete(record.chatId);
+      if (activePromptByChatId.get(record.scopeKey || record.chatId) === prompt.id) {
+        activePromptByChatId.delete(record.scopeKey || record.chatId);
       }
       if (res?.chat && typeof record.opts?.onChatUpdated === "function") {
         record.opts.onChatUpdated(res.chat);
       } else {
         record.pendingList = record.pendingList.filter((p) => p.id !== prompt.id);
-        record.sig = computePendingSignature(record.chatId, record.pendingList);
+        record.sig = computePendingSignature(record.chatId, record.pendingList, record.memberId);
         if (record.host.dataset) record.host.dataset.auqSig = record.sig;
         renderHost(record);
       }
@@ -812,7 +802,7 @@
   }
 
   async function dismissActivePrompt(record) {
-    const { prompt } = resolveActivePrompt(record.chatId, record.pendingList);
+    const { prompt } = resolveActivePrompt(record.scopeKey || record.chatId, record.pendingList);
     if (!prompt) return;
     const draft = ensureDraft(prompt);
     if (draft.submitting || draft.dismissing) return;
@@ -831,14 +821,14 @@
         body: JSON.stringify({ reason: "user_dismissed", notifyAgent: false }),
       });
       draftByPromptId.delete(prompt.id);
-      if (activePromptByChatId.get(record.chatId) === prompt.id) {
-        activePromptByChatId.delete(record.chatId);
+      if (activePromptByChatId.get(record.scopeKey || record.chatId) === prompt.id) {
+        activePromptByChatId.delete(record.scopeKey || record.chatId);
       }
       if (res?.chat && typeof record.opts?.onChatUpdated === "function") {
         record.opts.onChatUpdated(res.chat);
       } else {
         record.pendingList = record.pendingList.filter((p) => p.id !== prompt.id);
-        record.sig = computePendingSignature(record.chatId, record.pendingList);
+        record.sig = computePendingSignature(record.chatId, record.pendingList, record.memberId);
         if (record.host.dataset) record.host.dataset.auqSig = record.sig;
         renderHost(record);
       }
@@ -881,17 +871,17 @@
         } else if (action === "submit") {
           void submitActivePrompt(record);
         } else if (action === "prev-step") {
-          const { prompt } = resolveActivePrompt(record.chatId, record.pendingList);
+          const { prompt } = resolveActivePrompt(record.scopeKey || record.chatId, record.pendingList);
           if (prompt) goToStep(record, ensureDraft(prompt).activeStep - 1);
         } else if (action === "next-step") {
-          const { prompt } = resolveActivePrompt(record.chatId, record.pendingList);
+          const { prompt } = resolveActivePrompt(record.scopeKey || record.chatId, record.pendingList);
           if (prompt) goToStep(record, ensureDraft(prompt).activeStep + 1);
         } else if (action === "queue-prev") {
           switchQueuedPrompt(record, -1);
         } else if (action === "queue-next") {
           switchQueuedPrompt(record, 1);
         } else if (action === "toggle-other") {
-          const { prompt } = resolveActivePrompt(record.chatId, record.pendingList);
+          const { prompt } = resolveActivePrompt(record.scopeKey || record.chatId, record.pendingList);
           if (prompt) {
             const draft = ensureDraft(prompt);
             const q = prompt.questions[draft.activeStep];
@@ -944,16 +934,10 @@
     if (document.querySelector("[data-topbar-more-menu]:not(.hidden)")) return true;
     const lb = document.getElementById("t3ImageLightbox");
     if (lb && !lb.classList.contains("hidden")) return true;
+    const openPopovers = "[data-mention-popover]:not(.hidden), [data-slash-popover]:not(.hidden), [data-t3-popover]:not(.hidden), [data-cp-hash-popover]:not(.hidden), [data-queue-popover]:not(.hidden)";
+    if (document.querySelector(openPopovers)) return true;
     const composerRoot = host.closest ? host.closest(".t3-composer-container") : null;
-    if (composerRoot) {
-      if (
-        composerRoot.querySelector(
-          "[data-mention-popover]:not(.hidden), [data-slash-popover]:not(.hidden), [data-t3-popover]:not(.hidden), [data-queue-popover]:not(.hidden)",
-        )
-      ) {
-        return true;
-      }
-    }
+    if (composerRoot && composerRoot.querySelector(openPopovers)) return true;
     return false;
   }
 
@@ -976,7 +960,7 @@
         continue;
       }
       if (host.classList.contains("hidden") || !record.pendingList.length) continue;
-      const { prompt } = resolveActivePrompt(record.chatId, record.pendingList);
+      const { prompt } = resolveActivePrompt(record.scopeKey || record.chatId, record.pendingList);
       if (!prompt) continue;
       const draft = ensureDraft(prompt);
       if (draft.collapsed) continue;
@@ -984,17 +968,12 @@
     }
 
     if (!candidates.length) return null;
-    if (candidates.length === 1) return candidates[0];
-
     if (activeEl) {
-      for (const rec of candidates) {
-        if (rec.host.contains(activeEl)) return rec;
-      }
-      const activePane = activeEl.closest ? activeEl.closest(".pane-slot") : null;
-      if (activePane) {
-        for (const rec of candidates) {
-          if (activePane.contains(rec.host)) return rec;
-        }
+      for (const rec of candidates) if (rec.host.contains(activeEl)) return rec;
+      const activeScope = activeEl.closest ? activeEl.closest(".wb-role-msg-view, .wb-shell, .pane-slot") : null;
+      if (activeScope) {
+        for (const rec of candidates) if (activeScope.contains(rec.host)) return rec;
+        return null;
       }
     }
     return candidates[0];
@@ -1009,7 +988,7 @@
     if (!record) return;
     if (hasBlockingOverlayOpen(record.host)) return;
 
-    const { prompt } = resolveActivePrompt(record.chatId, record.pendingList);
+    const { prompt } = resolveActivePrompt(record.scopeKey || record.chatId, record.pendingList);
     if (!prompt) return;
     const draft = ensureDraft(prompt);
     if (draft.collapsed || draft.submitting || draft.dismissing) return;
@@ -1155,12 +1134,11 @@
     const host = resolveHostElement(containerOrHost);
     if (!host) return false;
 
-    const chatId = String(chat?.id || "").trim();
-    const pendingList = getPendingPrompts(chat);
+    const chatId = String(chat?.id || "").trim(), memberId = String(opts?.memberId || "").trim();
+    const scopeKey = memberId ? `${chatId}::${memberId}` : chatId;
+    const pendingList = getPendingPrompts(chat, memberId);
     const liveIds = new Set(pendingList.map((p) => p.id));
-    if (chatId) {
-      pruneStaleDraftsForChat(chatId, liveIds);
-    }
+    if (chatId) pruneStaleDraftsForChat(chatId, liveIds, memberId);
 
     if (!pendingList.length) {
       activeHosts.delete(host);
@@ -1174,14 +1152,13 @@
     ensureGlobalKeydownBound();
     bindHostEvents(host);
 
-    const nextSig = computePendingSignature(chatId, pendingList);
+    const nextSig = computePendingSignature(chatId, pendingList, memberId);
     const prevRecord = activeHosts.get(host);
     const wasHidden = host.classList.contains("hidden") || !host.firstElementChild;
 
-    const record = prevRecord || { host, chatId, pendingList, sig: "", opts };
-    record.chatId = chatId;
-    record.pendingList = pendingList;
-    record.opts = opts || record.opts || {};
+    const record = prevRecord || { host, chatId, memberId, scopeKey, pendingList, sig: "", opts };
+    record.chatId = chatId; record.memberId = memberId; record.scopeKey = scopeKey;
+    record.pendingList = pendingList; record.opts = opts || record.opts || {};
     activeHosts.set(host, record);
 
     if (!wasHidden && record.sig === nextSig && host.dataset?.auqSig === nextSig) {
