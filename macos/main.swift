@@ -24,35 +24,23 @@ private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
     }
 }
 
-private final class PendingNavWaiter {
-    let id = UUID()
-    let onComplete: (Bool, String?) -> Void
-    var timeoutWorkItem: DispatchWorkItem?
-    var settleWorkItem: DispatchWorkItem?
-    var completed = false
-
-    init(onComplete: @escaping (Bool, String?) -> Void) {
-        self.onComplete = onComplete
-    }
-
-    func cancelTimers() {
-        timeoutWorkItem?.cancel()
-        timeoutWorkItem = nil
-        settleWorkItem?.cancel()
-        settleWorkItem = nil
-    }
-}
-
-private enum BrowserSlotSource: String {
-    case foreground = "foreground"
-    case background = "background"
-}
-
 private final class BackgroundAutomationWebView: WKWebView {
     var isInteractiveVisible: Bool = false
     var passThroughMouseEvents: Bool = false
     var isRemoteControlling: Bool = false
+    private var resizeEdgeState = ResizeEdgePassThroughState()
+    private var isResizeEdgeActive: Bool {
+        !isRemoteControlling && isInteractiveVisible && !isHidden && !passThroughMouseEvents
+    }
     private(set) var lastUserInteractionUptime: TimeInterval = 0
+
+    func setResizeEdgePassThrough(left: CGFloat, bottom: CGFloat) {
+        resizeEdgeState.update(left: left, bottom: bottom, for: self)
+    }
+
+    func resizeEdgeZone(forLocalPoint localPoint: NSPoint) -> ResizeEdgeZone {
+        resizeEdgeState.zone(in: self, localPoint: localPoint, isActive: isResizeEdgeActive)
+    }
 
     func recordUserInteraction(at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         guard isInteractiveVisible, !isHidden, !passThroughMouseEvents else {
@@ -102,7 +90,7 @@ private final class BackgroundAutomationWebView: WKWebView {
         guard let ev = event, ev.window === win else { return false }
         guard ev.type == .leftMouseDown || ev.type == .rightMouseDown else { return false }
         let localPoint = convert(ev.locationInWindow, from: nil)
-        return bounds.contains(localPoint)
+        return bounds.contains(localPoint) && resizeEdgeZone(forLocalPoint: localPoint) == .none
     }
 
     override var acceptsFirstResponder: Bool {
@@ -137,7 +125,21 @@ private final class BackgroundAutomationWebView: WKWebView {
         guard isInteractiveVisible, !isHidden, !passThroughMouseEvents else {
             return nil
         }
+        if resizeEdgeZone(forSuperviewPoint: point) != .none {
+            return nil
+        }
         return super.hitTest(point)
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        if !resizeEdgeState.handleCursorUpdate(in: self, event: event) {
+            super.cursorUpdate(with: event)
+        }
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        resizeEdgeState.registerCursorRects(in: self, isActive: isResizeEdgeActive)
     }
 
     override func setFrameSize(_ newSize: NSSize) {
@@ -149,57 +151,7 @@ private final class BackgroundAutomationWebView: WKWebView {
     }
 }
 
-private final class ForegroundBrowserWebView: WKWebView {
-    var passThroughMouseEvents: Bool = false
-
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        if passThroughMouseEvents {
-            return nil
-        }
-        return super.hitTest(point)
-    }
-}
-
-private final class BrowserChatSlot {
-    let chatId: String
-    var tabId: String
-    var slotKey: String
-    let source: BrowserSlotSource
-    let webView: WKWebView
-    var kvoObservations: [NSKeyValueObservation] = []
-    var inspectModeEnabled: Bool = false
-    var hasAgentCursorOverlay: Bool = false
-    var lastError: String = ""
-    var lastEmittedNavSignature: String = ""
-    var lastDirectNavSentSignature: String = ""
-    var lastLoadedURL: String = ""
-    var needsReloadAfterTermination: Bool = false
-    var isRecoveringAfterTermination: Bool = false
-    var pendingNavWaiters: [PendingNavWaiter] = []
-    var activeAutomationCommandIds: Set<String> = []
-    var lastActiveAt: TimeInterval = ProcessInfo.processInfo.systemUptime
-    var lastActiveSeq: UInt64 = 0
-
-    var isBackground: Bool { source == .background }
-
-    init(
-        chatId: String,
-        tabId: String = "",
-        slotKey: String? = nil,
-        source: BrowserSlotSource = .foreground,
-        webView: WKWebView
-    ) {
-        self.chatId = chatId
-        self.tabId = tabId
-        if let slotKey = slotKey {
-            self.slotKey = slotKey
-        } else {
-            self.slotKey = !tabId.isEmpty ? "\(chatId)::\(tabId)" : chatId
-        }
-        self.source = source
-        self.webView = webView
-    }
-}
+extension BackgroundAutomationWebView: ResizeEdgePassThroughWebView {}
 
 private final class NativeBrowserSSEClient: NSObject, URLSessionDataDelegate {
     private let url: URL
@@ -930,6 +882,7 @@ private final class UnifiedTitlebarWindow: NSWindow {
     var onLayoutTrafficLights: (() -> Void)?
     private(set) var lastLeftMouseDownEvent: NSEvent?
     private(set) var activeMouseDownEvent: NSEvent?
+    private let resizeEdgeCursorCoordinator = ResizeEdgeCursorCoordinator()
 
     func clearLastLeftMouseDownEvent() {
         lastLeftMouseDownEvent = nil
@@ -972,6 +925,9 @@ private final class UnifiedTitlebarWindow: NSWindow {
             break
         }
         super.sendEvent(event)
+        if event.type == .mouseMoved {
+            resizeEdgeCursorCoordinator.update(in: self, for: event)
+        }
     }
 
     private func recordBackgroundWebViewUserInteractionIfNeeded(for event: NSEvent) {
@@ -986,7 +942,7 @@ private final class UnifiedTitlebarWindow: NSWindow {
                     continue
                 }
                 let localPoint = bgWV.convert(event.locationInWindow, from: nil)
-                if bgWV.bounds.contains(localPoint) {
+                if bgWV.bounds.contains(localPoint) && bgWV.resizeEdgeZone(forLocalPoint: localPoint) == .none {
                     bgWV.recordUserInteraction()
                     break
                 }
@@ -2111,6 +2067,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     private var activeBrowserTabId: String = ""
     private var lastBrowserBoundsCSS: (x: Double, y: Double, width: Double, height: Double)?
     private var lastBrowserVisible = false
+    private var lastBrowserDevtoolsOpen = false
     private var lastDisplayedSlotSource: BrowserSlotSource = .foreground
     private var isWorkbenchResizing = false
     private var overlayFreezeGen: Int = 0
@@ -2705,6 +2662,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         win.titlebarAppearsTransparent = true
         win.titlebarSeparatorStyle = .none
         win.isMovableByWindowBackground = false
+        win.acceptsMouseMovedEvents = true
         win.collectionBehavior.insert(.fullScreenPrimary)
 
         let toolbar = NSToolbar(identifier: "WorkbenchUnifiedTitlebar")
@@ -4702,7 +4660,10 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         let bwv = slot.webView
         if let bg = bwv as? BackgroundAutomationWebView {
             bg.isInteractiveVisible = false
+            bg.setResizeEdgePassThrough(left: 0, bottom: 0)
             bg.clearUserInteraction()
+        } else if let fg = bwv as? ForegroundBrowserWebView {
+            fg.setResizeEdgePassThrough(left: 0, bottom: 0)
         }
         if !bwv.isHidden {
             bwv.isHidden = true
@@ -4752,6 +4713,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     private func hideBrowserWebView(disableInspect: Bool) {
         cancelPendingOverlayFreeze()
         lastBrowserVisible = false
+        lastBrowserDevtoolsOpen = false
         for slot in browserSlots.values {
             hideSlotWebView(slot, disableInspect: disableInspect)
         }
@@ -4852,11 +4814,19 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         }
 
         let wasHidden = bwv.isHidden
+        let leftPassThrough: CGFloat = (css.width > 12 && abs(clamped.minX - rawRect.minX) < 0.5)
+            ? ResizeEdgePassThrough.leftWidth
+            : 0.0
+        let bottomPassThrough: CGFloat = (lastBrowserDevtoolsOpen && css.height > 14 && abs(clamped.minY - rawRect.minY) < 0.5)
+            ? ResizeEdgePassThrough.bottomHeight
+            : 0.0
         if let bg = bwv as? BackgroundAutomationWebView {
             bg.isInteractiveVisible = true
             bg.passThroughMouseEvents = isWorkbenchResizing
+            bg.setResizeEdgePassThrough(left: leftPassThrough, bottom: bottomPassThrough)
         } else if let fg = bwv as? ForegroundBrowserWebView {
             fg.passThroughMouseEvents = isWorkbenchResizing
+            fg.setResizeEdgePassThrough(left: leftPassThrough, bottom: bottomPassThrough)
         }
         if let mainWV = webView,
            mainWV.superview === container,
@@ -5102,6 +5072,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             displayedBackgroundTabId = ""
         }
         lastDisplayedSlotSource = displaySlot
+        lastBrowserDevtoolsOpen = boolValue(dict["devtoolsOpen"])
         if let x = doubleValue(dict["x"]),
            let y = doubleValue(dict["y"]),
            let width = doubleValue(dict["width"]),

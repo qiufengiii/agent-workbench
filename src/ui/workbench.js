@@ -2577,6 +2577,7 @@
 
     const bgTabId = displaySlot === "background" ? String(activeBt?.boundBgTabId || "").trim() : "";
     const effectiveBgKey = displaySlot === "background" ? getEffectiveBgTabIdForView(activeBrowserView) : "";
+    const devtoolsOpen = Boolean(activeBrowserView?.devtoolsOpen);
     const payload = {
       action: "syncBounds",
       tabId: activeTabId,
@@ -2586,11 +2587,12 @@
       width: Math.round(r.width),
       height: Math.round(r.height),
       visible: true,
+      devtoolsOpen,
       url: displayedUrl,
       displaySlot,
       slot: displaySlot,
     };
-    const key = `${cid}:${activeTabId}:${bgTabId}:${effectiveBgKey}:${displaySlot}:${payload.x}:${payload.y}:${payload.width}:${payload.height}:1`;
+    const key = `${cid}:${activeTabId}:${bgTabId}:${effectiveBgKey}:${displaySlot}:${payload.x}:${payload.y}:${payload.width}:${payload.height}:${devtoolsOpen ? 1 : 0}:1`;
     wb.nativeVisibleBounds = {
       left: payload.x,
       top: payload.y,
@@ -10492,7 +10494,8 @@
 
     bodyEl.innerHTML = `
       <div class="wb-browser-wrap" data-wb-browser-tab-id="${esc(tab.id)}">
-        <div class="wb-browser-bar">
+        <div class="wb-browser-bar-host">
+          <div class="wb-browser-bar">
           <div class="wb-browser-nav-group">
             <button type="button" class="icon-btn" data-wb-nav="back" ${native || remoteNativeActive ? (!displayedCanGoBack ? "disabled" : "") : !displayedUrl ? "disabled" : ""} title="后退" aria-label="后退">${WB_SVG.back}</button>
             <button type="button" class="icon-btn" data-wb-nav="forward" ${native || remoteNativeActive ? (!displayedCanGoForward ? "disabled" : "") : !displayedUrl ? "disabled" : ""} title="前进" aria-label="前进">${WB_SVG.forward}</button>
@@ -10673,6 +10676,7 @@
               </div>
             </div>
           </div>
+        </div>
         </div>
 
         <div class="wb-watch-slot hidden" data-wb-browser-watch-slot></div>
@@ -13587,7 +13591,8 @@
       host.setAttribute("data-workbench-bg-host", "1");
       // Keep host non-stacking & transparent so child fixed iframes can mirror over viewport without reparenting.
       // IMPORTANT: NEVER use `position:fixed` on the host — Chromium/Blink & WebKit create a stacking context
-      // (z=0) for `position:fixed` even when `z-index:auto`, trapping child `z-index:28` iframes behind `.wb-shell` (z=26).
+      // (z=0) for `position:fixed` even when `z-index:auto`, trapping child `z-index:28` iframes below workbench layers.
+      // Desktop `.wb-shell` stays non-stacking so `.wb-resizer` (z=35) and `.wb-devtools-resizer` (z=29) remain above `bgIframe` (z=28).
       host.style.cssText =
         "position:absolute;left:0;top:0;width:0;height:0;overflow:visible;pointer-events:none;";
       document.body.appendChild(host);
