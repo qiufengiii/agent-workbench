@@ -1888,6 +1888,8 @@ export class AgyStreamSession {
     this._stderrDecoder = new StringDecoder("utf8");
     this._stderr = "";
     this._pendingTurn = null;
+    this._startingTurn = false;
+    this._startingAbort = null;
     this._closedByCaller = false;
     this._closing = false;
     this._killTimer = null;
@@ -1924,7 +1926,15 @@ export class AgyStreamSession {
   }
 
   get hasPendingTurn() {
-    return Boolean(this._pendingTurn);
+    return Boolean(this._pendingTurn || this._startingTurn);
+  }
+
+  _attachPendingMeta(err, pending, { includeConv = true } = {}) {
+    err.workLog = pending.workLog.slice(-MAX_WORKLOG_ENTRIES);
+    err.planSteps = Array.isArray(pending.planSteps) ? pending.planSteps.map((s) => ({ ...s })) : [];
+    err.pendingAskUserQuestions = finalizePendingAskUserQuestions(pending.askUserQuestions);
+    if (includeConv && this.conversationId) err.conversationId = this.conversationId;
+    return err;
   }
 
   _notifyConversationId(rawId) {
@@ -2284,10 +2294,7 @@ export class AgyStreamSession {
           this._pendingTurn = null;
           if (pending.timer) clearTimeout(pending.timer);
           if (pending.idleTimer) clearTimeout(pending.idleTimer);
-          wrapped.workLog = pending.workLog.slice(-MAX_WORKLOG_ENTRIES);
-          wrapped.planSteps = Array.isArray(pending.planSteps) ? pending.planSteps.map((s) => ({ ...s })) : [];
-          wrapped.pendingAskUserQuestions = finalizePendingAskUserQuestions(pending.askUserQuestions);
-          pending.reject(wrapped);
+          pending.reject(this._attachPendingMeta(wrapped, pending, { includeConv: false }));
         }
       });
 
@@ -2311,11 +2318,7 @@ export class AgyStreamSession {
           this._pendingTurn = null;
           if (pending.timer) clearTimeout(pending.timer);
           if (pending.idleTimer) clearTimeout(pending.idleTimer);
-          err.workLog = pending.workLog.slice(-MAX_WORKLOG_ENTRIES);
-          err.planSteps = Array.isArray(pending.planSteps) ? pending.planSteps.map((s) => ({ ...s })) : [];
-          err.pendingAskUserQuestions = finalizePendingAskUserQuestions(pending.askUserQuestions);
-          if (this.conversationId) err.conversationId = this.conversationId;
-          pending.reject(err);
+          pending.reject(this._attachPendingMeta(err, pending));
         }
       });
     });
@@ -2326,75 +2329,69 @@ export class AgyStreamSession {
     timeoutMs = 120000,
     { onProgress = null, onConversationId = null, onActivity = null, idleTimeoutMs = 0 } = {},
   ) {
-    await this.readyPromise;
-    if (!this.alive || !this.child?.stdin?.writable) {
-      throw new Error("agy stream-json session is not alive");
-    }
-    if (this._pendingTurn) {
+    if (this._pendingTurn || this._startingTurn) {
       throw new Error("agy stream-json session already has an in-flight turn");
     }
-    this.used = true;
-    const convListener = typeof onConversationId === "function" ? onConversationId : null;
-    if (convListener && this.conversationId) {
-      try {
-        convListener(this.conversationId);
-      } catch {
-        // Ignore listener error
-      }
-    }
-
+    this._startingTurn = true;
+    this._startingAbort = null;
     let preTurnMaxStepIndex = -1;
-    if (this.conversationId) {
-      const existingTranscriptSteps = readTranscriptUsageByStep(this.conversationId, {
-        minStepIndex: 0,
-        brainDirs: this.brainDirs,
-        readerState: this._transcriptUsageReader,
-      });
-      for (const idx of existingTranscriptSteps.keys()) {
-        if (idx > preTurnMaxStepIndex) preTurnMaxStepIndex = idx;
+    let convListener = null;
+    try {
+      await this.readyPromise;
+      if (this._startingAbort !== null) {
+        throw Object.assign(new Error(this._startingAbort), { code: "TURN_ABORTED", aborted: true });
       }
+      if (!this.alive || !this.child?.stdin?.writable) {
+        throw new Error("agy stream-json session is not alive");
+      }
+      if (this._pendingTurn) {
+        throw new Error("agy stream-json session already has an in-flight turn");
+      }
+      this.used = true;
+      convListener = typeof onConversationId === "function" ? onConversationId : null;
+      if (convListener && this.conversationId) {
+        try { convListener(this.conversationId); } catch {}
+      }
+      if (this.conversationId) {
+        const existingTranscriptSteps = readTranscriptUsageByStep(this.conversationId, {
+          minStepIndex: 0,
+          brainDirs: this.brainDirs,
+          readerState: this._transcriptUsageReader,
+        });
+        for (const idx of existingTranscriptSteps.keys()) {
+          if (idx > preTurnMaxStepIndex) preTurnMaxStepIndex = idx;
+        }
+      }
+    } catch (err) {
+      const abortReason = this._startingAbort;
+      this._startingTurn = false;
+      this._startingAbort = null;
+      if (abortReason !== null && !err?.aborted && err?.code !== "TURN_ABORTED") {
+        throw Object.assign(new Error(abortReason), { code: "TURN_ABORTED", aborted: true });
+      }
+      throw err;
     }
 
     return new Promise((resolve, reject) => {
       const pending = {
-        resolve,
-        reject,
-        timer: null,
-        idleTimer: null,
-        resetIdleTimer: null,
-        onProgress,
-        onConversationId: convListener,
-        onActivity: typeof onActivity === "function" ? onActivity : null,
-        workLog: [],
-        planSteps: null,
-        askUserQuestions: [],
-        deltaAcc: new StreamDeltaAccumulator(),
-        sawToolSinceLastText: false,
-        stepUsageMap: new Map(),
-        fallbackContextStep: null,
-        startedAt: Date.now(),
-        minStepIndex: null,
-        preTurnMaxStepIndex,
+        resolve, reject, timer: null, idleTimer: null, resetIdleTimer: null,
+        onProgress, onConversationId: convListener, onActivity: typeof onActivity === "function" ? onActivity : null,
+        workLog: [], planSteps: null, askUserQuestions: [], deltaAcc: new StreamDeltaAccumulator(),
+        sawToolSinceLastText: false, stepUsageMap: new Map(), fallbackContextStep: null,
+        startedAt: Date.now(), minStepIndex: null, preTurnMaxStepIndex,
       };
-
       if (timeoutMs > 0) {
         pending.timer = setTimeout(() => {
           if (this._pendingTurn === pending) {
             this._pendingTurn = null;
             if (pending.idleTimer) clearTimeout(pending.idleTimer);
             this.close({ immediate: true });
-            const err = new Error(`agy stream-json turn timed out after ${timeoutMs}ms`);
-            err.workLog = pending.workLog.slice(-MAX_WORKLOG_ENTRIES);
-            err.planSteps = Array.isArray(pending.planSteps) ? pending.planSteps.map((s) => ({ ...s })) : [];
-            err.pendingAskUserQuestions = finalizePendingAskUserQuestions(pending.askUserQuestions);
-            if (this.conversationId) err.conversationId = this.conversationId;
-            err.timedOut = true;
-            reject(err);
+            const err = Object.assign(new Error(`agy stream-json turn timed out after ${timeoutMs}ms`), { timedOut: true });
+            reject(this._attachPendingMeta(err, pending));
           }
         }, timeoutMs);
         pending.timer.unref?.();
       }
-
       if (idleTimeoutMs > 0) {
         pending.resetIdleTimer = () => {
           if (pending.idleTimer) clearTimeout(pending.idleTimer);
@@ -2404,22 +2401,19 @@ export class AgyStreamSession {
               if (pending.timer) clearTimeout(pending.timer);
               this.close({ immediate: true });
               const mins = Math.round(idleTimeoutMs / 60000);
-              const err = new Error(
-                `agy stream-json 连续 ${mins > 0 ? `${mins} 分钟` : `${idleTimeoutMs}ms`} 无任何步骤进展，已自动超时断开`,
+              const err = Object.assign(
+                new Error(`agy stream-json 连续 ${mins > 0 ? `${mins} 分钟` : `${idleTimeoutMs}ms`} 无任何步骤进展，已自动超时断开`),
+                { timedOut: true },
               );
-              err.workLog = pending.workLog.slice(-MAX_WORKLOG_ENTRIES);
-              err.planSteps = Array.isArray(pending.planSteps) ? pending.planSteps.map((s) => ({ ...s })) : [];
-              err.pendingAskUserQuestions = finalizePendingAskUserQuestions(pending.askUserQuestions);
-              if (this.conversationId) err.conversationId = this.conversationId;
-              err.timedOut = true;
-              reject(err);
+              reject(this._attachPendingMeta(err, pending));
             }
           }, idleTimeoutMs);
           pending.idleTimer.unref?.();
         };
         pending.resetIdleTimer();
       }
-
+      this._startingTurn = false;
+      this._startingAbort = null;
       this._pendingTurn = pending;
       const payload = JSON.stringify({ event: "user", message: { content: String(content) } }) + "\n";
       this.child.stdin.write(payload, (err) => {
@@ -2440,13 +2434,10 @@ export class AgyStreamSession {
       this._pendingTurn = null;
       if (pending.timer) clearTimeout(pending.timer);
       if (pending.idleTimer) clearTimeout(pending.idleTimer);
-      const err = new Error(reason);
-      err.code = "TURN_ABORTED";
-      err.aborted = true;
-      err.workLog = pending.workLog.slice(-MAX_WORKLOG_ENTRIES);
-      err.planSteps = Array.isArray(pending.planSteps) ? pending.planSteps.map((s) => ({ ...s })) : [];
-      err.pendingAskUserQuestions = finalizePendingAskUserQuestions(pending.askUserQuestions);
-      pending.reject(err);
+      const err = Object.assign(new Error(reason), { code: "TURN_ABORTED", aborted: true });
+      pending.reject(this._attachPendingMeta(err, pending, { includeConv: false }));
+    } else if (this._startingTurn && this._startingAbort === null) {
+      this._startingAbort = reason || "Turn aborted by caller";
     }
     await this.closeAndWait({ immediate: true });
   }
