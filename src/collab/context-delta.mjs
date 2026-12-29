@@ -9,6 +9,7 @@
 
 import { createHash } from "node:crypto";
 import { estimateTokenCount } from "./prompt-engine.mjs";
+import { formatDeltaAttachmentTag } from "./turn-trigger-context.mjs";
 
 const DEFAULT_MAX_TRACKED_KEYS = 500;
 const DEFAULT_MAX_DELTA_MESSAGES = 20;
@@ -365,7 +366,7 @@ function collectDeltaMessages(chat = {}, member = {}, excludeMsgId = "", maxDelt
     const timeStr = tsMs > 0 ? new Date(tsMs).toTimeString().slice(0, 8) : "--:--:--";
     const who = ev.sender?.label || "系统";
     const sub = ev.subtitle ? `[${ev.subtitle}]` : "";
-    const body = cleanInline(ev.text || "", charCap);
+    const body = [cleanInline(ev.text || "", charCap), formatDeltaAttachmentTag(ev.attachments)].filter(Boolean).join(" ");
     lines.push(`- [${timeStr}] ${who}${sub}: ${body}`);
   }
 
@@ -442,13 +443,7 @@ export class ContextDeltaTracker {
     const batchesText = renderBatchesSection(chat, activeBatches);
     const watchesText = renderWatchesSection(activeWatches);
     const membersText = renderMembersSection(chat, member, runtimeLookup, queueLookup, workspace);
-    const { text: messagesText, count: deltaCount } = collectDeltaMessages(
-      chat,
-      member,
-      excludeMsgId,
-      maxDeltaMessages,
-      maxMsgChars,
-    );
+    const { text: messagesText, count: deltaCount } = collectDeltaMessages(chat, member, excludeMsgId, maxDeltaMessages, maxMsgChars);
 
     const nextHashes = {
       headerHash: shortHash(headerText),

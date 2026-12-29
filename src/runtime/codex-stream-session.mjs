@@ -351,7 +351,7 @@ export class CodexStreamSession {
     this._nextRpcId = 1;
     this._pendingRpc = new Map();
     this._loadedThreadIds = new Set();
-    this._pendingTurn = null;
+    this._pendingTurn = null; this._startingTurn = 0;
     this._closedByCaller = false;
     this._closing = false;
     this._killTimer = null;
@@ -368,7 +368,7 @@ export class CodexStreamSession {
   }
 
   get hasPendingTurn() {
-    return Boolean(this._pendingTurn);
+    return Boolean(this._pendingTurn || this._startingTurn);
   }
 
   _notifyConversationId(rawId) {
@@ -1167,43 +1167,24 @@ export class CodexStreamSession {
     }
   }
 
-  async sendTurn(
-    prompt,
-    timeoutMs = 120000,
-    { onProgress = null, onConversationId = null, onActivity = null, idleTimeoutMs = 0, threadId = "" } = {},
-  ) {
-    await this.readyPromise;
-    if (!this.alive) {
-      throw new Error("codex stream session is not alive");
-    }
-    if (this._pendingTurn) {
-      throw new Error("codex stream session already has an in-flight turn");
-    }
-
-    this.used = true;
-    if (this.activeTransport === "exec") {
-      return this._sendTurnExec(prompt, timeoutMs, {
-        onProgress,
-        onConversationId,
-        onActivity,
-        idleTimeoutMs,
-        threadId,
-      });
-    }
-
-    return this._sendTurnAppServer(prompt, timeoutMs, {
-      onProgress,
-      onConversationId,
-      onActivity,
-      idleTimeoutMs,
-      threadId,
-    });
+  async sendTurn(prompt, timeoutMs = 120000, { onProgress = null, onConversationId = null, onActivity = null, idleTimeoutMs = 0, threadId = "" } = {}) {
+    this._startingTurn += 1;
+    let startReleased = false;
+    const releaseStart = () => { if (!startReleased) { startReleased = true; this._startingTurn = Math.max(0, this._startingTurn - 1); } };
+    try {
+      await this.readyPromise;
+      if (!this.alive) throw new Error("codex stream session is not alive");
+      if (this._pendingTurn) throw new Error("codex stream session already has an in-flight turn");
+      this.used = true;
+      const opts = { onProgress, onConversationId, onActivity, idleTimeoutMs, threadId, releaseStart };
+      return await (this.activeTransport === "exec" ? this._sendTurnExec(prompt, timeoutMs, opts) : this._sendTurnAppServer(prompt, timeoutMs, opts));
+    } finally { releaseStart(); }
   }
 
   async _sendTurnAppServer(
     prompt,
     timeoutMs,
-    { onProgress = null, onConversationId = null, onActivity = null, idleTimeoutMs = 0, threadId = "" } = {},
+    { onProgress = null, onConversationId = null, onActivity = null, idleTimeoutMs = 0, threadId = "", releaseStart = null } = {},
   ) {
     const convListener = typeof onConversationId === "function" ? onConversationId : null;
     const desiredThreadId = String(threadId || this.conversationId || this._resumeId || "").trim();
@@ -1253,6 +1234,7 @@ export class CodexStreamSession {
           onActivity,
           idleTimeoutMs,
           threadId: desiredThreadId,
+          releaseStart,
         });
       }
       throw err;
@@ -1338,6 +1320,7 @@ export class CodexStreamSession {
       }
 
       this._pendingTurn = pending;
+      releaseStart?.();
 
       const turnParams = {
         threadId: activeThreadId,
@@ -1383,7 +1366,7 @@ export class CodexStreamSession {
   _sendTurnExec(
     prompt,
     timeoutMs,
-    { onProgress = null, onConversationId = null, onActivity = null, idleTimeoutMs = 0, threadId = "" } = {},
+    { onProgress = null, onConversationId = null, onActivity = null, idleTimeoutMs = 0, threadId = "", releaseStart = null } = {},
   ) {
     const cleanResumeId = String(threadId || this.conversationId || this._resumeId || "").trim();
     const args = buildCodexExecArgs({
@@ -1506,6 +1489,7 @@ export class CodexStreamSession {
       }
 
       this._pendingTurn = pending;
+      releaseStart?.();
 
       const handleExecLine = (rawLine) => {
         const line = rawLine.trim();

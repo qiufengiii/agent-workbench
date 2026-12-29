@@ -48,11 +48,13 @@ export function detectZombieBusyReason({
       isOrphanedLock: false,
     };
   }
+  const initializingSession = Boolean(session && session.alive !== false && session.ready === false);
   if (
     rt?.busy &&
     rt?.inTurn &&
     !rt?.depsWarming &&
     !rt?.preparingTurn &&
+    !initializingSession &&
     session &&
     session.hasPendingTurn === false &&
     silentMs >= graceMs
