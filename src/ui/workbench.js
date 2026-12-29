@@ -1344,7 +1344,7 @@
         filesExpandedDirs: new Set([""]),
         filesDirCache: new Map(), // `${cwd}|${hidden}|${relPath}` -> entries[]
         filesLoadingDirs: new Set(),
-        fileCache: new Map(), // path -> { loading, data, error, mdMode, htmlMode, selAnchor, selStart, selEnd }
+        fileCache: new Map(), // path -> { loading, data, error, mdMode, htmlMode, selAnchor, selStart, selEnd, dirShowHidden, dirFilter, dirExpandedDirs, dirChildrenCache }
         resourcesFilter: "all",
         resourcesProcessOpen: false,
         resourcesLoaded: false,
@@ -4497,8 +4497,40 @@
     return s > 0 ? `${m}m ${s}s` : `${m}m`;
   }
 
-  function resourceKindLabel(kind) {
-    switch (kind) {
+  function pathBaseName(rawPath) {
+    const s = String(rawPath || "").trim();
+    if (!s) return "";
+    return s.split("/").filter(Boolean).pop() || (s.startsWith("/") ? "/" : s);
+  }
+
+  function isDirectoryResource(res) {
+    if (!res || typeof res !== "object") return false;
+    const subtype = String(res.subtype || "").trim().toLowerCase();
+    const mime = String(res.mimeType || "").trim().toLowerCase();
+    return subtype === "dir" || subtype === "directory" || subtype === "folder" || mime === "inode/directory";
+  }
+
+  function isDirectoryTab(chatId, cs, tab) {
+    if (!tab || typeof tab !== "object") return false;
+    if (tab.isDirectory) return true;
+    if (tab.kind === "file" && tab.path) {
+      const cached = cs?.fileCache?.get(tab.path);
+      return Boolean(cached?.isDirectory || cached?.data?.kind === "directory");
+    }
+    if (tab.kind === "resource" && tab.resourceId) {
+      const chat = getChatById(chatId);
+      const r = chat ? getChatResources(chat, cs).find((x) => x.id === tab.resourceId) : null;
+      return isDirectoryResource(r);
+    }
+    return false;
+  }
+
+  function resourceKindLabel(kindOrRes) {
+    if (kindOrRes && typeof kindOrRes === "object") {
+      if (isDirectoryResource(kindOrRes)) return "目录";
+      return resourceKindLabel(kindOrRes.kind);
+    }
+    switch (kindOrRes) {
       case "doc": return "文档";
       case "test": return "测试";
       case "browser": return "页面";
@@ -4570,6 +4602,7 @@
   }
 
   function resourceKindIcon(res) {
+    if (isDirectoryResource(res)) return WB_SVG.folder;
     if (res?.kind === "test") return WB_SVG.test;
     if (res?.kind === "doc") return WB_SVG.doc;
     if (res?.kind === "browser") return WB_SVG.browser;
@@ -4675,7 +4708,7 @@
       diffSum ? `${diffSum.files}:${diffSum.added}:${diffSum.removed}` : "",
       runningServers.length,
       activePreviewDomain,
-      recentRes.map(({ res: r, cleanTitle }) => `${r.id}:${r.status || ""}:${r.pinned ? 1 : 0}:${cleanTitle}`).join(","),
+      recentRes.map(({ res: r, cleanTitle }) => `${r.id}:${r.subtype || ""}:${r.status || ""}:${r.pinned ? 1 : 0}:${cleanTitle}`).join(","),
       sortedRes.length,
       wb.overviewMenuOpen ? 1 : 0,
     ].join("|");
@@ -4712,7 +4745,7 @@
             <button type="button" class="wb-ov-res-row" data-ov-res="${esc(r.id)}" title="${esc(cleanSingleLineText(r.summary || r.title || r.path || r.url || "", 180))}">
               <span class="wb-ov-item-icon${isFailedTest ? " is-error" : ""}">${resourceKindIcon(r)}</span>
               <span class="wb-ov-res-title">${esc(cleanTitle)}</span>
-              <span class="wb-ov-res-kind${isFailedTest ? " is-error" : ""}">${esc(resourceKindLabel(r.kind))}</span>
+              <span class="wb-ov-res-kind${isFailedTest ? " is-error" : ""}">${esc(resourceKindLabel(r))}</span>
             </button>`;
             })
             .join("")}
@@ -5108,6 +5141,8 @@
     }
 
     if (existing) {
+      if (tabSpec.isDirectory) existing.isDirectory = true;
+      if (!existing.path && tabSpec.path) existing.path = tabSpec.path;
       if (prevActiveTabId && prevActiveTabId !== existing.id) {
         onLeavingActiveTab(cid, cs, prevActiveTabId, existing.id);
       }
@@ -5141,6 +5176,7 @@
         path: tabSpec.path || "",
         resourceId: tabSpec.resourceId || "",
         url: requestedUrl || tabSpec.url || "",
+        isDirectory: Boolean(tabSpec.isDirectory),
       };
       if (prevActiveTabId && prevActiveTabId !== newTab.id) {
         onLeavingActiveTab(cid, cs, prevActiveTabId, newTab.id);
@@ -5417,7 +5453,7 @@
     if (spec.kind === "terminal") return "终端";
     if (spec.kind === "resources") return "资源中心";
     if (spec.kind === "members") return "群成员";
-    if (spec.kind === "file" && spec.path) return spec.path.split("/").pop() || "文件";
+    if (spec.kind === "file" && spec.path) return pathBaseName(spec.path) || "文件";
     return "新标签页";
   }
 
@@ -5430,7 +5466,8 @@
     }
   }
 
-  function tabIconSvg(kind) {
+  function tabIconSvg(kind, isDir = false) {
+    if (isDir) return WB_SVG.folder;
     switch (kind) {
       case "review": return WB_SVG.review;
       case "files":
@@ -5994,6 +6031,14 @@
         titleEl.textContent = displayTitle;
       }
 
+      const isDir = isDirectoryTab(chatId, cs, t);
+      const dirAttr = isDir ? "1" : "0";
+      if (el.getAttribute?.("data-wb-tab-dir") !== dirAttr) {
+        el.setAttribute?.("data-wb-tab-dir", dirAttr);
+        const iconEl = el.querySelector?.(".wb-tab-icon");
+        if (iconEl) iconEl.innerHTML = tabIconSvg(t.kind, isDir);
+      }
+
       const existingDot = el.querySelector?.(".wb-tab-bg-dot");
       if (isBgBusy && !existingDot) {
         if (typeof document?.createElement === "function") {
@@ -6057,7 +6102,7 @@
 
       const iconSpan = document.createElement("span");
       iconSpan.classList?.add?.("wb-tab-icon");
-      iconSpan.innerHTML = tabIconSvg(t.kind);
+      iconSpan.innerHTML = tabIconSvg(t.kind, isDirectoryTab(chatId, cs, t));
       el.appendChild(iconSpan);
 
       if (bgRec?.busy) {
@@ -6104,7 +6149,7 @@
           const isBgUnread = Boolean(boundBgId && !active && cs.browserShared?.unreadBgTabIds?.has(boundBgId));
           const bgBusyDot = bgRec?.busy ? '<span class="wb-tab-bg-dot" aria-hidden="true"></span>' : "";
           const bgUnreadDot = isBgUnread ? '<span class="wb-tab-unread-dot" data-wb-tab-unread-dot aria-hidden="true"></span>' : "";
-          return `<div class="wb-tab ${active ? "active" : ""}${isBgUnread ? " has-bg-unread" : ""}" data-wb-tab="${esc(t.id)}" data-wb-tab-kind="${esc(t.kind)}"${boundBgId ? ` data-wb-bg-tab="${esc(boundBgId)}"` : ""}${isBgUnread ? ' data-wb-bg-unread="true"' : ""} role="tab" aria-selected="${active}" title="${esc(t.path || t.url || displayTitle)}"><span class="wb-tab-icon">${tabIconSvg(t.kind)}</span>${bgBusyDot}${bgUnreadDot}<span class="wb-tab-title">${esc(displayTitle)}</span><button type="button" class="wb-tab-close" data-wb-close-tab="${esc(t.id)}" title="关闭标签" aria-label="关闭标签">${WB_SVG.close}</button></div>`;
+          return `<div class="wb-tab ${active ? "active" : ""}${isBgUnread ? " has-bg-unread" : ""}" data-wb-tab="${esc(t.id)}" data-wb-tab-kind="${esc(t.kind)}"${boundBgId ? ` data-wb-bg-tab="${esc(boundBgId)}"` : ""}${isBgUnread ? ' data-wb-bg-unread="true"' : ""} role="tab" aria-selected="${active}" title="${esc(t.path || t.url || displayTitle)}"><span class="wb-tab-icon">${tabIconSvg(t.kind, isDirectoryTab(chatId, cs, t))}</span>${bgBusyDot}${bgUnreadDot}<span class="wb-tab-title">${esc(displayTitle)}</span><button type="button" class="wb-tab-close" data-wb-close-tab="${esc(t.id)}" title="关闭标签" aria-label="关闭标签">${WB_SVG.close}</button></div>`;
         })
         .join("");
       const renderedEls = [...(tabsEl.querySelectorAll?.("[data-wb-tab]") || [])];
@@ -6561,20 +6606,23 @@
     }
   }
 
-  async function loadFileContent(chatId, filePath, { force = false } = {}) {
+  async function loadFileContent(chatId, filePath, { force = false, showHidden, dirProbe = false } = {}) {
     const cs = getOrCreateChatState(chatId);
     const prev = cs.fileCache.get(filePath);
-    if (prev && (prev.loading || (prev.data && !force))) {
+    const nextShowHidden = showHidden !== undefined ? Boolean(showHidden) : Boolean(prev?.dirShowHidden);
+    const hiddenChanged = Boolean(prev && Boolean(prev.dirShowHidden) !== nextShowHidden);
+    if (prev && !hiddenChanged && (prev.loading || (prev.data && !force))) {
       // Touch LRU order
       cs.fileCache.delete(filePath);
       cs.fileCache.set(filePath, prev);
       return prev;
     }
-    cs.fileCache.delete(filePath);
-    cs.fileCache.set(filePath, {
+    const resetDirCache = force || hiddenChanged;
+    const reqEntry = {
       loading: true,
       data: prev?.data || null,
       error: "",
+      _dirProbed: Boolean(dirProbe),
       mdMode: prev?.mdMode || "rendered",
       htmlMode: prev?.htmlMode || "preview",
       svgMode: prev?.svgMode || "preview",
@@ -6582,6 +6630,10 @@
       svgBg: prev?.svgBg || "checker",
       svgSource: prev?.svgSource ?? null,
       svgSourceLoading: false,
+      dirShowHidden: nextShowHidden,
+      dirFilter: prev?.dirFilter || "",
+      dirExpandedDirs: resetDirCache || !(prev?.dirExpandedDirs instanceof Set) ? new Set() : prev.dirExpandedDirs,
+      dirChildrenCache: resetDirCache || !(prev?.dirChildrenCache instanceof Map) ? new Map() : prev.dirChildrenCache,
       mdSelectionText: "",
       mdDraftOpen: false,
       mdDraftText: "",
@@ -6592,32 +6644,50 @@
       _highlightedRaw: null,
       _highlightedLang: "",
       _highlightedHtml: "",
-    });
+    };
+    cs.fileCache.delete(filePath);
+    cs.fileCache.set(filePath, reqEntry);
     rerenderIfActiveFile(chatId, filePath);
     try {
-      const res = await B.api(`/api/chats/${encodeURIComponent(chatId)}/files/content?path=${encodeURIComponent(filePath)}`);
-      const cur = cs.fileCache.get(filePath) || {};
+      const qs = `path=${encodeURIComponent(filePath)}${nextShowHidden ? "&showHidden=1" : ""}`;
+      const res = await B.api(`/api/chats/${encodeURIComponent(chatId)}/files/content?${qs}`);
+      if (cs.fileCache.get(filePath) !== reqEntry) return cs.fileCache.get(filePath);
+      const isDirData = res.file?.kind === "directory";
       cs.fileCache.delete(filePath);
       cs.fileCache.set(filePath, {
-        ...cur,
+        ...reqEntry,
         loading: false,
+        isDirectory: isDirData,
+        dirShowHidden: nextShowHidden,
         data: res.file || null,
         error: "",
+        _dirProbed: Boolean(dirProbe),
         _highlightedRaw: null,
         _highlightedLang: "",
         _highlightedHtml: "",
       });
+      if (isDirData) {
+        const chat = getChatById(chatId);
+        const resList = chat ? getChatResources(chat, cs) : [];
+        for (const t of cs.tabs || []) {
+          if (!t) continue;
+          if (t.path === filePath) t.isDirectory = true;
+          else if (t.kind === "resource" && t.resourceId && resList.find((x) => x.id === t.resourceId)?.path === filePath) {
+            t.isDirectory = true;
+          }
+        }
+      }
       pruneFileCache(cs, filePath);
     } catch (err) {
-      const cur = cs.fileCache.get(filePath) || {};
+      if (cs.fileCache.get(filePath) !== reqEntry) return cs.fileCache.get(filePath);
       cs.fileCache.set(filePath, {
-        ...cur,
+        ...reqEntry,
         loading: false,
         error: err.message || "读取文件失败",
+        _dirProbed: Boolean(dirProbe),
       });
     }
     rerenderIfActiveFile(chatId, filePath);
-    rerenderIfActive(chatId, "resource");
     return cs.fileCache.get(filePath);
   }
 
@@ -6627,6 +6697,16 @@
     if (cs.resourcesLoading && !force) return;
     if (cs.resourcesLoaded && !force) return;
     cs.resourcesLoading = true;
+    const getActiveResSig = () => {
+      const tab = cs.tabs.find((t) => t.id === cs.activeTabId);
+      if (tab?.kind !== "resource" || !tab.resourceId) return "";
+      const c = getChatById(chatId);
+      const r = c ? getChatResources(c, cs).find((x) => x.id === tab.resourceId) : null;
+      return r
+        ? `${r.id}|${r.kind}|${r.subtype || ""}|${r.mimeType || ""}|${r.path || ""}|${r.url || ""}|${r.title || ""}|${r.status || ""}|${r.updatedAt || 0}|${r.summary || ""}`
+        : "missing";
+    };
+    const prevActiveResSig = getActiveResSig();
     try {
       await ensureWorkspacesLoaded(chatId);
       const chat = getChatById(chatId);
@@ -6655,7 +6735,9 @@
       cs.resourcesLoading = false;
       if (!silent) {
         rerenderIfActive(chatId, "resources");
-        rerenderIfActive(chatId, "resource");
+        if (getActiveResSig() !== prevActiveResSig) {
+          rerenderIfActive(chatId, "resource");
+        }
         rerenderIfActive(chatId, "launcher");
         // On browser tab only rerender if active chat and no URL loaded or servers drawer open
         if (isVisibleWorkbenchForChat(chatId)) {
@@ -6706,8 +6788,21 @@
     if (!isVisibleWorkbenchForChat(chatId)) return;
     const cs = wb.chatStates.get(chatId);
     const activeTab = cs?.tabs?.find((t) => t.id === cs.activeTabId);
-    if (activeTab?.kind === "file" && activeTab.path === filePath) {
+    if (!activeTab) return;
+    if (activeTab.kind === "file" && activeTab.path === filePath) {
       renderWorkbenchShell({ forceBody: true });
+      return;
+    }
+    if (activeTab.kind === "resource") {
+      if (activeTab.path === filePath) {
+        renderWorkbenchShell({ forceBody: true });
+        return;
+      }
+      if (activeTab.resourceId) {
+        const chat = getChatById(chatId);
+        const r = chat ? getChatResources(chat, cs).find((x) => x.id === activeTab.resourceId) : null;
+        if (r && r.path === filePath) renderWorkbenchShell({ forceBody: true });
+      }
     }
   }
 
@@ -6721,6 +6816,16 @@
 
   function openResourceItem(chatId, res) {
     if (!res) return;
+    if (isDirectoryResource(res) && res.path) {
+      openWorkbenchTab(chatId, {
+        kind: "resource",
+        resourceId: res.id,
+        path: res.path,
+        isDirectory: true,
+        title: res.title || pathBaseName(res.path) || "目录",
+      });
+      return;
+    }
     if (res.kind === "browser" && res.url) {
       openWorkbenchTab(chatId, { kind: "browser", url: res.url, title: res.title || shortUrlTitle(res.url) });
       return;
@@ -6729,7 +6834,7 @@
       openWorkbenchTab(chatId, { kind: "file", path: res.path, title: res.title || res.path.split("/").pop() || "文档" });
       return;
     }
-    openWorkbenchTab(chatId, { kind: "resource", resourceId: res.id, title: res.title || resourceKindLabel(res.kind) });
+    openWorkbenchTab(chatId, { kind: "resource", resourceId: res.id, title: res.title || resourceKindLabel(res) });
   }
 
   // ==================== View 1: New Tab / Omnibox Launcher ====================
@@ -6791,7 +6896,7 @@
             type: "resource",
             icon: resourceKindIcon(r),
             title: cleanTitle,
-            sub: `${resourceKindLabel(r.kind)}${cleanSub && cleanSub !== cleanTitle ? ` · ${cleanSub}` : ""}`,
+            sub: `${resourceKindLabel(r)}${cleanSub && cleanSub !== cleanTitle ? ` · ${cleanSub}` : ""}`,
             resource: r,
           });
         }
@@ -6932,7 +7037,7 @@
                <span class="wb-launcher-item-main">
                  <span class="wb-launcher-item-title">${esc(cleanTitle)}</span>
                </span>
-               <span class="wb-launcher-item-right">${esc(resourceKindLabel(r.kind))}</span>
+               <span class="wb-launcher-item-right">${esc(resourceKindLabel(r))}</span>
              </button>`,
              )
              .join("")}`
@@ -8263,10 +8368,162 @@
     return tableHtml;
   }
 
+  function renderDirectoryFilePreview(chat, cs, tab, entry, file, fp, bodyEl) {
+    const rootPath = file.path || fp;
+    const dirName = tab.title || file.name || pathBaseName(rootPath) || "目录";
+    const showHidden = Boolean(entry.dirShowHidden);
+    if (!(entry.dirExpandedDirs instanceof Set)) entry.dirExpandedDirs = new Set();
+    if (!(entry.dirChildrenCache instanceof Map)) entry.dirChildrenCache = new Map();
+    const rootEntries = Array.isArray(file.entries) ? file.entries : [];
+    const totalEntries = Number.isFinite(file.totalEntries) ? file.totalEntries : rootEntries.length;
+    const dirCount = Number.isFinite(file.dirCount) ? file.dirCount : rootEntries.filter((e) => e.type === "dir" || e.type === "directory").length;
+    const fileCount = Number.isFinite(file.fileCount) ? file.fileCount : rootEntries.length - dirCount;
+    const countParts = [];
+    if (dirCount > 0) countParts.push(`${dirCount} 个目录`);
+    if (fileCount > 0) countParts.push(`${fileCount} 个文件`);
+    const countLabel = totalEntries === 0 ? "空目录" : countParts.join(" · ") || `${totalEntries} 项`;
+    const truncNotice = file.truncated
+      ? `<div class="wb-diff-summary-bar"><span>仅显示前 ${rootEntries.length} 项（共 ${totalEntries} 项）</span></div>`
+      : "";
+
+    const renderBranch = (items, depth, qLow) => {
+      let html = "";
+      for (const item of items) {
+        const isDir = item.type === "dir" || item.type === "directory";
+        const rel = item.relPath || item.name || "";
+        const selfMatch = !qLow || `${item.name || ""} ${rel}`.toLowerCase().includes(qLow);
+        const childRec = isDir ? entry.dirChildrenCache.get(rel) : null;
+        const expanded = isDir && entry.dirExpandedDirs.has(rel);
+        let childHtml = "";
+        if (isDir && childRec?.entries?.length && (expanded || qLow)) {
+          childHtml = renderBranch(childRec.entries, depth + 1, qLow);
+        }
+        if (qLow && !selfMatch && !childHtml) continue;
+        const attrs = isDir
+          ? `data-wb-dir-toggle="${esc(rel)}"`
+          : `data-wb-dir-file="${esc(item.path)}" data-wb-dir-name="${esc(item.name || pathBaseName(item.path))}"`;
+        html += `<button type="button" class="wb-tree-row ${expanded || (qLow && childHtml) ? "expanded" : ""}" style="padding-left:${8 + depth * 15}px" ${attrs} title="${esc(rel || item.path)}"><span class="wb-tree-chev">${isDir ? WB_SVG.chevRight : ""}</span><span class="wb-ov-item-icon">${isDir ? WB_SVG.folder : WB_SVG.files}</span><span class="wb-tree-name">${esc(item.name)}</span>${!isDir && item.size ? `<span class="wb-tree-meta">${esc(B.fmtBytes(item.size))}</span>` : ""}</button>`;
+        if (isDir && (expanded || (qLow && childHtml))) {
+          if (childRec?.loading) html += `<div class="wb-dir-empty-row" style="padding-left:${28 + depth * 15}px">加载中...</div>`;
+          else if (childRec?.error) html += `<div class="wb-dir-err-row" style="padding-left:${28 + depth * 15}px"><span class="truncate">${esc(childRec.error)}</span><button type="button" class="wb-btn" data-wb-dir-retry="${esc(rel)}">重试</button></div>`;
+          else if (childRec?.entries && !childRec.entries.length && !qLow) html += `<div class="wb-dir-empty-row" style="padding-left:${28 + depth * 15}px">空目录</div>`;
+          else html += childHtml;
+        }
+      }
+      return html;
+    };
+
+    const buildListHtml = () => {
+      if (!rootEntries.length) return '<div class="wb-empty">当前目录为空</div>';
+      const qLow = String(entry.dirFilter || "").trim().toLowerCase();
+      const inner = renderBranch(rootEntries, 0, qLow);
+      return inner ? `<div class="wb-tree-list">${inner}</div>` : '<div class="wb-empty">无匹配项</div>';
+    };
+
+    bodyEl.innerHTML = `
+      <div class="wb-files-wrap" data-wb-dir-preview>
+        <div class="wb-subbar">
+          <div class="wb-subbar-left" style="flex:1;min-width:0;">
+            <span class="wb-dir-head-icon" aria-hidden="true">${WB_SVG.folder}</span>
+            <span class="truncate" title="${esc(rootPath)}" style="font-size:12px;font-weight:500;color:var(--text);">${esc(dirName)}</span>
+            <span class="wb-dir-meta-tag">${esc(countLabel)}</span>
+          </div>
+          <div class="wb-subbar-right">
+            <button type="button" class="wb-btn ${showHidden ? "active" : ""}" data-wb-dir-hidden title="切换显示隐藏/忽略文件">隐藏文件</button>
+            <button type="button" class="wb-btn" data-wb-dir-refresh title="刷新目录">${WB_SVG.reload}</button>
+            <button type="button" class="wb-btn" data-wb-copy-path title="复制绝对路径">${WB_SVG.copy}<span>路径</span></button>
+            ${
+              isLocalHost()
+                ? `<button type="button" class="wb-btn" data-wb-reveal-finder title="在访达中显示">访达</button>
+            <button type="button" class="wb-btn" data-wb-open-default title="用默认应用打开">打开</button>`
+                : ""
+            }
+          </div>
+        </div>
+        <div class="wb-dir-pathbar mono truncate" title="${esc(rootPath)}">${esc(rootPath)}</div>
+        <div class="wb-files-search-row">
+          <input type="search" class="wb-files-search-input" data-wb-dir-filter value="${esc(entry.dirFilter || "")}" placeholder="过滤当前目录项..." />
+        </div>
+        ${truncNotice}
+        <div class="wb-scroll" data-wb-dir-scroll><div data-wb-dir-list>${buildListHtml()}</div></div>
+      </div>`;
+
+    const listEl = bodyEl.querySelector("[data-wb-dir-list]");
+    const updateListInPlace = () => {
+      if (listEl && cs.fileCache.get(fp) === entry) listEl.innerHTML = buildListHtml();
+    };
+    const fetchSubdir = async (rel) => {
+      entry.dirChildrenCache.set(rel, { loading: true, entries: null, error: "" });
+      updateListInPlace();
+      try {
+        const qs = new URLSearchParams({ cwd: rootPath, path: rel, showHidden: showHidden ? "1" : "0" });
+        const res = await B.api(`/api/chats/${encodeURIComponent(chat.id)}/files/tree?${qs.toString()}`);
+        if (cs.fileCache.get(fp) !== entry) return;
+        entry.dirChildrenCache.set(rel, { loading: false, entries: res.tree?.entries || [], error: "" });
+      } catch (err) {
+        if (cs.fileCache.get(fp) !== entry) return;
+        entry.dirChildrenCache.set(rel, { loading: false, entries: null, error: err.message || "读取目录失败" });
+      }
+      updateListInPlace();
+    };
+
+    bodyEl.querySelector("[data-wb-dir-hidden]")?.addEventListener("click", () => {
+      void loadFileContent(chat.id, fp, { force: true, showHidden: !showHidden });
+    });
+    bodyEl.querySelector("[data-wb-dir-refresh]")?.addEventListener("click", () => {
+      void loadFileContent(chat.id, fp, { force: true, showHidden });
+    });
+    bodyEl.querySelector("[data-wb-copy-path]")?.addEventListener("click", async () => {
+      try { await navigator.clipboard.writeText(rootPath); B.showToast("已复制目录路径"); } catch { B.showToast(rootPath); }
+    });
+    const openNativePath = async (reveal) => {
+      try {
+        await B.api(`/api/chats/${encodeURIComponent(chat.id)}/files/open`, { method: "POST", body: JSON.stringify({ path: rootPath, reveal }) });
+        B.showToast(reveal ? "已在访达中显示" : "已用默认应用打开");
+      } catch (err) { B.showToast(err.message, true); }
+    };
+    bodyEl.querySelector("[data-wb-reveal-finder]")?.addEventListener("click", () => void openNativePath(true));
+    bodyEl.querySelector("[data-wb-open-default]")?.addEventListener("click", () => void openNativePath(false));
+    bodyEl.querySelector("[data-wb-dir-filter]")?.addEventListener("input", (ev) => {
+      entry.dirFilter = ev.currentTarget.value;
+      updateListInPlace();
+    });
+    listEl?.addEventListener("click", (ev) => {
+      const target = ev.target instanceof Element ? ev.target : null;
+      if (!target) return;
+      const retryBtn = target.closest("[data-wb-dir-retry]");
+      if (retryBtn) {
+        const rel = retryBtn.getAttribute("data-wb-dir-retry") || "";
+        void fetchSubdir(rel);
+        return;
+      }
+      const dirBtn = target.closest("[data-wb-dir-toggle]");
+      if (dirBtn) {
+        const rel = dirBtn.getAttribute("data-wb-dir-toggle") || "";
+        if (entry.dirExpandedDirs.has(rel)) {
+          entry.dirExpandedDirs.delete(rel);
+          updateListInPlace();
+        } else {
+          entry.dirExpandedDirs.add(rel);
+          const cached = entry.dirChildrenCache.get(rel);
+          if (cached?.entries) updateListInPlace();
+          else void fetchSubdir(rel);
+        }
+        return;
+      }
+      const fileBtn = target.closest("[data-wb-dir-file]");
+      if (fileBtn) {
+        const childPath = fileBtn.getAttribute("data-wb-dir-file");
+        const childName = fileBtn.getAttribute("data-wb-dir-name");
+        if (childPath) openWorkbenchTab(chat.id, { kind: "file", path: childPath, title: childName || pathBaseName(childPath) });
+      }
+    });
+  }
+
   function renderFilePreviewBody(chat, cs, tab, bodyEl) {
     const fp = tab.path;
     const entry = cs.fileCache.get(fp);
-    if (!entry || entry.loading) {
+    if (!entry || (entry.loading && !(entry.data?.kind === "directory"))) {
       bodyEl.innerHTML = '<div class="wb-empty"><span class="shimmer-text">加载文件内容中...</span></div>';
       if (!entry) void loadFileContent(chat.id, fp);
       return;
@@ -8278,6 +8535,10 @@
     }
 
     const file = entry.data;
+    if (file.kind === "directory") {
+      renderDirectoryFilePreview(chat, cs, tab, entry, file, fp, bodyEl);
+      return;
+    }
     const ext = String(file.ext || "").toLowerCase().replace(/^\./, "");
     const kind = file.kind || (ext === "md" || ext === "mdx" ? "markdown" : "code");
     const isMd = kind === "markdown" || ext === "md" || ext === "mdx";
@@ -8904,17 +9165,19 @@
              <input type="text" class="input" data-wb-add-title placeholder="标题（可选）" />
            </div>
            <div class="wb-inline-form-row">
-             <input type="text" class="input mono" data-wb-add-target placeholder="本地文件路径 (/Users/...) 或 URL (https://...)" />
+             <input type="text" class="input mono" data-wb-add-target placeholder="本地文件 / 目录路径 (/Users/...) 或 URL (https://...)" />
              <button type="button" class="wb-btn primary" data-wb-add-submit>添加</button>
            </div>
          </div>`
       : "";
 
     const renderResourceRowHtml = (r, { isSecondary = false } = {}) => {
+      const isDirRes = isDirectoryResource(r);
       const isFailedTest = r.kind === "test" && (r.status === "fail" || r.status === "failed");
       const isRunningTest = r.kind === "test" && r.status === "running";
-      const kindLabel =
-        r.kind === "test"
+      const kindLabel = isDirRes
+        ? "目录"
+        : r.kind === "test"
           ? r.status === "pass" || r.status === "passed"
             ? "通过"
             : isFailedTest
@@ -8928,7 +9191,7 @@
               ? r.status === "running" || r.status === "starting"
                 ? "预览服务"
                 : "已停止服务"
-              : resourceKindLabel(r.kind);
+              : resourceKindLabel(r);
       const tc = r.testStats || r.counts || null;
       const countsStr =
         r.kind === "test" && tc && (tc.total > 0 || tc.passed > 0 || tc.failed > 0)
@@ -8940,7 +9203,7 @@
         /^(?:对话提及|来自命令输出|文档链接|产物文档|产物佐证|附件)\s*\(/.test(rawSummary) ||
         rawSummary === rowTitle;
       const conciseSub = cleanSingleLineText(
-        countsStr || (!skipGenericSummary ? rawSummary : "") || (r.kind === "browser" ? r.url : ""),
+        countsStr || (!skipGenericSummary ? rawSummary : "") || (r.kind === "browser" ? r.url : isDirRes ? r.path : ""),
         96,
       );
       const metaParts = [];
@@ -9053,7 +9316,7 @@
           method: "POST",
           body: JSON.stringify({
             kind,
-            title: title || (isUrl ? shortUrlTitle(target) : target.split("/").pop()),
+            title: title || (isUrl ? shortUrlTitle(target) : pathBaseName(target) || target),
             path: isUrl ? "" : target,
             url: isUrl ? target : "",
           }),
@@ -9140,6 +9403,16 @@
     );
   }
 
+  function bindEvidenceMediaDirFallback(mediaEl, chatId, cs, targetPath) {
+    if (!mediaEl || !targetPath) return;
+    mediaEl.addEventListener("error", () => {
+      const cached = cs.fileCache.get(targetPath);
+      if (cached?.loading || cached?.data?.kind === "directory") return;
+      if (cached && (!cached.error || cached._dirProbed)) return;
+      void loadFileContent(chatId, targetPath, { force: Boolean(cached?.error), dirProbe: true });
+    });
+  }
+
   function renderResourceDetailBody(chat, cs, tab, bodyEl) {
     const all = getChatResources(chat, cs);
     const res = all.find((r) => r.id === tab.resourceId);
@@ -9153,7 +9426,16 @@
       return;
     }
 
+    if (isDirectoryResource(res) && res.path) {
+      renderFilePreviewBody(chat, cs, { ...tab, path: res.path, title: res.title || pathBaseName(res.path) }, bodyEl);
+      return;
+    }
+
     if (res.kind === "evidence") {
+      if (res.path && cs.fileCache.get(res.path)?.data?.kind === "directory") {
+        renderFilePreviewBody(chat, cs, { ...tab, path: res.path, title: res.title || pathBaseName(res.path) }, bodyEl);
+        return;
+      }
       const mediaUrl = resolveEvidenceMediaUrl(chat.id, res);
       const isVid =
         /\.(mp4|webm|mov|m4v|ogv)(?:[?#].*)?$/i.test(res.path || mediaUrl || "") ||
@@ -9172,7 +9454,7 @@
         <div class="wb-media-stage">
           ${
             isVid
-              ? `<video controls src="${esc(mediaUrl)}"></video>`
+              ? `<video controls src="${esc(mediaUrl)}" data-preview-video></video>`
               : `<img src="${esc(mediaUrl)}" alt="${esc(res.title || "佐证")}" data-preview-img="${esc(mediaUrl)}" data-preview-name="${esc(res.title || "佐证")}" />`
           }
           <div class="muted" style="font-size:11.5px;text-align:center;">
@@ -9184,6 +9466,7 @@
       bodyEl.querySelector("[data-preview-img]")?.addEventListener("click", (ev) => {
         B.openImageLightbox(ev.currentTarget.getAttribute("data-preview-img"), ev.currentTarget.getAttribute("data-preview-name"));
       });
+      bindEvidenceMediaDirFallback(bodyEl.querySelector("[data-preview-img],[data-preview-video]"), chat.id, cs, res.path);
       bodyEl.querySelector("[data-ev-attach]")?.addEventListener("click", () => {
         void attachFileToChatComposer(chat.id, res.path || "", mediaUrl, res.title || "evidence.png", isVid ? "file" : "image");
       });
@@ -9218,7 +9501,7 @@
       <div class="wb-scroll">
         <div class="wb-test-banner">
           <div style="display:flex;gap:8px;align-items:center;">
-            <span class="tag">${esc(resourceKindLabel(res.kind))}</span>
+            <span class="tag">${esc(resourceKindLabel(res))}</span>
             <span class="muted">${B.fmtDateTime(res.updatedAt || res.createdAt)}</span>
           </div>
           ${res.url ? `<div class="wb-test-cmd">${esc(res.url)}</div>` : ""}
@@ -10429,7 +10712,7 @@
       if (s.url) pushDrop({ title: s.label || s.domain || "本地服务", url: s.url, badge: "本地服务", active: true });
     }
     for (const r of urlResources) {
-      pushDrop({ title: r.title || shortUrlTitle(r.url), url: r.url, badge: resourceKindLabel(r.kind), active: false });
+      pushDrop({ title: r.title || shortUrlTitle(r.url), url: r.url, badge: resourceKindLabel(r), active: false });
     }
 
     const defaultHelperText = displayedError ? `加载失败：${displayedError}` : "";
@@ -12782,7 +13065,7 @@
     } else if (activeTab.kind === "resources" || activeTab.kind === "resource") {
       const nextResSig = JSON.stringify({
         d: chat.previewDomain || "",
-        r: (getChatResources(chat, cs) || []).map((x) => `${x.id}:${x.status}:${x.updatedAt}:${x.pinned}`),
+        r: (getChatResources(chat, cs) || []).map((x) => `${x.id}:${x.subtype || ""}:${x.status}:${x.updatedAt}:${x.pinned}`),
         s: (getChatPreviewServers(chat, cs) || []).map((x) => `${x.id}:${x.status}:${x.url}:${x.domain || ""}`),
       });
       if (nextResSig !== cs.lastResSig) {
@@ -12852,7 +13135,7 @@
       const cwd = getPrimaryCwd(chat, cs);
       if (cwd) absPath = `${cwd.replace(/\/+$/, "")}/${absPath.replace(/^\.\//, "")}`;
     }
-    openWorkbenchTab(chatId, { kind: "file", path: absPath, title: absPath.split("/").pop() || "文件" });
+    openWorkbenchTab(chatId, { kind: "file", path: absPath, title: pathBaseName(absPath) || "文件" });
   }
 
   function openUrlFromChat(chatId, url) {
