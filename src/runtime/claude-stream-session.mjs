@@ -273,7 +273,7 @@ export class ClaudeStreamSession {
     this._stdoutDecoder = new StringDecoder("utf8");
     this._stderrDecoder = new StringDecoder("utf8");
     this._stderr = "";
-    this._pendingTurn = null;
+    this._pendingTurn = null; this._startingTurn = 0;
     this._closedByCaller = false;
     this._closing = false;
     this._killTimer = null;
@@ -293,7 +293,7 @@ export class ClaudeStreamSession {
   }
 
   get hasPendingTurn() {
-    return Boolean(this._pendingTurn);
+    return Boolean(this._pendingTurn || this._startingTurn);
   }
 
   _notifyConversationId(rawId) {
@@ -906,28 +906,24 @@ export class ClaudeStreamSession {
     timeoutMs = 120000,
     { onProgress = null, onConversationId = null, onActivity = null, idleTimeoutMs = 0 } = {},
   ) {
+    this._startingTurn += 1;
+    let startReleased = false;
+    const releaseStart = () => { if (!startReleased) { startReleased = true; this._startingTurn = Math.max(0, this._startingTurn - 1); } };
+    try {
     await this.readyPromise;
     if (!this.alive || !this.child?.stdin?.writable) {
       const err = new Error("claude stream-json session is not alive");
       if (!this._closedByCaller) {
-        this.supportsPersistent = false;
-        err.supportsPersistent = false;
-        err.fallbackRequired = true;
+        this.supportsPersistent = false; err.supportsPersistent = false; err.fallbackRequired = true;
       }
       throw err;
     }
-    if (this._pendingTurn) {
-      throw new Error("claude stream-json session already has an in-flight turn");
-    }
+    if (this._pendingTurn) throw new Error("claude stream-json session already has an in-flight turn");
 
     this.used = true;
     const convListener = typeof onConversationId === "function" ? onConversationId : null;
     if (convListener && this.conversationId) {
-      try {
-        convListener(this.conversationId);
-      } catch {
-        // Ignore listener error
-      }
+      try { convListener(this.conversationId); } catch {}
     }
 
     return new Promise((resolve, reject) => {
@@ -1000,6 +996,7 @@ export class ClaudeStreamSession {
       }
 
       this._pendingTurn = pending;
+      releaseStart();
       const payload =
         JSON.stringify({
           type: "user",
@@ -1021,6 +1018,7 @@ export class ClaudeStreamSession {
         }
       });
     });
+    } finally { releaseStart(); }
   }
 
   async abortTurn(reason = "Turn aborted by caller") {

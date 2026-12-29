@@ -89,6 +89,7 @@ import {
   estimateTokenCount,
 } from "./collab/prompt-engine.mjs";
 import { ContextDeltaTracker } from "./collab/context-delta.mjs";
+import { appendMissingAttachmentBlocks, buildJobSnippet, buildResumeFallbackPrompt, formatDeltaAttachmentTag, resolveCheckpointTriggerPrompt, resolveJobAttachments } from "./collab/turn-trigger-context.mjs";
 import { CORE_GROUP_ACTION_TYPES, buildUnknownActionResult, collectPluginGroupActionTypes, findExecutablePluginGroupAction } from "./collab/group-action-catalog.mjs";
 import {
   buildAllocateDedupResult,
@@ -1004,7 +1005,8 @@ function isRetryableFailedMemberMessage(msg) {
 
 function serializeQueuedJobForCheckpoint(job) {
   if (!job || typeof job !== "object") return null;
-  const triggerPrompt = String(job.originalTriggerPrompt || job.triggerPrompt || "");
+  const triggerPrompt = resolveCheckpointTriggerPrompt(job);
+  const attachments = resolveJobAttachments(null, job, { normalizeAttachments });
   const delivery = job.delivery === "steer" ? "steer" : job.delivery === "queue" ? "queue" : "";
   const deferredOwnerEntry = serializeDeferredOwnerEntry(job);
   return {
@@ -1012,6 +1014,7 @@ function serializeQueuedJobForCheckpoint(job) {
     triggerPrompt,
     fromLabel: String(job.fromLabel || "我"),
     ownerEntryId: String(job.ownerEntryId || ""),
+    ...(attachments.length ? { attachments } : {}),
     replyToForAnswer: job.replyToForAnswer && typeof job.replyToForAnswer === "object" ? { ...job.replyToForAnswer } : null,
     isAutoHandoff: Boolean(job.isAutoHandoff),
     isVerificationEscalation: Boolean(job.isVerificationEscalation),
@@ -1021,7 +1024,7 @@ function serializeQueuedJobForCheckpoint(job) {
     batchTaskId: String(job.batchTaskId || ""),
     batchTaskSummary: normalizeCurrentTask(job.batchTaskSummary),
     queuedAt: Number(job.queuedAt || Date.now()),
-    snippet: String(job.snippet || triggerPrompt).replace(/\s+/g, " ").trim().slice(0, 300),
+    snippet: buildJobSnippet(job, attachments),
     ...(delivery ? { delivery } : {}),
     ...(deferredOwnerEntry ? { deferredOwnerEntry } : {}),
   };
@@ -1064,6 +1067,7 @@ function cloneActiveBatchForCheckpoint(batch) {
 function normalizeCheckpointInFlightItem(memberId, raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const triggerPrompt = String(raw.triggerPrompt || "");
+  const attachments = normalizeAttachments(raw.attachments);
   return {
     memberId: String(raw.memberId || memberId || ""),
     memberLabel: String(raw.memberLabel || ""),
@@ -1071,6 +1075,7 @@ function normalizeCheckpointInFlightItem(memberId, raw) {
     triggerPrompt,
     fromLabel: String(raw.fromLabel || "我"),
     ownerEntryId: String(raw.ownerEntryId || ""),
+    ...(attachments.length ? { attachments } : {}),
     replyToForAnswer: raw.replyToForAnswer && typeof raw.replyToForAnswer === "object" ? { ...raw.replyToForAnswer } : null,
     isAutoHandoff: Boolean(raw.isAutoHandoff),
     isVerificationEscalation: Boolean(raw.isVerificationEscalation),
@@ -3844,19 +3849,13 @@ export class CollabChatManager {
         const lastTouch = Number(rt?.lastProgressAt || rt?.startedAt || 0);
         const silentMs = lastTouch > 0 ? Math.max(0, now - lastTouch) : Infinity;
 
+        const initializingSession = Boolean(session && session.alive !== false && session.ready === false);
         let zombieReason = "";
         if (rt?.busy && !isDraining) {
           zombieReason = "成员处于 busy 状态但底层执行循环已不存在（僵尸运行态）";
         } else if (rt?.busy && rt?.inTurn && !rt?.depsWarming && session && session.alive === false && silentMs >= graceMs) {
           zombieReason = "底层 agy 会话进程已意外退出但轮次未收敛（僵尸运行态）";
-        } else if (
-          rt?.busy &&
-          rt?.inTurn &&
-          !rt?.depsWarming &&
-          session &&
-          session.hasPendingTurn === false &&
-          silentMs >= graceMs
-        ) {
+        } else if (rt?.busy && rt?.inTurn && !rt?.depsWarming && !rt?.preparingTurn && !initializingSession && session && session.hasPendingTurn === false && silentMs >= graceMs) {
           zombieReason = "底层会话已无活动请求但成员仍滞留运行态（僵尸运行态）";
         } else if (!rt?.busy && !isDraining && member.status === "running") {
           zombieReason = "成员状态残留为 running 但无活动任务（疑似重启/异常遗留）";
@@ -3901,6 +3900,8 @@ export class CollabChatManager {
 
         targetRt.busy = false;
         targetRt.inTurn = false;
+        targetRt.preparingTurn = false;
+        if (targetRt.turnSeq) targetRt.zombieRecoveredTurnSeq = targetRt.turnSeq;
         targetRt.startedAt = 0;
         targetRt.lastActivity = "";
         targetRt.liveWorkLog = [];
@@ -8085,7 +8086,7 @@ export class CollabChatManager {
           (memberLabel && String(ev.text || "").includes(`@${memberLabel}`));
         if (mentionsMember || (member?.role === "moderator" && mentions.length === 0)) {
           const text = String(ev.text || "").trim().slice(0, 4000);
-          if (text) return { triggerText: text, senderLabel: "我", ownerEntryId: String(ev.id || "") };
+          if (text || (Array.isArray(ev.attachments) && ev.attachments.length > 0)) return { triggerText: text, senderLabel: "我", ownerEntryId: String(ev.id || "") };
         }
       } else if (ev.kind === "member" && Array.isArray(ev.actions) && ev.actions.length > 0) {
         for (const act of ev.actions) {
@@ -8198,14 +8199,18 @@ export class CollabChatManager {
     };
   }
 
+  _attachmentCtx() {
+    return { formatAttachmentsForPrompt, formatChatRefsForPrompt, normalizeAttachments, getChat: (id) => this._getRawChat(id), getChatFilePath: (id) => this.getChatFilePath(id) };
+  }
+
   _buildRetryFailedMessagePrompt(
     chat,
     member,
     failedMsg,
-    { triggerText = "", senderLabel = "我", conversationId = "", planSteps = [], workLogSummary = "" } = {},
+    { triggerText = "", senderLabel = "我", conversationId = "", planSteps = [], workLogSummary = "", attachments = [] } = {},
   ) {
     const failureReason = String(failedMsg?.text || "上次执行异常中断").replace(/\s+/g, " ").trim().slice(0, 400);
-    const cleanOrigTask = String(triggerText || "").trim().slice(0, 4000);
+    const cleanOrigTask = appendMissingAttachmentBlocks(String(triggerText || "").trim().slice(0, 4000), chat, attachments, this._attachmentCtx());
     const normPlanSteps = normalizePlanSteps(planSteps);
     const cleanWorkLogSummary = String(workLogSummary || "").trim();
 
@@ -8315,10 +8320,11 @@ export class CollabChatManager {
       }
     }
 
-    const legacyCtx = !retryMeta?.triggerText ? this._inferLegacyRetryContext(chat, member, msg) : null;
+    const legacyCtx = !retryMeta?.triggerText && !retryMeta?.attachments?.length ? this._inferLegacyRetryContext(chat, member, msg) : null;
     const origTask = String(retryMeta?.triggerText || legacyCtx?.triggerText || "").trim().slice(0, 4000);
     const senderLabel = String(retryMeta?.senderLabel || legacyCtx?.senderLabel || "我").trim().slice(0, 80);
     const ownerEntryId = String(retryMeta?.ownerEntryId || legacyCtx?.ownerEntryId || "");
+    const retryAttachments = resolveJobAttachments(chat, { ownerEntryId, attachments: retryMeta?.attachments }, { normalizeAttachments });
     const workLogSummary = buildWorkLogSummaryForCheckpoint(msg.workLog);
     const planSteps = normalizePlanSteps(retryMeta?.planSteps || []);
     const batchInfo = this._reattachBatchTaskForRetry(chat, member, msg, retryMeta);
@@ -8329,6 +8335,7 @@ export class CollabChatManager {
       conversationId: targetConvId,
       planSteps,
       workLogSummary,
+      attachments: retryAttachments,
     });
 
     this._appendTimeline(chat, {
@@ -8351,7 +8358,8 @@ export class CollabChatManager {
 
     const turnPromise = this._enqueueMemberTurn(chat.id, member.id, {
       triggerPrompt: retryPrompt,
-      originalTriggerPrompt: origTask || retryPrompt,
+      originalTriggerPrompt: origTask,
+      attachments: retryAttachments,
       fromLabel: senderLabel || "我",
       ownerEntryId,
       replyToForAnswer: retryMeta?.replyToForAnswer || null,
@@ -8517,7 +8525,7 @@ export class CollabChatManager {
         const t = new Date(ev.ts || Date.now()).toTimeString().slice(0, 8);
         const who = ev.sender?.label || "系统";
         const sub = ev.subtitle ? `[${ev.subtitle}]` : "";
-        const body = String(ev.text || "").replace(/\s+/g, " ").slice(0, 320);
+        const body = [String(ev.text || "").replace(/\s+/g, " ").slice(0, 320), formatDeltaAttachmentTag(ev.attachments)].filter(Boolean).join(" ");
         lines.push(`  - [${t}] ${who}${sub}: ${body}`);
       }
     }
@@ -9046,7 +9054,8 @@ export class CollabChatManager {
         requestedJobId && !targetQueue.some((item) => item && item.id === requestedJobId)
           ? requestedJobId
           : this._nextId("qjob");
-      const cleanOriginalPrompt = String(originalTriggerPrompt || triggerPrompt || "");
+      const cleanOriginalPrompt =
+        isRetryTurn || isRecoveryTurn ? String(originalTriggerPrompt || "") : String(originalTriggerPrompt || triggerPrompt || "");
       const resolvedQueuedAt =
         Number.isFinite(Number(queuedAt)) && Number(queuedAt) > 0 ? Number(queuedAt) : Date.now();
       const job = {
@@ -9075,7 +9084,7 @@ export class CollabChatManager {
         delivery: normalizeQueueDeliveryMode(delivery),
         deferredOwnerState: deferredOwnerState || null,
         queuedAt: resolvedQueuedAt,
-        snippet: cleanOriginalPrompt.replace(/\s+/g, " ").trim().slice(0, 300),
+        snippet: buildJobSnippet({ snippet: "", originalTriggerPrompt: cleanOriginalPrompt, triggerPrompt }, attachments),
         resolve,
         reject,
       };
@@ -9155,7 +9164,10 @@ export class CollabChatManager {
         rt.aborted = false;
         rt.busy = true;
         rt.inTurn = true;
+        rt.preparingTurn = true;
         rt.turnSeq = ++this._seq;
+        const currentTurnSeq = rt.turnSeq;
+        const isZombieRecovered = () => currentTurnSeq > 0 && rt.zombieRecoveredTurnSeq === currentTurnSeq;
         rt.startedAt = startedAt;
         rt.lastProgressAt = startedAt;
         rt.lastActivity = job.isRecoveryTurn
@@ -9308,7 +9320,7 @@ export class CollabChatManager {
               job.resolve({ interruptedForRestart: true });
               break;
             }
-
+            if (isZombieRecovered()) { job.resolve({ aborted: true, zombieRecovered: true }); break; }
             if (rt.aborted) {
               rt.busy = false;
               rt.inTurn = false;
@@ -9328,6 +9340,8 @@ export class CollabChatManager {
               job.resolve({ aborted: true, deleted: true });
               break;
             }
+            if (isZombieRecovered()) { job.resolve({ aborted: true, zombieRecovered: true }); break; }
+            member.status = "running"; rt.busy = true; rt.inTurn = true; rt.preparingTurn = true;
 
             const memberProvider = normalizeProviderId(member.provider);
             const isExternalProvider = memberProvider !== DEFAULT_PROVIDER_ID;
@@ -9614,7 +9628,9 @@ export class CollabChatManager {
             }
 
             if (verifyAttempts > 0 && repairPrompt) {
-              const origBrief = String(job.originalTriggerPrompt || job.triggerPrompt || "").trim().slice(0, 600);
+              const origBriefBase = String(job.originalTriggerPrompt || job.triggerPrompt || "").trim().slice(0, 600);
+              const jobAtts = !wasPrimedBeforeTurn || resumeFallbackPrompt ? resolveJobAttachments(chat, job, { fallbackItem: job.recoveryItem, normalizeAttachments }) : [];
+              const origBrief = jobAtts.length ? appendMissingAttachmentBlocks(origBriefBase, chat, jobAtts, this._attachmentCtx()) : origBriefBase;
               promptParts.push(
                 `=== 系统完工自检续跑指令（第 ${verifyAttempts}/${maxVerifyAttempts} 次） ===\n` +
                   (origBrief ? `原任务（来自「${job.fromLabel}」）：${origBrief}\n\n` : "") +
@@ -9821,6 +9837,7 @@ export class CollabChatManager {
                   bin: providerRuntime.bin,
                   env: memberEnv,
                 });
+                rt.preparingTurn = false;
                 const adapterRes = await this.providerRegistry.run({
                   provider: memberProvider,
                   prompt: fullPrompt,
@@ -9859,6 +9876,7 @@ export class CollabChatManager {
                 }
               }
             } else {
+              rt.preparingTurn = false;
               result = await session.sendTurn(fullPrompt, this._config.turnTimeoutMs, {
                 idleTimeoutMs: this._config.idleTimeoutMs,
                 onConversationId: (convId) => {
@@ -9874,7 +9892,7 @@ export class CollabChatManager {
               job.resolve({ interruptedForRestart: true });
               break;
             }
-
+            if (isZombieRecovered()) { job.resolve({ aborted: true, zombieRecovered: true }); break; }
             if (rt.aborted) {
               rt.busy = false;
               rt.inTurn = false;
@@ -10506,6 +10524,7 @@ export class CollabChatManager {
               job.resolve({ interruptedForRestart: true });
               break;
             }
+            if (isZombieRecovered()) { job.resolve({ aborted: true, zombieRecovered: true }); break; }
             const errConvId = String(err?.conversationId || activeSession?.conversationId || "").trim();
             if (errConvId) {
               this._recordMemberConversationId(chat, member, errConvId);
@@ -10666,18 +10685,9 @@ export class CollabChatManager {
                 },
               });
               if (job.isRecoveryTurn && job.recoveryItem) {
-                resumeFallbackPrompt = this._buildRecoveryPrompt(chat, member, job.recoveryItem, {
-                  fallbackWithoutResume: true,
-                });
+                resumeFallbackPrompt = this._buildRecoveryPrompt(chat, member, job.recoveryItem, { fallbackWithoutResume: true });
               } else {
-                const origTask = String(job.originalTriggerPrompt || job.triggerPrompt || "");
-                const summaryBlock =
-                  buildWorkLogSummaryForCheckpoint(capturedWorkLog) || String(job.retryWorkLogSummary || "");
-                resumeFallbackPrompt = [
-                  `=== 来自「${job.fromLabel}」的新消息 / 指令（原会话恢复失败，已降级重建上下文） ===`,
-                  origTask,
-                  ...(summaryBlock ? [`\n【中断前已执行步骤摘要】\n${summaryBlock}`] : []),
-                ].join("\n");
+                resumeFallbackPrompt = buildResumeFallbackPrompt(chat, job, { capturedWorkLog, buildWorkLogSummaryForCheckpoint, ...this._attachmentCtx() });
               }
               this._refreshMemberProgress(chat, member);
               this._emitMemberProgressDelta(chat, member);
@@ -10758,16 +10768,16 @@ export class CollabChatManager {
             this._clearCheckpointInFlight(chat, member.id);
             this._emitTerminalMemberProgress(chat, member, rt, terminalProgress);
             this._emitChatBusyMetaDelta(chat);
-            const retryTriggerText = String(job.originalTriggerPrompt || job.triggerPrompt || "").trim().slice(0, 4000);
+            const retryTriggerText = String(job.originalTriggerPrompt || (job.isRetryTurn || job.isRecoveryTurn ? "" : job.triggerPrompt) || "").trim().slice(0, 4000);
+            const retryAttachments = resolveJobAttachments(chat, job, { fallbackItem: job.recoveryItem, normalizeAttachments });
             const retryConvId = String(member.conversationId || errConvId || attemptedResumeId || "").trim();
             const retryPlanSteps = normalizePlanSteps(rt.planSteps);
             const retryMeta = {
               ...(retryTriggerText ? { triggerText: retryTriggerText } : {}),
+              ...(retryAttachments.length ? { attachments: retryAttachments } : {}),
               senderLabel: String(job.fromLabel || "我").trim().slice(0, 80),
               ...(job.ownerEntryId ? { ownerEntryId: String(job.ownerEntryId) } : {}),
-              ...(job.replyToForAnswer && typeof job.replyToForAnswer === "object"
-                ? { replyToForAnswer: { ...job.replyToForAnswer } }
-                : {}),
+              ...(job.replyToForAnswer && typeof job.replyToForAnswer === "object" ? { replyToForAnswer: { ...job.replyToForAnswer } } : {}),
               ...(job.isAutoHandoff ? { isAutoHandoff: true } : {}),
               ...(job.isVerificationEscalation ? { isVerificationEscalation: true } : {}),
               ...(job.modeOverride ? { modeOverride: String(job.modeOverride) } : {}),
@@ -10836,6 +10846,7 @@ export class CollabChatManager {
             job.reject(err);
             break;
           } finally {
+            rt.preparingTurn = false;
             if (activeSession && this._pooledSessionMeta.has(activeSession)) {
               const resolvedConvId = String(member.conversationId || activeSession.conversationId || "").trim();
               const canReuse = Boolean(
@@ -15095,13 +15106,15 @@ export class CollabChatManager {
       delete cp.queues[member.id];
     }
     const existingItem = cp.inFlight[member.id] || null;
+    const attachments = resolveJobAttachments(chat, job, { fallbackItem: job.isRecoveryTurn ? job.recoveryItem : null, normalizeAttachments });
     cp.inFlight[member.id] = {
       memberId: member.id,
       memberLabel: member.label,
       role: member.role,
-      triggerPrompt: String(job.originalTriggerPrompt || job.triggerPrompt || ""),
+      triggerPrompt: resolveCheckpointTriggerPrompt(job),
       fromLabel: String(job.fromLabel || "我"),
       ownerEntryId: String(job.ownerEntryId || ""),
+      ...(attachments.length ? { attachments } : {}),
       replyToForAnswer: job.replyToForAnswer && typeof job.replyToForAnswer === "object" ? { ...job.replyToForAnswer } : null,
       isAutoHandoff: Boolean(job.isAutoHandoff),
       isVerificationEscalation: Boolean(job.isVerificationEscalation),
@@ -15323,19 +15336,16 @@ export class CollabChatManager {
   }
 
   _buildRecoveryPrompt(chat, member, item, { manual = false, fallbackWithoutResume = false } = {}) {
-    const interruptedAtStr = item?.interruptedAt
-      ? new Date(item.interruptedAt).toLocaleString("zh-CN", { hour12: false })
-      : "刚刚";
+    const interruptedAtStr = item?.interruptedAt ? new Date(item.interruptedAt).toLocaleString("zh-CN", { hour12: false }) : "刚刚";
     const reason = item?.interruptedReason || chat?.checkpoint?.reason || "应用关闭或重启导致任务中断";
-    const origTask = String(item?.triggerPrompt || "").trim().slice(0, 4000);
+    const itemAttachments = resolveJobAttachments(chat, item, { normalizeAttachments });
+    const origTask = appendMissingAttachmentBlocks(String(item?.triggerPrompt || "").trim().slice(0, 4000), chat, itemAttachments, this._attachmentCtx());
     const planSteps = normalizePlanSteps(item?.planSteps || []);
     const workLogSummary = String(item?.workLogSummary || "").trim();
     const lastActivity = String(item?.lastActivity || "").trim();
 
     const lines = [
-      manual
-        ? "【系统断点续传 · 手动触发恢复中断任务】"
-        : "【系统断点续传 · 应用重启后自动恢复中断任务】",
+      manual ? "【系统断点续传 · 手动触发恢复中断任务】" : "【系统断点续传 · 应用重启后自动恢复中断任务】",
       `- 中断原因：${reason}`,
       `- 中断时间：${interruptedAtStr}`,
       fallbackWithoutResume
@@ -15599,10 +15609,13 @@ export class CollabChatManager {
       // so checkpoint.queues is never transiently wiped between enqueues.
       if (inFlightItem) {
         const nextResumeAttempts = manual ? 0 : Number(inFlightItem.resumeAttempts || 0) + 1;
-        const recoveryPrompt = this._buildRecoveryPrompt(chat, member, inFlightItem, { manual });
+        const inFlightAttachments = resolveJobAttachments(chat, inFlightItem, { normalizeAttachments });
+        const enrichedItem = inFlightAttachments.length ? { ...inFlightItem, attachments: inFlightAttachments } : inFlightItem;
+        const recoveryPrompt = this._buildRecoveryPrompt(chat, member, enrichedItem, { manual });
         const p = this._enqueueMemberTurn(chat.id, mid, {
           triggerPrompt: recoveryPrompt,
           originalTriggerPrompt: inFlightItem.triggerPrompt,
+          attachments: inFlightAttachments,
           fromLabel: inFlightItem.fromLabel || "系统断点续传",
           ownerEntryId: inFlightItem.ownerEntryId || "",
           replyToForAnswer: inFlightItem.replyToForAnswer || null,
@@ -15617,7 +15630,7 @@ export class CollabChatManager {
           batchTaskSummary: inFlightItem.batchTaskSummary || "",
           isRecoveryTurn: true,
           resumeAttempts: nextResumeAttempts,
-          recoveryItem: inFlightItem,
+          recoveryItem: enrichedItem,
           deferDrain: true,
         });
         p.catch((err) => {
@@ -15628,11 +15641,14 @@ export class CollabChatManager {
 
       for (const qItem of savedQueue) {
         const restoredDeferred = restoreDeferredOwnerStateFromCheckpoint(qItem, sharedDeferredByCommitKey);
+        const qAttachments = resolveJobAttachments(chat, { ...qItem, deferredOwnerState: restoredDeferred }, { normalizeAttachments });
+        const qPrompt = appendMissingAttachmentBlocks(qItem.triggerPrompt, chat, qAttachments, this._attachmentCtx());
         const p = this._enqueueMemberTurn(chat.id, mid, {
           jobId: qItem.id || "",
           queuedAt: Number(qItem.queuedAt || 0),
-          triggerPrompt: qItem.triggerPrompt,
+          triggerPrompt: qPrompt,
           originalTriggerPrompt: qItem.triggerPrompt,
+          attachments: qAttachments,
           fromLabel: qItem.fromLabel || "我",
           ownerEntryId: qItem.ownerEntryId || "",
           replyToForAnswer: qItem.replyToForAnswer || null,
@@ -15870,6 +15886,7 @@ export class CollabChatManager {
       if (isRunning) {
         const liveWorkLog = Array.isArray(rt?.liveWorkLog) && rt.liveWorkLog.length > 0 ? rt.liveWorkLog : [];
         const livePlanSteps = Array.isArray(rt?.planSteps) && rt.planSteps.length > 0 ? rt.planSteps : prevInFlight?.planSteps || [];
+        const prevAtts = normalizeAttachments(prevInFlight?.attachments);
         nextInFlight[member.id] = {
           memberId: member.id,
           memberLabel: member.label,
@@ -15877,6 +15894,7 @@ export class CollabChatManager {
           triggerPrompt: String(prevInFlight?.triggerPrompt || member.currentTask || ""),
           fromLabel: String(prevInFlight?.fromLabel || "我"),
           ownerEntryId: String(prevInFlight?.ownerEntryId || ""),
+          ...(prevAtts.length ? { attachments: prevAtts } : {}),
           replyToForAnswer: prevInFlight?.replyToForAnswer || null,
           isAutoHandoff: Boolean(prevInFlight?.isAutoHandoff),
           isVerificationEscalation: Boolean(prevInFlight?.isVerificationEscalation),

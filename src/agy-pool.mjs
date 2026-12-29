@@ -1888,6 +1888,7 @@ export class AgyStreamSession {
     this._stderrDecoder = new StringDecoder("utf8");
     this._stderr = "";
     this._pendingTurn = null;
+    this._startingTurn = 0;
     this._closedByCaller = false;
     this._closing = false;
     this._killTimer = null;
@@ -1924,7 +1925,7 @@ export class AgyStreamSession {
   }
 
   get hasPendingTurn() {
-    return Boolean(this._pendingTurn);
+    return Boolean(this._pendingTurn || this._startingTurn);
   }
 
   _notifyConversationId(rawId) {
@@ -2326,21 +2327,17 @@ export class AgyStreamSession {
     timeoutMs = 120000,
     { onProgress = null, onConversationId = null, onActivity = null, idleTimeoutMs = 0 } = {},
   ) {
+    this._startingTurn += 1;
+    let startReleased = false;
+    const releaseStart = () => { if (!startReleased) { startReleased = true; this._startingTurn = Math.max(0, this._startingTurn - 1); } };
+    try {
     await this.readyPromise;
-    if (!this.alive || !this.child?.stdin?.writable) {
-      throw new Error("agy stream-json session is not alive");
-    }
-    if (this._pendingTurn) {
-      throw new Error("agy stream-json session already has an in-flight turn");
-    }
+    if (!this.alive || !this.child?.stdin?.writable) throw new Error("agy stream-json session is not alive");
+    if (this._pendingTurn) throw new Error("agy stream-json session already has an in-flight turn");
     this.used = true;
     const convListener = typeof onConversationId === "function" ? onConversationId : null;
     if (convListener && this.conversationId) {
-      try {
-        convListener(this.conversationId);
-      } catch {
-        // Ignore listener error
-      }
+      try { convListener(this.conversationId); } catch {}
     }
 
     let preTurnMaxStepIndex = -1;
@@ -2421,6 +2418,7 @@ export class AgyStreamSession {
       }
 
       this._pendingTurn = pending;
+      releaseStart();
       const payload = JSON.stringify({ event: "user", message: { content: String(content) } }) + "\n";
       this.child.stdin.write(payload, (err) => {
         if (err && this._pendingTurn === pending) {
@@ -2432,6 +2430,7 @@ export class AgyStreamSession {
         }
       });
     });
+    } finally { releaseStart(); }
   }
 
   async abortTurn(reason = "Turn aborted by caller") {
