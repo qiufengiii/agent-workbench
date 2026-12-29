@@ -961,29 +961,194 @@ test("moderator activity-only progress preserves percent=null, skips live progre
   assert.match(verLiveHtml, /自检 1\/2/);
   assert.doesNotMatch(verLiveHtml, /0%|NaN%|data-toggle-live-steps/);
 
-  // 5. Dev phase progress continues to render normally without regression
-  const devMember = {
-    id: "m_dev",
+  // 5. All non-mr_gateway LLM roles (dev/qa/mr_review peer/custom) without planSteps use activity-only UI (no fake checklist)
+  for (const [role, roleTag, label] of [
+    ["dev", "研发", "研发"],
+    ["qa", "测试", "测试"],
+    ["mr_review", "MR评审", "MR评审"],
+    ["custom", "专家", "专家"],
+  ]) {
+    const member = {
+      id: `m_${role}`,
+      role,
+      engine: "agy",
+      roleTag,
+      label,
+      runtime: {
+        busy: true,
+        inTurn: true,
+        startedAt: Date.now() - 4000,
+        lastActivity: "正在读取 src/member-progress.mjs",
+        liveWorkLog: [{ id: "w_r", kind: "tool", state: "running", toolName: "read_file", verb: "Read", target: "src/member-progress.mjs" }],
+        progress: computeMemberProgress({
+          role,
+          engine: "agy",
+          busy: true,
+          lastActivity: "正在读取 src/member-progress.mjs",
+          workLog: [{ kind: "tool", toolName: "read_file", target: "src/member-progress.mjs", state: "done" }],
+        }),
+      },
+    };
+    assert.equal(sb.renderLiveProgressBlockHtml(chat, member), "");
+    const liveHtml = sb.renderLiveMemberBubbleHtml(chat, member);
+    assert.doesNotMatch(liveHtml, /gc-live-progress|准备上下文|勘察代码|路径探索|拉取 Diff|调研分析|0%|NaN%/);
+    const flatLiveHtml = sb.renderLiveMemberBubbleHtml(chat, member, { flatMainStream: true });
+    assert.doesNotMatch(flatLiveHtml, /gc-live-progress|准备上下文|勘察代码|路径探索|拉取 Diff|调研分析|0%|NaN%/);
+    assert.match(flatLiveHtml, /data-live-prog-slot[^>]*><\/div>/);
+    const drawerHtml = sb.renderMemberDrawerProgressHtml(chat, member);
+    assert.match(drawerHtml, /正在读取 src\/member-progress\.mjs/);
+    assert.doesNotMatch(drawerHtml, /0%|NaN%|gc-prog-track|步骤清单|勘察代码|路径探索|拉取 Diff|调研分析/);
+    const tip = sb.getMemberTooltip(member);
+    assert.match(tip, /实时状态: 正在读取 src\/member-progress\.mjs/);
+    assert.doesNotMatch(tip, /进度:|0%|NaN%|第\d+\/\d+步/);
+  }
+
+  // 5b. Dev WITH explicit planSteps renders checklist normally
+  const devWithSteps = {
+    id: "m_dev_steps",
     role: "dev",
+    engine: "agy",
     roleTag: "研发",
     label: "研发",
     runtime: {
       busy: true,
       inTurn: true,
       startedAt: Date.now() - 4000,
-      lastActivity: "正在读取 src/member-progress.mjs",
+      lastActivity: "正在修改 src/member-progress.mjs",
       progress: computeMemberProgress({
         role: "dev",
         busy: true,
-        workLog: [{ kind: "tool", toolName: "read_file", target: "src/member-progress.mjs", state: "done" }],
+        planSteps: [
+          { title: "核对调用方", status: "done" },
+          { title: "移除写死模板", status: "in_progress" },
+          { title: "跑定向单测", status: "pending" },
+        ],
       }),
     },
   };
-  const devLiveHtml = sb.renderLiveProgressBlockHtml(chat, devMember);
-  assert.match(devLiveHtml, /class="gc-live-progress"/);
-  assert.match(devLiveHtml, /<span class="gc-prog-pct">2\/5<\/span>/);
-  assert.doesNotMatch(devLiveHtml, /gc-live-prog-rem|还差|\d+%/);
-  assert.match(devLiveHtml, /勘察代码/);
+  const devStepsHtml = sb.renderLiveProgressBlockHtml(chat, devWithSteps);
+  assert.match(devStepsHtml, /class="gc-live-progress"/);
+  assert.match(devStepsHtml, /<span class="gc-prog-pct">2\/3<\/span>/);
+  assert.match(devStepsHtml, /移除写死模板/);
+
+  // 5c. Legacy source='phase' snapshots are downgraded by normalizeMemberProgress for non-mr_gateway roles
+  const legacyDev = {
+    id: "m_dev_legacy",
+    role: "dev",
+    engine: "agy",
+    roleTag: "研发",
+    label: "研发",
+    runtime: {
+      busy: true,
+      inTurn: true,
+      startedAt: Date.now() - 3000,
+      lastActivity: "正在读取 src/member-progress.mjs",
+      progress: {
+        source: "phase",
+        status: "running",
+        percent: 40,
+        totalSteps: 5,
+        currentStepIndex: 2,
+        currentStepTitle: "勘察代码",
+        currentDetail: "勘察代码",
+        remainingSummary: "还差 3 步",
+        steps: [
+          { title: "准备上下文", status: "done" },
+          { title: "勘察代码", status: "active" },
+        ],
+        updatedAt: 1000,
+      },
+    },
+  };
+  const normLegacy = sb.normalizeMemberProgress(legacyDev);
+  assert.equal(normLegacy.source, "activity");
+  assert.equal(normLegacy.percent, null);
+  assert.deepEqual([...normLegacy.steps], []);
+  assert.equal(normLegacy.totalSteps, 0);
+  assert.equal(normLegacy.currentStepTitle, "");
+  assert.equal(normLegacy.currentDetail, "正在思考…");
+  assert.equal(normLegacy.remainingSummary, "");
+  assert.equal(sb.renderLiveProgressBlockHtml(chat, legacyDev), "");
+  assert.doesNotMatch(sb.renderMemberDrawerProgressHtml(chat, legacyDev), /40%|gc-prog-track|步骤清单|勘察代码/);
+  assert.doesNotMatch(sb.getMemberTooltip(legacyDev), /40%|勘察代码|第2\/5步/);
+
+  // Legacy error snapshot with template currentDetail scrubs template text; real error detail is kept; idle returns source='idle'
+  const legacyDevErr = {
+    id: "m_dev_legacy_err",
+    role: "dev",
+    engine: "agy",
+    roleTag: "研发",
+    label: "研发E",
+    status: "error",
+    runtime: {
+      busy: false,
+      inTurn: false,
+      progress: {
+        source: "phase",
+        status: "error",
+        percent: 40,
+        totalSteps: 5,
+        currentStepIndex: 2,
+        currentStepTitle: "编写修改",
+        currentDetail: "勘察代码",
+        steps: [{ title: "准备上下文", status: "done" }],
+      },
+    },
+  };
+  assert.equal(sb.normalizeMemberProgress(legacyDevErr).currentDetail, "执行失败");
+  const legacyErrDrawer = sb.renderMemberDrawerProgressHtml(chat, legacyDevErr);
+  assert.match(legacyErrDrawer, />执行异常</);
+  assert.doesNotMatch(legacyErrDrawer, /勘察代码|40%|步骤清单/);
+  assert.doesNotMatch(sb.getMemberTooltip(legacyDevErr), /详情: 勘察代码|勘察代码|40%/);
+
+  const legacyDevRealErr = {
+    ...legacyDevErr,
+    runtime: {
+      ...legacyDevErr.runtime,
+      progress: { ...legacyDevErr.runtime.progress, currentDetail: "模拟编译失败" },
+    },
+  };
+  assert.equal(sb.normalizeMemberProgress(legacyDevRealErr).currentDetail, "模拟编译失败");
+  assert.match(sb.renderMemberDrawerProgressHtml(chat, legacyDevRealErr), /模拟编译失败/);
+  assert.match(sb.getMemberTooltip(legacyDevRealErr), /详情: 模拟编译失败/);
+
+  const legacyDevIdle = {
+    ...legacyDevErr,
+    status: "idle",
+    runtime: {
+      busy: false,
+      inTurn: false,
+      progress: { source: "phase", status: "idle", percent: 0, totalSteps: 5, currentDetail: "准备上下文", steps: [] },
+    },
+  };
+  const normIdle = sb.normalizeMemberProgress(legacyDevIdle);
+  assert.equal(normIdle.source, "idle");
+  assert.equal(normIdle.percent, 0);
+  assert.equal(normIdle.currentDetail, "");
+
+  // 5d. mr_gateway progress (source='mr') continues to render real MR steps & progress
+  const mrGatewayMember = {
+    id: "m_mr_gw",
+    role: "mr_review",
+    engine: "mr_gateway",
+    roleTag: "MR评审",
+    label: "MR评审",
+    runtime: {
+      busy: true,
+      inTurn: true,
+      startedAt: Date.now() - 5000,
+      progress: computeMemberProgress({
+        role: "mr_review",
+        engine: "mr_gateway",
+        memberStatus: "reviewing",
+        mr: { currentReviewer: { name: "Reviewer-A" }, round: 0 },
+      }),
+    },
+  };
+  const mrLiveHtml = sb.renderLiveProgressBlockHtml(chat, mrGatewayMember);
+  assert.match(mrLiveHtml, /class="gc-live-progress"/);
+  assert.match(mrLiveHtml, /<span class="gc-prog-pct">2\/5<\/span>/);
+  assert.match(mrLiveHtml, /评审中/);
 
   // 6. No-step progress with real numeric percent still displays percent cleanly
   const pctOnlyHtml = sb.renderLiveProgressBlockHtml(chat, {
@@ -992,4 +1157,99 @@ test("moderator activity-only progress preserves percent=null, skips live progre
   });
   assert.match(pctOnlyHtml, /<span class="gc-prog-pct">45%<\/span>/);
   assert.doesNotMatch(pctOnlyHtml, /data-toggle-live-steps/);
+});
+
+test("workbench overview fallback getProg downgrades legacy phase snapshots and renders activity without percent bar", () => {
+  const wbSrc = readUi("workbench.js");
+  const getProgStart = wbSrc.indexOf("const getProg = (m) => {");
+  const getProgEnd = wbSrc.indexOf("const busyIdSet = new Set(", getProgStart);
+  assert.ok(getProgStart >= 0 && getProgEnd > getProgStart, "workbench getProg fallback block not found");
+  const helperChunk = wbSrc.slice(getProgStart, getProgEnd);
+  const fn = new Function("B", `${helperChunk}\nreturn { getProg, getProgSig };`);
+  const { getProg, getProgSig } = fn(null);
+
+  const legacyDev = {
+    id: "m_dev",
+    role: "dev",
+    engine: "agy",
+    runtime: {
+      busy: true,
+      progress: {
+        source: "phase",
+        status: "running",
+        percent: 60,
+        totalSteps: 5,
+        currentStepIndex: 3,
+        currentStepTitle: "编写修改",
+        currentDetail: "正在编辑 src/a.js",
+        remainingSummary: "还差 2 步",
+        steps: [{ title: "准备上下文", status: "done" }],
+      },
+    },
+  };
+  const downgraded = getProg(legacyDev);
+  assert.equal(downgraded.source, "activity");
+  assert.equal(downgraded.percent, null);
+  assert.deepEqual(downgraded.steps, []);
+  assert.equal(downgraded.currentStepTitle, "");
+  assert.equal(downgraded.remainingSummary, "");
+  assert.equal(downgraded.currentDetail, "正在编辑 src/a.js");
+  assert.match(getProgSig(legacyDev), /^activity::0:running:正在编辑 src\/a\.js:/);
+
+  const mrGateway = {
+    id: "m_mr",
+    role: "mr_review",
+    engine: "mr_gateway",
+    runtime: {
+      busy: true,
+      progress: {
+        source: "mr",
+        status: "running",
+        percent: 35,
+        totalSteps: 5,
+        currentStepIndex: 2,
+        currentStepTitle: "评审中",
+        currentDetail: "Reviewer-A 评审中",
+        remainingSummary: "还差 3 步",
+        steps: [{ title: "通知评审", status: "done" }],
+      },
+    },
+  };
+  assert.equal(getProg(mrGateway).source, "mr");
+  assert.equal(getProg(mrGateway).percent, 35);
+
+  const legacyErrWb = {
+    id: "m_dev_err",
+    role: "dev",
+    engine: "agy",
+    runtime: {
+      busy: false,
+      progress: { source: "phase", status: "error", percent: 40, totalSteps: 5, currentStepTitle: "编写修改", currentDetail: "勘察代码" },
+    },
+  };
+  assert.equal(getProg(legacyErrWb).currentDetail, "执行失败");
+
+  const legacyIdleWb = {
+    id: "m_dev_idle",
+    role: "dev",
+    engine: "agy",
+    runtime: {
+      busy: false,
+      progress: { source: "phase", status: "idle", percent: 0, totalSteps: 5, currentDetail: "准备上下文" },
+    },
+  };
+  const idleWb = getProg(legacyIdleWb);
+  assert.equal(idleWb.source, "idle");
+  assert.equal(idleWb.percent, 0);
+  assert.equal(idleWb.currentDetail, "");
+
+  // computeMembersSig fallback includes source/status/currentDetail/currentStepIndex
+  const sigStart = wbSrc.indexOf("function computeMembersSig(chat)");
+  const sigEnd = wbSrc.indexOf("function renderMembersBody(", sigStart);
+  assert.ok(sigStart >= 0 && sigEnd > sigStart, "computeMembersSig not found");
+  const sigFn = new Function("B", `${wbSrc.slice(sigStart, sigEnd)}\nreturn computeMembersSig;`);
+  const computeMembersSig = sigFn(null);
+  const sigA = computeMembersSig({ id: "c1", members: [{ id: "m1", runtime: { progress: { source: "activity", status: "running", percent: null, currentStepIndex: 0, currentDetail: "读取 A" } } }] });
+  const sigB = computeMembersSig({ id: "c1", members: [{ id: "m1", runtime: { progress: { source: "activity", status: "running", percent: null, currentStepIndex: 0, currentDetail: "读取 B" } } }] });
+  assert.notEqual(sigA, sigB);
 });

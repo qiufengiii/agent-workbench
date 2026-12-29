@@ -1,9 +1,5 @@
 export const ROLE_PHASE_TEMPLATES = Object.freeze({
-  dev: Object.freeze(["准备上下文", "勘察代码", "编写修改", "自测检查", "汇总交付"]),
-  qa: Object.freeze(["准备环境", "路径探索", "实测验证", "异常排查", "输出报告"]),
-  mr_review: Object.freeze(["准备分支", "拉取 Diff", "深度审查", "结论核准"]),
   mr_gateway: Object.freeze(["通知评审", "评审中", "处理意见", "已核准", "已合并"]),
-  custom: Object.freeze(["准备上下文", "调研分析", "执行任务", "汇总交付"]),
 });
 
 const EMPTY_PHASE_TEMPLATE = Object.freeze([]);
@@ -134,11 +130,7 @@ export function getRolePhaseTemplate(role, engine = "agy") {
   if (role === "mr_review" && engine === "mr_gateway") {
     return ROLE_PHASE_TEMPLATES.mr_gateway;
   }
-  if (role === "dev") return ROLE_PHASE_TEMPLATES.dev;
-  if (role === "qa") return ROLE_PHASE_TEMPLATES.qa;
-  if (role === "mr_review") return ROLE_PHASE_TEMPLATES.mr_review;
-  if (role === "moderator") return EMPTY_PHASE_TEMPLATE;
-  return ROLE_PHASE_TEMPLATES.custom;
+  return EMPTY_PHASE_TEMPLATE;
 }
 
 function cleanDetailText(detail) {
@@ -502,92 +494,6 @@ export function classifyWorkLogActivity(workLog = [], lastActivity = "") {
   };
 }
 
-function detectPhaseForRole(role, analysis, { depsWarming = false } = {}) {
-  const { counts, lastEditIdx, lastVerifyIdx, isResponding } = analysis;
-
-  if (role === "dev") {
-    // 0: 准备上下文, 1: 勘察代码, 2: 编写修改, 3: 自测检查, 4: 汇总交付
-    const verifyCount = counts.verify + counts.browser + counts.qa_debug + counts.qa_report;
-    if (depsWarming && counts.tools === 0) {
-      return { phaseIdx: 0, subProgress: 0.45 };
-    }
-    if (isResponding && (verifyCount > 0 || (counts.edit > 0 && counts.tools >= 3) || counts.tools >= 5)) {
-      return { phaseIdx: 4, subProgress: 0.65 };
-    }
-    if (verifyCount > 0 || (counts.edit > 0 && counts.exec > 0 && lastVerifyIdx > lastEditIdx)) {
-      return { phaseIdx: 3, subProgress: Math.min(0.85, 0.3 + verifyCount * 0.2) };
-    }
-    if (counts.edit > 0) {
-      return { phaseIdx: 2, subProgress: Math.min(0.85, 0.28 + counts.edit * 0.18) };
-    }
-    if (counts.read > 0 || counts.exec > 0 || counts.mr_diff > 0) {
-      return { phaseIdx: 1, subProgress: Math.min(0.85, 0.25 + (counts.read + counts.exec) * 0.15) };
-    }
-    return { phaseIdx: 0, subProgress: counts.thinking > 0 ? 0.55 : 0.25 };
-  }
-
-  if (role === "qa") {
-    // 0: 准备环境, 1: 路径探索, 2: 实测验证, 3: 异常排查, 4: 输出报告
-    if (depsWarming && counts.tools === 0) {
-      return { phaseIdx: 0, subProgress: 0.45 };
-    }
-    const verifyTotal = counts.verify + counts.browser + counts.qa_debug + counts.qa_report;
-    if (
-      (counts.qa_report > 0 && verifyTotal >= 2) ||
-      (isResponding && verifyTotal > 0)
-    ) {
-      return { phaseIdx: 4, subProgress: 0.65 };
-    }
-    if (counts.qa_debug > 0 || (counts.errors > 0 && verifyTotal > 0) || verifyTotal >= 4) {
-      return { phaseIdx: 3, subProgress: Math.min(0.85, 0.3 + (counts.qa_debug + counts.errors) * 0.2) };
-    }
-    if (verifyTotal > 0 || counts.exec > 0) {
-      return { phaseIdx: 2, subProgress: Math.min(0.85, 0.3 + (verifyTotal + counts.exec) * 0.16) };
-    }
-    if (counts.read > 0) {
-      return { phaseIdx: 1, subProgress: Math.min(0.85, 0.25 + counts.read * 0.16) };
-    }
-    return { phaseIdx: 0, subProgress: counts.thinking > 0 ? 0.55 : 0.25 };
-  }
-
-  if (role === "mr_review") {
-    // peer_review: 0: 准备分支, 1: 拉取 Diff, 2: 深度审查, 3: 结论核准
-    const verifyCount = counts.verify + counts.browser + counts.qa_debug;
-    if (depsWarming && counts.tools === 0) {
-      return { phaseIdx: 0, subProgress: 0.5 };
-    }
-    if (
-      counts.mr_approve > 0 ||
-      counts.qa_report > 0 ||
-      (isResponding && (counts.mr_diff > 0 || counts.read >= 2 || verifyCount > 0))
-    ) {
-      return { phaseIdx: 3, subProgress: Math.min(0.85, 0.4 + (counts.mr_approve + counts.qa_report) * 0.2) };
-    }
-    if (verifyCount > 0 || (counts.mr_diff > 0 && counts.read > 0) || counts.read >= 2) {
-      return { phaseIdx: 2, subProgress: Math.min(0.85, 0.3 + (counts.read + verifyCount) * 0.15) };
-    }
-    if (counts.mr_diff > 0 || counts.read > 0) {
-      return { phaseIdx: 1, subProgress: Math.min(0.85, 0.35 + (counts.mr_diff + counts.read) * 0.18) };
-    }
-    if (counts.mr_prep > 0) {
-      return { phaseIdx: 0, subProgress: 0.7 };
-    }
-    return { phaseIdx: 0, subProgress: counts.thinking > 0 ? 0.5 : 0.25 };
-  }
-
-  // custom: 0: 准备上下文, 1: 调研分析, 2: 执行任务, 3: 汇总交付
-  if (isResponding && counts.tools >= 2) {
-    return { phaseIdx: 3, subProgress: 0.65 };
-  }
-  if (counts.edit > 0 || counts.verify > 0 || counts.exec > 0) {
-    return { phaseIdx: 2, subProgress: Math.min(0.85, 0.3 + (counts.edit + counts.verify + counts.exec) * 0.16) };
-  }
-  if (counts.read > 0) {
-    return { phaseIdx: 1, subProgress: Math.min(0.85, 0.3 + counts.read * 0.18) };
-  }
-  return { phaseIdx: 0, subProgress: counts.thinking > 0 ? 0.55 : 0.25 };
-}
-
 function buildStepsFromTemplate(template, activeIdx, mode = "running") {
   return template.map((title, idx) => {
     if (mode === "done") return { title, status: "done" };
@@ -776,7 +682,11 @@ function computeFromChecklist({
     const remainingAfterCurrent = Math.max(0, remainingSteps - 1);
     const fallbackPct = Math.min(96, Math.round((completedSteps / totalSteps) * 100));
     const prevPct =
-      prevProgress && typeof prevProgress.percent === "number" && prevProgress.percent > 0 && prevProgress.percent < 100
+      prevProgress &&
+      prevProgress.source === "steps" &&
+      typeof prevProgress.percent === "number" &&
+      prevProgress.percent > 0 &&
+      prevProgress.percent < 100
         ? Math.min(96, Math.round(prevProgress.percent))
         : fallbackPct;
 
@@ -836,113 +746,38 @@ function computeFromChecklist({
   };
 }
 
-function computeFromPhase({
-  role = "custom",
-  engine = "agy",
-  terminalState = "",
-  depsWarming = false,
-  lastActivity = "",
-  detail = "",
-  workLog = [],
-  prevProgress = null,
-  now = Date.now(),
-}) {
-  const template = getRolePhaseTemplate(role, engine);
-  const totalSteps = template.length;
-
-  if (terminalState === "done") {
-    const steps = buildStepsFromTemplate(template, totalSteps - 1, "done");
-    return {
-      percent: 100,
-      source: "phase",
-      status: "done",
-      currentStepIndex: totalSteps,
-      totalSteps,
-      completedSteps: totalSteps,
-      remainingSteps: 0,
-      remainingAfterCurrent: 0,
-      currentStepTitle: template[totalSteps - 1],
-      currentDetail: cleanDetailText(detail || "已完成"),
-      remainingSummary: `已完成全部 ${totalSteps} 步`,
-      steps,
-      updatedAt: now,
-    };
-  }
-
-  const analysis = classifyWorkLogActivity(workLog, lastActivity);
-  const detected = detectPhaseForRole(role, analysis, { depsWarming });
-  const prevWasSamePhaseRunning =
-    prevProgress &&
-    prevProgress.source === "phase" &&
-    prevProgress.status === "running" &&
-    prevProgress.totalSteps === totalSteps;
-  const prevPhaseIdx = prevWasSamePhaseRunning ? Math.max(0, Number(prevProgress.currentStepIndex || 1) - 1) : 0;
-  const phaseIdx = Math.min(totalSteps - 1, Math.max(prevPhaseIdx, detected.phaseIdx));
-
-  if (terminalState === "error" || terminalState === "aborted") {
-    const stopIdx =
-      prevProgress && prevProgress.source === "phase" && prevProgress.currentStepIndex > 0
-        ? Math.min(totalSteps - 1, Math.max(phaseIdx, prevProgress.currentStepIndex - 1))
-        : phaseIdx;
-    const steps = buildStepsFromTemplate(template, stopIdx, terminalState);
-    const completedSteps = stopIdx;
-    const remainingSteps = Math.max(0, totalSteps - completedSteps);
-    const remainingAfterCurrent = Math.max(0, remainingSteps - 1);
-    const fallbackPct = Math.min(95, Math.max(5, Math.round(((stopIdx + 0.35) / totalSteps) * 100)));
-    const prevPct =
-      prevProgress && typeof prevProgress.percent === "number" && prevProgress.percent > 0 && prevProgress.percent < 100
-        ? Math.min(95, Math.round(prevProgress.percent))
-        : fallbackPct;
-    return {
-      percent: Math.max(fallbackPct, prevPct),
-      source: "phase",
-      status: terminalState,
-      currentStepIndex: stopIdx + 1,
-      totalSteps,
-      completedSteps,
-      remainingSteps,
-      remainingAfterCurrent,
-      currentStepTitle: template[stopIdx],
-      currentDetail: cleanDetailText(detail || lastActivity || (terminalState === "aborted" ? "已中止" : "执行失败")),
-      remainingSummary:
-        terminalState === "aborted"
-          ? `已中止于「${template[stopIdx]}」，还差 ${remainingSteps} 步`
-          : `中断于「${template[stopIdx]}」，还差 ${remainingSteps} 步`,
-      steps,
-      updatedAt: now,
-    };
-  }
-
-  // Running state — smooth monotonic percentage capped at 95%
-  const stepShare = 100 / totalSteps;
-  const effectiveSub =
-    phaseIdx > detected.phaseIdx
-      ? Math.min(0.85, 0.35 + Math.min(0.5, analysis.counts.tools * 0.05))
-      : detected.subProgress;
-  const rawPercent = Math.round((phaseIdx + effectiveSub) * stepShare);
-  const prevPct = prevWasSamePhaseRunning ? Math.round(Number(prevProgress.percent || 0)) : 0;
-  const percent = Math.min(95, Math.max(5, prevPct, rawPercent));
-
-  const steps = buildStepsFromTemplate(template, phaseIdx, "running");
-  const completedSteps = phaseIdx;
-  const remainingSteps = Math.max(0, totalSteps - completedSteps);
-  const remainingAfterCurrent = Math.max(0, remainingSteps - 1);
-
+function createIdleProgress() {
   return {
-    percent,
-    source: "phase",
-    status: "running",
-    currentStepIndex: phaseIdx + 1,
-    totalSteps,
-    completedSteps,
-    remainingSteps,
-    remainingAfterCurrent,
-    currentStepTitle: template[phaseIdx],
-    currentDetail: cleanDetailText(detail || lastActivity || template[phaseIdx]),
-    remainingSummary: buildRemainingSummaryForRunning(steps, phaseIdx, remainingSteps, remainingAfterCurrent),
-    steps,
-    updatedAt: now,
+    percent: 0,
+    source: "idle",
+    status: "idle",
+    currentStepIndex: 0,
+    totalSteps: 0,
+    completedSteps: 0,
+    remainingSteps: 0,
+    remainingAfterCurrent: 0,
+    currentStepTitle: "",
+    currentDetail: "",
+    remainingSummary: "",
+    steps: [],
+    updatedAt: 0,
   };
+}
+
+const LEGACY_PHASE_TITLES = new Set([
+  "准备上下文", "勘察代码", "编写修改", "自测检查", "汇总交付",
+  "准备环境", "路径探索", "实测验证", "异常排查", "输出报告",
+  "准备分支", "拉取 Diff", "深度审查", "结论核准",
+  "调研分析", "执行任务",
+]);
+
+function scrubLegacyPhaseDetail(progress) {
+  const detail = String(progress?.currentDetail || "").trim();
+  if (!detail) return "";
+  const title = String(progress?.currentStepTitle || "").trim();
+  if (title && detail === title) return "";
+  if (LEGACY_PHASE_TITLES.has(detail)) return "";
+  return detail;
 }
 
 function computeActivityProgress({
@@ -954,13 +789,17 @@ function computeActivityProgress({
 } = {}) {
   let currentDetail = "";
   if (status === "queued") {
-    currentDetail = cleanDetailText(detail || `排队等待处理（${pendingCount} 条待处理）`);
+    currentDetail = cleanDetailText(
+      detail || (pendingCount > 0 ? `排队等待处理（${pendingCount} 条待处理）` : "排队等待处理"),
+    );
   } else if (status === "done") {
     currentDetail = cleanDetailText(detail || "已完成");
   } else if (status === "aborted") {
     currentDetail = cleanDetailText(detail || lastActivity || "已中止");
   } else if (status === "error") {
     currentDetail = cleanDetailText(detail || lastActivity || "执行失败");
+  } else if (status === "idle") {
+    currentDetail = cleanDetailText(detail);
   } else {
     currentDetail = cleanDetailText(detail || lastActivity || "正在思考…");
   }
@@ -982,7 +821,30 @@ function computeActivityProgress({
 }
 
 /**
- * Pure dual-engine progress computation for any collaboration chat member.
+ * Downgrade legacy persisted/in-flight `source: "phase"` snapshots for non-mr_gateway roles.
+ */
+export function sanitizeMemberProgress(progress, { role = "custom", engine = "agy", now = Date.now() } = {}) {
+  if (!progress || typeof progress !== "object") return null;
+  const isMrGateway = role === "mr_review" && engine === "mr_gateway";
+  if (!isMrGateway && progress.source === "phase") {
+    const st = String(progress.status || "idle").toLowerCase();
+    if (st === "idle") return createIdleProgress();
+    return computeActivityProgress({
+      status: st,
+      detail: scrubLegacyPhaseDetail(progress),
+      now: progress.updatedAt || now,
+    });
+  }
+  return {
+    ...progress,
+    steps: Array.isArray(progress.steps) ? progress.steps.map((s) => ({ ...s })) : [],
+  };
+}
+
+/**
+ * Pure progress computation for any collaboration chat member.
+ * Only `mr_review` with `engine === "mr_gateway"` uses MR lifecycle phase mapping;
+ * all LLM roles use explicit `planSteps` (`source: "steps"`) or real `activity` (`source: "activity"`).
  */
 export function computeMemberProgress({
   role = "custom",
@@ -990,10 +852,10 @@ export function computeMemberProgress({
   memberStatus = "idle",
   busy = false,
   inTurn = false,
-  depsWarming = false,
+  depsWarming = false, // eslint-disable-line no-unused-vars
   lastActivity = "",
   detail = "",
-  workLog = [],
+  workLog = [], // eslint-disable-line no-unused-vars
   planSteps = null,
   prevProgress = null,
   pendingCount = 0,
@@ -1009,7 +871,6 @@ export function computeMemberProgress({
 
   const normalizedSteps = normalizePlanSteps(planSteps);
   const isRunning = Boolean(busy || inTurn) && !terminalState;
-  const isModerator = role === "moderator";
 
   // 2. Explicit terminal transition (done / error / aborted)
   if (terminalState === "done" || terminalState === "error" || terminalState === "aborted") {
@@ -1023,23 +884,10 @@ export function computeMemberProgress({
         now,
       });
     }
-    if (isModerator) {
-      return computeActivityProgress({
-        status: terminalState,
-        lastActivity,
-        detail,
-        now,
-      });
-    }
-    return computeFromPhase({
-      role,
-      engine,
-      terminalState,
-      depsWarming,
+    return computeActivityProgress({
+      status: terminalState,
       lastActivity,
       detail,
-      workLog,
-      prevProgress,
       now,
     });
   }
@@ -1056,56 +904,23 @@ export function computeMemberProgress({
         now,
       });
     }
-    if (isModerator) {
-      return computeActivityProgress({
-        status: "running",
-        lastActivity,
-        detail,
-        now,
-      });
-    }
-    return computeFromPhase({
-      role,
-      engine,
-      terminalState: "",
-      depsWarming,
+    return computeActivityProgress({
+      status: "running",
       lastActivity,
       detail,
-      workLog,
-      prevProgress,
       now,
     });
   }
 
   // 4. Not running, but has queued work waiting to execute
   if (Number(pendingCount) > 0) {
-    if (isModerator) {
-      return computeActivityProgress({
-        status: "queued",
-        lastActivity,
-        detail,
-        pendingCount: Number(pendingCount),
-        now,
-      });
-    }
-    const template = getRolePhaseTemplate(role, engine);
-    const steps = buildStepsFromTemplate(template, 0, "queued");
-    const totalSteps = steps.length;
-    return {
-      percent: 0,
-      source: "phase",
+    return computeActivityProgress({
       status: "queued",
-      currentStepIndex: 0,
-      totalSteps,
-      completedSteps: 0,
-      remainingSteps: totalSteps,
-      remainingAfterCurrent: totalSteps,
-      currentStepTitle: template[0] || "",
-      currentDetail: `排队等待执行（${pendingCount} 条待处理）`,
-      remainingSummary: `排队中，待开始（共 ${totalSteps} 步）`,
-      steps,
-      updatedAt: now,
-    };
+      lastActivity,
+      detail,
+      pendingCount: Number(pendingCount),
+      now,
+    });
   }
 
   // 5. Idle — preserve last terminal progress snapshot if one exists (done/error/aborted)
@@ -1114,43 +929,20 @@ export function computeMemberProgress({
     typeof prevProgress === "object" &&
     (prevProgress.status === "done" || prevProgress.status === "error" || prevProgress.status === "aborted")
   ) {
-    if (isModerator && prevProgress.source === "phase") {
-      return computeActivityProgress({
-        status: prevProgress.status,
-        detail: prevProgress.currentDetail,
-        now: prevProgress.updatedAt || now,
-      });
-    }
-    return {
-      ...prevProgress,
-      steps: Array.isArray(prevProgress.steps) ? prevProgress.steps.map((s) => ({ ...s })) : [],
-    };
+    return sanitizeMemberProgress(prevProgress, { role, engine, now });
   }
 
   // 6. Never-run fresh idle member
-  return {
-    percent: 0,
-    source: "idle",
-    status: "idle",
-    currentStepIndex: 0,
-    totalSteps: 0,
-    completedSteps: 0,
-    remainingSteps: 0,
-    remainingAfterCurrent: 0,
-    currentStepTitle: "",
-    currentDetail: "",
-    remainingSummary: "",
-    steps: [],
-    updatedAt: 0,
-  };
+  return createIdleProgress();
 }
 
 /**
  * Concise inline summary for moderator context snapshot `[当前群成员]`.
- * Example: `65% · 第3/5步: 编写修改, 还差2步`
+ * Example (explicit planSteps / mr_gateway): `49% · 第3/5步: 接入事件推送, 还差2步`
  */
 export function formatProgressInlineSummary(progress) {
-  if (!progress || typeof progress !== "object") return "";
+  progress = sanitizeMemberProgress(progress);
+  if (!progress) return "";
   if (progress.source === "idle" || progress.status === "idle") {
     if (progress.source === "mr" && progress.totalSteps > 0) {
       return `${progress.percent}% · 第${progress.currentStepIndex}/${progress.totalSteps}步: ${progress.currentStepTitle} (已暂停)`;

@@ -4697,13 +4697,45 @@
     const diffSum = getLatestChatDiffSummary(chat, cs);
     const batch = progress.batchSummary;
 
-    const getProg = (m) => (B?.normalizeMemberProgress ? B.normalizeMemberProgress(m) : m?.runtime?.progress || null);
+    const getProg = (m) => {
+      if (B?.normalizeMemberProgress) return B.normalizeMemberProgress(m);
+      const raw = m?.runtime?.progress;
+      if (!raw || typeof raw !== "object") return null;
+      const isMrGateway = m?.role === "mr_review" && m?.engine === "mr_gateway";
+      if (raw.source === "phase" && !isMrGateway) {
+        const st = String(raw.status || "idle").trim() || "idle";
+        if (st === "idle") {
+          return { percent: 0, source: "idle", status: "idle", currentStepIndex: 0, totalSteps: 0, completedSteps: 0, remainingSteps: 0, remainingAfterCurrent: 0, currentStepTitle: "", currentDetail: "", remainingSummary: "", steps: [], updatedAt: 0 };
+        }
+        const legacyTitles = new Set(["准备上下文", "勘察代码", "编写修改", "自测检查", "汇总交付", "准备环境", "路径探索", "实测验证", "异常排查", "输出报告", "准备分支", "拉取 Diff", "深度审查", "结论核准", "调研分析", "执行任务"]);
+        const rawDetail = String(raw.currentDetail || "").trim();
+        const rawTitle = String(raw.currentStepTitle || "").trim();
+        const cleanDetail = rawDetail && rawDetail !== rawTitle && !legacyTitles.has(rawDetail) ? rawDetail : "";
+        const fallbackDetail = st === "queued" ? "排队等待处理" : st === "done" ? "已完成" : st === "aborted" ? "已中止" : st === "error" ? "执行失败" : "正在思考…";
+        return {
+          ...raw,
+          percent: null,
+          source: "activity",
+          status: st,
+          currentStepIndex: 0,
+          totalSteps: 0,
+          completedSteps: 0,
+          remainingSteps: 0,
+          remainingAfterCurrent: 0,
+          currentStepTitle: "",
+          currentDetail: cleanDetail || fallbackDetail,
+          remainingSummary: "",
+          steps: [],
+        };
+      }
+      return raw;
+    };
     const getVer = (m) => (B?.normalizeMemberVerification ? B.normalizeMemberVerification(m) : m?.runtime?.verification || null);
     const getProgSig = (m) => {
       if (B?.computeMemberProgressSig) return B.computeMemberProgressSig(m);
-      const p = m?.runtime?.progress;
+      const p = getProg(m);
       const v = m?.runtime?.verification;
-      return `${p?.percent ?? ""}:${p?.currentStepIndex || 0}:${p?.status || ""}:${p?.remainingSummary || ""}:${v?.status || ""}:${v?.attempts || 0}`;
+      return `${p?.source || ""}:${p?.percent ?? ""}:${p?.currentStepIndex || 0}:${p?.status || ""}:${p?.currentDetail || ""}:${p?.remainingSummary || ""}:${v?.status || ""}:${v?.attempts || 0}`;
     };
 
     const busyIdSet = new Set(progress.busyMembers.map((m) => m.id));
@@ -12616,7 +12648,8 @@
       ts,
       ...(chat.members || []).map(
         (m) => {
-          const pSig = B?.computeMemberProgressSig ? B.computeMemberProgressSig(m) : `${m.runtime?.progress?.percent ?? ""}:${m.runtime?.verification?.status || ""}`;
+          const p = m.runtime?.progress;
+          const pSig = B?.computeMemberProgressSig ? B.computeMemberProgressSig(m) : `${p?.source || ""}:${p?.status || ""}:${p?.percent ?? ""}:${p?.currentStepIndex || 0}:${p?.currentDetail || ""}:${m.runtime?.verification?.status || ""}`;
           const stepsOpen = B?.state?.drawerStepsExpanded?.has(`${chat.id}:${m.id}`) ? 1 : 0;
           return `${m.id}:${m.label}:${m.specialty || ""}:${(m.ownedPaths || []).join(";")}:${m.currentTask || ""}:${m.dynamic ? 1 : 0}:${m.allocatedBy || ""}:${m.allocationReason || ""}:${m.isolateWorktree ? 1 : 0}:${m.worktreePath || ""}:${m.instanceIndex || 0}:${m.status}:${m.runtime?.busy ? 1 : 0}:${m.runtime?.pendingCount || 0}:${m.runtime?.lastActivity || ""}:${m.runtime?.activeBatchId || ""}:${m.effectiveModel || ""}:${m.effort || ""}:${m.mode || ""}:${m.effectiveCwd || ""}:${m.mr?.round || 0}:${m.mr?.autoMerge ? 1 : 0}:${m.mr?.checkpointsSummary?.checkedAt || 0}:${stepsOpen}:${pSig}`;
         },

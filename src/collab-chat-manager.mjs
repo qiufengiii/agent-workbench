@@ -41,7 +41,12 @@ import {
 } from "./collab/deferred-owner-message.mjs";
 import { resolveProjectGroup } from "./project-grouping.mjs";
 import { WORKSPACE_NONE, invalidateDirCache, isExistingDir, isPathInsideFolder, normalizeWorkspaceFolderPath } from "./workspace-store.mjs";
-import { computeMemberProgress, formatProgressInlineSummary, normalizePlanSteps } from "./member-progress.mjs";
+import {
+  computeMemberProgress,
+  formatProgressInlineSummary,
+  normalizePlanSteps,
+  sanitizeMemberProgress,
+} from "./member-progress.mjs";
 import {
   DEFAULT_VERIFY_MAX_ATTEMPTS,
   automationCreationIntent,
@@ -3169,7 +3174,10 @@ export class CollabChatManager {
 
   _emitTerminalMemberProgress(chat, member, rt, progressOverride = null) {
     if (!this._isChatLive(chat) || !member) return;
-    const progress = progressOverride || this._refreshMemberProgress(chat, member);
+    const progress = sanitizeMemberProgress(progressOverride || this._refreshMemberProgress(chat, member), {
+      role: member.role,
+      engine: member.engine,
+    });
     const key = this._runtimeKey(chat.id, member.id);
     const pendingQueue = this._queues.get(key) || [];
     this._emit("member_progress", {
@@ -3237,7 +3245,7 @@ export class CollabChatManager {
       activeBatchId: rt.activeBatchId || null,
       pendingCount: pendingQueue.length,
       pendingJobs: pendingQueue.slice(0, 12).map((j, index) => this._formatQueuedJobForApi(j, index)),
-      progress: rt.progress || null,
+      progress: sanitizeMemberProgress(rt.progress, { role: member.role, engine: member.engine }),
       workLog: Array.isArray(rt.liveWorkLog) ? rt.liveWorkLog : [],
       planSteps: Array.isArray(rt.planSteps) ? rt.planSteps : [],
       usage: rt.liveUsage || member.lastUsage || null,
@@ -4646,13 +4654,15 @@ export class CollabChatManager {
     const effectiveProvider = m.engine === "agy" ? normalizeProviderId(m.provider) : String(m.provider || "");
     const effectivePermissionMode = m.engine === "agy" ? this._getEffectivePermissionMode(chat, m) : "";
     const progress =
-      m.engine === "mr_gateway"
+      m.role === "mr_review" && m.engine === "mr_gateway"
         ? this._computeMemberProgress(chat, m)
         : rt.busy
-          ? rt.progress || this._computeMemberProgress(chat, m)
+          ? rt.progress && rt.progress.source !== "phase"
+            ? rt.progress
+            : this._computeMemberProgress(chat, m)
           : pendingCount > 0
             ? this._computeMemberProgress(chat, m, { busy: false, inTurn: false, pendingCount })
-            : rt.progress
+            : rt.progress && rt.progress.source !== "phase"
               ? {
                   ...rt.progress,
                   steps: Array.isArray(rt.progress.steps) ? rt.progress.steps.map((s) => ({ ...s })) : [],
@@ -9120,7 +9130,7 @@ export class CollabChatManager {
           ? `${member.label} 正在从断点恢复上下文并继续执行...`
           : job.isRetryTurn
             ? `${member.label} 正在继续原对话重试执行...`
-            : `${member.label} 正在思考与准备上下文...`;
+            : `${member.label} 正在思考...`;
         rt.liveWorkLog = [];
         rt.planSteps = [];
         rt.progress = null;
@@ -9572,7 +9582,10 @@ export class CollabChatManager {
               chat,
               member,
               excludeMsgId: job.ownerEntryId || "",
-              runtimeLookup: (cid, mid) => this._runtimes.get(this._runtimeKey(cid, mid)),
+              runtimeLookup: (cid, mid) => {
+                const r = this._runtimes.get(this._runtimeKey(cid, mid));
+                return r?.progress?.source === "phase" ? { ...r, progress: sanitizeMemberProgress(r.progress, chat.members?.find((x) => x?.id === mid)) } : r;
+              },
               queueLookup: (cid, mid) => (this._queues.get(this._runtimeKey(cid, mid)) || []).length,
               workspace,
               activeWatches: activeBrowserWatches,
@@ -9718,13 +9731,20 @@ export class CollabChatManager {
                   rt.planSteps = normSteps;
                 }
               }
-              const prevPct = rt.progress?.percent ?? -1;
+              const prevPct = rt.progress?.percent ?? null;
               const prevIdx = rt.progress?.currentStepIndex ?? -1;
+              const prevSource = rt.progress?.source || "";
+              const prevStatus = rt.progress?.status || "";
+              const prevDetail = rt.progress?.currentDetail || "";
               const nextProgress = this._refreshMemberProgress(chat, member);
+              const nextPct = nextProgress?.percent ?? null;
               const meaningfulChange =
                 planStepsChanged ||
                 workLogGrew ||
-                nextProgress?.percent !== prevPct ||
+                nextProgress?.source !== prevSource ||
+                nextProgress?.status !== prevStatus ||
+                nextProgress?.currentDetail !== prevDetail ||
+                nextPct !== prevPct ||
                 nextProgress?.currentStepIndex !== prevIdx;
               const now = Date.now();
               let completedToolCount = 0;
