@@ -8889,6 +8889,7 @@ function bindMemberInterruptButtons(rootEl, chat) {
 
 // ==================== Member Progress & Completion Verification Helpers ====================
 
+const LEGACY_PHASE_TITLES = new Set(["准备上下文", "勘察代码", "编写修改", "自测检查", "汇总交付", "准备环境", "路径探索", "实测验证", "异常排查", "输出报告", "准备分支", "拉取 Diff", "深度审查", "结论核准", "调研分析", "执行任务"]);
 function normalizeMemberProgress(member) {
   const raw = member?.runtime?.progress;
   if (!raw || typeof raw !== "object") return null;
@@ -8919,6 +8920,17 @@ function normalizeMemberProgress(member) {
         })
     : [];
   const source = String(raw.source || "idle");
+  const isMrGateway = member?.role === "mr_review" && member?.engine === "mr_gateway";
+  if (source === "phase" && !isMrGateway) {
+    if (status === "idle") {
+      return { percent: 0, source: "idle", status: "idle", currentStepIndex: 0, totalSteps: 0, completedSteps: 0, remainingSteps: 0, remainingAfterCurrent: 0, currentStepTitle: "", currentDetail: "", remainingSummary: "", steps: [], updatedAt: 0 };
+    }
+    const rawDetail = String(raw.currentDetail || "").trim();
+    const rawTitle = String(raw.currentStepTitle || "").trim();
+    const cleanDetail = rawDetail && rawDetail !== rawTitle && !LEGACY_PHASE_TITLES.has(rawDetail) ? rawDetail : "";
+    const fallbackDetail = status === "queued" ? "排队等待处理" : status === "done" ? "已完成" : status === "aborted" ? "已中止" : status === "error" ? "执行失败" : "正在思考…";
+    return { percent: null, source: "activity", status, currentStepIndex: 0, totalSteps: 0, completedSteps: 0, remainingSteps: 0, remainingAfterCurrent: 0, currentStepTitle: "", currentDetail: cleanDetail || fallbackDetail, remainingSummary: "", steps: [], updatedAt: Number(raw.updatedAt) || 0 };
+  }
   return {
     percent: source === "activity" && steps.length === 0 ? null : pct,
     source,

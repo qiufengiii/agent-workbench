@@ -11,6 +11,7 @@ import {
   formatProgressInlineSummary,
   getRolePhaseTemplate,
   normalizePlanSteps,
+  sanitizeMemberProgress,
 } from "../src/member-progress.mjs";
 import {
   AgyStreamSession,
@@ -18,6 +19,7 @@ import {
   isPlanStepsToolName,
 } from "../src/agy-pool.mjs";
 import { CollabChatManager } from "../src/collab-chat-manager.mjs";
+import { ContextDeltaTracker } from "../src/collab/context-delta.mjs";
 
 function makeTempDir(prefix = "wb-progress-test-") {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -145,161 +147,311 @@ test("Exact checklist mode (source='steps') computes accurate percent, active st
   assert.match(pAbort.remainingSummary, /已中止/);
 });
 
-test("Role phase fallback state machine covers dev/qa/mr_review/custom and guarantees monotonic non-regressing percent", () => {
-  // Dev 5-step progression + strict monotonicity when edit happens after verify
-  const dev1 = computeMemberProgress({
+test("All LLM roles (dev/qa/mr_review peer/custom/moderator) use real activity progress without hardcoded phase templates", () => {
+  // Only mr_gateway retains a role phase template
+  assert.deepEqual(Object.keys(ROLE_PHASE_TEMPLATES), ["mr_gateway"]);
+  for (const [role, engine] of [
+    ["dev", "agy"],
+    ["qa", "agy"],
+    ["mr_review", "agy"],
+    ["mr_review", "peer_review"],
+    ["custom", "agy"],
+    ["moderator", "agy"],
+  ]) {
+    assert.deepEqual(getRolePhaseTemplate(role, engine), [], `${role}/${engine} must have no phase template`);
+
+    // Running (empty workLog, depsWarming, and active workLog)
+    const runEmpty = computeMemberProgress({ role, engine, busy: true, depsWarming: true, workLog: [] });
+    assert.equal(runEmpty.source, "activity");
+    assert.equal(runEmpty.status, "running");
+    assert.equal(runEmpty.percent, null);
+    assert.deepEqual(runEmpty.steps, []);
+    assert.equal(runEmpty.totalSteps, 0);
+    assert.equal(runEmpty.currentStepIndex, 0);
+    assert.equal(runEmpty.currentStepTitle, "");
+    assert.equal(runEmpty.remainingSummary, "");
+
+    const runWithLog = computeMemberProgress({
+      role,
+      engine,
+      busy: true,
+      lastActivity: "正在读取 src/app.js",
+      workLog: [
+        { kind: "tool", toolName: "read_file", target: "src/app.js", state: "done" },
+        { kind: "tool", toolName: "edit_file", target: "src/app.js", state: "done" },
+        { kind: "tool", toolName: "run_command", rawCommand: "node --test test/app.test.mjs", state: "done" },
+      ],
+      prevProgress: runEmpty,
+    });
+    assert.equal(runWithLog.source, "activity");
+    assert.equal(runWithLog.status, "running");
+    assert.equal(runWithLog.percent, null);
+    assert.deepEqual(runWithLog.steps, []);
+    assert.equal(runWithLog.currentDetail, "正在读取 src/app.js");
+    assert.equal(formatProgressInlineSummary(runWithLog), "正在读取 src/app.js");
+    assert.doesNotMatch(formatProgressInlineSummary(runWithLog), /%|第\d+\/\d+步/);
+
+    // Queued
+    const queued = computeMemberProgress({ role, engine, busy: false, pendingCount: 2 });
+    assert.equal(queued.source, "activity");
+    assert.equal(queued.status, "queued");
+    assert.equal(queued.percent, null);
+    assert.deepEqual(queued.steps, []);
+    assert.equal(queued.currentDetail, "排队等待处理（2 条待处理）");
+    assert.equal(formatProgressInlineSummary(queued), "排队中");
+
+    // Done + idle-after-done
+    const done = computeMemberProgress({ role, engine, busy: false, terminalState: "done", prevProgress: runWithLog });
+    assert.equal(done.source, "activity");
+    assert.equal(done.status, "done");
+    assert.equal(done.percent, null);
+    assert.deepEqual(done.steps, []);
+    assert.equal(formatProgressInlineSummary(done), "");
+
+    const idleAfterDone = computeMemberProgress({ role, engine, busy: false, pendingCount: 0, prevProgress: done });
+    assert.equal(idleAfterDone.source, "activity");
+    assert.equal(idleAfterDone.status, "done");
+    assert.equal(idleAfterDone.percent, null);
+    assert.deepEqual(idleAfterDone.steps, []);
+
+    // Aborted & error
+    const aborted = computeMemberProgress({
+      role,
+      engine,
+      busy: false,
+      terminalState: "aborted",
+      detail: "用户手动中止",
+      prevProgress: runWithLog,
+    });
+    assert.equal(aborted.source, "activity");
+    assert.equal(aborted.status, "aborted");
+    assert.equal(aborted.percent, null);
+    assert.deepEqual(aborted.steps, []);
+    assert.equal(aborted.currentDetail, "用户手动中止");
+    assert.equal(formatProgressInlineSummary(aborted), "已中止: 用户手动中止");
+
+    const errored = computeMemberProgress({
+      role,
+      engine,
+      busy: false,
+      terminalState: "error",
+      detail: "执行超时",
+      prevProgress: runWithLog,
+    });
+    assert.equal(errored.source, "activity");
+    assert.equal(errored.status, "error");
+    assert.equal(errored.percent, null);
+    assert.deepEqual(errored.steps, []);
+    assert.equal(errored.currentDetail, "执行超时");
+    assert.equal(formatProgressInlineSummary(errored), "执行失败: 执行超时");
+
+    // Explicit planSteps still produce real checklist (source='steps')
+    const withSteps = computeMemberProgress({
+      role,
+      engine,
+      busy: true,
+      lastActivity: "执行真实步骤",
+      planSteps: [
+        { title: "核对代码", status: "done" },
+        { title: "实现改动", status: "in_progress" },
+        { title: "运行验证", status: "pending" },
+      ],
+    });
+    assert.equal(withSteps.source, "steps");
+    assert.equal(withSteps.status, "running");
+    assert.equal(withSteps.percent, 48);
+    assert.equal(withSteps.totalSteps, 3);
+    assert.equal(withSteps.currentStepIndex, 2);
+    assert.equal(withSteps.currentStepTitle, "实现改动");
+  }
+
+  // mr_gateway retains its 5-step template
+  assert.equal(getRolePhaseTemplate("mr_review", "mr_gateway").length, 5);
+  assert.deepEqual(getRolePhaseTemplate("mr_review", "mr_gateway"), ROLE_PHASE_TEMPLATES.mr_gateway);
+
+  // Legacy source='phase' snapshots are downgraded cleanly for non-mr_gateway roles
+  const legacyPhaseDone = {
+    source: "phase",
+    status: "done",
+    percent: 100,
+    totalSteps: 5,
+    currentStepIndex: 5,
+    currentStepTitle: "汇总交付",
+    steps: [{ title: "准备上下文", status: "done" }],
+    currentDetail: "已完成",
+    updatedAt: 12345,
+  };
+  for (const role of ["dev", "qa", "mr_review", "custom", "moderator"]) {
+    const idleDowngraded = computeMemberProgress({
+      role,
+      engine: "agy",
+      busy: false,
+      pendingCount: 0,
+      prevProgress: legacyPhaseDone,
+    });
+    assert.equal(idleDowngraded.source, "activity");
+    assert.equal(idleDowngraded.status, "done");
+    assert.equal(idleDowngraded.percent, null);
+    assert.deepEqual(idleDowngraded.steps, []);
+    assert.equal(idleDowngraded.currentStepTitle, "");
+    assert.equal(idleDowngraded.remainingSummary, "");
+    assert.equal(idleDowngraded.updatedAt, 12345);
+  }
+  const legacyPhaseIdle = sanitizeMemberProgress(
+    { source: "phase", status: "idle", percent: 0, totalSteps: 5, steps: [{ title: "准备上下文", status: "pending" }] },
+    { role: "dev", engine: "agy" },
+  );
+  assert.equal(legacyPhaseIdle.source, "idle");
+  assert.equal(legacyPhaseIdle.percent, 0);
+  assert.deepEqual(legacyPhaseIdle.steps, []);
+
+  // Checklist error must not borrow stale percentage from a legacy phase snapshot
+  const checklistErrAfterPhase = computeMemberProgress({
     role: "dev",
-    busy: true,
-    depsWarming: true,
-    lastActivity: "准备 worktree 依赖...",
-    workLog: [],
-  });
-  assert.equal(dev1.source, "phase");
-  assert.equal(dev1.totalSteps, 5);
-  assert.equal(dev1.currentStepIndex, 1);
-  assert.equal(dev1.currentStepTitle, "准备上下文");
-
-  const dev2 = computeMemberProgress({
-    role: "dev",
-    busy: true,
-    workLog: [{ kind: "tool", toolName: "read_file", target: "src/app.js", state: "done" }],
-    prevProgress: dev1,
-  });
-  assert.equal(dev2.currentStepIndex, 2);
-  assert.equal(dev2.currentStepTitle, "勘察代码");
-  assert.ok(dev2.percent > dev1.percent);
-
-  const dev3 = computeMemberProgress({
-    role: "dev",
-    busy: true,
-    workLog: [
-      { kind: "tool", toolName: "read_file", target: "src/app.js", state: "done" },
-      { kind: "tool", toolName: "edit_file", target: "src/app.js", state: "done" },
+    busy: false,
+    terminalState: "error",
+    detail: "测试失败",
+    planSteps: [
+      { title: "步骤1", status: "pending" },
+      { title: "步骤2", status: "pending" },
     ],
-    prevProgress: dev2,
+    prevProgress: { source: "phase", status: "running", percent: 88, totalSteps: 5, steps: [] },
   });
-  assert.equal(dev3.currentStepIndex, 3);
-  assert.equal(dev3.currentStepTitle, "编写修改");
-  assert.ok(dev3.percent > dev2.percent);
+  assert.equal(checklistErrAfterPhase.source, "steps");
+  assert.equal(checklistErrAfterPhase.percent, 0);
+  assert.equal(checklistErrAfterPhase.steps[0].status, "failed");
 
-  const dev4 = computeMemberProgress({
-    role: "dev",
-    busy: true,
-    workLog: [
-      { kind: "tool", toolName: "read_file", target: "src/app.js", state: "done" },
-      { kind: "tool", toolName: "edit_file", target: "src/app.js", state: "done" },
-      { kind: "tool", toolName: "run_command", rawCommand: "node --test test/app.test.mjs", state: "done" },
-    ],
-    prevProgress: dev3,
+  // Legacy phase template currentDetail is scrubbed while real error detail is preserved
+  const scrubbedErr = sanitizeMemberProgress(
+    {
+      source: "phase",
+      status: "error",
+      percent: 40,
+      totalSteps: 5,
+      currentStepIndex: 2,
+      currentStepTitle: "编写修改",
+      currentDetail: "勘察代码",
+      steps: [{ title: "准备上下文", status: "done" }],
+    },
+    { role: "dev", engine: "agy" },
+  );
+  assert.equal(scrubbedErr.source, "activity");
+  assert.equal(scrubbedErr.percent, null);
+  assert.equal(scrubbedErr.currentDetail, "执行失败");
+
+  const scrubbedRunning = sanitizeMemberProgress(
+    {
+      source: "phase",
+      status: "running",
+      percent: 45,
+      totalSteps: 5,
+      currentStepIndex: 2,
+      currentStepTitle: "勘察代码",
+      currentDetail: "勘察代码",
+      steps: [{ title: "勘察代码", status: "active" }],
+    },
+    { role: "dev", engine: "agy" },
+  );
+  assert.equal(scrubbedRunning.currentDetail, "正在思考…");
+
+  const scrubbedQueued = sanitizeMemberProgress(
+    {
+      source: "phase",
+      status: "queued",
+      percent: 0,
+      totalSteps: 5,
+      currentStepTitle: "准备上下文",
+      currentDetail: "准备上下文",
+      steps: [],
+    },
+    { role: "dev", engine: "agy" },
+  );
+  assert.equal(scrubbedQueued.currentDetail, "排队等待处理");
+
+  const keptRealErr = sanitizeMemberProgress(
+    {
+      source: "phase",
+      status: "error",
+      percent: 40,
+      totalSteps: 5,
+      currentStepIndex: 2,
+      currentStepTitle: "勘察代码",
+      currentDetail: "模拟编译失败",
+      steps: [],
+    },
+    { role: "dev", engine: "agy" },
+  );
+  assert.equal(keptRealErr.currentDetail, "模拟编译失败");
+
+  // formatProgressInlineSummary & ContextDeltaTracker defend against legacy source='phase' snapshots
+  assert.equal(
+    formatProgressInlineSummary({
+      source: "phase",
+      status: "running",
+      percent: 45,
+      totalSteps: 5,
+      currentStepIndex: 2,
+      currentStepTitle: "勘察代码",
+      currentDetail: "勘察代码",
+    }),
+    "正在思考…",
+  );
+  assert.equal(formatProgressInlineSummary(legacyPhaseDone), "");
+  assert.equal(formatProgressInlineSummary(scrubbedErr), "执行失败");
+  assert.equal(formatProgressInlineSummary(keptRealErr), "执行失败: 模拟编译失败");
+
+  const tracker = new ContextDeltaTracker();
+  const snap = tracker.buildSnapshot({
+    chat: {
+      id: "chat_legacy_ctx",
+      title: "Legacy Defense",
+      members: [
+        { id: "m_mod", role: "moderator", label: "主管理", roleTag: "主管理", status: "idle" },
+        { id: "m_dev_run", role: "dev", label: "研发A", roleTag: "研发", status: "running" },
+        { id: "m_dev_done", role: "dev", label: "研发B", roleTag: "研发", status: "idle" },
+        { id: "m_dev_err", role: "dev", label: "研发C", roleTag: "研发", status: "error" },
+      ],
+      timeline: [],
+    },
+    member: { id: "m_mod", role: "moderator", label: "主管理" },
+    runtimeLookup: (_cid, mid) => {
+      if (mid === "m_dev_run") {
+        return {
+          busy: true,
+          lastActivity: "正在读取 src/a.mjs",
+          progress: {
+            source: "phase",
+            status: "running",
+            percent: 45,
+            totalSteps: 5,
+            currentStepIndex: 2,
+            currentStepTitle: "勘察代码",
+            currentDetail: "勘察代码",
+            remainingSummary: "还差 3 步",
+          },
+        };
+      }
+      if (mid === "m_dev_done") return { busy: false, progress: legacyPhaseDone };
+      if (mid === "m_dev_err") {
+        return {
+          busy: false,
+          progress: {
+            source: "phase",
+            status: "error",
+            percent: 60,
+            totalSteps: 5,
+            currentStepIndex: 3,
+            currentStepTitle: "编写修改",
+            currentDetail: "勘察代码",
+          },
+        };
+      }
+      return { busy: false };
+    },
+    forceFull: true,
   });
-  assert.equal(dev4.currentStepIndex, 4);
-  assert.equal(dev4.currentStepTitle, "自测检查");
-  assert.ok(dev4.percent > dev3.percent);
-
-  // Even if workLog drops back to only read/edit (simulated noisy callback), monotonicity NEVER regresses!
-  const devMonotonic = computeMemberProgress({
-    role: "dev",
-    busy: true,
-    workLog: [{ kind: "tool", toolName: "read_file", target: "src/other.js", state: "running" }],
-    prevProgress: dev4,
-  });
-  assert.ok(devMonotonic.percent >= dev4.percent, `expected ${devMonotonic.percent} >= ${dev4.percent}`);
-  assert.ok(devMonotonic.percent <= 95);
-  assert.ok(devMonotonic.currentStepIndex >= dev4.currentStepIndex);
-
-  const dev5 = computeMemberProgress({
-    role: "dev",
-    busy: true,
-    lastActivity: "正在思考与生成回复...",
-    workLog: [
-      { kind: "tool", toolName: "read_file", target: "src/app.js", state: "done" },
-      { kind: "tool", toolName: "edit_file", target: "src/app.js", state: "done" },
-      { kind: "tool", toolName: "run_command", rawCommand: "node --test test/app.test.mjs", state: "done" },
-    ],
-    prevProgress: devMonotonic,
-  });
-  assert.equal(dev5.currentStepIndex, 5);
-  assert.equal(dev5.currentStepTitle, "汇总交付");
-  assert.equal(dev5.remainingSummary, "最后一步，即将完成");
-  assert.ok(dev5.percent <= 95 && dev5.percent >= devMonotonic.percent);
-
-  // QA 5-step progression: 准备环境 -> 路径探索 -> 实测验证 -> 异常排查 -> 输出报告
-  const qaExplore = computeMemberProgress({
-    role: "qa",
-    busy: true,
-    workLog: [{ kind: "tool", toolName: "read_file", target: "src/ui/app.js", state: "done" }],
-  });
-  assert.equal(qaExplore.totalSteps, 5);
-  assert.equal(qaExplore.currentStepTitle, "路径探索");
-
-  const qaVerify = computeMemberProgress({
-    role: "qa",
-    busy: true,
-    workLog: [
-      { kind: "tool", toolName: "read_file", target: "src/ui/app.js", state: "done" },
-      { kind: "tool", toolName: "run_command", rawCommand: 'node "$WORKBENCH_BROWSER_CTL" navigate "https://example.com"', state: "done" },
-    ],
-    prevProgress: qaExplore,
-  });
-  assert.equal(qaVerify.currentStepTitle, "实测验证");
-
-  const qaDebug = computeMemberProgress({
-    role: "qa",
-    busy: true,
-    workLog: [
-      { kind: "tool", toolName: "run_command", rawCommand: 'node "$WORKBENCH_BROWSER_CTL" navigate "https://example.com"', state: "done" },
-      { kind: "tool", toolName: "run_command", rawCommand: 'node "$WORKBENCH_BROWSER_CTL" console --level error', state: "done" },
-    ],
-    prevProgress: qaVerify,
-  });
-  assert.equal(qaDebug.currentStepTitle, "异常排查");
-
-  const qaReport = computeMemberProgress({
-    role: "qa",
-    busy: true,
-    workLog: [
-      { kind: "tool", toolName: "run_command", rawCommand: 'node "$WORKBENCH_BROWSER_CTL" navigate "https://example.com"', state: "done" },
-      { kind: "tool", toolName: "run_command", rawCommand: 'node "$WORKBENCH_BROWSER_CTL" screenshot --title "验收"', state: "done" },
-    ],
-    prevProgress: qaDebug,
-  });
-  assert.equal(qaReport.currentStepTitle, "输出报告");
-
-  // MR peer_review 4-step template
-  const peerDiff = computeMemberProgress({
-    role: "mr_review",
-    engine: "agy",
-    busy: true,
-    workLog: [
-      { kind: "tool", toolName: "run_command", rawCommand: "gh pr diff 2", state: "done" },
-    ],
-  });
-  assert.equal(peerDiff.totalSteps, 4);
-  assert.equal(peerDiff.currentStepTitle, "拉取 Diff");
-
-  const peerReview = computeMemberProgress({
-    role: "mr_review",
-    engine: "agy",
-    busy: true,
-    workLog: [
-      { kind: "tool", toolName: "run_command", rawCommand: "gh pr diff 2", state: "done" },
-      { kind: "tool", toolName: "read_file", target: "src/service.ts", state: "done" },
-    ],
-    prevProgress: peerDiff,
-  });
-  assert.equal(peerReview.currentStepTitle, "深度审查");
-
-  // Moderator does NOT have a hardcoded phase template; custom still uses its 4-step template
-  assert.equal("moderator" in ROLE_PHASE_TEMPLATES, false);
-  assert.deepEqual(getRolePhaseTemplate("moderator"), []);
-
-  const customRun = computeMemberProgress({
-    role: "custom",
-    busy: true,
-    workLog: [{ kind: "tool", toolName: "edit_file", target: "doc.md", state: "done" }],
-  });
-  assert.equal(customRun.totalSteps, 4);
-  assert.equal(customRun.currentStepTitle, "执行任务");
+  assert.doesNotMatch(snap.text, /45%|60%|100%|已完成全部5步|第\d+\/\d+步|勘察代码|编写修改|汇总交付/);
+  assert.match(snap.text, /执行失败/);
 });
 
 test("Moderator without explicit planSteps uses lightweight activity progress (no fixed 4-step template) and still supports real update_steps checklists", () => {
@@ -520,11 +672,13 @@ test("MR author_gateway status mapping + idle & queued states follow contract", 
   assert.equal(idle.currentStepIndex, 0);
   assert.deepEqual(idle.steps, []);
 
-  // Queued member
+  // Queued member without planSteps uses activity mode
   const queued = computeMemberProgress({ role: "qa", busy: false, pendingCount: 2 });
+  assert.equal(queued.source, "activity");
   assert.equal(queued.status, "queued");
-  assert.equal(queued.percent, 0);
+  assert.equal(queued.percent, null);
   assert.equal(queued.currentStepIndex, 0);
+  assert.deepEqual(queued.steps, []);
   assert.match(queued.currentDetail, /2 条/);
 });
 
@@ -709,6 +863,40 @@ test("CollabChatManager broadcasts live progress, handles done/error/abort/reset
             releaseAbortTurn?.();
           });
         }
+        if (opts.role === "dev" && triggerSection.includes("触发活动节流")) {
+          onProgress?.({
+            summary: "正在分析文件",
+            workLog: [{ kind: "tool", toolName: "read_file", target: "src/a.mjs", state: "done" }],
+          });
+          await new Promise((r) => setTimeout(r, 170));
+          onProgress?.({
+            summary: "正在分析文件",
+            workLog: [{ kind: "tool", toolName: "read_file", target: "src/a.mjs", state: "done" }],
+          });
+          await new Promise((r) => setTimeout(r, 170));
+          onProgress?.({
+            summary: "正在修改文件",
+            workLog: [{ kind: "tool", toolName: "read_file", target: "src/a.mjs", state: "done" }],
+          });
+          // Immediate switch from activity -> real planSteps (<150ms) must emit without waiting for throttle
+          onProgress?.({
+            summary: "切换到真实步骤",
+            workLog: [{ kind: "tool", toolName: "update_steps", state: "done" }],
+            planSteps: [
+              { title: "分析完成", status: "done" },
+              { title: "实施修改", status: "in_progress" },
+            ],
+          });
+          return {
+            conversation_id: "conv_dev",
+            response: "活动任务已完成",
+            workLog: [{ kind: "tool", toolName: "read_file", target: "src/a.mjs", state: "done" }],
+            planSteps: [
+              { title: "分析完成", status: "done" },
+              { title: "实施修改", status: "done" },
+            ],
+          };
+        }
         return { conversation_id: `conv_${opts.role}`, response: `${opts.role} 已收到`, workLog: [] };
       },
       async abortTurn(reason) {
@@ -809,12 +997,55 @@ test("CollabChatManager broadcasts live progress, handles done/error/abort/reset
   const qaPrompt = capturedPrompts.find((p) => p.role === "qa")?.prompt || "";
   assert.match(qaPrompt, /update_steps/);
 
-  // 6. Trigger dev error -> keeps status='error' and current step failed
+  // 6. Trigger dev error without planSteps -> activity mode error with real detail and no fake steps
   await mgr.sendOwnerMessage(chat.id, "@研发 触发失败").catch(() => {});
   const errDev = mgr.getChat(chat.id).members.find((m) => m.id === devMember.id);
+  assert.equal(errDev.runtime.progress.source, "activity");
   assert.equal(errDev.runtime.progress.status, "error");
-  assert.ok(errDev.runtime.progress.percent > 0 && errDev.runtime.progress.percent < 100);
-  assert.equal(errDev.runtime.progress.steps.some((s) => s.status === "failed"), true);
+  assert.equal(errDev.runtime.progress.percent, null);
+  assert.deepEqual(errDev.runtime.progress.steps, []);
+  assert.equal(errDev.runtime.progress.currentDetail, "模拟编译失败");
+
+  // 6b. Legacy source='phase' progress stored on rt is sanitized on getChat and _emitMemberProgressDelta
+  const devRt = mgr._getRuntime(chat.id, devMember.id);
+  devRt.progress = {
+    source: "phase",
+    status: "done",
+    percent: 100,
+    totalSteps: 5,
+    currentStepIndex: 5,
+    currentStepTitle: "汇总交付",
+    currentDetail: "已完成",
+    steps: [{ title: "准备上下文", status: "done" }],
+    updatedAt: 999,
+  };
+  const sanitizedDev = mgr.getChat(chat.id).members.find((m) => m.id === devMember.id);
+  assert.equal(sanitizedDev.runtime.progress.source, "activity");
+  assert.equal(sanitizedDev.runtime.progress.percent, null);
+  assert.deepEqual(sanitizedDev.runtime.progress.steps, []);
+  emittedEvents.length = 0;
+  const rawChat = mgr._getRawChat(chat.id);
+  mgr._emitMemberProgressDelta(rawChat, rawChat.members.find((m) => m.id === devMember.id));
+  const deltaEv = emittedEvents.find((e) => e.type === "member_progress" && e.memberId === devMember.id);
+  assert.equal(deltaEv?.progress?.source, "activity");
+  assert.equal(deltaEv?.progress?.percent, null);
+  assert.deepEqual(deltaEv?.progress?.steps, []);
+
+  // Legacy running phase snapshot when actually idle downgrades cleanly to idle
+  devRt.progress = {
+    source: "phase",
+    status: "running",
+    percent: 45,
+    totalSteps: 5,
+    currentStepIndex: 2,
+    currentStepTitle: "勘察代码",
+    steps: [{ title: "准备上下文", status: "done" }],
+    updatedAt: 1000,
+  };
+  const idleSanitized = mgr.getChat(chat.id).members.find((m) => m.id === devMember.id);
+  assert.equal(idleSanitized.runtime.progress.source, "idle");
+  assert.equal(idleSanitized.runtime.progress.status, "idle");
+  assert.deepEqual(idleSanitized.runtime.progress.steps, []);
 
   // 7. Trigger dev abort -> keeps status='aborted' and active step marked failed
   const abortReady = new Promise((resolve) => {
@@ -835,6 +1066,38 @@ test("CollabChatManager broadcasts live progress, handles done/error/abort/reset
   assert.equal(resetDev.runtime.progress.status, "idle");
   assert.equal(resetDev.runtime.progress.percent, 0);
   assert.equal(resetDev.runtime.progress.currentStepIndex, 0);
+
+  // 9. Activity-mode SSE emits on detail change at >=150ms, suppresses identical repeat jitter within <400ms,
+  //    and immediately emits when transitioning from activity -> real planSteps (<150ms)
+  emittedEvents.length = 0;
+  await mgr.sendOwnerMessage(chat.id, "@研发 触发活动节流");
+  const actEvents = emittedEvents.filter(
+    (e) => e.type === "member_progress" && e.memberId === devMember.id && e.busy === true && e.progress?.source === "activity",
+  );
+  assert.deepEqual(
+    actEvents.map((e) => e.progress.currentDetail),
+    ["正在分析文件", "正在修改文件"],
+  );
+  assert.ok(actEvents.every((e) => e.progress.percent === null && e.progress.steps.length === 0));
+  const stepSwitchEv = emittedEvents.find(
+    (e) => e.type === "member_progress" && e.memberId === devMember.id && e.busy === true && e.progress?.source === "steps",
+  );
+  assert.ok(stepSwitchEv, "switching from activity to planSteps must emit immediately");
+  assert.equal(stepSwitchEv.progress.currentStepTitle, "实施修改");
+
+  // 10. Upstream ContextDelta snapshot in CollabChatManager sanitizes legacy phase rt.progress & startup text drops template words
+  devRt.progress = {
+    source: "phase",
+    status: "running",
+    percent: 45,
+    totalSteps: 5,
+    currentStepIndex: 2,
+    currentStepTitle: "勘察代码",
+    currentDetail: "勘察代码",
+  };
+  await mgr.sendOwnerMessage(chat.id, "@主管理 再核对一次");
+  const modFollowupPrompt = capturedPrompts.filter((p) => p.role === "moderator").at(-1)?.prompt || "";
+  assert.doesNotMatch(modFollowupPrompt, /45%|第2\/5步|勘察代码|准备上下文/);
 
   // Sanity check moderator & qa references are defined
   assert.ok(modMember && qaMember);

@@ -9,6 +9,7 @@
 
 import { createHash } from "node:crypto";
 import { estimateTokenCount } from "./prompt-engine.mjs";
+import { sanitizeMemberProgress } from "../member-progress.mjs";
 
 const DEFAULT_MAX_TRACKED_KEYS = 500;
 const DEFAULT_MAX_DELTA_MESSAGES = 20;
@@ -81,40 +82,30 @@ function summarizeWatchCondition(cond, matchMode = "any") {
   return parts.join(sep) || "URL变化";
 }
 
-function formatProgressCompact(progress) {
-  if (!progress || typeof progress !== "object") return "";
+function formatProgressCompact(progress, member = null) {
+  progress = sanitizeMemberProgress(progress, member || undefined);
+  if (!progress) return "";
   if (progress.source === "idle" || progress.status === "idle") {
     if (progress.source === "mr" && Number(progress.totalSteps || 0) > 0) {
-      const pctVal = progress.percent ?? progress.pct ?? 0;
-      return `${Math.round(Number(pctVal))}% · 第${progress.currentStepIndex}/${progress.totalSteps}步: ${progress.currentStepTitle || ""} (已暂停)`;
+      return `${Math.round(Number(progress.percent ?? progress.pct ?? 0))}% · 第${progress.currentStepIndex}/${progress.totalSteps}步: ${progress.currentStepTitle || ""} (已暂停)`;
     }
     return "";
   }
-
   const totalSteps = Number(progress.totalSteps || 0);
   const rawPct = progress.percent ?? progress.pct;
-  const hasPct = rawPct !== undefined && rawPct !== null && Number.isFinite(Number(rawPct));
-  const pctNum = hasPct ? Math.round(Number(rawPct)) : null;
-
+  const pctNum = rawPct !== undefined && rawPct !== null && Number.isFinite(Number(rawPct)) ? Math.round(Number(rawPct)) : null;
   if (totalSteps > 0 && Number(progress.currentStepIndex || 0) > 0 && progress.currentStepTitle) {
     if (progress.status === "queued") return "0% · 排队中";
     if (progress.status === "done") return `100% · 已完成全部${totalSteps}步`;
-    if (progress.status === "error") {
-      return `${pctNum ?? 0}% · 中断于第${progress.currentStepIndex}/${totalSteps}步: ${progress.currentStepTitle}`;
-    }
-    if (progress.status === "aborted") {
-      return `${pctNum ?? 0}% · 已中止于第${progress.currentStepIndex}/${totalSteps}步: ${progress.currentStepTitle}`;
-    }
+    if (progress.status === "error") return `${pctNum ?? 0}% · 中断于第${progress.currentStepIndex}/${totalSteps}步: ${progress.currentStepTitle}`;
+    if (progress.status === "aborted") return `${pctNum ?? 0}% · 已中止于第${progress.currentStepIndex}/${totalSteps}步: ${progress.currentStepTitle}`;
     const remainAfter = Number(progress.remainingAfterCurrent);
     const remainPart =
       Number.isFinite(remainAfter) && remainAfter > 0
         ? `, 还差${remainAfter}步`
-        : progress.remainingSummary
-          ? `, ${cleanInline(progress.remainingSummary, 32)}`
-          : ", 最后一步";
+        : progress.remainingSummary ? `, ${cleanInline(progress.remainingSummary, 32)}` : ", 最后一步";
     return `${pctNum ?? 0}% · 第${progress.currentStepIndex}/${totalSteps}步: ${cleanInline(progress.currentStepTitle, 48)}${remainPart}`;
   }
-
   if (progress.source === "activity" || totalSteps <= 0) {
     if (progress.status === "queued") return "排队中";
     if (progress.status === "done") return "";
@@ -127,21 +118,10 @@ function formatProgressCompact(progress) {
       return d && d !== "已中止" ? `已中止: ${d}` : "已中止";
     }
   }
-
   const pctStr = pctNum !== null ? `${pctNum}%` : "";
-  const stepText = cleanInline(
-    progress.currentStepTitle ||
-      progress.currentStep ||
-      progress.summary ||
-      progress.phaseText ||
-      progress.currentDetail ||
-      "",
-    48,
-  );
+  const stepText = cleanInline(progress.currentStepTitle || progress.currentStep || progress.summary || progress.phaseText || progress.currentDetail || "", 48);
   const remainText = cleanInline(progress.remainingSummary || "", 32);
-  if (pctStr && stepText) {
-    return remainText ? `${pctStr} · ${stepText}, ${remainText}` : `${pctStr} · ${stepText}`;
-  }
+  if (pctStr && stepText) return remainText ? `${pctStr} · ${stepText}, ${remainText}` : `${pctStr} · ${stepText}`;
   return pctStr || stepText || remainText;
 }
 
@@ -304,7 +284,7 @@ function renderMembersSection(chat = {}, currentMember = {}, runtimeLookup = nul
       statusDesc = `${statusDesc}(排队=${qLen})`;
     }
 
-    const progressStr = formatProgressCompact(rt?.progress || m.progress);
+    const progressStr = formatProgressCompact(rt?.progress || m.progress, m);
     const cwd = resolveEffectiveCwd(chat, m, workspace);
     const parts = [
       `@${m.label}(${m.roleTag || m.role || "member"},id=${m.id})${m.dynamic ? "[动]" : ""}${selfMark}`,
