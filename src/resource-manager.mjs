@@ -15,6 +15,7 @@ import {
   sanitizeDirectoryRawUrl,
   shouldNormalizePersistedDirectory,
 } from "./resource-directory-helper.mjs";
+import { extractExplicitFileLinkResources, isNoisyExplicitFileLinkResource } from "./resource-file-link-extractor.mjs";
 import {
   cleanupChatResourcesDir as gcCleanupChatResourcesDir,
   prepareEvidenceWrite,
@@ -1620,6 +1621,7 @@ export function classifyResourceTier(res) {
   if (source === "preview_server") {
     return res.status === "running" || res.status === "starting" ? "primary" : "secondary";
   }
+  if (res.meta?.explicitFileLink) return "primary";
   const kind = String(res.kind || "").trim();
   const subtype = String(res.subtype || "").trim();
   if (subtype === "mr") return "primary";
@@ -1638,6 +1640,7 @@ export function isNoisyAutoResource(item, { primaryCwd = "" } = {}) {
   if (item.pinned || item.manual) return false;
   const source = String(item.source || "auto").trim();
   if (source !== "auto") return false;
+  if (item.meta?.explicitFileLink && item.path) return isNoisyExplicitFileLinkResource(item, { primaryCwd });
 
   const kind = String(item.kind || "").trim();
   const subtype = String(item.subtype || "").trim();
@@ -4016,10 +4019,10 @@ export class ResourceManager {
     });
   }
 
-  _extractMessageResources(chatId, msg, memberCwd, memoCanonical, makeRawFileUrl) {
+  _extractMessageResources(chatId, msg, memberCwd, memoCanonical, makeRawFileUrl, primaryCwd = memberCwd) {
     const sig = computeMessageExtractSig(msg, memberCwd);
     const cached = this._msgExtractCache.get(msg);
-    if (cached && cached.sig === sig && cached.chatId === chatId) {
+    if (cached && cached.sig === sig && cached.chatId === chatId && cached.primaryCwd === primaryCwd) {
       return cached.entries;
     }
 
@@ -4303,7 +4306,12 @@ export class ResourceManager {
       });
     }
 
-    this._msgExtractCache.set(msg, { sig, chatId, entries });
+    // 1d. Explicit file:// links in message text (member/owner messages)
+    if (msg.text && msg.kind !== "system" && msg.sender?.role !== "system") {
+      entries.push(...extractExplicitFileLinkResources({ msg, chatId, memberCwd, primaryCwd, memberId, memberLabel, msgTs, memoCanonical, makeRawFileUrl }));
+    }
+
+    this._msgExtractCache.set(msg, { sig, chatId, primaryCwd, entries });
     return entries;
   }
 
@@ -4477,12 +4485,17 @@ export class ResourceManager {
         ) {
           return;
         }
-        // Respect user-edited manual entries (don't clobber title/summary if manual)
+        // Respect user-edited manual entries and preserve original creator on subsequent explicit file-link references
+        const preserveCreator = Boolean(candidate.meta?.explicitFileLink && (existing.memberLabel || existing.memberId));
         const merged = this._buildResourceRecord(
           {
             ...candidate,
             title: existing.manual ? existing.title : candidate.title,
-            summary: existing.manual && existing.summary ? existing.summary : candidate.summary,
+            summary: (preserveCreator || existing.manual) && existing.summary ? existing.summary : candidate.summary,
+            memberId: preserveCreator ? existing.memberId : candidate.memberId || existing.memberId,
+            memberLabel: preserveCreator
+              ? existing.memberLabel || (candidate.memberId && candidate.memberId === existing.memberId ? candidate.memberLabel : "")
+              : candidate.memberLabel || existing.memberLabel,
             pinned: existing.pinned,
             hidden: existing.hidden,
             manual: existing.manual,
@@ -4526,7 +4539,7 @@ export class ResourceManager {
       timelineCwds[i] = memberCwd;
       timelineSigs[i] = computeMessageExtractSig(msg, memberCwd);
 
-      const extracted = this._extractMessageResources(chat.id, msg, memberCwd, memoCanonical, makeRawFileUrl);
+      const extracted = this._extractMessageResources(chat.id, msg, memberCwd, memoCanonical, makeRawFileUrl, primaryCwd);
       for (let j = 0; j < extracted.length; j++) {
         const item = extracted[j];
         if (item._dynamicMdTitle) {

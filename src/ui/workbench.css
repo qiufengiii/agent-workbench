@@ -26,6 +26,7 @@
   --ov-muted: var(--text-muted);
   --ov-icon: var(--icon-muted, var(--text-muted));
   --ov-kind: var(--text-muted);
+  --ov-author: #737373;
   pointer-events: auto;
   width: 200px;
   max-height: min(460px, calc(100vh - 180px));
@@ -51,6 +52,7 @@ html.dark .wb-overview-card {
   --ov-muted: var(--text-muted);
   --ov-icon: var(--icon-muted, var(--text-muted));
   --ov-kind: var(--text-muted);
+  --ov-author: #9a9a9a;
   background: var(--surface, #282828);
   border-color: var(--border);
   box-shadow: 0 10px 30px -8px rgba(0, 0, 0, 0.42), 0 1px 3px rgba(0, 0, 0, 0.22);
@@ -313,6 +315,13 @@ html.dark .wb-ov-menu {
   color: var(--text);
 }
 
+.wb-ov-res-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  max-height: 232px;
+  overflow-y: auto;
+}
 .wb-ov-res-row {
   display: flex;
   align-items: center;
@@ -331,6 +340,12 @@ html.dark .wb-ov-menu {
   cursor: pointer;
   transition: background 0.14s var(--ease-soft, ease), color 0.14s var(--ease-soft, ease);
 }
+.wb-ov-res-row.has-author {
+  align-items: flex-start;
+}
+.wb-ov-res-row.has-author .wb-ov-item-icon {
+  margin-top: 1px;
+}
 .wb-ov-res-row:hover {
   background: var(--topbar-hover);
   color: var(--text);
@@ -339,9 +354,31 @@ html.dark .wb-ov-menu {
   color: var(--text-secondary);
   opacity: 0.96;
 }
+.wb-ov-res-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.wb-ov-res-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
 .wb-ov-res-title {
   flex: 1;
   min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.wb-ov-res-author {
+  font-size: 10px;
+  font-weight: 400;
+  line-height: 1.25;
+  color: var(--ov-author);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;

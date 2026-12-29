@@ -2319,3 +2319,142 @@ test("Directory resources: registerExplicitResource, legacy syncChatResources no
     fs.rmSync(rootDir, { recursive: true, force: true });
   }
 });
+
+test("Explicit file-link resources deduplicate with write_file, keep hard-noise guards, and count in primaryTotal", () => {
+  const rootDir = makeTempDir("wb-explicit-link-rm-");
+  const ws = path.join(rootDir, "ws");
+  const scratchDir = path.join(ws, "scratch");
+  const nmDir = path.join(ws, "node_modules", "dep");
+  fs.mkdirSync(scratchDir, { recursive: true });
+  fs.mkdirSync(nmDir, { recursive: true });
+
+  const docPath = path.join(ws, "final-report.md");
+  const scratchShot = path.join(scratchDir, "proof_shot.png");
+  const nmShot = path.join(nmDir, "ignored.png");
+  fs.writeFileSync(docPath, "# Final Deliverable\n", "utf8");
+  fs.writeFileSync(scratchShot, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  fs.writeFileSync(nmShot, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
+  const rm = new ResourceManager({ rootDir, brainDirs: [], portlessEnabled: false, logger: { log() {}, warn() {}, error() {} } });
+  const chat = {
+    id: "chat_explicit_link_rm",
+    defaultCwd: ws,
+    members: [{ id: "m_dev", role: "dev", label: "研发", cwd: ws }],
+    timeline: [
+      {
+        id: "msg_1",
+        ts: 1000,
+        kind: "member",
+        sender: { memberId: "m_dev", role: "dev", label: "研发" },
+        text: [
+          `[最终交付报告](file://${docPath})`,
+          `[实测截图](file://${scratchShot})`,
+          `[不应收录](file://${nmShot})`,
+        ].join("\n"),
+        workLog: [{ kind: "tool", toolName: "write_file", rawPath: docPath, verb: "Wrote" }],
+        attachments: [],
+      },
+    ],
+    resources: [],
+  };
+
+  try {
+    rm.syncChatResources(chat);
+    const docs = chat.resources.filter((r) => r.kind === "doc");
+    assert.equal(docs.length, 1, "write_file + explicit file link must deduplicate by canonical path");
+    assert.equal(docs[0].title, "Final Deliverable");
+    assert.equal(docs[0].meta?.explicitFileLink, true);
+    assert.equal(docs[0].meta?.linkText, "最终交付报告");
+
+    assert.equal(classifyResourceTier({ kind: "artifact", source: "auto", meta: { explicitFileLink: true } }), "primary");
+    assert.equal(isNoisyAutoResource({ kind: "evidence", source: "auto", path: scratchShot, meta: { explicitFileLink: true } }, { primaryCwd: ws }), false);
+    assert.equal(isNoisyAutoResource({ kind: "evidence", source: "auto", path: nmShot, meta: { explicitFileLink: true } }, { primaryCwd: ws }), true);
+
+    const summary = rm.computeResourceSummary(chat);
+    assert.equal(summary.total, 2);
+    assert.equal(summary.primaryTotal, 2);
+    assert.equal(summary.docs, 1);
+    assert.equal(summary.evidence, 1);
+  } finally {
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test("Explicit file-link re-reference by moderator preserves original creator attribution and backfills empty legacy creator", () => {
+  const rootDir = makeTempDir("wb-explicit-creator-");
+  const ws = path.join(rootDir, "ws");
+  const assetsDir = path.join(ws, "public-mvp", "assets");
+  fs.mkdirSync(assetsDir, { recursive: true });
+  const sheetPng = path.join(ws, "qa_contact_sheet.png");
+  const manifestJson = path.join(assetsDir, "assets-manifest.json");
+  const legacyDoc = path.join(ws, "legacy-summary.md");
+  fs.writeFileSync(sheetPng, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  fs.writeFileSync(manifestJson, "{}", "utf8");
+  fs.writeFileSync(legacyDoc, "# Legacy Summary\n", "utf8");
+
+  const rm = new ResourceManager({ rootDir, brainDirs: [], portlessEnabled: false, logger: { log() {}, warn() {}, error() {} } });
+  const chat = {
+    id: "chat_creator_preserve",
+    defaultCwd: ws,
+    members: [
+      { id: "m_dev_core", role: "dev", label: "dev-core", cwd: ws },
+      { id: "m_mod", role: "moderator", label: "主管理", cwd: ws },
+    ],
+    timeline: [
+      {
+        id: "msg_dev",
+        ts: 1000,
+        kind: "member",
+        sender: { memberId: "m_dev_core", role: "dev", label: "dev-core" },
+        text: `已产出 [拼接截图](file://${sheetPng})、[清单](file://${manifestJson}) 与 [资产目录](file://${assetsDir})。`,
+        workLog: [],
+        attachments: [],
+      },
+      {
+        id: "msg_mod",
+        ts: 2000,
+        kind: "member",
+        sender: { memberId: "m_mod", role: "moderator", label: "主管理" },
+        text: `汇总：[截图](file://${sheetPng})、[清单](file://${manifestJson})、[资产目录](file://${assetsDir})、[旧报告](file://${legacyDoc})。`,
+        workLog: [],
+        attachments: [],
+      },
+    ],
+    resources: [
+      {
+        id: "res_legacy_no_creator",
+        dedupeKey: `doc:path:${fs.realpathSync(legacyDoc)}`,
+        kind: "doc",
+        subtype: "markdown",
+        title: "Legacy Summary",
+        path: fs.realpathSync(legacyDoc),
+        source: "auto",
+        memberId: "",
+        memberLabel: "",
+        summary: "",
+        meta: { explicitFileLink: true },
+      },
+    ],
+  };
+
+  try {
+    rm.syncChatResources(chat);
+    const byPath = new Map(chat.resources.map((r) => [r.path, r]));
+
+    for (const p of [sheetPng, manifestJson, assetsDir]) {
+      const rec = byPath.get(fs.realpathSync(p));
+      assert.ok(rec, `Missing resource for ${p}`);
+      assert.equal(rec.memberId, "m_dev_core", `memberId overwritten for ${p}`);
+      assert.equal(rec.memberLabel, "dev-core", `memberLabel overwritten for ${p}`);
+      assert.match(rec.summary, /dev-core/, `summary overwritten for ${p}`);
+    }
+
+    const backfilled = byPath.get(fs.realpathSync(legacyDoc));
+    assert.ok(backfilled);
+    assert.equal(backfilled.memberId, "m_mod");
+    assert.equal(backfilled.memberLabel, "主管理");
+    assert.match(backfilled.summary, /主管理/);
+  } finally {
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  }
+});

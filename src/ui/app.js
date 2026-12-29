@@ -17406,6 +17406,10 @@ function getChatPrimaryResourceCount(chat) {
     }
   }
   const list = Array.isArray(chat.resources) ? chat.resources : [];
+  if (list.length === 0) {
+    const summaryPrimary = Number(chat.resourceSummary?.primaryTotal || 0);
+    return Number.isFinite(summaryPrimary) && summaryPrimary > 0 ? Math.floor(summaryPrimary) : 0;
+  }
   let count = 0;
   for (const r of list) {
     if (!r || typeof r !== "object" || r.hidden) continue;
@@ -20780,6 +20784,30 @@ function syncBrowserWatchesFromChatList(chats) {
   }
 }
 
+function mergeSummaryChatCompat(prev, incoming, { timelineStale = false } = {}) {
+  const mods = typeof getWorkbenchModules === "function" ? getWorkbenchModules() : null;
+  const mergeMembers = mods?.mergeMembersPreservingStreaming || null;
+  if (mods?.mergeSummaryIntoHydratedChat) {
+    return mods.mergeSummaryIntoHydratedChat(prev, incoming, { timelineStale, mergeMembers });
+  }
+  if (!prev || prev._summary || !incoming?._summary) return incoming;
+  const merged = { ...prev, ...incoming, _summary: false, _timelineStale: Boolean(timelineStale) };
+  if (Array.isArray(prev.timeline)) merged.timeline = prev.timeline;
+  if (Array.isArray(prev.resources)) merged.resources = prev.resources;
+  if (incoming.questionHistory === undefined && Array.isArray(prev.questionHistory)) merged.questionHistory = prev.questionHistory;
+  if (incoming.checkpoints === undefined && Array.isArray(prev.checkpoints)) merged.checkpoints = prev.checkpoints;
+  if (Array.isArray(incoming.members) && Array.isArray(prev.members)) {
+    if (mergeMembers) merged.members = mergeMembers(prev.members, incoming.members);
+    else if (typeof preserveChatStreamingState === "function") { const t = { members: incoming.members }; preserveChatStreamingState(prev, t); merged.members = t.members; }
+  } else if (incoming.members === undefined && Array.isArray(prev.members)) {
+    merged.members = prev.members;
+  }
+  for (const k of ["_timelineDirtyRev", "_pendingGapMsgIds", "_timelineUpdatedDuringFetch", "_lastSeenMessageUpdatedAt", "_lastSeenUpdatedMessageId"]) {
+    if (prev[k]) merged[k] = prev[k];
+  }
+  return merged;
+}
+
 function upsertChatInState(chat, { defer = false } = {}) {
   if (!chat || !chat.id) return;
   syncBrowserWatchesFromChat(chat, { refreshUi: true });
@@ -20789,28 +20817,26 @@ function upsertChatInState(chat, { defer = false } = {}) {
   const idx = state.chats.findIndex((c) => c.id === chat.id);
   if (idx >= 0) {
     const prev = state.chats[idx];
-    // Never overwrite an already-hydrated chat with a stale summary or a metadata-only object missing timeline
-    if (
-      prev &&
-      !prev._summary &&
-      Array.isArray(prev.timeline) &&
-      ((chat._summary && (prev.updatedAt || 0) === (chat.updatedAt || 0)) ||
-        chat._metaOnly ||
-        !Array.isArray(chat.timeline))
-    ) {
+    // Never overwrite an already-hydrated chat with a summary or metadata-only object missing timeline/resources
+    if (prev && !prev._summary && chat._summary) {
+      const isClean = typeof isCleanSummaryMatch === "function"
+        ? isCleanSummaryMatch(prev, chat, { requireExactUpdatedAt: true })
+        : !prev._timelineStale && (prev.updatedAt || 0) === (chat.updatedAt || 0);
+      state.chats[idx] = mergeSummaryChatCompat(prev, chat, { timelineStale: Boolean(prev._timelineStale || !isClean) });
+    } else if (prev && !prev._summary && Array.isArray(prev.timeline) && (chat._metaOnly || !Array.isArray(chat.timeline))) {
       const merged = { ...prev, ...chat, _summary: false, timeline: prev.timeline };
+      const resTotal = Number((chat.resourceSummary ?? prev.resourceSummary)?.total || 0);
+      if (Array.isArray(prev.resources) && (!Array.isArray(chat.resources) || (chat.resources.length === 0 && resTotal > 0))) {
+        merged.resources = prev.resources;
+      }
       if (chat.members && Array.isArray(prev.members)) {
         const mods = typeof getWorkbenchModules === "function" ? getWorkbenchModules() : null;
-        if (mods?.mergeMembersPreservingStreaming) {
-          merged.members = mods.mergeMembersPreservingStreaming(prev.members, chat.members);
-        }
+        if (mods?.mergeMembersPreservingStreaming) merged.members = mods.mergeMembersPreservingStreaming(prev.members, chat.members);
       }
       if (prev._timelineStale) merged._timelineStale = true;
-      if (prev._timelineDirtyRev) merged._timelineDirtyRev = prev._timelineDirtyRev;
-      if (prev._pendingGapMsgIds) merged._pendingGapMsgIds = prev._pendingGapMsgIds;
-      if (prev._timelineUpdatedDuringFetch) merged._timelineUpdatedDuringFetch = prev._timelineUpdatedDuringFetch;
-      if (prev._lastSeenMessageUpdatedAt) merged._lastSeenMessageUpdatedAt = prev._lastSeenMessageUpdatedAt;
-      if (prev._lastSeenUpdatedMessageId) merged._lastSeenUpdatedMessageId = prev._lastSeenUpdatedMessageId;
+      for (const k of ["_timelineDirtyRev", "_pendingGapMsgIds", "_timelineUpdatedDuringFetch", "_lastSeenMessageUpdatedAt", "_lastSeenUpdatedMessageId"]) {
+        if (prev[k]) merged[k] = prev[k];
+      }
       state.chats[idx] = merged;
     } else {
       if (prev && typeof preserveChatStreamingState === "function") {
@@ -20822,14 +20848,15 @@ function upsertChatInState(chat, { defer = false } = {}) {
     state.chats.unshift(chat);
   }
   state.chats.sort(compareCollabChatsDesc);
+  const savedChat = state.chats.find((c) => c.id === chat.id) || chat;
   if (defer && typeof scheduleUiFlush === "function") {
-    scheduleUiFlush({ sidebar: true, workspace: true, workbenchChat: state.chats.find((c) => c.id === chat.id) || chat });
+    scheduleUiFlush({ sidebar: true, workspace: true, workbenchChat: savedChat });
   } else {
     renderSidebar();
     renderWorkspace();
     const isActive = state.activeView?.kind === "chat" && state.activeView.id === chat.id;
     if (!isActive || state.splitView) {
-      window.AgentWorkbench?.onChatUpdated?.(chat);
+      window.AgentWorkbench?.onChatUpdated?.(savedChat);
     }
   }
   if (
@@ -22310,10 +22337,9 @@ async function loadInitialData() {
         if (!incoming?._summary) return incoming;
         const prev = prevFullById.get(incoming.id);
         if (prev) {
-          if (isCleanSummaryMatch(prev, incoming, { requireExactUpdatedAt: false })) {
-            return { ...prev, ...incoming, _summary: false, _timelineStale: false, timeline: prev.timeline };
-          }
-          return { ...prev, ...incoming, _summary: false, _timelineStale: true, timeline: prev.timeline };
+          return mergeSummaryChatCompat(prev, incoming, {
+            timelineStale: !isCleanSummaryMatch(prev, incoming, { requireExactUpdatedAt: false }),
+          });
         }
         return incoming;
       }),
@@ -22439,10 +22465,9 @@ async function refreshStateAfterReconnect({ force = false } = {}) {
           if (!incoming?._summary) return incoming;
           const prev = prevFullById.get(incoming.id);
           if (prev) {
-            if (isCleanSummaryMatch(prev, incoming, { requireExactUpdatedAt: true })) {
-              return { ...prev, ...incoming, _summary: false, _timelineStale: false, timeline: prev.timeline };
-            }
-            return { ...prev, ...incoming, _summary: false, _timelineStale: true, timeline: prev.timeline };
+            return mergeSummaryChatCompat(prev, incoming, {
+              timelineStale: !isCleanSummaryMatch(prev, incoming, { requireExactUpdatedAt: true }),
+            });
           }
           return incoming;
         })
@@ -23842,16 +23867,10 @@ function scheduleChatsSummarySync() {
             if (!incoming?._summary) return incoming;
             const prev = prevFullById.get(incoming.id);
             if (prev) {
-              if (
-                typeof isCleanSummaryMatch === "function"
-                  ? isCleanSummaryMatch(prev, incoming, { requireExactUpdatedAt: true })
-                  : !prev._timelineStale &&
-                    (prev.updatedAt || 0) === (incoming.updatedAt || 0) &&
-                    (prev.timeline?.length || 0) === (incoming.timelineCount ?? prev.timeline?.length ?? 0)
-              ) {
-                return { ...prev, ...incoming, _summary: false, _timelineStale: false, timeline: prev.timeline };
-              }
-              return { ...prev, ...incoming, _summary: false, _timelineStale: true, timeline: prev.timeline };
+              const isClean = typeof isCleanSummaryMatch === "function"
+                ? isCleanSummaryMatch(prev, incoming, { requireExactUpdatedAt: true })
+                : !prev._timelineStale && (prev.updatedAt || 0) === (incoming.updatedAt || 0) && (prev.timeline?.length || 0) === (incoming.timelineCount ?? prev.timeline?.length ?? 0);
+              return mergeSummaryChatCompat(prev, incoming, { timelineStale: !isClean });
             }
             return incoming;
           })
@@ -23986,6 +24005,7 @@ function handleSseChatMetaDeltaEvent(payload) {
     let dirty = false;
     for (const [k, v] of Object.entries(patch)) {
       if (k === "timeline" || k === "_summary" || k === "timelineCount" || k === "checkpointsCount" || v === undefined) continue;
+      if (k === "resources" && Array.isArray(v) && v.length === 0 && Array.isArray(localChat.resources) && localChat.resources.length > 0 && (Boolean(patch._summary) || Number((patch.resourceSummary ?? localChat.resourceSummary)?.total || 0) > 0)) continue;
       let nextVal = v;
       if (k === "members" && Array.isArray(nextVal) && Array.isArray(localChat.members)) {
         const tmpNext = { members: nextVal };

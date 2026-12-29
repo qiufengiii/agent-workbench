@@ -8,33 +8,13 @@
 const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const STRIPPED_META_KEYS = new Set(["timeline", "_summary", "timelineCount", "checkpointsCount", "needsResync"]);
 const RUNTIME_DIRECT_FIELDS = [
-  "busy",
-  "inTurn",
-  "startedAt",
-  "lastActivity",
-  "progress",
-  "planSteps",
-  "diffStats",
-  "pendingCount",
-  "pendingJobs",
-  "usage",
-  "compacting",
-  "compactingMode",
-  "compactingStartedAt",
-  "depsWarming",
-  "activeBatchId",
-  "verification",
+  "busy", "inTurn", "startedAt", "lastActivity", "progress", "planSteps",
+  "diffStats", "pendingCount", "pendingJobs", "usage", "compacting",
+  "compactingMode", "compactingStartedAt", "depsWarming", "activeBatchId", "verification",
 ];
 const MEMBER_TOP_FIELDS = [
-  "currentTask",
-  "status",
-  "label",
-  "specialty",
-  "ownedPaths",
-  "effectiveModel",
-  "provider",
-  "lastUsage",
-  "cumulativeUsage",
+  "currentTask", "status", "label", "specialty", "ownedPaths",
+  "effectiveModel", "provider", "lastUsage", "cumulativeUsage",
 ];
 
 function isPlainObject(value) {
@@ -91,12 +71,7 @@ function findIndexFromTail(arr, predicate) {
   return -1;
 }
 
-/**
- * Preserve client-side active streaming buffers when replacing a member object
- * from a coarser server snapshot (`chat_meta_delta` or REST hydrate).
- * Only retains local buffers while both local and incoming states indicate the
- * member is still active (`busy` / `inTurn`).
- */
+/** Preserve active client streaming buffers when replacing a member from a coarser snapshot. */
 export function mergeMemberStreamingRuntime(prevMember, nextMember) {
   if (!prevMember || !nextMember || typeof prevMember !== "object" || typeof nextMember !== "object") {
     return nextMember;
@@ -196,10 +171,7 @@ export function mergeMemberStreamingRuntime(prevMember, nextMember) {
   return { ...nextMember, runtime: mergedRt };
 }
 
-/**
- * Merge incoming `members` array against local `prevMembers`, preserving active
- * in-flight streaming runtime fields for matching member IDs.
- */
+/** Merge incoming `members` against `prevMembers`, preserving active streaming runtime fields. */
 export function mergeMembersPreservingStreaming(prevMembers, nextMembers) {
   if (!Array.isArray(nextMembers)) return nextMembers;
   if (!Array.isArray(prevMembers) || prevMembers.length === 0) return nextMembers;
@@ -222,14 +194,27 @@ export function mergeMembersPreservingStreaming(prevMembers, nextMembers) {
   return anyMerged ? out : nextMembers;
 }
 
-/**
- * In-place minimal update for top-level chat metadata.
- * Never modifies or clones `chat.timeline`.
- *
- * @param {object} chat
- * @param {object} patch
- * @returns {boolean} true if any field changed
- */
+/** Merge a `_summary` payload into a hydrated chat without wiping full-only fields. */
+export function mergeSummaryIntoHydratedChat(prev, incoming, { timelineStale = false, mergeMembers = null } = {}) {
+  if (!incoming || typeof incoming !== "object") return prev ?? incoming;
+  if (!prev || prev._summary || !incoming._summary) return incoming;
+  const merged = { ...prev, ...incoming, _summary: false, _timelineStale: Boolean(timelineStale) };
+  if (Array.isArray(prev.timeline)) merged.timeline = prev.timeline;
+  if (Array.isArray(prev.resources)) merged.resources = prev.resources;
+  if (incoming.questionHistory === undefined && Array.isArray(prev.questionHistory)) merged.questionHistory = prev.questionHistory;
+  if (incoming.checkpoints === undefined && Array.isArray(prev.checkpoints)) merged.checkpoints = prev.checkpoints;
+  if (Array.isArray(incoming.members) && Array.isArray(prev.members)) {
+    merged.members = typeof mergeMembers === "function" ? mergeMembers(prev.members, incoming.members) : mergeMembersPreservingStreaming(prev.members, incoming.members);
+  } else if (incoming.members === undefined && Array.isArray(prev.members)) {
+    merged.members = prev.members;
+  }
+  for (const k of ["_timelineDirtyRev", "_pendingGapMsgIds", "_timelineUpdatedDuringFetch", "_lastSeenMessageUpdatedAt", "_lastSeenUpdatedMessageId"]) {
+    if (prev[k]) merged[k] = prev[k];
+  }
+  return merged;
+}
+
+/** In-place minimal update for top-level chat metadata; never clones `chat.timeline`. */
 export function applyChatMetaDelta(chat, patch) {
   if (!chat || typeof chat !== "object" || !patch || typeof patch !== "object") {
     return false;
@@ -241,6 +226,14 @@ export function applyChatMetaDelta(chat, patch) {
     if (STRIPPED_META_KEYS.has(key) || UNSAFE_KEYS.has(key)) continue;
     let nextVal = patch[key];
     if (nextVal === undefined) continue;
+    if (
+      key === "resources" &&
+      Array.isArray(nextVal) &&
+      nextVal.length === 0 &&
+      Array.isArray(chat.resources) &&
+      chat.resources.length > 0 &&
+      (Boolean(patch._summary) || Number((patch.resourceSummary ?? chat.resourceSummary)?.total || 0) > 0)
+    ) continue;
     if (key === "members" && Array.isArray(nextVal) && Array.isArray(chat.members)) {
       nextVal = mergeMembersPreservingStreaming(chat.members, nextVal);
     }
@@ -251,14 +244,7 @@ export function applyChatMetaDelta(chat, patch) {
   return changed;
 }
 
-/**
- * Deduplicated append (or in-place replacement by `message.id`) onto `chat.timeline`.
- * Does not clone `chat.timeline` or untouched historical messages.
- *
- * @param {object} chat
- * @param {{ message?: object, updatedAt?: number, unreadCount?: number, lastMessagePreview?: object|null }} payload
- * @returns {{ inserted: boolean, replaced: boolean }}
- */
+/** Deduplicated append (or in-place replacement by `message.id`) onto `chat.timeline`. */
 export function applyMessageAppended(chat, payload = {}) {
   const { message, updatedAt, unreadCount, lastMessagePreview } = payload || {};
   if (!chat || typeof chat !== "object" || !message || typeof message !== "object") {
@@ -327,14 +313,7 @@ function mergeObjectInPlace(target, patch) {
   return changed;
 }
 
-/**
- * Incrementally apply a workLogPatch (`append` / `update` / `replace`, single op,
- * array of ops, or composite object) onto a target liveWorkLog array in place.
- *
- * @param {Array<object>} workLog
- * @param {object|Array<object>} workLogPatch
- * @returns {{ changed: boolean, workLog: Array<object> }}
- */
+/** Incrementally apply a workLogPatch onto a target liveWorkLog array in place. */
 export function applyWorkLogPatch(workLog, workLogPatch) {
   const list = Array.isArray(workLog) ? workLog : [];
   if (!workLogPatch || typeof workLogPatch !== "object") {
@@ -536,13 +515,7 @@ export function applyWorkLogPatch(workLog, workLogPatch) {
   return { changed: false, workLog: list };
 }
 
-/**
- * In-place minimal update of a single message in `chat.timeline`.
- *
- * @param {object} chat
- * @param {{ messageId?: string, id?: string, patch?: object, updatedAt?: number }} payload
- * @returns {boolean}
- */
+/** In-place minimal update of a single message in `chat.timeline`. */
 export function applyMessageUpdated(chat, payload = {}) {
   const { messageId, id, patch, updatedAt } = payload || {};
   if (!chat || typeof chat !== "object" || !Array.isArray(chat.timeline)) {
@@ -596,14 +569,7 @@ export function applyMessageUpdated(chat, payload = {}) {
   return changed;
 }
 
-/**
- * Incrementally merge member progress & `workLogPatch` onto `chat.members[i].runtime`
- * without cloning `chat.timeline` or historical messages.
- *
- * @param {object} chat
- * @param {object} payload
- * @returns {boolean}
- */
+/** Incrementally merge member progress & `workLogPatch` onto `chat.members[i].runtime`. */
 export function applyMemberProgress(chat, payload) {
   if (!chat || typeof chat !== "object" || !Array.isArray(chat.members)) {
     return false;
@@ -1223,6 +1189,7 @@ if (typeof window !== "undefined") {
     applyWorkLogPatch,
     mergeMemberStreamingRuntime,
     mergeMembersPreservingStreaming,
+    mergeSummaryIntoHydratedChat,
     StreamStateStore,
     createFocusReporter,
     dispatchSseDeltaEvent,
