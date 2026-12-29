@@ -1560,6 +1560,7 @@
     "memory.md",
   ]);
   const CLIENT_NOISY_PATH_SEG_RE = /(?:^|\/)(?:scratch|\.dev-runtime|node_modules|\.git|\.system_generated|\.cache)(?:\/|$)/i;
+  const CLIENT_HARD_NOISY_PATH_SEG_RE = /(?:^|\/)(?:\.dev-runtime|node_modules|\.git|\.system_generated|\.cache)(?:\/|$)/i;
   const CLIENT_PREVIEW_DOMAIN_RE = /^https?:\/\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9-]+)*\.localhost(?::\d{2,5})?(?:\/|$)/i;
   const CLIENT_NON_TEST_CMD_RE =
     /^(?:(?:[A-Za-z_]\w*=\S+\s+)*)(?:curl|wget|http|grep|egrep|fgrep|rg|git|ls|ll|cat|head|tail|echo|printf|find|fd|lsof|ps|kill|pkill|jq|sed|awk|wc|stat|pwd|which|open|env|printenv)\b/i;
@@ -1596,10 +1597,12 @@
     if (r.kind === "doc" || r.kind === "evidence") {
       const p = String(r.path || "").replace(/\\/g, "/");
       if (p) {
-        if (CLIENT_NOISY_PATH_SEG_RE.test(p)) return true;
+        const isExplicitLink = Boolean(r.meta?.explicitFileLink);
+        if ((isExplicitLink ? CLIENT_HARD_NOISY_PATH_SEG_RE : CLIENT_NOISY_PATH_SEG_RE).test(p)) return true;
         const base = (p.split("/").pop() || "").toLowerCase();
         if (/\.resolved(?:\.\d+)?$/i.test(base) || /\.metadata\.json$/i.test(base)) return true;
-        if (/\.(?:log|txt|json|jsonl|tmp|temp|bak|swp)$/i.test(base)) return true;
+        const noisyExtRe = isExplicitLink ? /\.(?:log|txt|jsonl|tmp|temp|bak|swp)$/i : /\.(?:log|txt|json|jsonl|tmp|temp|bak|swp)$/i;
+        if (noisyExtRe.test(base)) return true;
         if (r.kind === "doc" && CLIENT_NOISY_DOC_NAMES.has(base)) return true;
       }
       return false;
@@ -1629,6 +1632,7 @@
         Boolean(runningServerIdSet && r.previewServerId && runningServerIdSet.has(r.previewServerId));
       return isUp ? "primary" : "secondary";
     }
+    if (r.meta?.explicitFileLink || ((isDirectoryResource(r) || r.kind === "artifact") && r.tier === "primary")) return "primary";
     if (r.tier === "primary" || r.tier === "secondary") return r.tier;
     if (r.subtype === "mr") return "primary";
     if (r.kind === "evidence" || r.kind === "doc") return "primary";
@@ -1648,6 +1652,7 @@
         Boolean(runningServerIdSet && r.previewServerId && runningServerIdSet.has(r.previewServerId))
       );
     }
+    if (r.meta?.explicitFileLink || ((isDirectoryResource(r) || r.kind === "artifact") && r.tier === "primary")) return true;
     if (r.subtype === "mr") return true;
     if (r.kind === "evidence") return true;
     if (r.kind === "doc") return true;
@@ -1679,7 +1684,14 @@
     if (!chat) return 0;
     const targetChat = typeof chat === "string" ? getChatById(chat) : chat;
     if (!targetChat || typeof targetChat !== "object") return 0;
-    return getPrimaryChatResources(targetChat).length;
+    const count = getPrimaryChatResources(targetChat).length;
+    if (count === 0) {
+      const cs = targetChat.id ? wb.chatStates.get(targetChat.id) : null;
+      const raw = Array.isArray(cs?.resourcesList) ? cs.resourcesList : Array.isArray(targetChat.resources) ? targetChat.resources : [];
+      const summaryPrimary = Number(targetChat.resourceSummary?.primaryTotal || 0);
+      if (raw.length === 0 && !cs?._resourcesAuthoritative && Number.isFinite(summaryPrimary) && summaryPrimary > 0) return Math.floor(summaryPrimary);
+    }
+    return count;
   }
 
   function getChatPreviewServers(chat, cs) {
@@ -4584,21 +4596,41 @@
     return `other:${res.kind || ""}:${String(cleanTitle || "").toLowerCase()}`;
   }
 
-  function pickCompactRecentResources(resources, limit = 4) {
-    const sorted = [...(resources || [])].sort(
-      (a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0),
-    );
+  function getOverviewDiversityBucket(res) {
+    if (!res || typeof res !== "object") return "";
+    if (isDirectoryResource(res) || res.kind === "artifact") return "artifact";
+    if (res.kind === "doc") return "doc";
+    if (res.kind === "browser" || res.source === "preview_server") return "preview";
+    if (res.kind === "evidence") return "evidence";
+    return "";
+  }
+
+  function pickCompactRecentResources(resources, limit = 6) {
+    const byRank = (a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0);
+    const sorted = [...(resources || [])].sort(byRank);
     const seen = new Set();
-    const picked = [];
+    const unique = [];
     for (const r of sorted) {
       const cleanTitle = formatCleanResourceTitle(r, { maxLen: 48 });
       const key = getResourceDedupKey(r, cleanTitle);
       if (seen.has(key)) continue;
       seen.add(key);
-      picked.push({ res: r, cleanTitle });
-      if (picked.length >= limit) break;
+      unique.push({ res: r, cleanTitle, key, bucket: getOverviewDiversityBucket(r) });
     }
-    return { sorted, picked };
+    const picked = [];
+    const pickedKeys = new Set();
+    const covered = new Set();
+    const take = (entry) => {
+      if (picked.length >= limit || pickedKeys.has(entry.key)) return;
+      picked.push(entry);
+      pickedKeys.add(entry.key);
+      if (entry.bucket) covered.add(entry.bucket);
+    };
+    for (const e of unique) { if (e.res.pinned) take(e); if (picked.length >= limit) break; }
+    for (const e of unique) { if (e.bucket && !covered.has(e.bucket)) take(e); if (picked.length >= limit) break; }
+    for (const e of unique) { take(e); if (picked.length >= limit) break; }
+    picked.sort((a, b) => byRank(a.res, b.res));
+    return { sorted, picked: picked.map(({ res, cleanTitle }) => ({ res, cleanTitle })) };
   }
 
   function resourceKindIcon(res) {
@@ -4658,7 +4690,7 @@
     const servers = getChatPreviewServers(chat, cs);
     const runningServers = servers.filter((s) => s.status === "running" || s.status === "starting");
     const overviewResources = getPrimaryChatResources(chat, cs);
-    const { sorted: sortedRes, picked: recentRes } = pickCompactRecentResources(overviewResources, 3);
+    const { sorted: sortedRes, picked: recentRes } = pickCompactRecentResources(overviewResources, 6);
     const activePreviewDomain = runningServers[0]?.domain || getChatPreviewDomain(chat, cs);
     const members = chat.members || [];
     const progress = computeChatProgressStats(chat);
@@ -4708,7 +4740,7 @@
       diffSum ? `${diffSum.files}:${diffSum.added}:${diffSum.removed}` : "",
       runningServers.length,
       activePreviewDomain,
-      recentRes.map(({ res: r, cleanTitle }) => `${r.id}:${r.subtype || ""}:${r.status || ""}:${r.pinned ? 1 : 0}:${cleanTitle}`).join(","),
+      recentRes.map(({ res: r, cleanTitle }) => `${r.id}:${r.subtype || ""}:${r.status || ""}:${r.pinned ? 1 : 0}:${r.memberLabel || ""}:${cleanTitle}`).join(","),
       sortedRes.length,
       wb.overviewMenuOpen ? 1 : 0,
     ].join("|");
@@ -4738,17 +4770,26 @@
             <span>对话资源</span>
             ${sortedRes.length > recentRes.length ? `<button type="button" class="wb-ov-link-btn" data-ov-open="resources">全部 ${sortedRes.length}</button>` : `<button type="button" class="wb-ov-link-btn" data-ov-open="resources">管理</button>`}
           </div>
+          <div class="wb-ov-res-list">
           ${recentRes
             .map(({ res: r, cleanTitle }) => {
               const isFailedTest = r.kind === "test" && (r.status === "fail" || r.status === "failed");
+              const authorLabel = cleanSingleLineText(r.memberLabel || "", 32);
+              const rowTip = cleanSingleLineText(`${r.summary || r.title || r.path || r.url || ""}${authorLabel ? ` · ${authorLabel}` : ""}`, 180);
               return `
-            <button type="button" class="wb-ov-res-row" data-ov-res="${esc(r.id)}" title="${esc(cleanSingleLineText(r.summary || r.title || r.path || r.url || "", 180))}">
+            <button type="button" class="wb-ov-res-row${authorLabel ? " has-author" : ""}" data-ov-res="${esc(r.id)}" title="${esc(rowTip)}">
               <span class="wb-ov-item-icon${isFailedTest ? " is-error" : ""}">${resourceKindIcon(r)}</span>
-              <span class="wb-ov-res-title">${esc(cleanTitle)}</span>
-              <span class="wb-ov-res-kind${isFailedTest ? " is-error" : ""}">${esc(resourceKindLabel(r))}</span>
+              <span class="wb-ov-res-main">
+                <span class="wb-ov-res-top">
+                  <span class="wb-ov-res-title">${esc(cleanTitle)}</span>
+                  <span class="wb-ov-res-kind${isFailedTest ? " is-error" : ""}">${esc(resourceKindLabel(r))}</span>
+                </span>
+                ${authorLabel ? `<span class="wb-ov-res-author">${esc(authorLabel)}</span>` : ""}
+              </span>
             </button>`;
             })
             .join("")}
+          </div>
         </div>`
       : "";
 
@@ -5522,14 +5563,20 @@
   function updateTopbarWorkbenchButton() {
     const activeView = B?.state?.activeView;
     const eligible = activeView?.kind === "chat" && Boolean(activeView.id) && !B?.state?.splitView;
-    const activeCid = eligible ? activeView.id : "";
-    const openNow = Boolean(eligible && isChatWorkbenchOpen(activeCid));
+    const activeCid = eligible ? activeView.id : "", openNow = Boolean(eligible && isChatWorkbenchOpen(activeCid));
+    const resCount = activeCid ? getPrimaryResourceCount(activeCid) : 0;
     document.querySelectorAll("[data-toggle-workbench]").forEach((btn) => {
       btn.classList.toggle("active", openNow);
+      if (!eligible || btn.closest?.(".pane-slot")?.id === "secondaryPane") return;
+      btn.setAttribute?.("aria-label", `工作台${resCount ? ` (${resCount})` : ""}`);
+      let badge = btn.querySelector?.(".tb-wb-badge");
+      if (resCount > 0) {
+        if (!badge && typeof document.createElement === "function") { badge = document.createElement("span"); badge.className = "tb-wb-badge"; btn.appendChild?.(badge); }
+        if (badge) badge.textContent = String(resCount);
+      } else badge?.remove?.();
     });
     document.querySelectorAll("[data-toggle-members]").forEach((btn) => {
-      const cs = activeCid ? wb.chatStates.get(activeCid) : null;
-      const activeTab = cs?.tabs?.find((t) => t.id === cs.activeTabId);
+      const cs = activeCid ? wb.chatStates.get(activeCid) : null, activeTab = cs?.tabs?.find((t) => t.id === cs.activeTabId);
       btn.classList.toggle("active", Boolean(openNow && activeTab?.kind === "members"));
     });
   }
@@ -6707,6 +6754,7 @@
         : "missing";
     };
     const prevActiveResSig = getActiveResSig();
+    let resourcesUpdated = false;
     try {
       await ensureWorkspacesLoaded(chatId);
       const chat = getChatById(chatId);
@@ -6715,7 +6763,10 @@
         B.api(`/api/chats/${encodeURIComponent(chatId)}/resources`),
         B.api(`/api/chats/${encodeURIComponent(chatId)}/preview-servers${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ""}`).catch(() => null),
       ]);
-      if (Array.isArray(resData.resources)) cs.resourcesList = resData.resources;
+      if (Array.isArray(resData.resources)) {
+        cs.resourcesList = resData.resources; resourcesUpdated = true; cs._resourcesAuthoritative = true;
+        if (resData.resources.length > 0) { cs._resourcesHealAttempts = 0; cs._resourcesHealLastAt = 0; }
+      }
       if (Array.isArray(resData.previewServers)) cs.previewServers = resData.previewServers;
       if (Array.isArray(resData.workspaces) && resData.workspaces.length) {
         cs.workspaces = resData.workspaces;
@@ -6750,6 +6801,8 @@
           }
         }
         refreshOverviewIfCurrent(chatId);
+      } else if (resourcesUpdated && B?.state?.activeView?.kind === "chat" && B.state.activeView.id === chatId) {
+        updateTopbarWorkbenchButton();
       }
     }
   }
@@ -6811,6 +6864,7 @@
       const chat = getChatById(chatId);
       const host = document.querySelector("#primaryPane [data-wb-overview-host]");
       if (chat && host) renderOverviewInto(chat, host);
+      updateTopbarWorkbenchButton();
     }
   }
 
@@ -12925,7 +12979,7 @@
 
     const existingCs = wb.chatStates.get(nextChatId);
     if (existingCs) {
-      if (Array.isArray(chat.resources)) existingCs.resourcesList = chat.resources;
+      syncChatResourcesToState(existingCs, chat);
       if (Array.isArray(chat.previewServers)) existingCs.previewServers = chat.previewServers;
       if (typeof chat.previewDomain === "string" && chat.previewDomain) existingCs.previewDomain = chat.previewDomain;
     }
@@ -12934,7 +12988,7 @@
 
     if (chatOpen) {
       const cs = getOrCreateChatState(chat.id);
-      if (Array.isArray(chat.resources)) cs.resourcesList = chat.resources;
+      syncChatResourcesToState(cs, chat);
       if (Array.isArray(chat.previewServers)) cs.previewServers = chat.previewServers;
       if (typeof chat.previewDomain === "string" && chat.previewDomain) cs.previewDomain = chat.previewDomain;
       const existingSlot = getChatSlot(chat.id);
@@ -12961,19 +13015,47 @@
       } else {
         onChatUpdated(chat, { syncWatches: false });
       }
+      maybeHealMissingResources(cs, chat);
     } else {
       onChatUpdated(chat, { forceOverview: chatChanged, syncWatches: false });
     }
     updateTopbarWorkbenchButton();
   }
 
+  const RESOURCES_HEAL_COOLDOWN_MS = 15000;
+  function syncChatResourcesToState(cs, chat) {
+    if (!cs || !chat || !Array.isArray(chat.resources)) return false;
+    const hasCached = Array.isArray(cs.resourcesList) && cs.resourcesList.length > 0;
+    const summaryTotal = Number(chat.resourceSummary?.total || 0);
+    if (chat._summary ? hasCached || chat.resources.length === 0 : chat.resources.length === 0 && summaryTotal > 0) return false;
+    cs.resourcesList = chat.resources;
+    if (chat.resources.length > 0) { cs._resourcesHealAttempts = 0; cs._resourcesHealLastAt = 0; }
+    return true;
+  }
+
+  function maybeHealMissingResources(cs, chat) {
+    if (!cs || !chat?.id || cs.resourcesLoading) return false;
+    const summaryTotal = Number(chat.resourceSummary?.total || 0);
+    if (!(summaryTotal > 0)) return false;
+    if ((Array.isArray(cs.resourcesList) && cs.resourcesList.length > 0) || (Array.isArray(chat.resources) && chat.resources.length > 0)) return false;
+    const sig = `${summaryTotal}:${Number(chat.resourceSummary?.primaryTotal || 0)}`;
+    if (cs._resourcesHealSig !== sig) { cs._resourcesHealSig = sig; cs._resourcesHealAttempts = 0; cs._resourcesHealLastAt = 0; }
+    const now = Date.now();
+    if (Number(cs._resourcesHealAttempts || 0) >= 2 || (cs._resourcesHealLastAt && now - cs._resourcesHealLastAt < RESOURCES_HEAL_COOLDOWN_MS)) return false;
+    cs._resourcesHealLastAt = now;
+    cs._resourcesHealAttempts = Number(cs._resourcesHealAttempts || 0) + 1;
+    void loadResourcesAndServers(chat.id, { force: true, silent: false });
+    return true;
+  }
+
   function onChatUpdated(chat, { forceOverview = false, syncWatches = true } = {}) {
     if (!B || !chat) return;
     const cs = wb.chatStates.get(chat.id);
+    let resourcesSynced = false;
     if (cs) {
       // Always sync live SSE resources, previewServers, and previewDomain onto chat state
       // so background automation iframes for non-active chats resolve local preview proxies accurately.
-      if (Array.isArray(chat.resources)) cs.resourcesList = chat.resources;
+      resourcesSynced = syncChatResourcesToState(cs, chat);
       if (Array.isArray(chat.previewServers)) cs.previewServers = chat.previewServers;
       if (typeof chat.previewDomain === "string" && chat.previewDomain) cs.previewDomain = chat.previewDomain;
     }
@@ -12996,6 +13078,9 @@
 
     const isCurrent = B.state.activeView?.kind === "chat" && B.state.activeView.id === chat.id;
     if (!isCurrent || B.state.splitView) return;
+    if (resourcesSynced) updateTopbarWorkbenchButton();
+    const healCs = cs || (Number(chat.resourceSummary?.total || 0) > 0 ? getOrCreateChatState(chat.id) : null);
+    if (healCs) maybeHealMissingResources(healCs, chat);
 
     if (cs) {
       // Refresh workspace switcher automatically if a dynamically spawned member added/changed a worktree or cwd
@@ -13661,9 +13746,9 @@
     if (!cs) return;
     if (payload.resource?.logFile) cs.fileCache.delete(payload.resource.logFile);
     if (Array.isArray(payload.resources)) {
-      cs.resourcesList = payload.resources;
+      cs.resourcesList = payload.resources; cs._resourcesAuthoritative = true;
     } else if (payload.removedId && Array.isArray(cs.resourcesList)) {
-      cs.resourcesList = cs.resourcesList.filter((r) => r.id !== payload.removedId);
+      cs.resourcesList = cs.resourcesList.filter((r) => r.id !== payload.removedId); if (!cs.resourcesList.length) cs._resourcesAuthoritative = true;
     } else if (payload.resource && Array.isArray(cs.resourcesList)) {
       const idx = cs.resourcesList.findIndex((r) => r.id === payload.resource.id);
       if (idx >= 0) cs.resourcesList[idx] = payload.resource;
@@ -16764,6 +16849,9 @@
       isOverviewWorthyResource,
       getPrimaryChatResources,
       getPrimaryResourceCount,
+      pickCompactRecentResources,
+      syncChatResourcesToState,
+      maybeHealMissingResources,
       renderOverviewInto,
       renderResourcesBody,
     },

@@ -4969,7 +4969,6 @@ export class CollabChatManager {
         cwd: String(chat.defaultCwd || ""),
         timeline: [],
         timelineCount: rawTimeline.length,
-        resources: [],
         pendingQuestions,
         permissionMode,
         pendingApprovals,
