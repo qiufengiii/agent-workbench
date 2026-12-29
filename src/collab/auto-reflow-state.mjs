@@ -127,7 +127,13 @@ export class AutoReflowState {
 
   clearWaitBarrier(chatId) {
     if (!chatId) return false;
-    return this._waitBarriers.delete(chatId);
+    const deleted = this._waitBarriers.delete(chatId);
+    const snap = this._modTurnSnapshots.get(chatId) || null;
+    if (snap?.savedWaitBarrier) {
+      snap.savedWaitBarrier = null;
+      return true;
+    }
+    return deleted;
   }
 
   beginModeratorTurn(chatId, { turnSeq = 0, startedAt = Date.now(), hadActiveWorkersAtStart = false, isAutoHandoffTurn = false } = {}) {
@@ -286,5 +292,50 @@ export class AutoReflowState {
       };
     }
     return { action: "none", clearBarrier: false, snapshot: snap };
+  }
+
+  evaluateModeratorZombieRecovery({
+    chatId,
+    snapshot = null,
+    canRestoreBarrier = false,
+    skipDrain = false,
+    queuedLen = 0,
+    hasActiveWorkers = false,
+    hasRunningBatches = false,
+    hasPendingReflow = false,
+    hasDeferredBatchFallback = false,
+  } = {}) {
+    if (!canRestoreBarrier || skipDrain || Number(queuedLen) > 0 || this.hasActiveModeratorTurn(chatId)) {
+      return { action: "none", clearBarrier: false, clearStaleDeferredFallback: false, snapshot };
+    }
+    if (hasActiveWorkers || hasRunningBatches) {
+      return { action: "none", clearBarrier: false, clearStaleDeferredFallback: false, snapshot };
+    }
+    const clearStaleDeferredFallback = Boolean(hasPendingReflow && hasDeferredBatchFallback);
+    const hasBlockingPendingReflow = Boolean(hasPendingReflow && !hasDeferredBatchFallback);
+    const unobserved = Array.isArray(snapshot?.unobservedCompletions) ? snapshot.unobservedCompletions : [];
+    if (unobserved.length > 0) {
+      const isEligible = Boolean(
+        snapshot.savedWaitBarrier ||
+          snapshot.hadActiveWorkersAtStart ||
+          snapshot.isAutoHandoffTurn ||
+          unobserved.some((c) => c.isAutoHandoff),
+      );
+      if (isEligible) {
+        return {
+          action: "reflow_unobserved",
+          unobservedCompletions: unobserved,
+          lastCompletion: unobserved[unobserved.length - 1],
+          clearBarrier: true,
+          clearStaleDeferredFallback,
+          snapshot,
+        };
+      }
+    }
+    const restoredBarrier = snapshot?.savedWaitBarrier || null;
+    if (!hasBlockingPendingReflow && restoredBarrier && this.getWaitBarrier(chatId) === restoredBarrier) {
+      return { action: "clear_orphan_barrier", clearBarrier: true, clearStaleDeferredFallback, snapshot };
+    }
+    return { action: "none", clearBarrier: false, clearStaleDeferredFallback, snapshot };
   }
 }
