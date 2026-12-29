@@ -3852,12 +3852,8 @@ export class CollabChatManager {
    * or dead/detached underlying session, resets them safely, drains pending queues, and notifies moderator.
    */
   sweepZombieBusyMembers({ now = Date.now(), zombieGraceMs = null, skipDrainKeys = null } = {}) {
-    const graceMs =
-      zombieGraceMs !== null && zombieGraceMs !== undefined
-        ? Math.max(0, Number(zombieGraceMs))
-        : Math.max(0, Number(this._config?.zombieGraceMs ?? 5_000));
+    const graceMs = Math.max(0, Number(zombieGraceMs ?? this._config?.zombieGraceMs ?? 5_000));
     const recovered = [];
-
     for (const chat of this.state.chats || []) {
       if (!chat || chat.status === "archived") continue;
       for (const member of chat.members || []) {
@@ -3869,64 +3865,63 @@ export class CollabChatManager {
         const session = this._sessions.get(key) || null;
         const lastTouch = Number(rt?.lastProgressAt || rt?.startedAt || 0);
         const silentMs = lastTouch > 0 ? Math.max(0, now - lastTouch) : Infinity;
-
         const { reason: zombieReason, isOrphanedLock } = detectZombieBusyReason({ rt, member, isDraining, session, silentMs, graceMs, now });
         if (!zombieReason) continue;
-
         const targetRt = this._getRuntime(chat.id, member.id);
         const prevBatchId = targetRt.activeBatchId || null;
         const prevTaskId = targetRt.activeTaskId || "";
+        const prevTurnSeq = Number(targetRt.turnSeq || 0);
+        const isMod = member.role === "moderator";
+        const canRestoreBarrier = !this._stopping && !this._stopped && this._isChatLive(chat) && chat.status !== "archived";
         const abortedProgress = this._computeMemberProgress(chat, member, {
-          busy: false,
-          inTurn: false,
-          lastActivity: String(targetRt.lastActivity || ""),
-          detail: zombieReason,
-          workLog: Array.isArray(targetRt.liveWorkLog) ? targetRt.liveWorkLog : [],
-          planSteps: Array.isArray(targetRt.planSteps) ? targetRt.planSteps : [],
-          prevProgress: targetRt.progress || null,
-          terminalState: "aborted",
-          now,
+          busy: false, inTurn: false, lastActivity: String(targetRt.lastActivity || ""), detail: zombieReason,
+          workLog: Array.isArray(targetRt.liveWorkLog) ? targetRt.liveWorkLog : [], planSteps: Array.isArray(targetRt.planSteps) ? targetRt.planSteps : [],
+          prevProgress: targetRt.progress || null, terminalState: "aborted", now,
         });
         const verification = createVerificationState({
-          status: "failed",
-          attempts: Number(targetRt.verification?.attempts || 0),
-          maxAttempts: this._getVerifyMaxAttempts(),
-          summary: member.role !== "moderator" ? "检测到僵尸运行态，已自动复位并通知主管理" : "检测到僵尸运行态，已自动复位",
-          issues: [zombieReason],
-          checkedAt: now,
+          status: "failed", attempts: Number(targetRt.verification?.attempts || 0), maxAttempts: this._getVerifyMaxAttempts(),
+          summary: isMod ? "检测到僵尸运行态，已自动复位" : "检测到僵尸运行态，已自动复位并通知主管理", issues: [zombieReason], checkedAt: now,
         });
         resetRuntimeForZombieRecovery(targetRt, { isOrphanedLock, abortedProgress, verification, now });
         terminateZombieResources({ key, sessions: this._sessions, providerAborts: this._providerAborts, reason: zombieReason });
-        if (isOrphanedLock) {
-          this._draining.delete(key);
-          this._drainTokens.delete(key);
-        }
-
+        if (isOrphanedLock) { this._draining.delete(key); this._drainTokens.delete(key); }
         const queuedLen = (this._queues.get(key) || []).length;
+        const skipDrain = Boolean(skipDrainKeys?.has?.(key));
         member.status = queuedLen > 0 ? "idle" : "error";
         let batchStillActive = false;
-        if (prevBatchId && prevTaskId) {
-          this._settleBatchTask(chat, prevBatchId, prevTaskId, "error", zombieReason);
-          batchStillActive = this._activeBatches.has(prevBatchId);
-        }
+        if (prevBatchId && prevTaskId) { this._settleBatchTask(chat, prevBatchId, prevTaskId, "error", zombieReason); batchStillActive = this._activeBatches.has(prevBatchId); }
+        const modTurnSnap = isMod ? this._autoReflowState.finishModeratorTurn(chat.id, prevTurnSeq > 0 ? prevTurnSeq : undefined, { restoreBarrier: canRestoreBarrier }) : null;
         this._clearCheckpointInFlight(chat, member.id);
         this._appendTimeline(chat, {
-          kind: "system",
-          sender: { memberId: "system", role: "system", label: "防卡死看门狗", roleTag: "" },
-          text: `检测到「@${member.label}」${zombieReason}，已自动复位运行状态${queuedLen > 0 ? `并恢复后续 ${queuedLen} 条排队任务` : member.role !== "moderator" ? "并通知主管理介入" : ""}。`,
-          level: "warn",
-          meta: { eventType: "zombie_busy_recovered", memberId: member.id, memberLabel: member.label, reason: zombieReason },
+          kind: "system", sender: { memberId: "system", role: "system", label: "防卡死看门狗", roleTag: "" },
+          text: `检测到「@${member.label}」${zombieReason}，已自动复位运行状态${queuedLen > 0 ? `并恢复后续 ${queuedLen} 条排队任务` : !isMod ? "并通知主管理介入" : ""}。`,
+          level: "warn", meta: { eventType: "zombie_busy_recovered", memberId: member.id, memberLabel: member.label, reason: zombieReason },
         });
         this._emitChatBusyMetaDelta(chat);
-        if (queuedLen > 0) {
-          if (!skipDrainKeys?.has?.(key)) void this._drainMemberQueue(chat.id, member.id);
-        } else if (member.role !== "moderator" && (!prevBatchId || batchStillActive)) {
+        if (queuedLen > 0) { if (!skipDrain) void this._drainMemberQueue(chat.id, member.id); }
+        else if (isMod) {
+          if (canRestoreBarrier && !skipDrain && !this._autoReflowState.hasActiveModeratorTurn(chat.id) && !this._flushPendingAutoReflow(chat)) {
+            const pending = this._pendingAutoReflows.get(chat.id);
+            const d = this._autoReflowState.evaluateModeratorZombieRecovery({
+              chatId: chat.id, snapshot: modTurnSnap, canRestoreBarrier, skipDrain, queuedLen,
+              hasActiveWorkers: this._hasOtherActiveNonModeratorAgyWork(chat, ""), hasRunningBatches: this._getRunningBatchesForChat(chat).length > 0,
+              hasPendingReflow: Boolean(pending), hasDeferredBatchFallback: pending?.deferredBatchFallback === true,
+            });
+            if (d.clearStaleDeferredFallback) this._pendingAutoReflows.delete(chat.id);
+            if (d.clearBarrier) this._autoReflowState.clearWaitBarrier(chat.id);
+            if (d.action === "reflow_unobserved") {
+              const lastM = (chat.members || []).find((m) => m.id === d.lastCompletion.memberId) || { id: d.lastCompletion.memberId, label: d.lastCompletion.memberLabel };
+              const { lastModIdx, lastModTs, reflowPrompt } = this._buildAutoReflowContext(chat, lastM, member);
+              if (!this._hasPendingWorkerQuestionSince(chat, member.id, lastModIdx, lastModTs)) this._dispatchOrQueueAutoReflow(chat, member, lastM, reflowPrompt, lastModIdx, lastModTs);
+            }
+          }
+        } else if (canRestoreBarrier && (!prevBatchId || batchStillActive)) {
+          this._pendingAutoReflows.delete(chat.id);
           this._escalateVerificationFailureToModerator(chat, member, { verification, issues: [zombieReason], errorMessage: zombieReason });
         }
         recovered.push({ chatId: chat.id, memberId: member.id, memberLabel: member.label, reason: zombieReason });
       }
     }
-
     return recovered;
   }
 
@@ -10888,6 +10883,7 @@ export class CollabChatManager {
     } finally {
       if (this._drainTokens.get(key) === drainToken) {
         const exitRt = this._runtimes.get(key);
+        const wasZombie = Boolean(exitRt?.zombieRecoveredAt > 0);
         if (exitRt) {
           exitRt.preparingTurn = false;
           exitRt.finalizingTurn = false;
@@ -10902,7 +10898,7 @@ export class CollabChatManager {
           }
           const finishedChat = this._getRawChat(chatId);
           const finishedMember = finishedChat?.members?.find((m) => m.id === memberId);
-          if (finishedChat && finishedMember?.role === "moderator" && (this._queues.get(key) || []).length === 0) {
+          if (!wasZombie && finishedChat && finishedMember?.role === "moderator" && (this._queues.get(key) || []).length === 0) {
             this._flushPendingAutoReflow(finishedChat);
           }
         }

@@ -853,3 +853,156 @@ test("Scenario D & F: pending auto-reflow abandoned due to active worker relays 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("AutoReflowState.evaluateModeratorZombieRecovery covers eligibility, orphan barrier cleanup, and guard rails", () => {
+  const st = new AutoReflowState();
+  const chatId = "chat_zombie_eval";
+
+  // 1. Restored savedWaitBarrier with active worker keeps barrier intact
+  st.armWaitBarrier(chatId, { reason: "moderator_yield", armedAt: 100 });
+  const snapActive = st.beginModeratorTurn(chatId, { turnSeq: 1, hadActiveWorkersAtStart: true });
+  const finishedActive = st.finishModeratorTurn(chatId, 1, { restoreBarrier: true });
+  assert.equal(finishedActive, snapActive);
+  assert.equal(st.getWaitBarrier(chatId)?.reason, "moderator_yield");
+  assert.deepEqual(
+    st.evaluateModeratorZombieRecovery({
+      chatId,
+      snapshot: finishedActive,
+      canRestoreBarrier: true,
+      hasActiveWorkers: true,
+    }),
+    { action: "none", clearBarrier: false, clearStaleDeferredFallback: false, snapshot: finishedActive },
+  );
+
+  // 2. Restored savedWaitBarrier with no active workers/batches/pending/unobserved clears ONLY that orphan barrier
+  const orphanDecision = st.evaluateModeratorZombieRecovery({
+    chatId,
+    snapshot: finishedActive,
+    canRestoreBarrier: true,
+    hasActiveWorkers: false,
+    hasRunningBatches: false,
+    hasPendingReflow: false,
+  });
+  assert.equal(orphanDecision.action, "clear_orphan_barrier");
+  assert.equal(orphanDecision.clearBarrier, true);
+  assert.equal(orphanDecision.clearStaleDeferredFallback, false);
+
+  // Stale deferredBatchFallback with no active workers/batches must NOT block clear_orphan_barrier
+  const staleDeferredDecision = st.evaluateModeratorZombieRecovery({
+    chatId,
+    snapshot: finishedActive,
+    canRestoreBarrier: true,
+    hasActiveWorkers: false,
+    hasRunningBatches: false,
+    hasPendingReflow: true,
+    hasDeferredBatchFallback: true,
+  });
+  assert.equal(staleDeferredDecision.action, "clear_orphan_barrier");
+  assert.equal(staleDeferredDecision.clearBarrier, true);
+  assert.equal(staleDeferredDecision.clearStaleDeferredFallback, true);
+
+  // Live deferredBatchFallback with active workers/batches MUST be kept intact
+  assert.deepEqual(
+    st.evaluateModeratorZombieRecovery({
+      chatId,
+      snapshot: finishedActive,
+      canRestoreBarrier: true,
+      hasActiveWorkers: true,
+      hasPendingReflow: true,
+      hasDeferredBatchFallback: true,
+    }),
+    { action: "none", clearBarrier: false, clearStaleDeferredFallback: false, snapshot: finishedActive },
+  );
+
+  // Does not clear if a different barrier instance replaced it
+  st.armWaitBarrier(chatId, { reason: "auto_reflow_relay", armedAt: 200 });
+  assert.equal(
+    st.evaluateModeratorZombieRecovery({
+      chatId,
+      snapshot: finishedActive,
+      canRestoreBarrier: true,
+      hasActiveWorkers: false,
+    }).action,
+    "none",
+  );
+
+  // Does not clear if hasPendingReflow is true
+  st._waitBarriers.set(chatId, finishedActive.savedWaitBarrier);
+  assert.equal(
+    st.evaluateModeratorZombieRecovery({
+      chatId,
+      snapshot: finishedActive,
+      canRestoreBarrier: true,
+      hasActiveWorkers: false,
+      hasPendingReflow: true,
+    }).action,
+    "none",
+  );
+
+  // 3. Unobserved completions trigger reflow when eligible (savedWaitBarrier / hadActiveWorkersAtStart / isAutoHandoffTurn / auto worker)
+  st.clearChat(chatId);
+  st.beginModeratorTurn(chatId, { turnSeq: 2, hadActiveWorkersAtStart: false, isAutoHandoffTurn: false });
+  st.recordWorkerCompletionDuringModeratorTurn(chatId, { memberId: "w1", memberLabel: "dev-1", isAutoHandoff: false });
+  const snapIdle = st.finishModeratorTurn(chatId, 2, { restoreBarrier: true });
+  assert.equal(
+    st.evaluateModeratorZombieRecovery({ chatId, snapshot: snapIdle, canRestoreBarrier: true }).action,
+    "none",
+    "idle ordinary turn must not wake for concurrent non-auto worker",
+  );
+
+  st.beginModeratorTurn(chatId, { turnSeq: 3, hadActiveWorkersAtStart: false, isAutoHandoffTurn: false });
+  st.recordWorkerCompletionDuringModeratorTurn(chatId, { memberId: "w2", memberLabel: "dev-auto", isAutoHandoff: true });
+  const snapAutoWorker = st.finishModeratorTurn(chatId, 3, { restoreBarrier: true });
+  const autoWorkerDecision = st.evaluateModeratorZombieRecovery({ chatId, snapshot: snapAutoWorker, canRestoreBarrier: true });
+  assert.equal(autoWorkerDecision.action, "reflow_unobserved");
+  assert.equal(autoWorkerDecision.lastCompletion.memberId, "w2");
+  assert.equal(autoWorkerDecision.clearBarrier, true);
+
+  st.beginModeratorTurn(chatId, { turnSeq: 4, hadActiveWorkersAtStart: true, isAutoHandoffTurn: false });
+  st.recordWorkerCompletionDuringModeratorTurn(chatId, { memberId: "w3", memberLabel: "dev-3", isAutoHandoff: false });
+  const snapHadWorkers = st.finishModeratorTurn(chatId, 4, { restoreBarrier: true });
+  assert.equal(
+    st.evaluateModeratorZombieRecovery({ chatId, snapshot: snapHadWorkers, canRestoreBarrier: true }).action,
+    "reflow_unobserved",
+  );
+
+  st.beginModeratorTurn(chatId, { turnSeq: 5, hadActiveWorkersAtStart: false, isAutoHandoffTurn: true });
+  st.recordWorkerCompletionDuringModeratorTurn(chatId, { memberId: "w4", memberLabel: "dev-4", isAutoHandoff: false });
+  const snapAutoTurn = st.finishModeratorTurn(chatId, 5, { restoreBarrier: true });
+  assert.equal(
+    st.evaluateModeratorZombieRecovery({ chatId, snapshot: snapAutoTurn, canRestoreBarrier: true }).action,
+    "reflow_unobserved",
+  );
+
+  // 4. Guards: !canRestoreBarrier, skipDrain, queuedLen > 0, active mismatched moderator turn
+  assert.equal(
+    st.evaluateModeratorZombieRecovery({ chatId, snapshot: snapAutoTurn, canRestoreBarrier: false }).action,
+    "none",
+  );
+  assert.equal(
+    st.evaluateModeratorZombieRecovery({ chatId, snapshot: snapAutoTurn, canRestoreBarrier: true, skipDrain: true }).action,
+    "none",
+  );
+  assert.equal(
+    st.evaluateModeratorZombieRecovery({ chatId, snapshot: snapAutoTurn, canRestoreBarrier: true, queuedLen: 1 }).action,
+    "none",
+  );
+  st.beginModeratorTurn(chatId, { turnSeq: 99 });
+  assert.equal(
+    st.evaluateModeratorZombieRecovery({ chatId, snapshot: snapAutoTurn, canRestoreBarrier: true }).action,
+    "none",
+  );
+
+  // 5. clearWaitBarrier clears BOTH active barrier and savedWaitBarrier on in-flight moderator snapshot
+  st.clearChat(chatId);
+  assert.equal(st.clearWaitBarrier(chatId), false);
+  st.armWaitBarrier(chatId, { reason: "moderator_yield", armedAt: 300 });
+  st.beginModeratorTurn(chatId, { turnSeq: 100, hadActiveWorkersAtStart: true });
+  assert.equal(st.hasWaitBarrier(chatId), false);
+  assert.equal(st.getModeratorTurnSnapshot(chatId)?.savedWaitBarrier?.reason, "moderator_yield");
+  assert.equal(st.clearWaitBarrier(chatId), true);
+  assert.equal(st.getModeratorTurnSnapshot(chatId)?.savedWaitBarrier, null);
+  assert.equal(st.clearWaitBarrier(chatId), false);
+  st.finishModeratorTurn(chatId, 100, { restoreBarrier: true });
+  assert.equal(st.hasWaitBarrier(chatId), false, "finishModeratorTurn must not resurrect cleared savedWaitBarrier");
+});
