@@ -11729,63 +11729,18 @@ function fmtGroupDividerTime(ts) {
   return `${d.getMonth() + 1}月${d.getDate()}日 ${hhmm}`;
 }
 
-function escapeRegExpUi(str) {
-  return String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 function renderOwnerGroupText(text, mentions = [], members = []) {
-  const html = esc(text || "");
-  const labels = [];
-  const seen = new Set();
-  for (const m of [...(mentions || []), ...(members || [])]) {
-    if (m?.label && !seen.has(m.label)) {
-      seen.add(m.label);
-      labels.push(m.label);
-    }
-  }
-  if (!labels.length) return html;
-  labels.sort((a, b) => b.length - a.length);
-  const pattern = labels.map((l) => escapeRegExpUi(esc(l))).join("|");
-  const re = new RegExp(`@(?:${pattern})(?=$|[\\s,，。：:、!?！？;)）\\]])`, "g");
-  return html.replace(re, (match) => `<span class="gc-mention-chip">${match}</span>`);
+  const helper = window.WorkbenchMentionRouting?.renderOwnerGroupText;
+  if (typeof helper === "function") return helper(text, mentions, members, esc);
+  return esc(text || "");
 }
 
 function collectChatMentionsFromInput(chat, text) {
-  const clean = String(text || "");
-  const members = chat.members || [];
-  const selectedMap = state.chatSelectedMentions.get(chat.id) || new Map();
-  const matched = [];
-  const seen = new Set();
-
-  const add = (m) => {
-    if (!m || seen.has(m.id)) return;
-    seen.add(m.id);
-    matched.push({ memberId: m.id, role: m.role, label: m.label });
-  };
-
-  for (const [label, ref] of selectedMap.entries()) {
-    if (clean.includes(`@${label}`)) {
-      const live = members.find((m) => m.id === ref.memberId);
-      if (live) add(live);
-    }
+  const helper = window.WorkbenchMentionRouting?.collectChatMentionsFromInput;
+  if (typeof helper === "function") {
+    return helper(chat, text, state.chatSelectedMentions.get(chat?.id));
   }
-
-  const sorted = [...members].sort((a, b) => (b.label || "").length - (a.label || "").length);
-  for (const m of sorted) {
-    if (!m.label) continue;
-    const re = new RegExp(`@${escapeRegExpUi(m.label)}(?=$|[\\s,，。：:、!?！？;)）\\]])`, "i");
-    if (re.test(clean)) {
-      add(m);
-      continue;
-    }
-    if (m.role === "mr_review" && (m.mr?.mrId || m.peerMr?.mrId)) {
-      const targetMrId = m.mr?.mrId || m.peerMr?.mrId;
-      const shortRe = new RegExp(`@(?:mr\\s*)?!${escapeRegExpUi(targetMrId)}(?=$|[\\s,，。：:、!?！？;)）\\]])`, "i");
-      if (shortRe.test(clean)) add(m);
-    }
-  }
-
-  return matched;
+  return [];
 }
 
 function resolveOwnerTargetMembers(chat, text, replyToOverride = undefined) {

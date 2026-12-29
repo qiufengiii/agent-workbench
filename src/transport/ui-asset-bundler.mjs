@@ -27,7 +27,7 @@ export const CORE_CSS_FILES = Object.freeze([
 export const CORE_JS_FILES = Object.freeze([
   "project-group-helper.js", "sidebar-context-menu.js", "permission-dock.js",
   "context-meter.js", "ask-user-question.js", "next-steps.js", "selection-comment.js",
-  "file-mention-picker.js", "composer-snippets.js", "composer-pro.js", "modules/queued-messages-tray.js", "modules/role-chat-view.js", "image-lightbox.js", "workbench.js", "app.js",
+  "file-mention-picker.js", "composer-snippets.js", "composer-pro.js", "modules/queued-messages-tray.js", "modules/role-chat-view.js", "image-lightbox.js", "workbench.js", "modules/mention-routing-ui.js", "app.js",
 ]);
 export const LAZY_GROUPS = Object.freeze({
   terminal: Object.freeze({ css: Object.freeze(["vendor/xterm/xterm.css", "terminal-tab.css"]), js: Object.freeze(["vendor/xterm/xterm.js", "vendor/xterm/addon-fit.js", "vendor/xterm/addon-web-links.js", "terminal-tab.js"]) }),

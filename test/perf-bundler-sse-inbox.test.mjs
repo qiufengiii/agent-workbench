@@ -180,12 +180,12 @@ test("ui-asset-bundler rewrites ESM child imports with ?v=<mtime> and rewrites i
   assert.ok(bundledHtml.includes(`"/bundle/lazy/terminal.js?v=`));
   assert.ok(bundledHtml.includes(`<link rel="manifest" href="/manifest.json" />`));
 
-  // ?unbundled=1 preserves all 28 stylesheets and 35 scripts (34 classic + bootstrap module) with ?v=
+  // ?unbundled=1 preserves all 28 stylesheets and 36 scripts (35 classic + bootstrap module) with ?v=
   const unbundledHtml = rewriteIndexHtmlForBundles(rawHtml, manifest, { unbundled: true });
   const rawCssLinks = [...unbundledHtml.matchAll(/<link[^>]*rel="stylesheet"[^>]*href="([^"]+)"/g)].map((m) => m[1]);
   const rawScripts = [...unbundledHtml.matchAll(/<script[^>]*src="([^"]+)"[^>]*><\/script>/g)].map((m) => m[1]);
   assert.equal(rawCssLinks.length, 28);
-  assert.equal(rawScripts.length, 35);
+  assert.equal(rawScripts.length, 36);
   assert.ok(rawCssLinks.every((u) => u.includes("?v=")));
   assert.ok(rawScripts.every((u) => u.includes("?v=")));
   const roleCssIdx = rawCssLinks.findIndex((u) => u.startsWith("/modules/role-chat-view.css?v="));
@@ -195,9 +195,15 @@ test("ui-asset-bundler rewrites ESM child imports with ?v=<mtime> and rewrites i
   assert.ok(lightboxCssIdx >= 0 && lightboxCssIdx < mobileCssIdx, "unbundled image-lightbox.css must be versioned and precede mobile.css");
   const roleJsIdx = rawScripts.findIndex((u) => u.startsWith("/modules/role-chat-view.js?v="));
   const lightboxJsIdx = rawScripts.findIndex((u) => u.startsWith("/image-lightbox.js?v="));
+  const mentionRoutingJsIdx = rawScripts.findIndex((u) => u.startsWith("/modules/mention-routing-ui.js?v="));
+  const appJsIdx = rawScripts.findIndex((u) => u.startsWith("/app.js?v="));
   const wbJsIdx = rawScripts.findIndex((u) => u.startsWith("/workbench.js?v="));
   assert.ok(roleJsIdx >= 0 && roleJsIdx < wbJsIdx, "unbundled role-chat-view.js must be versioned and precede workbench.js");
   assert.ok(lightboxJsIdx >= 0, "unbundled image-lightbox.js must be versioned");
+  assert.ok(
+    mentionRoutingJsIdx >= 0 && appJsIdx >= 0 && mentionRoutingJsIdx < appJsIdx,
+    "unbundled mention-routing-ui.js must be versioned and precede app.js",
+  );
 });
 
 test("lazy-loader.js deduplicates parallel loads, retries failures, respects already-loaded globals, and prefetches on idle", async () => {

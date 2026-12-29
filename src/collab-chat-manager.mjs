@@ -102,6 +102,8 @@ import {
   selectReusableIdleMember,
   storeSourceEntryAllocationRecord,
 } from "./collab/allocate-roles-helper.mjs";
+import { AutoReflowState, buildAutoReflowSummaryPrompt, buildWaitBarrierAbortFallbackPrompt, findLastModeratorTimelineAnchor, isWaitOrModeratorHandoffAction } from "./collab/auto-reflow-state.mjs";
+import { resolveOwnerRouting, stripMentionsFromOwnerText } from "./collab/mention-routing.mjs";
 import { classifyTaskTier, resolveTieredModelConfig } from "./collab/fast-routing.mjs";
 import { SessionPoolManager, buildProfileKey } from "./runtime/session-pool-manager.mjs";
 import { AsyncCheckpointScheduler } from "./transport/async-checkpoint.mjs";
@@ -1429,10 +1431,6 @@ export function formatAttachmentsForPrompt(attachments = []) {
   return sections.join("\n\n");
 }
 
-function escapeRegex(str) {
-  return String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 function normalizeReplyTo(raw) {
   if (!raw || typeof raw !== "object") return null;
   const id = String(raw.id || "").trim();
@@ -2563,6 +2561,7 @@ export class CollabChatManager {
     this._activeCompacts = new Map(); // key -> { mode, startedAt, promise }
     this._activeBatches = new Map(); // batchId -> { chatId, batch }
     this._pendingAutoReflows = new Map(); // chatId -> { memberId, memberLabel, reflowPrompt, requestedAt, deferredBatchFallback, lastModTs }
+    this._autoReflowState = new AutoReflowState();
     this._pendingWorktreePrep = new Map(); // key -> Promise
     this._offGateway = null;
     this._stopping = false;
@@ -3796,6 +3795,7 @@ export class CollabChatManager {
 
     const mod = (chat.members || []).find((m) => m.role === "moderator" && m.engine === "agy");
     if (!mod) return false;
+    this._autoReflowState.clearChat(chat.id);
 
     const safeIssues = Array.isArray(issues) && issues.length > 0 ? issues : errorMessage ? [errorMessage] : ["任务未正常闭环"];
     const attempts = Number(verification?.attempts || 0);
@@ -5585,6 +5585,7 @@ export class CollabChatManager {
           if (m.engine === "agy" && m.status === "interrupted") m.status = "idle";
         }
         this.deps.browserWatcher?.cancelWatchesForChat?.(chat.id, { reason: "chat_archived" });
+        this._autoReflowState.clearChat(chat.id);
         void this.deps.lockedUseManager?.releaseLeasesByOwner?.({ chatId: chat.id, reason: "chat_closed" })?.catch?.(() => {});
         void this._releaseChatResources(chat, { cleanupWorktree: true });
         if (prevStatus !== "archived") {
@@ -5696,6 +5697,7 @@ export class CollabChatManager {
     this.deps.browserBridge?.clearChat?.(chatId);
     this.asyncCheckpointScheduler?.cancel?.(chatId);
     this._contextDelta.resetChat(chatId);
+    this._autoReflowState.clearChat(chatId);
     try {
       this.permissionGuard?.cancelChatApprovals?.(chatId, "协作对话已删除");
       this.permissionGuard?.clearSessionRules?.(chatId);
@@ -6783,12 +6785,15 @@ export class CollabChatManager {
     const key = this._runtimeKey(chatId, memberId);
     const affectedBatchTasks = [];
     const rt = this._runtimes.get(key);
+    const wasBusyBeforeClose = Boolean(rt?.busy || rt?.inTurn);
     if (rt?.activeBatchId && rt?.activeTaskId) {
       affectedBatchTasks.push({ batchId: rt.activeBatchId, taskId: rt.activeTaskId });
     }
     const q = this._queues.get(key);
+    let droppedQueueCount = 0;
     if (Array.isArray(q) && q.length > 0) {
       const dropped = q.splice(0, q.length);
+      droppedQueueCount = dropped.length;
       for (const j of dropped) {
         if (j.batchId && j.batchTaskId) {
           affectedBatchTasks.push({ batchId: j.batchId, taskId: j.batchTaskId });
@@ -6865,8 +6870,12 @@ export class CollabChatManager {
       this._settleBatchTask(chat, item.batchId, item.taskId, "aborted", cleanReason || "成员已移出");
     }
     this._settleRunningBatchTasksForMember(chat, memberId, "aborted", cleanReason || "成员已移出");
-    if (member.role !== "moderator" && this._pendingAutoReflows.get(chat.id)?.deferredBatchFallback === true) {
-      this._flushPendingAutoReflow(chat, { fromAbortMember: member, abortReason: cleanReason || "成员已移出" });
+    if (member.role !== "moderator") {
+      this._handleWorkerAbortOrRemoveForAutoReflow(chat, member, {
+        reason: cleanReason || "成员已移出",
+        statusWord: "已移出",
+        hadActiveWork: Boolean(wasBusyBeforeClose || droppedQueueCount > 0 || affectedBatchTasks.length > 0),
+      });
     }
 
     return true;
@@ -6971,9 +6980,10 @@ export class CollabChatManager {
     if (prevRt && wasBusy) {
       prevRt.aborted = true;
     }
-    // Clear pending auto-reflow BEFORE abortTurn/pAbort so the moderator drain-loop finally block cannot flush after manual abort.
+    // Clear pending auto-reflow & wait barrier BEFORE abortTurn/pAbort so the moderator drain-loop finally block cannot flush after manual abort.
     if (member.role === "moderator") {
       this._pendingAutoReflows.delete(chat.id);
+      this._autoReflowState.clearChat(chat.id);
     }
     const s = this._sessions.get(key);
     const pAbort = this._providerAborts.get(key);
@@ -7053,8 +7063,12 @@ export class CollabChatManager {
     for (const item of droppedBatchTasks) {
       this._settleBatchTask(chat, item.batchId, item.taskId, "aborted", reason);
     }
-    if (member.role !== "moderator" && this._pendingAutoReflows.get(chat.id)?.deferredBatchFallback === true) {
-      this._flushPendingAutoReflow(chat, { fromAbortMember: member, abortReason: reason });
+    if (member.role !== "moderator") {
+      this._handleWorkerAbortOrRemoveForAutoReflow(chat, member, {
+        reason,
+        statusWord: "已中止",
+        hadActiveWork: Boolean(wasBusy || clearedCount > 0 || prevActiveBatchId),
+      });
     }
 
     if (clearedCount > 0 && !hadSession && !wasBusy) {
@@ -7425,67 +7439,13 @@ export class CollabChatManager {
   }
 
   _resolveOwnerRouting(chat, text, explicitMentions = [], replyTo = null) {
-    const resolved = [];
-    const seen = new Set();
-    const add = (m) => {
-      if (!m || seen.has(m.id)) return;
-      seen.add(m.id);
-      resolved.push(m);
-    };
-
-    // 1. Explicit structured mentions from UI autocomplete
-    if (Array.isArray(explicitMentions)) {
-      for (const raw of explicitMentions) {
-        if (!raw || typeof raw !== "object") continue;
-        const m = this._resolveMemberRef(chat, raw.memberId || raw.id || raw.label);
-        if (m) add(m);
-      }
-    }
-
-    // 2. Plain-text @<label> (longest first) and @!mrId shorthand
-    const sorted = [...chat.members].sort((a, b) => (b.label || "").length - (a.label || "").length);
-    for (const m of sorted) {
-      if (!m.label) continue;
-      const re = new RegExp(`@${escapeRegex(m.label)}(?=$|[\\s,，。：:、!?！？;)）\\]])`, "i");
-      if (re.test(text)) {
-        add(m);
-        continue;
-      }
-      if (m.role === "mr_review" && (m.mr?.mrId || m.peerMr?.mrId)) {
-        const targetMrId = m.mr?.mrId || m.peerMr?.mrId;
-        const shortRe = new RegExp(`@(?:mr\\s*)?!${escapeRegex(targetMrId)}(?=$|[\\s,，。：:、!?！？;)）\\]])`, "i");
-        if (shortRe.test(text)) add(m);
-      }
-    }
-
-    const targets = [];
-    if (resolved.length > 0) {
-      targets.push(...resolved);
-    } else if (replyTo?.senderMemberId && replyTo.senderMemberId !== "owner" && replyTo.senderMemberId !== "system") {
-      const quotedMember = chat.members.find((m) => m.id === replyTo.senderMemberId);
-      if (quotedMember) targets.push(quotedMember);
-    }
-
-    if (targets.length === 0) {
-      const mod = chat.members.find((m) => m.role === "moderator") || chat.members[0];
-      if (mod) targets.push(mod);
-    }
-
-    return {
-      mentions: resolved.map((m) => ({ memberId: m.id, role: m.role, label: m.label })),
-      targets,
-    };
+    return resolveOwnerRouting(chat, text, explicitMentions, replyTo, {
+      resolveMemberRef: (c, ref) => this._resolveMemberRef(c, ref),
+    });
   }
 
   _stripMentions(text, mentions = []) {
-    let out = String(text || "");
-    const sorted = [...mentions].sort((a, b) => (b.label || "").length - (a.label || "").length);
-    for (const m of sorted) {
-      if (!m?.label) continue;
-      const re = new RegExp(`@${escapeRegex(m.label)}(?=$|[\\s,，。：:、!?！？;)）\\]])`, "gi");
-      out = out.replace(re, " ");
-    }
-    return out.replace(/^[，,：:\s]+/, "").replace(/\s{2,}/g, " ").trim();
+    return stripMentionsFromOwnerText(text, mentions);
   }
 
   async sendUserMessage(chatId, text, opts = {}) {
@@ -9156,6 +9116,15 @@ export class CollabChatManager {
         rt.busy = true;
         rt.inTurn = true;
         rt.turnSeq = ++this._seq;
+        if (member.role === "moderator") {
+          this._autoReflowState.beginModeratorTurn(chat.id, {
+            turnSeq: rt.turnSeq,
+            startedAt,
+            hadActiveWorkersAtStart:
+              this._hasOtherActiveNonModeratorAgyWork(chat, "") || this._getRunningBatchesForChat(chat).length > 0,
+            isAutoHandoffTurn: Boolean(job?.isAutoHandoff),
+          });
+        }
         rt.startedAt = startedAt;
         rt.lastProgressAt = startedAt;
         rt.lastActivity = job.isRecoveryTurn
@@ -10452,7 +10421,16 @@ export class CollabChatManager {
               });
             }
 
-            if (finalCheck.ok && !job.batchId && member.role !== "moderator" && member.engine === "agy") {
+            if (member.role === "moderator") {
+              this._handleModeratorTurnEndForAutoReflow(chat, member, {
+                turnSeq: rt.turnSeq,
+                ok: finalCheck.ok,
+                handedOffToWorker,
+                hasDeferredReflowAction,
+                explicitWaitAction: isWaitOrModeratorHandoffAction(actionResults),
+                msgEntryId: msgEntry.id,
+              });
+            } else if (finalCheck.ok && !job.batchId && member.engine === "agy") {
               this._maybeAutoReflowWorkerToModerator(chat, member, {
                 job,
                 actionResults,
@@ -10555,6 +10533,7 @@ export class CollabChatManager {
             }
 
             if (isAbortedErr) {
+              if (member.role === "moderator") this._autoReflowState.finishModeratorTurn(chat.id, rt.turnSeq);
               const terminalProgress = this._computeMemberProgress(chat, member, {
                 busy: false,
                 inTurn: false,
@@ -10811,7 +10790,10 @@ export class CollabChatManager {
               batchStillActive = this._activeBatches.has(job.batchId);
             }
 
-            if (member.role !== "moderator" && (!job.batchId || batchStillActive)) {
+            if (member.role === "moderator") {
+              const canRestoreBarrier = !this._stopping && !this._stopped && this._isChatLive(chat) && chat.status !== "archived";
+              this._autoReflowState.finishModeratorTurn(chat.id, rt.turnSeq, { restoreBarrier: canRestoreBarrier });
+            } else if (!job.batchId || batchStillActive) {
               this._pendingAutoReflows.delete(chat.id);
               this._escalateVerificationFailureToModerator(chat, member, {
                 verification: rt.verification,
@@ -11008,6 +10990,7 @@ export class CollabChatManager {
   _supersedeActiveBatchesForChat(chatId, { persist = true } = {}) {
     let changed = false;
     this._pendingAutoReflows.delete(chatId);
+    this._autoReflowState.clearChat(chatId);
     const now = Date.now();
     for (const [batchId, entry] of this._activeBatches.entries()) {
       if (entry.chatId !== chatId) continue;
@@ -11140,101 +11123,102 @@ export class CollabChatManager {
     );
   }
 
-  _buildAutoReflowContext(chat, member, mod) {
-    const timeline = Array.isArray(chat.timeline) ? chat.timeline : [];
-    let lastModIdx = -1;
-    let lastModTs = 0;
-    for (let i = timeline.length - 1; i >= 0; i -= 1) {
-      const e = timeline[i];
-      if (e && e.kind === "member" && (e.sender?.role === "moderator" || e.sender?.memberId === mod.id)) {
-        lastModIdx = i;
-        lastModTs = Number(e.ts || 0);
-        break;
-      }
-    }
-    const agyMemberIds = new Set(
-      (chat.members || []).filter((m) => m && m.engine === "agy" && m.role !== "moderator").map((m) => m.id),
-    );
-    const completedEntries = timeline
-      .slice(lastModIdx + 1)
-      .filter(
-        (e) =>
-          e &&
-          e.kind === "member" &&
-          e.level !== "error" &&
-          e.sender?.role !== "moderator" &&
-          e.sender?.memberId !== mod.id &&
-          (!e.sender?.memberId || agyMemberIds.has(e.sender.memberId) || e.sender.role !== "mr_review"),
-      )
-      .slice(-12);
+  _buildAutoReflowContext(chat, member, mod, opts = {}) {
+    return buildAutoReflowSummaryPrompt({ chat, member, mod, excludeMsgId: opts.excludeMsgId || "" });
+  }
 
-    const reportLines = completedEntries.map((e) => {
-      const spec = e.sender?.specialty ? `（${e.sender.specialty}）` : "";
-      const snip = String(e.text || "").replace(/\s+/g, " ").trim().slice(0, 200) || "（无摘要）";
-      return `- @${e.sender?.label || "成员"}${spec}：${snip}`;
-    });
-    if (reportLines.length === 0) {
-      reportLines.push(`- @${member.label}：已完成`);
+  _dispatchOrQueueAutoReflow(chat, mod, member, reflowPrompt, lastModIdx, lastModTs) {
+    const modKey = this._runtimeKey(chat.id, mod.id);
+    const modRt = this._runtimes.get(modKey);
+    if (modRt?.busy || modRt?.inTurn || (this._queues.get(modKey) || []).length > 0) {
+      this._pendingAutoReflows.set(chat.id, { memberId: member?.id || "", memberLabel: member?.label || "子角色", reflowPrompt, requestedAt: Date.now(), deferredBatchFallback: false, lastModIdx, lastModTs });
+      return false;
     }
-    const reflowPrompt = [
-      `[子角色完工自动回流：@${member.label} 已完成，无后续移交]`,
-      ...reportLines,
-      "",
-      "以上子角色已完成且当前无其他运行中或排队中的子任务。请先判断整项任务是否已端到端彻底达标：若仍需测试验收、联调集成、缺陷修复或下一阶段开发，请直接决策并派发下一步，严禁中途停下来向主人汇报或反问“要不要继续”；仅在整项任务端到端彻底达标，或遇到不可逆高危外部操作、显式硬门禁、缺失外部凭据/人工交互时，才向主人总结汇报。",
-    ].join("\n");
-    return { lastModIdx, lastModTs, reflowPrompt };
+    this._pendingAutoReflows.delete(chat.id);
+    void this._enqueueMemberTurn(chat.id, mod.id, { triggerPrompt: reflowPrompt, fromLabel: "子角色完工回流", isAutoHandoff: true, interrupt: false }).catch((err) => {
+      this.logger.error?.(`[collab] auto-reflow callback to ${mod.label} failed: ${err.message}`);
+    });
+    return true;
+  }
+
+  _handleWorkerAbortOrRemoveForAutoReflow(chat, member, { reason = "", statusWord = "已中止", hadActiveWork = false } = {}) {
+    if (!chat?.id || !member || member.role === "moderator") return false;
+    if (this._pendingAutoReflows.get(chat.id)?.deferredBatchFallback === true) {
+      const flushed = this._flushPendingAutoReflow(chat, { fromAbortMember: member, abortReason: reason });
+      if (flushed || this._pendingAutoReflows.get(chat.id)?.deferredBatchFallback !== true) this._autoReflowState.clearWaitBarrier(chat.id);
+      return flushed;
+    }
+    if (!hadActiveWork || !this._autoReflowState.hasWaitBarrier(chat.id)) return false;
+    if (this._stopping || this._stopped || !this._isChatLive(chat) || chat.status === "archived") { this._autoReflowState.clearChat(chat.id); return false; }
+    if (this._hasOtherActiveNonModeratorAgyWork(chat, "") || this._getRunningBatchesForChat(chat).length > 0) return false;
+    const mod = (chat.members || []).find((m) => m.role === "moderator" && m.engine === "agy");
+    if (!mod) { this._autoReflowState.clearWaitBarrier(chat.id); return false; }
+    const { lastModIdx, lastModTs } = findLastModeratorTimelineAnchor(chat, mod.id);
+    if (this._hasPendingWorkerQuestionSince(chat, mod.id, lastModIdx, lastModTs)) { this._autoReflowState.clearWaitBarrier(chat.id); return false; }
+    this._autoReflowState.consumeWaitBarrier(chat.id);
+    return this._dispatchOrQueueAutoReflow(chat, mod, member, buildWaitBarrierAbortFallbackPrompt({ memberLabel: member.label, statusWord, reason }), lastModIdx, lastModTs);
+  }
+
+  _handleModeratorTurnEndForAutoReflow(chat, member, { turnSeq, ok = false, handedOffToWorker = false, hasDeferredReflowAction = false, explicitWaitAction = false, msgEntryId = "" } = {}) {
+    if (!chat?.id || !member || member.role !== "moderator") return false;
+    if (this._stopping || this._stopped || !this._isChatLive(chat) || chat.status === "archived") { this._autoReflowState.clearChat(chat.id); return false; }
+    const modKey = this._runtimeKey(chat.id, member.id);
+    const pending = this._pendingAutoReflows.get(chat.id);
+    const decision = this._autoReflowState.evaluateModeratorTurnEnd({
+      chatId: chat.id, turnSeq, ok, handedOffToWorker, hasDeferredReflowAction, clearBarrierOnDefer: explicitWaitAction,
+      modQueueLen: (this._queues.get(modKey) || []).length,
+      hasActiveWorkers: this._hasOtherActiveNonModeratorAgyWork(chat, ""),
+      hasRunningBatches: this._getRunningBatchesForChat(chat).length > 0,
+      hasPendingReflow: Boolean(pending), hasDeferredBatchFallback: pending?.deferredBatchFallback === true,
+    });
+    if (decision.clearBarrier) this._autoReflowState.clearWaitBarrier(chat.id);
+    if (decision.action === "arm_barrier") {
+      const { lastModIdx, lastModTs } = findLastModeratorTimelineAnchor(chat, member.id);
+      this._autoReflowState.armWaitBarrier(chat.id, { reason: decision.reason, armedAt: Date.now(), lastModIdx, lastModTs });
+      return true;
+    }
+    if (decision.action === "reflow_unobserved") {
+      const lastItem = decision.unobservedCompletions[decision.unobservedCompletions.length - 1];
+      const lastMember = (chat.members || []).find((m) => m.id === lastItem.memberId) || { id: lastItem.memberId, label: lastItem.memberLabel };
+      const { lastModIdx, lastModTs, reflowPrompt } = this._buildAutoReflowContext(chat, lastMember, member, { excludeMsgId: msgEntryId });
+      if (this._hasPendingWorkerQuestionSince(chat, member.id, lastModIdx, lastModTs)) return false;
+      return this._dispatchOrQueueAutoReflow(chat, member, lastMember, reflowPrompt, lastModIdx, lastModTs);
+    }
+    return false;
   }
 
   _flushPendingAutoReflow(chat, { fromAbortMember = null, abortReason = "" } = {}) {
-    if (!chat?.id) return false;
-    const pending = this._pendingAutoReflows.get(chat.id);
+    const pending = chat?.id ? this._pendingAutoReflows.get(chat.id) : null;
     if (!pending) return false;
     if (this._stopping || this._stopped || !this._isChatLive(chat) || chat.status === "archived") {
-      this._pendingAutoReflows.delete(chat.id);
-      return false;
+      this._pendingAutoReflows.delete(chat.id); this._autoReflowState.clearChat(chat.id); return false;
     }
     const mod = (chat.members || []).find((m) => m.role === "moderator" && m.engine === "agy");
-    if (!mod) {
-      this._pendingAutoReflows.delete(chat.id);
-      return false;
-    }
-
+    if (!mod) { this._pendingAutoReflows.delete(chat.id); this._autoReflowState.clearWaitBarrier(chat.id); return false; }
     if (fromAbortMember && pending.deferredBatchFallback) {
-      const abortLine = `\n- 后续转交任务 @${fromAbortMember.label} 已中止：${String(abortReason || "手动中止").trim()}`;
-      pending.reflowPrompt = `${pending.reflowPrompt}${abortLine}`;
+      pending.reflowPrompt = `${pending.reflowPrompt}\n- 后续转交任务 @${fromAbortMember.label} 已中止：${String(abortReason || "手动中止").trim()}`;
     }
-
     // Never flush a deferredBatchFallback while unrelated moderator turns end if delegated workers are still active.
     if (this._hasOtherActiveNonModeratorAgyWork(chat, "") || this._getRunningBatchesForChat(chat).length > 0) {
       if (!pending.deferredBatchFallback) {
         this._pendingAutoReflows.delete(chat.id);
+        const { lastModIdx, lastModTs } = findLastModeratorTimelineAnchor(chat, mod.id);
+        this._autoReflowState.armWaitBarrier(chat.id, { reason: "auto_reflow_relay", armedAt: Date.now(), lastModIdx, lastModTs });
       }
       return false;
     }
-    if (pending.deferredBatchFallback && !fromAbortMember) {
-      return false;
-    }
+    if (pending.deferredBatchFallback && !fromAbortMember) return false;
     if (this._hasPendingWorkerQuestionSince(chat, mod.id, pending.lastModIdx ?? -1, pending.lastModTs ?? 0)) {
-      this._pendingAutoReflows.delete(chat.id);
-      return false;
+      this._pendingAutoReflows.delete(chat.id); this._autoReflowState.clearWaitBarrier(chat.id); return false;
     }
-
     const modKey = this._runtimeKey(chat.id, mod.id);
     const modRt = this._runtimes.get(modKey);
     if (modRt?.busy || modRt?.inTurn || (this._queues.get(modKey) || []).length > 0) {
-      if (fromAbortMember && pending.deferredBatchFallback) {
-        pending.deferredBatchFallback = false;
-      }
+      if (fromAbortMember && pending.deferredBatchFallback) pending.deferredBatchFallback = false;
       return false;
     }
-
-    this._pendingAutoReflows.delete(chat.id);
-    void this._enqueueMemberTurn(chat.id, mod.id, {
-      triggerPrompt: pending.reflowPrompt,
-      fromLabel: "子角色完工回流",
-      isAutoHandoff: true,
-      interrupt: false,
-    }).catch((err) => {
+    this._pendingAutoReflows.delete(chat.id); this._autoReflowState.clearWaitBarrier(chat.id);
+    void this._enqueueMemberTurn(chat.id, mod.id, { triggerPrompt: pending.reflowPrompt, fromLabel: "子角色完工回流", isAutoHandoff: true, interrupt: false }).catch((err) => {
       this.logger.error?.(`[collab] pending auto-reflow callback to ${mod.label} failed: ${err.message}`);
     });
     return true;
@@ -11242,54 +11226,39 @@ export class CollabChatManager {
 
   _maybeAutoReflowWorkerToModerator(chat, member, { job = null, actionResults = [], hasDeferredReflowAction = false } = {}) {
     if (!chat || !member || member.role === "moderator" || member.engine !== "agy") return false;
-    if (this._stopping || this._stopped || !this._isChatLive(chat) || chat.status === "archived") return false;
+    if (this._stopping || this._stopped || !this._isChatLive(chat) || chat.status === "archived") {
+      if (chat?.id) this._autoReflowState.clearChat(chat.id);
+      return false;
+    }
     if (job?.batchId) return false;
-    if (hasDeferredReflowAction) return false;
-
-    const hasSucceededMrMerged = actionResults.some((r) => r && r.ok === true && r.type === "mr_merged");
-    const isEligibleTrigger =
-      job?.isAutoHandoff === true || (Boolean(job?.mrContext?.mrMemberId) && hasSucceededMrMerged);
-    if (!isEligibleTrigger) return false;
-
-    const mod = (chat.members || []).find((m) => m.role === "moderator" && m.engine === "agy");
-    if (!mod) return false;
-
     const selfKey = this._runtimeKey(chat.id, member.id);
-    if ((this._queues.get(selfKey) || []).length > 0) return false;
-    if (this._hasOtherActiveNonModeratorAgyWork(chat, member.id)) return false;
-    if (this._getRunningBatchesForChat(chat).length > 0) return false;
-
+    const hasSucceededMrMerged = actionResults.some((r) => r && r.ok === true && r.type === "mr_merged");
+    const decision = this._autoReflowState.evaluateWorkerCompletion({
+      chatId: chat.id, isAutoHandoff: job?.isAutoHandoff === true, isMrMerged: Boolean(job?.mrContext?.mrMemberId) && hasSucceededMrMerged,
+      hasDeferredReflowAction, explicitWaitOrModHandoff: isWaitOrModeratorHandoffAction(actionResults),
+      selfQueueLen: (this._queues.get(selfKey) || []).length,
+      hasOtherActiveWorkers: this._hasOtherActiveNonModeratorAgyWork(chat, member.id),
+      hasRunningBatches: this._getRunningBatchesForChat(chat).length > 0,
+    });
+    if (decision.action === "suppress") { if (decision.clearBarrier) this._autoReflowState.clearWaitBarrier(chat.id); return false; }
+    if (decision.action === "ignore_and_record") {
+      this._autoReflowState.recordWorkerCompletionDuringModeratorTurn(chat.id, { memberId: member.id, memberLabel: member.label, completedAt: Date.now(), isAutoHandoff: Boolean(job?.isAutoHandoff) });
+      return false;
+    }
+    if (decision.action === "ignore") return false;
+    const mod = (chat.members || []).find((m) => m.role === "moderator" && m.engine === "agy");
+    if (!mod) { this._autoReflowState.clearWaitBarrier(chat.id); return false; }
+    if (decision.action === "defer_relay") {
+      const { lastModIdx, lastModTs } = findLastModeratorTimelineAnchor(chat, mod.id);
+      this._autoReflowState.armWaitBarrier(chat.id, { reason: decision.reason, armedAt: Date.now(), lastModIdx, lastModTs });
+      return false;
+    }
     const { lastModIdx, lastModTs, reflowPrompt } = this._buildAutoReflowContext(chat, member, mod);
     if (this._hasPendingWorkerQuestionSince(chat, mod.id, lastModIdx, lastModTs)) {
-      this._pendingAutoReflows.delete(chat.id);
-      return false;
+      this._pendingAutoReflows.delete(chat.id); this._autoReflowState.clearWaitBarrier(chat.id); return false;
     }
-
-    const modKey = this._runtimeKey(chat.id, mod.id);
-    const modRt = this._runtimes.get(modKey);
-    if (modRt?.busy || modRt?.inTurn || (this._queues.get(modKey) || []).length > 0) {
-      this._pendingAutoReflows.set(chat.id, {
-        memberId: member.id,
-        memberLabel: member.label,
-        reflowPrompt,
-        requestedAt: Date.now(),
-        deferredBatchFallback: false,
-        lastModIdx,
-        lastModTs,
-      });
-      return false;
-    }
-
-    this._pendingAutoReflows.delete(chat.id);
-    void this._enqueueMemberTurn(chat.id, mod.id, {
-      triggerPrompt: reflowPrompt,
-      fromLabel: "子角色完工回流",
-      isAutoHandoff: true,
-      interrupt: false,
-    }).catch((err) => {
-      this.logger.error?.(`[collab] auto-reflow callback to ${mod.label} failed: ${err.message}`);
-    });
-    return true;
+    this._autoReflowState.consumeWaitBarrier(chat.id);
+    return this._dispatchOrQueueAutoReflow(chat, mod, member, reflowPrompt, lastModIdx, lastModTs);
   }
 
   _settleBatchTask(chat, batchId, taskId, status, resultSnippet = "", meta = {}) {
@@ -11365,19 +11334,7 @@ export class CollabChatManager {
         if (handedOffToActiveWorker && !allDeferred) {
           const statusMap = { done: "完成", error: "失败", aborted: "中止" };
           const mod = (chat.members || []).find((m) => m.role === "moderator" && m.engine === "agy");
-          let lastModIdx = -1;
-          let lastModTs = 0;
-          if (mod) {
-            const timeline = Array.isArray(chat.timeline) ? chat.timeline : [];
-            for (let i = timeline.length - 1; i >= 0; i -= 1) {
-              const e = timeline[i];
-              if (e && e.kind === "member" && (e.sender?.role === "moderator" || e.sender?.memberId === mod.id)) {
-                lastModIdx = i;
-                lastModTs = Number(e.ts || 0);
-                break;
-              }
-            }
-          }
+          const { lastModIdx, lastModTs } = mod ? findLastModeratorTimelineAnchor(chat, mod.id) : { lastModIdx: -1, lastModTs: 0 };
           const taskLines = batch.tasks.map((t) => {
             const spec = t.specialty ? `（${t.specialty}）` : "";
             return `- @${t.memberLabel}${spec} [${statusMap[t.status] || t.status}]：${t.resultSnippet || "（无摘要）"}`;
@@ -11396,6 +11353,8 @@ export class CollabChatManager {
             lastModIdx,
             lastModTs,
           });
+        } else if (allDeferred) {
+          this._autoReflowState.clearWaitBarrier(chat.id);
         }
         if (completed > 0) {
           this._scheduleMemoryDistill(chat, "batch_done", { delayMs: 10000 });
@@ -11460,6 +11419,7 @@ export class CollabChatManager {
       "请综合以上全部并行结果，先判断整项任务是否已端到端彻底达标：若尚未达标（仍需测试验收、联调集成、缺陷修复或下一阶段开发），请直接自主决策并派发下一步，严禁做一步问一步或中途停下来向主人汇报反问；仅在整项任务端到端彻底达标（必要时可用 dismiss_role 清理不再需要的空闲动态角色），或遇到不可逆高危外部操作、显式硬门禁、缺失外部凭据/人工交互时，才统一收口向主人总结汇报。",
     ].join("\n");
 
+    this._autoReflowState.clearWaitBarrier(chat.id);
     void this._enqueueMemberTurn(chat.id, mod.id, {
       triggerPrompt: fanInPrompt,
       fromLabel: fanInTitle,

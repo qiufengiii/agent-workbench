@@ -9304,6 +9304,7 @@ export function createAdminServer(options = {}) {
     { name: "modules/role-chat-view.js", attr: "src", re: /src="\/modules\/role-chat-view\.js(?:\?[^"]*)?"/ },
     { name: "image-lightbox.css", attr: "href", re: /href="\/image-lightbox\.css(?:\?[^"]*)?"/ },
     { name: "image-lightbox.js", attr: "src", re: /src="\/image-lightbox\.js(?:\?[^"]*)?"/ },
+    { name: "modules/mention-routing-ui.js", attr: "src", re: /src="\/modules\/mention-routing-ui\.js(?:\?[^"]*)?"/ },
   ];
 
   const sendCachedStaticAsset = async (req, res, asset, { cacheControl = "no-cache", extraHeaders = null } = {}) => {
