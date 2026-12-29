@@ -401,10 +401,16 @@ test("End-to-end Resource Workbench API: workspaces, diff, unrestricted files/ra
       (await fetch(`${base}/api/chats/${chatId}/files/raw?path=${encodeURIComponent(outsideScratchDir)}`)).status,
       400,
     );
-    assert.equal(
-      (await fetch(`${base}/api/chats/${chatId}/files/content?path=${encodeURIComponent(outsideScratchDir)}`)).status,
-      400,
+    const scratchDirContentResp = await fetch(
+      `${base}/api/chats/${chatId}/files/content?path=${encodeURIComponent(outsideScratchDir)}`,
     );
+    assert.equal(scratchDirContentResp.status, 200);
+    const scratchDirBody = await scratchDirContentResp.json();
+    assert.equal(scratchDirBody.ok, true);
+    assert.equal(scratchDirBody.file.kind, "directory");
+    assert.equal(scratchDirBody.file.mimeType, "inode/directory");
+    assert.equal(scratchDirBody.file.rawUrl, "");
+    assert.ok(Array.isArray(scratchDirBody.file.entries));
 
     // Raw video Range 206 + 416
     const videoPath = path.join(repoDir, "sample.mp4");
@@ -1313,6 +1319,157 @@ test("Resource API noise filtering: filters noisy workLog/URLs while keeping exp
     assert.ok(previewUrl && previewUrl.tier === "primary");
     const testItem = items.find((r) => r.kind === "test");
     assert.ok(testItem && testItem.title === "单测 · demo.test.mjs" && testItem.tier === "secondary");
+  } finally {
+    await admin.stop();
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test("Resource API directory preview: normalizes new & legacy dir resources, returns 200 directory payload on /files/content, keeps /files/raw 400 and /files/tree 403", async () => {
+  const rootDir = makeTempDir("wb-dir-api-");
+  const repoDir = path.join(rootDir, "repo");
+  const outsideDir = path.join(rootDir, "outside-artifacts");
+  const outsideSub = path.join(outsideDir, "nested");
+  const symlinkDir = path.join(rootDir, "outside-link");
+  const pngLikeDir = path.join(outsideDir, "gallery.png");
+  initTempGitRepo(repoDir);
+  fs.mkdirSync(outsideSub, { recursive: true });
+  fs.mkdirSync(pngLikeDir, { recursive: true });
+  fs.writeFileSync(path.join(outsideSub, "report.md"), "# Nested Report\n", "utf8");
+  fs.writeFileSync(path.join(outsideDir, ".env.local"), "A=1\n", "utf8");
+  fs.symlinkSync(outsideDir, symlinkDir);
+
+  const admin = createAdminServer({
+    rootDir,
+    configPath: path.join(rootDir, "config.json"),
+    port: 0,
+    autoStartBridge: false,
+    takeOverStandalone: false,
+    portlessEnabled: false,
+    initialConfig: {
+      allowAllSessions: true,
+      agent: { cwd: repoDir },
+    },
+    chatSessionFactory: createFakeChatSessionFactory(async () => "ok"),
+  });
+
+  const { host, port } = await admin.start();
+  const base = `http://${host}:${port}`;
+
+  try {
+    const createRes = await (
+      await fetch(`${base}/api/chats`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: "Dir Preview API Test", defaultCwd: repoDir, initialRoles: [{ role: "dev", cwd: repoDir }] }),
+      })
+    ).json();
+    assert.equal(createRes.ok, true);
+    const chatId = createRes.chat.id;
+
+    // 1. POST directory resource (even with kind=doc, trailing slash, symlink)
+    const addRes = await (
+      await fetch(`${base}/api/chats/${chatId}/resources`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ kind: "doc", path: `${symlinkDir}/` }),
+      })
+    ).json();
+    assert.equal(addRes.ok, true);
+    assert.equal(addRes.resource.subtype, "dir");
+    assert.equal(addRes.resource.mimeType, "inode/directory");
+    assert.equal(addRes.resource.rawUrl, "");
+    assert.equal(addRes.resource.url, "");
+    assert.equal(addRes.resource.path, fs.realpathSync(outsideDir));
+
+    // 2. Inject legacy persisted directory resource and confirm GET /resources normalizes it
+    admin.collabChats.getRawChat(chatId).resources.push({
+      id: "res_legacy_dir_api",
+      dedupeKey: `evidence:path:${pngLikeDir}`,
+      kind: "evidence",
+      subtype: "image",
+      title: "Legacy Gallery Dir",
+      path: pngLikeDir,
+      url: `/api/chats/${chatId}/files/raw?path=${encodeURIComponent(pngLikeDir)}`,
+      rawUrl: `/api/chats/${chatId}/files/raw?path=${encodeURIComponent(pngLikeDir)}`,
+      mimeType: "image/png",
+      source: "manual",
+    });
+    const listRes = await (await fetch(`${base}/api/chats/${chatId}/resources`)).json();
+    assert.equal(listRes.ok, true);
+    const normLegacy = listRes.resources.find((r) => r.id === "res_legacy_dir_api");
+    assert.ok(normLegacy);
+    assert.equal(normLegacy.subtype, "dir");
+    assert.equal(normLegacy.mimeType, "inode/directory");
+    assert.equal(normLegacy.rawUrl, "");
+    assert.equal(normLegacy.url, "");
+
+    // 3. /files/content returns 200 structured directory payload with showHidden passthrough
+    const contentResp = await fetch(`${base}/api/chats/${chatId}/files/content?path=${encodeURIComponent(outsideDir)}`);
+    assert.equal(contentResp.status, 200);
+    const contentBody = await contentResp.json();
+    assert.equal(contentBody.ok, true);
+    assert.equal(contentBody.file.kind, "directory");
+    assert.equal(contentBody.file.mimeType, "inode/directory");
+    assert.equal(contentBody.file.rawUrl, "");
+    assert.equal(contentBody.file.showHidden, false);
+    assert.equal(contentBody.file.truncated, false);
+    assert.equal(contentBody.file.totalEntries, 2);
+    assert.equal(contentBody.file.dirCount, 2);
+    assert.equal(contentBody.file.fileCount, 0);
+    assert.deepEqual(contentBody.file.entries.map((e) => e.name), ["gallery.png", "nested"]);
+
+    const contentHiddenResp = await fetch(
+      `${base}/api/chats/${chatId}/files/content?path=${encodeURIComponent(outsideDir)}&showHidden=1`,
+    );
+    assert.equal(contentHiddenResp.status, 200);
+    const contentHiddenBody = await contentHiddenResp.json();
+    assert.equal(contentHiddenBody.file.showHidden, true);
+    assert.ok(contentHiddenBody.file.entries.some((e) => e.name === ".env.local"));
+    assert.equal(contentHiddenBody.file.totalEntries, 3);
+    assert.equal(contentHiddenBody.file.fileCount, 1);
+
+    // 4. /files/raw on directory STILL returns 400 (EISDIR); missing returns 404; NUL returns 403
+    const rawResp = await fetch(`${base}/api/chats/${chatId}/files/raw?path=${encodeURIComponent(outsideDir)}`);
+    assert.equal(rawResp.status, 400);
+    const rawBody = await rawResp.json();
+    assert.equal(rawBody.ok, false);
+    assert.equal(rawBody.code, "EISDIR");
+    assert.equal(rawBody.isDirectory, true);
+
+    const missingResp = await fetch(`${base}/api/chats/${chatId}/files/content?path=${encodeURIComponent(path.join(outsideDir, "nope"))}`);
+    assert.equal(missingResp.status, 404);
+
+    const nulResp = await fetch(`${base}/api/chats/${chatId}/files/content?path=${encodeURIComponent(`${outsideDir}\0bad`)}`);
+    assert.equal(nulResp.status, 403);
+
+    // 5. /files/tree and /files/search work against outside directory root + escape guard 403 + nested preview
+    const treeRes = await (await fetch(`${base}/api/chats/${chatId}/files/tree?cwd=${encodeURIComponent(outsideDir)}`)).json();
+    assert.equal(treeRes.ok, true);
+    assert.deepEqual(treeRes.tree.entries.map((e) => e.name), ["gallery.png", "nested"]);
+
+    const subTreeRes = await (
+      await fetch(`${base}/api/chats/${chatId}/files/tree?cwd=${encodeURIComponent(outsideDir)}&path=nested`)
+    ).json();
+    assert.equal(subTreeRes.ok, true);
+    assert.equal(subTreeRes.tree.entries[0].name, "report.md");
+
+    const escResp = await fetch(`${base}/api/chats/${chatId}/files/tree?cwd=${encodeURIComponent(outsideDir)}&path=../../etc`);
+    assert.equal(escResp.status, 403);
+
+    const searchRes = await (
+      await fetch(`${base}/api/chats/${chatId}/files/search?cwd=${encodeURIComponent(outsideDir)}&q=report`)
+    ).json();
+    assert.equal(searchRes.ok, true);
+    assert.equal(searchRes.results.files.length, 1);
+    assert.equal(searchRes.results.files[0].relPath, "nested/report.md");
+
+    const nestedPreview = await (
+      await fetch(`${base}/api/chats/${chatId}/files/content?path=${encodeURIComponent(path.join(outsideSub, "report.md"))}`)
+    ).json();
+    assert.equal(nestedPreview.ok, true);
+    assert.equal(nestedPreview.file.kind, "markdown");
+    assert.match(nestedPreview.file.content, /Nested Report/);
   } finally {
     await admin.stop();
     fs.rmSync(rootDir, { recursive: true, force: true });

@@ -511,7 +511,7 @@ async function serveFileWithRange(req, res, filePath, { mimeType = "", cacheCont
     return sendJson(res, 404, { ok: false, error: "File not found" });
   }
   if (stat.isDirectory()) {
-    return sendJson(res, 400, { ok: false, error: "Target path is a directory" });
+    return sendJson(res, 400, { ok: false, error: "Target path is a directory", code: "EISDIR", isDirectory: true });
   }
   if (!stat.isFile()) {
     return sendJson(res, 400, { ok: false, error: "Target path is not a regular file" });
@@ -7833,8 +7833,11 @@ export function createAdminServer(options = {}) {
       const filePath = String(urlObj.searchParams.get("path") || "").trim();
       if (!filePath) return sendJson(res, 400, { ok: false, error: "缺少 path 参数" });
       const maxBytesParam = urlObj.searchParams.get("maxBytes");
+      const showHidden =
+        urlObj.searchParams.get("showHidden") === "1" || urlObj.searchParams.get("showHidden") === "true";
       const file = resourceManager.readFilePreview(chat, {
         filePath,
+        showHidden,
         ...(maxBytesParam ? { maxBytes: Number(maxBytesParam) } : {}),
         fallbackCwd: collabChats.getEffectiveCwd(chat),
       });
@@ -9681,7 +9684,10 @@ export function createAdminServer(options = {}) {
       if (!res.headersSent) {
         const status =
           Number.isInteger(err?.statusCode) && err.statusCode >= 400 && err.statusCode < 600 ? err.statusCode : 500;
-        sendJson(res, status, { ok: false, error: err.message });
+        const payload = { ok: false, error: err.message };
+        if (typeof err?.code === "string" && err.code) payload.code = err.code;
+        if (err?.isDirectory === true) payload.isDirectory = true;
+        sendJson(res, status, payload);
       }
     }
   };

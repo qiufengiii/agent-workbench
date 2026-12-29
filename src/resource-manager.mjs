@@ -6,6 +6,16 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import {
+  applyDirectoryNormalization,
+  buildDirectoryPreviewPayload,
+  isDirectoryResourceHint,
+  resolveDirectoryResourceTitle,
+  safeIsDirectory,
+  safeIsFile,
+  sanitizeDirectoryRawUrl,
+  shouldNormalizePersistedDirectory,
+} from "./resource-directory-helper.mjs";
+import {
   cleanupChatResourcesDir as gcCleanupChatResourcesDir,
   prepareEvidenceWrite,
   pruneAutoScreenshots,
@@ -506,9 +516,13 @@ const DIRECT_LINT_CHECK_BINS = new Set([
   "rubocop",
 ]);
 
-function makeHttpError(message, statusCode = 500) {
+function makeHttpError(message, statusCode = 500, extra = null) {
   const err = new Error(message);
   err.statusCode = statusCode;
+  if (extra && typeof extra === "object") {
+    if (typeof extra.code === "string" && extra.code) err.code = extra.code;
+    if (extra.isDirectory === true) err.isDirectory = true;
+  }
   return err;
 }
 
@@ -3772,13 +3786,18 @@ export class ResourceManager {
     };
   }
 
-  readFilePreview(chat, { filePath = "", maxBytes = 512 * 1024, fallbackCwd = "" } = {}) {
+  readFilePreview(chat, { filePath = "", maxBytes = 512 * 1024, showHidden = false, fallbackCwd = "" } = {}) {
     const resolved = this.assertPathAllowed(chat, filePath, fallbackCwd);
     let stat;
     try {
       stat = fs.statSync(resolved);
     } catch {
       throw makeHttpError(`File not found: ${resolved}`, 404);
+    }
+    if (stat.isDirectory()) {
+      const hidden = Boolean(showHidden);
+      const tree = this.listDirectory(chat, { cwd: resolved, relPath: "", showHidden: hidden, fallbackCwd });
+      return buildDirectoryPreviewPayload(resolved, stat, tree, hidden);
     }
     if (!stat.isFile()) {
       throw makeHttpError(`Path is not a regular file: ${resolved}`, 400);
@@ -4426,6 +4445,9 @@ export class ResourceManager {
       if (patchItem.source === "auto" && patchItem.kind === "browser" && isPreviewDomainUrl(patchItem.url)) {
         patchItem.subtype = "preview_url";
       }
+      if (shouldNormalizePersistedDirectory(patchItem, expandHomePath)) {
+        applyDirectoryNormalization(patchItem);
+      }
       const normalized = this._buildResourceRecord(patchItem, item);
       if (!byKey.has(key)) orderKeys.push(key);
       byKey.set(key, normalized);
@@ -4763,10 +4785,14 @@ export class ResourceManager {
       );
     }
 
+    const isDir = Boolean(
+      (resolvedPath && safeIsDirectory(resolvedPath)) ||
+        (isDirectoryResourceHint(input) && (!resolvedPath || !safeIsFile(resolvedPath))),
+    );
     const rawUrl = String(input.url || "").trim();
     let kind = String(input.kind || "").trim();
     if (!["doc", "test", "browser", "evidence", "artifact"].includes(kind)) {
-      if (resolvedPath) kind = detectResourceKindFromPath(resolvedPath) || "artifact";
+      if (resolvedPath) kind = isDir ? "artifact" : detectResourceKindFromPath(resolvedPath) || "artifact";
       else if (rawUrl && /^https?:\/\//i.test(rawUrl)) {
         kind = DOC_URL_PATTERNS.some((re) => re.test(rawUrl)) ? "doc" : "browser";
       } else {
@@ -4774,14 +4800,17 @@ export class ResourceManager {
       }
     }
 
-    const ext = path.extname(resolvedPath || input.title || "").toLowerCase();
-    const fileRawUrl =
-      input.rawUrl ||
-      (resolvedPath && !rawUrl.startsWith("/api/resource-files/")
-        ? `/api/chats/${encodeURIComponent(chat.id)}/files/raw?path=${encodeURIComponent(resolvedPath)}`
-        : rawUrl);
+    const ext = isDir ? "" : path.extname(resolvedPath || input.title || "").toLowerCase();
+    const inputRawUrl = String(input.rawUrl || "").trim();
+    const fileRawUrl = isDir
+      ? ""
+      : inputRawUrl ||
+        (resolvedPath && !rawUrl.startsWith("/api/resource-files/")
+          ? `/api/chats/${encodeURIComponent(chat.id)}/files/raw?path=${encodeURIComponent(resolvedPath)}`
+          : rawUrl);
+    const effectiveUrl = isDir ? sanitizeDirectoryRawUrl(rawUrl) : rawUrl || (kind === "evidence" ? fileRawUrl : "");
 
-    let subtype = String(input.subtype || "").trim();
+    let subtype = isDir ? "dir" : String(input.subtype || "").trim();
     if (!subtype) {
       if (kind === "evidence") subtype = VIDEO_EXTS.has(ext) ? "video" : "image";
       else if (kind === "doc") subtype = resolvedPath ? (ext === ".pdf" ? "pdf" : "markdown") : "external_doc";
@@ -4815,11 +4844,11 @@ export class ResourceManager {
         dedupeKey,
         kind,
         subtype,
-        title: String(input.title || "").trim() || (resolvedPath ? path.basename(resolvedPath) : rawUrl || "未命名资源"),
+        title: resolveDirectoryResourceTitle(input.title, resolvedPath, rawUrl),
         path: resolvedPath,
-        url: rawUrl || (kind === "evidence" ? fileRawUrl : ""),
+        url: effectiveUrl,
         rawUrl: fileRawUrl,
-        mimeType: input.mimeType || (ext ? guessMimeType(ext) : ""),
+        mimeType: isDir ? "inode/directory" : input.mimeType || (ext ? guessMimeType(ext) : ""),
         summary: String(input.summary || "").trim(),
         status: String(input.status || "info").trim(),
         cwd: input.cwd ? canonicalizePath(input.cwd) : existing?.cwd || (kind === "test" ? primaryCwd : ""),

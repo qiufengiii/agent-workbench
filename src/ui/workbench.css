@@ -1779,6 +1779,54 @@ html.dark .wb-tree-row.active {
   flex-shrink: 0;
 }
 
+.wb-dir-head-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+.wb-dir-head-icon svg {
+  width: 14px;
+  height: 14px;
+  display: block;
+}
+.wb-dir-meta-tag {
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.wb-dir-pathbar {
+  padding: 5px 12px 2px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-muted);
+  background: transparent;
+  flex-shrink: 0;
+  user-select: text;
+}
+.wb-dir-empty-row,
+.wb-dir-err-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+  padding-right: 10px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+.wb-dir-err-row,
+.wb-dir-err-state {
+  color: var(--red-fg);
+}
+.wb-dir-err-row .wb-btn {
+  height: 20px;
+  padding: 0 7px;
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
 /* File Preview Code / Markdown / Media */
 .wb-file-view {
   flex: 1;

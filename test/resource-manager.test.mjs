@@ -367,15 +367,17 @@ test("Workspaces deduplication, primary selection, unrestricted preview paths wi
     assert.equal(tildeRes.path, resolvedTilde);
     assert.ok(tildeRes.rawUrl.includes(encodeURIComponent(resolvedTilde)));
 
-    // Missing file returns 404, directory returns 400
+    // Missing file returns 404, directory returns structured 200 directory preview
     assert.throws(
       () => rm.readFilePreview(chat, { filePath: path.join(outsideSibling, "does-not-exist.png") }),
       (err) => err instanceof Error && err.statusCode === 404,
     );
-    assert.throws(
-      () => rm.readFilePreview(chat, { filePath: outsideSibling }),
-      (err) => err instanceof Error && err.statusCode === 400,
-    );
+    const outsideDirPreview = rm.readFilePreview(chat, { filePath: outsideSibling });
+    assert.equal(outsideDirPreview.kind, "directory");
+    assert.equal(outsideDirPreview.mimeType, "inode/directory");
+    assert.equal(outsideDirPreview.rawUrl, "");
+    assert.equal(outsideDirPreview.path, fs.realpathSync(outsideSibling));
+    assert.ok(Array.isArray(outsideDirPreview.entries));
 
     // Evidence save & safe resolution / traversal rejection
     const saved = rm.saveEvidenceFile(chat, {
@@ -2131,6 +2133,189 @@ test("Resource noise filtering: noisy URLs, config/scratch docs, diagnostic comm
     assert.equal(testRes.tier, "primary", "Pinning secondary test must promote tier to primary");
   } finally {
     await rm.stopAllForChat(chat.id);
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test("Directory resources: registerExplicitResource, legacy syncChatResources normalization, symlink & readFilePreview directory contract", () => {
+  const rootDir = makeTempDir("wb-dir-res-");
+  const ws = path.join(rootDir, "ws");
+  const realDir = path.join(ws, "deliverables");
+  const mdLikeDir = path.join(ws, "notes.md");
+  const pngLikeDir = path.join(ws, "shots.png");
+  const symlinkDir = path.join(ws, "deliverables-link");
+  const brokenLink = path.join(ws, "broken-link");
+  const regularFile = path.join(ws, "plain.txt");
+  fs.mkdirSync(path.join(realDir, "sub"), { recursive: true });
+  fs.mkdirSync(mdLikeDir, { recursive: true });
+  fs.mkdirSync(pngLikeDir, { recursive: true });
+  fs.writeFileSync(path.join(realDir, "index.txt"), "hello", "utf8");
+  fs.writeFileSync(path.join(realDir, "sub", "deep.js"), "export const v = 1;\n", "utf8");
+  fs.writeFileSync(path.join(realDir, ".secret"), "hidden", "utf8");
+  fs.writeFileSync(regularFile, "not a directory", "utf8");
+  fs.symlinkSync(realDir, symlinkDir);
+  fs.symlinkSync(path.join(ws, "missing-target"), brokenLink);
+
+  const rm = new ResourceManager({ rootDir, brainDirs: [], logger: { log() {}, warn() {}, error() {} } });
+  const chat = { id: "chat_dir_res", defaultCwd: ws, members: [], timeline: [], resources: [] };
+
+  try {
+    // 1. Explicit directory registration (omitted kind, extension-like dir names, doc/evidence, symlink, trailing slash, dir hints)
+    const autoDir = rm.registerExplicitResource(chat, { path: `${mdLikeDir}/` });
+    assert.equal(autoDir.kind, "artifact");
+    assert.equal(autoDir.subtype, "dir");
+    assert.equal(autoDir.mimeType, "inode/directory");
+    assert.equal(autoDir.rawUrl, "");
+    assert.equal(autoDir.url, "");
+    assert.equal(autoDir.title, "notes.md");
+
+    const docDir = rm.registerExplicitResource(chat, { kind: "doc", path: symlinkDir }, { source: "manual" });
+    assert.equal(docDir.kind, "doc");
+    assert.equal(docDir.subtype, "dir");
+    assert.equal(docDir.mimeType, "inode/directory");
+    assert.equal(docDir.path, fs.realpathSync(realDir));
+    assert.equal(docDir.rawUrl, "");
+    assert.equal(docDir.url, "");
+    assert.equal(docDir.title, "deliverables");
+
+    const evDir = rm.registerExplicitResource(
+      chat,
+      {
+        kind: "evidence",
+        path: pngLikeDir,
+        url: `/api/chats/${chat.id}/files/raw?path=${encodeURIComponent(pngLikeDir)}`,
+        rawUrl: `/api/chats/${chat.id}/files/raw?path=${encodeURIComponent(pngLikeDir)}`,
+      },
+      { source: "agent" },
+    );
+    assert.equal(evDir.kind, "evidence");
+    assert.equal(evDir.subtype, "dir");
+    assert.equal(evDir.mimeType, "inode/directory");
+    assert.equal(evDir.rawUrl, "");
+    assert.equal(evDir.url, "");
+
+    const dirWithExtUrl = rm.registerExplicitResource(
+      chat,
+      {
+        kind: "artifact",
+        path: realDir,
+        url: "https://example.com/folder-overview",
+        rawUrl: `/api/chats/${chat.id}/files/raw?path=${encodeURIComponent(realDir)}`,
+      },
+      { source: "agent" },
+    );
+    assert.equal(dirWithExtUrl.subtype, "dir");
+    assert.equal(dirWithExtUrl.rawUrl, "");
+    assert.equal(dirWithExtUrl.url, "https://example.com/folder-overview");
+
+    // Root "/" title handled cleanly
+    const rootSlashDir = rm.registerExplicitResource(chat, { path: "/" });
+    assert.equal(rootSlashDir.subtype, "dir");
+    assert.equal(rootSlashDir.title, "/");
+
+    // Explicit dir/folder hint on non-file non-dir path normalizes to artifact/dir; regular file stays file
+    const hintDir = rm.registerExplicitResource(chat, { kind: "folder", path: brokenLink });
+    assert.equal(hintDir.kind, "artifact");
+    assert.equal(hintDir.subtype, "dir");
+    assert.equal(hintDir.mimeType, "inode/directory");
+    assert.equal(hintDir.rawUrl, "");
+
+    const regularWithHint = rm.registerExplicitResource(chat, { kind: "dir", path: regularFile });
+    assert.notEqual(regularWithHint.subtype, "dir");
+    assert.ok(regularWithHint.rawUrl.includes("/files/raw?path="));
+
+    // Broken symlink without dir hint must not crash or classify as directory
+    const brokenRes = rm.registerExplicitResource(chat, { path: brokenLink });
+    assert.notEqual(brokenRes.subtype, "dir");
+
+    // 2. Legacy persisted directory resources are normalized on syncChatResources
+    const legacyDocDir = path.join(ws, "legacy-docs");
+    const legacyEvDir = path.join(ws, "legacy-media");
+    fs.mkdirSync(legacyDocDir, { recursive: true });
+    fs.mkdirSync(legacyEvDir, { recursive: true });
+    const legacyChat = {
+      id: "chat_dir_legacy",
+      defaultCwd: ws,
+      members: [],
+      timeline: [],
+      resources: [
+        {
+          id: "res_legacy_doc_dir",
+          dedupeKey: `doc:path:${legacyDocDir}`,
+          kind: "doc",
+          subtype: "markdown",
+          title: "Legacy Docs",
+          path: legacyDocDir,
+          rawUrl: `/api/chats/chat_dir_legacy/files/raw?path=${encodeURIComponent(legacyDocDir)}`,
+          mimeType: "text/markdown; charset=utf-8",
+          source: "auto",
+          pinned: true,
+        },
+        {
+          id: "res_legacy_ev_dir",
+          dedupeKey: `evidence:path:${legacyEvDir}`,
+          kind: "evidence",
+          subtype: "image",
+          title: "Legacy Shots",
+          path: legacyEvDir,
+          url: `/api/chats/chat_dir_legacy/files/raw?path=${encodeURIComponent(legacyEvDir)}`,
+          rawUrl: `/api/chats/chat_dir_legacy/files/raw?path=${encodeURIComponent(legacyEvDir)}`,
+          mimeType: "image/png",
+          source: "manual",
+        },
+      ],
+    };
+    const firstSync = rm.syncChatResources(legacyChat);
+    assert.equal(firstSync.changed, true);
+    const normDoc = legacyChat.resources.find((r) => r.id === "res_legacy_doc_dir");
+    const normEv = legacyChat.resources.find((r) => r.id === "res_legacy_ev_dir");
+    assert.equal(normDoc.subtype, "dir");
+    assert.equal(normDoc.mimeType, "inode/directory");
+    assert.equal(normDoc.rawUrl, "");
+    assert.equal(normDoc.pinned, true);
+    assert.equal(normDoc.title, "Legacy Docs");
+    assert.equal(normEv.subtype, "dir");
+    assert.equal(normEv.mimeType, "inode/directory");
+    assert.equal(normEv.rawUrl, "");
+    assert.equal(normEv.url, "");
+    assert.equal(rm.syncChatResources(legacyChat).changed, false);
+
+    // 3. readFilePreview returns structured directory preview payload (with showHidden & counts)
+    const dirPreview = rm.readFilePreview(chat, { filePath: symlinkDir });
+    assert.equal(dirPreview.kind, "directory");
+    assert.equal(dirPreview.name, "deliverables");
+    assert.equal(dirPreview.mimeType, "inode/directory");
+    assert.equal(dirPreview.rawUrl, "");
+    assert.equal(dirPreview.showHidden, false);
+    assert.equal(dirPreview.truncated, false);
+    assert.equal(dirPreview.totalEntries, 2);
+    assert.equal(dirPreview.dirCount, 1);
+    assert.equal(dirPreview.fileCount, 1);
+    assert.deepEqual(dirPreview.entries.map((e) => e.name), ["sub", "index.txt"]);
+
+    const dirPreviewHidden = rm.readFilePreview(chat, { filePath: symlinkDir, showHidden: true });
+    assert.equal(dirPreviewHidden.showHidden, true);
+    assert.ok(dirPreviewHidden.entries.some((e) => e.name === ".secret"));
+    assert.equal(dirPreviewHidden.totalEntries, 3);
+
+    assert.throws(
+      () => rm.readFilePreview(chat, { filePath: path.join(realDir, "missing.txt") }),
+      (err) => err instanceof Error && err.statusCode === 404,
+    );
+    assert.throws(
+      () => rm.readFilePreview(chat, { filePath: `${realDir}\0bad` }),
+      (err) => err instanceof Error && err.statusCode === 403,
+    );
+
+    // 4. listDirectory and searchFiles work on directory resource root with escape guard
+    const search = rm.searchFiles(chat, { cwd: symlinkDir, query: "deep" });
+    assert.equal(search.files.length, 1);
+    assert.equal(search.files[0].relPath, "sub/deep.js");
+    assert.throws(
+      () => rm.listDirectory(chat, { cwd: symlinkDir, relPath: "../../etc" }),
+      (err) => err.statusCode === 403,
+    );
+  } finally {
     fs.rmSync(rootDir, { recursive: true, force: true });
   }
 });
