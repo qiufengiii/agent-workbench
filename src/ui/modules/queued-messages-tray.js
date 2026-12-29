@@ -153,7 +153,8 @@
     const rowsHtml = data.items
       .map((it) => {
         const displayText = it.snippet || "（无消息内容）";
-        const canRunNow = it.isRunning && it.delivery !== "steer";
+        const canRunNow = it.delivery !== "steer";
+        const runNowTitle = it.isRunning ? "打断当前轮次并立即执行" : "立即开始执行该条排队消息";
         const canPromote = it.index > 0;
         const canEdit = it.isOwnerMessage;
         return `
@@ -164,7 +165,7 @@
               <span class="cqt-text" title="${esc(displayText)}">${esc(displayText)}</span>
             </div>
             <div class="cqt-actions">
-              ${canRunNow ? `<button type="button" class="cqt-act" data-cqt-action="run_now" title="打断当前轮次并立即执行">立即执行</button>` : ""}
+              ${canRunNow ? `<button type="button" class="cqt-act" data-cqt-action="run_now" title="${runNowTitle}">立即执行</button>` : ""}
               ${canPromote ? `<button type="button" class="cqt-act" data-cqt-action="promote" title="移至队首优先执行">置顶</button>` : ""}
               ${canEdit ? `<button type="button" class="cqt-act" data-cqt-action="edit" title="移出队列并回填到输入框">编辑</button>` : ""}
               <button type="button" class="cqt-act" data-cqt-action="remove" title="取消该条排队消息">取消</button>

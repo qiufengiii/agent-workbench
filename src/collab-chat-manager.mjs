@@ -88,6 +88,14 @@ import {
   compileRoleSystemPrompt,
   estimateTokenCount,
 } from "./collab/prompt-engine.mjs";
+import {
+  detectZombieBusyReason,
+  ensureTurnRunningState,
+  isZombieRecoveredTurn,
+  needsImmediateZombieSweep,
+  resetRuntimeForZombieRecovery,
+  terminateZombieResources,
+} from "./collab/zombie-watchdog.mjs";
 import { ContextDeltaTracker } from "./collab/context-delta.mjs";
 import { CORE_GROUP_ACTION_TYPES, buildUnknownActionResult, collectPluginGroupActionTypes, findExecutablePluginGroupAction } from "./collab/group-action-catalog.mjs";
 import {
@@ -2558,6 +2566,7 @@ export class CollabChatManager {
     this._runtimes = new Map(); // key -> { busy, inTurn, startedAt, lastActivity, liveWorkLog, depsWarming, activeBatchId, activeTaskId }
     this._queues = new Map(); // key -> Array<job>
     this._draining = new Set(); // key
+    this._drainTokens = new Map(); // key -> monotonic drain token
     this._activeCompacts = new Map(); // key -> { mode, startedAt, promise }
     this._activeBatches = new Map(); // batchId -> { chatId, batch }
     this._pendingAutoReflows = new Map(); // chatId -> { memberId, memberLabel, reflowPrompt, requestedAt, deferredBatchFallback, lastModTs }
@@ -3755,6 +3764,10 @@ export class CollabChatManager {
         activeBatchId: null,
         activeTaskId: "",
         lastProgressAt: 0,
+        preparingTurn: false,
+        finalizingTurn: false,
+        zombieRecoveredTurnSeq: 0,
+        zombieRecoveredAt: 0,
         planSteps: [],
         progress: null,
         verification: null,
@@ -3825,7 +3838,7 @@ export class CollabChatManager {
    * Zombie Busy Watchdog: detects members stuck in `busy` / `running` with no active drain loop
    * or dead/detached underlying session, resets them safely, drains pending queues, and notifies moderator.
    */
-  sweepZombieBusyMembers({ now = Date.now(), zombieGraceMs = null } = {}) {
+  sweepZombieBusyMembers({ now = Date.now(), zombieGraceMs = null, skipDrainKeys = null } = {}) {
     const graceMs =
       zombieGraceMs !== null && zombieGraceMs !== undefined
         ? Math.max(0, Number(zombieGraceMs))
@@ -3844,34 +3857,8 @@ export class CollabChatManager {
         const lastTouch = Number(rt?.lastProgressAt || rt?.startedAt || 0);
         const silentMs = lastTouch > 0 ? Math.max(0, now - lastTouch) : Infinity;
 
-        let zombieReason = "";
-        if (rt?.busy && !isDraining) {
-          zombieReason = "成员处于 busy 状态但底层执行循环已不存在（僵尸运行态）";
-        } else if (rt?.busy && rt?.inTurn && !rt?.depsWarming && session && session.alive === false && silentMs >= graceMs) {
-          zombieReason = "底层 agy 会话进程已意外退出但轮次未收敛（僵尸运行态）";
-        } else if (
-          rt?.busy &&
-          rt?.inTurn &&
-          !rt?.depsWarming &&
-          session &&
-          session.hasPendingTurn === false &&
-          silentMs >= graceMs
-        ) {
-          zombieReason = "底层会话已无活动请求但成员仍滞留运行态（僵尸运行态）";
-        } else if (!rt?.busy && !isDraining && member.status === "running") {
-          zombieReason = "成员状态残留为 running 但无活动任务（疑似重启/异常遗留）";
-        }
-
+        const { reason: zombieReason, isOrphanedLock } = detectZombieBusyReason({ rt, member, isDraining, session, silentMs, graceMs, now });
         if (!zombieReason) continue;
-
-        if (session) {
-          this._sessions.delete(key);
-          try {
-            session.close?.({ immediate: true });
-          } catch {
-            // Ignore cleanup errors
-          }
-        }
 
         const targetRt = this._getRuntime(chat.id, member.id);
         const prevBatchId = targetRt.activeBatchId || null;
@@ -3891,37 +3878,25 @@ export class CollabChatManager {
           status: "failed",
           attempts: Number(targetRt.verification?.attempts || 0),
           maxAttempts: this._getVerifyMaxAttempts(),
-          summary:
-            member.role !== "moderator"
-              ? "检测到僵尸运行态，已自动复位并通知主管理"
-              : "检测到僵尸运行态，已自动复位",
+          summary: member.role !== "moderator" ? "检测到僵尸运行态，已自动复位并通知主管理" : "检测到僵尸运行态，已自动复位",
           issues: [zombieReason],
           checkedAt: now,
         });
-
-        targetRt.busy = false;
-        targetRt.inTurn = false;
-        targetRt.startedAt = 0;
-        targetRt.lastActivity = "";
-        targetRt.liveWorkLog = [];
-        targetRt.depsWarming = false;
-        targetRt.activeBatchId = null;
-        targetRt.activeTaskId = "";
-        targetRt.lastProgressAt = 0;
-        targetRt.progress = abortedProgress;
-        targetRt.verification = verification;
+        resetRuntimeForZombieRecovery(targetRt, { isOrphanedLock, abortedProgress, verification, now });
+        terminateZombieResources({ key, sessions: this._sessions, providerAborts: this._providerAborts, reason: zombieReason });
+        if (isOrphanedLock) {
+          this._draining.delete(key);
+          this._drainTokens.delete(key);
+        }
 
         const queuedLen = (this._queues.get(key) || []).length;
         member.status = queuedLen > 0 ? "idle" : "error";
-
         let batchStillActive = false;
         if (prevBatchId && prevTaskId) {
           this._settleBatchTask(chat, prevBatchId, prevTaskId, "error", zombieReason);
           batchStillActive = this._activeBatches.has(prevBatchId);
         }
-
         this._clearCheckpointInFlight(chat, member.id);
-
         this._appendTimeline(chat, {
           kind: "system",
           sender: { memberId: "system", role: "system", label: "防卡死看门狗", roleTag: "" },
@@ -3929,23 +3904,13 @@ export class CollabChatManager {
           level: "warn",
           meta: { eventType: "zombie_busy_recovered", memberId: member.id, memberLabel: member.label, reason: zombieReason },
         });
-
+        this._emitChatBusyMetaDelta(chat);
         if (queuedLen > 0) {
-          void this._drainMemberQueue(chat.id, member.id);
+          if (!skipDrainKeys?.has?.(key)) void this._drainMemberQueue(chat.id, member.id);
         } else if (member.role !== "moderator" && (!prevBatchId || batchStillActive)) {
-          this._escalateVerificationFailureToModerator(chat, member, {
-            verification,
-            issues: [zombieReason],
-            errorMessage: zombieReason,
-          });
+          this._escalateVerificationFailureToModerator(chat, member, { verification, issues: [zombieReason], errorMessage: zombieReason });
         }
-
-        recovered.push({
-          chatId: chat.id,
-          memberId: member.id,
-          memberLabel: member.label,
-          reason: zombieReason,
-        });
+        recovered.push({ chatId: chat.id, memberId: member.id, memberLabel: member.label, reason: zombieReason });
       }
     }
 
@@ -7287,6 +7252,9 @@ export class CollabChatManager {
     }
     this._syncCheckpointQueues(chat, memberId);
 
+    if (needsImmediateZombieSweep(this._runtimes.get(key), this._draining.has(key))) {
+      this.sweepZombieBusyMembers({ zombieGraceMs: 0, skipDrainKeys: new Set([key]) });
+    }
     const rt = this._runtimes.get(key);
     const isRunning = Boolean(rt?.busy || rt?.inTurn || this._sessions.has(key));
     if (isRunning) {
@@ -7571,6 +7539,8 @@ export class CollabChatManager {
       chat.pendingQuestions = kept;
     }
 
+    const wedgedKeys = targets.filter((t) => t?.engine === "agy").map((t) => this._runtimeKey(chat.id, t.id)).filter((k) => needsImmediateZombieSweep(this._runtimes.get(k), this._draining.has(k)));
+    if (wedgedKeys.length > 0) this.sweepZombieBusyMembers({ zombieGraceMs: 0, skipDrainKeys: new Set(wedgedKeys) });
     const targetCtx = {
       chatId: chat.id,
       runtimes: this._runtimes,
@@ -8248,8 +8218,8 @@ export class CollabChatManager {
     }
 
     const key = this._runtimeKey(chat.id, member.id);
-    if (this._runtimes.get(key)?.busy && !this._draining.has(key)) {
-      this.sweepZombieBusyMembers();
+    if (needsImmediateZombieSweep(this._runtimes.get(key), this._draining.has(key))) {
+      this.sweepZombieBusyMembers({ zombieGraceMs: 0, skipDrainKeys: new Set([key]) });
     }
     const existingRt = this._runtimes.get(key);
     if (existingRt?.busy || existingRt?.inTurn || this._draining.has(key)) {
@@ -8888,6 +8858,7 @@ export class CollabChatManager {
     if (existing && existing.alive) {
       return { session: existing, hitType: "warm", acquireMs: 0 };
     }
+    if (existing) this._sessions.delete(key);
 
     if (this._usesCustomSessionFactory || !this.sessionPoolManager) {
       const t0 = Date.now();
@@ -8976,8 +8947,8 @@ export class CollabChatManager {
 
     const key = this._runtimeKey(chatId, memberId);
     // Opportunistic zombie busy recovery before scheduling onto a wedged member
-    if (this._runtimes.get(key)?.busy && !this._draining.has(key)) {
-      this.sweepZombieBusyMembers();
+    if (needsImmediateZombieSweep(this._runtimes.get(key), this._draining.has(key))) {
+      this.sweepZombieBusyMembers({ zombieGraceMs: 0, skipDrainKeys: new Set([key]) });
     }
     const shouldInterruptNow = Boolean(interrupt) && Boolean(this._runtimes.get(key)?.inTurn || this._runtimes.get(key)?.busy);
 
@@ -9068,10 +9039,12 @@ export class CollabChatManager {
     const key = this._runtimeKey(chatId, memberId);
     if (this._draining.has(key)) return;
     if (this._stopping || this._stopped) return;
+    const drainToken = ++this._seq;
     this._draining.add(key);
+    this._drainTokens.set(key, drainToken);
 
     try {
-      while (!this._stopping && !this._stopped) {
+      while (!this._stopping && !this._stopped && this._drainTokens.get(key) === drainToken) {
         const queue = this._queues.get(key);
         if (!queue || queue.length === 0) break;
         const activeCompact = this._activeCompacts.get(key);
@@ -9112,9 +9085,14 @@ export class CollabChatManager {
         }
         const rt = this._getRuntime(chatId, memberId);
         rt.aborted = false;
+        rt.zombieRecoveredAt = 0;
         rt.busy = true;
         rt.inTurn = true;
+        rt.preparingTurn = true;
+        rt.finalizingTurn = false;
         rt.turnSeq = ++this._seq;
+        rt.turnSeq = ++this._seq;
+        const currentTurnSeq = rt.turnSeq;
         if (member.role === "moderator") {
           this._autoReflowState.beginModeratorTurn(chat.id, {
             turnSeq: rt.turnSeq,
@@ -9245,6 +9223,11 @@ export class CollabChatManager {
               job.resolve({ interruptedForRestart: true });
               break;
             }
+            if (this._drainTokens.get(key) !== drainToken || isZombieRecoveredTurn(rt, currentTurnSeq)) {
+              job.resolve({ aborted: true, zombieRecovered: true });
+              break;
+            }
+            ensureTurnRunningState(member, rt, { preparingTurn: true });
 
             // Prepare worktree lazily once per job if this is a dev role
             if (!worktreePrepared && member.role === "dev") {
@@ -9274,6 +9257,11 @@ export class CollabChatManager {
               rt.busy = false;
               rt.inTurn = false;
               job.resolve({ interruptedForRestart: true });
+              break;
+            }
+
+            if (this._drainTokens.get(key) !== drainToken || isZombieRecoveredTurn(rt, currentTurnSeq)) {
+              job.resolve({ aborted: true, zombieRecovered: true });
               break;
             }
 
@@ -9602,7 +9590,7 @@ export class CollabChatManager {
             rt.liveStreamSeq = 0;
             let prevEmittedWorkLog = [];
             const handleTurnProgress = (p) => {
-              if (this._stopping || this._stopped) return;
+              if (this._stopping || this._stopped || rt.aborted || this._drainTokens.get(key) !== drainToken || isZombieRecoveredTurn(rt, currentTurnSeq)) return;
               rt.lastProgressAt = Date.now();
               const incomingConvId = String(p?.conversationId || session?.conversationId || "").trim();
               if (incomingConvId) {
@@ -9774,6 +9762,8 @@ export class CollabChatManager {
               }
             };
 
+            rt.preparingTurn = false;
+            rt.lastProgressAt = Date.now();
             let result;
             if (isExternalProvider) {
               const abortCtrl = new AbortController();
@@ -9840,6 +9830,11 @@ export class CollabChatManager {
               rt.busy = false;
               rt.inTurn = false;
               job.resolve({ interruptedForRestart: true });
+              break;
+            }
+
+            if (this._drainTokens.get(key) !== drainToken || isZombieRecoveredTurn(rt, currentTurnSeq)) {
+              job.resolve({ aborted: true, zombieRecovered: true });
               break;
             }
 
@@ -10013,8 +10008,10 @@ export class CollabChatManager {
                 conversationId: member.conversationId || "",
               });
               this._persistChat(chat);
+              ensureTurnRunningState(member, rt, { preparingTurn: true });
               this._refreshMemberProgress(chat, member);
               this._emitMemberProgressDelta(chat, member);
+              this._emitChatBusyMetaDelta(chat);
               this._emitChatUpdated(chat, { persist: false, deltaCovered: true });
               repairPrompt = preCheck.repairPrompt;
               continue;
@@ -10033,6 +10030,7 @@ export class CollabChatManager {
 
             rt.busy = false;
             rt.inTurn = false;
+            rt.finalizingTurn = true;
             rt.startedAt = 0;
             rt.lastProgressAt = 0;
             rt.lastActivity = "";
@@ -10236,11 +10234,8 @@ export class CollabChatManager {
 
             if (!finalCheck.ok && finalCheck.retryable && verifyAttempts < maxVerifyAttempts) {
               verifyAttempts += 1;
-              member.status = "running";
-              rt.busy = true;
-              rt.inTurn = true;
+              ensureTurnRunningState(member, rt, { preparingTurn: true });
               rt.startedAt = startedAt;
-              rt.lastProgressAt = Date.now();
               rt.activeBatchId = job.batchId || null;
               rt.activeTaskId = job.batchTaskId || "";
               rt.verification = createVerificationState({
@@ -10262,6 +10257,7 @@ export class CollabChatManager {
               this._persistChat(chat);
               this._refreshMemberProgress(chat, member);
               this._emitMemberProgressDelta(chat, member);
+              this._emitChatBusyMetaDelta(chat);
               this._emitChatUpdated(chat, { persist: false, deltaCovered: true });
               repairPrompt = finalCheck.repairPrompt;
               continue;
@@ -10531,6 +10527,14 @@ export class CollabChatManager {
               break;
             }
 
+            if (this._drainTokens.get(key) !== drainToken || isZombieRecoveredTurn(rt, currentTurnSeq)) {
+              if (activeSession && this._sessions.get(key) === activeSession) {
+                this._sessions.delete(key);
+              }
+              job.resolve({ aborted: true, zombieRecovered: true });
+              break;
+            }
+
             if (isAbortedErr) {
               if (member.role === "moderator") this._autoReflowState.finishModeratorTurn(chat.id, rt.turnSeq);
               const terminalProgress = this._computeMemberProgress(chat, member, {
@@ -10657,8 +10661,10 @@ export class CollabChatManager {
                   ...(summaryBlock ? [`\n【中断前已执行步骤摘要】\n${summaryBlock}`] : []),
                 ].join("\n");
               }
+              ensureTurnRunningState(member, rt, { preparingTurn: true });
               this._refreshMemberProgress(chat, member);
               this._emitMemberProgressDelta(chat, member);
+              this._emitChatBusyMetaDelta(chat);
               this._emitChatUpdated(chat, { persist: true, deltaCovered: true });
               continue;
             }
@@ -10691,8 +10697,10 @@ export class CollabChatManager {
                 conversationId: member.conversationId || "",
               });
               this._persistChat(chat);
+              ensureTurnRunningState(member, rt, { preparingTurn: true });
               this._refreshMemberProgress(chat, member);
               this._emitMemberProgressDelta(chat, member);
+              this._emitChatBusyMetaDelta(chat);
               this._emitChatUpdated(chat, { persist: false, deltaCovered: true });
               repairPrompt = errCheck.repairPrompt;
               continue;
@@ -10817,6 +10825,7 @@ export class CollabChatManager {
             job.reject(err);
             break;
           } finally {
+            if (this._drainTokens.get(key) === drainToken) { rt.preparingTurn = false; rt.finalizingTurn = false; }
             if (activeSession && this._pooledSessionMeta.has(activeSession)) {
               const resolvedConvId = String(member.conversationId || activeSession.conversationId || "").trim();
               const canReuse = Boolean(
@@ -10840,16 +10849,25 @@ export class CollabChatManager {
         }
       }
     } finally {
-      this._draining.delete(key);
-      if (!this._stopping && !this._stopped && !this.isMemberBusy(chatId, memberId)) {
-        this.deps.browserWatcher?.notifyMemberTurnFinished?.(chatId, memberId);
-        if ((this._queues.get(key) || []).length === 0) {
-          void this.deps.lockedUseManager?.releaseLeasesByOwner?.({ chatId, memberId, reason: "agent_turn_finished" })?.catch?.(() => {});
+      if (this._drainTokens.get(key) === drainToken) {
+        const exitRt = this._runtimes.get(key);
+        if (exitRt) {
+          exitRt.preparingTurn = false;
+          exitRt.finalizingTurn = false;
+          exitRt.zombieRecoveredAt = 0;
         }
-        const finishedChat = this._getRawChat(chatId);
-        const finishedMember = finishedChat?.members?.find((m) => m.id === memberId);
-        if (finishedChat && finishedMember?.role === "moderator" && (this._queues.get(key) || []).length === 0) {
-          this._flushPendingAutoReflow(finishedChat);
+        this._draining.delete(key);
+        this._drainTokens.delete(key);
+        if (!this._stopping && !this._stopped && !this.isMemberBusy(chatId, memberId)) {
+          this.deps.browserWatcher?.notifyMemberTurnFinished?.(chatId, memberId);
+          if ((this._queues.get(key) || []).length === 0) {
+            void this.deps.lockedUseManager?.releaseLeasesByOwner?.({ chatId, memberId, reason: "agent_turn_finished" })?.catch?.(() => {});
+          }
+          const finishedChat = this._getRawChat(chatId);
+          const finishedMember = finishedChat?.members?.find((m) => m.id === memberId);
+          if (finishedChat && finishedMember?.role === "moderator" && (this._queues.get(key) || []).length === 0) {
+            this._flushPendingAutoReflow(finishedChat);
+          }
         }
       }
     }
