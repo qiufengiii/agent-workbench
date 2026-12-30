@@ -15,6 +15,7 @@ function truncateChars(text, maxChars) {
 
 function summarizeWorkLogEntry(entry) {
   if (!entry || typeof entry !== "object") return "";
+  if (entry.kind === "thinking") return "";
   if (entry.kind === "tool") {
     const verb = collapseSingleLine(entry.verb || "");
     const target = collapseSingleLine(entry.target || entry.rawPath || entry.toolName || "");
@@ -34,24 +35,26 @@ function summarizeWorkLogEntry(entry) {
  */
 export function buildWorkLogPreview(workLog, maxChars = WORK_LOG_PREVIEW_MAX_CHARS) {
   if (!Array.isArray(workLog) || workLog.length === 0) return "";
+  const visible = workLog.filter((e) => e && typeof e === "object" && e.kind !== "thinking");
+  if (visible.length === 0) return "";
   const cap = Number.isFinite(Number(maxChars)) && Number(maxChars) > 0
     ? Math.floor(Number(maxChars))
     : WORK_LOG_PREVIEW_MAX_CHARS;
   const parts = [];
   let len = 0;
-  for (let i = 0; i < workLog.length; i++) {
-    const label = summarizeWorkLogEntry(workLog[i]);
+  for (let i = 0; i < visible.length; i++) {
+    const label = summarizeWorkLogEntry(visible[i]);
     if (!label) continue;
     parts.push(label);
     len += label.length + (parts.length > 1 ? 3 : 0);
     if (parts.length >= 4 || len >= cap) break;
   }
   if (parts.length === 0) {
-    return truncateChars(`${workLog.length} steps`, cap);
+    return truncateChars(`${visible.length} steps`, cap);
   }
   const joined = parts.join(" · ");
-  if (parts.length < workLog.length && joined.length + 10 <= cap) {
-    return truncateChars(`${joined} 等${workLog.length}步`, cap);
+  if (parts.length < visible.length && joined.length + 10 <= cap) {
+    return truncateChars(`${joined} 等${visible.length}步`, cap);
   }
   return truncateChars(joined, cap);
 }
@@ -87,12 +90,19 @@ function projectMessageForWindow(msg, includeWorkLog) {
     };
   }
 
-  // Strip bulky workLog from persisted historical messages and emit lightweight summary metadata
+  // Strip bulky workLog from persisted historical messages and emit lightweight summary metadata (excluding thinking entries)
+  const visible = wl.filter((e) => e && typeof e === "object" && e.kind !== "thinking");
   const copy = { ...msg };
   delete copy.workLog;
-  copy.workLogCount = wl.length;
+  if (visible.length === 0) {
+    copy.workLogCount = 0;
+    copy.hasWorkLog = false;
+    delete copy.workLogPreview;
+    return { msg: copy, stripped: true };
+  }
+  copy.workLogCount = visible.length;
   copy.hasWorkLog = true;
-  copy.workLogPreview = buildWorkLogPreview(wl, WORK_LOG_PREVIEW_MAX_CHARS);
+  copy.workLogPreview = buildWorkLogPreview(visible, WORK_LOG_PREVIEW_MAX_CHARS);
   return { msg: copy, stripped: true };
 }
 
@@ -179,7 +189,9 @@ export function getMessageWorkLog(chat, messageId) {
   const msg = timeline.find((m) => m && String(m.id ?? "") === cleanMsgId);
   if (!msg) return null;
   const rawList = Array.isArray(msg.workLog) ? msg.workLog : [];
-  const workLog = rawList.map(sanitizeWorkLogEntry);
+  const workLog = rawList
+    .filter((e) => e && typeof e === "object" && e.kind !== "thinking")
+    .map(sanitizeWorkLogEntry);
   return {
     ok: true,
     chatId: String(chat.id ?? ""),

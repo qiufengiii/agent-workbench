@@ -9,6 +9,7 @@ import { ChatStore } from "../src/chat-store.mjs";
 import { ChatLazyLoader, DEFAULT_MAX_HOT_CHATS } from "../src/transport/chat-lazy-loader.mjs";
 import {
   WORK_LOG_PREVIEW_MAX_CHARS,
+  buildWorkLogPreview,
   estimateChatBytesFast,
   getMessageWorkLog,
   projectChatTailWindow,
@@ -269,6 +270,53 @@ test("projectChatTailWindow, getMessageWorkLog, and estimateChatBytesFast handle
   assert.equal(wlRes.workLog[0].fullOutput, "");
   assert.equal(wlRes.workLog[1].outputPreview, "updated 2 lines");
   assert.equal(getMessageWorkLog(chat, "missing"), null);
+
+  // 3b. Pure-thinking historical workLog is stripped with hasWorkLog=false / workLogCount=0 / no preview;
+  // mixed thinking+tool excludes thinking from count and workLogPreview
+  const thinkChat = {
+    id: "chat_think_proj",
+    timeline: [
+      {
+        id: "m_pure_think",
+        ts: 1,
+        text: "done",
+        workLog: [{ kind: "thinking", state: "done", text: "SECRET_THOUGHT_ONLY" }],
+      },
+      {
+        id: "m_mixed",
+        ts: 2,
+        text: "done",
+        workLog: [
+          { kind: "thinking", state: "done", text: "SECRET_MIXED_THOUGHT" },
+          { kind: "tool", toolName: "read_file", verb: "Read", target: "src/a.mjs" },
+          { kind: "tool", toolName: "edit_file", verb: "Edited", target: "src/b.mjs" },
+        ],
+      },
+    ],
+  };
+  const thinkTail = projectChatTailWindow(thinkChat, { includeWorkLog: false });
+  const mPure = thinkTail.timeline.find((m) => m.id === "m_pure_think");
+  assert.equal("workLog" in mPure, false);
+  assert.equal(mPure.hasWorkLog, false);
+  assert.equal(mPure.workLogCount, 0);
+  assert.equal("workLogPreview" in mPure, false);
+  const mMixed = thinkTail.timeline.find((m) => m.id === "m_mixed");
+  assert.equal("workLog" in mMixed, false);
+  assert.equal(mMixed.hasWorkLog, true);
+  assert.equal(mMixed.workLogCount, 2);
+  assert.ok(!mMixed.workLogPreview.includes("SECRET_MIXED_THOUGHT"));
+  assert.match(mMixed.workLogPreview, /Read src\/a\.mjs/);
+  assert.match(mMixed.workLogPreview, /Edited src\/b\.mjs/);
+  assert.equal(buildWorkLogPreview([{ kind: "thinking", text: "hidden" }]), "");
+  // getMessageWorkLog also filters thinking while leaving raw chat.timeline intact
+  const pureWl = getMessageWorkLog(thinkChat, "m_pure_think");
+  assert.equal(pureWl.workLogCount, 0);
+  assert.deepEqual(pureWl.workLog, []);
+  const mixedWl = getMessageWorkLog(thinkChat, "m_mixed");
+  assert.equal(mixedWl.workLogCount, 2);
+  assert.ok(mixedWl.workLog.every((e) => e.kind !== "thinking"));
+  assert.equal(thinkChat.timeline[0].workLog.length, 1, "raw persisted timeline untouched");
+  assert.equal(thinkChat.timeline[1].workLog.length, 3, "raw persisted timeline untouched");
 
   // 4. estimateChatBytesFast must NEVER call JSON.stringify
   const origStringify = JSON.stringify;

@@ -4475,7 +4475,7 @@
     const statusText = activeLead
       ? busyMembers.length > 1
         ? `${busyMembers.length} 位角色并行处理中`
-        : `${activeLead.label}: ${activeLead.runtime?.lastActivity || "正在思考与执行..."}`
+        : `${activeLead.label}: ${(typeof B?.normalizeLiveActivityText === "function" ? B.normalizeLiveActivityText(activeLead.runtime?.lastActivity || "") : activeLead.runtime?.lastActivity) || "思考中…"}`
       : batchSummary && batchSummary.status === "completed"
         ? `分工已完成 · ${batchSummary.done}/${batchSummary.total}`
         : batchSummary && batchSummary.status === "partial_failed"
@@ -4711,7 +4711,7 @@
         const rawDetail = String(raw.currentDetail || "").trim();
         const rawTitle = String(raw.currentStepTitle || "").trim();
         const cleanDetail = rawDetail && rawDetail !== rawTitle && !legacyTitles.has(rawDetail) ? rawDetail : "";
-        const fallbackDetail = st === "queued" ? "排队等待处理" : st === "done" ? "已完成" : st === "aborted" ? "已中止" : st === "error" ? "执行失败" : "正在思考…";
+        const fallbackDetail = st === "queued" ? "排队等待处理" : st === "done" ? "已完成" : st === "aborted" ? "已中止" : st === "error" ? "执行失败" : "思考中…";
         return {
           ...raw,
           percent: null,
@@ -4880,7 +4880,7 @@
                        const elapsedStr = startedAt ? fmtCompactElapsed(Date.now() - startedAt) : "";
                        const qCount = rt.pendingCount || 0;
                        const stepSub = B?.formatCompactRemainingHint ? B.formatCompactRemainingHint(prog) : "";
-                       const activity = stepSub || prog?.currentDetail || rt.lastActivity || m.currentTask || "思考与执行中...";
+                       const activity = (typeof B?.normalizeLiveActivityText === "function" ? B.normalizeLiveActivityText(stepSub || prog?.currentDetail || rt.lastActivity || "") : (stepSub || prog?.currentDetail || rt.lastActivity || "")) || m.currentTask || "思考中…";
                        const verTip = ver && ver.status !== "idle" && B?.formatVerificationTooltip ? `\n${B.formatVerificationTooltip(ver)}` : "";
                        const fullTip = [
                          `点击定位 ${m.label}`,
@@ -12592,7 +12592,7 @@
           const bubbleHtml =
             typeof B?.renderLiveMemberBubbleHtml === "function"
               ? B.renderLiveMemberBubbleHtml(chat, m, { isParallel, idPrefix: "wb-role-live-", flatMainStream: isSingleMode })
-              : `<div class="gc-row gc-row-live" id="wb-role-live-${B.esc(m.id)}">${B.esc(m.label)}: ${B.esc(rt.lastActivity || "运行中...")}</div>`;
+              : `<div class="gc-row gc-row-live" id="wb-role-live-${B.esc(m.id)}">${B.esc(m.label)}: ${B.esc((typeof B?.normalizeLiveActivityText === "function" ? B.normalizeLiveActivityText(rt.lastActivity || "") : rt.lastActivity) || "运行中...")}</div>`;
           slotNode.innerHTML = bubbleHtml;
           B?.bindWorkLogInteractions?.(slotNode);
           B?.bindMemberInterruptButtons?.(slotNode, chat);

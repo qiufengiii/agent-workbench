@@ -83,7 +83,8 @@
     const stepsOpen = !B?.state?.liveStepsCollapsed?.has?.(`${chat.id}:${m.id}`) ? 1 : 0;
     const qPopOpen = B?.state?.openQueuePopover?.chatId === chat.id && B?.state?.openQueuePopover?.memberId === m.id ? 1 : 0;
     const diffSig = rt.diffStats ? `${rt.diffStats.added || 0}/${rt.diffStats.removed || 0}` : "";
-    const streamSig = `${rt.liveStreamSeq || 0}:${String(rt.liveStreamingText || "").length}:${String(rt.liveThinkingText || "").length}`;
+    const hasLiveThinking = String(rt.liveThinkingText || "").trim() ? 1 : 0;
+    const streamSig = `${rt.liveStreamingText ? rt.liveStreamSeq || 0 : 0}:${String(rt.liveStreamingText || "").length}:${hasLiveThinking}`;
     const progSig = B?.computeMemberProgressSig ? B.computeMemberProgressSig(m) : "";
     const wlSig = B?.computeLiveWorkLogSig ? B.computeLiveWorkLogSig(wl, rt.lastActivity) : `${wl.length}:${rt.lastActivity || ""}`;
     const pendingSig = B?.computePendingJobsSig ? B.computePendingJobsSig(rt) : String(rt.pendingCount || 0);
