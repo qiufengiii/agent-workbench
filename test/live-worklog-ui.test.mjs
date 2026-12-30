@@ -171,17 +171,29 @@ test("formatLiveWorkLogSummary generates natural Chinese single-line summaries w
   const sb = loadLiveWorkLogHarness();
   const fmt = (wl, opts) => sb.formatLiveWorkLogSummary(wl, opts);
 
-  // Thinking: running with content / empty / done
+  // Thinking: running returns concise「思考中…」without leaking snippet; done omits thinking text
   assert.equal(
     fmt([{ kind: "thinking", state: "running", text: "## 分析前端实时渲染逻辑（共 3 步）\n详细内容" }]),
-    "正在思考：分析前端实时渲染逻辑",
+    "思考中…",
   );
-  assert.equal(fmt([{ kind: "thinking", state: "running", text: "" }]), "正在思考中…");
+  assert.equal(fmt([{ kind: "thinking", state: "running", text: "" }]), "思考中…");
   assert.equal(
     fmt([{ kind: "thinking", state: "done", text: "确认需要改造实时气泡折叠态" }]),
-    "已完成思考：确认需要改造实时气泡折叠态，继续处理中",
+    "思考中…",
   );
-  assert.equal(fmt([{ kind: "thinking", state: "done", text: "" }]), "已完成思考，正在继续处理…");
+  assert.equal(fmt([{ kind: "thinking", state: "done", text: "" }]), "思考中…");
+  assert.equal(
+    fmt([{ kind: "tool", state: "done", toolName: "read_file", verb: "Read", target: "a.js" }, { kind: "thinking", state: "done", text: "不应泄漏" }]),
+    "已读取 a.js，继续处理中",
+  );
+  assert.equal(
+    fmt([{ kind: "tool", state: "done", toolName: "read_file", verb: "Read", target: "a.js" }, { kind: "thinking", state: "running", text: "不应泄漏" }]),
+    "思考中…",
+  );
+  assert.equal(
+    fmt([{ kind: "tool", state: "running", toolName: "read_file", verb: "Read", target: "a.js" }, { kind: "thinking", state: "running", text: "不应泄漏" }]),
+    "正在读取 a.js",
+  );
 
   // File read / edit / write
   assert.equal(
@@ -318,7 +330,7 @@ test("formatLiveWorkLogSummary generates natural Chinese single-line summaries w
     fmt([], { fallbackActivity: "完成 edit_file: src/ui/styles.css" }),
     "已编辑 src/ui/styles.css，继续处理中",
   );
-  assert.equal(fmt([], { fallbackActivity: "" }), "正在思考与执行...");
+  assert.equal(fmt([], { fallbackActivity: "" }), "思考中…");
 
   // Ensure none of the summaries ever leak step count strings like "（3 步）" or "共 3 步"
   const multiSummary = fmt([
@@ -410,11 +422,13 @@ test("renderWorkLogGroup defaults live groups to collapsed single-line summary a
   assert.match(html3, /class="worklog-group is-live collapsed"/);
   assert.match(html3, /aria-expanded="false"/);
 
-  // 5. Historical (non-live) messages continue to obey compactDefault: !state.expandTraces
+  // 5. Historical (non-live) messages continue to obey compactDefault: !state.expandTraces and exclude thinking
   sb.state.expandTraces = false;
   const histCollapsed = sb.renderWorkLogGroup(wl2, { groupId: "chat:c1:msg1", isLive: false, compactDefault: !sb.state.expandTraces });
   assert.match(histCollapsed, /class="worklog-group collapsed"/);
-  assert.match(histCollapsed, /思考 1 次 · 工具 2 次/);
+  assert.match(histCollapsed, /调用工具 2 次/);
+  assert.ok(!histCollapsed.includes("思考"));
+  assert.equal(sb.renderWorkLogGroup([{ id: "th", kind: "thinking", state: "done", text: "纯思考" }], { groupId: "chat:c1:pure", isLive: false }), "");
 
   sb.state.expandTraces = true;
   const histExpanded = sb.renderWorkLogGroup(wl2, { groupId: "chat:c1:msg2", isLive: false, compactDefault: !sb.state.expandTraces });
@@ -574,22 +588,36 @@ test("both collab live bubble and auto-reply live bubble default to collapsed si
     querySelectorAll: () => [],
   };
   sb.renderAutoReplyPane(arContainer, arChat);
-  assert.match(arContainer.innerHTML, /class="worklog-group is-live collapsed" data-wl-group="live:ar:e_live_1"/);
-  assert.match(arContainer.innerHTML, /正在思考：先定位接口定义/);
+  assert.ok(!arContainer.innerHTML.includes("worklog-group"), "pure thinking auto-reply live bubble must not render expandable drawer");
+  assert.match(arContainer.innerHTML, /gc-typing-line/);
+  assert.match(arContainer.innerHTML, /思考中…/);
+  assert.ok(!arContainer.innerHTML.includes("先定位接口定义"), "must never leak thinking snippet");
   assert.doesNotMatch(arContainer.innerHTML, /（\d+\s*步）/);
 
-  // Same liveWorkLog length (1) and same updatedAt, but thinking text streams forward -> renderKey MUST change
+  // Same liveWorkLog thinking text streaming forward -> renderKey & sig stay STABLE (no wasted rerender)
   arEntry.liveWorkLog = [
     { id: "think_1", kind: "thinking", state: "running", text: "先定位接口定义并检查鉴权逻辑" },
   ];
   const arKey2 = sb.computeViewRenderKey({ kind: "autoreply", id: "4_group_live" });
-  assert.notEqual(arKey2, arKey1, "autoreply renderKey must change when liveWorkLog summary changes even with same length");
+  assert.equal(arKey2, arKey1, "autoreply renderKey must stay stable when only hidden thinking text grows");
 
-  // Preserves expanded state across autoreply rerender
+  // Once a tool arrives, auto-reply renders collapsible tool-only worklog-group and preserves manual expand state
+  arEntry.liveWorkLog = [
+    { id: "think_1", kind: "thinking", state: "done", text: "先定位接口定义并检查鉴权逻辑" },
+    { id: "tool_1", kind: "tool", state: "running", toolName: "read_file", verb: "Read", target: "src/api.mjs" },
+  ];
+  const arKey3 = sb.computeViewRenderKey({ kind: "autoreply", id: "4_group_live" });
+  assert.notEqual(arKey3, arKey2, "autoreply renderKey must change when tool entries arrive");
+  sb.renderAutoReplyPane(arContainer, arChat);
+  assert.match(arContainer.innerHTML, /class="worklog-group is-live collapsed" data-wl-group="live:ar:e_live_1"/);
+  assert.match(arContainer.innerHTML, /正在读取 src\/api\.mjs/);
+  assert.ok(!arContainer.innerHTML.includes("先定位接口定义"));
+
   sb.state.workGroupState.set("live:ar:e_live_1", true);
   sb.renderAutoReplyPane(arContainer, arChat);
   assert.match(arContainer.innerHTML, /class="worklog-group is-live " data-wl-group="live:ar:e_live_1"/);
-  assert.match(arContainer.innerHTML, /正在思考：先定位接口定义并检查鉴权逻辑/);
+  assert.match(arContainer.innerHTML, /正在读取 src\/api\.mjs/);
+  assert.ok(!arContainer.innerHTML.includes("先定位接口定义"));
 });
 
 test("static audit: all isLive renderWorkLogGroup call sites default to compactDefault: true and CSS enforces single-line ellipsis", () => {
@@ -1066,7 +1094,7 @@ test("moderator activity-only progress preserves percent=null, skips live progre
   assert.deepEqual([...normLegacy.steps], []);
   assert.equal(normLegacy.totalSteps, 0);
   assert.equal(normLegacy.currentStepTitle, "");
-  assert.equal(normLegacy.currentDetail, "正在思考…");
+  assert.equal(normLegacy.currentDetail, "思考中…");
   assert.equal(normLegacy.remainingSummary, "");
   assert.equal(sb.renderLiveProgressBlockHtml(chat, legacyDev), "");
   assert.doesNotMatch(sb.renderMemberDrawerProgressHtml(chat, legacyDev), /40%|gc-prog-track|步骤清单|勘察代码/);
@@ -1252,4 +1280,137 @@ test("workbench overview fallback getProg downgrades legacy phase snapshots and 
   const sigA = computeMembersSig({ id: "c1", members: [{ id: "m1", runtime: { progress: { source: "activity", status: "running", percent: null, currentStepIndex: 0, currentDetail: "读取 A" } } }] });
   const sigB = computeMembersSig({ id: "c1", members: [{ id: "m1", runtime: { progress: { source: "activity", status: "running", percent: null, currentStepIndex: 0, currentDetail: "读取 B" } } }] });
   assert.notEqual(sigA, sigB);
+});
+
+test("thinking-removal contracts: hydrateWorkLogGroupElement drops thinking-only groups, sig skips text churn, summary/settings/audit stay clean", async () => {
+  const sb = loadLiveWorkLogHarness();
+  const appSrc = readUi("app.js");
+  const htmlSrc = readUi("index.html");
+
+  // 1. computeLiveWorkLogSig ignores hidden thinking text growth, reacts to state flips and tool changes
+  const s1 = sb.computeLiveWorkLogSig([{ id: "th1", kind: "thinking", state: "running", text: "short" }]);
+  const s2 = sb.computeLiveWorkLogSig([{ id: "th1", kind: "thinking", state: "running", text: "much longer hidden thought" }]);
+  assert.equal(s1, s2, "sig must ignore thinking text length churn");
+  const s3 = sb.computeLiveWorkLogSig([{ id: "th1", kind: "thinking", state: "done", text: "much longer hidden thought" }]);
+  assert.notEqual(s2, s3, "sig must change when thinking state transitions running -> done");
+  const s4 = sb.computeLiveWorkLogSig([{ id: "t1", kind: "tool", state: "running", toolName: "read_file", verb: "Read", target: "a.js" }]);
+  assert.notEqual(s3, s4, "sig must change when tool entries appear");
+
+  // 2. hydrateWorkLogGroupElement removes groupEl when stripped /worklog resolves to thinking-only
+  const chat = { id: "c_hyd", timeline: [{ id: "m_hyd", hasWorkLog: true, workLogCount: 1 }] };
+  sb.state.chats = [chat];
+  sb.getPerfBridge = () => ({
+    loadWorkLogIntoChat: async () => [{ id: "th_only", kind: "thinking", state: "done", text: "hidden" }],
+  });
+  let removed = false;
+  const entriesEl = { textContent: "", innerHTML: "", removeAttribute() {}, querySelectorAll: () => [] };
+  const groupEl = {
+    getAttribute: (k) => (k === "data-wl-stripped" ? "1" : k === "data-wl-flat" ? "1" : ""),
+    removeAttribute() {},
+    querySelector: (sel) => (sel === ".worklog-entries[data-wl-group-lazy]" ? entriesEl : null),
+    remove: () => { removed = true; },
+    classList: { add() {} },
+  };
+  sb.hydrateWorkLogGroupElement(groupEl, "chat:c_hyd:m_hyd");
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(removed, true, "thinking-only stripped worklog group must be removed after hydrate");
+
+  // 3. extractPlainSummaryText returns 已完成处理 for pure thinking workLog
+  const extStart = appSrc.indexOf("function extractPlainSummaryText(");
+  const extEnd = appSrc.indexOf("let toastTimer = null;", extStart);
+  assert.ok(extStart >= 0 && extEnd > extStart);
+  const extCtx = { _plainSummaryCache: {}, _plainSummaryCacheKeys: [], _PLAIN_SUMMARY_CACHE_MAX: 400 };
+  vm.runInNewContext(appSrc.slice(extStart, extEnd), extCtx, { filename: "extract-summary.vm.js" });
+  assert.equal(extCtx.extractPlainSummaryText("", { workLog: [{ kind: "thinking", text: "secret" }] }), "已完成处理");
+  assert.equal(extCtx.extractPlainSummaryText("", { workLog: [{ kind: "tool", toolName: "read_file" }] }), "已完成 1 次工具调用");
+
+  // 4. Settings copy updated while preserving #prefExpandTraces
+  assert.match(htmlSrc, /<h3>工具调用展示<\/h3>/);
+  assert.match(htmlSrc, /id="prefExpandTraces"/);
+  assert.match(htmlSrc, /<span class="toggle-title">默认展开工具调用明细<\/span>/);
+  assert.ok(!htmlSrc.includes("思考过程展示"));
+  assert.ok(!htmlSrc.includes("默认展开思考过程与工具调用明细"));
+
+  // 5. Static audit: app.js emits zero thinking detail markup or legacy labels
+  assert.ok(!/gc-flat-thinking|thinking-body|已思考|思考过程|思考分析|思考与执行|思考与工具|正在思考：|已完成思考：|实时思考|次思考/.test(appSrc));
+
+  // 6. QA P1/P2 regressions: normalizeLiveActivityText covers all thinking variants, sidebar & data-prog-sig & tooltip never leak, role-chat-view computeLiveSig ignores thinking length
+  const norm = sb.normalizeLiveActivityText;
+  assert.equal(norm("正在思考: SECRET_THINKING"), "思考中…");
+  assert.equal(norm("正在思考：SECRET_AFTER_TOOL_ACTIVITY"), "思考中…");
+  assert.equal(norm("主管理 正在思考: SECRET_INLINE"), "思考中…");
+  assert.equal(norm("主管理: 正在思考：SECRET_COLON"), "思考中…");
+  assert.equal(norm("已完成思考: SECRET_DONE"), "");
+  assert.equal(norm("已完成阶段思考"), "");
+  assert.equal(norm("正在思考..."), "思考中…");
+  assert.equal(norm("正在思考与执行..."), "思考中…");
+  assert.equal(norm("正在思考与生成回复..."), "思考中…");
+  assert.equal(norm("主管理 正在思考..."), "思考中…");
+  assert.equal(norm("研发·前端 正在思考与准备上下文..."), "思考中…");
+  assert.equal(norm("执行 read_file: src/ui/app.js"), "正在读取 src/ui/app.js");
+  assert.equal(norm("编辑 app.js: 清理 正在思考 文案"), "编辑 app.js: 清理 正在思考 文案");
+
+  const mpSb = loadMemberProgressUiHarness();
+  const leakMember = {
+    id: "m_leak",
+    role: "moderator",
+    engine: "agy",
+    label: "主管理",
+    status: "running",
+    runtime: {
+      busy: true,
+      lastActivity: "正在思考：SECRET_AFTER_TOOL_ACTIVITY",
+      progress: {
+        source: "activity",
+        status: "running",
+        currentDetail: "正在思考: SECRET_PROG_DETAIL",
+        updatedAt: 1000,
+      },
+    },
+  };
+  const progSig = mpSb.computeMemberProgressSig(leakMember);
+  assert.ok(!progSig.includes("SECRET_PROG_DETAIL") && progSig.includes("思考中…"), `progSig leaked secret: ${progSig}`);
+  assert.ok(!mpSb.getMemberTooltip(leakMember).includes("SECRET_AFTER_TOOL_ACTIVITY"));
+  assert.equal(mpSb.formatMemberStepHeadline({ source: "activity", status: "running", currentDetail: "已完成思考: SECRET_DONE", steps: [], totalSteps: 0, percent: null }), "");
+
+  const previewStart = appSrc.indexOf("function computeCollabRowPreviewText(");
+  const previewEnd = appSrc.indexOf("function renderCollabChatRowHtml(", previewStart);
+  const previewCtx = {
+    normalizeChatRecovery: () => null,
+    formatRecoveryReason: (r) => r || "",
+    normalizeLiveActivityText: sb.normalizeLiveActivityText,
+  };
+  vm.runInNewContext(appSrc.slice(previewStart, previewEnd), previewCtx, { filename: "sidebar-preview.vm.js" });
+  const prevThinking = previewCtx.computeCollabRowPreviewText({
+    busy: true,
+    members: [{ label: "主管理", runtime: { busy: true, lastActivity: "正在思考: SECRET_SIDEBAR_TEXT" } }],
+  });
+  assert.equal(prevThinking, "主管理：思考中…");
+  const prevTool = previewCtx.computeCollabRowPreviewText({
+    busy: true,
+    members: [{ label: "主管理", runtime: { busy: true, lastActivity: "执行 read_file: src/ui/app.js" } }],
+  });
+  assert.equal(prevTool, "主管理：正在读取 src/ui/app.js");
+  const prevMulti = previewCtx.computeCollabRowPreviewText({
+    busy: true,
+    members: [
+      { label: "主管理", runtime: { busy: true, lastActivity: "正在思考：SECRET_MULTI" } },
+      { label: "研发·前端", runtime: { busy: true, lastActivity: "执行 read_file: a.js" } },
+    ],
+  });
+  assert.equal(prevMulti, "主管理、研发·前端 · 思考中…");
+
+  const roleViewSrc = readUi("modules/role-chat-view.js");
+  const roleSigStart = roleViewSrc.indexOf("function computeLiveSig(");
+  const roleSigEnd = roleViewSrc.indexOf("function clearRoleDraft(", roleSigStart);
+  const roleSigCtx = {};
+  vm.runInNewContext(roleViewSrc.slice(roleSigStart, roleSigEnd), roleSigCtx, { filename: "role-live-sig.vm.js" });
+  const mRole = { id: "m1", label: "研发", currentTask: "", runtime: { liveStreamSeq: 1, liveStreamingText: "", liveThinkingText: "short", liveWorkLog: [] } };
+  const rSig1 = roleSigCtx.computeLiveSig({ id: "c1" }, mRole, {});
+  mRole.runtime.liveStreamSeq = 2;
+  mRole.runtime.liveThinkingText = "much longer thinking text";
+  const rSig2 = roleSigCtx.computeLiveSig({ id: "c1" }, mRole, {});
+  assert.equal(rSig1, rSig2, "role-chat-view computeLiveSig must stay stable when only hidden thinking text changes");
+  mRole.runtime.liveStreamingText = "正文";
+  assert.notEqual(roleSigCtx.computeLiveSig({ id: "c1" }, mRole, {}), rSig2, "role-chat-view computeLiveSig must react when prose starts");
 });

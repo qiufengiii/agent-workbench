@@ -2292,18 +2292,6 @@ html.dark .tb-more-menu {
 .wl-details { display: none; margin: 4px 0 8px 25px; }
 .wl-row.open > .wl-details { display: block; }
 
-.thinking-body {
-  padding: 8px 12px;
-  border: none;
-  border-radius: 9px;
-  background: var(--surface-subtle);
-  color: var(--text-muted);
-  font-size: 12px;
-  line-height: 1.6;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
 .shimmer-text {
   color: var(--text-muted);
   will-change: opacity;
@@ -10614,8 +10602,7 @@ html.dark .rewind-cp-card.is-highlighted {
 .gc-main-flat .prose li,
 .gc-main-flat .prose a,
 .gc-main-flat .prose code,
-.gc-main-flat .gc-owner-text,
-.gc-main-flat .thinking-body {
+.gc-main-flat .gc-owner-text {
   overflow-wrap: anywhere;
   word-break: break-word;
 }
@@ -10741,15 +10728,6 @@ html.dark .rewind-cp-card.is-highlighted {
 .gc-main-flat .wl-details {
   margin: 2px 0 6px 24px;
 }
-.gc-main-flat .thinking-body {
-  padding: 2px 0 4px 10px;
-  border-radius: 0;
-  border-left: 1px solid var(--border);
-  background: transparent;
-  color: var(--text-muted);
-  font-size: 12px;
-  line-height: 1.55;
-}
 .gc-main-flat .tool-panel {
   border-radius: 0;
   border-left: 1px solid var(--border);
@@ -10789,6 +10767,7 @@ html.dark .rewind-cp-card.is-highlighted {
   min-height: 20px; min-width: 0; max-width: 100%; font-size: 13px; color: var(--text-muted);
 }
 .gc-main-flat .gc-live-flat-head.hidden,
+.gc-main-flat .gc-live-flat-toggle.hidden,
 .gc-main-flat .gc-live-flat-chev.hidden,
 .gc-main-flat .gc-live-flat-diff:empty { display: none; }
 .gc-main-flat .gc-live-flat-toggle {
@@ -10815,11 +10794,6 @@ html.dark .rewind-cp-card.is-highlighted {
 .gc-main-flat .gc-live-task-slot:empty,
 .gc-main-flat .gc-live-wl-slot:empty { display: none; }
 .gc-main-flat .gc-live-flat-body { display: flex; flex-direction: column; gap: 6px; min-width: 0; max-width: 100%; }
-.gc-main-flat .gc-flat-thinking {
-  margin: 2px 0; padding: 1px 0 2px; border: none; background: transparent;
-  color: var(--text-secondary); font-size: 13px; line-height: 1.62;
-  white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; min-width: 0; max-width: 100%;
-}
 .gc-main-flat .gc-live-flat-prose:empty { display: none; }
 .gc-main-flat .gc-live-flat-prose { min-width: 0; max-width: 100%; background: transparent; border: none; padding: 0; }
 .gc-main-flat .gc-live-progress { padding: 9px 12px; border: none; border-radius: 10px; background: var(--surface-subtle); }
@@ -10980,7 +10954,6 @@ html.dark .rewind-cp-card.is-highlighted {
 
 html.dark .gc-main-flat .gc-alloc-flat-list,
 html.dark .gc-main-flat .worklog-group:not(.collapsed) .worklog-entries,
-html.dark .gc-main-flat .thinking-body,
 html.dark .gc-main-flat .tool-panel {
   border-left-color: rgba(255, 255, 255, 0.10);
 }

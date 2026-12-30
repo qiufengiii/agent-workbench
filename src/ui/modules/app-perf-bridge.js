@@ -396,7 +396,7 @@ export function createAppPerfBridge({
   }
 
   function renderStrippedWorkLogHtml(item, groupId, { esc = escapeHtmlFallback, chevronSvg = "", flat = false } = {}) {
-    if (!item?.hasWorkLog || (Array.isArray(item.workLog) && item.workLog.length > 0)) return "";
+    if (!item?.hasWorkLog || item.workLogCount === 0 || (Array.isArray(item.workLog) && item.workLog.length > 0)) return "";
     const count = Number(item.workLogCount || 0);
     const preview = String(item.workLogPreview || (count > 0 ? `已执行 ${count} 步操作` : "查看执行记录")).trim();
     const cls = `worklog-group collapsed`;

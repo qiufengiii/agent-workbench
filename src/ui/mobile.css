@@ -2116,7 +2116,6 @@ html.dark .remote-lan-row.is-selected {
   .gc-main-flat .gc-live-task-slot,
   .gc-main-flat .gc-live-wl-slot,
   .gc-main-flat .gc-live-flat-prose,
-  .gc-main-flat .gc-flat-thinking,
   .gc-main-flat .gc-alloc-flat,
   .gc-main-flat .gc-alloc-flat-list,
   .gc-main-flat .action-strip-list.is-flat,
@@ -2336,24 +2335,6 @@ html.dark .remote-lan-row.is-selected {
   }
   .gc-main-flat .wl-details {
     margin: 2px 0 6px 20px;
-  }
-  .gc-main-flat .thinking-body {
-    font-size: 13px;
-    line-height: 1.54;
-    overflow-wrap: anywhere;
-    word-break: break-word;
-  }
-
-  .gc-main-flat .gc-flat-thinking {
-    margin: 2px 0;
-    padding: 1px 0 2px;
-    font-size: 14px;
-    line-height: 1.6;
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-    word-break: break-word;
-    min-width: 0;
-    max-width: 100%;
   }
   .gc-main-flat .gc-live-flat-prose {
     min-width: 0;

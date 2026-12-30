@@ -235,6 +235,10 @@ test("WorkLogLazyLoader fetches once, deduplicates concurrent expands, and fills
   const placeholder = bridge.renderStrippedWorkLogHtml(chat.timeline[0], "chat:c1:m1", { flat: true });
   assert.match(placeholder, /data-wl-stripped="1"/);
   assert.match(placeholder, /Read a\.js/);
+  assert.equal(
+    bridge.renderStrippedWorkLogHtml({ id: "m0", hasWorkLog: true, workLogCount: 0, workLogPreview: "" }, "chat:c1:m0", { flat: true }),
+    "",
+  );
 
   const [w1, w2] = await Promise.all([
     bridge.loadWorkLogIntoChat(chat, "m1"),
