@@ -519,3 +519,181 @@ test("bindImagePreviewClicks opens lightbox and degrades broken md-img to Calm M
   assert.equal(brokenSvgInLink.replacedWith?.tagName, "SPAN");
   assert.equal(brokenSvgInLink.replacedWith?.className, "md-img-fallback");
 });
+
+test("Indented fenced code blocks: real nested list repro keeps <pre><code> inside <li>, strips common indent, and preserves list continuity", () => {
+  const repro = [
+    "2. **触发跳转的精确逻辑**",
+    "   - `chunk-content.js` 调用 `sso.getLoginStatus()`：",
+    "     ```js",
+    "     const { status, loginUrl } = await sso.getLoginStatus();",
+    "     if (!status) {",
+    "       // 上报「首个子应用加载后刷新登录态失败」并直接跳走",
+    "       location.href = loginUrl;",
+    "     }",
+    "     ```",
+    "   - `chunk-micro-runtime.js` 中继续...",
+  ].join("\n");
+
+  const html = md.renderSafeMarkdown(repro);
+  const expectedCode = [
+    "const { status, loginUrl } = await sso.getLoginStatus();",
+    "if (!status) {",
+    "  // 上报「首个子应用加载后刷新登录态失败」并直接跳走",
+    "  location.href = loginUrl;",
+    "}",
+  ].join("\n");
+
+  assert.equal(
+    html,
+    `<ol><li><strong>触发跳转的精确逻辑</strong><ul><li><code>chunk-content.js</code> 调用 <code>sso.getLoginStatus()</code>：<pre data-lang="js"><code class="lang-js">${expectedCode}</code></pre></li><li><code>chunk-micro-runtime.js</code> 中继续...</li></ul></li></ol>`,
+  );
+  // LRU cache returns exact same HTML on second render
+  assert.equal(md.renderSafeMarkdown(repro), html);
+});
+
+test("Indented fenced code blocks: 4/5/8 spaces, tabs, mixed space+tab stops, partial tab strip, and under-indented lines", () => {
+  // 4-space fence with blank line inside
+  const sp4 = ["- a", "    ```py", "    def f():", "", "        return 1", "    ```", "- b"].join("\n");
+  assert.equal(
+    md.renderSafeMarkdown(sp4),
+    '<ul><li>a<pre data-lang="py"><code class="lang-py">def f():\n\n    return 1</code></pre></li><li>b</li></ul>',
+  );
+
+  // 8-space fence nested inside deep list
+  const sp8 = ["1. L1", "   - L2", "     - L3", "        ```ts", "        if (ok) {", "          go();", "        }", "        ```", "     - L3b"].join("\n");
+  assert.equal(
+    md.renderSafeMarkdown(sp8),
+    '<ol><li>L1<ul><li>L2<ul><li>L3<pre data-lang="ts"><code class="lang-ts">if (ok) {\n  go();\n}</code></pre></li><li>L3b</li></ul></li></ul></li></ol>',
+  );
+
+  // Tab-indented fence keeps inner tab and strips only 1 tab (4 cols)
+  const tabFence = ["- tab", "\t```sh", "\techo 1", "\t\techo 2", "\t```"].join("\n");
+  assert.equal(
+    md.renderSafeMarkdown(tabFence),
+    '<ul><li>tab<pre data-lang="sh"><code class="lang-sh">echo 1\n\techo 2</code></pre></li></ul>',
+  );
+
+  // Mixed space + tab uses modulo-4 tab stop (2 spaces + \t == col 4, not col 6)
+  const mixedTab = ["- mix", "  \t```js", "    const x = 1;", "      const y = 2;", "  \t```"].join("\n");
+  assert.equal(
+    md.renderSafeMarkdown(mixedTab),
+    '<ul><li>mix<pre data-lang="js"><code class="lang-js">const x = 1;\n  const y = 2;</code></pre></li></ul>',
+  );
+
+  // Partial tab expansion (indent 2 vs leading \t) + under-indented line kept intact
+  const partialTab = ["- pt", "  ```js", "\tindented();", " short();", "  ```"].join("\n");
+  assert.equal(
+    md.renderSafeMarkdown(partialTab),
+    '<ul><li>pt<pre data-lang="js"><code class="lang-js">  indented();\nshort();</code></pre></li></ul>',
+  );
+});
+
+test("Indented fenced code blocks: list closure boundaries, nesting, unclosed fallback, tilde, blockquote, table cut, and XSS safety", () => {
+  // Top-level fence (indent 0 <= listStack[0].indent) closes list
+  const topFence = ["- a", "```js", "const x = 1;", "```"].join("\n");
+  assert.equal(
+    md.renderSafeMarkdown(topFence),
+    '<ul><li>a</li></ul><pre data-lang="js"><code class="lang-js">const x = 1;</code></pre>',
+  );
+
+  // Indented top-level list followed by same-indent fence closes list
+  const sameIndent = ["  - a", "  ```js", "  const x = 1;", "  ```"].join("\n");
+  assert.equal(
+    md.renderSafeMarkdown(sameIndent),
+    '<ul><li>a</li></ul><pre data-lang="js"><code class="lang-js">const x = 1;</code></pre>',
+  );
+
+  // Fence at outer list content indent (3) pops inner ul(3) and stays inside ol(0)
+  const outerLevel = ["1. outer", "   - inner", "   ```js", "   const x = 1;", "   ```", "2. next"].join("\n");
+  assert.equal(
+    md.renderSafeMarkdown(outerLevel),
+    '<ol><li>outer<ul><li>inner</li></ul><pre data-lang="js"><code class="lang-js">const x = 1;</code></pre></li><li>next</li></ol>',
+  );
+
+  // 4-backtick indented fence wrapping 3-backtick fence + unclosed indented fence + tilde fence + XSS
+  const fourTick = ["- doc", "    ````markdown", "    ```js", "    const a = '<script>1</script>';", "    ```", "    ````"].join("\n");
+  assert.equal(
+    md.renderSafeMarkdown(fourTick),
+    '<ul><li>doc<pre data-lang="markdown"><code class="lang-markdown">```js\nconst a = \'&lt;script&gt;1&lt;/script&gt;\';\n```</code></pre></li></ul>',
+  );
+
+  const tilde = ["- t", "    ~~~yaml", "    a:", "      b: <img src=x onerror=alert(1)>", "    ~~~", "- t2"].join("\n");
+  assert.equal(
+    md.renderSafeMarkdown(tilde),
+    '<ul><li>t<pre data-lang="yaml"><code class="lang-yaml">a:\n  b: &lt;img src=x onerror=alert(1)&gt;</code></pre></li><li>t2</li></ul>',
+  );
+
+  const unclosed = ["- u", "    ```js", "    if (x) {", "      '<script>bad</script>';"].join("\n");
+  assert.equal(
+    md.renderSafeMarkdown(unclosed),
+    '<ul><li>u<pre data-lang="js"><code class="lang-js">if (x) {\n  \'&lt;script&gt;bad&lt;/script&gt;\';</code></pre></li></ul>',
+  );
+
+  // Info string containing backtick is NOT treated as a fence
+  const badInfo = ["- x", "    ```foo`bar", "    plain"].join("\n");
+  assert.doesNotMatch(md.renderSafeMarkdown(badInfo), /<pre\b/);
+
+  // Blockquote wrapping nested list with indented fence
+  const quoteListFence = ["> - q1", ">     ```js", ">     const q = 1;", ">       return q;", ">     ```", "> - q2"].join("\n");
+  assert.equal(
+    md.renderSafeMarkdown(quoteListFence),
+    '<blockquote class="md-quote"><ul><li>q1<pre data-lang="js"><code class="lang-js">const q = 1;\n  return q;</code></pre></li><li>q2</li></ul></blockquote>',
+  );
+
+  // GFM table terminated cleanly by indented fence
+  const tableCut = ["| A | B |", "| --- | --- |", "| 1 | 2 |", "    ```js", "    const t = 1;", "    ```"].join("\n");
+  const tableHtml = md.renderSafeMarkdown(tableCut);
+  assert.match(tableHtml, /<\/table><\/div><pre data-lang="js"><code class="lang-js">const t = 1;<\/code><\/pre>/);
+});
+
+test("Outer fences are never prematurely closed by deeper-indented inner fences (Defect #1 regression)", () => {
+  // Top-level ```markdown wrapping 4-space inner ```js ... ```
+  const nested4 = [
+    "```markdown",
+    "- 示例",
+    "    ```js",
+    "    const x = 1;",
+    "    ```",
+    "    // 仍在示例内",
+    "```",
+  ].join("\n");
+  assert.equal(
+    md.renderSafeMarkdown(nested4),
+    '<pre data-lang="markdown"><code class="lang-markdown">- 示例\n    ```js\n    const x = 1;\n    ```\n    // 仍在示例内</code></pre>',
+  );
+
+  // 4-space outer fence wrapping 8-space inner fence
+  const nested48 = [
+    "- outer",
+    "    ```markdown",
+    "    - inner",
+    "        ```js",
+    "        const x = 1;",
+    "        ```",
+    "        // 仍在内层示例",
+    "    ```",
+  ].join("\n");
+  assert.equal(
+    md.renderSafeMarkdown(nested48),
+    '<ul><li>outer<pre data-lang="markdown"><code class="lang-markdown">- inner\n    ```js\n    const x = 1;\n    ```\n    // 仍在内层示例</code></pre></li></ul>',
+  );
+
+  // Tab and mixed space+tab closing lines (col 4 > 0 + 3) must not close indent-0 fence
+  const nestedTab = ["```markdown", "\t```", "  \t```", "still inside", "```"].join("\n");
+  assert.equal(
+    md.renderSafeMarkdown(nestedTab),
+    '<pre data-lang="markdown"><code class="lang-markdown">\t```\n  \t```\nstill inside</code></pre>',
+  );
+
+  // indent=4 fence still tolerates indent=0 and indent=7 closing lines
+  const tol0 = ["- a", "    ```js", "    const a = 1;", "```", "- b"].join("\n");
+  assert.equal(
+    md.renderSafeMarkdown(tol0),
+    '<ul><li>a<pre data-lang="js"><code class="lang-js">const a = 1;</code></pre></li><li>b</li></ul>',
+  );
+  const tol7 = ["- a", "    ```js", "    const a = 1;", "       ```", "- b"].join("\n");
+  assert.equal(
+    md.renderSafeMarkdown(tol7),
+    '<ul><li>a<pre data-lang="js"><code class="lang-js">const a = 1;</code></pre></li><li>b</li></ul>',
+  );
+});
