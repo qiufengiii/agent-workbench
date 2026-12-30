@@ -191,6 +191,128 @@ test("splitMarkdownBlocks handles blank lines, backtick/tilde fences, unclosed f
   assert.deepEqual(splitMarkdownBlocks("Line A\r\n\r\nLine B\r\n"), ["Line A", "Line B"]);
 });
 
+test("splitMarkdownBlocks & IncrementalStreamMarkdownRenderer keep indented fences attached and respect close indent bounds", () => {
+  // List + 5-space indented fence (with internal blank line) + trailing list item stay in 1 block (Defect #2)
+  const indentedSample = [
+    "2. **触发跳转的精确逻辑**",
+    "   - `chunk-content.js` 调用 `sso.getLoginStatus()`：",
+    "     ```js",
+    "     const { status, loginUrl } = await sso.getLoginStatus();",
+    "",
+    "     if (!status) {",
+    "       location.href = loginUrl;",
+    "     }",
+    "     ```",
+    "   - `chunk-micro-runtime.js` 中继续...",
+  ].join("\n");
+  assert.deepEqual(splitMarkdownBlocks(indentedSample), [indentedSample]);
+
+  // Defect #1: outer fences must NOT be prematurely closed by deeper-indented inner fences
+  const outer0Inner4 = [
+    "```markdown",
+    "- 示例",
+    "    ```js",
+    "    const x = 1;",
+    "",
+    "    const y = 2;",
+    "    ```",
+    "    // 仍在示例内",
+    "```",
+  ].join("\n");
+  assert.deepEqual(splitMarkdownBlocks(outer0Inner4), [outer0Inner4]);
+
+  const outer4Inner8 = [
+    "    ```markdown",
+    "        ```js",
+    "        const x = 1;",
+    "",
+    "        ```",
+    "        // 仍在内层",
+    "    ```",
+  ].join("\n");
+  assert.deepEqual(splitMarkdownBlocks(outer4Inner8), [outer4Inner8]);
+
+  const outer0InnerTab = ["```markdown", "\t```", "  \t```", "", "still inside", "```"].join("\n");
+  assert.deepEqual(splitMarkdownBlocks(outer0InnerTab), [outer0InnerTab]);
+
+  // Standalone indent=4 fence tolerates indent=0 close; tab/tilde/4-backtick fences stay intact across blank lines
+  const mixedDoc = [
+    "- tab",
+    "\t```py",
+    "\tdef f():",
+    "",
+    "\t\treturn 1",
+    "\t```",
+    "",
+    "    ```js",
+    "    const a = 1;",
+    "```",
+    "",
+    "        ~~~~yaml",
+    "        a: 1",
+    "",
+    "        b: 2",
+    "        ~~~~",
+    "",
+    "    ````md",
+    "    ```js",
+    "    const x = 1;",
+    "",
+    "    ```",
+    "    ````",
+  ].join("\n");
+  assert.deepEqual(splitMarkdownBlocks(mixedDoc), [
+    "- tab\n\t```py\n\tdef f():\n\n\t\treturn 1\n\t```",
+    "    ```js\n    const a = 1;\n```",
+    "        ~~~~yaml\n        a: 1\n\n        b: 2\n        ~~~~",
+    "    ````md\n    ```js\n    const x = 1;\n\n    ```\n    ````",
+  ]);
+
+  // Incremental delta fast path: committed intro + blank line + attached 5-space fence block + standalone tab fence
+  const doc = new MockDocument();
+  const container = doc.createElement("div");
+  const mdLru = new Map();
+  const renderer = new IncrementalStreamMarkdownRenderer({
+    container,
+    document: doc,
+    renderBlockHtml(blockText, opts = {}) {
+      if (!opts.bypassCache && mdLru.has(blockText)) return mdLru.get(blockText);
+      const html = `<div>${blockText}</div>`;
+      if (!opts.bypassCache) mdLru.set(blockText, html);
+      return html;
+    },
+  });
+
+  const frames = [
+    "Header\n\n",
+    "2. **触发跳转的精确逻辑**\n   - `chunk-content.js`：\n     ```js\n",
+    "     const { status, loginUrl } = await sso.getLoginStatus();\n\n",
+    "     if (!status) {\n       location.href = loginUrl;\n     }\n",
+    "     ```\n",
+    "   - `chunk-micro-runtime.js` 中继续...\n\n",
+    "\t```sh\n\techo hi\n\n\techo bye\n",
+    "\t```",
+  ];
+  let acc = "";
+  for (const ch of frames) {
+    acc += ch;
+    renderer.update(acc);
+  }
+  const midStats = renderer.getStats();
+  assert.equal(midStats.fullRebuilds, 0, "indented fence appends must stay on O(delta) fast path");
+  assert.equal(midStats.committedBlocks, 2);
+  assert.equal(mdLru.size, 2, "partial streaming indented fence tails must not pollute _mdLru");
+
+  const endStats = renderer.finalize(acc);
+  assert.equal(endStats.fullRebuilds, 0);
+  assert.equal(endStats.committedBlocks, 3);
+  assert.deepEqual(renderer.getCommittedBlocks(), [
+    "Header",
+    "2. **触发跳转的精确逻辑**\n   - `chunk-content.js`：\n     ```js\n     const { status, loginUrl } = await sso.getLoginStatus();\n\n     if (!status) {\n       location.href = loginUrl;\n     }\n     ```\n   - `chunk-micro-runtime.js` 中继续...",
+    "\t```sh\n\techo hi\n\n\techo bye\n\t```",
+  ]);
+});
+
 test("IncrementalStreamMarkdownRenderer streams 200 frames without O(N^2) reparsing or _mdLru pollution", () => {
   const doc = new MockDocument();
   const container = doc.createElement("div");

@@ -5,31 +5,32 @@
  * `fullText.slice(committedEndOffset)` and never reparse committed blocks or pollute `_mdLru`.
  */
 
-const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+const FENCE_OPEN_RE = /^([ \t]*)(`{3,}|~{3,})(.*)$/;
 const BLANK_LINE_RE = /^[ \t]*$/;
+
+function measureIndent(ws) {
+  let col = 0;
+  for (let i = 0; i < ws.length; i += 1) col += ws[i] === "\t" ? 4 - (col % 4) : 1;
+  return col;
+}
 
 function parseFenceOpen(line) {
   const m = FENCE_OPEN_RE.exec(line);
   if (!m) return null;
-  const marker = m[1];
-  const info = m[2] || "";
+  const marker = m[2];
+  const info = m[3] || "";
   if (marker[0] === "`" && info.includes("`")) return null;
-  return { char: marker[0], length: marker.length };
+  return { char: marker[0], length: marker.length, indent: measureIndent(m[1]) };
 }
 
 function isFenceClose(line, fence) {
   if (!fence) return false;
-  let i = 0;
-  let spaces = 0;
-  while (i < line.length && line[i] === " " && spaces < 4) { spaces += 1; i += 1; }
-  if (spaces > 3) return false;
-  let run = 0;
+  let i = 0, col = 0, run = 0;
+  while (i < line.length && (line[i] === " " || line[i] === "\t")) { col += line[i] === "\t" ? 4 - (col % 4) : 1; i += 1; }
+  if (col > fence.indent + 3) return false;
   while (i < line.length && line[i] === fence.char) { run += 1; i += 1; }
   if (run < fence.length) return false;
-  while (i < line.length) {
-    if (line[i] !== " " && line[i] !== "\t") return false;
-    i += 1;
-  }
+  while (i < line.length) { if (line[i] !== " " && line[i] !== "\t") return false; i += 1; }
   return true;
 }
 
@@ -68,8 +69,9 @@ function scanMarkdownBlocksWithOffsets(slice, baseOffset = 0, initialFence = nul
       if (blockStart < 0) blockStart = pos;
       blockEnd = lineEnd;
       if (isFenceClose(line, activeFence)) {
+        const wasAttached = activeFence.attached;
         activeFence = null;
-        flush(nextPos, false);
+        if (!wasAttached) flush(nextPos, false);
       }
       pos = nextPos;
       continue;
@@ -86,9 +88,12 @@ function scanMarkdownBlocksWithOffsets(slice, baseOffset = 0, initialFence = nul
 
     const fenceOpen = parseFenceOpen(line);
     if (fenceOpen) {
-      if (blockStart >= 0) flush(pos, true);
-      activeFence = fenceOpen;
-      blockStart = pos;
+      const attached = blockStart >= 0 && fenceOpen.indent > 0;
+      if (!attached) {
+        if (blockStart >= 0) flush(pos, true);
+        blockStart = pos;
+      }
+      activeFence = attached ? { ...fenceOpen, attached: true } : fenceOpen;
       blockEnd = lineEnd;
       pos = nextPos;
       continue;

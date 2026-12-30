@@ -4,9 +4,9 @@
  */
 
 const LINE_RE = /([^\r\n]*)(\r\n|\n|\r|$)/g;
-const BACKTICK_OPEN_FENCE_RE = /^ {0,3}(`{3,})([^`]*)$/;
-const TILDE_OPEN_FENCE_RE = /^ {0,3}(~{3,})(.*)$/;
-const CLOSE_FENCE_RE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
+const BACKTICK_OPEN_FENCE_RE = /^([ \t]*)(`{3,})([^`]*)$/;
+const TILDE_OPEN_FENCE_RE = /^([ \t]*)(~{3,})(.*)$/;
+const CLOSE_FENCE_RE = /^([ \t]*)(`{3,}|~{3,})[ \t]*$/;
 const BLOCKQUOTE_LINE_RE = /^\s*>/;
 const MENTION_LEFT_BOUNDARY = "(?<![A-Za-z0-9._%+-])";
 const MENTION_RIGHT_PUNCT = "[\\s,，。：:、!?！？;)）\\]」”\"'；]";
@@ -48,6 +48,12 @@ function maskInlineCodeSpans(line) {
   return chars.join("");
 }
 
+function measureMarkdownIndent(ws) {
+  let n = 0;
+  for (let i = 0; i < ws.length; i += 1) n += ws[i] === "\t" ? 4 - (n % 4) : 1;
+  return n;
+}
+
 /** Masks Markdown blockquotes, fenced code blocks, and inline code spans with equal-length spaces. */
 export function stripNonRoutableMarkdownForMentions(text) {
   const src = String(text ?? "");
@@ -61,14 +67,19 @@ export function stripNonRoutableMarkdownForMentions(text) {
     if (line === "" && eol === "" && m.index === src.length) break;
     if (fence) {
       const closeMatch = CLOSE_FENCE_RE.exec(line);
-      if (closeMatch && closeMatch[1][0] === fence.char && closeMatch[1].length >= fence.len) fence = null;
+      if (
+        closeMatch &&
+        closeMatch[2][0] === fence.char &&
+        closeMatch[2].length >= fence.len &&
+        measureMarkdownIndent(closeMatch[1]) <= fence.indent + 3
+      ) fence = null;
       out += " ".repeat(line.length) + eol;
       continue;
     }
     const btOpen = BACKTICK_OPEN_FENCE_RE.exec(line);
-    if (btOpen) { fence = { char: "`", len: btOpen[1].length }; out += " ".repeat(line.length) + eol; continue; }
+    if (btOpen) { fence = { char: "`", len: btOpen[2].length, indent: measureMarkdownIndent(btOpen[1]) }; out += " ".repeat(line.length) + eol; continue; }
     const tlOpen = TILDE_OPEN_FENCE_RE.exec(line);
-    if (tlOpen) { fence = { char: "~", len: tlOpen[1].length }; out += " ".repeat(line.length) + eol; continue; }
+    if (tlOpen) { fence = { char: "~", len: tlOpen[2].length, indent: measureMarkdownIndent(tlOpen[1]) }; out += " ".repeat(line.length) + eol; continue; }
     out += (BLOCKQUOTE_LINE_RE.test(line) ? " ".repeat(line.length) : maskInlineCodeSpans(line)) + eol;
   }
   return out;

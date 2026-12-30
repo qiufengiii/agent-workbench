@@ -1338,9 +1338,26 @@ function renderSafeInlineMarkdown(rawLine, { allowBrTag = false, allowHtmlWhitel
 function measureMarkdownIndent(ws) {
   let n = 0;
   for (let i = 0; i < ws.length; i++) {
-    n += ws[i] === "\t" ? 4 : 1;
+    n += ws[i] === "\t" ? 4 - (n % 4) : 1;
   }
   return n;
+}
+
+function stripMarkdownIndent(line, maxCols) {
+  if (!maxCols || maxCols <= 0 || !line) return line;
+  let i = 0;
+  let col = 0;
+  while (i < line.length && col < maxCols) {
+    const ch = line[i];
+    if (ch === " ") { col += 1; i += 1; }
+    else if (ch === "\t") {
+      const step = 4 - (col % 4);
+      if (col + step > maxCols) return " ".repeat(col + step - maxCols) + line.slice(i + 1);
+      col += step;
+      i += 1;
+    } else break;
+  }
+  return i > 0 ? line.slice(i) : line;
 }
 
 function renderSafeMarkdownBlocks(lines, depth = 0, mdCtx = null) {
@@ -1398,14 +1415,14 @@ function renderSafeMarkdownBlocks(lines, depth = 0, mdCtx = null) {
   };
 
   const isFenceStart = (line) => {
-    const m = line.match(/^\s{0,3}(`{3,}|~{3,})([^\n]*)$/);
+    const m = line.match(/^([ \t]*)(`{3,}|~{3,})([^\n]*)$/);
     if (!m) return null;
-    const fence = m[1];
-    const info = m[2].trim();
+    const fence = m[2];
+    const info = m[3].trim();
     if (fence[0] === "`" && info.includes("`")) return null;
     const rawLang = (info.split(/\s+/)[0] || "").trim();
     const lang = /^[a-zA-Z0-9_+#.-]+$/.test(rawLang) ? rawLang : "";
-    return { char: fence[0], len: fence.length, lang };
+    return { char: fence[0], len: fence.length, lang, indent: measureMarkdownIndent(m[1]) };
   };
 
   const isHrLine = (line) => /^\s{0,3}(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$/.test(line);
@@ -1419,19 +1436,31 @@ function renderSafeMarkdownBlocks(lines, depth = 0, mdCtx = null) {
     const line = lines[i];
     const trimmed = line.trim();
 
-    // 1. Fenced code block (``` / ```` / ~~~, supports unclosed fence fallback)
+    // 1. Fenced code block (``` / ```` / ~~~, supports indented list fences & unclosed fallback)
     const fence = isFenceStart(line);
     if (fence) {
       flushPara();
-      closeAllLists();
-      const closeRe = new RegExp(`^\\s{0,3}${fence.char === "~" ? "~" : "`"}{${fence.len},}\\s*$`);
+      if (listStack.length > 0 && fence.indent > listStack[0].indent) {
+        while (listStack.length > 0 && listStack[listStack.length - 1].indent >= fence.indent) {
+          const top = listStack.pop();
+          if (top.liOpen) out.push("</li>");
+          out.push(`</${top.tag}>`);
+        }
+      } else {
+        closeAllLists();
+      }
+      const closeRe = new RegExp(`^([ \\t]*)${fence.char === "~" ? "~" : "`"}{${fence.len},}[ \\t]*$`);
+      const isCloseLine = (cand) => {
+        const cm = closeRe.exec(cand);
+        return Boolean(cm && measureMarkdownIndent(cm[1]) <= fence.indent + 3);
+      };
       const codeLines = [];
       i++;
-      while (i < lines.length && !closeRe.test(lines[i])) {
-        codeLines.push(lines[i]);
+      while (i < lines.length && !isCloseLine(lines[i])) {
+        codeLines.push(stripMarkdownIndent(lines[i], fence.indent));
         i++;
       }
-      if (i < lines.length && closeRe.test(lines[i])) i++;
+      if (i < lines.length) i++;
       const langAttr = fence.lang ? ` data-lang="${esc(fence.lang)}"` : "";
       const codeCls = fence.lang ? ` class="lang-${esc(fence.lang)}"` : "";
       out.push(`<pre${langAttr}><code${codeCls}>${esc(codeLines.join("\n"))}</code></pre>`);

@@ -176,3 +176,69 @@ test("Longest-first overlap masking prevents short ASCII prefix from misrouting 
   const ui2 = ui.collectChatMentionsFromInput(overlapChat, "@dev测试 和 @dev 看下", selectedMap);
   assert.deepEqual([...ui2.map((m) => m.label)], ["dev测试", "dev"]);
 });
+
+test("Indented fenced code blocks (4/5/8 spaces and tabs) mask mentions identically in backend and UI", () => {
+  const ui = loadUiMentionRoutingHelper();
+  const esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const cases = [
+    "2. 示例\n   - 说明：\n     ```js\n     // @dev-core @dev-ui @!777\n     ```\n   - 请 @dev-ui 核对",
+    "- 4sp\n    ```ts\n    @dev-core\n    ```\n正文 @dev-art",
+    "- 8sp\n        ~~~\n        @dev-core @dev-ui\n        ~~~\n正文 @dev-art",
+    "- tab\n\t```md\n\t@dev-core\n\t```\n\t@dev-ui",
+    "- unclosed\n    ```js\n    @dev-core\n    @dev-ui",
+    "    ````md\n    ```\n    @dev-core\n    ```\n    @dev-art\n    ````\n@dev-ui",
+    "    ```@dev-core```\n@dev-ui",
+    // Defect #1 regressions: deeper-indented inner fences must not prematurely close outer fences
+    "```markdown\n- 示例\n    ```js\n    // code\n    ```\n    @dev-core\n```\n@dev-ui",
+    "    ```markdown\n        ```js\n        // code\n        ```\n        @dev-core\n    ```\n@dev-ui",
+    "```markdown\n\t```\n  \t```\n@dev-core\n```\n@dev-ui",
+    // Tolerance: indent=4 fence closed by indent=0 line
+    "    ```js\n    @dev-core\n```\n@dev-ui",
+  ];
+  const expectedLabels = [
+    ["dev-ui"],
+    ["dev-art"],
+    ["dev-art"],
+    ["dev-ui"],
+    [],
+    ["dev-ui"],
+    ["dev-ui"],
+    ["dev-ui"],
+    ["dev-ui"],
+    ["dev-ui"],
+    ["dev-ui"],
+  ];
+
+  const selectedMap = new Map([
+    ["dev-core", { memberId: "m_core", role: "dev", label: "dev-core" }],
+    ["dev-ui", { memberId: "m_ui", role: "dev", label: "dev-ui" }],
+    ["dev-art", { memberId: "m_art", role: "dev", label: "dev-art" }],
+  ]);
+
+  for (let i = 0; i < cases.length; i += 1) {
+    const sample = cases[i];
+    assert.equal(
+      ui.stripNonRoutableMarkdownForMentions(sample),
+      stripNonRoutableMarkdownForMentions(sample),
+      `case ${i}: UI and backend masking must match byte-for-byte`,
+    );
+    const routed = resolveOwnerRouting(sampleChat, sample, [], null);
+    assert.deepEqual(
+      routed.mentions.map((m) => m.label),
+      expectedLabels[i],
+      `case ${i}: backend routing mismatch`,
+    );
+    const uiRouted = ui.collectChatMentionsFromInput(sampleChat, sample, selectedMap);
+    assert.deepEqual(
+      [...uiRouted.map((m) => m.label)],
+      expectedLabels[i],
+      `case ${i}: UI routing mismatch`,
+    );
+    const html = ui.renderOwnerGroupText(sample, routed.mentions, sampleChat.members, esc);
+    assert.equal(
+      (html.match(/gc-mention-chip/g) || []).length,
+      expectedLabels[i].length,
+      `case ${i}: chip count mismatch in ${html}`,
+    );
+  }
+});
