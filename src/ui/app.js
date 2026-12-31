@@ -17032,6 +17032,7 @@ async function executeRewindCheckpoint(chatId, checkpointId, btnOrOpts = null) {
 function renderCollabTimelineItemsHtml({
   chat,
   items,
+  planItems = null,
   members,
   memberById,
   activeBusyMembers = [],
@@ -17048,6 +17049,7 @@ function renderCollabTimelineItemsHtml({
   initPrevKind = "",
 }) {
   const parts = [];
+  const trailingParts = [];
   let prevTs = initPrevTs;
   let prevSenderId = initPrevSenderId;
   let prevKind = initPrevKind;
@@ -17066,7 +17068,7 @@ function renderCollabTimelineItemsHtml({
     }
   }
   const mediaPlan = cim && !inRoleDrawer && typeof cim.planTimelineInlineMedia === "function"
-    ? cim.planTimelineInlineMedia(chat, items, mediaIndex, { flatMainStream, renderedProseHtmlById: renderedProseById })
+    ? cim.planTimelineInlineMedia(chat, Array.isArray(planItems) ? planItems : items, mediaIndex, { flatMainStream, renderedProseHtmlById: renderedProseById })
     : null;
   const getInlineMediaHtml = (it) => {
     if (!cim || !it || it.kind === "system") return "";
@@ -17087,13 +17089,13 @@ function renderCollabTimelineItemsHtml({
     pendingSysRun = [];
   };
 
-  const pushLiveMemberSlot = (bm) => {
-    flushSystemRun();
+  const pushLiveMemberSlot = (bm, target = parts) => {
+    if (target === parts) flushSystemRun();
     const liveTs = bm.runtime?.startedAt || 0;
     if (liveTs && (!prevTs || liveTs - prevTs > 5 * 60 * 1000)) {
-      parts.push(`<div class="gc-time-divider" data-live-slot-divider="${esc(bm.id)}"><span>${esc(fmtGroupDividerTime(liveTs))}</span></div>`);
+      target.push(`<div class="gc-time-divider" data-live-slot-divider="${esc(bm.id)}"><span>${esc(fmtGroupDividerTime(liveTs))}</span></div>`);
     }
-    parts.push(`<div class="gc-live-slot" data-live-member-slot="${esc(bm.id)}"></div>`);
+    target.push(`<div class="gc-live-slot" data-live-member-slot="${esc(bm.id)}"></div>`);
     prevTs = liveTs || prevTs;
     prevSenderId = "";
     prevKind = "live";
@@ -17106,6 +17108,17 @@ function renderCollabTimelineItemsHtml({
       (activeBusyMembers[busyIdx].runtime?.startedAt || Number.MAX_SAFE_INTEGER) < itemTs
     ) {
       pushLiveMemberSlot(activeBusyMembers[busyIdx++]);
+    }
+    const beforeList = mediaPlan?.beforeMessageId?.get(item.id) || [];
+    if (beforeList.length) {
+      flushSystemRun();
+      const bTs = Number(beforeList[0]?.entryTs || beforeList[0]?.createdAt || beforeList[0]?.updatedAt || 0) || 0;
+      if (bTs && (!prevTs || bTs - prevTs > 5 * 60 * 1000)) {
+        parts.push(`<div class="gc-time-divider" data-cim-standalone-divider="${esc(item.id)}"><span>${esc(fmtGroupDividerTime(bTs))}</span></div>`);
+      }
+      const bSig = beforeList.map((it) => `${it.dedupeKey || it.src}:${it.updatedAt || 0}:${it.qrCropUrl || ""}`).join("|");
+      parts.push(`<div class="gc-row gc-row-media${flatMainStream ? " gc-row-flat" : ""}" data-cim-standalone-before="${esc(item.id)}" data-cim-standalone-sig="${esc(bSig)}"><div class="gc-msg-col${flatMainStream ? " gc-msg-col-flat" : ""}">${cim.renderInlineMediaHtml(beforeList, { chatId: chat?.id, esc })}</div></div>`);
+      prevTs = bTs || prevTs; prevSenderId = ""; prevKind = "media";
     }
 
     if (item.ts && (!prevTs || item.ts - prevTs > 5 * 60 * 1000)) {
@@ -17401,9 +17414,9 @@ function renderCollabTimelineItemsHtml({
   }
   flushSystemRun();
   while (busyIdx < activeBusyMembers.length) {
-    pushLiveMemberSlot(activeBusyMembers[busyIdx++]);
+    pushLiveMemberSlot(activeBusyMembers[busyIdx++], trailingParts);
   }
-  return { html: parts.join(""), lastTs: prevTs, lastSenderId: prevSenderId, lastKind: prevKind, tailImages: mediaPlan ? mediaPlan.tailImages : [], mediaSig: mediaIndex?.mediaSig || "" };
+  return { html: parts.join(""), trailingLiveSlotsHtml: trailingParts.join(""), lastTs: prevTs, lastSenderId: prevSenderId, lastKind: prevKind, tailImages: mediaPlan ? mediaPlan.tailImages : [], mediaSig: mediaIndex?.mediaSig || "" };
 }
 
 function getChatPrimaryResourceCount(chat) {
@@ -17630,6 +17643,7 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
         const sliceRes = renderCollabTimelineItemsHtml({
           chat,
           items: newItems,
+          planItems: timeline,
           members,
           memberById,
           activeBusyMembers: [],
@@ -17648,7 +17662,8 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
         const addedEls = [...tempHost.children];
         const frag = document.createDocumentFragment();
         for (const node of addedEls) frag.appendChild(node);
-        existingCol.insertBefore(frag, existingLiveStream);
+        const msgInsertAnchor = existingCol.querySelector("[data-chat-tail-media-host]") || existingCol.querySelector("[data-live-member-slot]") || existingLiveStream;
+        existingCol.insertBefore(frag, msgInsertAnchor);
 
         const ctrl = state.chatComposerCtrls.get(chat.id);
         for (const node of addedEls) {
@@ -18044,6 +18059,7 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
             <div class="chat-column gc-column gc-main-flat">
               ${getPerfBridge()?.renderLoadOlderBarHtml?.(chat, { esc }) || ""}${streamHtml}
               <div class="cim-tail-media-host${streamTailMeta.tailImages?.length ? "" : " hidden"}" data-chat-tail-media-host>${streamTailMeta.tailImages?.length ? (getChatInlineMediaApi()?.renderInlineMediaHtml?.(streamTailMeta.tailImages, { chatId: chat.id, esc }) || "") : ""}</div>
+              ${streamTailMeta.trailingLiveSlotsHtml || ""}
               <div class="live-stream-area hidden" data-live-stream></div>
             </div>
           </div>
@@ -20725,29 +20741,64 @@ function syncBrowserQrDockForContainer(container, chat) {
 }
 
 function syncTailMediaForContainer(container, chat) {
-  const cim = getChatInlineMediaApi();
-  const host = container?.querySelector?.("[data-chat-tail-media-host]");
-  if (!cim || !host || !chat?.id) return;
-  const idx = cim.buildChatImageIndex(chat);
+  const cim = getChatInlineMediaApi(), host = container?.querySelector?.("[data-chat-tail-media-host]"), col = container?.querySelector?.(".gc-column");
+  if (!cim || !host || !col || !chat?.id) return;
+  const idx = cim.buildChatImageIndex(chat), escId = (id) => (typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(id) : String(id).replace(/["\\]/g, "\\$&"));
   const normQr = (u) => { const m = String(u || "").match(/^(\/api\/chats\/[^/?#]+\/resources\/[^/?#]+\/qr-image)(?:[?#]|$)/); return m ? `qr:${m[1]}` : ""; };
-  const shown = new Set();
-  container.querySelectorAll(".gc-column .gc-row img, .gc-column .gc-row [data-cim-key], .gc-column .gc-row .t3-msg-att-img-btn[data-preview-img]").forEach((el) => {
-    const key = el.getAttribute?.("data-cim-key") || "";
-    if (key) shown.add(key);
+  const sigOf = (list) => list.map((it) => `${it.dedupeKey}:${it.updatedAt}:${it.qrCropUrl}`).join("|"), bindHost = (el) => { bindImagePreviewClicks(el); bindWorkbenchChatLinks(el, chat.id); };
+  const isShown = (set, it) => Boolean(set.has(it.dedupeKey) || set.has(`url:${it.src}`) || set.has(`url:${it.fullSrc}`) || (normQr(it.src) && set.has(normQr(it.src))) || (normQr(it.qrCropUrl) && set.has(normQr(it.qrCropUrl))) || (it.path && set.has(`path:${it.path.toLowerCase()}`)));
+  const collectShown = (rootEl, into, exclLate = false) => rootEl.querySelectorAll("img, [data-cim-key], .t3-msg-att-img-btn[data-preview-img]").forEach((el) => {
+    if (exclLate && el.closest?.("[data-cim-late-media]")) return;
+    const key = el.getAttribute?.("data-cim-key") || ""; if (key) into.add(key);
     for (const attr of ["src", "data-preview-img", "data-md-img-path", "data-cim-path"]) {
       const v = el.getAttribute?.(attr) || "";
-      if (v) { shown.add(`url:${v}`); shown.add(`path:${v.toLowerCase()}`); const qk = normQr(v); if (qk) shown.add(qk); const qp = v.match(/[?&]path=([^&#]+)/); if (qp) { try { shown.add(`path:${decodeURIComponent(qp[1]).toLowerCase()}`); } catch {} } }
+      if (v) { into.add(`url:${v}`); into.add(`path:${v.toLowerCase()}`); const qk = normQr(v); if (qk) into.add(qk); const qp = v.match(/[?&]path=([^&#]+)/); if (qp) { try { into.add(`path:${decodeURIComponent(qp[1]).toLowerCase()}`); } catch {} } }
     }
   });
-  const tail = idx.items.filter((it) => !it.isAutoBrowserQr && !shown.has(it.dedupeKey) && !shown.has(`url:${it.src}`) && !shown.has(`url:${it.fullSrc}`) && (!normQr(it.src) || !shown.has(normQr(it.src))) && (!normQr(it.qrCropUrl) || !shown.has(normQr(it.qrCropUrl))) && (!it.path || !shown.has(`path:${it.path.toLowerCase()}`)));
-  const sig = tail.map((it) => `${it.dedupeKey}:${it.updatedAt}:${it.qrCropUrl}`).join("|");
-  if (host.dataset?.tailMediaSig === sig) return;
-  if (host.dataset) host.dataset.tailMediaSig = sig;
+  const mainFn = typeof shouldShowInMainTimeline === "function" ? (ev) => shouldShowInMainTimeline(chat, ev) : (ev) => ev?.kind !== "member" || !ev.sender?.role || ev.sender.role === "moderator";
+  const visible = (Array.isArray(chat.timeline) ? chat.timeline : []).filter(mainFn);
+  const plan = typeof cim.planTimelineInlineMedia === "function" ? cim.planTimelineInlineMedia(chat, visible, idx) : { byMessageId: new Map(), beforeMessageId: new Map(), tailImages: idx.items };
+  const shown = new Set(); col.querySelectorAll(".gc-row:not([data-cim-standalone-before])").forEach((r) => collectShown(r, shown, true));
+  col.querySelectorAll("[data-cim-late-media]").forEach((el) => { if (!plan.byMessageId?.has(el.getAttribute("data-cim-late-media"))) el.remove(); });
+  for (const [mid, list] of plan.byMessageId || []) {
+    const msgEl = col.querySelector(`[data-msg-id="${escId(mid)}"]`), bubble = msgEl?.querySelector?.(".gc-bubble-member");
+    if (!bubble) continue;
+    const msgShown = new Set(); collectShown(msgEl, msgShown, true);
+    const missing = list.filter((it) => !it.isAutoBrowserQr && !it.silentFallback && !isShown(shown, it) && !isShown(msgShown, it)), lSig = sigOf(missing);
+    let lateHost = bubble.querySelector(`[data-cim-late-media="${escId(mid)}"]`);
+    if (!missing.length) { lateHost?.remove?.(); continue; }
+    if (!lateHost || lateHost.dataset?.cimLateSig !== lSig) {
+      if (!lateHost) { lateHost = document.createElement("div"); lateHost.setAttribute("data-cim-late-media", mid); bubble.appendChild(lateHost); }
+      lateHost.innerHTML = cim.renderInlineMediaHtml(missing, { chatId: chat.id, esc }); if (lateHost.dataset) lateHost.dataset.cimLateSig = lSig; bindHost(lateHost);
+    }
+    collectShown(lateHost, shown);
+  }
+  const desiredBefore = new Map();
+  for (const [mid, list] of plan.beforeMessageId || []) { const clean = list.filter((it) => !it.isAutoBrowserQr && !isShown(shown, it)); if (clean.length) desiredBefore.set(mid, clean); }
+  col.querySelectorAll("[data-cim-standalone-before]").forEach((row) => {
+    const mid = row.getAttribute("data-cim-standalone-before") || "";
+    if (!desiredBefore.has(mid)) { col.querySelectorAll(`[data-cim-standalone-divider="${escId(mid)}"]`).forEach((d) => d.remove()); row.remove(); }
+  });
+  for (const [mid, list] of desiredBefore) {
+    let anchorEl = col.querySelector(`[data-msg-id="${escId(mid)}"]`); if (!anchorEl) continue;
+    while (anchorEl.parentNode && anchorEl.parentNode !== col) anchorEl = anchorEl.parentNode; if (anchorEl.parentNode !== col) continue;
+    let row = col.querySelector(`[data-cim-standalone-before="${escId(mid)}"]`);
+    const bSig = sigOf(list), bHtml = `<div class="gc-msg-col gc-msg-col-flat">${cim.renderInlineMediaHtml(list, { chatId: chat.id, esc })}</div>`;
+    if (!row) {
+      let insertEl = anchorEl; const prevSib = anchorEl.previousElementSibling;
+      if (prevSib?.classList?.contains?.("gc-time-divider") && !prevSib.getAttribute?.("data-cim-standalone-divider") && !prevSib.getAttribute?.("data-live-slot-divider")) insertEl = prevSib;
+      const bTs = Number(list[0]?.entryTs || list[0]?.createdAt || list[0]?.updatedAt || 0) || 0, prevId = insertEl.previousElementSibling?.getAttribute?.("data-msg-id"), prevMsg = prevId ? visible.find((ev) => ev.id === prevId) : null;
+      if (bTs && (!prevMsg?.ts || bTs - prevMsg.ts > 5 * 60 * 1000) && !col.querySelector(`[data-cim-standalone-divider="${escId(mid)}"]`)) {
+        const div = document.createElement("div"); div.className = "gc-time-divider"; div.setAttribute("data-cim-standalone-divider", mid); div.innerHTML = `<span>${esc(fmtGroupDividerTime(bTs))}</span>`; col.insertBefore(div, insertEl);
+      }
+      row = document.createElement("div"); row.className = "gc-row gc-row-media gc-row-flat"; row.setAttribute("data-cim-standalone-before", mid); row.setAttribute("data-cim-standalone-sig", bSig); row.innerHTML = bHtml; col.insertBefore(row, insertEl); bindHost(row);
+    } else if (row.getAttribute("data-cim-standalone-sig") !== bSig) { row.setAttribute("data-cim-standalone-sig", bSig); row.innerHTML = bHtml; bindHost(row); }
+    collectShown(row, shown);
+  }
+  const tail = (plan.tailImages || []).filter((it) => !it.isAutoBrowserQr && !isShown(shown, it) && (!normQr(it.src) || !shown.has(normQr(it.src)))), sig = sigOf(tail);
+  if (host.dataset?.tailMediaSig === sig) return; if (host.dataset) host.dataset.tailMediaSig = sig;
   if (!tail.length) { host.innerHTML = ""; host.classList.add("hidden"); return; }
-  host.innerHTML = cim.renderInlineMediaHtml(tail, { chatId: chat.id, esc });
-  host.classList.remove("hidden");
-  bindImagePreviewClicks(host);
-  if (chat.id) bindWorkbenchChatLinks(host, chat.id);
+  host.innerHTML = cim.renderInlineMediaHtml(tail, { chatId: chat.id, esc }); host.classList.remove("hidden"); bindHost(host);
 }
 
 function syncLocalChatCachedWatches(chatId, watches) {
@@ -23071,6 +23122,7 @@ function renderSingleCollabTimelineNodes(timeline, idx, ctx) {
   const sliceRes = renderCollabTimelineItemsHtml({
     chat: ctx.chat,
     items: [item],
+    planItems: timeline,
     members: ctx.members,
     memberById: ctx.memberById,
     activeBusyMembers: [],
@@ -23626,7 +23678,7 @@ function handleSseMessageAppendedEvent(payload) {
           existingMsgEl.parentNode.replaceChild(replacement, existingMsgEl);
         }
       } else {
-        const anchor = col.querySelector("[data-live-stream]");
+        const anchor = col.querySelector("[data-chat-tail-media-host]") || col.querySelector("[data-live-member-slot]") || col.querySelector("[data-live-stream]");
         for (const node of nodes) {
           col.insertBefore(node, anchor || null);
         }

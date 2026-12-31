@@ -247,10 +247,9 @@
     const cleanText = stripFencedCodeBlocks(item.text || "");
     if (cleanText) {
       const bareText = replaceMarkdownLinks(cleanText, (label, dest) => {
-        const d = String(dest || "").trim().replace(/\\([&?/:%#=\-_.() ])/g, "$1");
-        if (IMAGE_EXT_RE.test(stripQueryHash(d))) {
-          const hit = lookupIndexEntry(d, idx);
-          if (hit || /^file:\/\//i.test(d) || /^https?:\/\//i.test(d) || d.includes("/")) push(makeCandidateFromRef(d, chat, idx, { silentFallback: !hit && !isSafeHttpUrl(d), label: label || "", source: memberLabel }));
+        const d = String(dest || "").trim().replace(/\\([&?/:%#=\-_.() ])/g, "$1"), hit = lookupIndexEntry(d, idx);
+        if (hit || (IMAGE_EXT_RE.test(stripQueryHash(d)) && (/^file:\/\//i.test(d) || /^https?:\/\//i.test(d) || d.includes("/")))) {
+          push(makeCandidateFromRef(d, chat, idx, { silentFallback: !hit && !isSafeHttpUrl(d), label: label || "", source: memberLabel }));
         }
         return " ";
       });
@@ -282,23 +281,29 @@
 
   function planTimelineInlineMedia(chat, items, index = null, opts = {}) {
     const idx = index || buildChatImageIndex(chat), list = Array.isArray(items) ? items.filter(Boolean) : [];
-    const byMessageId = new Map(), globalShown = new Set(), proseMap = opts.renderedProseHtmlById instanceof Map ? opts.renderedProseHtmlById : null;
+    const byMessageId = new Map(), beforeMessageId = new Map(), tailImages = [], globalShown = new Set(), proseMap = opts.renderedProseHtmlById instanceof Map ? opts.renderedProseHtmlById : null;
     for (const item of list) {
       const html = proseMap ? proseMap.get(item.id) || "" : "";
       if (html) extractKeysFromRenderedHtml(html, globalShown);
       const imgs = collectMessageInlineImages(chat, item, idx, { renderedProseHtml: html, isOwner: item.kind === "owner" });
       if (imgs.length) { byMessageId.set(item.id, imgs); for (const im of imgs) registerShownKeys(globalShown, im); }
     }
-    const tailImages = [], msgById = new Map(list.map((it) => [it.id, it]));
-    const attach = (mid, entry) => { const arr = byMessageId.get(mid) || []; arr.push(entry); byMessageId.set(mid, arr); registerShownKeys(globalShown, entry); };
-    for (const entry of [...idx.items].sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0))) {
-      if (isAlreadyShown(globalShown, entry) || entry.isAutoBrowserQr) continue;
-      if (entry.messageId && msgById.has(entry.messageId)) { attach(entry.messageId, entry); continue; }
-      const afterMember = list.filter((it) => it.kind === "member" && entry.createdAt <= (Number(it.ts) || 0) + 3000);
-      const target = afterMember.find((it) => !it.sender?.role || it.sender.role === "moderator") || afterMember[0];
-      if (target) attach(target.id, entry); else { tailImages.push(entry); registerShownKeys(globalShown, entry); }
+    const msgById = new Map(list.map((it) => [it.id, it])), rawMsgTs = new Map(), hasMoreBefore = Boolean(chat?.timelineMeta?.hasMoreBefore);
+    for (const m of Array.isArray(chat?.timeline) ? chat.timeline : []) if (m?.id && Number(m.ts) > 0) rawMsgTs.set(m.id, Number(m.ts));
+    let earliestVisibleTs = 0; for (const it of list) { const t = Number(it.ts) || 0; if (t > 0 && (!earliestVisibleTs || t < earliestVisibleTs)) earliestVisibleTs = t; }
+    const attach = (map, mid, e) => { const arr = map.get(mid) || []; arr.push(e); map.set(mid, arr); registerShownKeys(globalShown, e); };
+    const getTs = (e) => (e.messageId && rawMsgTs.get(e.messageId)) || Number(e.createdAt || e.updatedAt || 0) || 0;
+    for (const { e, ts } of idx.items.map((e) => ({ e, ts: getTs(e) })).sort((a, b) => (a.ts - b.ts) || ((Number(a.e.createdAt) || 0) - (Number(b.e.createdAt) || 0)))) {
+      if (isAlreadyShown(globalShown, e) || e.isAutoBrowserQr) continue;
+      if (e.messageId && msgById.has(e.messageId)) { attach(byMessageId, e.messageId, e); continue; }
+      if (hasMoreBefore && earliestVisibleTs > 0 && (ts === 0 || ts < earliestVisibleTs - 3000)) continue;
+      const nextOwnerIdx = list.findIndex((it) => it.kind === "owner" && (Number(it.ts) || 0) > ts), scope = nextOwnerIdx >= 0 ? list.slice(0, nextOwnerIdx) : list;
+      const after = scope.filter((it) => it.kind === "member" && (Number(it.ts) || 0) + 3000 >= ts), target = after.find((it) => !it.sender?.role || it.sender.role === "moderator") || after[0];
+      if (target) { attach(byMessageId, target.id, e); continue; }
+      const anchor = nextOwnerIdx >= 0 ? list.slice(0, nextOwnerIdx + 1).find((it) => (Number(it.ts) || 0) > ts) : null;
+      if (anchor) attach(beforeMessageId, anchor.id, ts && ts !== e.createdAt ? { ...e, entryTs: ts } : e); else { tailImages.push(e); registerShownKeys(globalShown, e); }
     }
-    return { byMessageId, tailImages, shownKeys: globalShown };
+    return { byMessageId, beforeMessageId, tailImages, shownKeys: globalShown };
   }
 
   function renderInlineMediaHtml(images, { chatId = "", esc = defaultEsc, sectionLabel = "" } = {}) {

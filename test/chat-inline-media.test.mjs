@@ -26,6 +26,12 @@ function decodeEntities(str) {
 function matchesSimple(el, simple) {
   if (!el || el.nodeType !== 1) return false;
   let rest = simple.trim();
+  const notRe = /:not\(([^)]+)\)/g;
+  let nm;
+  while ((nm = notRe.exec(rest)) !== null) {
+    if (matchesSimple(el, nm[1])) return false;
+  }
+  rest = rest.replace(notRe, "");
   const attrRe = /\[([a-zA-Z0-9_-]+)(?:=(?:"([^"]*)"|'([^']*)'|([^\]]*)))?\]/g;
   let m;
   while ((m = attrRe.exec(rest)) !== null) {
@@ -773,9 +779,9 @@ test("regression: auto-captured browser QRs stay out of tail strip (active or ex
   const idx2 = api.buildChatImageIndex(chatV2);
   assert.notEqual(idx2.mediaSig, idx1.mediaSig);
 
-  // Verify syncTailMediaForContainer in app.js excludes isAutoBrowserQr
+  // Verify syncTailMediaForContainer in app.js excludes isAutoBrowserQr and only dumps plan.tailImages
   const appSrc = readUi("app.js");
-  assert.match(appSrc, /const tail = idx\.items\.filter\(\(it\) => !it\.isAutoBrowserQr &&/);
+  assert.match(appSrc, /const tail = \(plan\.tailImages \|\| \[\]\)\.filter\(\(it\) => !it\.isAutoBrowserQr &&/);
 });
 
 test("regression: orphan sub-role resources never attach to owner bubbles; prefer moderator member or tailImages", () => {
@@ -844,4 +850,401 @@ test("regression: balanced-paren and space/angle markdown links, qr-image ?v= ta
   assert.match(cimCss, /\.cim-btn:focus-visible/);
   assert.match(lbCss, /\.t3-lightbox-img\.is-qr-preview[\s\S]*?object-fit:\s*contain/);
   assert.match(lbCss, /\.t3-lightbox-img\.is-qr-preview[\s\S]*?background-clip:\s*padding-box/);
+  assert.match(cimCss, /\.gc-row\.gc-row-media\s*\{/);
+  assert.match(cimCss, /\.gc-row\.gc-row-media\s+\.cim-group\s*\{[\s\S]*?margin-top:\s*0/);
+});
+
+// ==================== 8. Chronological Ordering, Pagination & Incremental Sync Regressions ====================
+
+function extractFnFromApp(appSrc, fnSig) {
+  const start = appSrc.indexOf(fnSig);
+  assert.ok(start >= 0, `missing ${fnSig}`);
+  let i = appSrc.indexOf("(", start), pDepth = 0, inStr = "", escNext = false;
+  for (; i < appSrc.length; i++) {
+    const ch = appSrc[i];
+    if (inStr) { if (escNext) escNext = false; else if (ch === "\\") escNext = true; else if (ch === inStr) inStr = ""; continue; }
+    if (ch === '"' || ch === "'" || ch === "`") { inStr = ch; continue; }
+    if (ch === "(") pDepth++;
+    else if (ch === ")" && --pDepth === 0) { i++; break; }
+  }
+  let depth = 0; i = appSrc.indexOf("{", i);
+  for (; i < appSrc.length; i++) {
+    const ch = appSrc[i];
+    if (inStr) { if (escNext) escNext = false; else if (ch === "\\") escNext = true; else if (ch === inStr) inStr = ""; continue; }
+    if (ch === '"' || ch === "'" || ch === "`") { inStr = ch; continue; }
+    if (ch === "{") depth++;
+    else if (ch === "}" && --depth === 0) return appSrc.slice(start, i + 1);
+  }
+  throw new Error(`unclosed ${fnSig}`);
+}
+
+function makeRichEl(tag = "div") {
+  const el = new MiniEl(tag);
+  Object.defineProperty(el, "children", { get() { return this.childNodes.filter((n) => n.nodeType === 1); } });
+  Object.defineProperty(el, "previousElementSibling", {
+    get() {
+      if (!this.parentNode) return null;
+      const sibs = this.parentNode.childNodes.filter((n) => n.nodeType === 1);
+      const idx = sibs.indexOf(this);
+      return idx > 0 ? sibs[idx - 1] : null;
+    },
+  });
+  el.insertBefore = (node, ref) => {
+    if (node.parentNode) node.parentNode.removeChild(node);
+    node.parentNode = el;
+    if (!ref) { el.childNodes.push(node); return node; }
+    const idx = el.childNodes.indexOf(ref);
+    if (idx < 0) throw new Error("NotFoundError: reference node is not a child");
+    el.childNodes.splice(idx, 0, node);
+    return node;
+  };
+  return el;
+}
+
+test("regression(IMG_3308): planTimelineInlineMedia keeps old media before next owner, respects hidden sub-role ts, and blocks cross-owner stealing", () => {
+  const { api } = loadInlineMedia();
+  const T = (h, m, s = 0) => Date.UTC(2026, 11, 31, h, m, s);
+  const chat = {
+    id: "c_3308",
+    timeline: [
+      { id: "mod1", kind: "member", ts: T(17, 39), sender: { role: "moderator", label: "主管理" }, text: "已分派" },
+      { id: "dev_hidden_1", kind: "member", ts: T(17, 45), sender: { role: "dev", label: "dev-core" }, text: "生成加载图" },
+      { id: "owner2", kind: "owner", ts: T(19, 39), text: "二维码太模糊了" },
+      { id: "mod2", kind: "member", ts: T(19, 40), sender: { role: "moderator", label: "主管理" }, text: "收到，我来重新生成清晰版" },
+    ],
+    resources: [
+      {
+        id: "r_loading", kind: "evidence", path: "/tmp/loading-image.png",
+        rawUrl: "/api/chats/c_3308/files/raw?path=%2Ftmp%2Floading-image.png", mimeType: "image/png",
+        meta: { messageId: "dev_hidden_1", memberLabel: "dev-core" },
+        createdAt: T(19, 41), // intentionally later than owner2; hidden dev_hidden_1.ts (17:45) must win
+      },
+    ],
+  };
+  const visible = chat.timeline.filter((ev) => ev.kind !== "member" || ev.sender?.role === "moderator");
+  const plan = api.planTimelineInlineMedia(chat, visible);
+  assert.equal(plan.byMessageId.has("mod1"), false);
+  assert.equal(plan.byMessageId.has("owner2"), false);
+  assert.equal(plan.byMessageId.has("mod2"), false, "mod2 must NOT steal old media across owner2");
+  assert.equal(plan.tailImages.length, 0);
+  const beforeOwner2 = plan.beforeMessageId.get("owner2");
+  assert.equal(beforeOwner2.length, 1);
+  assert.equal(beforeOwner2[0].id, "r_loading");
+  assert.equal(beforeOwner2[0].entryTs, T(17, 45));
+
+  // System event between mod1 and owner2: image anchors to first item strictly after entryTs
+  const withSys = {
+    ...chat,
+    timeline: [
+      chat.timeline[0],
+      { id: "sys1", kind: "system", ts: T(17, 40), text: "开始执行" },
+      chat.timeline[1],
+      { id: "sys2", kind: "system", ts: T(17, 46), text: "执行完成" },
+      chat.timeline[2],
+    ],
+  };
+  const sysPlan = api.planTimelineInlineMedia(withSys, withSys.timeline.filter((ev) => ev.id !== "dev_hidden_1"));
+  assert.equal(sysPlan.beforeMessageId.get("sys2")?.[0]?.id, "r_loading");
+  assert.equal(sysPlan.beforeMessageId.has("owner2"), false);
+});
+
+test("regression: planTimelineInlineMedia skips unanchored old/timeless resources when hasMoreBefore is true", () => {
+  const { api } = loadInlineMedia();
+  const chat = {
+    id: "c_page",
+    timelineMeta: { hasMoreBefore: true },
+    resources: [
+      { id: "r_old", kind: "evidence", path: "/s/old.png", rawUrl: "/api/chats/c_page/files/raw?path=%2Fs%2Fold.png", mimeType: "image/png", createdAt: 1000 },
+      { id: "r_zero", kind: "evidence", path: "/s/zero.png", rawUrl: "/api/chats/c_page/files/raw?path=%2Fs%2Fzero.png", mimeType: "image/png", createdAt: 0 },
+      { id: "r_near", kind: "evidence", path: "/s/near.png", rawUrl: "/api/chats/c_page/files/raw?path=%2Fs%2Fnear.png", mimeType: "image/png", createdAt: 18500 },
+      { id: "r_anchored", kind: "evidence", path: "/s/anchored.png", rawUrl: "/api/chats/c_page/files/raw?path=%2Fs%2Fanchored.png", mimeType: "image/png", meta: { messageId: "o1" }, createdAt: 500 },
+      { id: "r_cited", kind: "evidence", path: "/s/cited.png", rawUrl: "/api/chats/c_page/files/raw?path=%2Fs%2Fcited.png", mimeType: "image/png", createdAt: 500 },
+    ],
+  };
+  const items = [
+    { id: "o1", kind: "owner", ts: 20000, text: "最新问题" },
+    { id: "m1", kind: "member", ts: 25000, sender: { role: "moderator" }, text: "见 cited.png" },
+  ];
+  const plan = api.planTimelineInlineMedia(chat, items);
+  assert.deepEqual([...plan.byMessageId.get("o1").map((x) => x.id)], ["r_anchored"]);
+  assert.deepEqual([...plan.byMessageId.get("m1").map((x) => x.id)], ["r_cited"]);
+  assert.deepEqual([...plan.beforeMessageId.get("o1").map((x) => x.id)], ["r_near"]);
+  assert.equal(plan.tailImages.length, 0);
+  assert.equal(plan.shownKeys.has("rid:r_old"), false);
+  assert.equal(plan.shownKeys.has("rid:r_zero"), false);
+});
+
+test("regression: renderCollabTimelineItemsHtml emits standalone media row, splits trailingLiveSlotsHtml, and respects planItems", () => {
+  const { api } = loadInlineMedia();
+  const appSrc = readUi("app.js");
+  const fnSrc = extractFnFromApp(appSrc, "function renderCollabTimelineItemsHtml(");
+  const esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  const T = (h, m, s = 0) => Date.UTC(2026, 11, 31, h, m, s);
+  const sandbox = {
+    window: {}, state: { chatNextStepRunning: new Map(), chatNextStepExecuted: new Map(), expandTraces: false },
+    esc, getChatInlineMediaApi: () => api, renderSafeMarkdown: (t) => `<p>${esc(t)}</p>`,
+    fmtGroupDividerTime: (ts) => new Date(ts).toISOString().slice(11, 16),
+    fmtTime: (ts) => new Date(ts).toISOString(), fmtTimeShort: (ts) => new Date(ts).toISOString().slice(11, 16),
+    fmtDuration: (ms) => `${ms}ms`, renderSystemTimelineItemHtml: (_c, it) => `<div class="gc-system-row" data-msg-id="${esc(it.id)}"></div>`,
+    renderSystemGroupHtml: (_c, run) => `<div class="gc-sys-group">${run.map((r) => `<div class="gc-system-row" data-msg-id="${esc(r.id)}"></div>`).join("")}</div>`,
+    renderOwnerGroupText: (t) => esc(t), renderMessageAttachmentsHtml: () => "", renderCollapsibleProseHtml: ({ innerHtml }) => innerHtml,
+    findCheckpointForMessage: () => null, aggregateWorkLogMeta: () => ({ diffStats: null }), renderFailedMessageRetryBtnHtml: () => "",
+    getLinkedSession: () => null, renderWorkLogGroup: () => "", getPerfBridge: () => null, renderMemberActionsHtml: () => "",
+    getMemberInstanceBadge: () => "", getMemberTooltip: () => "", shouldShowRoleBadge: () => false, renderRoleAvatar: () => "", renderDiffStatHtml: () => "",
+    SVG: { reply: "", fork: "", rewind: "", moreHorizontal: "", chevronRight: "", chevronDown: "" },
+    Map, Set, Array, Number, Boolean, String,
+  };
+  vm.runInNewContext(fnSrc, sandbox);
+  const chat = {
+    id: "c_dom",
+    members: [{ id: "mod", role: "moderator", label: "主管理", runtime: { busy: true, startedAt: T(19, 39, 5) } }],
+    timeline: [
+      { id: "mod1", kind: "member", ts: T(17, 39), sender: { memberId: "mod", role: "moderator", label: "主管理" }, text: "完成初版" },
+      { id: "dev1", kind: "member", ts: T(17, 45), sender: { memberId: "dev", role: "dev", label: "dev-core" }, text: "出图" },
+      { id: "owner2", kind: "owner", ts: T(19, 39), text: "二维码太模糊了" },
+    ],
+    resources: [
+      { id: "r_loading", kind: "evidence", path: "/tmp/loading-image.png", rawUrl: "/api/chats/c_dom/files/raw?path=%2Ftmp%2Floading-image.png", mimeType: "image/png", meta: { messageId: "dev1", memberLabel: "dev-core" }, createdAt: T(17, 45) },
+    ],
+  };
+  const visible = chat.timeline.filter((ev) => ev.id !== "dev1");
+  const full = sandbox.renderCollabTimelineItemsHtml({
+    chat, items: visible, members: chat.members, memberById: new Map(chat.members.map((m) => [m.id, m])),
+    activeBusyMembers: chat.members, flatMainStream: true,
+  });
+  const mediaPos = full.html.indexOf('data-cim-standalone-before="owner2"');
+  const mod1Pos = full.html.indexOf('data-msg-id="mod1"');
+  const owner2Pos = full.html.indexOf('data-msg-id="owner2"');
+  assert.ok(mod1Pos >= 0 && mediaPos > mod1Pos && owner2Pos > mediaPos, "order must be mod1 -> standalone media -> owner2");
+  assert.ok(full.html.includes('data-cim-standalone-divider="owner2"'), "must emit >5min divider above standalone row");
+  assert.ok(!full.html.includes('data-live-member-slot="mod"'), "trailing live slot must NOT live inside streamHtml");
+  assert.ok(full.trailingLiveSlotsHtml.includes('data-live-member-slot="mod"'), "trailing live slot must be returned separately");
+  assert.equal(full.tailImages.length, 0);
+
+  // Incremental append with planItems matches full render and prevents mod2 from stealing old image
+  const withMod2 = [...visible, { id: "mod2", kind: "member", ts: T(19, 40), sender: { memberId: "mod", role: "moderator", label: "主管理" }, text: "已重绘" }];
+  const incOwner2 = sandbox.renderCollabTimelineItemsHtml({
+    chat, items: [visible[1]], planItems: withMod2, members: chat.members, memberById: new Map(chat.members.map((m) => [m.id, m])), flatMainStream: true, initPrevTs: T(17, 39),
+  });
+  assert.ok(incOwner2.html.includes('data-cim-standalone-before="owner2"'));
+  const incMod2 = sandbox.renderCollabTimelineItemsHtml({
+    chat, items: [withMod2[2]], planItems: withMod2, members: chat.members, memberById: new Map(chat.members.map((m) => [m.id, m])), flatMainStream: true, initPrevTs: T(19, 39),
+  });
+  assert.ok(!incMod2.html.includes("loading-image.png"), "mod2 must NOT inherit old loading-image.png");
+
+  // Full pane template places tail-media-host before trailingLiveSlotsHtml before live-stream
+  assert.match(appSrc, /data-chat-tail-media-host>[\s\S]*?<\/div>\s*\$\{streamTailMeta\.trailingLiveSlotsHtml \|\| ""\}\s*<div class="live-stream-area hidden" data-live-stream>/);
+});
+
+test("regression: syncTailMediaForContainer migrates tail media to beforeMessageId above owner divider, mounts late member media idempotently, and handles grouped system anchors", () => {
+  const { api } = loadInlineMedia();
+  const appSrc = readUi("app.js");
+  const syncSrc = extractFnFromApp(appSrc, "function syncTailMediaForContainer(");
+  const esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  const T = (h, m, s = 0) => Date.UTC(2026, 11, 31, h, m, s);
+  const parseIntoRich = (target, html) => {
+    const tmp = makeRichEl("div");
+    parseHtmlInto(tmp, html);
+    const convert = (node) => {
+      if (node.nodeType !== 1) return node;
+      const r = makeRichEl(node.tagName.toLowerCase());
+      for (const [k, v] of node._attrs.entries()) r.setAttribute(k, v);
+      for (const c of [...node.childNodes]) r.appendChild(convert(c));
+      return r;
+    };
+    target.childNodes = [];
+    for (const c of [...tmp.childNodes]) target.appendChild(convert(c));
+  };
+  const doc = { createElement: (t) => { const el = makeRichEl(t); Object.defineProperty(el, "innerHTML", { get() { return this._innerHTML || ""; }, set(v) { this._innerHTML = String(v ?? ""); parseIntoRich(this, this._innerHTML); } }); return el; } };
+  const sandbox = {
+    document: doc, CSS: undefined, getChatInlineMediaApi: () => api, esc,
+    fmtGroupDividerTime: (ts) => new Date(ts).toISOString().slice(11, 16),
+    bindImagePreviewClicks: () => {}, bindWorkbenchChatLinks: () => {},
+    shouldShowInMainTimeline: (_c, ev) => ev?.kind !== "member" || !ev.sender?.role || ev.sender.role === "moderator",
+    Map, Set, Array, Number, Boolean, String,
+  };
+  vm.runInNewContext(syncSrc, sandbox);
+
+  const container = doc.createElement("div");
+  container.innerHTML = `<div class="gc-column">
+    <article class="gc-row gc-row-member" data-msg-id="mod1"><div class="gc-bubble gc-bubble-member"><div class="prose">初版完成</div></div></article>
+    <div class="cim-tail-media-host hidden" data-chat-tail-media-host></div>
+    <div class="gc-live-slot" data-live-member-slot="mod"></div>
+    <div class="live-stream-area hidden" data-live-stream></div>
+  </div>`;
+  const col = container.querySelector(".gc-column");
+  const tailHost = container.querySelector("[data-chat-tail-media-host]");
+  const liveSlot = container.querySelector("[data-live-member-slot]");
+
+  const chat = {
+    id: "c_sync",
+    timeline: [
+      { id: "mod1", kind: "member", ts: T(17, 39), sender: { role: "moderator" }, text: "初版完成" },
+      { id: "dev1", kind: "member", ts: T(17, 45), sender: { role: "dev" }, text: "生成图" },
+    ],
+    resources: [
+      { id: "r_old", kind: "evidence", path: "/tmp/loading-image.png", rawUrl: "/api/chats/c_sync/files/raw?path=%2Ftmp%2Floading-image.png", mimeType: "image/png", meta: { messageId: "dev1" }, createdAt: T(17, 45) },
+    ],
+  };
+
+  // Phase 1: before owner2 arrives, r_old sits in tail-media-host (still above liveSlot)
+  sandbox.syncTailMediaForContainer(container, chat);
+  assert.equal(tailHost.classList.contains("hidden"), false);
+  assert.ok(tailHost.innerHTML.includes("loading-image.png"));
+  assert.ok(col.children.indexOf(tailHost) < col.children.indexOf(liveSlot));
+
+  // Phase 2: owner2 arrives with its 19:39 divider -> r_old migrates above the 19:39 divider & tailHost hides
+  chat.timeline.push({ id: "owner2", kind: "owner", ts: T(19, 39), text: "二维码太模糊了" });
+  const ownerDiv = doc.createElement("div"); ownerDiv.className = "gc-time-divider"; ownerDiv.innerHTML = "<span>19:39</span>";
+  const ownerRow = doc.createElement("div"); ownerRow.className = "gc-row gc-row-owner"; ownerRow.setAttribute("data-msg-id", "owner2");
+  col.insertBefore(ownerDiv, tailHost); col.insertBefore(ownerRow, tailHost);
+  sandbox.syncTailMediaForContainer(container, chat);
+  assert.equal(tailHost.classList.contains("hidden"), true);
+  assert.equal(tailHost.innerHTML, "");
+  const order = col.children;
+  const iMod1 = order.findIndex((el) => el.getAttribute("data-msg-id") === "mod1");
+  const iMedDiv = order.findIndex((el) => el.getAttribute("data-cim-standalone-divider") === "owner2");
+  const iMedRow = order.findIndex((el) => el.getAttribute("data-cim-standalone-before") === "owner2");
+  const iOwnerDiv = order.indexOf(ownerDiv);
+  const iOwner = order.indexOf(ownerRow);
+  const iTail = order.indexOf(tailHost);
+  const iLive = order.indexOf(liveSlot);
+  assert.ok(iMod1 < iMedDiv && iMedDiv < iMedRow && iMedRow < iOwnerDiv && iOwnerDiv < iOwner && iOwner < iTail && iTail < iLive, "exact canonical DOM order");
+  assert.ok(order[iMedDiv].textContent.includes("17:45"));
+
+  // Phase 3: late image belonging to mod1 mounts inside .gc-bubble-member idempotently
+  chat.resources.push({ id: "r_late", kind: "evidence", path: "/tmp/late_mod.png", rawUrl: "/api/chats/c_sync/files/raw?path=%2Ftmp%2Flate_mod.png", mimeType: "image/png", meta: { messageId: "mod1" }, createdAt: T(17, 39, 1) });
+  sandbox.syncTailMediaForContainer(container, chat);
+  sandbox.syncTailMediaForContainer(container, chat);
+  assert.ok(container.querySelector('[data-cim-late-media="mod1"]')?.innerHTML.includes("late_mod.png"));
+  assert.equal(tailHost.classList.contains("hidden"), true);
+
+  // Phase 4: grouped system anchor does not throw and inserts before .gc-sys-group
+  const sysGroup = doc.createElement("div"); sysGroup.className = "gc-sys-group";
+  sysGroup.innerHTML = `<div class="gc-system-row" data-msg-id="sys1"></div><div class="gc-system-row" data-msg-id="sys2"></div>`;
+  col.insertBefore(sysGroup, tailHost);
+  chat.timeline.push({ id: "sys1", kind: "system", ts: T(19, 41) }, { id: "sys2", kind: "system", ts: T(19, 45) }, { id: "owner3", kind: "owner", ts: T(19, 50) });
+  chat.resources.push({ id: "r_sys", kind: "evidence", path: "/tmp/sys_gap.png", rawUrl: "/api/chats/c_sync/files/raw?path=%2Ftmp%2Fsys_gap.png", mimeType: "image/png", createdAt: T(19, 43) });
+  sandbox.syncTailMediaForContainer(container, chat);
+  const sysRowIdx = col.children.findIndex((el) => el.getAttribute("data-cim-standalone-before") === "sys2");
+  assert.ok(sysRowIdx >= 0 && sysRowIdx < col.children.indexOf(sysGroup));
+
+  // Phase 5: deleting resources cleans up standalone rows, dividers, and late media hosts
+  chat.resources = [];
+  sandbox.syncTailMediaForContainer(container, chat);
+  assert.equal(container.querySelector("[data-cim-standalone-before]"), null);
+  assert.equal(container.querySelector("[data-cim-standalone-divider]"), null);
+  assert.equal(container.querySelector("[data-cim-late-media]"), null);
+});
+
+test("regression: syncTailMediaForContainer never re-mounts silentFallback paths or duplicates images already shown in another message", () => {
+  const { api } = loadInlineMedia();
+  const appSrc = readUi("app.js");
+  const syncSrc = extractFnFromApp(appSrc, "function syncTailMediaForContainer(");
+  const esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  const parseIntoRich = (target, html) => {
+    const tmp = makeRichEl("div");
+    parseHtmlInto(tmp, html);
+    const convert = (node) => {
+      if (node.nodeType !== 1) return node;
+      const r = makeRichEl(node.tagName.toLowerCase());
+      for (const [k, v] of node._attrs.entries()) r.setAttribute(k, v);
+      for (const c of [...node.childNodes]) r.appendChild(convert(c));
+      return r;
+    };
+    target.childNodes = [];
+    for (const c of [...tmp.childNodes]) target.appendChild(convert(c));
+  };
+  const doc = { createElement: (t) => { const el = makeRichEl(t); Object.defineProperty(el, "innerHTML", { get() { return this._innerHTML || ""; }, set(v) { this._innerHTML = String(v ?? ""); parseIntoRich(this, this._innerHTML); } }); return el; } };
+  const sandbox = {
+    document: doc, CSS: undefined, getChatInlineMediaApi: () => api, esc,
+    fmtGroupDividerTime: (ts) => new Date(ts).toISOString().slice(11, 16),
+    bindImagePreviewClicks: () => {}, bindWorkbenchChatLinks: () => {},
+    shouldShowInMainTimeline: () => true,
+    Map, Set, Array, Number, Boolean, String,
+  };
+  vm.runInNewContext(syncSrc, sandbox);
+
+  const container = doc.createElement("div");
+  container.innerHTML = `<div class="gc-column">
+    <article class="gc-row gc-row-member" data-msg-id="m1"><div class="gc-bubble gc-bubble-member"><div class="prose">尝试加载缺失截图</div></div></article>
+    <article class="gc-row gc-row-member" data-msg-id="m2"><div class="gc-bubble gc-bubble-member"><img src="/api/chats/c_sf/files/raw?path=%2Ftmp%2Freal_shared.png" data-md-img-path="/tmp/real_shared.png" /></div></article>
+    <div class="cim-tail-media-host hidden" data-chat-tail-media-host></div>
+  </div>`;
+  const chat = {
+    id: "c_sf",
+    timeline: [
+      { id: "m1", kind: "member", ts: 2000, sender: { role: "moderator" }, text: "缺失文件见 `/tmp/missing_404.png` 与 ![共享](/api/chats/c_sf/files/raw?path=%2Ftmp%2Freal_shared.png)" },
+      { id: "m2", kind: "member", ts: 4000, sender: { role: "moderator" }, text: "共享图已展示" },
+    ],
+    resources: [
+      { id: "r_shared", kind: "evidence", path: "/tmp/real_shared.png", rawUrl: "/api/chats/c_sf/files/raw?path=%2Ftmp%2Freal_shared.png", mimeType: "image/png", createdAt: 1500 },
+    ],
+  };
+
+  sandbox.syncTailMediaForContainer(container, chat);
+  assert.equal(container.querySelector('[data-cim-late-media="m1"]'), null, "404 silentFallback and globally shown image must not mount in lateHost");
+  assert.equal(container.querySelector("[data-chat-tail-media-host]").classList.contains("hidden"), true);
+
+  // Even when a real late image arrives on m1, silentFallback still must not sneak into lateHost
+  chat.resources.push({ id: "r_m1_real", kind: "evidence", path: "/tmp/m1_real.png", rawUrl: "/api/chats/c_sf/files/raw?path=%2Ftmp%2Fm1_real.png", mimeType: "image/png", meta: { messageId: "m1" }, createdAt: 2100 });
+  sandbox.syncTailMediaForContainer(container, chat);
+  const lateHtml = container.querySelector('[data-cim-late-media="m1"]')?.innerHTML || "";
+  assert.ok(lateHtml.includes("m1_real.png"));
+  assert.ok(!lateHtml.includes("missing_404.png"));
+  assert.ok(!lateHtml.includes("real_shared.png"));
+});
+
+test("regression: collectMessageInlineImages and planTimelineInlineMedia resolve /api markdown image URLs without renderedProseHtml", () => {
+  const { api } = loadInlineMedia();
+  const T = (h, m) => Date.UTC(2026, 11, 31, h, m);
+  const rawShotUrl = "/api/chats/c_md_api/files/raw?path=%2Ftmp%2Fapi_shot.png";
+  const qrUrl = "/api/chats/c_md_api/resources/r_qr/qr-image";
+  const chat = {
+    id: "c_md_api",
+    timeline: [
+      {
+        id: "mod1", kind: "member", ts: T(17, 39), sender: { role: "moderator", label: "主管理" },
+        text: `截图如下：\n![api截图](${rawShotUrl})\n![扫码](${qrUrl})`,
+      },
+      { id: "owner2", kind: "owner", ts: T(19, 39), text: "再看下" },
+    ],
+    resources: [
+      { id: "r_shot", kind: "evidence", path: "/tmp/api_shot.png", rawUrl: rawShotUrl, mimeType: "image/png", createdAt: T(17, 45) },
+      { id: "r_qr", kind: "evidence", subtype: "qrcode", path: "/tmp/qr_page.png", rawUrl: "/api/chats/c_md_api/files/raw?path=%2Ftmp%2Fqr_page.png", meta: { isQrCode: true, qrCropUrl: qrUrl }, createdAt: T(17, 46) },
+    ],
+  };
+  const plan = api.planTimelineInlineMedia(chat, chat.timeline);
+  assert.deepEqual([...plan.byMessageId.get("mod1").map((x) => x.id)], ["r_shot", "r_qr"]);
+  assert.equal(plan.beforeMessageId.has("owner2"), false, "already-cited /api markdown images must not leak into beforeMessageId");
+  assert.equal(plan.tailImages.length, 0, "already-cited /api markdown images must not leak into tailImages");
+});
+
+test("regression(mobile-overflow & tie-sort): CSS flex containment prevents horizontal overflow and same-messageId images sort by createdAt ascending", () => {
+  const cimCss = readUi("modules/chat-inline-media.css");
+  assert.match(cimCss, /\.cim-group\s*\{[^}]*width:\s*100%[^}]*max-width:\s*100%[^}]*min-width:\s*0/);
+  assert.match(cimCss, /\.gc-row\.gc-row-media\s*\{[^}]*align-items:\s*stretch[^}]*width:\s*100%[^}]*max-width:\s*100%[^}]*min-width:\s*0/);
+  assert.match(cimCss, /\.gc-row\.gc-row-media\s+\.gc-msg-col\s*\{[^}]*align-items:\s*stretch[^}]*width:\s*100%[^}]*max-width:\s*100%[^}]*min-width:\s*0/);
+  assert.match(cimCss, /\[data-cim-late-media\]\s*\{[^}]*width:\s*100%[^}]*max-width:\s*100%[^}]*min-width:\s*0/);
+  assert.match(cimCss, /\.cim-tail-media-host\s*\{[^}]*width:\s*100%[^}]*max-width:\s*100%[^}]*min-width:\s*0/);
+  assert.match(cimCss, /\.cim-qr-card\s*\{[\s\S]*?box-sizing:\s*border-box[\s\S]*?width:\s*100%[\s\S]*?min-width:\s*0/);
+  assert.match(cimCss, /@media\s*\(max-width:\s*600px\)\s*\{[\s\S]*?\.cim-group[\s\S]*?\.cim-carousel\s*\{[^}]*max-width:\s*100%/);
+
+  const { api } = loadInlineMedia();
+  const T = (h, m, s = 0) => Date.UTC(2026, 11, 31, h, m, s);
+  const chat = {
+    id: "c_tie",
+    timeline: [
+      { id: "dev1", kind: "member", ts: T(17, 45), sender: { role: "dev" }, text: "batch" },
+      { id: "owner2", kind: "owner", ts: T(19, 39), text: "看看" },
+    ],
+    resources: [
+      { id: "p4", kind: "evidence", path: "/s/preview-4.png", rawUrl: "/api/chats/c_tie/files/raw?path=%2Fs%2Fpreview-4.png", mimeType: "image/png", meta: { messageId: "dev1" }, createdAt: T(17, 45, 4) },
+      { id: "p2", kind: "evidence", path: "/s/preview-2.png", rawUrl: "/api/chats/c_tie/files/raw?path=%2Fs%2Fpreview-2.png", mimeType: "image/png", meta: { messageId: "dev1" }, createdAt: T(17, 45, 2) },
+      { id: "p3", kind: "evidence", path: "/s/preview-3.png", rawUrl: "/api/chats/c_tie/files/raw?path=%2Fs%2Fpreview-3.png", mimeType: "image/png", meta: { messageId: "dev1" }, createdAt: T(17, 45, 3) },
+      { id: "p1", kind: "evidence", path: "/s/loading-image.png", rawUrl: "/api/chats/c_tie/files/raw?path=%2Fs%2Floading-image.png", mimeType: "image/png", meta: { messageId: "dev1" }, createdAt: T(17, 45, 1) },
+    ],
+  };
+  const plan = api.planTimelineInlineMedia(chat, [chat.timeline[1]]);
+  assert.deepEqual([...plan.beforeMessageId.get("owner2").map((x) => x.id)], ["p1", "p2", "p3", "p4"]);
 });
