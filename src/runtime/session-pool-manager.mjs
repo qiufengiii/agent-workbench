@@ -817,17 +817,16 @@ export class SessionPoolManager {
   /**
    * Drop and close warm session(s) for a given conversationId (optionally scoped to provider/profileKey).
    */
-  dropWarmSession(conversationId, { provider = "", profileKey = "" } = {}) {
+  dropWarmSession(conversationId, { provider = "", profileKey = "", immediate = false, onDropped = null } = {}) {
     const cleanConv = String(conversationId || "").trim();
     if (!cleanConv) return 0;
     const normProvider = provider ? normalizeProvider(provider) : "";
     let dropped = 0;
     for (const [warmKey, entry] of this._warmPool) {
-      if (entry.conversationId !== cleanConv) continue;
-      if (normProvider && entry.provider !== normProvider) continue;
-      if (profileKey && entry.profileKey !== profileKey) continue;
+      if (entry.conversationId !== cleanConv || (normProvider && entry.provider !== normProvider) || (profileKey && entry.profileKey !== profileKey)) continue;
       this._warmPool.delete(warmKey);
-      safeCloseSession(entry.session);
+      safeCloseSession(entry.session, { immediate });
+      if (typeof onDropped === "function") onDropped(entry.session);
       dropped += 1;
     }
     return dropped;

@@ -414,7 +414,7 @@ export function execAgyCli(args, { agyBin = "agy", cwd, env, timeoutMs = 180000 
       clearTimers();
       reject(buildAgySpawnError(agyBin, effectiveCwd, err, { action: "launch" }));
     });
-    child.on("close", (code) => {
+    child.on("close", (code, signal) => {
       clearTimers();
       stdout += stdoutDecoder.end();
       stderr += stderrDecoder.end();
@@ -424,7 +424,7 @@ export function execAgyCli(args, { agyBin = "agy", cwd, env, timeoutMs = 180000 
         reject(err);
         return;
       }
-      resolve({ code: code ?? 0, stdout, stderr });
+      resolve({ code: typeof code === "number" ? code : 1, ...(signal ? { signal } : {}), stdout, stderr });
     });
   });
 }

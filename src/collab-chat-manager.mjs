@@ -119,6 +119,7 @@ import {
 import { AutoReflowState, buildAutoReflowSummaryPrompt, buildWaitBarrierAbortFallbackPrompt, findLastModeratorTimelineAnchor, isWaitOrModeratorHandoffAction } from "./collab/auto-reflow-state.mjs";
 import { resolveOwnerRouting, stripMentionsFromOwnerText } from "./collab/mention-routing.mjs";
 import { classifyTaskTier, resolveTieredModelConfig } from "./collab/fast-routing.mjs";
+import { createAgyConversationCleaner } from "./collab/agy-conversation-cleanup.mjs";
 import { SessionPoolManager, buildProfileKey } from "./runtime/session-pool-manager.mjs";
 import { AsyncCheckpointScheduler } from "./transport/async-checkpoint.mjs";
 import { PerfMetricsCollector } from "./transport/perf-metrics.mjs";
@@ -2565,6 +2566,7 @@ export class CollabChatManager {
         logger: this.logger,
       });
     this.perfMetrics = options.perfMetrics || new PerfMetricsCollector();
+    this._agyCleaner = createAgyConversationCleaner(this, { ...options, isProtectedEnvKey });
 
     this._listeners = new Set();
     this._seq = 0;
@@ -3159,17 +3161,10 @@ export class CollabChatManager {
     }
   }
 
-  _dropWarmSessionForMember(member) {
-    if (!member?.conversationId || !this.sessionPoolManager || typeof this.sessionPoolManager.dropWarmSession !== "function") {
-      return;
-    }
-    try {
-      this.sessionPoolManager.dropWarmSession(String(member.conversationId).trim(), {
-        provider: normalizeProviderId(member.provider),
-      });
-    } catch {
-      // Ignore drop errors
-    }
+  _dropWarmSessionForMember(member, opts) {
+    if (!member?.conversationId || !this.sessionPoolManager?.dropWarmSession) return 0;
+    try { return this.sessionPoolManager.dropWarmSession(String(member.conversationId).trim(), { provider: normalizeProviderId(member.provider), ...opts }); }
+    catch { return 0; }
   }
 
   _emitTerminalMemberProgress(chat, member, rt, progressOverride = null) {
@@ -5665,6 +5660,7 @@ export class CollabChatManager {
     // Remove synchronously before any await so concurrent create/delete cannot shift splice index
     // and in-flight turns/callbacks immediately see the chat as non-live and never resurrect its file.
     const [chat] = this.state.chats.splice(idx, 1);
+    const agySnap = this._agyCleaner.snapshotChatForDelete(chat);
     this._chatById.delete(chatId);
     this._dirtyChatIds.delete(chatId);
     this.deps.browserWatcher?.cancelWatchesForChat?.(chatId, { reason: "chat_deleted" });
@@ -5686,13 +5682,14 @@ export class CollabChatManager {
     }
     this._perfBridge.unregisterChat(chatId);
     await this._perfBridge.cleanupDeletedChatResources(chatId);
-    await this._releaseChatResources(chat, { cleanupWorktree });
+    await this._releaseChatResources(chat, { cleanupWorktree, skipDropWarm: true });
+    this._agyCleaner.finalizeDelete(agySnap, chat);
     try { await this.deps.lockedUseManager?.releaseLeasesByOwner?.({ chatId, reason: "chat_closed" }); } catch {}
     this._emit("chat_removed", { chatId });
     return true;
   }
 
-  async _releaseChatResources(chat, { cleanupWorktree = true } = {}) {
+  async _releaseChatResources(chat, { cleanupWorktree = true, skipDropWarm = false } = {}) {
     this._supersedeActiveBatchesForChat(chat.id, { persist: false });
     this._contextDelta.resetChat(chat.id);
     this.asyncCheckpointScheduler?.cancel?.(chat.id);
@@ -5715,7 +5712,7 @@ export class CollabChatManager {
         this._sessions.delete(key);
         await this._closeOrReleaseSessionAndWait(s, { conversationId: m.conversationId, reusable: false, immediate: true });
       }
-      this._dropWarmSessionForMember(m);
+      if (!skipDropWarm) this._dropWarmSessionForMember(m);
       const pAbort = this._providerAborts.get(key);
       if (pAbort) {
         this._providerAborts.delete(key);
@@ -6782,20 +6779,18 @@ export class CollabChatManager {
     this.deps.browserWatcher?.cancelWatchesForChat?.(chatId, { memberId, reason: "member_dismissed" });
 
     const s = this._sessions.get(key);
-    if (s) {
-      this._sessions.delete(key);
-      await this._closeOrReleaseSessionAndWait(s, { conversationId: member.conversationId, reusable: false, immediate: true });
-    }
-    this._dropWarmSessionForMember(member);
-    const pAbort = this._providerAborts.get(key);
-    if (pAbort) {
-      this._providerAborts.delete(key);
-      try {
-        pAbort.abort("成员已被移出");
-      } catch {}
-    }
+    const agySnap = this._agyCleaner.snapshotMemberForRemove(chat, member, s);
+    if (rt) { rt.aborted = true; rt.busy = false; rt.inTurn = false; }
+    this._drainTokens.delete(key);
+    this._draining.delete(key);
     this._runtimes.delete(key);
     this._resetMemberPromptState(key, member);
+    const pAbort = this._providerAborts.get(key);
+    if (pAbort) { this._providerAborts.delete(key); try { pAbort.abort("成员已被移出"); } catch {} }
+    chat.members.splice(idx, 1);
+    this._clearCheckpointInFlight(chat, memberId, { clearQueue: true });
+    if (s) { this._sessions.delete(key); await this._closeOrReleaseSessionAndWait(s, { conversationId: member.conversationId, reusable: false, immediate: true }); }
+    this._agyCleaner.finalizeRemove(agySnap, chat, member);
     try { await this.deps.lockedUseManager?.releaseLeasesByOwner?.({ chatId, memberId, reason: "agent_dismissed" }); } catch {}
 
     if (member.ownedWorktree && member.worktreePath && this.deps.worktreeManager) {
@@ -6815,11 +6810,6 @@ export class CollabChatManager {
       }
     }
 
-    const latestIdx = chat.members.findIndex((m) => m.id === memberId);
-    if (latestIdx >= 0) {
-      chat.members.splice(latestIdx, 1);
-    }
-    this._clearCheckpointInFlight(chat, memberId, { clearQueue: true });
     const cleanReason = String(reason || "").trim();
     if (!silent) {
       this._appendTimeline(chat, {
@@ -8844,7 +8834,10 @@ export class CollabChatManager {
     const env = this._buildMemberEnv(chat, member);
     const rawAgyBin = this._resolveProviderRuntimeOverrides(DEFAULT_PROVIDER_ID).bin || this._config.agyBin;
     const agyBin = resolveCanonicalProviderBin(DEFAULT_PROVIDER_ID, { bin: rawAgyBin, env });
-    const session = this.sessionFactory({
+    let session = null;
+    const earlyConvIds = [];
+    const isMemberLive = () => Boolean(this._isChatLive(chat) && chat.members?.some((m) => m?.id === member.id));
+    session = this.sessionFactory({
       role: member.role,
       chatId: chat.id,
       memberId: member.id,
@@ -8858,14 +8851,17 @@ export class CollabChatManager {
       env,
       resumeConversationId: resumeId,
       onConversationId: (convId) => {
-        this._recordMemberConversationId(chat, member, convId);
+        if (!session && !isMemberLive()) return void earlyConvIds.push(convId);
+        this._recordMemberConversationId(chat, member, convId, session);
       },
     });
+    if (earlyConvIds.length > 0 || !isMemberLive()) {
+      for (const cid of new Set([...earlyConvIds, session?.conversationId])) if (cid) this._recordMemberConversationId(chat, member, cid, session);
+      return session;
+    }
     this._sessions.set(key, session);
     if (resumeId) this._primed.add(key);
-    if (session?.conversationId) {
-      this._recordMemberConversationId(chat, member, session.conversationId);
-    }
+    if (session?.conversationId) this._recordMemberConversationId(chat, member, session.conversationId, session);
     return session;
   }
 
@@ -8907,7 +8903,7 @@ export class CollabChatManager {
     this._sessions.set(key, session);
     if (resumeId) this._primed.add(key);
     if (session?.conversationId) {
-      this._recordMemberConversationId(chat, member, session.conversationId);
+      this._recordMemberConversationId(chat, member, session.conversationId, session);
     }
     return {
       session,
@@ -9224,7 +9220,7 @@ export class CollabChatManager {
         while (true) {
           let hadLiveSessionBefore = false;
           let attemptedResumeId = "";
-          let activeSession = null;
+          let activeSession = null, lateTurnConvId = "";
           let turnSessionReusable = false;
           let packsBeforeTurn = undefined;
           let packsUpdatedInTurn = false;
@@ -9277,7 +9273,7 @@ export class CollabChatManager {
               break;
             }
             if (this._drainTokens.get(key) !== drainToken || isZombieRecoveredTurn(rt, currentTurnSeq)) {
-              job.resolve({ aborted: true, zombieRecovered: true });
+              job.resolve({ aborted: true, ...(!this._isChatLive(chat) ? { deleted: true } : !chat.members?.some((m) => m?.id === member.id) ? { removed: true } : { zombieRecovered: true }) });
               break;
             }
 
@@ -9288,7 +9284,7 @@ export class CollabChatManager {
               break;
             }
 
-            if (!this._isChatLive(chat)) {
+            if (!this._isChatLive(chat) || !chat.members?.some((m) => m?.id === member.id)) {
               rt.busy = false;
               rt.inTurn = false;
               rt.startedAt = 0;
@@ -9297,7 +9293,7 @@ export class CollabChatManager {
               rt.liveWorkLog = [];
               rt.activeBatchId = null;
               rt.activeTaskId = "";
-              job.resolve({ aborted: true, deleted: true });
+              job.resolve({ aborted: true, ...(this._isChatLive(chat) ? { removed: true } : { deleted: true }) });
               break;
             }
             if (this._drainTokens.get(key) !== drainToken || isZombieRecoveredTurn(rt, currentTurnSeq)) {
@@ -9620,7 +9616,7 @@ export class CollabChatManager {
               rt.lastProgressAt = Date.now();
               const incomingConvId = String(p?.conversationId || session?.conversationId || "").trim();
               if (incomingConvId) {
-                this._recordMemberConversationId(chat, member, incomingConvId);
+                this._recordMemberConversationId(chat, member, incomingConvId, session);
               }
               if (p?.summary) rt.lastActivity = p.summary;
 
@@ -9855,10 +9851,11 @@ export class CollabChatManager {
               result = await session.sendTurn(fullPrompt, this._config.turnTimeoutMs, {
                 idleTimeoutMs: this._config.idleTimeoutMs,
                 onConversationId: (convId) => {
-                  this._recordMemberConversationId(chat, member, convId);
+                  this._recordMemberConversationId(chat, member, convId, session);
                 },
                 onProgress: handleTurnProgress,
               });
+              lateTurnConvId = String(result?.conversation_id || "").trim();
             }
 
             if (this._stopping || this._stopped) {
@@ -9868,7 +9865,7 @@ export class CollabChatManager {
               break;
             }
             if (this._drainTokens.get(key) !== drainToken || isZombieRecoveredTurn(rt, currentTurnSeq)) {
-              job.resolve({ aborted: true, zombieRecovered: true });
+              job.resolve({ aborted: true, ...(!this._isChatLive(chat) ? { deleted: true } : !chat.members?.some((m) => m?.id === member.id) ? { removed: true } : { zombieRecovered: true }) });
               break;
             }
 
@@ -9879,7 +9876,7 @@ export class CollabChatManager {
               break;
             }
 
-            if (!this._isChatLive(chat)) {
+            if (!this._isChatLive(chat) || !chat.members?.some((m) => m?.id === member.id)) {
               rt.busy = false;
               rt.inTurn = false;
               rt.startedAt = 0;
@@ -9888,7 +9885,7 @@ export class CollabChatManager {
               rt.liveWorkLog = [];
               rt.activeBatchId = null;
               rt.activeTaskId = "";
-              job.resolve({ aborted: true, deleted: true });
+              job.resolve({ aborted: true, ...(this._isChatLive(chat) ? { removed: true } : { deleted: true }) });
               break;
             }
 
@@ -10514,15 +10511,16 @@ export class CollabChatManager {
               break;
             }
             if (this._drainTokens.get(key) !== drainToken || isZombieRecoveredTurn(rt, currentTurnSeq)) {
+              if (err?.conversationId) lateTurnConvId = String(err.conversationId).trim() || lateTurnConvId;
               if (activeSession && this._sessions.get(key) === activeSession) {
                 this._sessions.delete(key);
               }
-              job.resolve({ aborted: true, zombieRecovered: true });
+              job.resolve({ aborted: true, ...(!this._isChatLive(chat) ? { deleted: true } : !chat.members?.some((m) => m?.id === member.id) ? { removed: true } : { zombieRecovered: true }) });
               break;
             }
             const errConvId = String(err?.conversationId || activeSession?.conversationId || "").trim();
             if (errConvId) {
-              this._recordMemberConversationId(chat, member, errConvId);
+              this._recordMemberConversationId(chat, member, errConvId, activeSession);
             }
             // Roll back packs on cold failure (no convId) and roll back injectedMemoryIds + chat.injectedMemories
             // on ANY pre-first-token failure (cold w/ or w/o persisted convId, or warm incremental) so retries re-inject cleanly.
@@ -10555,7 +10553,7 @@ export class CollabChatManager {
             if (capturedPlanSteps.length > 0) rt.planSteps = capturedPlanSteps;
             const isAbortedErr = Boolean(err?.aborted || err?.code === "TURN_ABORTED");
 
-            if (!this._isChatLive(chat)) {
+            if (!this._isChatLive(chat) || !chat.members?.some((m) => m?.id === member.id)) {
               rt.busy = false;
               rt.inTurn = false;
               rt.startedAt = 0;
@@ -10564,15 +10562,16 @@ export class CollabChatManager {
               rt.liveWorkLog = [];
               rt.activeBatchId = null;
               rt.activeTaskId = "";
-              job.resolve({ aborted: true, deleted: true });
+              job.resolve({ aborted: true, ...(this._isChatLive(chat) ? { removed: true } : { deleted: true }) });
               break;
             }
 
             if (this._drainTokens.get(key) !== drainToken || isZombieRecoveredTurn(rt, currentTurnSeq)) {
+              if (err?.conversationId) lateTurnConvId = String(err.conversationId).trim() || lateTurnConvId;
               if (activeSession && this._sessions.get(key) === activeSession) {
                 this._sessions.delete(key);
               }
-              job.resolve({ aborted: true, zombieRecovered: true });
+              job.resolve({ aborted: true, ...(!this._isChatLive(chat) ? { deleted: true } : !chat.members?.some((m) => m?.id === member.id) ? { removed: true } : { zombieRecovered: true }) });
               break;
             }
 
@@ -10858,13 +10857,14 @@ export class CollabChatManager {
             break;
           } finally {
             if (this._drainTokens.get(key) === drainToken) { rt.preparingTurn = false; rt.finalizingTurn = false; }
+            const memberLiveAtExit = this._agyCleaner.checkTurnExit(chat, member, activeSession, lateTurnConvId, key);
             if (activeSession && this._pooledSessionMeta.has(activeSession)) {
               const resolvedConvId = String(member.conversationId || activeSession.conversationId || "").trim();
               const canReuse = Boolean(
                 turnSessionReusable &&
                   !this._stopping &&
                   !this._stopped &&
-                  this._isChatLive(chat) &&
+                  memberLiveAtExit &&
                   !rt.aborted &&
                   activeSession.alive &&
                   resolvedConvId,
@@ -15002,8 +15002,9 @@ export class CollabChatManager {
     return chat.checkpoint;
   }
 
-  _recordMemberConversationId(chat, member, convId) {
-    if (!this._isChatLive(chat) || !member) return false;
+  _recordMemberConversationId(chat, member, convId, session = null) {
+    if (!this._isChatLive(chat) || !member || !chat.members?.some((m) => m?.id === member.id))
+      return this._agyCleaner.scheduleLate(member, [convId, session?.conversationId], { chat, waitSessions: session ? [session] : [], reason: "late_conv_id" }), false;
     const clean = String(convId || "").trim();
     if (!clean) return false;
     let changed = false;
@@ -17004,6 +17005,7 @@ export class CollabChatManager {
     await Promise.allSettled(closes);
   }
 
+  flushAgyConversationCleanups() { return this._agyCleaner.flush(); }
   async dispose() {
     return this.stop();
   }
