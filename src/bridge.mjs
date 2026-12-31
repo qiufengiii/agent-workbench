@@ -14,6 +14,13 @@ import {
   REVIEW_CONTEXT_FOLLOWUP_CUE_RE,
 } from "./message-filter.mjs";
 import { AgentRunner, extractAutoReplyEscalation } from "./agent-runner.mjs";
+import {
+  collectPinnedSessionsUpdate,
+  evictAuditEntriesToCap,
+  selectAuditItemsToKeep,
+  setLruSessionTitle,
+  shouldRecordSelfHumanMessage,
+} from "./autoreply-state.mjs";
 
 const DEFAULT_FAST_MODEL = "gemini-2.5-flash";
 
@@ -460,6 +467,7 @@ export class AgentBridge {
     this._dumpRawDirEnsured = false;
     this._auditListeners = new Set();
     this._statusListeners = new Set();
+    this._sessionTitlesListeners = new Set();
     this._stats = {
       received: 0,
       replied: 0,
@@ -654,15 +662,19 @@ export class AgentBridge {
   }
 
   _setSessionTitle(sessionId, title) {
-    const sid = String(sessionId || "");
-    const t = String(title || "");
-    if (!sid || !t) return;
-    if (this._sessionTitleMap.has(sid)) this._sessionTitleMap.delete(sid);
-    this._sessionTitleMap.set(sid, t);
-    if (this._sessionTitleMap.size > this._maxSessionTitles) {
-      const oldest = this._sessionTitleMap.keys().next().value;
-      if (oldest !== undefined) this._sessionTitleMap.delete(oldest);
-    }
+    const res = setLruSessionTitle(this._sessionTitleMap, sessionId, title, this._maxSessionTitles);
+    if (!res.sid || !res.title) return false;
+    const runnerChanged = Boolean(this.agentRunner?.setSessionTitle?.(res.sid, res.title));
+    return res.changed || runnerChanged;
+  }
+  setSessionTitle(sessionId, title) { return this._setSessionTitle(sessionId, title); }
+  onSessionTitlesUpdated(listener) {
+    this._sessionTitlesListeners.add(listener);
+    return () => this._sessionTitlesListeners.delete(listener);
+  }
+  _emitSessionTitlesUpdated(changedEntries) {
+    if (!Array.isArray(changedEntries) || changedEntries.length === 0) return;
+    for (const fn of this._sessionTitlesListeners) { try { fn({ count: changedEntries.length, entries: changedEntries }); } catch {} }
   }
 
   _syncBindingTitles(bindings = []) {
@@ -735,24 +747,14 @@ export class AgentBridge {
       if (!isAdapterConnected(primary)) return [];
       const list = await primary.getSessions(0);
       if (!Array.isArray(list)) return [];
-      const nextPinned = new Set();
-      for (const s of list) {
-        if (!s?.id) continue;
-        const sid = String(s.id);
-        if (s.title) this._setSessionTitle(sid, s.title);
-        const isGroup = s.type === "group" || sid.startsWith("4_") || sid.startsWith("2_");
-        if (isGroup && (s.top || s.favorite)) {
-          nextPinned.add(sid);
-        }
-      }
-      const extra = Array.isArray(this.config.pinnedGroupTriage?.extraPinnedGroups)
-        ? this.config.pinnedGroupTriage.extraPinnedGroups
-        : [];
-      for (const sid of extra) {
-        if (sid && String(sid).trim()) nextPinned.add(String(sid).trim());
-      }
+      const { nextPinned, changedEntries } = collectPinnedSessionsUpdate({
+        list,
+        extraPinnedGroups: this.config.pinnedGroupTriage?.extraPinnedGroups,
+        setSessionTitle: (sid, title) => this._setSessionTitle(sid, title),
+      });
       this._pinnedGroupIds = nextPinned;
       this._pinnedRefreshedAt = Date.now();
+      this._emitSessionTitlesUpdated(changedEntries);
       return this.getPinnedGroups();
     } catch (err) {
       this.logger.warn?.(`[bridge] failed to refresh pinned groups: ${err.message}`);
@@ -816,21 +818,14 @@ export class AgentBridge {
         const line = lines[i].trim();
         if (!line) continue;
         totalNonEmpty++;
-        try {
-          const entry = JSON.parse(line);
-          if (entry && entry.id) {
-            parsed.push({ entry, line });
-          }
-        } catch {
-          // Skip malformed line
-        }
+        try { const entry = JSON.parse(line); if (entry?.id) parsed.push({ entry, line }); } catch {}
       }
       const dedupMap = new Map();
       for (const item of parsed) {
         if (dedupMap.has(item.entry.id)) dedupMap.delete(item.entry.id);
         dedupMap.set(item.entry.id, item);
       }
-      const recent = [...dedupMap.values()].slice(-this.maxAuditEntries);
+      const recent = selectAuditItemsToKeep([...dedupMap.values()], this.maxAuditEntries, this, (item) => item.entry);
       for (const { entry, line } of recent) {
         this._auditEntries.push(entry);
         this._auditMap.set(entry.id, entry);
@@ -923,15 +918,17 @@ export class AgentBridge {
   _recordAuditEntry(entry) {
     this._auditEntries.push(entry);
     this._auditMap.set(entry.id, entry);
-    while (this._auditEntries.length > this.maxAuditEntries) {
-      const removed = this._auditEntries.shift();
-      if (removed) {
-        this._auditMap.delete(removed.id);
-        this._auditSerializedLines.delete(removed.id);
-      }
+    const removedList = evictAuditEntriesToCap(this._auditEntries, this.maxAuditEntries, this);
+    let evictedSelf = false;
+    for (const removed of removedList) {
+      if (removed.id === entry.id) evictedSelf = true;
+      this._auditMap.delete(removed.id);
+      this._auditSerializedLines.delete(removed.id);
     }
-    this._appendAuditEntryToDisk(entry);
-    this._emitAudit("created", entry);
+    if (!evictedSelf) {
+      this._appendAuditEntryToDisk(entry);
+      this._emitAudit("created", entry);
+    }
     return entry;
   }
 
@@ -2790,7 +2787,7 @@ export class AgentBridge {
     if (!verdict.accept) {
       if (verdict.reason === "bridge_reply_echo" && msg.allIds?.length > 0) {
         this.agentRunner.attachReplyMsgIds(msg.sessionId, verdict.matchedConversationId || null, msg.allIds);
-      } else if (verdict.reason === "self_message" && msg.sessionId) {
+      } else if (verdict.reason === "self_message" && msg.sessionId && shouldRecordSelfHumanMessage(this, msg.sessionId)) {
         this.agentRunner.recordHumanMessage?.({
           sessionId: msg.sessionId,
           msgIds: msg.allIds || [],

@@ -825,7 +825,7 @@ export class MessageFilter {
 
   setAccountInfo(account) {
     if (!account || typeof account !== "object") return;
-    const resolvedId = extractGenericUserId(account, ["userId", "myUserId", "accountId", "id"]);
+    const resolvedId = extractGenericUserId(account, ["myUserId", "userId", "accountId", "id"]);
     if (resolvedId) {
       this.myUserId = resolvedId;
     }

@@ -1172,3 +1172,224 @@ test("AgentBridge binding inbound metadata propagation, peer reply dedup/fallbac
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("AgentBridge prevents self_message ghost buckets, applies tiered audit eviction, syncs sessionTitle without noisy repeats, and prefers myUserId", async () => {
+  const dir = makeTempDir("wb-ghost-audit-titles-");
+  try {
+    const stateFile = path.join(dir, "threads.json");
+    const auditLogPath = path.join(dir, "audit.jsonl");
+    const sessions = [
+      { id: "4_pinned", title: "置顶群A", type: "group", top: true, favorite: false },
+      { id: "4_allowed", title: "白名单群B", type: "group", top: false, favorite: false },
+      { id: "4_bare", title: "4_bare", type: "group", top: false, favorite: false },
+    ];
+    let titleUpdateEvents = [];
+
+    const mockPrimary = {
+      id: "mock-primary",
+      configKey: "primary",
+      connected: true,
+      isConnected: () => true,
+      getAccountInfo: async () => ({ myUserId: "1001", userId: "uuid-1001", userName: "owner", displayName: "Owner" }),
+      getSessions: async () => sessions.map((s) => ({ ...s })),
+      getStatus: () => ({ id: "mock-primary", connected: true, running: true }),
+      sendMessage: async () => ({ msgId: "sent_1" }),
+      replyMessage: async () => ({ msgId: "reply_1" }),
+    };
+    const mockBinding = {
+      id: "mock-binding",
+      connected: true,
+      isConnected: () => true,
+      getStatus: () => ({ id: "mock-binding", connected: true, running: true }),
+      findBindingBySessionId: (sid) =>
+        sid === "4_bound" ? { bindingId: "b_1", groupId: "bound", groupName: "绑定群C" } : null,
+      getAllBindings: () => [{ bindingId: "b_1", groupId: "bound", groupName: "绑定群C" }],
+    };
+
+    const bridge = new AgentBridge(
+      {
+        allowAllSessions: false,
+        allowedSessions: ["4_allowed"],
+        maxAuditEntries: 50,
+        auditLogPath,
+        stateFile,
+        account: {},
+        pinnedGroupTriage: { enabled: true },
+        agent: { useWarmPool: false, stateFile },
+      },
+      {
+        channels: { "mock-primary": mockPrimary, "mock-binding": mockBinding },
+        logger: createSilentLogger(),
+      },
+    );
+    bridge.onSessionTitlesUpdated((ev) => titleUpdateEvents.push(ev));
+
+    // MessageFilter.setAccountInfo prefers myUserId over raw UUID userId
+    bridge.filter.setAccountInfo({ userId: "uuid-1001", myUserId: "1001", userName: "owner", displayName: "Owner" });
+    assert.equal(bridge.filter.myUserId, "1001");
+
+    // Seed pinned titles (ignores bare sid === title)
+    await bridge.refreshPinnedSessions();
+    assert.equal(bridge.getSessionTitle("4_pinned"), "置顶群A");
+    assert.equal(bridge.getSessionTitle("4_bare"), "");
+    assert.equal(titleUpdateEvents.length, 1);
+    assert.equal(titleUpdateEvents[0].count, 2);
+
+    // Repeating refresh with unchanged titles must not emit duplicate updates
+    await bridge.refreshPinnedSessions();
+    assert.equal(titleUpdateEvents.length, 1);
+
+    // 1. self_message in unwhitelisted, non-pinned, unbound, zero-history session creates no ghost bucket
+    const now = Date.now();
+    await bridge.handleChannelMessage("mock-primary", {
+      id: "self_noise_1",
+      sessionId: "4_stranger",
+      senderId: "1001",
+      senderName: "Owner",
+      isSendByMe: true,
+      text: "casual chat",
+      timestamp: now,
+    });
+    assert.equal(bridge.agentRunner.getThreadsSnapshot()["4_stranger"], undefined);
+
+    // 2. self_message in allowed, pinned, bound, and history-bearing sessions IS recorded
+    bridge.agentRunner.store.recordTurn({
+      sessionId: "4_history",
+      conversationId: "conv_h1",
+      senderName: "Alice",
+      userText: "hi",
+      assistantText: "hello",
+      incomingMsgIds: ["h_in"],
+      outgoingMsgIds: ["h_out"],
+      now,
+    });
+    for (const [idx, sid] of ["4_allowed", "4_pinned", "4_bound", "4_history"].entries()) {
+      await bridge.handleChannelMessage("mock-primary", {
+        id: `self_keep_${idx}`,
+        sessionId: sid,
+        senderId: "1001",
+        senderName: "Owner",
+        isSendByMe: true,
+        text: "owner reply",
+        timestamp: now + idx + 1,
+      });
+    }
+    const snapAfterSelf = bridge.agentRunner.getThreadsSnapshot();
+    assert.ok(snapAfterSelf["4_allowed"]);
+    assert.ok(snapAfterSelf["4_pinned"]);
+    assert.ok(snapAfterSelf["4_bound"]);
+    assert.ok(snapAfterSelf["4_history"]);
+    assert.equal(snapAfterSelf["4_stranger"], undefined);
+
+    // 3. setSessionTitle only updates existing buckets (never creates ghost bucket) and persists to snapshot
+    assert.equal(bridge.agentRunner.setSessionTitle("4_nonexistent", "不应创建的桶"), false);
+    assert.equal(bridge.agentRunner.getThreadsSnapshot()["4_nonexistent"], undefined);
+    assert.equal(bridge.agentRunner.setSessionTitle("4_history", "历史群标题"), true);
+    assert.equal(bridge.agentRunner.setSessionTitle("4_history", "历史群标题"), false);
+    assert.equal(bridge.agentRunner.getThreadsSnapshot()["4_history"].sessionTitle, "历史群标题");
+
+    // Changing a title in refreshPinnedSessions updates existing bucket (and backfills newly created bucket) once
+    sessions[0].title = "置顶群A-新名";
+    await bridge.refreshPinnedSessions();
+    assert.equal(bridge.agentRunner.getThreadsSnapshot()["4_pinned"].sessionTitle, "置顶群A-新名");
+    assert.equal(bridge.agentRunner.getThreadsSnapshot()["4_allowed"].sessionTitle, "白名单群B");
+    assert.equal(titleUpdateEvents.length, 2);
+    assert.equal(titleUpdateEvents[1].count, 2);
+    await bridge.refreshPinnedSessions();
+    assert.equal(titleUpdateEvents.length, 2);
+
+    // 4. Tiered audit eviction keeps replied/error entries and protected-session skips over unbound noise
+    bridge._recordAuditEntry({
+      id: "aud_keep_replied",
+      sessionId: "4_allowed",
+      status: "replied",
+      reason: "dm_direct",
+      receivedAt: now,
+      updatedAt: now,
+      text: "important question",
+      replyText: "important answer",
+    });
+    bridge._recordAuditEntry({
+      id: "aud_keep_error",
+      sessionId: "4_allowed",
+      status: "error",
+      reason: "agent_error",
+      receivedAt: now + 1,
+      updatedAt: now + 1,
+      text: "boom",
+    });
+    bridge._recordAuditEntry({
+      id: "aud_tier1_bound_skip",
+      sessionId: "4_bound",
+      bindingId: "b_1",
+      status: "skipped",
+      reason: "self_message",
+      receivedAt: now + 2,
+      updatedAt: now + 2,
+      text: "bound skip",
+    });
+    const noiseReasons = ["not_in_whitelist", "group_not_mentioned", "bot_sender", "stale_history", "self_message"];
+    for (let i = 0; i < 80; i++) {
+      bridge._recordAuditEntry({
+        id: `aud_noise_${i}`,
+        sessionId: `4_noise_${i}`,
+        status: "skipped",
+        reason: noiseReasons[i % noiseReasons.length],
+        receivedAt: now + 10 + i,
+        updatedAt: now + 10 + i,
+        text: `noise ${i}`,
+      });
+    }
+    const keptIds = new Set(bridge.getAuditEntries({ limit: 200 }).map((e) => e.id));
+    assert.equal(bridge._auditEntries.length, 50);
+    assert.equal(keptIds.has("aud_keep_replied"), true);
+    assert.equal(keptIds.has("aud_keep_error"), true);
+    assert.equal(keptIds.has("aud_tier1_bound_skip"), true);
+
+    // Reload from audit.jsonl with >50 entries (prepend noise on disk) preserves high-priority entries
+    const mixedLines = [
+      JSON.stringify({ id: "disk_replied", sessionId: "4_allowed", status: "replied", reason: "dm_direct", receivedAt: now }),
+      ...Array.from({ length: 70 }, (_, i) =>
+        JSON.stringify({
+          id: `disk_noise_${i}`,
+          sessionId: `4_dn_${i}`,
+          status: "skipped",
+          reason: "not_in_whitelist",
+          receivedAt: now + 100 + i,
+        }),
+      ),
+    ];
+    const reloadAuditPath = path.join(dir, "audit-reload.jsonl");
+    fs.writeFileSync(reloadAuditPath, `${mixedLines.join("\n")}\n`, "utf8");
+    const reloaded = new AgentBridge(
+      { maxAuditEntries: 50, auditLogPath: reloadAuditPath, agent: { useWarmPool: false } },
+      { logger: createSilentLogger() },
+    );
+    assert.equal(reloaded._auditEntries.length, 50);
+    assert.ok(reloaded.getAuditEntryById("disk_replied"));
+
+    // When buffer is already filled with replied entries, incoming noise skip does not evict them
+    for (let i = 0; i < 50; i++) {
+      reloaded._recordAuditEntry({
+        id: `full_replied_${i}`,
+        sessionId: "4_allowed",
+        status: "replied",
+        reason: "dm_direct",
+        receivedAt: now + 1000 + i,
+      });
+    }
+    reloaded._recordAuditEntry({
+      id: "dropped_noise_when_full",
+      sessionId: "4_spam",
+      status: "skipped",
+      reason: "not_in_whitelist",
+      receivedAt: now + 9999,
+    });
+    assert.equal(reloaded.getAuditEntryById("full_replied_0")?.id, "full_replied_0");
+    assert.equal(reloaded.getAuditEntryById("dropped_noise_when_full"), null);
+
+    await bridge.stop();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

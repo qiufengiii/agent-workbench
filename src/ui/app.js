@@ -3276,132 +3276,11 @@ function renderHistoricalTraceSection(conversationId, labelPrefix = "子 Agent")
 
 // ==================== Navigation & Merged Data Helpers ====================
 
-const AUTO_REPLY_NOISE_REASONS = new Set([
-  "group_not_mentioned",
-  "bot_sender",
-  "bot_llm_reject",
-  "not_in_whitelist",
-  "stale_history",
-]);
+const AUTO_REPLY_NOISE_REASONS = ((typeof window !== "undefined" && window.WorkbenchAutoReplyHelpers) || globalThis.WorkbenchAutoReplyHelpers).AUTO_REPLY_NOISE_REASONS;
 
 function mergeAutoReplyChatWithHistory(baseChat, sessionId, extraEntries) {
-  const byEntryId = new Map();
-  let seq = 0;
-  const addEntry = (e) => {
-    if (!e) return;
-    const key = e.id ? `id:${e.id}` : `idx:${seq++}`;
-    const prev = byEntryId.get(key);
-    byEntryId.set(key, { entry: e, order: prev ? prev.order : seq++ });
-  };
-  for (const e of extraEntries || []) addEntry(e);
-  for (const e of baseChat?.entries || []) addEntry(e);
-
-  const entries = [...byEntryId.values()]
-    .sort((a, b) => {
-      const ta = a.entry.receivedAt || a.entry.updatedAt || 0;
-      const tb = b.entry.receivedAt || b.entry.updatedAt || 0;
-      if (ta !== tb) return ta - tb;
-      return a.order - b.order;
-    })
-    .map((x) => x.entry);
-  const noiseFiltered = false;
-
-  const chatType =
-    baseChat?.chatType ||
-    entries.find((e) => e.chatType)?.chatType ||
-    (sessionId.startsWith("4_") || sessionId.startsWith("2_") ? "group" : "dm");
-
-  let sessionTitle = baseChat?.sessionTitle || "";
-  if (!sessionTitle) {
-    for (const e of entries) {
-      if (e.sessionTitle) {
-        sessionTitle = e.sessionTitle;
-        break;
-      }
-      if (chatType === "dm" && e.senderName && e.senderType !== "OWNER") {
-        sessionTitle = e.senderName;
-      }
-    }
-  }
-
-  let lastActivityAt = noiseFiltered
-    ? Math.max(
-        baseChat?.threadInfo?.lastAgentReplyAt || 0,
-        baseChat?.threadInfo?.lastHumanMessageAt || 0,
-        baseChat?.threadInfo?.conversations?.[0]?.lastActiveAt || 0,
-      )
-    : baseChat?.lastActivityAt || 0;
-  let lastSender = noiseFiltered ? "" : baseChat?.lastSender || "";
-  let lastPreview = noiseFiltered ? "" : baseChat?.lastPreview || "";
-  let repliedCount = 0;
-  let skippedCount = 0;
-  let pausedCount = 0;
-  let errorCount = 0;
-  let processingCount = 0;
-
-  for (const entry of entries) {
-    const ts = Math.max(entry.updatedAt || 0, entry.receivedAt || 0);
-    if (ts >= lastActivityAt) {
-      lastActivityAt = ts;
-      lastSender = entry.senderName || "";
-      lastPreview = entry.replyText
-        ? `回复: ${entry.replyText}`
-        : entry.cleanText || entry.text || entry.reason || "";
-    }
-    if (entry.status === "replied" || entry.status === "dry_run" || entry.status === "escalated") repliedCount++;
-    else if (entry.status === "paused") pausedCount++;
-    else if (entry.status === "error") errorCount++;
-    else if (entry.status === "processing") processingCount++;
-    else skippedCount++;
-  }
-
-  const hasThreads = Boolean(baseChat?.threadInfo?.conversations?.length);
-  const humanCooldownActive = Boolean(baseChat?.humanCooldownActive);
-  const isNoiseOnly =
-    !hasThreads &&
-    !humanCooldownActive &&
-    repliedCount === 0 &&
-    pausedCount === 0 &&
-    errorCount === 0 &&
-    processingCount === 0 &&
-    entries.length > 0 &&
-    entries.every((e) => AUTO_REPLY_NOISE_REASONS.has(e.reason));
-
-  let channel = baseChat?.channel || "";
-  let bindingId = extractChannelBindingId(baseChat);
-  let botName = extractChannelBotName(baseChat);
-  if (!channel || !bindingId || !botName) {
-    for (let i = entries.length - 1; i >= 0; i--) {
-      const ent = entries[i];
-      if (!channel && ent?.channel) channel = ent.channel;
-      if (!bindingId) bindingId = extractChannelBindingId(ent);
-      if (!botName) botName = extractChannelBotName(ent);
-      if (channel && bindingId && botName) break;
-    }
-  }
-
-  return {
-    ...(baseChat || {}),
-    sessionId,
-    sessionTitle: sessionTitle || sessionId,
-    chatType,
-    ...(channel ? { channel } : {}),
-    ...(bindingId ? { bindingId } : {}),
-    ...(botName ? { botName } : {}),
-    lastActivityAt,
-    lastPreview,
-    lastSender,
-    repliedCount,
-    skippedCount,
-    pausedCount,
-    errorCount,
-    processingCount,
-    humanCooldownActive,
-    humanCooldownRemainingMs: baseChat?.humanCooldownRemainingMs || 0,
-    threadInfo: baseChat?.threadInfo || null,
-    isNoiseOnly,
-    entries,
-  };
+  return ((typeof window !== "undefined" && window.WorkbenchAutoReplyHelpers) || globalThis.WorkbenchAutoReplyHelpers)
+    .mergeAutoReplyChatWithHistoryImpl(baseChat, sessionId, extraEntries, { extractChannelBindingId, extractChannelBotName });
 }
 
 let _mergedArCache = { key: "", chatsRef: null, result: null };
@@ -6539,7 +6418,17 @@ function renderSidebar() {
         const inner = `<div class="thread-row-main"><span class="thread-row-title">${esc(c.sessionTitle || c.sessionId)}</span><span class="thread-row-right">${renderStatusIndicator(busy, autoReplyDotColor(c))}<span class="thread-row-time">${fmtShortAgo(c.lastActivityAt)}</span></span></div><div class="thread-row-sub">${badge}<span class="thread-row-preview">${esc(c.lastPreview || "暂无消息")}</span>${rightMeta ? `<span class="thread-row-meta">${esc(rightMeta)}</span>` : ""}</div>`;
         return { isActive, rSig, inner };
       };
-      if (_mods?.patchKeyedList && !arListEl.querySelector(".cat-empty")) {
+      if (_mods?.patchKeyedList) {
+        if (arListEl.querySelector(".cat-empty")) {
+          arListEl.innerHTML = "";
+        } else {
+          for (const child of Array.from(arListEl.children || [])) {
+            if (child.getAttribute?.("data-ar-key") == null) {
+              if (typeof child.remove === "function") child.remove();
+              else arListEl.removeChild?.(child);
+            }
+          }
+        }
         _mods.patchKeyedList(arListEl, chatFiltered, {
           keyAttr: "data-ar-key",
           getKey: (c) => c.sessionId,
@@ -6559,7 +6448,7 @@ function renderSidebar() {
           },
         });
       } else {
-        arListEl.innerHTML = chatFiltered.map((c) => { const { isActive, inner } = renderArRow(c); return `<button class="thread-row ${isActive ? "active" : ""}" data-nav-kind="autoreply" data-nav-id="${esc(c.sessionId)}">${inner}</button>`; }).join("");
+        arListEl.innerHTML = chatFiltered.map((c) => { const { isActive, rSig, inner } = renderArRow(c); return `<button class="thread-row ${isActive ? "active" : ""}" data-ar-key="${esc(c.sessionId)}" data-ar-sig="${esc(rSig)}" data-nav-kind="autoreply" data-nav-id="${esc(c.sessionId)}">${inner}</button>`; }).join("");
       }
     }
   }
@@ -18895,70 +18784,9 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
 // ==================== Pane 2: Independent Auto-Reply Channel Session ====================
 
 function getAutoReplyChannelMeta(item) {
-  if (!item || typeof item !== "object") {
-    return {
-      isPluginChannel: false,
-      channel: "default",
-      bindingId: "",
-      botName: "",
-      label: "",
-      sidebarLabel: "",
-      title: "",
-    };
-  }
-  let channel = typeof item.channel === "string" ? item.channel.trim() : "";
-  let bindingId = extractChannelBindingId(item);
-  let botName = extractChannelBotName(item);
-  const isCustomChannel = (ch) => Boolean(ch && !/^(default|direct|cdp)$/i.test(ch));
-  if ((!isCustomChannel(channel) || !bindingId || !botName) && Array.isArray(item.entries)) {
-    for (let i = item.entries.length - 1; i >= 0; i--) {
-      const ent = item.entries[i];
-      if (!ent || typeof ent !== "object") continue;
-      const entChannel = typeof ent.channel === "string" ? ent.channel.trim() : "";
-      const entBinding = extractChannelBindingId(ent);
-      const entBotName = extractChannelBotName(ent);
-      if (!channel && entChannel) channel = entChannel;
-      if (isCustomChannel(entChannel) || entBinding) {
-        if (!isCustomChannel(channel) && entChannel) channel = entChannel;
-        if (!bindingId && entBinding) bindingId = entBinding;
-        if (!botName && entBotName) botName = entBotName;
-      }
-      if (isCustomChannel(channel) && bindingId && botName) break;
-    }
-  }
-  const isPluginChannel = isCustomChannel(channel) || Boolean(bindingId);
-  const resolvedChannel = channel || (bindingId ? "plugin" : "default");
-  const channelDisplay = resolvedChannel
-    .replace(/[_-]+/g, " ")
-    .replace(/\b\w/g, (c) => c.toUpperCase());
-  const label = !isPluginChannel
-    ? ""
-    : botName || channelDisplay || "通道插件";
-  const sidebarLabel = !isPluginChannel
-    ? ""
-    : botName
-      ? botName.length > 16
-        ? `${botName.slice(0, 15)}…`
-        : botName
-      : channelDisplay || "通道";
-  const title = isPluginChannel
-    ? [
-        `通道: ${resolvedChannel}`,
-        botName ? `机器人: ${botName}` : "",
-        bindingId ? `bindingId: ${bindingId}` : "",
-      ]
-        .filter(Boolean)
-        .join(" · ")
-    : "";
-  return {
-    isPluginChannel,
-    channel: resolvedChannel,
-    bindingId,
-    botName,
-    label,
-    sidebarLabel,
-    title,
-  };
+  const primaryChannelId = typeof state !== "undefined" ? state?.status?.primaryChannelId : "";
+  return ((typeof window !== "undefined" && window.WorkbenchAutoReplyHelpers) || globalThis.WorkbenchAutoReplyHelpers)
+    .resolveAutoReplyChannelMetaImpl(item, primaryChannelId, { extractChannelBindingId, extractChannelBotName });
 }
 
 function renderPluginChannelBadge(meta, { variant = "default" } = {}) {
@@ -22155,94 +21983,10 @@ async function ensureChatHydrated(chatId, { force = false, _followUpDepth = 0 } 
 }
 
 function patchAutoReplyChatsFromAuditEntry(entry, payload = {}) {
-  if (!entry || !entry.sessionId) return { found: false, needsReload: true };
-  const sid = entry.sessionId;
-  const idx = state.autoReplyChats.findIndex((c) => c.sessionId === sid);
-  if (idx < 0) return { found: false, needsReload: true };
-
-  const prevChat = state.autoReplyChats[idx];
-  const prevEntries = Array.isArray(prevChat.entries) ? prevChat.entries : [];
-  const nextEntries = prevEntries.slice();
-  const eIdx = nextEntries.findIndex((x) => x && x.id === entry.id);
-  const prevStatus = eIdx >= 0 ? nextEntries[eIdx]?.status : "";
-  if (eIdx >= 0) nextEntries[eIdx] = entry;
-  else {
-    nextEntries.push(entry);
-    if (nextEntries.length > 300) nextEntries.shift();
-  }
-
-  let repliedCount = 0;
-  let skippedCount = 0;
-  let pausedCount = 0;
-  let errorCount = 0;
-  let processingCount = 0;
-  let lastActivityAt = prevChat.lastActivityAt || 0;
-  let lastSender = prevChat.lastSender || "";
-  let lastPreview = prevChat.lastPreview || "";
-
-  for (let i = 0; i < nextEntries.length; i++) {
-    const e = nextEntries[i];
-    if (!e) continue;
-    const ts = Math.max(e.updatedAt || 0, e.receivedAt || 0);
-    if (ts >= lastActivityAt) {
-      lastActivityAt = ts;
-      lastSender = e.senderName || "";
-      lastPreview = e.replyText ? `回复: ${e.replyText}` : e.cleanText || e.text || e.reason || "";
-    }
-    if (e.status === "replied" || e.status === "dry_run" || e.status === "escalated") repliedCount++;
-    else if (e.status === "paused") pausedCount++;
-    else if (e.status === "error") errorCount++;
-    else if (e.status === "processing") processingCount++;
-    else skippedCount++;
-  }
-
-  const hasCooldownMeta = typeof payload.humanCooldownActive === "boolean" || typeof entry.humanCooldownActive === "boolean";
-  const humanCooldownActive = hasCooldownMeta
-    ? Boolean(payload.humanCooldownActive ?? entry.humanCooldownActive)
-    : Boolean(prevChat.humanCooldownActive);
-  const humanCooldownRemainingMs =
-    typeof payload.humanCooldownRemainingMs === "number"
-      ? payload.humanCooldownRemainingMs
-      : typeof entry.humanCooldownRemainingMs === "number"
-        ? entry.humanCooldownRemainingMs
-        : prevChat.humanCooldownRemainingMs || 0;
-
-  const hasThreads = Boolean(prevChat.threadInfo?.conversations?.length);
-  const isNoiseOnly =
-    !hasThreads &&
-    !humanCooldownActive &&
-    repliedCount === 0 &&
-    pausedCount === 0 &&
-    errorCount === 0 &&
-    processingCount === 0 &&
-    nextEntries.length > 0 &&
-    nextEntries.every((e) => AUTO_REPLY_NOISE_REASONS.has(e.reason));
-
-  const updatedChat = {
-    ...prevChat,
-    sessionTitle: entry.sessionTitle || prevChat.sessionTitle || sid,
-    lastActivityAt,
-    lastSender,
-    lastPreview,
-    repliedCount,
-    skippedCount,
-    pausedCount,
-    errorCount,
-    processingCount,
-    humanCooldownActive,
-    humanCooldownRemainingMs,
-    isNoiseOnly,
-    entries: nextEntries,
-  };
-  const nextList = state.autoReplyChats.slice();
-  nextList[idx] = updatedChat;
-  state.autoReplyChats = nextList;
-
-  // Streaming progress updates need zero HTTP reload; terminal transitions only reload if server omitted cooldown metadata
-  const isStreaming = entry.status === "processing";
-  const isTerminalTransition = !isStreaming && (prevStatus === "processing" || prevStatus !== entry.status);
-  const needsReload = Boolean(isTerminalTransition && !hasCooldownMeta);
-  return { found: true, needsReload };
+  const res = ((typeof window !== "undefined" && window.WorkbenchAutoReplyHelpers) || globalThis.WorkbenchAutoReplyHelpers)
+    .patchAutoReplyChatsFromAuditEntryImpl(state.autoReplyChats, entry, payload, { extractChannelBindingId, extractChannelBotName });
+  if (res.nextChats) state.autoReplyChats = res.nextChats;
+  return { found: res.found, needsReload: res.needsReload };
 }
 
 async function loadAutoReplyChats() {
@@ -22424,6 +22168,8 @@ let sseRefreshInFlight = false;
 let sseLastRefreshAt = 0;
 let sseAuthCheckInFlight = false;
 let sseHiddenSince = 0;
+let _lastStatusConnected = null;
+let _lastStatusPrimaryChannelId = "";
 
 function setSseReconnectBanner(visible, text = "实时连接已断开，正在重连...", isError = false) {
   const banner = document.getElementById("sseReconnectBanner");
@@ -24296,22 +24042,29 @@ function connectSse() {
 
   es.addEventListener("status", (ev) => {
     try {
-      state.status = JSON.parse(ev.data);
-      if (state.status?.collab) state.collabSummary = state.status.collab;
-      window.AgentWorkbench?.reconcileNativeBrowserActivity?.({
-        status: state.status,
-        reason: "status_event",
+      const nextStatus = JSON.parse(ev.data);
+      const evalRes = ((typeof window !== "undefined" && window.WorkbenchAutoReplyHelpers) || globalThis.WorkbenchAutoReplyHelpers).evaluateAutoReplyStatusReload({
+        prevConnected: _lastStatusConnected ?? Boolean(state.status?.connected),
+        prevPrimaryChannelId: _lastStatusPrimaryChannelId || state.status?.primaryChannelId || "",
+        nextStatus,
+        autoReplyChats: state.autoReplyChats,
       });
+      state.status = nextStatus;
+      _lastStatusConnected = evalRes.nextConnected;
+      _lastStatusPrimaryChannelId = evalRes.nextPrimaryChannelId;
+      if (state.status?.collab) state.collabSummary = state.status.collab;
+      window.AgentWorkbench?.reconcileNativeBrowserActivity?.({ status: state.status, reason: "status_event" });
       window.AgentWorkbench?.onStatusUpdate?.(state.status);
-      window.WorkbenchLockedUse?.applySummary?.(
-        state.status?.lockedUse,
-        state.status?.workbenchActivity?.nativeDisplayState,
-      );
-      scheduleUiFlush({ status: true });
+      window.WorkbenchLockedUse?.applySummary?.(state.status?.lockedUse, state.status?.workbenchActivity?.nativeDisplayState);
+      if (evalRes.shouldReload) scheduleAutoReplyChatsReload();
+      if (evalRes.shouldRefreshSidebar && typeof renderSidebar === "function") renderSidebar();
+      const viewingAutoReply = state.activeView?.kind === "autoreply" || (state.splitView && state.secondaryView?.kind === "autoreply");
+      scheduleUiFlush({ status: true, workspace: Boolean(evalRes.primaryChanged && viewingAutoReply) });
     } catch (err) {
       console.warn("[sse] status handler error:", err);
     }
   });
+  es.addEventListener("autoreply_refresh", () => scheduleAutoReplyChatsReload());
 
   es.addEventListener("workspaces_updated", (ev) => {
     try {

@@ -1163,3 +1163,486 @@ test("buildAugmentedCommandEnv preserves existing PATH first and appends common 
   assert.ok(dirs.includes("/usr/local/bin"), "must include /usr/local/bin");
   assert.equal(new Set(dirs).size, dirs.length, "PATH entries must be deduplicated");
 });
+
+test("Admin HTTP API filters expired ghost buckets, prevents clock-skew preview loss, exposes primaryChannelId/isPrimaryChannel, and syncs primary titles with autoreply_refresh SSE", async () => {
+  const dir = makeTempDir("wb-admin-autoreply-fixes-");
+  const stateDir = path.join(dir, "state");
+  fs.mkdirSync(stateDir, { recursive: true });
+  const now = Date.now();
+  const auditPath = path.join(stateDir, "audit.jsonl");
+  const threadsPath = path.join(stateDir, "threads.json");
+
+  fs.writeFileSync(
+    threadsPath,
+    JSON.stringify({
+      version: 1,
+      sessions: {
+        // Expired cooldown, zero conversations -> must NOT be seeded into /api/autoreply-chats
+        "4_ghost_expired": {
+          latestConversationId: null,
+          lastAgentReplyAt: 0,
+          lastHumanMessageAt: now - 60 * 60 * 1000,
+          lastHumanDelegatedAt: 0,
+          conversations: [],
+        },
+        // Active cooldown, zero conversations -> MUST be seeded (isNoiseOnly: false)
+        "4_cooldown_active": {
+          latestConversationId: null,
+          lastAgentReplyAt: 0,
+          lastHumanMessageAt: now - 10 * 1000,
+          lastHumanDelegatedAt: 0,
+          conversations: [],
+        },
+        // Clock skew: server lastAgentReplyAt is ahead of audit entry timestamps
+        "4_skew_chat": {
+          sessionTitle: "桶内兜底标题",
+          latestConversationId: "conv_skew",
+          lastAgentReplyAt: now + 60_000,
+          lastHumanMessageAt: 0,
+          lastHumanDelegatedAt: 0,
+          conversations: [
+            {
+              conversationId: "conv_skew",
+              topicSummary: "时钟偏移测试",
+              lastActiveAt: now + 60_000,
+              turnCount: 1,
+              recentTurns: [{ role: "user", sender: "Bob", text: "兜底原文" }],
+            },
+          ],
+        },
+        // Zero audit entries -> preview falls back to latest conversation recentTurns assistant reply
+        "4_turn_fallback": {
+          sessionTitle: "会话记录兜底群",
+          latestConversationId: "conv_tf",
+          lastAgentReplyAt: now - 5_000,
+          lastHumanMessageAt: 0,
+          lastHumanDelegatedAt: 0,
+          conversations: [
+            {
+              conversationId: "conv_tf",
+              topicSummary: "摘要文本",
+              lastActiveAt: now - 5_000,
+              turnCount: 1,
+              recentTurns: [
+                { role: "user", sender: "Carol", text: "问题" },
+                { role: "assistant", text: "已处理完成" },
+              ],
+            },
+          ],
+        },
+        // Zero audit entries & empty recentTurns -> preview falls back to topicSummary
+        "4_summary_fallback": {
+          latestConversationId: "conv_sf",
+          lastAgentReplyAt: now - 8_000,
+          lastHumanMessageAt: 0,
+          lastHumanDelegatedAt: 0,
+          conversations: [
+            {
+              conversationId: "conv_sf",
+              topicSummary: "仅摘要兜底",
+              lastActiveAt: now - 8_000,
+              turnCount: 1,
+              recentTurns: [],
+            },
+          ],
+        },
+      },
+    }),
+    "utf8",
+  );
+
+  const auditEntries = [
+    {
+      id: "aud_skew_1",
+      receivedAt: now - 20_000,
+      updatedAt: now - 19_000,
+      sessionId: "4_skew_chat",
+      chatType: "group",
+      channel: "mock-primary",
+      senderName: "Bob",
+      text: "skew user text",
+      cleanText: "skew user text",
+      replyText: "时钟偏移下仍应显示回复",
+      status: "replied",
+      reason: "group_mr_llm_accept",
+    },
+    {
+      id: "aud_self_only",
+      receivedAt: now - 30_000,
+      updatedAt: now - 30_000,
+      sessionId: "4_self_only",
+      chatType: "group",
+      channel: "mock-primary",
+      senderName: "Owner",
+      text: "just my own message",
+      cleanText: "just my own message",
+      status: "skipped",
+      reason: "self_message",
+    },
+    {
+      id: "aud_bound_chat",
+      receivedAt: now - 25_000,
+      updatedAt: now - 25_000,
+      sessionId: "4_bound_bot",
+      chatType: "group",
+      channel: "mock-primary",
+      bindingId: "bind_x",
+      botName: "HelperBot",
+      senderName: "Dave",
+      text: "bound message",
+      cleanText: "bound message",
+      status: "replied",
+      reason: "bot_reply",
+      replyText: "bound answer",
+    },
+  ];
+  fs.writeFileSync(auditPath, `${auditEntries.map((e) => JSON.stringify(e)).join("\n")}\n`, "utf8");
+
+  let primaryConnected = false;
+  let primaryGetSessionsCalls = 0;
+  let primarySessions = [
+    { id: "4_turn_fallback", title: "主通道冷启动同步群", type: "group" },
+    { id: "4_self_only", title: "主通道普通群", type: "group" },
+  ];
+  const mockPrimary = {
+    id: "mock-primary",
+    isConnected: () => primaryConnected,
+    getStatus: () => ({ id: "mock-primary", connected: primaryConnected, running: primaryConnected }),
+    getSessions: async () => {
+      primaryGetSessionsCalls++;
+      return primarySessions.map((s) => ({ ...s }));
+    },
+  };
+  const mockSecondary = {
+    id: "mock-secondary",
+    isConnected: () => true,
+    getStatus: () => ({ id: "mock-secondary", connected: true, running: true }),
+    getAllBindings: () => [{ bindingId: "bind_x", groupId: "bound_bot", groupName: "辅助通道群", botName: "HelperBot" }],
+    findBindingBySessionId: (sid) =>
+      sid === "4_bound_bot"
+        ? { bindingId: "bind_x", groupId: "bound_bot", groupName: "辅助通道群", botName: "HelperBot" }
+        : null,
+  };
+
+  const configPath = path.join(dir, "config.json");
+  const initialConfig = {
+    allowAllSessions: false,
+    allowedSessions: [],
+    auditLogPath: auditPath,
+    stateFile: threadsPath,
+    mrReview: { enabled: false },
+  };
+  fs.writeFileSync(configPath, JSON.stringify(initialConfig, null, 2), "utf8");
+
+  const admin = createAdminServer({
+    rootDir: dir,
+    configPath,
+    initialConfig,
+    channels: { "mock-primary": mockPrimary, "mock-secondary": mockSecondary },
+    port: 0,
+    autoStartBridge: false,
+    autoStartMrPolling: false,
+    takeOverStandalone: false,
+    disableLocalPlugins: true,
+    logger: { log() {}, warn() {}, error() {} },
+  });
+
+  const controller = new AbortController();
+  const refreshEvents = [];
+  let sseTask = null;
+
+  try {
+    const { port } = await admin.start();
+    const base = `http://127.0.0.1:${port}`;
+
+    // Connect SSE stream to observe autoreply_refresh events
+    const sseRes = await fetch(`${base}/api/events`, { signal: controller.signal });
+    const reader = sseRes.body.getReader();
+    const decoder = new TextDecoder();
+    sseTask = (async () => {
+      let buf = "";
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const frames = buf.split("\n\n");
+          buf = frames.pop() || "";
+          for (const frame of frames) {
+            if (frame.includes("event: autoreply_refresh")) {
+              const dataLine = frame.split("\n").find((l) => l.startsWith("data:"));
+              if (dataLine) refreshEvents.push(JSON.parse(dataLine.slice(5).trim()));
+            }
+          }
+        }
+      } catch {
+        // Expected abort
+      }
+    })();
+    await new Promise((r) => setTimeout(r, 80));
+
+    // 1. Check /api/status exposes primaryChannelId
+    const statusRes = await (await fetch(`${base}/api/status`)).json();
+    assert.equal(statusRes.status.primaryChannelId, "mock-primary");
+
+    // 2. Check /api/autoreply-chats before primary connects (note secondary already seeded sessionTitleMap!)
+    const arBefore = await (await fetch(`${base}/api/autoreply-chats`)).json();
+    assert.equal(arBefore.ok, true);
+    const byId = new Map(arBefore.chats.map((c) => [c.sessionId, c]));
+
+    assert.equal(byId.has("4_ghost_expired"), false, "expired zero-conversation ghost bucket must be omitted");
+    assert.equal(byId.has("4_cooldown_active"), true, "active cooldown bucket must appear");
+    assert.equal(byId.get("4_cooldown_active").isNoiseOnly, false);
+
+    assert.equal(byId.get("4_self_only").isNoiseOnly, true, "self_message-only session must be noise-only");
+    assert.equal(byId.get("4_self_only").isPrimaryChannel, true);
+
+    assert.equal(byId.get("4_bound_bot").isPrimaryChannel, false, "binding/bot chat must not be marked isPrimaryChannel");
+
+    assert.equal(byId.get("4_skew_chat").lastPreview, "回复: 时钟偏移下仍应显示回复");
+    assert.equal(byId.get("4_skew_chat").lastSender, "Bob");
+    assert.equal(byId.get("4_skew_chat").sessionTitle, "桶内兜底标题");
+
+    assert.equal(byId.get("4_turn_fallback").lastPreview, "回复: 已处理完成");
+    assert.equal(byId.get("4_turn_fallback").sessionTitle, "会话记录兜底群");
+
+    assert.equal(byId.get("4_summary_fallback").lastPreview, "仅摘要兜底");
+
+    // 3. Primary channel connects AFTER secondary already populated sessionTitleMap -> must STILL sync titles & emit SSE
+    primaryConnected = true;
+    admin.bridge._emitStatus();
+    for (let i = 0; i < 40 && refreshEvents.length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(primaryGetSessionsCalls, 1);
+    assert.equal(refreshEvents.length, 1);
+    assert.deepEqual(refreshEvents[0], { reason: "titles_synced", count: 2 });
+    assert.equal(admin.bridge.agentRunner.getThreadsSnapshot()["4_turn_fallback"].sessionTitle, "主通道冷启动同步群");
+
+    const arAfter = await (await fetch(`${base}/api/autoreply-chats`)).json();
+    assert.equal(arAfter.chats.find((c) => c.sessionId === "4_turn_fallback").sessionTitle, "主通道冷启动同步群");
+
+    // 4. Disconnect + reconnect with unchanged titles does not emit redundant SSE; renamed title emits once
+    primaryConnected = false;
+    admin.bridge._emitStatus();
+    primaryConnected = true;
+    admin.bridge._emitStatus();
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(primaryGetSessionsCalls, 2);
+    assert.equal(refreshEvents.length, 1, "unchanged titles must not broadcast duplicate autoreply_refresh");
+
+    primarySessions = [
+      { id: "4_turn_fallback", title: "主通道重命名群", type: "group" },
+      { id: "4_self_only", title: "主通道普通群", type: "group" },
+    ];
+    primaryConnected = false;
+    admin.bridge._emitStatus();
+    primaryConnected = true;
+    admin.bridge._emitStatus();
+    for (let i = 0; i < 40 && refreshEvents.length < 2; i++) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(refreshEvents.length, 2);
+    assert.deepEqual(refreshEvents[1], { reason: "titles_synced", count: 1 });
+    assert.equal(admin.bridge.agentRunner.getThreadsSnapshot()["4_turn_fallback"].sessionTitle, "主通道重命名群");
+  } finally {
+    controller.abort();
+    await sseTask;
+    await admin.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Admin HTTP API syncs primary titles immediately on startup when primary is already connected with autoStartBridge=false", async () => {
+  const dir = makeTempDir("wb-admin-startup-titles-");
+  const stateDir = path.join(dir, "state");
+  fs.mkdirSync(stateDir, { recursive: true });
+  const auditPath = path.join(stateDir, "audit.jsonl");
+  const threadsPath = path.join(stateDir, "threads.json");
+  const now = Date.now();
+  fs.writeFileSync(
+    auditPath,
+    `${JSON.stringify({
+      id: "aud_personal_1",
+      receivedAt: now - 1000,
+      updatedAt: now - 1000,
+      sessionId: "4_primary_personal",
+      chatType: "group",
+      channel: "mock-primary",
+      senderName: "Alice",
+      text: "hello",
+      cleanText: "hello",
+      status: "replied",
+      reason: "group_mr_llm_accept",
+      replyText: "world",
+    })}\n`,
+    "utf8",
+  );
+  const configPath = path.join(dir, "config.json");
+  const initialConfig = {
+    allowAllSessions: false,
+    allowedSessions: [],
+    auditLogPath: auditPath,
+    stateFile: threadsPath,
+    mrReview: { enabled: false },
+  };
+  fs.writeFileSync(configPath, JSON.stringify(initialConfig, null, 2), "utf8");
+
+  let getSessionsCalls = 0;
+  const mockPrimary = {
+    id: "mock-primary",
+    isConnected: () => true,
+    getStatus: () => ({ id: "mock-primary", connected: true, running: true }),
+    getSessions: async () => {
+      getSessionsCalls++;
+      return [{ id: "4_primary_personal", title: "主通道启动直连群", type: "group" }];
+    },
+  };
+
+  const admin = createAdminServer({
+    rootDir: dir,
+    configPath,
+    initialConfig,
+    channels: { "mock-primary": mockPrimary },
+    port: 0,
+    autoStartBridge: false,
+    autoStartMrPolling: false,
+    takeOverStandalone: false,
+    disableLocalPlugins: true,
+    logger: { log() {}, warn() {}, error() {} },
+  });
+
+  try {
+    const { port } = await admin.start();
+    const base = `http://127.0.0.1:${port}`;
+    for (let i = 0; i < 40 && getSessionsCalls === 0; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(getSessionsCalls, 1);
+    let resolvedTitle = "";
+    for (let i = 0; i < 20; i++) {
+      const arRes = await (await fetch(`${base}/api/autoreply-chats`)).json();
+      resolvedTitle = arRes.chats.find((c) => c.sessionId === "4_primary_personal")?.sessionTitle || "";
+      if (resolvedTitle === "主通道启动直连群") break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(resolvedTitle, "主通道启动直连群");
+  } finally {
+    await admin.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Admin HTTP API lazily syncs bare primary titles on GET /api/autoreply-chats without status transitions and broadcasts autoreply_refresh", async () => {
+  const dir = makeTempDir("wb-admin-lazy-titles-");
+  const stateDir = path.join(dir, "state");
+  fs.mkdirSync(stateDir, { recursive: true });
+  const auditPath = path.join(stateDir, "audit.jsonl");
+  const threadsPath = path.join(stateDir, "threads.json");
+  const now = Date.now();
+  fs.writeFileSync(
+    auditPath,
+    `${JSON.stringify({
+      id: "aud_silent_1",
+      receivedAt: now - 1000,
+      updatedAt: now - 1000,
+      sessionId: "4_silent_ready",
+      chatType: "group",
+      channel: "mock-primary",
+      senderName: "Alice",
+      text: "ping",
+      cleanText: "ping",
+      status: "replied",
+      reason: "group_mr_llm_accept",
+      replyText: "pong",
+    })}\n`,
+    "utf8",
+  );
+  const configPath = path.join(dir, "config.json");
+  const initialConfig = {
+    allowAllSessions: false,
+    allowedSessions: [],
+    auditLogPath: auditPath,
+    stateFile: threadsPath,
+    mrReview: { enabled: false },
+  };
+  fs.writeFileSync(configPath, JSON.stringify(initialConfig, null, 2), "utf8");
+
+  let connected = false;
+  let getSessionsCalls = 0;
+  const mockPrimary = {
+    id: "mock-primary",
+    isConnected: () => connected,
+    getStatus: () => ({ id: "mock-primary", connected, running: connected }),
+    getSessions: async () => {
+      getSessionsCalls++;
+      return [{ id: "4_silent_ready", title: "懒刷新补全群名", type: "group" }];
+    },
+  };
+
+  const admin = createAdminServer({
+    rootDir: dir,
+    configPath,
+    initialConfig,
+    channels: { "mock-primary": mockPrimary },
+    port: 0,
+    autoStartBridge: false,
+    autoStartMrPolling: false,
+    takeOverStandalone: false,
+    disableLocalPlugins: true,
+    logger: { log() {}, warn() {}, error() {} },
+  });
+
+  const controller = new AbortController();
+  const refreshEvents = [];
+  let sseTask = null;
+
+  try {
+    const { port } = await admin.start();
+    const base = `http://127.0.0.1:${port}`;
+    const sseRes = await fetch(`${base}/api/events`, { signal: controller.signal });
+    const reader = sseRes.body.getReader();
+    const decoder = new TextDecoder();
+    sseTask = (async () => {
+      let buf = "";
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const frames = buf.split("\n\n");
+          buf = frames.pop() || "";
+          for (const frame of frames) {
+            if (frame.includes("event: autoreply_refresh")) {
+              const dataLine = frame.split("\n").find((l) => l.startsWith("data:"));
+              if (dataLine) refreshEvents.push(JSON.parse(dataLine.slice(5).trim()));
+            }
+          }
+        }
+      } catch {
+        // Expected abort
+      }
+    })();
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Flip connected WITHOUT emitting any bridge status change event
+    connected = true;
+    const firstRes = await (await fetch(`${base}/api/autoreply-chats`)).json();
+    assert.equal(firstRes.chats.find((c) => c.sessionId === "4_silent_ready").sessionTitle, "");
+
+    for (let i = 0; i < 40 && refreshEvents.length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(getSessionsCalls, 1);
+    assert.equal(refreshEvents.length, 1);
+    assert.deepEqual(refreshEvents[0], { reason: "titles_synced", count: 1 });
+
+    const secondRes = await (await fetch(`${base}/api/autoreply-chats`)).json();
+    assert.equal(secondRes.chats.find((c) => c.sessionId === "4_silent_ready").sessionTitle, "懒刷新补全群名");
+  } finally {
+    controller.abort();
+    await sseTask;
+    await admin.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

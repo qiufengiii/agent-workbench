@@ -6,6 +6,12 @@ import { StringDecoder } from "node:string_decoder";
 import { AgySessionPool, AgyStreamSession, buildAgySpawnError, extractAgyResultMeta } from "./agy-pool.mjs";
 import { resolveCanonicalProviderBin } from "./provider-adapter.mjs";
 import { retrieveMemories } from "./memory-retriever.mjs";
+import {
+  buildConversationStateSnapshot,
+  getBucketSessionTitle,
+  hasBucketConversationHistory,
+  setBucketSessionTitle,
+} from "./autoreply-state.mjs";
 
 const DEFAULT_FAST_MODEL = "gemini-2.5-flash";
 
@@ -847,24 +853,14 @@ export class ConversationStateStore {
     return true;
   }
 
-  getSnapshot() {
-    const out = {};
-    for (const [sid, b] of Object.entries(this.state.sessions || {})) {
-      if (!b || typeof b !== "object") continue;
-      out[sid] = {
-        sessionId: sid,
-        latestConversationId: b.latestConversationId || null,
-        lastAgentReplyAt: b.lastAgentReplyAt || 0,
-        lastHumanMessageAt: b.lastHumanMessageAt || 0,
-        lastHumanDelegatedAt: b.lastHumanDelegatedAt || 0,
-        agentOutgoingCount: Array.isArray(b.agentOutgoingMsgIds) ? b.agentOutgoingMsgIds.length : 0,
-        humanMessageCount: Array.isArray(b.humanMsgIds) ? b.humanMsgIds.length : 0,
-        humanDelegatedCount: Array.isArray(b.humanDelegatedMsgIds) ? b.humanDelegatedMsgIds.length : 0,
-        conversations: Array.isArray(b.conversations) ? b.conversations : [],
-      };
-    }
-    return out;
+  hasConversationHistory(sessionId) { return hasBucketConversationHistory(this.state.sessions, sessionId); }
+  getSessionTitle(sessionId) { return getBucketSessionTitle(this.state.sessions, sessionId); }
+  setSessionTitle(sessionId, title) {
+    if (!setBucketSessionTitle(this.state.sessions, sessionId, title)) return false;
+    this._save();
+    return true;
   }
+  getSnapshot() { return buildConversationStateSnapshot(this.state.sessions); }
 }
 
 function formatAgo(ms) {
@@ -2427,6 +2423,10 @@ export class AgentRunner {
   recordHumanMessage(params) {
     this.store.recordHumanMessage(params);
   }
+
+  hasConversationHistory(sessionId) { return this.store.hasConversationHistory(sessionId); }
+  getSessionTitle(sessionId) { return this.store.getSessionTitle(sessionId); }
+  setSessionTitle(sessionId, title) { return this.store.setSessionTitle(sessionId, title); }
 
   inspectReplyTarget(sessionId, params) {
     return this.store.inspectReplyTarget(sessionId, params);

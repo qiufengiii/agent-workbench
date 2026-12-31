@@ -4,6 +4,8 @@ import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
+import { patchKeyedList } from "../src/ui/modules/dom-patcher.js";
+import { CORE_JS_FILES } from "../src/transport/ui-asset-bundler.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UI_DIR = path.resolve(__dirname, "..", "src", "ui");
@@ -11,6 +13,8 @@ const UI_DIR = path.resolve(__dirname, "..", "src", "ui");
 function readUi(name) {
   return fs.readFileSync(path.join(UI_DIR, name), "utf8");
 }
+
+const AR_HELPERS_SRC = readUi("modules/autoreply-helpers.js");
 
 function sliceChannelHelpers(appSrc) {
   const start = appSrc.indexOf("function getLinkedSession(");
@@ -146,7 +150,7 @@ function loadAutoReplyRenderer() {
     Boolean,
   };
 
-  vm.runInNewContext(`${escChunk}\n${mdChunk}\n${avatarChunk}\n${chChunk}\n${arChunk}`, sandbox, {
+  vm.runInNewContext(`${AR_HELPERS_SRC}\n${escChunk}\n${mdChunk}\n${avatarChunk}\n${chChunk}\n${arChunk}`, sandbox, {
     filename: "autoreply-ui-harness.js",
   });
 
@@ -1160,7 +1164,7 @@ test("UI performance: getMergedAutoReplyChats memoizes & invalidates cleanly, an
     Date,
   };
   vm.runInNewContext(
-    `${chChunk}\n${appSrc.slice(paneStart, paneEnd)}\n${appSrc.slice(navStart, navEnd)}\n${appSrc.slice(patchStart, patchEnd)}`,
+    `${AR_HELPERS_SRC}\n${chChunk}\n${appSrc.slice(paneStart, paneEnd)}\n${appSrc.slice(navStart, navEnd)}\n${appSrc.slice(patchStart, patchEnd)}`,
     ctx,
     { filename: "autoreply-perf-harness.js" },
   );
@@ -1359,4 +1363,685 @@ test("UI edge-case regressions: hydration stale-guard & error retry, worklog evi
   const wbSrc = readUi("workbench.js");
   assert.match(wbSrc, /cacheEntry\._highlightedRaw === raw/);
   assert.match(wbSrc, /onChatUpdated\(chat,\s*\{\s*forceOverview:\s*chatChanged\s*\}\)/);
+});
+
+test("primary channel badge detection distinguishes primary personal sessions from bots and plugin channels", () => {
+  const appSrc = readUi("app.js");
+  assert.doesNotMatch(appSrc, /process\.env/, "frontend src/ui/app.js must not read process.env");
+
+  const { sandbox, renderInto } = loadAutoReplyRenderer();
+  sandbox.state.status = { primaryChannelId: "" };
+
+  // 1. Explicit isPrimaryChannel: true hides badge even before status.primaryChannelId loads
+  const explicitPrimaryChat = {
+    sessionId: "4_primary_1",
+    sessionTitle: "日常沟通群",
+    chatType: "group",
+    channel: "corp_im",
+    isPrimaryChannel: true,
+    repliedCount: 1,
+    skippedCount: 0,
+    pausedCount: 0,
+    errorCount: 0,
+    processingCount: 0,
+    threadInfo: { conversations: [] },
+    entries: [{ id: "p1", senderName: "同事A", text: "你好", status: "replied", channel: "corp_im", replyText: "在的" }],
+  };
+  const explicitMeta = sandbox.getAutoReplyChannelMeta(explicitPrimaryChat);
+  assert.equal(explicitMeta.isPluginChannel, false);
+  assert.equal(explicitMeta.label, "");
+
+  // 2. status.primaryChannelId match (case-insensitive) hides badge without isPrimaryChannel flag
+  sandbox.state.status = { primaryChannelId: "corp_im" };
+  const inferredPrimaryChat = {
+    sessionId: "4_primary_2",
+    sessionTitle: "主通道群",
+    chatType: "group",
+    channel: "CORP_IM",
+    repliedCount: 0,
+    skippedCount: 0,
+    pausedCount: 0,
+    errorCount: 0,
+    processingCount: 0,
+    threadInfo: { conversations: [] },
+    entries: [{ id: "p2", senderName: "同事B", text: "收到", status: "skipped", channel: "corp_im" }],
+  };
+  assert.equal(sandbox.getAutoReplyChannelMeta(inferredPrimaryChat).isPluginChannel, false);
+  const primaryHtml = renderInto(inferredPrimaryChat);
+  assert.doesNotMatch(primaryHtml, /class="ar-channel-badge is-plugin/);
+
+  // 3. Legacy default/direct/cdp remain non-plugin
+  for (const ch of ["default", "direct", "cdp"]) {
+    assert.equal(sandbox.getAutoReplyChannelMeta({ channel: ch }).isPluginChannel, false);
+  }
+
+  // 4. botName only, bindingId only, and non-primary custom channel MUST keep plugin badge
+  const botOnlyMeta = sandbox.getAutoReplyChannelMeta({
+    channel: "corp_im",
+    isPrimaryChannel: true,
+    botName: "值班机器人",
+    entries: [],
+  });
+  assert.equal(botOnlyMeta.isPluginChannel, true);
+  assert.equal(botOnlyMeta.label, "值班机器人");
+
+  const bindingOnlyMeta = sandbox.getAutoReplyChannelMeta({
+    channel: "corp_im",
+    bindingId: "bind_primary_bot",
+    entries: [],
+  });
+  assert.equal(bindingOnlyMeta.isPluginChannel, true);
+  assert.equal(bindingOnlyMeta.bindingId, "bind_primary_bot");
+
+  const customChannelMeta = sandbox.getAutoReplyChannelMeta({
+    channel: "webhook_bot",
+    entries: [],
+  });
+  assert.equal(customChannelMeta.isPluginChannel, true);
+  assert.equal(customChannelMeta.label, "Webhook Bot");
+
+  // 5. Primary chat containing a plugin entry promotes badge metadata to that plugin entry
+  const hybridMeta = sandbox.getAutoReplyChannelMeta({
+    channel: "corp_im",
+    isPrimaryChannel: true,
+    entries: [{ id: "h1", channel: "webhook_bot", bindingId: "bind_h1", botName: "告警助手" }],
+  });
+  assert.equal(hybridMeta.isPluginChannel, true);
+  assert.equal(hybridMeta.channel, "webhook_bot");
+  assert.equal(hybridMeta.botName, "告警助手");
+});
+
+test("auto-reply merge and audit patch align noise filtering, clock-skew preview, thread fallback, and isPrimaryChannel", () => {
+  const appSrc = readUi("app.js");
+  const navStart = appSrc.indexOf("// ==================== Navigation & Merged Data Helpers ====================");
+  const navEnd = appSrc.indexOf("function getLinkedSession(", navStart);
+  const chChunk = sliceChannelHelpers(appSrc);
+  const patchStart = appSrc.indexOf("function patchAutoReplyChatsFromAuditEntry(");
+  const patchEnd = appSrc.indexOf("async function loadAutoReplyChats(", patchStart);
+  assert.ok(navStart >= 0 && navEnd > navStart);
+  assert.ok(patchStart >= 0 && patchEnd > patchStart);
+
+  const ctx = {
+    state: {
+      status: { primaryChannelId: "corp_im" },
+      autoReplyChats: [],
+      autoReplyHistoryCache: new Map(),
+      pinnedAutoReplySessions: [],
+    },
+    Map,
+    Set,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    Math,
+    Date,
+  };
+  vm.runInNewContext(
+    `${AR_HELPERS_SRC}\n${chChunk}\n${appSrc.slice(navStart, navEnd)}\n${appSrc.slice(patchStart, patchEnd)}\nthis._noiseReasons = AUTO_REPLY_NOISE_REASONS;`,
+    ctx,
+    { filename: "autoreply-noise-preview-harness.js" },
+  );
+
+  // 1. self_message is included in AUTO_REPLY_NOISE_REASONS
+  assert.equal(ctx._noiseReasons.has("self_message"), true);
+
+  // 2. Empty entries (no threads, no cooldown) and self_message-only entries are noise-only
+  const emptyMerged = ctx.mergeAutoReplyChatWithHistory(
+    { sessionId: "4_empty", channel: "corp_im", isPrimaryChannel: true, entries: [] },
+    "4_empty",
+    [],
+  );
+  assert.equal(emptyMerged.isNoiseOnly, true);
+  assert.equal(emptyMerged.isPrimaryChannel, true);
+
+  const selfMerged = ctx.mergeAutoReplyChatWithHistory(
+    { sessionId: "4_self", channel: "corp_im", isPrimaryChannel: true, entries: [] },
+    "4_self",
+    [
+      { id: "s1", reason: "self_message", status: "skipped", senderName: "我", text: "好的", receivedAt: 1000, updatedAt: 1000 },
+      { id: "s2", reason: "group_not_mentioned", status: "skipped", senderName: "甲", text: "午饭", receivedAt: 1100, updatedAt: 1100 },
+    ],
+  );
+  assert.equal(selfMerged.isNoiseOnly, true);
+  assert.equal(selfMerged.isPrimaryChannel, true);
+
+  // Cooldown or threads prevent noise-only classification
+  const cooldownMerged = ctx.mergeAutoReplyChatWithHistory(
+    { sessionId: "4_cd", humanCooldownActive: true, entries: [] },
+    "4_cd",
+    [],
+  );
+  assert.equal(cooldownMerged.isNoiseOnly, false);
+
+  const threadOnlyMerged = ctx.mergeAutoReplyChatWithHistory(
+    {
+      sessionId: "4_th",
+      lastActivityAt: 8000,
+      lastPreview: "",
+      threadInfo: {
+        conversations: [
+          {
+            conversationId: "conv_old",
+            lastActiveAt: 2000,
+            topicSummary: "旧话题",
+            recentTurns: [{ role: "user", sender: "旧人", text: "旧消息", at: 2000 }],
+          },
+          {
+            conversationId: "conv_new",
+            lastActiveAt: 8000,
+            topicSummary: "排查网关超时",
+            recentTurns: [
+              { role: "user", sender: "李工", text: "网关 504 了", at: 7500 },
+              { role: "assistant", text: "已定位到连接池耗尽", at: 8000 },
+            ],
+          },
+        ],
+      },
+      entries: [],
+    },
+    "4_th",
+    [],
+  );
+  assert.equal(threadOnlyMerged.isNoiseOnly, false);
+  assert.equal(threadOnlyMerged.lastPreview, "回复: 已定位到连接池耗尽");
+
+  // Topic summary fallback when recentTurns is empty
+  const topicFallbackMerged = ctx.mergeAutoReplyChatWithHistory(
+    {
+      sessionId: "4_topic",
+      lastPreview: "",
+      threadInfo: {
+        conversations: [{ conversationId: "conv_t", lastActiveAt: 5000, topicSummary: "上线前检查清单", recentTurns: [] }],
+      },
+      entries: [],
+    },
+    "4_topic",
+    [],
+  );
+  assert.equal(topicFallbackMerged.lastPreview, "上线前检查清单");
+
+  // 3. Clock skew: baseChat.lastActivityAt > entry ts still fills empty lastPreview & picks newest entry
+  const skewMerged = ctx.mergeAutoReplyChatWithHistory(
+    { sessionId: "4_skew", channel: "corp_im", isPrimaryChannel: true, lastActivityAt: 9000, lastPreview: "", entries: [] },
+    "4_skew",
+    [
+      { id: "e1", senderName: "张三", text: "第一条", reason: "group_mentioned", status: "skipped", receivedAt: 4000, updatedAt: 4000 },
+      { id: "e2", senderName: "李四", text: "第二条", reason: "group_mentioned", status: "skipped", receivedAt: 4500, updatedAt: 4500 },
+    ],
+  );
+  assert.equal(skewMerged.lastActivityAt, 9000);
+  assert.equal(skewMerged.lastPreview, "第二条");
+  assert.equal(skewMerged.lastSender, "李四");
+  assert.equal(skewMerged.isNoiseOnly, false);
+
+  // Empty-preview entry preserves existing preview; newer entry still wins even if baseChat.lastActivityAt is 200ms ahead
+  const keepPreviewMerged = ctx.mergeAutoReplyChatWithHistory(
+    { sessionId: "4_keep", lastActivityAt: 9000, lastPreview: "回复: 已有回复", lastSender: "Agent", entries: [] },
+    "4_keep",
+    [{ id: "k2", senderName: "空", text: "", cleanText: "", replyText: "", reason: "", status: "skipped", receivedAt: 9000, updatedAt: 9000 }],
+  );
+  assert.equal(keepPreviewMerged.lastPreview, "回复: 已有回复");
+  assert.equal(keepPreviewMerged.lastSender, "Agent");
+
+  const skewOverwriteMerged = ctx.mergeAutoReplyChatWithHistory(
+    {
+      sessionId: "4_skew_overwrite",
+      lastActivityAt: 10200,
+      lastPreview: "旧预览",
+      lastSender: "旧发送者",
+      entries: [{ id: "old_1", senderName: "旧发送者", text: "旧预览", status: "replied", receivedAt: 9800, updatedAt: 9800 }],
+    },
+    "4_skew_overwrite",
+    [{ id: "new_1", senderName: "新发送者", text: "新审计消息", status: "skipped", reason: "group_mentioned", receivedAt: 10000, updatedAt: 10000 }],
+  );
+  assert.equal(skewOverwriteMerged.lastActivityAt, 10200);
+  assert.equal(skewOverwriteMerged.lastPreview, "新审计消息");
+  assert.equal(skewOverwriteMerged.lastSender, "新发送者");
+
+  // Newer conversation turn overrides older entry preview, while topicSummary-only does not
+  const turnNewerMerged = ctx.mergeAutoReplyChatWithHistory(
+    {
+      sessionId: "4_turn_newer",
+      lastActivityAt: 10500,
+      lastPreview: "旧预览",
+      threadInfo: {
+        conversations: [{ conversationId: "ct", lastActiveAt: 10500, topicSummary: "主题", recentTurns: [{ role: "assistant", text: "更新的回合回复", at: 10500 }] }],
+      },
+      entries: [],
+    },
+    "4_turn_newer",
+    [{ id: "en_1", senderName: "用户", text: "较早问题", status: "skipped", receivedAt: 10000, updatedAt: 10000 }],
+  );
+  assert.equal(turnNewerMerged.lastPreview, "回复: 更新的回合回复");
+
+  const topicNotOverrideMerged = ctx.mergeAutoReplyChatWithHistory(
+    {
+      sessionId: "4_topic_no_override",
+      lastActivityAt: 10500,
+      lastPreview: "旧预览",
+      threadInfo: {
+        conversations: [{ conversationId: "ct2", lastActiveAt: 10500, topicSummary: "仅主题摘要", recentTurns: [] }],
+      },
+      entries: [],
+    },
+    "4_topic_no_override",
+    [{ id: "en_2", senderName: "用户", text: "实际消息", status: "skipped", receivedAt: 10000, updatedAt: 10000 }],
+  );
+  assert.equal(topicNotOverrideMerged.lastPreview, "实际消息");
+
+  // Adding a binding/bot entry in merge flips isPrimaryChannel to false
+  const promotedMerged = ctx.mergeAutoReplyChatWithHistory(
+    { sessionId: "4_prom", channel: "corp_im", isPrimaryChannel: true, entries: [] },
+    "4_prom",
+    [{ id: "b1", channel: "corp_im", bindingId: "bind_1", botName: "助手", status: "replied", text: "hi", receivedAt: 1000 }],
+  );
+  assert.equal(promotedMerged.isPrimaryChannel, false);
+
+  // 4. patchAutoReplyChatsFromAuditEntry parity: self_message noise, clock skew, thread fallback, isPrimaryChannel
+  ctx.state.autoReplyChats = [
+    {
+      sessionId: "4_patch_noise",
+      sessionTitle: "纯本人群",
+      channel: "corp_im",
+      isPrimaryChannel: true,
+      lastActivityAt: 9000,
+      lastPreview: "",
+      repliedCount: 0,
+      skippedCount: 0,
+      pausedCount: 0,
+      errorCount: 0,
+      processingCount: 0,
+      humanCooldownActive: false,
+      threadInfo: null,
+      entries: [],
+    },
+    {
+      sessionId: "4_patch_fb",
+      sessionTitle: "线程兜底群",
+      channel: "corp_im",
+      isPrimaryChannel: true,
+      lastActivityAt: 7000,
+      lastPreview: "",
+      repliedCount: 0,
+      skippedCount: 0,
+      pausedCount: 0,
+      errorCount: 0,
+      processingCount: 0,
+      humanCooldownActive: false,
+      threadInfo: {
+        conversations: [{ conversationId: "c1", lastActiveAt: 7000, topicSummary: "回退主题", recentTurns: [] }],
+      },
+      entries: [],
+    },
+  ];
+
+  ctx.patchAutoReplyChatsFromAuditEntry(
+    { id: "ps1", sessionId: "4_patch_noise", senderName: "我", reason: "self_message", status: "skipped", text: "我发了一句", receivedAt: 3000, updatedAt: 3000 },
+    {},
+  );
+  assert.equal(ctx.state.autoReplyChats[0].isNoiseOnly, true);
+  assert.equal(ctx.state.autoReplyChats[0].isPrimaryChannel, true);
+  assert.equal(ctx.state.autoReplyChats[0].lastPreview, "我发了一句");
+  assert.equal(ctx.state.autoReplyChats[0].lastActivityAt, 9000);
+
+  ctx.patchAutoReplyChatsFromAuditEntry(
+    { id: "pf1", sessionId: "4_patch_fb", senderName: "我", reason: "", text: "", cleanText: "", replyText: "", status: "skipped", receivedAt: 7000, updatedAt: 7000 },
+    {},
+  );
+  assert.equal(ctx.state.autoReplyChats[1].lastPreview, "回退主题");
+  assert.equal(ctx.state.autoReplyChats[1].isNoiseOnly, false);
+
+  ctx.patchAutoReplyChatsFromAuditEntry(
+    { id: "pb1", sessionId: "4_patch_noise", senderName: "机器人", reason: "bot_reply", botName: "小助手", status: "replied", text: "收到", receivedAt: 9500, updatedAt: 9500 },
+    { humanCooldownActive: false },
+  );
+  assert.equal(ctx.state.autoReplyChats[0].isPrimaryChannel, false);
+  assert.equal(ctx.state.autoReplyChats[0].isNoiseOnly, false);
+
+  // 200ms server clock skew counterexample: prevChat already has an older preview AND lastActivityAt is 200ms ahead of incoming SSE audit entry
+  ctx.state.autoReplyChats.push({
+    sessionId: "4_patch_skew_200ms",
+    sessionTitle: "时钟偏移群",
+    channel: "corp_im",
+    isPrimaryChannel: true,
+    lastActivityAt: 10200,
+    lastPreview: "旧预览",
+    lastSender: "旧人",
+    repliedCount: 1,
+    skippedCount: 0,
+    pausedCount: 0,
+    errorCount: 0,
+    processingCount: 0,
+    humanCooldownActive: false,
+    threadInfo: null,
+    entries: [
+      { id: "old_p1", sessionId: "4_patch_skew_200ms", senderName: "旧人", reason: "group_mentioned", status: "replied", text: "旧预览", receivedAt: 9800, updatedAt: 9800 },
+    ],
+  });
+  ctx.patchAutoReplyChatsFromAuditEntry(
+    { id: "new_p2", sessionId: "4_patch_skew_200ms", senderName: "新人", reason: "group_mentioned", status: "skipped", text: "新到达的审计消息", receivedAt: 10000, updatedAt: 10000 },
+    {},
+  );
+  const patchedSkew = ctx.state.autoReplyChats.find((c) => c.sessionId === "4_patch_skew_200ms");
+  assert.equal(patchedSkew.lastActivityAt, 10200);
+  assert.equal(patchedSkew.lastPreview, "新到达的审计消息");
+  assert.equal(patchedSkew.lastSender, "新人");
+  assert.equal(patchedSkew.isPrimaryChannel, true);
+});
+
+test("connectSse reloads bare auto-reply titles on autoreply_refresh, reconnect, and primaryChannelId readiness", () => {
+  const appSrc = readUi("app.js");
+  const varsStart = appSrc.indexOf("let sseSource = null;");
+  const varsEnd = appSrc.indexOf("function setSseReconnectBanner(", varsStart);
+  const sseStart = appSrc.indexOf("function connectSse()");
+  const sseEnd = appSrc.indexOf("es.addEventListener(\"workspaces_updated\"", sseStart);
+  assert.ok(varsStart >= 0 && varsEnd > varsStart, "SSE tracking vars not found");
+  assert.ok(sseStart >= 0 && sseEnd > sseStart, "connectSse section not found");
+
+  const listeners = new Map();
+  class FakeEventSource {
+    static CLOSED = 2;
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+    }
+    addEventListener(type, fn) {
+      listeners.set(type, fn);
+    }
+    close() {}
+  }
+
+  let reloadCount = 0;
+  let sidebarRenderCount = 0;
+  const flushes = [];
+  const ctx = {
+    EventSource: FakeEventSource,
+    authRedirecting: false,
+    pageUnloading: false,
+    clearTimeout: () => {},
+    console,
+    navigator: { onLine: true },
+    window: {},
+    state: {
+      status: { connected: false, primaryChannelId: "" },
+      collabSummary: null,
+      activeView: { kind: "autoreply", id: "4_bare" },
+      secondaryView: null,
+      splitView: false,
+      autoReplyChats: [{ sessionId: "4_bare", sessionTitle: "4_bare" }],
+    },
+    scheduleAutoReplyChatsReload: () => {
+      reloadCount++;
+    },
+    renderSidebar: () => {
+      sidebarRenderCount++;
+    },
+    scheduleUiFlush: (opts) => {
+      flushes.push(opts);
+    },
+    getFocusReporter: () => null,
+    reportActiveFocusToServer: () => {},
+    setSseReconnectBanner: () => {},
+    refreshStateAfterReconnect: async () => {},
+    handleSseTurnStreamEvent: () => {},
+    handleSseMemberProgressEvent: () => {},
+    handleSseMessageAppendedEvent: () => {},
+    handleSseMessageUpdatedEvent: () => {},
+    handleSseChatMetaDeltaEvent: () => {},
+    probeAuthOnSseError: async () => {},
+    scheduleSseReconnect: () => {},
+    JSON,
+    String,
+    Boolean,
+  };
+
+  const sseChunk = `${appSrc.slice(sseStart, sseEnd)}\n}`;
+  vm.runInNewContext(`${AR_HELPERS_SRC}\n${appSrc.slice(varsStart, varsEnd)}\n${sseChunk}\nconnectSse();`, ctx, {
+    filename: "sse-autoreply-refresh-harness.js",
+  });
+
+  const emit = (type, data) => {
+    const fn = listeners.get(type);
+    assert.ok(fn, `expected SSE listener for ${type}`);
+    fn({ data: data === undefined ? "{}" : JSON.stringify(data) });
+  };
+
+  // 1. autoreply_refresh unconditionally schedules reload
+  emit("autoreply_refresh");
+  assert.equal(reloadCount, 1);
+
+  // 2. Staying disconnected with empty primaryChannelId does not reload
+  emit("status", { connected: false, primaryChannelId: "" });
+  assert.equal(reloadCount, 1);
+
+  // 3. connected false -> true with bare title triggers reload
+  emit("status", { connected: true, primaryChannelId: "" });
+  assert.equal(reloadCount, 2);
+
+  // 4. primaryChannelId "" -> "corp_im" while still connected triggers reload + sidebar refresh + workspace flush
+  emit("status", { connected: true, primaryChannelId: "corp_im" });
+  assert.equal(reloadCount, 3);
+  assert.equal(sidebarRenderCount, 1);
+  assert.equal(flushes.at(-1).workspace, true);
+
+  // 5. Repeated identical status does not trigger reload or sidebar refresh
+  emit("status", { connected: true, primaryChannelId: "corp_im" });
+  assert.equal(reloadCount, 3);
+  assert.equal(sidebarRenderCount, 1);
+  assert.equal(flushes.at(-1).workspace, false);
+
+  // 6. Disconnect then reconnect when all titles are resolved does NOT trigger reload
+  ctx.state.autoReplyChats = [{ sessionId: "4_bare", sessionTitle: "已同步真实群名" }];
+  emit("status", { connected: false, primaryChannelId: "corp_im" });
+  emit("status", { connected: true, primaryChannelId: "corp_im" });
+  assert.equal(reloadCount, 3);
+});
+
+test("auto-reply sidebar clears .cat-empty before patchKeyedList and keys fallback rows to prevent duplicates", () => {
+  const appSrc = readUi("app.js");
+  const start = appSrc.indexOf("const arListEl = document.getElementById(\"sidebarListAutoreply\");");
+  const end = appSrc.indexOf("syncMobileNavBadges();", start);
+  assert.ok(start >= 0 && end > start, "auto-reply sidebar block not found in src/ui/app.js");
+  const sidebarBlock = appSrc.slice(start, end);
+
+  const toAttrName = (prop) => `data-${prop.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`;
+
+  const makeNode = (tagName, rawAttrs = "", inner = "") => {
+    const attrs = new Map();
+    const classSet = new Set();
+    const children = [];
+    const attrRe = /([\w:-]+)="([^"]*)"/g;
+    let m;
+    while ((m = attrRe.exec(rawAttrs)) !== null) {
+      if (m[1] === "class") m[2].split(/\s+/).filter(Boolean).forEach((c) => classSet.add(c));
+      else attrs.set(m[1], m[2]);
+    }
+    const dataset = new Proxy({}, {
+      get: (_t, prop) => (typeof prop === "string" ? attrs.get(toAttrName(prop)) : undefined),
+      set: (_t, prop, val) => { attrs.set(toAttrName(String(prop)), String(val)); return true; },
+    });
+    const node = {
+      nodeType: 1,
+      tagName: tagName.toUpperCase(),
+      parentNode: null,
+      children,
+      childNodes: children,
+      dataset,
+      classList: {
+        add: (...cls) => cls.forEach((c) => classSet.add(c)),
+        remove: (...cls) => cls.forEach((c) => classSet.delete(c)),
+        toggle: (c, force) => {
+          const next = force === undefined ? !classSet.has(c) : Boolean(force);
+          if (next) classSet.add(c); else classSet.delete(c);
+          return next;
+        },
+        contains: (c) => classSet.has(c),
+      },
+      getAttribute: (k) => (k === "class" ? [...classSet].join(" ") : attrs.has(k) ? attrs.get(k) : null),
+      setAttribute: (k, v) => {
+        if (k === "class") { classSet.clear(); String(v).split(/\s+/).filter(Boolean).forEach((c) => classSet.add(c)); }
+        else attrs.set(k, String(v));
+      },
+      hasAttribute: (k) => (k === "class" ? classSet.size > 0 : attrs.has(k)),
+      get firstElementChild() { return children[0] || null; },
+      querySelector: (sel) => (sel.startsWith(".") ? children.find((ch) => ch.classList.contains(sel.slice(1))) || null : null),
+      appendChild(child) {
+        if (child.parentNode) child.parentNode.removeChild(child);
+        child.parentNode = node;
+        children.push(child);
+        return child;
+      },
+      insertBefore(child, ref) {
+        if (child.parentNode) child.parentNode.removeChild(child);
+        const idx = ref ? children.indexOf(ref) : -1;
+        child.parentNode = node;
+        if (idx >= 0) children.splice(idx, 0, child);
+        else children.push(child);
+        return child;
+      },
+      removeChild(child) {
+        const idx = children.indexOf(child);
+        if (idx >= 0) children.splice(idx, 1);
+        child.parentNode = null;
+        return child;
+      },
+      remove() {
+        if (node.parentNode) node.parentNode.removeChild(node);
+      },
+      _innerHTML: inner,
+      get innerHTML() { return node._innerHTML; },
+      set innerHTML(html) {
+        node._innerHTML = String(html || "");
+        children.length = 0;
+        const parsed = parseTopLevelElements(node._innerHTML);
+        for (const ch of parsed) node.appendChild(ch);
+      },
+    };
+    return node;
+  };
+
+  const parseTopLevelElements = (html) => {
+    const out = [];
+    const re = /<(button|div)\b([^>]*)>([\s\S]*?)<\/\1>/g;
+    let m;
+    while ((m = re.exec(String(html || ""))) !== null) {
+      out.push(makeNode(m[1], m[2], m[3]));
+    }
+    return out;
+  };
+
+  const arListEl = makeNode("div", 'id="sidebarListAutoreply"');
+  arListEl.innerHTML = '<div class="cat-empty">暂无外部通道会话</div>';
+  assert.equal(arListEl.children.length, 1);
+  assert.ok(arListEl.querySelector(".cat-empty"));
+
+  let patchEnabled = true;
+  let relativeTime = "10:27";
+  const ctx = {
+    document: { getElementById: (id) => (id === "sidebarListAutoreply" ? arListEl : null) },
+    state: { hideNoiseGroups: true, activeView: { kind: "new", id: "new" }, secondaryView: null, splitView: false },
+    _lastArSidebarSig: "",
+    getWorkbenchModules: () => (patchEnabled ? { patchKeyedList } : null),
+    parseFirstHtmlElement: (html) => parseTopLevelElements(html)[0] || null,
+    getAutoReplyChannelMeta: () => ({ isPluginChannel: false, channel: "default", botName: "" }),
+    renderPluginChannelBadge: () => "",
+    autoReplyDotColor: () => "green",
+    renderStatusIndicator: () => "<i></i>",
+    fmtShortAgo: () => relativeTime,
+    esc: (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;"),
+    Array,
+    String,
+    Boolean,
+  };
+  vm.runInNewContext(
+    `function renderArSidebar(chatFiltered, noiseCount) {\n${sidebarBlock}\n}`,
+    ctx,
+    { filename: "autoreply-sidebar-patch-harness.js" },
+  );
+
+  const bareChat = { sessionId: "4_norm", sessionTitle: "4_norm", chatType: "group", lastActivityAt: 1000, lastPreview: "hi", repliedCount: 1, pausedCount: 0, processingCount: 0, humanCooldownActive: false };
+  const resolvedChat = { ...bareChat, sessionTitle: "研发群", lastActivityAt: 2000, lastPreview: "已同步" };
+  const noiseChat = { sessionId: "4_noise", sessionTitle: "噪音群", chatType: "group", lastActivityAt: 900, lastPreview: "lunch", repliedCount: 0, pausedCount: 0, processingCount: 0, humanCooldownActive: false };
+
+  const assertInvariant = (expectedKeys) => {
+    assert.equal(arListEl.querySelector(".cat-empty"), null);
+    assert.equal(arListEl.children.length, expectedKeys.length);
+    const keys = arListEl.children.map((el) => el.getAttribute("data-ar-key"));
+    assert.ok(keys.every((k) => k != null && k !== ""), "no unkeyed residual nodes allowed");
+    assert.deepEqual(keys, expectedKeys);
+    assert.equal(new Set(keys).size, expectedKeys.length, "no duplicate sidebar rows allowed");
+  };
+
+  // 1. Cold start (.cat-empty -> bare ID list) clears .cat-empty and emits keyed rows
+  ctx.renderArSidebar([bareChat], 1);
+  assertInvariant(["4_norm"]);
+  assert.ok(arListEl.children[0].dataset.arSig);
+  assert.match(arListEl.children[0].innerHTML, /4_norm/);
+  assert.match(arListEl.children[0].innerHTML, /10:27/);
+
+  // 2. Click row + update title & relative time (10:27 -> 14:21) + toggle 全部 -> 0 duplicates, fresh title & time
+  relativeTime = "14:21";
+  ctx.state.activeView = { kind: "autoreply", id: "4_norm" };
+  ctx.state.hideNoiseGroups = false;
+  ctx.renderArSidebar([resolvedChat, noiseChat], 1);
+  assertInvariant(["4_norm", "4_noise"]);
+  assert.ok(arListEl.children[0].classList.contains("active"));
+  assert.match(arListEl.children[0].innerHTML, /研发群/);
+  assert.match(arListEl.children[0].innerHTML, /14:21/);
+  assert.doesNotMatch(arListEl.children[0].innerHTML, /10:27/);
+
+  // 3. Toggle back to 降噪 -> exactly 1 unique keyed row (no stale duplicates)
+  ctx.state.hideNoiseGroups = true;
+  ctx.renderArSidebar([resolvedChat], 1);
+  assertInvariant(["4_norm"]);
+
+  // 4. Stale unkeyed child even without .cat-empty is swept cleanly before patchKeyedList
+  arListEl.appendChild(makeNode("button", 'class="thread-row" data-nav-kind="autoreply" data-nav-id="4_norm"', "stale 10:27"));
+  ctx._lastArSidebarSig = "";
+  ctx.renderArSidebar([resolvedChat], 1);
+  assertInvariant(["4_norm"]);
+  assert.match(arListEl.children[0].innerHTML, /研发群/);
+  assert.doesNotMatch(arListEl.children[0].innerHTML, /stale 10:27/);
+
+  // 5. Fallback branch without patchKeyedList emits data-ar-key & data-ar-sig, reused cleanly when patchKeyedList loads
+  arListEl.innerHTML = '<div class="cat-empty">暂无外部通道会话</div>';
+  ctx._lastArSidebarSig = "";
+  patchEnabled = false;
+  ctx.renderArSidebar([resolvedChat], 1);
+  assertInvariant(["4_norm"]);
+  const fallbackRow = arListEl.children[0];
+  assert.ok(fallbackRow.getAttribute("data-ar-sig"));
+
+  patchEnabled = true;
+  ctx.state.hideNoiseGroups = false;
+  ctx.renderArSidebar([resolvedChat, noiseChat], 1);
+  assertInvariant(["4_norm", "4_noise"]);
+  assert.strictEqual(arListEl.children[0], fallbackRow, "keyed fallback row must be reused in-place instead of duplicated");
+});
+
+test("modules/autoreply-helpers.js is registered in index.html, CORE_JS_FILES, and VERSIONED_UI_ASSETS before app.js", () => {
+  const indexHtml = readUi("index.html");
+  const modHtmlPos = indexHtml.indexOf('src="/modules/autoreply-helpers.js"');
+  const appHtmlPos = indexHtml.indexOf('src="/app.js"');
+  assert.ok(modHtmlPos >= 0 && modHtmlPos < appHtmlPos, "index.html must load modules/autoreply-helpers.js before app.js");
+
+  const modBundlePos = CORE_JS_FILES.indexOf("modules/autoreply-helpers.js");
+  const appBundlePos = CORE_JS_FILES.indexOf("app.js");
+  assert.ok(modBundlePos >= 0 && modBundlePos < appBundlePos, "CORE_JS_FILES must include modules/autoreply-helpers.js before app.js");
+
+  const adminServerSrc = fs.readFileSync(path.resolve(__dirname, "..", "src", "admin-server.mjs"), "utf8");
+  const versionedStart = adminServerSrc.indexOf("const VERSIONED_UI_ASSETS = [");
+  const versionedEnd = adminServerSrc.indexOf("];", versionedStart);
+  assert.ok(versionedStart >= 0 && versionedEnd > versionedStart, "VERSIONED_UI_ASSETS not found in src/admin-server.mjs");
+  const versionedBlock = adminServerSrc.slice(versionedStart, versionedEnd);
+  assert.match(
+    versionedBlock,
+    /name:\s*"modules\/autoreply-helpers\.js",\s*attr:\s*"src",\s*re:\s*\/src="\\\/modules\\\/autoreply-helpers\\\.js\(\?:\\\?\[\^"\]\*\)?\?"\//,
+  );
+  assert.ok(
+    versionedBlock.indexOf('"modules/autoreply-helpers.js"') > versionedBlock.indexOf('"modules/mention-routing-ui.js"'),
+    "VERSIONED_UI_ASSETS should register modules/autoreply-helpers.js after modules/mention-routing-ui.js",
+  );
 });
