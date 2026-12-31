@@ -6143,6 +6143,36 @@ function getChatPendingQuestionCount(chat) {
   return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
+function getChatPendingPermissionCount(chat) {
+  if (!chat || chat.status === "archived") return 0;
+  if (typeof window !== "undefined" && typeof window.WorkbenchPermissionDock?.getPendingCount === "function") {
+    return window.WorkbenchPermissionDock.getPendingCount(chat);
+  }
+  const rawList = Array.isArray(chat.pendingPermissions)
+    ? chat.pendingPermissions
+    : Array.isArray(chat.pendingApprovals)
+      ? chat.pendingApprovals
+      : null;
+  if (rawList) {
+    return rawList.filter((p) => p && (!p.status || String(p.status).toLowerCase() === "pending")).length;
+  }
+  const n = Number(chat.pendingPermissionCount || 0);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function buildSidebarPendingMeta(pendingQCount, pendingPermCount) {
+  const total = (Number(pendingQCount) || 0) + (Number(pendingPermCount) || 0);
+  if (total <= 0) return { total: 0, html: "" };
+  const parts = [];
+  if (pendingQCount > 0) parts.push(`${pendingQCount} 个问题`);
+  if (pendingPermCount > 0) parts.push(`${pendingPermCount} 项权限`);
+  const title = `${parts.join("、")}等待你的确认`;
+  return {
+    total,
+    html: `<span class="sidebar-role-pill ask-pending" title="${esc(title)}">待确认${total > 1 ? ` ${total}` : ""}</span>`,
+  };
+}
+
 function computeCollabRowPreviewText(c) {
   const busy = Boolean(c.busy);
   const rec = normalizeChatRecovery(c);
@@ -6153,7 +6183,7 @@ function computeCollabRowPreviewText(c) {
   const recStep = (rec?.members || []).map((m) => normalizeLiveActivityText(m.lastActivity || "") || m.taskSnippet).find(Boolean) || "";
   if (isRecovering) {
     if (busy && busyMembers.length > 0) {
-      const act = normalizeLiveActivityText(busyMembers[0]?.runtime?.lastActivity || "") || recStep || "恢复执行中...";
+      const act = getMemberPendingPermissionText(c, busyMembers[0]) || normalizeLiveActivityText(busyMembers[0]?.runtime?.lastActivity || "") || recStep || "恢复执行中...";
       return `断点恢复中 · ${busyMembers.map((m) => m.label).slice(0, 2).join("、")}：${act}`;
     }
     return `断点恢复中 · ${recNames ? `${recNames}${recStep ? ` · ${recStep}` : ""}` : recStep || "正在恢复上下文..."}`;
@@ -6163,11 +6193,11 @@ function computeCollabRowPreviewText(c) {
       return `${busyMembers.map((m) => m.label).slice(0, 2).join("、")} 等 ${busyMembers.length} 人并行中`;
     }
     if (busyMembers.length > 1) {
-      const act = normalizeLiveActivityText(busyMembers[0]?.runtime?.lastActivity || "") || "并行处理中...";
+      const act = getMemberPendingPermissionText(c, busyMembers[0]) || normalizeLiveActivityText(busyMembers[0]?.runtime?.lastActivity || "") || "并行处理中...";
       return `${busyMembers.map((m) => m.label).join("、")} · ${act}`;
     }
     const activeLabel = busyMembers[0]?.label || "";
-    const act = normalizeLiveActivityText(busyMembers[0]?.runtime?.lastActivity || "") || "处理中...";
+    const act = getMemberPendingPermissionText(c, busyMembers[0]) || normalizeLiveActivityText(busyMembers[0]?.runtime?.lastActivity || "") || "处理中...";
     return activeLabel ? `${activeLabel}：${act}` : act;
   }
   if (isPendingRecovery) {
@@ -6185,6 +6215,8 @@ function renderCollabChatRowHtml(c, { showMoveAction = false } = {}) {
   const isRecovering = rec?.status === "resuming";
   const isPendingRecovery = Boolean(rec && rec.status !== "resuming");
   const pendingQCount = getChatPendingQuestionCount(c);
+  const pendingPermCount = getChatPendingPermissionCount(c);
+  const pendingMeta = buildSidebarPendingMeta(pendingQCount, pendingPermCount);
   const mrMembers = (c.members || []).filter((m) => m.role === "mr_review" && (m.mr || m.peerMr));
   const linkedSession = getLinkedSession(c);
 
@@ -6222,21 +6254,17 @@ function renderCollabChatRowHtml(c, { showMoveAction = false } = {}) {
     ? `<span class="thread-pin-icon" title="已置顶" aria-label="已置顶">${SVG.pinSm}</span>`
     : "";
 
-  const showSubRow = busy || pendingQCount > 0 || isRecovering || isPendingRecovery;
+  const showSubRow = busy || pendingMeta.total > 0 || isRecovering || isPendingRecovery;
   const livePreview = showSubRow ? computeCollabRowPreviewText(c) : "";
-  const pendingQInlineHtml =
-    pendingQCount > 0
-      ? `<span class="sidebar-role-pill ask-pending" title="${pendingQCount} 个问题等待你的确认">待确认${pendingQCount > 1 ? ` ${pendingQCount}` : ""}</span>`
-      : "";
   const subRowHtml = showSubRow
-    ? `<div class="thread-row-sub ${pendingQCount > 0 ? "is-attention" : "is-status"}">
-        ${pendingQInlineHtml}
+    ? `<div class="thread-row-sub ${pendingMeta.total > 0 ? "is-attention" : "is-status"}">
+        ${pendingMeta.html}
         ${livePreview ? `<span class="thread-row-preview">${esc(livePreview)}</span>` : ""}
       </div>`
     : "";
 
   return `
-  <div class="thread-item ${isActive ? "active" : ""} ${isPinned ? "is-pinned" : ""} ${showMoveAction ? "has-ws-action" : ""} ${showSubRow ? "has-sub" : "is-compact"} ${isRecovering ? "is-recovering" : isPendingRecovery ? "is-recovery-pending" : ""} ${pendingQCount > 0 ? "has-pending-question" : ""}">
+  <div class="thread-item ${isActive ? "active" : ""} ${isPinned ? "is-pinned" : ""} ${showMoveAction ? "has-ws-action" : ""} ${showSubRow ? "has-sub" : "is-compact"} ${isRecovering ? "is-recovering" : isPendingRecovery ? "is-recovery-pending" : ""} ${pendingMeta.total > 0 ? "has-pending-question" : ""}">
     <button type="button" class="thread-row ${isActive ? "active" : ""}" data-nav-kind="chat" data-nav-id="${esc(c.id)}" title="${esc(rowTooltip)}">
       <div class="thread-row-main">
         ${statusIndicatorHtml}
@@ -6260,7 +6288,7 @@ function collabChatDotColor(chat, { isActive = false } = {}) {
   if (!chat || chat.status === "archived") return "";
   const hasErr = (chat.members || []).some((m) => m.status === "error" || m.status === "failed");
   if (hasErr) return "red";
-  if (getChatPendingQuestionCount(chat) > 0) return "amber";
+  if (getChatPendingQuestionCount(chat) > 0 || getChatPendingPermissionCount(chat) > 0) return "amber";
   const rec = normalizeChatRecovery(chat);
   if (rec && rec.status !== "resuming") return "amber";
   const hasInterrupted = (chat.members || []).some((m) => !m.runtime?.busy && m.status === "interrupted");
@@ -6365,7 +6393,8 @@ function renderSidebar() {
         .join(",");
       const previewStable = c.busy ? "busy" : `${c.lastMessagePreview?.author || ""}:${c.lastMessagePreview?.text || ""}`;
       const pendingQCount = getChatPendingQuestionCount(c);
-      return `${c.id}|${c.title}|${c.status}|${c.pinned ? 1 : 0}|${Number(c.pinnedAt) || 0}|${c.workspaceId || ""}|${c.defaultCwd || ""}|${isActive ? 1 : 0}|${c.busy ? 1 : 0}|${isActive ? 0 : c.unreadCount || 0}|${pendingQCount}|${(c.members || []).length}|${collabChatDotColor(c, { isActive })}|${fmtShortAgo(c.updatedAt)}|${rec?.status || ""}|${rec?.pauseReason || ""}|${busyLabels}|${mrSig}|${getLinkedSession(c)?.sessionId || ""}|${previewStable}`;
+      const pendingPermCount = getChatPendingPermissionCount(c);
+      return `${c.id}|${c.title}|${c.status}|${c.pinned ? 1 : 0}|${Number(c.pinnedAt) || 0}|${c.workspaceId || ""}|${c.defaultCwd || ""}|${isActive ? 1 : 0}|${c.busy ? 1 : 0}|${isActive ? 0 : c.unreadCount || 0}|${pendingQCount}|${pendingPermCount}|${(c.members || []).length}|${collabChatDotColor(c, { isActive })}|${fmtShortAgo(c.updatedAt)}|${rec?.status || ""}|${rec?.pauseReason || ""}|${busyLabels}|${mrSig}|${getLinkedSession(c)?.sessionId || ""}|${previewStable}`;
     })
     .join(";");
   const projSig = state.sidebarGroupMode === "project"
@@ -7310,7 +7339,7 @@ function computeViewRenderKey(view) {
       chatWsSig,
       c.defaultCwd || "",
       c.permissionMode || "",
-      Array.isArray(c.pendingPermissions) ? c.pendingPermissions.map((p) => p?.id || "").join(",") : "",
+      (Array.isArray(c.pendingPermissions) ? c.pendingPermissions : Array.isArray(c.pendingApprovals) ? c.pendingApprovals : []).map((p) => p?.id ?? p?.reqId ?? "").join(","),
       linked?.sessionId || "",
       linked?.autoReplyOnComplete ? 1 : 0,
       state.splitView ? 1 : 0,
@@ -9192,13 +9221,14 @@ function renderMemberDrawerProgressHtml(chat, m) {
       const wl = Array.isArray(rt.liveWorkLog) ? rt.liveWorkLog : [];
       const fallbackAct = rt.lastActivity || prog?.currentDetail || "";
       label =
+        getMemberPendingPermissionText(chat, m) ||
         (wl.length && typeof formatLiveWorkLogSummary === "function"
           ? formatLiveWorkLogSummary(wl, { fallbackActivity: fallbackAct })
           : "") ||
         (typeof normalizeLiveActivityText === "function" ? normalizeLiveActivityText(fallbackAct) : fallbackAct) ||
         "思考中…";
     } else {
-      label = formatMemberStepHeadline(prog) || normalizeLiveActivityText(rt.lastActivity) || "执行中...";
+      label = getMemberPendingPermissionText(chat, m) || formatMemberStepHeadline(prog) || normalizeLiveActivityText(rt.lastActivity) || "执行中...";
     }
   } else if (isInterrupted) {
     const stepPart = formatMemberStepHeadline(prog) || normalizeLiveActivityText(recMember?.lastActivity) || recMember?.taskSnippet || "";
@@ -9297,7 +9327,8 @@ function renderLiveMemberBubbleHtml(chat, m, { isParallel = false, idPrefix = "g
     ? stripMainStreamProtocolTail(String(rt.liveStreamingText || ""))
     : "";
   const hasVisibleProse = Boolean(displayStreamText);
-  const fallbackTypingText = normalizeLiveActivityText(rt.lastActivity) || "思考中…";
+  const permWaitText = getMemberPendingPermissionText(chat, m);
+  const fallbackTypingText = permWaitText || normalizeLiveActivityText(rt.lastActivity) || "思考中…";
   const proseSig = displayStreamText ? `${displayStreamText.length}:${displayStreamText.slice(-24)}` : "";
   const streamProseHtml = displayStreamText
     ? `<div class="prose">${renderMainStreamMarkdownSafe(displayStreamText, { chatId: chat.id })}</div>`
@@ -9320,7 +9351,7 @@ function renderLiveMemberBubbleHtml(chat, m, { isParallel = false, idPrefix = "g
     const hasEntries = toolEntries.length > 0;
     const runningTools = toolEntries.filter((e) => e.state === "running");
     const isGroupOpen = hasEntries && state.workGroupState.has(liveGroupId) ? Boolean(state.workGroupState.get(liveGroupId)) : false;
-    const summaryPlain = hasVisibleProse
+    const summaryPlain = permWaitText || (hasVisibleProse
       ? hasEntries
         ? runningTools.length > 0
           ? formatLiveWorkLogSummary(runningTools, { fallbackActivity: rt.lastActivity || "", defaultText: "思考中…" })
@@ -9330,11 +9361,11 @@ function renderLiveMemberBubbleHtml(chat, m, { isParallel = false, idPrefix = "g
         ? (typeof formatFlatLiveSummaryInfo === "function"
             ? formatFlatLiveSummaryInfo(wl, { fallbackActivity: rt.lastActivity || "", titlePrefix: "思考中…" }).text
             : "思考中…")
-        : "思考中…";
+        : "思考中…");
     const aggDiff = typeof computeWorkLogDiffStats === "function" ? computeWorkLogDiffStats(toolEntries, rt.diffStats) : rt.diffStats;
     const diffSig = aggDiff && (aggDiff.added || aggDiff.removed) ? `${Number(aggDiff.added || 0)}/${Number(aggDiff.removed || 0)}` : "";
     const diffHtml = renderDiffStatHtml(aggDiff);
-    const hideToggle = hasVisibleProse && !hasEntries;
+    const hideToggle = !permWaitText && hasVisibleProse && !hasEntries;
     const hideHead = hideToggle && pendingCount === 0 && !isParallel;
     const entriesHtml = hasEntries
       ? `<div class="worklog-entries">${renderWorkLogRowsHtml(toolEntries, liveGroupId, { lazyDetails: false, flat: true })}</div>`
@@ -9365,9 +9396,9 @@ function renderLiveMemberBubbleHtml(chat, m, { isParallel = false, idPrefix = "g
   </div>`;
   }
   const nonFlatHasTools = wl.some((e) => e && e.kind !== "thinking");
-  const nonFlatTypingText = wl.length
+  const nonFlatTypingText = permWaitText || (wl.length
     ? formatLiveWorkLogSummary(wl, { fallbackActivity: rt.lastActivity || "", defaultText: "思考中…" })
-    : fallbackTypingText;
+    : fallbackTypingText);
   const wlHtml = nonFlatHasTools
     ? renderWorkLogGroup(wl, {
         groupId: `live:chat:${chat.id}:${m.id}`,
@@ -9649,7 +9680,8 @@ function patchFlatLiveMemberElement(existingEl, container, chat, m, { isParallel
   const hasEntries = toolEntries.length > 0;
   const runningTools = toolEntries.filter((e) => e.state === "running");
   const isGroupOpen = hasEntries && state.workGroupState.has(liveGroupId) ? Boolean(state.workGroupState.get(liveGroupId)) : false;
-  const summaryPlain = hasVisibleProse
+  const permWaitText = getMemberPendingPermissionText(chat, m);
+  const summaryPlain = permWaitText || (hasVisibleProse
     ? hasEntries
       ? runningTools.length > 0
         ? formatLiveWorkLogSummary(runningTools, { fallbackActivity: rt.lastActivity || "", defaultText: "思考中…" })
@@ -9659,11 +9691,11 @@ function patchFlatLiveMemberElement(existingEl, container, chat, m, { isParallel
       ? (typeof formatFlatLiveSummaryInfo === "function"
           ? formatFlatLiveSummaryInfo(wl, { fallbackActivity: rt.lastActivity || "", titlePrefix: "思考中…" }).text
           : "思考中…")
-      : "思考中…";
+      : "思考中…");
   const aggDiff = typeof computeWorkLogDiffStats === "function" ? computeWorkLogDiffStats(toolEntries, rt.diffStats) : rt.diffStats;
   const nextDiffSig = aggDiff && (aggDiff.added || aggDiff.removed) ? `${Number(aggDiff.added || 0)}/${Number(aggDiff.removed || 0)}` : "";
   const nextDiffHtml = renderDiffStatHtml(aggDiff);
-  const hideToggle = hasVisibleProse && !hasEntries;
+  const hideToggle = !permWaitText && hasVisibleProse && !hasEntries;
   const hideHead = hideToggle && pendingCount === 0 && !isParallel;
 
   headEl.classList?.toggle?.("hidden", hideHead);
@@ -9971,7 +10003,7 @@ function updateLiveAreaForSlot(slotName, container, view, { skipAutoScroll = fal
       const diffSig = rt.diffStats ? `${rt.diffStats.added || 0}/${rt.diffStats.removed || 0}` : "";
       const hasLiveThinking = String(rt.liveThinkingText || "").trim() ? 1 : 0;
       const streamSig = `${rt.liveStreamingText ? rt.liveStreamSeq || 0 : 0}:${String(rt.liveStreamingText || "").length}:${hasLiveThinking}`;
-      return `${m.id}:${m.specialty || ""}:${m.currentTask || ""}:${rt.busy ? 1 : 0}:${rt.inTurn ? 1 : 0}:${rt.startedAt || 0}:${rt.depsWarming ? 1 : 0}:${computePendingJobsSig(rt)}:${normalizeLiveActivityText(rt.lastActivity || "")}:${diffSig}:${streamSig}:${computeLiveWorkLogSig(wl, rt.lastActivity)}:${stepsOpen}:${computeMemberProgressSig(m)}`;
+      return `${m.id}:${m.specialty || ""}:${m.currentTask || ""}:${rt.busy ? 1 : 0}:${rt.inTurn ? 1 : 0}:${rt.startedAt || 0}:${rt.depsWarming ? 1 : 0}:${computePendingJobsSig(rt)}:${normalizeLiveActivityText(rt.lastActivity || "")}:${getMemberPendingPermissionText(chat, m)}:${diffSig}:${streamSig}:${computeLiveWorkLogSig(wl, rt.lastActivity)}:${stepsOpen}:${computeMemberProgressSig(m)}`;
     }),
   ].join("||");
   if (typeof syncFailedMessageRetryButtons === "function") {
@@ -10028,6 +10060,7 @@ function updateLiveAreaForSlot(slotName, container, view, { skipAutoScroll = fal
             const wl = Array.isArray(rt.liveWorkLog) ? rt.liveWorkLog : [];
             const fallbackAct = rt.lastActivity || prog?.currentDetail || "";
             const liveText =
+              getMemberPendingPermissionText(chat, m) ||
               stepBrief ||
               (wl.length ? formatLiveWorkLogSummary(wl, { fallbackActivity: fallbackAct }) : "") ||
               normalizeLiveActivityText(fallbackAct) ||
@@ -10110,7 +10143,7 @@ function updateLiveAreaForSlot(slotName, container, view, { skipAutoScroll = fal
       const diffSig = rt.diffStats ? `${rt.diffStats.added || 0}/${rt.diffStats.removed || 0}` : "";
       const hasLiveThinking = String(rt.liveThinkingText || "").trim() ? 1 : 0;
       const streamSig = `${rt.liveStreamingText ? rt.liveStreamSeq || 0 : 0}:${String(rt.liveStreamingText || "").length}:${hasLiveThinking}`;
-      const memberLiveSig = `${isParallelRun ? 1 : 0}|${m.label}|${m.currentTask || ""}|${rt.startedAt || 0}|${rt.pendingCount || 0}|${qPopOpen}|${normalizeLiveActivityText(rt.lastActivity || "")}|${diffSig}|${streamSig}|${isGroupOpen}|${stepsOpen}|${computeMemberProgressSig(m)}|${computeLiveWorkLogSig(wl, rt.lastActivity)}`;
+      const memberLiveSig = `${isParallelRun ? 1 : 0}|${m.label}|${m.currentTask || ""}|${rt.startedAt || 0}|${rt.pendingCount || 0}|${qPopOpen}|${normalizeLiveActivityText(rt.lastActivity || "")}|${getMemberPendingPermissionText(chat, m)}|${diffSig}|${streamSig}|${isGroupOpen}|${stepsOpen}|${computeMemberProgressSig(m)}|${computeLiveWorkLogSig(wl, rt.lastActivity)}`;
       slotEl.classList.remove("hidden");
       if (!slotEl.dataset || slotEl.dataset.liveMemberSig !== memberLiveSig || !slotEl.innerHTML) {
         if (slotEl.dataset) slotEl.dataset.liveMemberSig = memberLiveSig;
@@ -13577,7 +13610,7 @@ function filterLocalChatsForMention(query, excludeChatId = "", limit = 6) {
       c.id,
       c.defaultCwd || "",
       c.permissionMode || "",
-      Array.isArray(c.pendingPermissions) ? c.pendingPermissions.map((p) => p?.id || "").join(",") : "",
+      (Array.isArray(c.pendingPermissions) ? c.pendingPermissions : Array.isArray(c.pendingApprovals) ? c.pendingApprovals : []).map((p) => p?.id ?? p?.reqId ?? "").join(","),
       getLinkedSession(c)?.sessionTitle || "",
       ...(Array.isArray(c.members) ? c.members.map((m) => `${m?.label || ""} ${m?.roleTag || ""}`) : []),
     ]
@@ -16531,15 +16564,69 @@ function extractChatUsageSnapshot(chat) {
   };
 }
 
+function getChatPendingPermissionsSource(chat) {
+  if (!chat || typeof chat !== "object") return [];
+  if (Array.isArray(chat.pendingPermissions)) return [...chat.pendingPermissions];
+  if (Array.isArray(chat.pendingApprovals)) return [...chat.pendingApprovals];
+  return [];
+}
+
+function setChatPendingPermissions(chat, nextList) {
+  if (!chat || typeof chat !== "object") return [];
+  const cleanList = Array.isArray(nextList) ? nextList.filter((p) => p && typeof p === "object") : [];
+  chat.pendingPermissions = cleanList;
+  if (Array.isArray(chat.pendingApprovals) || Object.prototype.hasOwnProperty.call(chat, "pendingApprovals")) {
+    chat.pendingApprovals = cleanList;
+  }
+  if (Object.prototype.hasOwnProperty.call(chat, "pendingPermissionCount")) {
+    chat.pendingPermissionCount = cleanList.filter((p) => !p.status || String(p.status).toLowerCase() === "pending").length;
+  }
+  return cleanList;
+}
+
+function getMemberPendingPermissionText(chat, m) {
+  const list = getChatPendingPermissionsSource(chat).filter((p) => p && (!p.status || String(p.status).toLowerCase() === "pending"));
+  const hit = (m?.id && list.find((p) => String(p.memberId || "") === String(m.id))) || (list.length === 1 && !list[0].memberId ? list[0] : null);
+  const rawAct = String(m?.runtime?.lastActivity || "").replace(/\s+/g, " ").trim();
+  if (!hit && !/等待权限|WAITING_APPROVAL/i.test(rawAct)) return "";
+  const detail = String((hit && (hit.command || hit.summary || hit.targetPath || hit.toolName)) || "").replace(/\s+/g, " ").trim();
+  return detail ? `等待权限确认: ${detail}` : /^等待权限确认/.test(rawAct) ? rawAct : "等待权限确认";
+}
+
+function syncPermissionViewsForChat(chat) {
+  if (!chat?.id) return;
+  const cid = chat.id;
+  if (state.activeView?.kind === "chat" && state.activeView.id === cid) {
+    const p = document.getElementById("primaryPane");
+    syncPermissionDockForContainer(p, chat);
+    if (typeof updateLiveAreaForSlot === "function") updateLiveAreaForSlot("primary", p, { kind: "chat", id: cid });
+  }
+  if (state.splitView && state.secondaryView?.kind === "chat" && state.secondaryView.id === cid) {
+    const s = document.getElementById("secondaryPane");
+    syncPermissionDockForContainer(s, chat);
+    if (typeof updateLiveAreaForSlot === "function") updateLiveAreaForSlot("secondary", s, { kind: "chat", id: cid });
+  }
+  window.AgentWorkbench?.onChatUpdated?.(chat);
+}
+
 function syncPermissionDockForContainer(container, chat) {
   if (!container || !chat || typeof window.WorkbenchPermissionDock?.renderInto !== "function") return false;
   return Boolean(
     window.WorkbenchPermissionDock.renderInto(container, chat, {
       apiFetch: api,
-      onDecided: ({ chatId, decision }) => {
+      onDecided: ({ chatId, reqId, decision }) => {
         const label = decision === "deny" ? "已拒绝操作" : decision === "allow_session" ? "已允许并记住本会话同类规则" : "已仅本次放行";
         showToast(label);
-        window.WorkbenchInboxPanel?.handleEvent?.({ type: "permission_decided", chatId });
+        const localChat = chatId ? state.chats.find((c) => c.id === chatId) : null;
+        if (localChat && reqId) {
+          setChatPendingPermissions(
+            localChat,
+            getChatPendingPermissionsSource(localChat).filter((p) => p && String(p.id ?? p.reqId ?? "") !== String(reqId)),
+          );
+          syncPermissionViewsForChat(localChat);
+          renderSidebar();
+        }
+        window.WorkbenchInboxPanel?.handleEvent?.({ type: "permission_decided", chatId, reqId });
       },
       refreshChat: (cid) => {
         if (cid) void ensureChatHydrated(cid, { force: true });
@@ -20759,6 +20846,11 @@ function upsertChatInState(chat, { defer = false } = {}) {
       state.chats[idx] = mergeSummaryChatCompat(prev, chat, { timelineStale: Boolean(prev._timelineStale || !isClean) });
     } else if (prev && !prev._summary && Array.isArray(prev.timeline) && (chat._metaOnly || !Array.isArray(chat.timeline))) {
       const merged = { ...prev, ...chat, _summary: false, timeline: prev.timeline };
+      if (Array.isArray(chat.pendingPermissions) && chat.pendingApprovals === undefined && Object.prototype.hasOwnProperty.call(prev, "pendingApprovals")) {
+        setChatPendingPermissions(merged, chat.pendingPermissions);
+      } else if (Array.isArray(chat.pendingApprovals) && chat.pendingPermissions === undefined) {
+        setChatPendingPermissions(merged, chat.pendingApprovals);
+      }
       const resTotal = Number((chat.resourceSummary ?? prev.resourceSummary)?.total || 0);
       if (Array.isArray(prev.resources) && (!Array.isArray(chat.resources) || (chat.resources.length === 0 && resTotal > 0))) {
         merged.resources = prev.resources;
@@ -22811,7 +22903,9 @@ function computeCollabSidebarRowMeta(c, { showMoveAction = false } = {}) {
   const isRecovering = rec?.status === "resuming";
   const isPendingRecovery = Boolean(rec && rec.status !== "resuming");
   const pendingQCount = getChatPendingQuestionCount(c);
-  const showSubRow = busy || pendingQCount > 0 || isRecovering || isPendingRecovery;
+  const pendingPermCount = getChatPendingPermissionCount(c);
+  const pendingTotal = pendingQCount + pendingPermCount;
+  const showSubRow = busy || pendingTotal > 0 || isRecovering || isPendingRecovery;
   const livePreview = showSubRow ? computeCollabRowPreviewText(c) : "";
   const hasUnread = !isActive && Number(c.unreadCount || 0) > 0;
   const timeLabel = c.status === "archived" ? "已归档" : fmtShortAgo(c.updatedAt);
@@ -22821,6 +22915,7 @@ function computeCollabSidebarRowMeta(c, { showMoveAction = false } = {}) {
     showMoveAction ? 1 : 0,
     showSubRow ? 1 : 0,
     pendingQCount,
+    pendingPermCount,
     hasUnread ? 1 : 0,
     busy || isRecovering ? 1 : 0,
     isRecovering ? 1 : 0,
@@ -22906,6 +23001,9 @@ function buildWorkspaceGroupHeader(entry) {
   const isCollapsed = Boolean(state.collapsedWorkspaces?.[entry.id]);
   const wsBusy = chats.some((c) => Boolean(c.busy));
   const wsPendingQ = chats.reduce((acc, c) => acc + getChatPendingQuestionCount(c), 0);
+  const wsPendingPerm = chats.reduce((acc, c) => acc + getChatPendingPermissionCount(c), 0);
+  const wsPendingTotal = wsPendingQ + wsPendingPerm;
+  const wsPendingTip = [wsPendingQ > 0 ? `${wsPendingQ} 个问题` : "", wsPendingPerm > 0 ? `${wsPendingPerm} 项权限` : ""].filter(Boolean).join("、");
   const wsUnread = chats.reduce((acc, c) => {
     const isCurrent =
       (state.activeView?.kind === "chat" && state.activeView.id === c.id) ||
@@ -22915,8 +23013,8 @@ function buildWorkspaceGroupHeader(entry) {
   const activeChatsInWs = chats.filter((c) => c.status !== "archived").length;
   const shownCount = entry.isUngrouped || state.showArchivedChats ? chats.length : activeChatsInWs;
   const collapsedHint = isCollapsed
-    ? wsPendingQ > 0
-      ? `<span class="ws-collapsed-pending" title="${wsPendingQ} 个问题待确认"><span class="status-dot amber"></span>${wsPendingQ}</span>`
+    ? wsPendingTotal > 0
+      ? `<span class="ws-collapsed-pending" title="${esc(wsPendingTip)}待确认"><span class="status-dot amber"></span>${wsPendingTotal}</span>`
       : wsUnread > 0 ? `<span class="count-pill accent">${wsUnread}</span>` : wsBusy ? `<span class="status-dot is-running"></span>` : ""
     : "";
   return {
@@ -23938,7 +24036,7 @@ function handleSseChatMetaDeltaEvent(payload) {
   }
 
   const mods = getWorkbenchModules();
-  const changed = mods?.applyChatMetaDelta ? mods.applyChatMetaDelta(localChat, patch) : (() => {
+  let changed = mods?.applyChatMetaDelta ? mods.applyChatMetaDelta(localChat, patch) : (() => {
     let dirty = false;
     for (const [k, v] of Object.entries(patch)) {
       if (k === "timeline" || k === "_summary" || k === "timelineCount" || k === "checkpointsCount" || v === undefined) continue;
@@ -23958,6 +24056,15 @@ function handleSseChatMetaDeltaEvent(payload) {
     }
     return dirty;
   })();
+  if (patch.pendingPermissions !== undefined && patch.pendingApprovals === undefined && Array.isArray(localChat.pendingPermissions)) {
+    const prevApprovals = localChat.pendingApprovals;
+    setChatPendingPermissions(localChat, localChat.pendingPermissions);
+    if (prevApprovals !== localChat.pendingApprovals) changed = true;
+  } else if (patch.pendingApprovals !== undefined && patch.pendingPermissions === undefined && Array.isArray(localChat.pendingApprovals)) {
+    const prevPerms = localChat.pendingPermissions;
+    setChatPendingPermissions(localChat, localChat.pendingApprovals);
+    if (prevPerms !== localChat.pendingPermissions) changed = true;
+  }
 
   let markedTimelineStale = false;
   if (needsResync) {
@@ -24597,38 +24704,44 @@ function connectSse() {
       const data = JSON.parse(ev.data);
       const cid = String(data?.chatId || data?.request?.chatId || "").trim();
       if (data?.chat && data.chat.id) {
+        if (Array.isArray(data.chat.pendingPermissions) && data.chat.pendingApprovals === undefined && Object.prototype.hasOwnProperty.call(data.chat, "pendingApprovals")) {
+          setChatPendingPermissions(data.chat, data.chat.pendingPermissions);
+        } else if (Array.isArray(data.chat.pendingApprovals) && data.chat.pendingPermissions === undefined) {
+          setChatPendingPermissions(data.chat, data.chat.pendingApprovals);
+        }
         upsertChatInState(data.chat, { defer: false });
+        const savedChat = state.chats.find((c) => c.id === data.chat.id) || data.chat;
+        syncPermissionViewsForChat(savedChat);
       } else if (cid) {
         const localChat = state.chats.find((c) => c.id === cid);
         if (localChat) {
-          const cur = Array.isArray(localChat.pendingPermissions) ? [...localChat.pendingPermissions] : [];
+          const cur = getChatPendingPermissionsSource(localChat);
           if (type === "permission_requested" && data?.request?.id) {
-            if (!cur.some((p) => p && p.id === data.request.id)) {
-              cur.push(data.request);
-              localChat.pendingPermissions = cur;
-            }
+            const rid = String(data.request.id);
+            const existingIdx = cur.findIndex((p) => p && String(p.id ?? p.reqId ?? "") === rid);
+            if (existingIdx >= 0) cur[existingIdx] = data.request;
+            else cur.push(data.request);
+            setChatPendingPermissions(localChat, cur);
           } else if (type === "permission_decided" || type === "permission_timeout") {
             const rid = String(data?.reqId || data?.request?.id || "");
-            if (rid) localChat.pendingPermissions = cur.filter((p) => p && p.id !== rid);
+            if (rid) setChatPendingPermissions(localChat, cur.filter((p) => p && String(p.id ?? p.reqId ?? "") !== rid));
           } else if (type === "permission_cancelled") {
-            localChat.pendingPermissions = [];
+            const rid = String(data?.reqId || data?.request?.id || "");
+            setChatPendingPermissions(localChat, rid ? cur.filter((p) => p && String(p.id ?? p.reqId ?? "") !== rid) : []);
           }
-          if (state.activeView?.kind === "chat" && state.activeView.id === cid) {
-            syncPermissionDockForContainer(document.getElementById("primaryPane"), localChat);
-          }
-          if (state.splitView && state.secondaryView?.kind === "chat" && state.secondaryView.id === cid) {
-            syncPermissionDockForContainer(document.getElementById("secondaryPane"), localChat);
-          }
+          syncPermissionViewsForChat(localChat);
           renderSidebar();
         }
       }
       if (type === "permission_requested" && data?.request?.id) {
+        const riskRaw = String(data.request.riskLevel || "high").trim().toLowerCase();
+        const isHighRisk = riskRaw === "critical" || riskRaw === "high";
         notifyNativeDesktopForInboxItems([
           {
             id: `perm:${data.request.id}`,
             type: "pending_approval",
-            priority: "critical",
-            title: `高危操作待审批 (${data.request.memberLabel || "助手"})`,
+            priority: isHighRisk ? "critical" : "normal",
+            title: `${isHighRisk ? "高危操作待审批" : "工具权限待确认"} (${data.request.memberLabel || "助手"})`,
             summary: data.request.summary || data.request.reason || "等待人工确认",
             chatId: cid,
           },

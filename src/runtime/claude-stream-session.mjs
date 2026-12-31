@@ -11,6 +11,15 @@ import {
   upsertCapturedAskUserQuestion,
 } from "../agy-pool.mjs";
 import { StreamDeltaAccumulator, extractClaudeStreamDelta } from "./stream-delta-parser.mjs";
+import { cancelTurnApprovalWaits } from "./permission-broker.mjs";
+import {
+  buildClaudePersistentArgs,
+  handleClaudeControlRequest,
+  mapClaudeToolName,
+  mapClaudeToolParams,
+} from "./claude-permission-protocol.mjs";
+
+export { buildClaudePersistentArgs };
 
 const MAX_WORKLOG_ENTRIES = 48;
 const VALID_EFFORT_SET = new Set([
@@ -28,22 +37,11 @@ const VALID_EFFORT_SET = new Set([
 const CLAUDE_DIRTY_ENV_KEYS = new Set(["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"]);
 
 const CLAUDE_INCOMPATIBLE_RE =
-  /unknown option|unrecognized option|unexpected argument|invalid option|invalid value.*stream-json|--input-format|--include-partial-messages|not supported.*stream-json/i;
+  /unknown option|unrecognized option|unexpected argument|invalid option|invalid value.*stream-json|--input-format|--include-partial-messages|--permission-prompt-tool|not supported.*stream-json/i;
 
 function normalizeEffort(effort) {
   const e = String(effort || "").trim().toLowerCase();
   return VALID_EFFORT_SET.has(e) ? e : "";
-}
-
-function mapPermissionModeForClaude(permissionMode = "") {
-  const norm = String(permissionMode || "").trim().toLowerCase();
-  if (!norm) return "";
-  if (norm === "readonly" || norm === "plan") return "plan";
-  if (norm === "safe_auto" || norm === "acceptedits" || norm === "accept-edits") return "acceptEdits";
-  if (norm === "full_auto" || norm === "bypass" || norm === "bypasspermissions") return "bypassPermissions";
-  if (norm === "auto" || norm === "manual") return norm;
-  if (norm === "dontask") return "dontAsk";
-  return "";
 }
 
 function sanitizeClaudeSpawnEnv(baseEnv = process.env, overrideEnv = null) {
@@ -121,92 +119,8 @@ function extractTextContent(content) {
     .join("\n");
 }
 
-function mapClaudeToolName(name) {
-  const n = String(name || "").trim();
-  const lower = n.toLowerCase();
-  if (lower === "bash") return "run_command";
-  if (lower === "read") return "read_file";
-  if (lower === "write") return "write_file";
-  if (lower === "edit" || lower === "multiedit") return "edit_file";
-  if (lower === "grep" || lower === "glob") return "grep_search";
-  if (lower === "ls") return "list_dir";
-  return n || "tool";
-}
-
-function mapClaudeToolParams(name, input = {}) {
-  const inp = input && typeof input === "object" ? input : {};
-  const mapped = mapClaudeToolName(name);
-  if (mapped === "run_command") {
-    return { ...inp, CommandLine: inp.command ?? inp.CommandLine ?? "" };
-  }
-  if (mapped === "read_file" || mapped === "write_file" || mapped === "edit_file") {
-    return {
-      ...inp,
-      Path: inp.file_path ?? inp.path ?? inp.Path ?? "",
-      Target: inp.old_string ?? inp.Target ?? "",
-      Replacement: inp.new_string ?? inp.Replacement ?? "",
-      Content: inp.content ?? inp.Content ?? "",
-    };
-  }
-  if (mapped === "grep_search") {
-    return { ...inp, Pattern: inp.pattern ?? inp.query ?? "", SearchPath: inp.path ?? "" };
-  }
-  return inp;
-}
-
 export function isClaudePersistentIncompatibleError(text = "") {
   return CLAUDE_INCOMPATIBLE_RE.test(String(text || ""));
-}
-
-/**
- * Build CLI arguments for persistent Claude Code streaming session.
- */
-export function buildClaudePersistentArgs({
-  model = "",
-  effort = "",
-  permissionMode = "",
-  resumeId = "",
-  addDirs = [],
-  extraArgs = [],
-} = {}) {
-  const args = [
-    "-p",
-    "--input-format",
-    "stream-json",
-    "--output-format",
-    "stream-json",
-    "--include-partial-messages",
-    "--verbose",
-  ];
-  const cleanResume = String(resumeId || "").trim();
-  if (cleanResume) {
-    args.push("--resume", cleanResume);
-  }
-  const cleanModel = String(model || "").trim();
-  if (cleanModel) {
-    args.push("--model", cleanModel);
-  }
-  const cleanEffort = normalizeEffort(effort);
-  if (cleanEffort && cleanEffort !== "none") {
-    args.push("--effort", cleanEffort);
-  }
-  const claudePerm = mapPermissionModeForClaude(permissionMode);
-  if (claudePerm) {
-    args.push("--permission-mode", claudePerm);
-  }
-  if (Array.isArray(addDirs) && addDirs.length > 0) {
-    const seen = new Set();
-    for (const rawDir of addDirs) {
-      const cleanDir = String(rawDir || "").trim();
-      if (!cleanDir || seen.has(cleanDir)) continue;
-      seen.add(cleanDir);
-      args.push("--add-dir", cleanDir);
-    }
-  }
-  if (Array.isArray(extraArgs) && extraArgs.length > 0) {
-    args.push(...extraArgs.map((a) => String(a)));
-  }
-  return args;
 }
 
 /**
@@ -225,6 +139,7 @@ export class ClaudeStreamSession {
     model = "",
     effort = "",
     permissionMode = "",
+    permissionProfile = "",
     resumeId = "",
     addDirs = [],
     extraArgs = [],
@@ -232,6 +147,8 @@ export class ClaudeStreamSession {
     initReadyDelayMs = 80,
     waitForInit = "auto",
     onConversationId = null,
+    interactivePermission = false,
+    onPermissionRequest = null,
     spawnFn = spawn,
   } = {}) {
     this.provider = "claude";
@@ -241,6 +158,7 @@ export class ClaudeStreamSession {
     this.model = String(model || "").trim();
     this.effort = normalizeEffort(effort);
     this.permissionMode = String(permissionMode || "").trim();
+    this.permissionProfile = String(permissionProfile || "").trim();
     this._resumeId = String(resumeId || "").trim();
     this.addDirs = Array.isArray(addDirs) ? addDirs.map((d) => String(d || "").trim()).filter(Boolean) : [];
     this.extraArgs = Array.isArray(extraArgs) ? extraArgs.map((a) => String(a)) : [];
@@ -250,14 +168,19 @@ export class ClaudeStreamSession {
           model: this.model,
           effort: this.effort,
           permissionMode: this.permissionMode,
+          permissionProfile: this.permissionProfile,
           resumeId: this._resumeId,
           addDirs: this.addDirs,
           extraArgs: this.extraArgs,
+          interactivePermission,
+          onPermissionRequest,
         });
     this.initTimeoutMs = Math.max(100, Number(initTimeoutMs) || 30000);
     this.initReadyDelayMs = Math.max(0, Number(initReadyDelayMs ?? 80));
     this._waitForInit = waitForInit;
     this._onConversationId = typeof onConversationId === "function" ? onConversationId : null;
+    this._onPermissionRequest = typeof onPermissionRequest === "function" ? onPermissionRequest : null;
+    this.interactivePermission = Boolean(interactivePermission || this._onPermissionRequest);
     this._spawnFn = typeof spawnFn === "function" ? spawnFn : spawn;
 
     this.child = null;
@@ -355,6 +278,18 @@ export class ClaudeStreamSession {
       if (obj.model) this.model = String(obj.model).trim();
       this.ready = true;
       this._settleInit?.(null);
+      return;
+    }
+
+    if (type === "control_request") {
+      handleClaudeControlRequest({
+        obj,
+        getPendingTurn: () => this._pendingTurn,
+        onPermissionRequest: this._onPermissionRequest,
+        writeObject: (msg) => { if (this.child?.stdin?.writable) this.child.stdin.write(JSON.stringify(msg) + "\n"); },
+        emitProgress: (p, fields) => this._emitProgress(p, fields),
+        resumeTimers: (p) => { p.armTurnTimer?.(); p.resetIdleTimer?.(); },
+      });
       return;
     }
 
@@ -636,6 +571,7 @@ export class ClaudeStreamSession {
     // 4. Turn completion — resolve current turn while keeping the process alive for Turn N+1!
     if (type === "result") {
       this._pendingTurn = null;
+      cancelTurnApprovalWaits(pending, "turn completed");
       if (pending.timer) clearTimeout(pending.timer);
       if (pending.idleTimer) clearTimeout(pending.idleTimer);
 
@@ -845,6 +781,7 @@ export class ClaudeStreamSession {
         if (this._pendingTurn) {
           const pending = this._pendingTurn;
           this._pendingTurn = null;
+          cancelTurnApprovalWaits(pending, wrapped.message);
           if (pending.timer) clearTimeout(pending.timer);
           if (pending.idleTimer) clearTimeout(pending.idleTimer);
           wrapped.workLog = pending.workLog.slice(-MAX_WORKLOG_ENTRIES);
@@ -888,6 +825,7 @@ export class ClaudeStreamSession {
         if (this._pendingTurn) {
           const pending = this._pendingTurn;
           this._pendingTurn = null;
+          cancelTurnApprovalWaits(pending, err.message);
           if (pending.timer) clearTimeout(pending.timer);
           if (pending.idleTimer) clearTimeout(pending.idleTimer);
           err.workLog = pending.workLog.slice(-MAX_WORKLOG_ENTRIES);
@@ -904,7 +842,7 @@ export class ClaudeStreamSession {
   async sendTurn(
     prompt,
     timeoutMs = 120000,
-    { onProgress = null, onConversationId = null, onActivity = null, idleTimeoutMs = 0 } = {},
+    { onProgress = null, onConversationId = null, onActivity = null, onPermissionRequest = null, idleTimeoutMs = 0 } = {},
   ) {
     this._startingTurn += 1;
     let startReleased = false;
@@ -933,9 +871,16 @@ export class ClaudeStreamSession {
         timer: null,
         idleTimer: null,
         resetIdleTimer: null,
+        armTurnTimer: null,
+        remainingTimeoutMs: timeoutMs > 0 ? timeoutMs : 0,
+        timerArmedAt: 0,
+        waitingForApproval: false,
+        approvalWaitCount: 0,
+        approvalAborts: new Set(),
         onProgress: typeof onProgress === "function" ? onProgress : null,
         onConversationId: convListener,
         onActivity: typeof onActivity === "function" ? onActivity : null,
+        onPermissionRequest: typeof onPermissionRequest === "function" ? onPermissionRequest : this._onPermissionRequest,
         accumulator: new StreamDeltaAccumulator(),
         workLog: [],
         planSteps: null,
@@ -953,30 +898,39 @@ export class ClaudeStreamSession {
       };
 
       if (timeoutMs > 0) {
-        pending.timer = setTimeout(() => {
-          if (this._pendingTurn === pending) {
-            this._pendingTurn = null;
-            if (pending.idleTimer) clearTimeout(pending.idleTimer);
-            this.close({ immediate: true });
-            const err = new Error(`claude stream-json turn timed out after ${timeoutMs}ms`);
-            err.timedOut = true;
-            err.workLog = pending.workLog.slice(-MAX_WORKLOG_ENTRIES);
-            err.planSteps = Array.isArray(pending.planSteps) ? pending.planSteps.map((s) => ({ ...s })) : [];
-            err.pendingAskUserQuestions = finalizePendingAskUserQuestions(pending.askUserQuestions);
-            err.usage = this._computeTurnUsage(pending, null);
-            if (this.conversationId) err.conversationId = this.conversationId;
-            reject(err);
-          }
-        }, timeoutMs);
-        pending.timer.unref?.();
+        pending.armTurnTimer = () => {
+          if (pending.timer) clearTimeout(pending.timer);
+          if (pending.waitingForApproval || pending.remainingTimeoutMs <= 0) return;
+          pending.timerArmedAt = Date.now();
+          pending.timer = setTimeout(() => {
+            if (this._pendingTurn === pending) {
+              this._pendingTurn = null;
+              cancelTurnApprovalWaits(pending, "turn timed out");
+              if (pending.idleTimer) clearTimeout(pending.idleTimer);
+              this.close({ immediate: true });
+              const err = new Error(`claude stream-json turn timed out after ${timeoutMs}ms`);
+              err.timedOut = true;
+              err.workLog = pending.workLog.slice(-MAX_WORKLOG_ENTRIES);
+              err.planSteps = Array.isArray(pending.planSteps) ? pending.planSteps.map((s) => ({ ...s })) : [];
+              err.pendingAskUserQuestions = finalizePendingAskUserQuestions(pending.askUserQuestions);
+              err.usage = this._computeTurnUsage(pending, null);
+              if (this.conversationId) err.conversationId = this.conversationId;
+              reject(err);
+            }
+          }, pending.remainingTimeoutMs);
+          pending.timer.unref?.();
+        };
+        pending.armTurnTimer();
       }
 
       if (idleTimeoutMs > 0) {
         pending.resetIdleTimer = () => {
+          if (pending.waitingForApproval) return;
           if (pending.idleTimer) clearTimeout(pending.idleTimer);
           pending.idleTimer = setTimeout(() => {
             if (this._pendingTurn === pending) {
               this._pendingTurn = null;
+              cancelTurnApprovalWaits(pending, "turn idle timed out");
               if (pending.timer) clearTimeout(pending.timer);
               this.close({ immediate: true });
               const err = new Error(`claude stream-json turn idle timeout after ${idleTimeoutMs}ms`);
@@ -1025,6 +979,7 @@ export class ClaudeStreamSession {
     const pending = this._pendingTurn;
     if (pending) {
       this._pendingTurn = null;
+      cancelTurnApprovalWaits(pending, reason);
       if (pending.timer) clearTimeout(pending.timer);
       if (pending.idleTimer) clearTimeout(pending.idleTimer);
       const err = new Error(reason);

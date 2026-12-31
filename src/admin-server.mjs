@@ -2768,8 +2768,10 @@ export function createAdminServer(options = {}) {
     if (evType === "permission_requested" && ev.request?.id) {
       const reqRecord = ev.request;
       const reqChatId = String(ev.chatId || reqRecord.chatId || "").trim();
+      const risk = String(reqRecord.riskLevel || reqRecord.risk || "high").trim().toLowerCase();
+      const isHighRisk = risk === "critical" || risk === "high";
       notifyDesktop({
-        title: `高危操作待审批 (${reqRecord.memberLabel || "助手"})`,
+        title: `${isHighRisk ? "高危操作待审批" : "工具权限待确认"} (${reqRecord.memberLabel || "助手"})`,
         subtitle: getChatTitleForNotify(reqChatId, ev.chatTitle),
         body: reqRecord.summary || reqRecord.reason || "等待人工确认",
         chatId: reqChatId,
@@ -2785,7 +2787,7 @@ export function createAdminServer(options = {}) {
         type: evType,
         memberId: reqRec.memberId || "",
         memberLabel: reqRec.memberLabel || "",
-        risk: reqRec.risk || "",
+        risk: reqRec.riskLevel || reqRec.risk || "",
         decision: ev.decision || ev.result?.decision || "",
         reason: ev.reason || "",
       });

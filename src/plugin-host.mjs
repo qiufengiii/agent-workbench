@@ -500,9 +500,8 @@ export class PluginHost {
           buildPromptHints: typeof extDef.buildPromptHints === "function" ? extDef.buildPromptHints : null,
           buildRoleRules: typeof extDef.buildRoleRules === "function" ? extDef.buildRoleRules : null,
           getRepoRoleRules: typeof extDef.getRepoRoleRules === "function" ? extDef.getRepoRoleRules : null,
-          repoRoleRules: Array.isArray(extDef.repoRoleRules)
-            ? extDef.repoRoleRules.filter((r) => r && typeof r === "object").map((r) => ({ ...r }))
-            : [],
+          repoRoleRules: Array.isArray(extDef.repoRoleRules) ? extDef.repoRoleRules.filter((r) => r && typeof r === "object").map((r) => ({ ...r })) : [],
+          permissionPolicy: extDef.permissionPolicy && typeof extDef.permissionPolicy === "object" ? extDef.permissionPolicy : null,
           onChatEvent: typeof extDef.onChatEvent === "function" ? extDef.onChatEvent : null,
           _order: ++host._regSeq,
         };

@@ -163,6 +163,7 @@ test("ClaudeStreamSession keeps single process alive across multiple turns and e
     model: "claude-sonnet-4-5",
     permissionMode: "full_auto",
     cwd: os.tmpdir(),
+    waitForInit: true,
     spawnFn: makeScriptSpawnFn(scriptPath, (info) => spawnedCalls.push(info)),
   });
   t.after(() => session.closeAndWait({ immediate: true }));

@@ -28,6 +28,7 @@ export function buildProfileKey({
   model = "",
   effort = "",
   permissionMode = "",
+  permissionProfile = "",
   addDirs = [],
   bin = "",
   extraArgs = [],
@@ -37,21 +38,16 @@ export function buildProfileKey({
   const m = String(model || "").trim();
   const e = String(effort || "").trim().toLowerCase();
   const pm = String(permissionMode || "").trim().toLowerCase();
+  const pp = String(permissionProfile || "").trim().toLowerCase();
   const b = String(bin || "").trim();
 
   const dirSet = new Set();
-  if (Array.isArray(addDirs)) {
-    for (const rawDir of addDirs) {
-      const normalized = normalizeDirPath(rawDir);
-      if (normalized) dirSet.add(normalized);
-    }
+  for (const rawDir of Array.isArray(addDirs) ? addDirs : []) {
+    const normalized = normalizeDirPath(rawDir);
+    if (normalized) dirSet.add(normalized);
   }
   const d = [...dirSet].sort();
-
-  const payload = { p, c, m, e, pm, d, b };
-  if (Array.isArray(extraArgs) && extraArgs.length > 0) {
-    payload.x = extraArgs.map((a) => String(a));
-  }
+  const payload = { p, c, m, e, pm, d, b, ...(pp ? { pp } : {}), ...(Array.isArray(extraArgs) && extraArgs.length > 0 ? { x: extraArgs.map(String) } : {}) };
   return JSON.stringify(payload);
 }
 

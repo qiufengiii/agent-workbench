@@ -49,12 +49,14 @@ export function detectZombieBusyReason({
     };
   }
   const initializingSession = Boolean(session && session.alive !== false && session.ready === false);
+  const waitingForApproval = Boolean(rt?.waitingForApproval === true);
   if (
     rt?.busy &&
     rt?.inTurn &&
     !rt?.depsWarming &&
     !rt?.preparingTurn &&
     !initializingSession &&
+    !waitingForApproval &&
     session &&
     session.hasPendingTurn === false &&
     silentMs >= graceMs
@@ -70,7 +72,7 @@ export function detectZombieBusyReason({
       isOrphanedLock: false,
     };
   }
-  if (isOrphanedDrainingLock(rt, isDraining, now, graceMs) && silentMs >= graceMs) {
+  if (!waitingForApproval && isOrphanedDrainingLock(rt, isDraining, now, graceMs) && silentMs >= graceMs) {
     return {
       reason: "检测到成员持有排空锁但未处于运行态（状态失同步）",
       isOrphanedLock: true,
@@ -135,6 +137,7 @@ export function resetRuntimeForZombieRecovery(
   targetRt.lastActivity = "";
   targetRt.liveWorkLog = [];
   targetRt.depsWarming = false;
+  targetRt.waitingForApproval = false;
   targetRt.activeBatchId = null;
   targetRt.activeTaskId = "";
   targetRt.lastProgressAt = 0;

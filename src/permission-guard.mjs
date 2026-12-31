@@ -1,5 +1,23 @@
 import os from "node:os";
 import path from "node:path";
+import {
+  EXTENDED_READONLY_GIT_SUBCMDS,
+  EXTENDED_READONLY_TOOLS,
+  evaluatePeerReviewShellCommand,
+  evaluatePluginCommandPolicies,
+  extractScopedWritePaths,
+  getSortOutputInfo,
+  hasUnquotedShellWriteSyntax,
+  isPathInside,
+  isPeerReviewProfile,
+  isReadOnlyAwkArgs,
+  isReadOnlyGitSubcommand,
+  matchesDangerousPattern,
+  stripEnvAssignments,
+  stripSafeRedirectsFromTokens,
+  tokenizeShellSegment,
+  unwrapEnvTokens,
+} from "./collab/peer-review-policy.mjs";
 
 export const PERMISSION_MODES = Object.freeze(["readonly", "safe_auto", "full_auto"]);
 export const RISK_LEVELS = Object.freeze(["low", "medium", "high", "critical"]);
@@ -28,6 +46,7 @@ const READONLY_TOOLS = new Set([
   "todo_write",
   "todowrite",
   "update_plan",
+  ...EXTENDED_READONLY_TOOLS,
 ]);
 
 const WRITE_TOOLS = new Set([
@@ -86,15 +105,12 @@ const READONLY_SHELL_CMDS = new Set([
   "uname",
   "whoami",
   "id",
-  "env",
   "printenv",
   "echo",
   "printf",
   "date",
   "tree",
   "jq",
-  "awk",
-  "sort",
   "uniq",
   "cut",
   "tr",
@@ -131,6 +147,7 @@ const READONLY_GIT_SUBCMDS = new Set([
   "cat-file",
   "check-ignore",
   "merge-base",
+  ...EXTENDED_READONLY_GIT_SUBCMDS,
 ]);
 
 const DANGEROUS_COMMAND_PATTERNS = [
@@ -273,31 +290,24 @@ function splitShellSegments(command) {
   return segments;
 }
 
-function hasUnquotedShellWriteSyntax(command) {
-  const src = String(command || "");
-  let quote = "";
-  let escaped = false;
-  for (let i = 0; i < src.length; i++) {
-    const ch = src[i];
-    if (escaped) {
-      escaped = false;
-      continue;
-    }
-    if (ch === "\\" && quote !== "'") {
-      escaped = true;
-      continue;
-    }
-    if (quote) {
-      if (ch === quote) quote = "";
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      continue;
-    }
-    if (ch === ">" || ch === "`") return true;
-    if (ch === "$" && src[i + 1] === "(") return true;
-    if (ch === "<" && src[i + 1] === "(") return true;
+function isReadOnlyShellSegment(seg) {
+  const uw = unwrapEnvTokens(stripSafeRedirectsFromTokens(tokenizeShellSegment(seg)));
+  if (uw.unsafe || uw.hasUnsafeEnv) return false;
+  if (uw.isEnvOnly) return true;
+  const { head: rawHead, rest: rawRest } = stripEnvAssignments(uw.tokens);
+  if (!rawHead) return true;
+  const head = path.basename(rawHead).toLowerCase();
+  const rest = rawRest.map((t) => t.replace(/^["']|["']$/g, ""));
+  if (READONLY_SHELL_CMDS.has(head)) return true;
+  if (head === "sort") return !getSortOutputInfo(rest).unsafe;
+  if (head === "awk") return isReadOnlyAwkArgs(rest);
+  if (head === "sed") return !rest.some((a) => a === "-i" || a.startsWith("-i") || a === "--in-place");
+  if (head === "find") return !rest.some((a) => ["-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fls"].includes(a));
+  if (head === "git") return isReadOnlyGitSubcommand(rest, READONLY_GIT_SUBCMDS);
+  if ((head === "node" || head === "npm" || head === "python3" || head === "python") && rest.length === 1 && (rest[0] === "-v" || rest[0] === "--version")) return true;
+  if (head === "gh" || head === "glab") {
+    const joined = rest.join(" ").toLowerCase();
+    return /\b(?:get|list|status|checks|comments|search|view|diff|read|help|--help)\b/.test(joined) && !/\b(?:send|merge|create|delete|update|put|post|edit|close|comment|review)\b/.test(joined);
   }
   return false;
 }
@@ -306,110 +316,8 @@ export function isReadOnlyShellCommand(command) {
   const cmd = String(command || "").trim();
   if (!cmd) return true;
   if (hasUnquotedShellWriteSyntax(cmd)) return false;
-
   const segments = splitShellSegments(cmd);
-  if (segments.length === 0) return true;
-
-  for (const seg of segments) {
-    // Strip leading ENV=value assignments
-    const tokens = seg.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) || [];
-    let idx = 0;
-    while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx])) {
-      idx++;
-    }
-    if (idx >= tokens.length) continue;
-    const head = path.basename(tokens[idx].replace(/^["']|["']$/g, "")).toLowerCase();
-    const rest = tokens.slice(idx + 1).map((t) => t.replace(/^["']|["']$/g, ""));
-
-    if (READONLY_SHELL_CMDS.has(head)) continue;
-
-    if (head === "sed") {
-      if (rest.some((a) => a === "-i" || a.startsWith("-i") || a === "--in-place")) return false;
-      continue;
-    }
-    if (head === "find") {
-      if (rest.some((a) => ["-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fls"].includes(a))) {
-        return false;
-      }
-      continue;
-    }
-    if (head === "git") {
-      // Skip git global options like -C <dir>, --no-pager, -c k=v
-      let gIdx = 0;
-      while (gIdx < rest.length && rest[gIdx].startsWith("-")) {
-        const flag = rest[gIdx];
-        gIdx += flag === "-C" || flag === "-c" || flag === "--git-dir" || flag === "--work-tree" ? 2 : 1;
-      }
-      const sub = (rest[gIdx] || "").toLowerCase();
-      if (!sub || READONLY_GIT_SUBCMDS.has(sub)) continue;
-      if (sub === "branch") {
-        const branchArgs = rest.slice(gIdx + 1);
-        const mutating = branchArgs.some((a) => /^-(?:d|D|m|M|c|C|f)$/.test(a) || a === "--delete" || a === "--move");
-        if (!mutating && branchArgs.every((a) => a.startsWith("-") || a === "")) continue;
-        return false;
-      }
-      if (sub === "remote") {
-        const rSub = rest[gIdx + 1] || "";
-        if (!rSub || rSub === "-v" || rSub === "--verbose" || rSub === "show") continue;
-        return false;
-      }
-      if (sub === "stash" && rest[gIdx + 1] === "list") continue;
-      if (sub === "tag" && (rest.length === gIdx + 1 || rest.includes("-l") || rest.includes("--list"))) continue;
-      return false;
-    }
-    if ((head === "node" || head === "npm" || head === "python3" || head === "python") && rest.length === 1 && (rest[0] === "-v" || rest[0] === "--version")) {
-      continue;
-    }
-    if (head === "gh" || head === "glab") {
-      const joined = rest.join(" ").toLowerCase();
-      if (/\b(?:get|list|status|checks|comments|search|view|diff|read|help|--help)\b/.test(joined) && !/\b(?:send|merge|create|delete|update|put|post|edit|close|comment|review)\b/.test(joined)) {
-        continue;
-      }
-      return false;
-    }
-    return false;
-  }
-  return true;
-}
-
-function extractCommandWritePaths(command) {
-  const paths = [];
-  const src = String(command || "");
-  // 1. Output redirection targets: > /path or >> /path (ignoring /dev/null and fd redirects like 2>&1)
-  const redirRe = /(?:^|[^0-9&])>>?\s*(?!&\d)(?:"([^"]+)"|'([^']+)'|([^\s;|&]+))/g;
-  let m;
-  while ((m = redirRe.exec(src)) !== null) {
-    const p = (m[1] || m[2] || m[3] || "").trim();
-    if (p && p !== "/dev/null") paths.push(p);
-  }
-  // 2. tee target paths
-  const teeRe = /\btee\s+(?:-[a-zA-Z]+\s+)*(?:"([^"]+)"|'([^']+)'|([^\s;|&]+))/g;
-  while ((m = teeRe.exec(src)) !== null) {
-    const p = (m[1] || m[2] || m[3] || "").trim();
-    if (p && !p.startsWith("-") && p !== "/dev/null") paths.push(p);
-  }
-  // 3. File-mutating commands targeting explicit paths (rm, mv, cp, touch, mkdir, chmod, chown)
-  const segments = splitShellSegments(src);
-  for (const seg of segments) {
-    const tokens = seg.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) || [];
-    let idx = 0;
-    while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx])) idx++;
-    if (idx >= tokens.length) continue;
-    const head = path.basename(tokens[idx].replace(/^["']|["']$/g, "")).toLowerCase();
-    if (["rm", "mv", "cp", "touch", "mkdir", "chmod", "chown", "ln", "truncate"].includes(head)) {
-      const argPaths = tokens
-        .slice(idx + 1)
-        .map((t) => t.replace(/^["']|["']$/g, ""))
-        .filter((t) => t && !t.startsWith("-"));
-      // For mv/cp/ln the destination is the last argument; for rm/touch/mkdir/chmod all path args are mutated
-      if (["mv", "cp", "ln"].includes(head) && argPaths.length >= 2) {
-        paths.push(argPaths[argPaths.length - 1]);
-      } else {
-        paths.push(...argPaths);
-      }
-    }
-  }
-  return paths;
+  return segments.every((seg) => isReadOnlyShellSegment(seg));
 }
 
 function globToRegex(pattern) {
@@ -679,8 +587,14 @@ export class PermissionGuard {
   evaluateAction({
     chatId = "",
     memberId = "",
+    memberRole = "",
+    memberReviewMode = "",
+    permissionProfile = "",
     cwd = process.cwd(),
     allowedRoots = [],
+    protectedPaths = [],
+    extraReadRoots = [],
+    pluginCommandPolicies = [],
     mode = "safe_auto",
     toolName = "",
     command = "",
@@ -694,8 +608,11 @@ export class PermissionGuard {
     const cleanTarget = String(targetPath || "").trim();
     const effectiveCwd = expandHome(cwd) || process.cwd();
     const roots = [effectiveCwd, ...(Array.isArray(allowedRoots) ? allowedRoots : [])].filter(Boolean);
+    const cleanProtectedPaths = (Array.isArray(protectedPaths) ? protectedPaths : []).filter(Boolean);
+    void extraReadRoots; // Read-only roots are intentionally excluded from writable `roots`.
     const resolvedTargetPath = cleanTarget ? resolveTargetPath(cleanTarget, effectiveCwd) : "";
     const summary = buildActionSummary({ toolName: cleanTool, command: cleanCmd, targetPath: cleanTarget });
+    const isPeerReview = normMode === "readonly" && isPeerReviewProfile({ memberReviewMode, permissionProfile });
 
     const isShell = SHELL_TOOLS.has(lowerTool) || (!cleanTool && Boolean(cleanCmd));
     const isWriteTool = WRITE_TOOLS.has(lowerTool);
@@ -711,7 +628,7 @@ export class PermissionGuard {
     // Check dangerous command patterns first
     if (cleanCmd) {
       for (const pat of DANGEROUS_COMMAND_PATTERNS) {
-        if (pat.re.test(cleanCmd)) {
+        if (matchesDangerousPattern(pat, cleanCmd, splitShellSegments)) {
           isHighRisk = true;
           riskLevel = pat.riskLevel;
           category = pat.category;
@@ -719,11 +636,13 @@ export class PermissionGuard {
           break;
         }
       }
-      // Also check shell command write/delete targets outside workspace
+      // Also check shell command write/delete targets outside workspace or inside protectedPaths
       if (!isHighRisk) {
-        const writePaths = extractCommandWritePaths(cleanCmd);
-        for (const wp of writePaths) {
-          const resolvedWp = resolveTargetPath(wp, effectiveCwd);
+        const writePaths = extractScopedWritePaths(cleanCmd, effectiveCwd, splitShellSegments, READONLY_GIT_SUBCMDS);
+        for (const resolvedWp of writePaths) {
+          if (cleanProtectedPaths.length > 0 && isPathInside(resolvedWp, cleanProtectedPaths)) {
+            return { decision: "deny", allowed: false, requiresApproval: false, denied: true, mode: normMode, riskLevel: "high", category: "protected_path", reason: `硬拒绝修改/删除受保护路径: ${resolvedWp}`, matchedRule: null, suggestedRule: null, auditLogged: false, summary };
+          }
           if (resolvedWp && !isPathInsideRoots(resolvedWp, roots)) {
             isHighRisk = true;
             riskLevel = "high";
@@ -734,6 +653,11 @@ export class PermissionGuard {
           }
         }
       }
+    }
+
+    // Hard-deny write tools targeting protectedPaths regardless of mode or allow rules
+    if (isWriteTool && resolvedTargetPath && cleanProtectedPaths.length > 0 && isPathInside(resolvedTargetPath, cleanProtectedPaths)) {
+      return { decision: "deny", allowed: false, requiresApproval: false, denied: true, mode: normMode, riskLevel: "high", category: "protected_path", reason: `硬拒绝写入受保护路径: ${resolvedTargetPath}`, matchedRule: null, suggestedRule: null, auditLogged: false, summary };
     }
 
     // Check write tool targeting outside workspace
@@ -771,6 +695,25 @@ export class PermissionGuard {
           auditLogged: false,
           summary,
         };
+      }
+    }
+
+    // Hard-deny peer_review write tools, high-risk commands, and shell verdicts before session/global allow rules
+    if (isPeerReview) {
+      if (isWriteTool || isHighRisk) {
+        const blockedReason = isWriteTool
+          ? `peer_review 模式硬拒绝写文件操作 (${cleanTool}${cleanTarget ? `: ${cleanTarget}` : ""})`
+          : `peer_review 模式硬拒绝高危命令: ${reason}`;
+        return { decision: "deny", allowed: false, requiresApproval: false, denied: true, mode: normMode, riskLevel: isHighRisk ? riskLevel : "medium", category: isHighRisk ? category : "peer_review_denied", reason: blockedReason, matchedRule: null, suggestedRule: null, auditLogged: false, summary };
+      }
+      if (isShell && cleanCmd) {
+        const prRes = evaluatePeerReviewShellCommand({
+          command: cleanCmd, effectiveCwd, roots, protectedPaths: cleanProtectedPaths,
+          pluginCommandPolicies, memberRole, memberReviewMode,
+          splitSegments: splitShellSegments, isReadOnlySegment: isReadOnlyShellSegment,
+          readonlyGitSubcmds: READONLY_GIT_SUBCMDS,
+        });
+        return { ...prRes, mode: normMode, matchedRule: null, suggestedRule: null, auditLogged: false, summary };
       }
     }
 
@@ -829,21 +772,35 @@ export class PermissionGuard {
           summary,
         };
       }
-      if (isShell && cleanCmd && !isHighRisk && isReadOnlyShellCommand(cleanCmd)) {
-        return {
-          decision: "allow",
-          allowed: true,
-          requiresApproval: false,
-          denied: false,
-          mode: normMode,
-          riskLevel: "low",
-          category: "readonly_command",
-          reason: "只读模式允许只读命令",
-          matchedRule: null,
-          suggestedRule: null,
-          auditLogged: false,
-          summary,
-        };
+      if (isShell && cleanCmd && !isHighRisk) {
+        if (!hasUnquotedShellWriteSyntax(cleanCmd)) {
+          const segs = splitShellSegments(cleanCmd);
+          const fullPlugin = evaluatePluginCommandPolicies(pluginCommandPolicies, {
+            command: cleanCmd, segments: segs, fullCommand: cleanCmd, allSegments: segs, mode: "readonly", memberRole, memberReviewMode, permissionProfile,
+          });
+          if (fullPlugin?.decision === "deny") {
+            return { decision: "deny", allowed: false, requiresApproval: false, denied: true, mode: normMode, riskLevel: "medium", category: fullPlugin.category || "plugin_denied", reason: fullPlugin.reason || `只读模式插件策略拦截: ${summary}`, matchedRule: null, suggestedRule: null, auditLogged: false, summary };
+          }
+          let allSegsAllowed = segs.length > 0;
+          let deniedSeg = null;
+          for (const seg of segs) {
+            const uw = unwrapEnvTokens(stripSafeRedirectsFromTokens(tokenizeShellSegment(seg)));
+            if (uw.unsafe || uw.hasUnsafeEnv) { allSegsAllowed = false; break; }
+            if (uw.isEnvOnly) continue;
+            const segClean = uw.tokens.join(" ");
+            const pRes = evaluatePluginCommandPolicies(pluginCommandPolicies, {
+              command: segClean, segments: [segClean], fullCommand: cleanCmd, allSegments: segs, mode: "readonly", memberRole, memberReviewMode, permissionProfile,
+            });
+            if (pRes?.decision === "deny") { deniedSeg = pRes; allSegsAllowed = false; break; }
+            if (!isReadOnlyShellSegment(segClean) && pRes?.decision !== "allow") { allSegsAllowed = false; break; }
+          }
+          if (deniedSeg) {
+            return { decision: "deny", allowed: false, requiresApproval: false, denied: true, mode: normMode, riskLevel: "medium", category: deniedSeg.category || "plugin_denied", reason: deniedSeg.reason || `只读模式插件策略拦截: ${summary}`, matchedRule: null, suggestedRule: null, auditLogged: false, summary };
+          }
+          if (allSegsAllowed) {
+            return { decision: "allow", allowed: true, requiresApproval: false, denied: false, mode: normMode, riskLevel: "low", category: "readonly_command", reason: "只读模式允许只读命令", matchedRule: null, suggestedRule: null, auditLogged: false, summary };
+          }
+        }
       }
       const blockedReason = isWriteTool
         ? `只读模式已拦截写文件操作 (${cleanTool}${cleanTarget ? `: ${cleanTarget}` : ""})`
@@ -982,17 +939,10 @@ export class PermissionGuard {
       cwd: String(payload.cwd || "").trim(),
       riskLevel: RISK_LEVELS.includes(payload.riskLevel) ? payload.riskLevel : "high",
       category: String(payload.category || "high_risk").trim(),
+      ...(payload.provider ? { provider: String(payload.provider).trim() } : {}),
       reason: String(payload.reason || "高危操作需要人工确认").trim(),
-      summary:
-        String(payload.summary || "").trim() ||
-        buildActionSummary({
-          toolName: payload.toolName,
-          command: payload.command,
-          targetPath: payload.targetPath,
-        }),
-      suggestedRule: payload.suggestedRule && typeof payload.suggestedRule === "object"
-        ? { ...payload.suggestedRule }
-        : null,
+      summary: String(payload.summary || "").trim() || buildActionSummary({ toolName: payload.toolName, command: payload.command, targetPath: payload.targetPath }),
+      suggestedRule: payload.suggestedRule && typeof payload.suggestedRule === "object" ? { ...payload.suggestedRule } : null,
       status: "pending",
       createdAt: now,
       expiresAt: effTimeout > 0 ? now + effTimeout : 0,
@@ -1023,36 +973,13 @@ export class PermissionGuard {
         entry.settled = true;
         chatMap.delete(reqId);
         if (chatMap.size === 0) this._pendingByChat.delete(chatId);
-        const result = {
-          id: reqId,
-          chatId,
-          decision: "deny",
-          allowed: false,
-          timedOut: true,
-          cancelled: false,
-          reason: `审批请求超时 (${effTimeout}ms)，已自动拒绝`,
-          decidedAt: Date.now(),
-        };
+        const result = { id: reqId, chatId, decision: "deny", allowed: false, timedOut: true, cancelled: false, reason: `审批请求超时 (${effTimeout}ms)，已自动拒绝`, decidedAt: Date.now() };
         this._recordAudit({
-          chatId,
-          memberId: record.memberId,
-          mode: record.mode,
-          decision: "deny",
-          riskLevel: record.riskLevel,
-          category: record.category,
-          toolName: record.toolName,
-          command: record.command,
-          targetPath: record.targetPath,
-          reason: result.reason,
-          summary: record.summary,
+          chatId, memberId: record.memberId, mode: record.mode, decision: "deny",
+          riskLevel: record.riskLevel, category: record.category, toolName: record.toolName,
+          command: record.command, targetPath: record.targetPath, reason: result.reason, summary: record.summary,
         });
-        this._emit({
-          type: "permission_timeout",
-          chatId,
-          reqId,
-          request: clonePublicRecord({ ...record, status: "timed_out" }),
-          result,
-        });
+        this._emit({ type: "permission_timeout", chatId, reqId, request: clonePublicRecord({ ...record, status: "timed_out" }), result });
         entry.resolve(result);
       }, effTimeout);
     }
@@ -1121,45 +1048,38 @@ export class PermissionGuard {
     }
 
     const allowed = normDecision === "allow_once" || normDecision === "allow_session";
-    const decidedAt = Date.now();
-    const result = {
-      id: rid,
-      chatId: cid,
-      decision: normDecision,
-      allowed,
-      timedOut: false,
-      cancelled: false,
-      rememberedRule: addedRule,
-      decidedAt,
-      decidedBy: String(decidedBy || "user"),
-    };
-
+    const result = { id: rid, chatId: cid, decision: normDecision, allowed, timedOut: false, cancelled: false, rememberedRule: addedRule, decidedAt: Date.now(), decidedBy: String(decidedBy || "user") };
     this._recordAudit({
-      chatId: cid,
-      memberId: entry.record.memberId,
-      mode: entry.record.mode,
-      decision: normDecision,
-      riskLevel: entry.record.riskLevel,
-      category: entry.record.category,
-      toolName: entry.record.toolName,
-      command: entry.record.command,
-      targetPath: entry.record.targetPath,
-      reason: allowed ? `用户审批放行 (${normDecision})` : "用户审批拒绝",
-      summary: entry.record.summary,
+      chatId: cid, memberId: entry.record.memberId, mode: entry.record.mode, decision: normDecision,
+      riskLevel: entry.record.riskLevel, category: entry.record.category, toolName: entry.record.toolName,
+      command: entry.record.command, targetPath: entry.record.targetPath,
+      reason: allowed ? `用户审批放行 (${normDecision})` : "用户审批拒绝", summary: entry.record.summary,
     });
-
-    this._emit({
-      type: "permission_decided",
-      chatId: cid,
-      reqId: rid,
-      decision: normDecision,
-      allowed,
-      request: clonePublicRecord({ ...entry.record, status: allowed ? "approved" : "denied" }),
-      result,
-    });
-
+    this._emit({ type: "permission_decided", chatId: cid, reqId: rid, decision: normDecision, allowed, request: clonePublicRecord({ ...entry.record, status: allowed ? "approved" : "denied" }), result });
     entry.resolve(result);
     return result;
+  }
+
+  cancelApproval(chatId, reqId, reason = "审批请求已取消") {
+    const cid = String(chatId || "").trim();
+    const rid = String(reqId || "").trim();
+    const chatMap = this._pendingByChat.get(cid);
+    const entry = chatMap?.get(rid);
+    if (!entry || entry.settled) return false;
+    entry.settled = true;
+    if (entry.timer) { clearTimeout(entry.timer); entry.timer = null; }
+    chatMap.delete(rid);
+    if (chatMap.size === 0) this._pendingByChat.delete(cid);
+    const cleanReason = String(reason || "审批请求已取消").trim() || "审批请求已取消";
+    const result = { id: rid, chatId: cid, decision: "deny", allowed: false, timedOut: false, cancelled: true, reason: cleanReason, decidedAt: Date.now() };
+    this._recordAudit({
+      chatId: cid, memberId: entry.record.memberId, mode: entry.record.mode, decision: "cancelled", cancelled: true,
+      riskLevel: entry.record.riskLevel, category: entry.record.category, toolName: entry.record.toolName,
+      command: entry.record.command, targetPath: entry.record.targetPath, reason: cleanReason, summary: entry.record.summary,
+    });
+    this._emit({ type: "permission_cancelled", chatId: cid, reqId: rid, count: 1, reason: cleanReason, request: clonePublicRecord({ ...entry.record, status: "cancelled" }), result });
+    entry.resolve(result);
+    return true;
   }
 
   listPending(chatId) {

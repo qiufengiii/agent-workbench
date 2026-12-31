@@ -7,6 +7,7 @@ import {
   resolveContextWindowMax,
 } from "../agy-pool.mjs";
 import { StreamDeltaAccumulator, extractCodexStreamDelta } from "./stream-delta-parser.mjs";
+import { cancelTurnApprovalWaits, handleCodexServerRequest, resolveCodexApprovalPolicy } from "./permission-broker.mjs";
 
 const MAX_WORKLOG_ENTRIES = 48;
 
@@ -301,6 +302,7 @@ export class CodexStreamSession {
     model = "",
     effort = "",
     permissionMode = "",
+    permissionProfile = "",
     resumeId = "",
     skipGitRepoCheck = true,
     contextWindowMax = 0,
@@ -309,6 +311,7 @@ export class CodexStreamSession {
     initTimeoutMs = 15000,
     rpcTimeoutMs = 15000,
     onConversationId = null,
+    onPermissionRequest = null,
     spawnFn = spawn,
     clientInfo = null,
   } = {}) {
@@ -319,6 +322,7 @@ export class CodexStreamSession {
     this.model = String(model || "").trim();
     this.effort = normalizeEffort(effort);
     this.permissionMode = String(permissionMode || "").trim();
+    this.permissionProfile = String(permissionProfile || "").trim().toLowerCase();
     this._resumeId = String(resumeId || "").trim();
     this.skipGitRepoCheck = Boolean(skipGitRepoCheck);
     this.contextWindowMax = toPositiveInt(contextWindowMax);
@@ -327,6 +331,7 @@ export class CodexStreamSession {
     this.initTimeoutMs = Math.max(100, Number(initTimeoutMs) || 15000);
     this.rpcTimeoutMs = Math.max(100, Number(rpcTimeoutMs) || 15000);
     this._onConversationId = typeof onConversationId === "function" ? onConversationId : null;
+    this._onPermissionRequest = typeof onPermissionRequest === "function" ? onPermissionRequest : null;
     this._spawnFn = typeof spawnFn === "function" ? spawnFn : spawn;
     this.clientInfo =
       clientInfo && typeof clientInfo === "object"
@@ -486,38 +491,15 @@ export class CodexStreamSession {
   }
 
   _handleServerRequest(msg) {
-    const { id, method } = msg;
-    const isReadonly = mapPermissionModeForCodex(this.permissionMode) === "read-only";
-    if (
-      method === "item/commandExecution/requestApproval" ||
-      method === "item/fileChange/requestApproval" ||
-      method === "execCommandApproval" ||
-      method === "applyPatchApproval"
-    ) {
-      const decision = isReadonly ? "decline" : "accept";
-      try {
-        this._writeRpcMessage({ id, result: { decision } });
-      } catch {
-        // Ignore write errors
-      }
-      return;
-    }
-    if (method === "item/permissions/requestApproval") {
-      try {
-        this._writeRpcMessage({ id, result: { permissions: {}, scope: "turn" } });
-      } catch {
-        // Ignore
-      }
-      return;
-    }
-    try {
-      this._writeRpcMessage({
-        id,
-        error: { code: -32601, message: `Unsupported client server-request method: ${method}` },
-      });
-    } catch {
-      // Ignore
-    }
+    handleCodexServerRequest({
+      msg,
+      isReadonly: mapPermissionModeForCodex(this.permissionMode) === "read-only",
+      writeMessage: (payload) => this._writeRpcMessage(payload),
+      getPendingTurn: () => this._pendingTurn,
+      onPermissionRequest: this._onPermissionRequest,
+      emitProgress: (pending, fields) => this._emitProgress(pending, fields),
+      resumeTimers: (pending) => { pending.armTurnTimer?.(); pending.resetIdleTimer?.(); },
+    });
   }
 
   _startAppServer() {
@@ -681,6 +663,7 @@ export class CodexStreamSession {
     if (this._pendingTurn && this._pendingTurn.transport === "app-server") {
       const pending = this._pendingTurn;
       this._pendingTurn = null;
+      cancelTurnApprovalWaits(pending, msg);
       if (pending.timer) clearTimeout(pending.timer);
       if (pending.idleTimer) clearTimeout(pending.idleTimer);
       err.workLog = pending.workLog.slice(-MAX_WORKLOG_ENTRIES);
@@ -1070,6 +1053,7 @@ export class CodexStreamSession {
         return;
       }
       this._pendingTurn = null;
+      cancelTurnApprovalWaits(pending, "turn completed");
       if (pending.timer) clearTimeout(pending.timer);
       if (pending.idleTimer) clearTimeout(pending.idleTimer);
 
@@ -1167,7 +1151,7 @@ export class CodexStreamSession {
     }
   }
 
-  async sendTurn(prompt, timeoutMs = 120000, { onProgress = null, onConversationId = null, onActivity = null, idleTimeoutMs = 0, threadId = "" } = {}) {
+  async sendTurn(prompt, timeoutMs = 120000, { onProgress = null, onConversationId = null, onActivity = null, onPermissionRequest = null, idleTimeoutMs = 0, threadId = "" } = {}) {
     this._startingTurn += 1;
     let startReleased = false;
     const releaseStart = () => { if (!startReleased) { startReleased = true; this._startingTurn = Math.max(0, this._startingTurn - 1); } };
@@ -1176,7 +1160,7 @@ export class CodexStreamSession {
       if (!this.alive) throw new Error("codex stream session is not alive");
       if (this._pendingTurn) throw new Error("codex stream session already has an in-flight turn");
       this.used = true;
-      const opts = { onProgress, onConversationId, onActivity, idleTimeoutMs, threadId, releaseStart };
+      const opts = { onProgress, onConversationId, onActivity, onPermissionRequest, idleTimeoutMs, threadId, releaseStart };
       return await (this.activeTransport === "exec" ? this._sendTurnExec(prompt, timeoutMs, opts) : this._sendTurnAppServer(prompt, timeoutMs, opts));
     } finally { releaseStart(); }
   }
@@ -1184,12 +1168,16 @@ export class CodexStreamSession {
   async _sendTurnAppServer(
     prompt,
     timeoutMs,
-    { onProgress = null, onConversationId = null, onActivity = null, idleTimeoutMs = 0, threadId = "", releaseStart = null } = {},
+    { onProgress = null, onConversationId = null, onActivity = null, onPermissionRequest = null, idleTimeoutMs = 0, threadId = "", releaseStart = null } = {},
   ) {
     const convListener = typeof onConversationId === "function" ? onConversationId : null;
+    const effectivePermHandler = typeof onPermissionRequest === "function" ? onPermissionRequest : this._onPermissionRequest;
     const desiredThreadId = String(threadId || this.conversationId || this._resumeId || "").trim();
-    const sandbox = mapPermissionModeForCodex(this.permissionMode);
-    const approvalPolicy = "never";
+    const baseSandbox = mapPermissionModeForCodex(this.permissionMode);
+    const sandbox = this.permissionProfile === "peer_review" && baseSandbox === "read-only" && typeof effectivePermHandler === "function"
+      ? "workspace-write"
+      : baseSandbox;
+    const approvalPolicy = resolveCodexApprovalPolicy({ permissionMode: this.permissionMode, permissionProfile: this.permissionProfile, onPermissionRequest: effectivePermHandler });
 
     let activeThreadId = desiredThreadId;
     let isResumed = Boolean(desiredThreadId);
@@ -1258,9 +1246,16 @@ export class CodexStreamSession {
         timer: null,
         idleTimer: null,
         resetIdleTimer: null,
+        armTurnTimer: null,
+        remainingTimeoutMs: timeoutMs > 0 ? timeoutMs : 0,
+        timerArmedAt: 0,
+        waitingForApproval: false,
+        approvalWaitCount: 0,
+        approvalAborts: new Set(),
         onProgress: typeof onProgress === "function" ? onProgress : null,
         onConversationId: convListener,
         onActivity: typeof onActivity === "function" ? onActivity : null,
+        onPermissionRequest: effectivePermHandler,
         accumulator: new StreamDeltaAccumulator(),
         workLog: [],
         planSteps: null,
@@ -1279,29 +1274,38 @@ export class CodexStreamSession {
       };
 
       if (timeoutMs > 0) {
-        pending.timer = setTimeout(() => {
-          if (this._pendingTurn === pending) {
-            this._pendingTurn = null;
-            if (pending.idleTimer) clearTimeout(pending.idleTimer);
-            this.close({ immediate: true });
-            const err = new Error(`codex app-server turn timed out after ${timeoutMs}ms`);
-            err.timedOut = true;
-            err.workLog = pending.workLog.slice(-MAX_WORKLOG_ENTRIES);
-            err.planSteps = Array.isArray(pending.planSteps) ? pending.planSteps.map((s) => ({ ...s })) : [];
-            err.usage = this._computeTurnUsage(pending, null);
-            if (this.conversationId) err.conversationId = this.conversationId;
-            reject(err);
-          }
-        }, timeoutMs);
-        pending.timer.unref?.();
+        pending.armTurnTimer = () => {
+          if (pending.timer) clearTimeout(pending.timer);
+          if (pending.waitingForApproval || pending.remainingTimeoutMs <= 0) return;
+          pending.timerArmedAt = Date.now();
+          pending.timer = setTimeout(() => {
+            if (this._pendingTurn === pending) {
+              this._pendingTurn = null;
+              cancelTurnApprovalWaits(pending, "turn timed out");
+              if (pending.idleTimer) clearTimeout(pending.idleTimer);
+              this.close({ immediate: true });
+              const err = new Error(`codex app-server turn timed out after ${timeoutMs}ms`);
+              err.timedOut = true;
+              err.workLog = pending.workLog.slice(-MAX_WORKLOG_ENTRIES);
+              err.planSteps = Array.isArray(pending.planSteps) ? pending.planSteps.map((s) => ({ ...s })) : [];
+              err.usage = this._computeTurnUsage(pending, null);
+              if (this.conversationId) err.conversationId = this.conversationId;
+              reject(err);
+            }
+          }, pending.remainingTimeoutMs);
+          pending.timer.unref?.();
+        };
+        pending.armTurnTimer();
       }
 
       if (idleTimeoutMs > 0) {
         pending.resetIdleTimer = () => {
+          if (pending.waitingForApproval) return;
           if (pending.idleTimer) clearTimeout(pending.idleTimer);
           pending.idleTimer = setTimeout(() => {
             if (this._pendingTurn === pending) {
               this._pendingTurn = null;
+              cancelTurnApprovalWaits(pending, "turn idle timed out");
               if (pending.timer) clearTimeout(pending.timer);
               this.close({ immediate: true });
               const err = new Error(`codex app-server turn idle timeout after ${idleTimeoutMs}ms`);
@@ -1878,6 +1882,7 @@ export class CodexStreamSession {
         pending.finish(err);
       } else {
         this._pendingTurn = null;
+        cancelTurnApprovalWaits(pending, reason);
         if (pending.timer) clearTimeout(pending.timer);
         if (pending.idleTimer) clearTimeout(pending.idleTimer);
         pending.reject(err);

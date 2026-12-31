@@ -3,12 +3,21 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  AgyStreamSession,
   buildAgyPermissionArgs,
   extractTurnUsage,
   resolveContextWindowMax,
   summarizeWorkLogDiffStats,
 } from "./agy-pool.mjs";
+import {
+  applyModeChangeToPendingApprovals,
+  buildMemberTurnPermissionHook,
+  cancelMemberPendingApprovals,
+  createCollabAgySession,
+  createPooledAgySessionFromProfile,
+  shouldEnableInteractivePermission,
+  syncTurnApprovalProgress,
+} from "./collab/permission-wiring.mjs";
+import { bindPeerWorktreeToMember, clearPeerWorktreeRef, collectCleanupPeerWorktrees, collectMemberExtraReadDirs, collectPeerWorktreeOccupiedPaths, isPeerReviewMember, mergeEffectiveAddDirs, pruneMissingPeerWorktrees, recordChatPeerWorktree, resolveMemberPermissionProfile, resolveMemberProtectedPaths } from "./collab/peer-worktree-binding.mjs";
 import {
   DEFAULT_PROVIDER_ID,
   VALID_EFFORT_LEVELS,
@@ -1851,15 +1860,14 @@ export function buildRoleSystemPrompt(
         : String(member?.mrReviewMode || "author_gateway").trim().toLowerCase() || "author_gateway"
       : "";
   const effectivePermMode = normalizePermissionMode(
-    member?.permissionMode ||
-      ((member?.role === "mr_review" || member?.role === "code_review") && member?.engine === "agy"
-        ? "readonly"
-        : chat?.permissionMode),
+    member?.permissionMode || (effectiveReviewMode === "peer_review" ? "readonly" : chat?.permissionMode),
     "full_auto",
   );
   const permissionPolicyBlock =
     effectivePermMode === "readonly"
-      ? "\n【当前权限模式：只读模式 (readonly)】严禁修改文件、写入磁盘或执行破坏性/写操作命令，仅允许只读排查、分析与评审。"
+      ? effectiveReviewMode === "peer_review"
+        ? "\n【当前权限模式：只读模式 (readonly · peer_review)】允许读取外部规则文档与隔离 Worktree、执行平台只读查询与留评、在隔离 Worktree 跑定向单测/类型检查与内置浏览器核准；严禁修改任何代码文件、污染主仓库、commit/push 或合并/关闭 MR。"
+        : "\n【当前权限模式：只读模式 (readonly)】严禁修改文件、写入磁盘或执行破坏性/写操作命令，仅允许只读排查、分析与评审。"
       : effectivePermMode === "safe_auto"
         ? "\n【当前权限模式：安全自动模式 (safe_auto)】允许在当前工作区内执行常规读写与测试，涉及跨工作区修改或高危命令需谨慎并遵守权限审批。"
         : "";
@@ -2432,8 +2440,7 @@ export class CollabChatManager {
     this._ownsSessionPool = !this._hasExplicitSessionPool && !this._usesCustomSessionFactory;
     this.sessionFactory =
       options.sessionFactory ||
-      (({ agyBin, args, cwd, env, onConversationId }) =>
-        new AgyStreamSession({ agyBin, args, cwd, env, initTimeoutMs: 45000, onConversationId }));
+      ((opts) => createCollabAgySession({ ...opts, initTimeoutMs: 45000, buildAgyArgs }));
 
     this._config = {
       agyBin: "agy",
@@ -3255,27 +3262,11 @@ export class CollabChatManager {
   }
 
   _createPooledSessionForProfile(profile = {}) {
-    const provider = normalizeProviderId(profile?.provider);
-    if (provider !== DEFAULT_PROVIDER_ID) {
-      return null;
-    }
-    const env = profile?.env && typeof profile.env === "object" ? profile.env : {};
-    const agyBin = resolveCanonicalProviderBin(DEFAULT_PROVIDER_ID, {
-      bin: profile?.bin || this._resolveProviderRuntimeOverrides(DEFAULT_PROVIDER_ID).bin || this._config.agyBin || "agy",
-      env,
+    return createPooledAgySessionFromProfile(this, profile, {
+      defaultProviderId: DEFAULT_PROVIDER_ID,
+      resolveCanonicalProviderBin,
+      buildAgyArgs,
     });
-    const args = buildAgyArgs({
-      model: String(profile?.model || "").trim(),
-      effort: String(profile?.effort || "").trim(),
-      mode: String(profile?.mode || "auto").trim() || "auto",
-      permissionMode: normalizePermissionMode(profile?.permissionMode, "full_auto"),
-      printTimeout: this._config.printTimeout,
-      extraArgs: Array.isArray(profile?.extraArgs) ? profile.extraArgs : this.getEffectiveExtraArgs(),
-      addDirs: Array.isArray(profile?.addDirs) ? profile.addDirs : [],
-      resumeConversationId: String(profile?.resumeConversationId || "").trim(),
-    });
-    const cwd = String(profile?.cwd || this._config.defaultCwd || this.rootDir).trim();
-    return new AgyStreamSession({ agyBin, args, cwd, env, initTimeoutMs: 45000 });
   }
 
   _buildPoolProfileForMember(chat, member, { model = "", effort = "", mode = "", permissionMode = "" } = {}) {
@@ -3293,16 +3284,10 @@ export class CollabChatManager {
     const bin = resolveCanonicalProviderBin(provider, { bin: rawBin, env });
     const extraArgs = provider === DEFAULT_PROVIDER_ID ? this.getEffectiveExtraArgs() : [];
     const profile = {
-      provider,
-      cwd: effectiveCwd,
-      model: effectiveModel,
-      effort: effectiveEffort,
+      provider, cwd: effectiveCwd, model: effectiveModel, effort: effectiveEffort,
       mode: String(mode || member?.mode || "auto").trim() || "auto",
-      permissionMode: effectivePerm,
-      addDirs,
-      bin,
-      extraArgs,
-      env,
+      permissionMode: effectivePerm, permissionProfile: resolveMemberPermissionProfile(member), addDirs, bin, extraArgs, env,
+      ...(shouldEnableInteractivePermission(this.permissionGuard, effectivePerm) ? { interactivePermission: true } : {}),
     };
     profile.profileKey = buildProfileKey(profile);
     return profile;
@@ -3360,14 +3345,10 @@ export class CollabChatManager {
     const bin = resolveCanonicalProviderBin(resolvedProvider, { bin: rawBin });
     const addDirs = Array.isArray(ws?.folders) ? ws.folders.filter((f) => f && f !== resolvedCwd) : [];
     const profile = {
-      provider: resolvedProvider,
-      cwd: resolvedCwd,
-      model: resolvedModel,
-      effort: resolvedEffort,
-      permissionMode: resolvedPerm,
-      addDirs,
-      bin,
+      provider: resolvedProvider, cwd: resolvedCwd, model: resolvedModel, effort: resolvedEffort,
+      permissionMode: resolvedPerm, addDirs, bin,
       extraArgs: resolvedProvider === DEFAULT_PROVIDER_ID ? this.getEffectiveExtraArgs() : [],
+      ...(shouldEnableInteractivePermission(this.permissionGuard, resolvedPerm) ? { interactivePermission: true } : {}),
     };
     profile.profileKey = buildProfileKey(profile);
 
@@ -3656,6 +3637,7 @@ export class CollabChatManager {
       }
     }
 
+    if (clearPeerWorktreeRef(chat, removedWorktreePath)) changed = true;
     if (changed) {
       this._recycleIdleChatSessions(chat);
     }
@@ -3664,40 +3646,30 @@ export class CollabChatManager {
 
   getEffectiveAddDirs(chat, member = null, resolvedCwd = "") {
     const ws = this._resolveChatWorkspace(chat);
-    const folders = Array.isArray(ws?.folders) ? ws.folders : [];
-    if (folders.length === 0) return [];
     const effectiveCwd = resolvedCwd || this.getEffectiveCwd(chat, member);
-    const normCwd = normalizeWorkspaceFolderPath(effectiveCwd);
-    const realCwd = normCwd ? tryRealpath(normCwd) : "";
-    const seenNorm = new Set();
-    const seenReal = new Set();
-    const out = [];
-    for (const rawDir of folders) {
-      const normDir = normalizeWorkspaceFolderPath(rawDir);
-      if (!normDir || !isExistingDir(normDir)) continue;
-      const realDir = tryRealpath(normDir);
-      if (normCwd && (normDir === normCwd || (realCwd && realDir === realCwd))) continue;
-      if (seenNorm.has(normDir) || seenReal.has(realDir)) continue;
-      seenNorm.add(normDir);
-      seenReal.add(realDir);
-      out.push(normDir);
-    }
-    return out;
+    const extraReadDirs = collectMemberExtraReadDirs({ chat, member, workspace: ws, config: this.deps?.getRawConfig?.() || this._config, pluginHost: this.pluginHost, resolvedCwd: effectiveCwd });
+    return mergeEffectiveAddDirs({ candidates: [...(Array.isArray(ws?.folders) ? ws.folders : []), ...extraReadDirs], excludeCwd: effectiveCwd });
+  }
+
+  getWritableAddDirs(chat, member = null, resolvedCwd = "") {
+    const ws = this._resolveChatWorkspace(chat);
+    const effectiveCwd = resolvedCwd || this.getEffectiveCwd(chat, member);
+    const isPeer = isPeerReviewMember(member);
+    const ownWt = !isPeer && member?.ownedWorktree && member?.worktreePath ? [member.worktreePath] : [];
+    return mergeEffectiveAddDirs({ candidates: [...(Array.isArray(ws?.folders) ? ws.folders : []), ...ownWt], excludeCwd: effectiveCwd, excludePaths: isPeer ? resolveMemberProtectedPaths(chat, member, effectiveCwd) : [] });
+  }
+
+  _recycleIdleMemberSession(chat, m) {
+    if (!chat || !m || m.engine !== "agy") return;
+    const key = this._runtimeKey(chat.id, m.id);
+    if (this._runtimes.get(key)?.inTurn) return;
+    const s = this._sessions.get(key);
+    if (s) { this._sessions.delete(key); this._closeOrReleaseSession(s, { conversationId: m.conversationId, reusable: false, immediate: true }); }
+    this._dropWarmSessionForMember(m);
   }
 
   _recycleIdleChatSessions(chat) {
-    if (!chat) return;
-    for (const m of chat.members || []) {
-      if (m.engine !== "agy") continue;
-      const key = this._runtimeKey(chat.id, m.id);
-      if (this._runtimes.get(key)?.inTurn) continue;
-      const s = this._sessions.get(key);
-      if (s) {
-        this._sessions.delete(key);
-        this._closeOrReleaseSession(s, { conversationId: m.conversationId, reusable: false, immediate: true });
-      }
-      this._dropWarmSessionForMember(m);
-    }
+    for (const m of chat?.members || []) this._recycleIdleMemberSession(chat, m);
   }
 
   clearWorkspaceFromChats(workspaceId) {
@@ -3883,6 +3855,8 @@ export class CollabChatManager {
           summary: isMod ? "检测到僵尸运行态，已自动复位" : "检测到僵尸运行态，已自动复位并通知主管理", issues: [zombieReason], checkedAt: now,
         });
         resetRuntimeForZombieRecovery(targetRt, { isOrphanedLock, abortedProgress, verification, now });
+        targetRt.waitingForApproval = false;
+        cancelMemberPendingApprovals(this.permissionGuard, chat.id, member.id, zombieReason);
         terminateZombieResources({ key, sessions: this._sessions, providerAborts: this._providerAborts, reason: zombieReason });
         if (isOrphanedLock) { this._draining.delete(key); this._drainTokens.delete(key); }
         const queuedLen = (this._queues.get(key) || []).length;
@@ -4290,6 +4264,7 @@ export class CollabChatManager {
       permissionMode: normalizePermissionMode(c.permissionMode, "full_auto"),
       previewDomain,
       worktree: c.worktree && typeof c.worktree === "object" ? c.worktree : null,
+      ...(() => { const p = pruneMissingPeerWorktrees({ peerMrWorktrees: c.peerMrWorktrees }); return p.length > 0 ? { peerMrWorktrees: p } : {}; })(),
       linkedSession: extractPersistedLinkedSession(c),
       ...(c.forkedFrom && typeof c.forkedFrom === "object" ? { forkedFrom: c.forkedFrom } : {}),
       ...(c.automationMeta && typeof c.automationMeta === "object" ? { automationMeta: c.automationMeta } : {}),
@@ -5130,6 +5105,7 @@ export class CollabChatManager {
         if (m.worktreePath && isExistingDir(m.worktreePath)) paths.add(m.worktreePath);
         else if (m.cwd && isExistingDir(m.cwd)) paths.add(m.cwd);
       }
+      for (const wtPath of collectPeerWorktreeOccupiedPaths(c, excludeStr)) paths.add(wtPath);
     }
     return paths;
   }
@@ -5766,6 +5742,15 @@ export class CollabChatManager {
           }),
       );
     }
+    if (cleanupWorktree && this.deps.worktreeManager) {
+      for (const entry of collectCleanupPeerWorktrees(chat)) {
+        worktreeCleanups.push(
+          this.deps.worktreeManager.cleanupWorktree(entry).then((cleaned) => {
+            if ((cleaned || !isExistingDir(entry.worktreePath, { bypassCache: true })) && clearPeerWorktreeRef(chat, entry.worktreePath)) clearedAnyWorktreeRef = true;
+          }),
+        );
+      }
+    }
     if (this.deps.resourceManager?.stopAllForChat) {
       worktreeCleanups.push(this.deps.resourceManager.stopAllForChat(chat.id));
     }
@@ -6377,6 +6362,9 @@ export class CollabChatManager {
           String(m.peerMr?.mrId) === String(parsed.mrId),
       );
       if (existingPeer) {
+        const wtBind = bindPeerWorktreeToMember(chat, existingPeer, { repoId: parsed.repoId, mrId: parsed.mrId, repoName: existingPeer.peerMr?.repoName || parsed.repoName || mrSpec.repoName || "", sourceBranch: existingPeer.peerMr?.sourceBranch || mrSpec.sourceBranch || "", explicitWorktreePath: mrSpec.worktreePath || "", explicitCwd: mrSpec.cwd || "", explicitRepoPath: mrSpec.repoPath || "" }, this.deps.worktreeManager);
+        if (wtBind.cwdChanged) this._recycleIdleMemberSession(chat, existingPeer);
+        if (wtBind.bound) this._emitChatUpdated(chat);
         let enqueued = false;
         if (mrSpec.initialMessage && String(mrSpec.initialMessage).trim()) {
           const enqueueOpts = {
@@ -6500,6 +6488,7 @@ export class CollabChatManager {
       createdAt: Date.now(),
       ...(peerMr ? { peerMr } : {}),
     };
+    bindPeerWorktreeToMember(chat, member, { repoId: parsed.repoId, mrId: parsed.mrId, repoName, sourceBranch, explicitWorktreePath: mrSpec.worktreePath || "", explicitCwd: mrSpec.cwd || "", explicitRepoPath: mrSpec.repoPath || "" }, this.deps.worktreeManager);
     chat.members.push(member);
     chat.updatedAt = Date.now();
 
@@ -6517,7 +6506,7 @@ export class CollabChatManager {
             source: "agent",
             memberId: member.id,
             memberLabel: member.label,
-            fallbackCwd: resolvedCwd || this.getEffectiveCwd(chat, member),
+            fallbackCwd: member.cwd || resolvedCwd || this.getEffectiveCwd(chat, member),
           },
         );
       } catch {
@@ -6547,7 +6536,7 @@ export class CollabChatManager {
         ? `请按代码评审协议独立只读核查 ${peerMr.repoName || ""} ${peerMr.mrId ? `!${peerMr.mrId}` : peerMr.mrUrl}${peerMr.author ? `（作者：${peerMr.author}）` : ""}：先完成前置快检、全量评论分页与 git merge-tree 基线冻结，按三档定级核查真实 diff 与检查项，必要时在对应分支隔离 Worktree 启动隔离服务进行真实 E2E 验证并如实披露已验证项与未验证缺口${peerMr.note ? `（背景说明：${peerMr.note}）` : ""}；完成后输出结构化评审结论并按需同步外部会话。`
         : "");
 
-    if (mrSpec.prepareWorktree && peerMr?.sourceBranch) {
+    if (mrSpec.prepareWorktree && peerMr?.sourceBranch && !member.worktreePath) {
       await this.preparePeerMrWorktree(chat.id, {
         memberId: member.id,
         waitForDeps: mrSpec.waitForDeps !== false,
@@ -6962,6 +6951,8 @@ export class CollabChatManager {
     const s = this._sessions.get(key);
     const pAbort = this._providerAborts.get(key);
     const hadSession = Boolean(s || pAbort);
+    cancelMemberPendingApprovals(this.permissionGuard, chatId, memberId, reason);
+    if (prevRt) prevRt.waitingForApproval = false;
     if (s) {
       this._sessions.delete(key);
       await s.abortTurn(reason);
@@ -8704,9 +8695,11 @@ export class CollabChatManager {
     const wtMgr = this.deps.worktreeManager;
     if (!wtMgr) throw new Error("Worktree 管理器不可用");
 
+    const preParsed = parseGenericReviewInput({ url: mrUrl, repoId, mrId, repoName }, this.pluginHost);
+    const reqMrIdHint = String(mrId || preParsed.mrId || "").trim();
     const member =
       (memberId && chat.members.find((m) => m.id === memberId)) ||
-      chat.members.find((m) => m.role === "mr_review" && m.engine === "agy") ||
+      chat.members.find((m) => m.role === "mr_review" && m.engine === "agy" && !(reqMrIdHint && m.peerMr?.mrId && String(m.peerMr.mrId) !== reqMrIdHint)) ||
       null;
     const peer = member?.peerMr || {};
     const parsed = parseGenericReviewInput(
@@ -8737,7 +8730,7 @@ export class CollabChatManager {
       throw new Error("缺少 PR/MR 源分支（sourceBranch），请提供 sourceBranch 或有效的评审链接（含 repoId 与 mrId）");
     }
 
-    const ownerKey = member ? this._runtimeKey(chat.id, member.id) : `${chat.id}:peer_mr`;
+    const ownerKey = member ? this._runtimeKey(chat.id, member.id) : `${chat.id}:peer_mr${resolvedMrId ? `:${resolvedMrId}` : ""}`;
     const rt = member ? this._getRuntime(chat.id, member.id) : null;
     if (rt) {
       rt.lastActivity = `正在准备 MR ${resolvedMrId ? `!${resolvedMrId}` : resolvedBranch} 隔离 Worktree (${resolvedBranch})...`;
@@ -8757,6 +8750,8 @@ export class CollabChatManager {
     });
 
     if (member) {
+      const prevCwd = String(member.cwd || "");
+      clearPeerWorktreeRef(chat, wt.worktreePath);
       member.repoPath = wt.repoPath;
       member.worktreePath = wt.worktreePath;
       member.ownedWorktree = Boolean(wt.ownedWorktree);
@@ -8771,6 +8766,9 @@ export class CollabChatManager {
           headSha: wt.headSha || "",
         };
       }
+      if (!isSameNormalizedPath(prevCwd, wt.worktreePath)) this._recycleIdleMemberSession(chat, member);
+    } else {
+      recordChatPeerWorktree(chat, { worktreePath: wt.worktreePath, repoPath: wt.repoPath, repoId: resolvedRepoId, mrId: resolvedMrId, repoName: resolvedRepoName || path.basename(wt.repoPath || ""), sourceBranch: resolvedBranch, headSha: wt.headSha || "", ownedWorktree: Boolean(wt.ownedWorktree), ownerKey, createdAt: Date.now() });
     }
 
     this._appendTimeline(chat, {
@@ -8835,7 +8833,7 @@ export class CollabChatManager {
       model: effectiveModel,
       effort: effectiveEffort,
       mode: modeOverride || member.mode || "auto",
-      permissionMode: effectivePermissionMode,
+      permissionMode: effectivePermissionMode, permissionProfile: resolveMemberPermissionProfile(member),
       printTimeout: this._config.printTimeout,
       extraArgs: this.getEffectiveExtraArgs(),
       addDirs,
@@ -8845,21 +8843,13 @@ export class CollabChatManager {
     const rawAgyBin = this._resolveProviderRuntimeOverrides(DEFAULT_PROVIDER_ID).bin || this._config.agyBin;
     const agyBin = resolveCanonicalProviderBin(DEFAULT_PROVIDER_ID, { bin: rawAgyBin, env });
     const session = this.sessionFactory({
-      role: member.role,
-      chatId: chat.id,
-      memberId: member.id,
-      provider: normalizeProviderId(member.provider),
-      permissionMode: effectivePermissionMode,
-      agyBin,
-      model: effectiveModel,
-      effort: effectiveEffort,
-      args,
-      cwd: effectiveCwd,
-      env,
-      resumeConversationId: resumeId,
-      onConversationId: (convId) => {
-        this._recordMemberConversationId(chat, member, convId);
-      },
+      role: member.role, chatId: chat.id, memberId: member.id,
+      provider: normalizeProviderId(member.provider), permissionMode: effectivePermissionMode, permissionProfile: resolveMemberPermissionProfile(member),
+      agyBin, model: effectiveModel, effort: effectiveEffort,
+      mode: modeOverride || member.mode || "auto", args, cwd: effectiveCwd, addDirs,
+      extraArgs: this.getEffectiveExtraArgs(), env, resumeConversationId: resumeId,
+      interactivePermission: shouldEnableInteractivePermission(this.permissionGuard, effectivePermissionMode),
+      onConversationId: (convId) => { this._recordMemberConversationId(chat, member, convId); },
     });
     this._sessions.set(key, session);
     if (resumeId) this._primed.add(key);
@@ -9617,6 +9607,7 @@ export class CollabChatManager {
             let prevEmittedWorkLog = [];
             const handleTurnProgress = (p) => {
               if (this._stopping || this._stopped || rt.aborted || this._drainTokens.get(key) !== drainToken || isZombieRecoveredTurn(rt, currentTurnSeq)) return;
+              const approvalChanged = syncTurnApprovalProgress(rt, p);
               rt.lastProgressAt = Date.now();
               const incomingConvId = String(p?.conversationId || session?.conversationId || "").trim();
               if (incomingConvId) {
@@ -9769,6 +9760,7 @@ export class CollabChatManager {
                 this._persistChat(chat, { urgent: false, debounceMs: 120 });
               }
               if (
+                approvalChanged ||
                 planStepsChanged ||
                 thinkingChanged ||
                 now - lastProgressEmit >= 400 ||
@@ -9784,6 +9776,7 @@ export class CollabChatManager {
                   memberId: member.id,
                   busy: true,
                   status: member.status,
+                  ...(rt.waitingForApproval !== undefined ? { waitingForApproval: Boolean(rt.waitingForApproval) } : {}),
                   lastActivity: rt.lastActivity || "",
                   progress: nextProgress,
                   workLog: rt.liveWorkLog,
@@ -9796,7 +9789,13 @@ export class CollabChatManager {
             };
 
             rt.preparingTurn = false;
+            rt.waitingForApproval = false;
             rt.lastProgressAt = Date.now();
+            const effectiveAddDirs = this.getEffectiveAddDirs(chat, member, effectiveCwd);
+            const permHook = buildMemberTurnPermissionHook({
+              manager: this, chat, member, rt, effectiveCwd, effectiveAddDirs, writableAddDirs: this.getWritableAddDirs(chat, member, effectiveCwd), effectivePermissionMode,
+              isActiveTurn: () => !this._stopping && !this._stopped && !rt.aborted && this._drainTokens.get(key) === drainToken && !isZombieRecoveredTurn(rt, currentTurnSeq),
+            });
             let result;
             if (isExternalProvider) {
               const abortCtrl = new AbortController();
@@ -9804,32 +9803,18 @@ export class CollabChatManager {
               try {
                 const providerRuntime = this._resolveProviderRuntimeOverrides(memberProvider);
                 const memberEnv = this._buildMemberEnv(chat, member);
-                if (memberProvider === "codex" && providerRuntime.codexHome) {
-                  memberEnv.CODEX_HOME = providerRuntime.codexHome;
-                }
-                const effectiveAddDirs = this.getEffectiveAddDirs(chat, member, effectiveCwd);
-                const canonicalBin = resolveCanonicalProviderBin(memberProvider, {
-                  bin: providerRuntime.bin,
-                  env: memberEnv,
-                });
+                if (memberProvider === "codex" && providerRuntime.codexHome) memberEnv.CODEX_HOME = providerRuntime.codexHome;
+                const canonicalBin = resolveCanonicalProviderBin(memberProvider, { bin: providerRuntime.bin, env: memberEnv });
                 rt.preparingTurn = false;
                 const adapterRes = await this.providerRegistry.run({
-                  provider: memberProvider,
-                  prompt: fullPrompt,
-                  cwd: effectiveCwd,
-                  addDirs: effectiveAddDirs,
-                  model: effectiveModel,
-                  effort: effectiveEffort,
-                  permissionMode: effectivePermissionMode,
-                  resumeId: String(member.conversationId || "").trim(),
-                  contextWindowMax: memberContextWindowMax,
-                  ...(canonicalBin ? { bin: canonicalBin } : {}),
-                  env: memberEnv,
-                  sessionPoolManager: this.sessionPoolManager || undefined,
-                  signal: abortCtrl.signal,
-                  timeoutMs: this._config.turnTimeoutMs,
-                  idleTimeoutMs: this._config.idleTimeoutMs,
-                  onProgress: handleTurnProgress,
+                  provider: memberProvider, prompt: fullPrompt, cwd: effectiveCwd, addDirs: effectiveAddDirs,
+                  model: effectiveModel, effort: effectiveEffort, permissionMode: effectivePermissionMode, permissionProfile: resolveMemberPermissionProfile(member),
+                  resumeId: String(member.conversationId || "").trim(), contextWindowMax: memberContextWindowMax,
+                  ...(canonicalBin ? { bin: canonicalBin } : {}), env: memberEnv,
+                  sessionPoolManager: this.sessionPoolManager || undefined, signal: abortCtrl.signal,
+                  timeoutMs: this._config.turnTimeoutMs, idleTimeoutMs: this._config.idleTimeoutMs,
+                  onProgress: handleTurnProgress, interactivePermission: permHook.interactivePermission,
+                  ...(permHook.onPermissionRequest ? { onPermissionRequest: permHook.onPermissionRequest } : {}),
                 });
                 if (adapterRes?.hitType) turnTelemetry.hitType = adapterRes.hitType;
                 if (adapterRes?.acquireMs !== undefined && adapterRes?.acquireMs !== null) {
@@ -9854,12 +9839,12 @@ export class CollabChatManager {
               rt.preparingTurn = false;
               result = await session.sendTurn(fullPrompt, this._config.turnTimeoutMs, {
                 idleTimeoutMs: this._config.idleTimeoutMs,
-                onConversationId: (convId) => {
-                  this._recordMemberConversationId(chat, member, convId);
-                },
+                onConversationId: (convId) => { this._recordMemberConversationId(chat, member, convId); },
                 onProgress: handleTurnProgress,
+                ...(permHook.onPermissionRequest ? { onPermissionRequest: permHook.onPermissionRequest } : {}),
               });
             }
+            rt.waitingForApproval = false;
 
             if (this._stopping || this._stopped) {
               rt.busy = false;
@@ -10507,6 +10492,8 @@ export class CollabChatManager {
             });
             break;
           } catch (err) {
+            rt.waitingForApproval = false;
+            cancelMemberPendingApprovals(this.permissionGuard, chat.id, member.id, err?.message || "执行中断");
             if (this._stopping || this._stopped) {
               rt.busy = false;
               rt.inTurn = false;
@@ -11981,6 +11968,7 @@ export class CollabChatManager {
           const inviteMrId = firstNonEmpty(action.mrId, action.prNumber, action.number);
           const inviteRepoName = firstNonEmpty(action.repoName, action.repo);
           const inviteRepoPath = firstNonEmpty(action.repoPath);
+          const inviteWorktreePath = firstNonEmpty(action.worktreePath);
           const inviteAuthor = firstNonEmpty(action.author);
           const inviteRequesterId = firstNonEmpty(action.requesterId);
           const inviteRequesterName = firstNonEmpty(action.requesterName);
@@ -12010,6 +11998,7 @@ export class CollabChatManager {
               ...(inviteMrId ? { mrId: inviteMrId } : {}),
               ...(inviteRepoName ? { repoName: inviteRepoName } : {}),
               ...(inviteRepoPath ? { repoPath: inviteRepoPath } : {}),
+              ...(inviteWorktreePath ? { worktreePath: inviteWorktreePath } : {}),
               ...(inviteAuthor ? { author: inviteAuthor } : {}),
               ...(inviteRequesterId ? { requesterId: inviteRequesterId } : {}),
               ...(inviteRequesterName ? { requesterName: inviteRequesterName } : {}),
@@ -16018,6 +16007,7 @@ export class CollabChatManager {
     chat.permissionMode = cleanMode;
     chat.updatedAt = Date.now();
     if (previousMode !== cleanMode) {
+      applyModeChangeToPendingApprovals(this, chat, cleanMode, previousMode);
       this._recycleIdleChatSessions(chat);
     }
     this._persistChat(chat, { urgent: true });
@@ -16604,7 +16594,7 @@ export class CollabChatManager {
               addDirs: effectiveAddDirs,
               model: effectiveModel,
               effort: member.effort || "",
-              permissionMode: "readonly",
+              permissionMode: "readonly", permissionProfile: resolveMemberPermissionProfile(member),
               resumeId: String(member.conversationId || "").trim(),
               contextWindowMax: memberContextWindowMax,
               ...(canonicalBin ? { bin: canonicalBin } : {}),

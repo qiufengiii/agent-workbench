@@ -408,13 +408,18 @@ function buildMrIntroBlock(member = {}) {
 
 function buildPermissionPolicyBlock(chat = {}, member = {}) {
   const role = String(member?.role || "").trim().toLowerCase();
-  const inferred =
-    member?.permissionMode ||
-    ((role === "mr_review" || role === "code_review") && member?.engine === "agy"
-      ? "readonly"
-      : chat?.permissionMode);
+  const reviewMode = String(member?.mrReviewMode || "").trim().toLowerCase();
+  const isPeerReview =
+    (role === "mr_review" || role === "code_review") &&
+    reviewMode !== "author_gateway" &&
+    member?.engine !== "mr_gateway" &&
+    (member?.engine === "agy" || reviewMode === "peer_review");
+  const inferred = member?.permissionMode || (isPeerReview ? "readonly" : chat?.permissionMode);
   const mode = normalizePermissionModeLocal(inferred, "full_auto");
   if (mode === "readonly") {
+    if (isPeerReview) {
+      return "【权限模式：readonly · peer_review】允许读取外部规则文档与隔离 Worktree、执行平台只读查询与留评、在隔离 Worktree 跑定向单测/类型检查与内置浏览器核准；严禁修改任何代码文件、污染主仓库、commit/push 或合并/关闭 MR。";
+    }
     return "【权限模式：readonly】严禁修改文件、写入磁盘或执行写/破坏性命令，仅限只读排查与评审。";
   }
   if (mode === "safe_auto") {

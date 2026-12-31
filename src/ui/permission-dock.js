@@ -20,10 +20,16 @@
     critical: { label: "严重高危", cls: "risk-critical" },
     high: { label: "高危操作", cls: "risk-high" },
     medium: { label: "需确认", cls: "risk-medium" },
-    low: { label: "常规确认", cls: "risk-low" },
+    low: { label: "需授权", cls: "risk-low" },
   };
 
   const CATEGORY_LABELS = {
+    workspace_command: "执行命令",
+    command: "执行命令",
+    workspace_write: "写入文件",
+    mcp_tool: "MCP 工具",
+    cli_permission: "工具权限",
+    high_risk: "高危操作",
     rm_recursive: "递归删除",
     git_force_push: "Git 强推",
     git_hard_reset: "Git 破坏性重置",
@@ -34,6 +40,8 @@
     outside_workspace: "工作区外路径",
     readonly_blocked: "只读保护",
   };
+
+  const MAX_INLINE_RULE_HINT_LEN = 48;
 
   // Persistent UI state across SSE refreshes
   const stateByChatId = new Map(); // chatId -> { activeReqId, collapsed, busyByReqId: Map, errorByReqId: Map }
@@ -57,10 +65,13 @@
 
     const riskRaw = String(raw.riskLevel ?? "high").trim().toLowerCase();
     const riskLevel = RISK_META[riskRaw] ? riskRaw : "high";
-    const category = String(raw.category ?? "high_risk").trim();
+    const isRoutineRisk = riskLevel === "low" || riskLevel === "medium";
+    const category = String(raw.category ?? (isRoutineRisk ? "cli_permission" : "high_risk")).trim();
+    const provider = String(raw.provider ?? "").trim();
     const toolName = String(raw.toolName ?? "").trim();
     const command = String(raw.command ?? "").trim();
     const targetPath = String(raw.targetPath ?? "").trim();
+    const defaultReason = isRoutineRisk ? "当前操作需要人工授权确认" : "高危操作需要人工确认";
     const summary =
       String(raw.summary ?? "").trim() ||
       command ||
@@ -73,17 +84,41 @@
       memberLabel: String(raw.memberLabel ?? "").trim() || "助手",
       memberRole: String(raw.memberRole ?? "").trim() || "dev",
       mode: String(raw.mode ?? "safe_auto").trim(),
+      provider,
       toolName,
       command,
       targetPath,
       cwd: String(raw.cwd ?? "").trim(),
       riskLevel,
       category,
-      reason: String(raw.reason ?? "高危操作需要人工确认").trim(),
+      reason: String(raw.reason ?? defaultReason).trim(),
       summary,
-      suggestedRule: raw.suggestedRule && typeof raw.suggestedRule === "object" ? raw.suggestedRule : null,
+      suggestedRule: raw.suggestedRule && typeof raw.suggestedRule === "object" ? { ...raw.suggestedRule } : null,
       createdAt: Number(raw.createdAt || 0) || 0,
     };
+  }
+
+  function normalizePathForCompare(p) {
+    const raw = String(p || "").trim();
+    return raw ? raw.replace(/\\/g, "/").replace(/\/+$/, "") || "/" : "";
+  }
+
+  function isCwdInTargetPath(cwd, targetPath) {
+    const c = normalizePathForCompare(cwd);
+    const t = normalizePathForCompare(targetPath);
+    return Boolean(c && t && (c === "/" ? t === "/" : t === c || t.startsWith(`${c}/`)));
+  }
+
+  function formatCompactCwd(cwd) {
+    const norm = normalizePathForCompare(cwd);
+    if (!norm || norm === "/") return norm;
+    const parts = norm.split("/").filter(Boolean);
+    return parts.length >= 2 ? parts.slice(-2).join("/") : parts[0] || "/";
+  }
+
+  function ruleSig(rule) {
+    if (!rule || typeof rule !== "object") return "";
+    try { return JSON.stringify(rule); } catch { return String(rule.label || ""); }
   }
 
   function getPendingRequests(chat, memberId = "") {
@@ -139,7 +174,7 @@
     if (!list.length) return "";
     const mid = String(memberId || "").trim();
     return `${String(chatId || "")}${mid ? `::${mid}` : ""}::${list
-      .map((r) => `${r.id}|${r.memberLabel}|${r.riskLevel}|${r.category}|${r.toolName}|${r.summary}|${r.reason}`)
+      .map((r) => `${r.id}|${r.memberLabel}|${r.provider}|${r.riskLevel}|${r.category}|${r.toolName}|${r.cwd}|${r.targetPath}|${r.command}|${r.summary}|${r.reason}|${ruleSig(r.suggestedRule)}`)
       .join("||")}`;
   }
 
@@ -176,11 +211,14 @@
 
     const total = pendingList.length;
     const riskInfo = RISK_META[req.riskLevel] || RISK_META.high;
-    const catLabel = CATEGORY_LABELS[req.category] || req.category || "高风险命令";
+    const fallbackCatLabel = req.riskLevel === "low" || req.riskLevel === "medium" ? "工具权限" : "高危操作";
+    const catLabel = CATEGORY_LABELS[req.category] || req.category || fallbackCatLabel;
     const busyDecision = chatState.busyByReqId.get(req.id) || "";
     const isBusy = Boolean(busyDecision);
     const errMsg = chatState.errorByReqId.get(req.id) || "";
     const animateCls = !chatState.hasAnimated ? " perm-animate-in" : "";
+    const sessionRuleLabel = String(req.suggestedRule?.label ?? "").trim();
+    const showRuleHint = Boolean(sessionRuleLabel && sessionRuleLabel.length <= MAX_INLINE_RULE_HINT_LEN);
 
     if (chatState.collapsed) {
       return `
@@ -209,7 +247,16 @@
       : `<code class="perm-code-text">${escapeHtml(req.targetPath || req.summary)}</code>`;
 
     const metaParts = [];
+    if (req.provider && req.provider.toLowerCase() !== req.toolName.toLowerCase()) {
+      metaParts.push(`<span class="perm-provider-tag">${escapeHtml(req.provider)}</span>`);
+    }
     if (req.toolName) metaParts.push(`<span class="perm-tool-tag">${escapeHtml(req.toolName)}</span>`);
+    if (req.cwd && !isCwdInTargetPath(req.cwd, req.targetPath)) {
+      const compactCwd = formatCompactCwd(req.cwd);
+      if (compactCwd) {
+        metaParts.push(`<span class="perm-cwd-tag" title="${escapeHtml(req.cwd)}">${escapeHtml(compactCwd)}</span>`);
+      }
+    }
     if (req.targetPath && req.command) {
       metaParts.push(`<span class="perm-path-tag" title="${escapeHtml(req.targetPath)}">${escapeHtml(req.targetPath)}</span>`);
     }
@@ -238,29 +285,12 @@
 
         ${errMsg ? `<div class="perm-error-bar" role="alert">${escapeHtml(errMsg)}</div>` : ""}
 
-        <div class="perm-footer">
-          <button
-            type="button"
-            class="perm-btn perm-btn-deny"
-            data-perm-action="decide"
-            data-perm-decision="deny"
-            ${isBusy ? "disabled" : ""}
-          >${busyDecision === "deny" ? "处理中…" : "拒绝"}</button>
-          <button
-            type="button"
-            class="perm-btn perm-btn-session"
-            data-perm-action="decide"
-            data-perm-decision="allow_session"
-            ${isBusy ? "disabled" : ""}
-          >${busyDecision === "allow_session" ? "处理中…" : "本会话允许同类"}</button>
-          <button
-            type="button"
-            class="perm-btn perm-btn-primary"
-            data-perm-action="decide"
-            data-perm-decision="allow_once"
-            ${isBusy ? "disabled" : ""}
-          >${busyDecision === "allow_once" ? "处理中…" : "仅本次允许"}</button>
+        <div class="perm-footer${showRuleHint ? " has-rule-hint" : ""}">
+          <button type="button" class="perm-btn perm-btn-deny" data-perm-action="decide" data-perm-decision="deny" ${isBusy ? "disabled" : ""}>${busyDecision === "deny" ? "处理中…" : "拒绝"}</button>
+          <button type="button" class="perm-btn perm-btn-session" data-perm-action="decide" data-perm-decision="allow_session" ${sessionRuleLabel ? `title="${escapeHtml(sessionRuleLabel)}"` : ""} ${isBusy ? "disabled" : ""}>${busyDecision === "allow_session" ? "处理中…" : "本会话允许同类"}</button>
+          <button type="button" class="perm-btn perm-btn-primary" data-perm-action="decide" data-perm-decision="allow_once" ${isBusy ? "disabled" : ""}>${busyDecision === "allow_once" ? "处理中…" : "仅本次允许"}</button>
         </div>
+        ${showRuleHint ? `<div class="perm-rule-hint" title="${escapeHtml(sessionRuleLabel)}">${escapeHtml(sessionRuleLabel)}</div>` : ""}
       </div>`;
   }
 

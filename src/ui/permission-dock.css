@@ -202,9 +202,26 @@ html.dark .perm-detail-box {
   opacity: 0.5;
 }
 
+.perm-provider-tag {
+  font-weight: 500;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .perm-tool-tag {
   font-weight: 500;
   color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.perm-cwd-tag {
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .perm-path-tag {
@@ -212,6 +229,7 @@ html.dark .perm-detail-box {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
   max-width: 100%;
 }
 
@@ -251,6 +269,20 @@ html.dark .perm-detail-box {
   flex-wrap: wrap;
   gap: 6px;
   padding: 4px 14px 12px 16px;
+}
+.perm-footer.has-rule-hint {
+  padding-bottom: 4px;
+}
+
+.perm-rule-hint {
+  padding: 0 16px 10px;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--text-muted);
+  text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .perm-btn {

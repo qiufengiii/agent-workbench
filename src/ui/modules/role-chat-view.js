@@ -201,9 +201,16 @@
     });
     window.WorkbenchPermissionDock?.renderInto?.(mountEl, chat, {
       memberId: member.id, apiFetch: B.api,
-      onDecided: ({ chatId, decision }) => {
+      onDecided: ({ chatId, reqId, decision }) => {
         B?.showToast?.(decision === "deny" ? "已拒绝操作" : decision === "allow_session" ? "已允许并记住本会话同类规则" : "已仅本次放行");
-        window.WorkbenchInboxPanel?.handleEvent?.({ type: "permission_decided", chatId });
+        const lc = getChat(B, chatId);
+        if (lc && reqId) {
+          const src = Array.isArray(lc.pendingPermissions) ? lc.pendingPermissions : Array.isArray(lc.pendingApprovals) ? lc.pendingApprovals : [];
+          const next = src.filter((p) => p && String(p.id ?? p.reqId ?? "") !== String(reqId));
+          const cnt = next.filter((p) => !p.status || String(p.status).toLowerCase() === "pending").length;
+          B?.upsertChatInState?.({ ...lc, pendingPermissions: next, ...(Array.isArray(lc.pendingApprovals) || "pendingApprovals" in lc ? { pendingApprovals: next } : {}), ...("pendingPermissionCount" in lc ? { pendingPermissionCount: cnt } : {}) });
+        }
+        window.WorkbenchInboxPanel?.handleEvent?.({ type: "permission_decided", chatId, reqId });
       },
       refreshChat: (cid) => { if (cid) void B?.ensureChatHydrated?.(cid, { force: true }); },
     });

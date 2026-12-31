@@ -5,7 +5,6 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { StringDecoder } from "node:string_decoder";
 import {
-  AgyStreamSession,
   buildAgyPermissionArgs,
   buildToolWorkLogEntry,
   extractTurnUsage,
@@ -22,6 +21,13 @@ import {
   isClaudePersistentIncompatibleError,
 } from "./runtime/claude-stream-session.mjs";
 import { CodexStreamSession } from "./runtime/codex-stream-session.mjs";
+import { shouldUseAgyAcpTransport } from "./runtime/agy-acp-protocol.mjs";
+import {
+  buildProviderSessionFactories,
+  createAgySessionInstance,
+  createClaudeSessionInstance,
+  createCodexSessionInstance,
+} from "./runtime/provider-session-factory.mjs";
 import { SessionPoolManager, buildProfileKey } from "./runtime/session-pool-manager.mjs";
 import {
   PROVIDER_CAPABILITIES,
@@ -1154,150 +1160,23 @@ function readProviderFactoryConfigOverrides(providerId, getRawConfig, logger = n
   }
 }
 
-function extractFactoryCallOptions(rawOpts = {}) {
-  const raw = rawOpts && typeof rawOpts === "object" ? rawOpts : {};
-  const nested = raw.profile && typeof raw.profile === "object" ? raw.profile : null;
-  const merged = nested ? { ...nested, ...raw } : raw;
-  return {
-    cwd: String(merged.cwd || process.cwd()).trim() || process.cwd(),
-    model: String(merged.model || "").trim(),
-    effort: String(merged.effort || "").trim(),
-    permissionMode: String(merged.permissionMode || "").trim(),
-    addDirs: Array.isArray(merged.addDirs) ? merged.addDirs.map((d) => String(d || "").trim()).filter(Boolean) : [],
-    bin: String(merged.bin || "").trim(),
-    env: merged.env && typeof merged.env === "object" ? merged.env : null,
-    extraArgs: Array.isArray(merged.extraArgs) ? merged.extraArgs.map((a) => String(a)) : [],
-    brainDirs: Array.isArray(merged.brainDirs) && merged.brainDirs.length > 0 ? merged.brainDirs : undefined,
-    codexHome: String(merged.codexHome || "").trim(),
-    skipGitRepoCheck: merged.skipGitRepoCheck !== undefined ? Boolean(merged.skipGitRepoCheck) : true,
-    contextWindowMax: toPositiveInt(merged.contextWindowMax),
-    transportMode: String(merged.transportMode || "auto").trim() || "auto",
-    resumeConversationId: String(merged.resumeConversationId || merged.resumeId || "").trim(),
-    onConversationId: typeof merged.onConversationId === "function" ? merged.onConversationId : null,
-    initTimeoutMs: Number.isFinite(Number(merged.initTimeoutMs)) && Number(merged.initTimeoutMs) > 0 ? Number(merged.initTimeoutMs) : undefined,
-    initReadyDelayMs: merged.initReadyDelayMs !== undefined ? merged.initReadyDelayMs : undefined,
-    waitForInit: merged.waitForInit !== undefined ? merged.waitForInit : undefined,
-  };
-}
-
-function mergeFactoryEnv(baseEnv, profileEnv, codexHome = "") {
-  const out = {};
-  if (baseEnv && typeof baseEnv === "object") {
-    for (const [k, v] of Object.entries(baseEnv)) {
-      if (v !== undefined) out[k] = v;
-    }
-  }
-  if (profileEnv && typeof profileEnv === "object") {
-    for (const [k, v] of Object.entries(profileEnv)) {
-      if (v !== undefined) out[k] = v;
-    }
-  }
-  const cleanCodexHome = String(codexHome || "").trim();
-  if (cleanCodexHome && !out.CODEX_HOME) {
-    const homeDir = out.HOME || process.env.HOME || os.homedir();
-    out.CODEX_HOME = expandHomePath(cleanCodexHome, homeDir);
-  }
-  return Object.keys(out).length > 0 ? out : null;
-}
-
-/**
- * Create unified persistent session factories for agy / claude / codex suitable for
- * SessionPoolManager({ factories }) or sessionPoolManager.registerFactory(provider, fn).
- *
- * Compatible with both flat SessionPoolManager payloads ({ cwd, model, ..., resumeConversationId })
- * and nested payloads ({ provider, profile: { cwd, model, ... }, resumeConversationId }).
- */
 export function createProviderSessionFactories({
   env = null,
   getRawConfig = null,
   logger = console,
   spawnFn = undefined,
 } = {}) {
-  const effectiveSpawnFn = typeof spawnFn === "function" ? spawnFn : undefined;
-
-  return {
-    agy(rawOpts = {}) {
-      const opts = extractFactoryCallOptions(rawOpts);
-      const overrides = readProviderFactoryConfigOverrides("agy", getRawConfig, logger);
-      const mergedEnv = mergeFactoryEnv(env, opts.env, "");
-      const agyBin = resolveCanonicalProviderBin("agy", {
-        bin: opts.bin || overrides.bin,
-        env: mergedEnv || process.env,
-      });
-      const args = buildAgyCliArgs({
-        model: opts.model,
-        effort: opts.effort,
-        permissionMode: opts.permissionMode,
-        resumeId: opts.resumeConversationId,
-        addDirs: opts.addDirs,
-        extraArgs: opts.extraArgs,
-      });
-      return new AgyStreamSession({
-        agyBin,
-        args,
-        cwd: opts.cwd,
-        env: mergedEnv || undefined,
-        model: opts.model || "",
-        permissionMode: opts.permissionMode || "",
-        ...(opts.brainDirs ? { brainDirs: opts.brainDirs } : {}),
-        ...(opts.initTimeoutMs ? { initTimeoutMs: opts.initTimeoutMs } : {}),
-        ...(opts.onConversationId ? { onConversationId: opts.onConversationId } : {}),
-        ...(effectiveSpawnFn ? { spawnFn: effectiveSpawnFn } : {}),
-      });
-    },
-
-    claude(rawOpts = {}) {
-      const opts = extractFactoryCallOptions(rawOpts);
-      const overrides = readProviderFactoryConfigOverrides("claude", getRawConfig, logger);
-      const mergedEnv = mergeFactoryEnv(env, opts.env, "");
-      const claudeBin = resolveCanonicalProviderBin("claude", {
-        bin: opts.bin || overrides.bin,
-        env: mergedEnv || process.env,
-      });
-      return new ClaudeStreamSession({
-        bin: claudeBin,
-        cwd: opts.cwd,
-        env: mergedEnv,
-        model: opts.model,
-        effort: opts.effort,
-        permissionMode: opts.permissionMode,
-        resumeId: opts.resumeConversationId,
-        addDirs: opts.addDirs,
-        extraArgs: opts.extraArgs,
-        ...(opts.initTimeoutMs ? { initTimeoutMs: opts.initTimeoutMs } : {}),
-        ...(opts.initReadyDelayMs !== undefined ? { initReadyDelayMs: opts.initReadyDelayMs } : {}),
-        ...(opts.waitForInit !== undefined ? { waitForInit: opts.waitForInit } : {}),
-        ...(opts.onConversationId ? { onConversationId: opts.onConversationId } : {}),
-        ...(effectiveSpawnFn ? { spawnFn: effectiveSpawnFn } : {}),
-      });
-    },
-
-    codex(rawOpts = {}) {
-      const opts = extractFactoryCallOptions(rawOpts);
-      const overrides = readProviderFactoryConfigOverrides("codex", getRawConfig, logger);
-      const mergedEnv = mergeFactoryEnv(env, opts.env, opts.codexHome || overrides.codexHome);
-      const codexBin = resolveCanonicalProviderBin("codex", {
-        bin: opts.bin || overrides.bin,
-        env: mergedEnv || process.env,
-      });
-      return new CodexStreamSession({
-        bin: codexBin,
-        cwd: opts.cwd,
-        env: mergedEnv,
-        model: opts.model,
-        effort: opts.effort,
-        permissionMode: opts.permissionMode,
-        resumeId: opts.resumeConversationId,
-        skipGitRepoCheck: opts.skipGitRepoCheck,
-        contextWindowMax: opts.contextWindowMax,
-        extraArgs: opts.extraArgs,
-        transportMode: opts.transportMode,
-        ...(opts.initTimeoutMs ? { initTimeoutMs: opts.initTimeoutMs } : {}),
-        ...(opts.onConversationId ? { onConversationId: opts.onConversationId } : {}),
-        ...(effectiveSpawnFn ? { spawnFn: effectiveSpawnFn } : {}),
-      });
-    },
-  };
+  return buildProviderSessionFactories({
+    env,
+    getRawConfig,
+    logger,
+    spawnFn,
+    readProviderFactoryConfigOverrides,
+    expandHomePath,
+    resolveCanonicalProviderBin,
+    buildAgyCliArgs,
+    toPositiveInt,
+  });
 }
 
 // ==================== Stream Parsers ====================
@@ -2338,6 +2217,7 @@ function createAgyAdapter() {
       model = "",
       effort = "",
       permissionMode = "",
+      permissionProfile = "",
       resumeId = "",
       addDirs = [],
       onProgress = null,
@@ -2350,6 +2230,12 @@ function createAgyAdapter() {
       env = null,
       extraArgs = [],
       brainDirs = undefined,
+      mode = "",
+      transport = "",
+      transportMode = "",
+      interactivePermission = undefined,
+      onPermissionRequest = null,
+      spawnFn = undefined,
     } = {}) {
       if (signal?.aborted) {
         throw makeAbortError(signal.reason || "agy turn aborted before start");
@@ -2358,6 +2244,15 @@ function createAgyAdapter() {
       const defaultModel = this?.defaultModel || preset.defaultModel;
       const agyBin = resolveCanonicalProviderBin("agy", { bin, env });
       const hasSessionPool = Boolean(sessionPoolManager && typeof sessionPoolManager.acquire === "function");
+      const effectiveTransport = transport || transportMode;
+      const hasInteractivePerm = Boolean(onPermissionRequest || interactivePermission);
+      const useAcpForTurn = shouldUseAgyAcpTransport({
+        permissionMode,
+        hasPermissionHandler: hasInteractivePerm,
+        transport: effectiveTransport,
+        agyBin,
+      });
+      const turnPermOpt = onPermissionRequest ? { onPermissionRequest } : {};
 
       // Prefer unified profile-keyed SessionPoolManager whenever injected (supports custom model/effort/bin warm reuse)
       if (hasSessionPool) {
@@ -2367,37 +2262,28 @@ function createAgyAdapter() {
           model,
           effort,
           permissionMode,
+          ...(permissionProfile ? { permissionProfile } : {}),
           addDirs,
           bin: agyBin,
           extraArgs,
+          ...(hasInteractivePerm ? { interactivePermission: true } : {}),
         };
         const { session, hitType, acquireMs, profileKey } = await sessionPoolManager.acquire({
           provider: "agy",
           profile,
           resumeConversationId: resumeId || "",
           sessionFactory: ({ resumeConversationId }) =>
-            new AgyStreamSession({
-              agyBin,
-              args: buildAgyCliArgs({
-                model,
-                effort,
-                permissionMode,
-                resumeId: resumeConversationId,
-                addDirs,
-                extraArgs,
-              }),
-              cwd,
-              env: env || undefined,
-              model: model || "",
-              permissionMode: permissionMode || "",
-              ...(brainDirs ? { brainDirs } : {}),
+            createAgySessionInstance({
+              agyBin, cwd, env, model, effort, mode, permissionMode, permissionProfile, addDirs, extraArgs,
+              resumeId: resumeConversationId, brainDirs, onPermissionRequest, interactivePermission,
+              transport: effectiveTransport, spawnFn, buildAgyCliArgs,
             }),
         });
 
         const unbindAbort = bindAbortSignalToSession(signal, session, "agy");
         let released = false;
         try {
-          const result = await session.sendTurn(prompt, timeoutMs, { onProgress, idleTimeoutMs });
+          const result = await session.sendTurn(prompt, timeoutMs, { onProgress, idleTimeoutMs, ...turnPermOpt });
           const cid = String(result.conversation_id || session.conversationId || resumeId || "");
           sessionPoolManager.release(session, {
             conversationId: cid,
@@ -2440,7 +2326,7 @@ function createAgyAdapter() {
       }
 
       // Delegate to an existing AgySessionPool when provided and no custom model/effort/bin override prevents pool reuse
-      const canUsePool = Boolean(pool && typeof pool.runMainTurn === "function" && !model && !effort && !bin && (!extraArgs || extraArgs.length === 0));
+      const canUsePool = Boolean(pool && typeof pool.runMainTurn === "function" && !useAcpForTurn && !model && !effort && !bin && (!extraArgs || extraArgs.length === 0));
       if (canUsePool) {
         const t0 = performance.now();
         const { result, warmHit } = await pool.runMainTurn({
@@ -2472,22 +2358,17 @@ function createAgyAdapter() {
       }
 
       const t0 = performance.now();
-      const cliArgs = buildAgyCliArgs({ model, effort, permissionMode, resumeId, addDirs, extraArgs });
-      const session = new AgyStreamSession({
-        agyBin,
-        args: cliArgs,
-        cwd,
-        env: env || undefined,
-        model: model || "",
-        permissionMode: permissionMode || "",
-        ...(brainDirs ? { brainDirs } : {}),
+      const session = createAgySessionInstance({
+        agyBin, cwd, env, model, effort, mode, permissionMode, permissionProfile, addDirs, extraArgs,
+        resumeId, brainDirs, onPermissionRequest, interactivePermission,
+        transport: effectiveTransport, spawnFn, buildAgyCliArgs,
       });
       const acquireMs = Math.round((performance.now() - t0) * 1000) / 1000;
 
       const unbindAbort = bindAbortSignalToSession(signal, session, "agy");
 
       try {
-        const result = await session.sendTurn(prompt, timeoutMs, { onProgress, idleTimeoutMs });
+        const result = await session.sendTurn(prompt, timeoutMs, { onProgress, idleTimeoutMs, ...turnPermOpt });
         const usage =
           result.usage ||
           extractTurnUsage(result, [], session.model || model || defaultModel, {
@@ -2525,6 +2406,7 @@ function createClaudeAdapter() {
       model = "",
       effort = "",
       permissionMode = "",
+      permissionProfile = "",
       resumeId = "",
       addDirs = [],
       onProgress = null,
@@ -2540,6 +2422,8 @@ function createClaudeAdapter() {
       includePartialMessages = true,
       initReadyDelayMs = undefined,
       waitForInit = undefined,
+      interactivePermission = undefined,
+      onPermissionRequest = null,
     } = {}) {
       if (signal?.aborted) {
         throw makeAbortError(signal.reason || "claude turn aborted before start");
@@ -2712,7 +2596,8 @@ function createClaudeAdapter() {
       };
 
       const hasPool = Boolean(sessionPoolManager && typeof sessionPoolManager.acquire === "function");
-      const usePersistent = persistent !== false && (hasPool || persistent === true);
+      const hasInteractivePerm = Boolean(onPermissionRequest || interactivePermission);
+      const usePersistent = persistent !== false && (hasPool || persistent === true || hasInteractivePerm);
 
       if (usePersistent) {
         const profile = {
@@ -2721,24 +2606,18 @@ function createClaudeAdapter() {
           model,
           effort,
           permissionMode,
+          ...(permissionProfile ? { permissionProfile } : {}),
           addDirs,
           bin: claudeBin,
           extraArgs,
+          ...(hasInteractivePerm ? { interactivePermission: true } : {}),
         };
         const createSession = ({ resumeConversationId }) =>
-          new ClaudeStreamSession({
-            bin: claudeBin,
-            cwd,
-            env,
-            model,
-            effort,
-            permissionMode,
-            resumeId: resumeConversationId,
-            addDirs,
-            extraArgs,
-            spawnFn,
-            ...(initReadyDelayMs !== undefined ? { initReadyDelayMs } : {}),
-            ...(waitForInit !== undefined ? { waitForInit } : {}),
+          createClaudeSessionInstance({
+            bin: claudeBin, cwd, env, model, effort, permissionMode, permissionProfile,
+            resumeId: resumeConversationId, addDirs, extraArgs,
+            interactivePermission, onPermissionRequest,
+            initReadyDelayMs, waitForInit, spawnFn,
           });
 
         let session = null;
@@ -2783,7 +2662,11 @@ function createClaudeAdapter() {
         const unbindAbort = bindAbortSignalToSession(signal, session, "claude");
         let released = false;
         try {
-          const result = await session.sendTurn(prompt, timeoutMs, { onProgress, idleTimeoutMs });
+          const result = await session.sendTurn(prompt, timeoutMs, {
+            onProgress,
+            idleTimeoutMs,
+            ...(onPermissionRequest ? { onPermissionRequest } : {}),
+          });
           const cid = String(result.conversationId || result.conversation_id || session.conversationId || resumeId || "");
           if (hasPool) {
             sessionPoolManager.release(session, {
@@ -2860,6 +2743,7 @@ function createCodexAdapter() {
       model = "",
       effort = "",
       permissionMode = "",
+      permissionProfile = "",
       resumeId = "",
       addDirs = [],
       onProgress = null,
@@ -2875,6 +2759,8 @@ function createCodexAdapter() {
       sessionPoolManager = null,
       persistent = undefined,
       transportMode = "auto",
+      interactivePermission = undefined,
+      onPermissionRequest = null,
     } = {}) {
       if (signal?.aborted) {
         throw makeAbortError(signal.reason || "codex turn aborted before start");
@@ -2911,7 +2797,8 @@ function createCodexAdapter() {
 
       const cleanResumeId = String(resumeId || "").trim();
       const hasPool = Boolean(sessionPoolManager && typeof sessionPoolManager.acquire === "function");
-      const usePersistent = persistent !== false && (hasPool || persistent === true);
+      const hasInteractivePerm = Boolean(onPermissionRequest || interactivePermission);
+      const usePersistent = persistent !== false && (hasPool || persistent === true || hasInteractivePerm);
 
       if (usePersistent) {
         const profile = {
@@ -2920,24 +2807,18 @@ function createCodexAdapter() {
           model: targetModel,
           effort,
           permissionMode,
+          ...(permissionProfile ? { permissionProfile } : {}),
           addDirs,
           bin: codexBin,
           extraArgs,
+          ...(hasInteractivePerm ? { interactivePermission: true } : {}),
         };
         const createSession = ({ resumeConversationId }) =>
-          new CodexStreamSession({
-            bin: codexBin,
-            cwd,
-            env,
-            model: targetModel,
-            effort,
-            permissionMode,
-            resumeId: resumeConversationId,
-            skipGitRepoCheck: Boolean(skipGitRepoCheck),
-            contextWindowMax: resolvedContextWindowMax,
-            extraArgs,
-            transportMode,
-            spawnFn,
+          createCodexSessionInstance({
+            bin: codexBin, cwd, env, model: targetModel, effort, permissionMode, permissionProfile,
+            resumeId: resumeConversationId, skipGitRepoCheck: Boolean(skipGitRepoCheck),
+            contextWindowMax: resolvedContextWindowMax, extraArgs, transportMode,
+            interactivePermission, onPermissionRequest, spawnFn,
           });
 
         let session;
@@ -2969,6 +2850,7 @@ function createCodexAdapter() {
             onProgress,
             idleTimeoutMs,
             threadId: cleanResumeId,
+            ...(onPermissionRequest ? { onPermissionRequest } : {}),
           });
           const cid = String(result.conversationId || result.conversation_id || session.conversationId || cleanResumeId || "");
           if (hasPool) {
