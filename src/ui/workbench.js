@@ -8953,7 +8953,7 @@
 
     bodyEl.querySelector("[data-preview-img]")?.addEventListener("click", (ev) => {
       const img = ev.currentTarget;
-      B.openImageLightbox(img.getAttribute("data-preview-img"), img.getAttribute("data-preview-name"));
+      B.openImageLightbox(img.getAttribute("data-preview-img"), img.getAttribute("data-preview-name"), { triggerEl: img });
     });
 
     bodyEl.querySelector("[data-wb-attach-file]")?.addEventListener("click", async () => {
@@ -9550,7 +9550,7 @@
         </div>`;
 
       bodyEl.querySelector("[data-preview-img]")?.addEventListener("click", (ev) => {
-        B.openImageLightbox(ev.currentTarget.getAttribute("data-preview-img"), ev.currentTarget.getAttribute("data-preview-name"));
+        B.openImageLightbox(ev.currentTarget.getAttribute("data-preview-img"), ev.currentTarget.getAttribute("data-preview-name"), { triggerEl: ev.currentTarget });
       });
       bindEvidenceMediaDirFallback(bodyEl.querySelector("[data-preview-img],[data-preview-video]"), chat.id, cs, res.path);
       bodyEl.querySelector("[data-ev-attach]")?.addEventListener("click", () => {
@@ -9704,7 +9704,7 @@
         if (ev.target.tagName === "VIDEO") return;
         const imgUrl = card.getAttribute("data-ev-img");
         if (imgUrl) {
-          B.openImageLightbox(imgUrl, card.getAttribute("data-ev-name") || "佐证");
+          B.openImageLightbox(imgUrl, card.getAttribute("data-ev-name") || "佐证", { triggerEl: card });
         } else {
           const id = card.getAttribute("data-ev-open");
           const item = allResources.find((x) => x.id === id);

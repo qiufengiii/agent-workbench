@@ -1920,6 +1920,27 @@ private final class QuickEntryWindowController: NSObject, NSTextViewDelegate {
     }
 }
 
+private final class MainWorkbenchWebView: WKWebView {
+    private func viewportPoint(_ event: NSEvent) -> (Double, Double) {
+        let pt = convert(event.locationInWindow, from: nil)
+        let x = pt.x.isFinite ? Double(pt.x) : 0
+        let rawY = isFlipped ? pt.y : (bounds.height - pt.y)
+        return (x, rawY.isFinite ? Double(rawY) : 0)
+    }
+    override func magnify(with event: NSEvent) {
+        let phase = event.phase.contains(.began) ? "began" : event.phase.contains(.changed) ? "changed" : event.phase.contains(.ended) ? "ended" : event.phase.contains(.cancelled) ? "cancelled" : ""
+        let mag = event.magnification.isFinite ? Double(event.magnification) : 0
+        let (x, y) = viewportPoint(event)
+        evaluateJavaScript("window.WorkbenchImageLightbox?.handleNativeMagnify?.('\(phase)',\(mag),\(x),\(y))", completionHandler: nil)
+        super.magnify(with: event)
+    }
+    override func smartMagnify(with event: NSEvent) {
+        let (x, y) = viewportPoint(event)
+        evaluateJavaScript("window.WorkbenchImageLightbox?.handleNativeSmartMagnify?.(\(x),\(y))", completionHandler: nil)
+        super.smartMagnify(with: event)
+    }
+}
+
 final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarDelegate, WKUIDelegate, WKNavigationDelegate, WKScriptMessageHandler, UNUserNotificationCenterDelegate {
     private let appMode: String = {
         if let raw = ProcessInfo.processInfo.environment["WORKBENCH_BRIDGE_ENV"]?
@@ -2710,7 +2731,7 @@ final class BridgeAdminAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         cfg.userContentController.add(WeakScriptMessageHandler(self), name: mainBrowserHandlerName)
         cfg.userContentController.add(WeakScriptMessageHandler(self), name: nativeDesktopHandlerName)
 
-        let wv = WKWebView(frame: container.bounds, configuration: cfg)
+        let wv = MainWorkbenchWebView(frame: container.bounds, configuration: cfg)
         wv.autoresizingMask = [.width, .height]
         wv.uiDelegate = self
         wv.navigationDelegate = self

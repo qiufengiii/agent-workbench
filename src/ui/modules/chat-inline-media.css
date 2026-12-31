@@ -3,136 +3,68 @@
    Calm Monochrome · Light & Dark (html.dark) themes · Pure white QR quiet zone
    ========================================================================== */
 
-.cim-group {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin-top: 8px;
-  min-width: 0;
-}
+.cim-group { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; min-width: 0; }
+.cim-section-label { font-size: 11px; font-weight: 500; color: var(--text-muted); line-height: 1.2; letter-spacing: 0.01em; }
 
-.cim-section-label {
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--text-muted);
-  line-height: 1.2;
-  letter-spacing: 0.01em;
-}
+/* ==================== Normal Inline Image Carousel ==================== */
 
-/* ==================== Normal Inline Image Grid ==================== */
-
-.cim-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(176px, 240px));
-  gap: 8px;
-  max-width: 100%;
+.cim-carousel { position: relative; display: flex; flex-direction: column; gap: 6px; width: 100%; max-width: min(100%, 440px); min-width: 0; }
+.cim-carousel-stage { position: relative; width: 100%; min-width: 0; }
+.cim-carousel-track {
+  display: flex; align-items: stretch; gap: 0; width: 100%; min-width: 0;
+  overflow-x: auto; overflow-y: hidden; scroll-snap-type: x mandatory; scroll-behavior: smooth;
+  overscroll-behavior-x: contain; scrollbar-width: none; -ms-overflow-style: none;
+  -webkit-overflow-scrolling: touch; border-radius: 10px;
 }
+.cim-carousel-track::-webkit-scrollbar { display: none; }
+.cim-carousel.is-single .cim-carousel-nav, .cim-carousel.is-single .cim-carousel-bar { display: none; }
+
+.cim-carousel-nav {
+  position: absolute; top: calc(50% - 13px); transform: translateY(-50%); z-index: 2;
+  appearance: none; padding: 0; width: 28px; height: 28px; border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.22); background: rgba(16, 16, 20, 0.64); color: #ffffff;
+  backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+  display: inline-flex; align-items: center; justify-content: center;
+  cursor: pointer; transition: opacity 0.14s ease, background-color 0.14s ease;
+}
+.cim-carousel-nav.is-prev { left: 8px; }
+.cim-carousel-nav.is-next { right: 8px; }
+.cim-carousel-nav:hover:not(:disabled) { background: rgba(16, 16, 20, 0.82); }
+.cim-carousel-nav:disabled { opacity: 0.28; cursor: not-allowed; }
+
+.cim-carousel-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 2px; min-height: 16px; }
+.cim-carousel-counter { font-family: var(--font-mono); font-size: 11px; line-height: 1; color: var(--text-muted); font-variant-numeric: tabular-nums; user-select: none; }
+.cim-carousel-dots { display: inline-flex; align-items: center; gap: 5px; margin-left: auto; }
+.cim-carousel-dot { appearance: none; border: none; padding: 0; width: 6px; height: 6px; border-radius: 999px; background: var(--border-strong); cursor: pointer; transition: width 0.14s ease, background-color 0.14s ease; }
+.cim-carousel-dot:hover { background: var(--text-muted); }
+.cim-carousel-dot.is-active { width: 14px; background: var(--text); }
 
 .cim-tile {
-  margin: 0;
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  border-radius: 10px;
-  border: 1px solid var(--border);
-  background: var(--surface-subtle);
-  overflow: hidden;
-  transition: border-color 0.14s ease, background-color 0.14s ease;
+  margin: 0; box-sizing: border-box; flex: 0 0 100%; width: 100%; min-width: 100%; max-width: 100%;
+  scroll-snap-align: start; scroll-snap-stop: always; display: flex; flex-direction: column;
+  border-radius: 10px; border: 1px solid var(--border); background: var(--surface-subtle);
+  overflow: hidden; transition: border-color 0.14s ease, background-color 0.14s ease;
 }
-
-.cim-tile:hover {
-  border-color: var(--border-strong);
-}
+.cim-tile:hover { border-color: var(--border-strong); }
 
 .cim-tile-media {
-  appearance: none;
-  border: none;
-  padding: 6px;
-  margin: 0;
-  width: 100%;
-  aspect-ratio: 16 / 10;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--surface);
-  cursor: zoom-in;
-  overflow: hidden;
+  appearance: none; border: none; padding: 6px; margin: 0; width: 100%; aspect-ratio: 16 / 10;
+  display: flex; align-items: center; justify-content: center; background: var(--surface);
+  cursor: zoom-in; overflow: hidden;
 }
-
-.cim-tile-media img {
-  display: block;
-  max-width: 100%;
-  max-height: 100%;
-  width: auto;
-  height: auto;
-  object-fit: contain;
-  border-radius: 4px;
-}
-
-.cim-img-fallback {
-  font-size: 11px;
-  color: var(--text-muted);
-  text-align: center;
-  padding: 6px;
-}
-
-.cim-tile-foot {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  padding: 5px 8px;
-  font-size: 11.5px;
-  line-height: 1.3;
-  color: var(--text-secondary);
-}
-
-.cim-tile-name {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--text);
-}
-
-.cim-tile-src {
-  flex-shrink: 0;
-  font-size: 10.5px;
-  color: var(--text-muted);
-  white-space: nowrap;
-}
-
+.cim-tile-media img { display: block; max-width: 100%; max-height: 100%; width: auto; height: auto; object-fit: contain; border-radius: 4px; }
+.cim-img-fallback { font-size: 11px; color: var(--text-muted); text-align: center; padding: 6px; }
+.cim-tile-foot { display: flex; align-items: center; gap: 6px; min-width: 0; padding: 5px 8px; font-size: 11.5px; line-height: 1.3; color: var(--text-secondary); }
+.cim-tile-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: 11px; color: var(--text); }
+.cim-tile-src { flex-shrink: 0; font-size: 10.5px; color: var(--text-muted); white-space: nowrap; }
 .cim-tile-open {
-  appearance: none;
-  border: none;
-  padding: 2px;
-  margin: -2px -2px -2px 0;
-  width: 20px;
-  height: 20px;
-  border-radius: 5px;
-  background: transparent;
-  color: var(--text-muted);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  opacity: 0;
-  flex-shrink: 0;
-  transition: opacity 0.12s ease, background-color 0.12s ease, color 0.12s ease;
+  appearance: none; border: none; padding: 2px; margin: -2px -2px -2px 0; width: 20px; height: 20px;
+  border-radius: 5px; background: transparent; color: var(--text-muted);
+  display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+  opacity: 0; flex-shrink: 0; transition: opacity 0.12s ease, background-color 0.12s ease, color 0.12s ease;
 }
-
-.cim-tile:hover .cim-tile-open,
-.cim-tile-open:focus-visible {
-  opacity: 1;
-}
-
-.cim-tile-open:hover {
-  background: var(--topbar-hover);
-  color: var(--text);
-}
+.cim-tile:hover .cim-tile-open, .cim-tile-open:focus-visible { opacity: 1; }
+.cim-tile-open:hover { background: var(--topbar-hover); color: var(--text); }
 
 /* ==================== Scannable QR Code Card ==================== */
 
@@ -250,6 +182,8 @@ html.dark .cim-qr-pad {
 .cim-btn:focus-visible,
 .cim-tile-media:focus-visible,
 .cim-tile-open:focus-visible,
+.cim-carousel-nav:focus-visible,
+.cim-carousel-dot:focus-visible,
 .cim-qr-pad:focus-visible,
 .cim-qr-dock-close:focus-visible {
   outline: 1.5px solid var(--border-strong);
@@ -440,9 +374,8 @@ html.dark .prose pre.md-qr-ascii code {
 /* ==================== Narrow & Mobile Adaptation ==================== */
 
 @media (max-width: 600px) {
-  .cim-grid {
-    grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
-  }
+  .cim-carousel { max-width: 100%; }
+  .cim-carousel-nav { width: 26px; height: 26px; }
 
   .cim-qr-card {
     flex-direction: column;

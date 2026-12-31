@@ -13274,8 +13274,67 @@ function pushInputHistory(draftKey, text) {
   state.inputHistoryCursor.set(draftKey, list.length);
 }
 
+const IMAGE_GALLERY_SCOPES = Object.freeze([".composer-attached-bar", ".wb-evidence-strip", ".wb-role-msg-list", ".ar-stream", ".gc-pane", ".wb-pane"]);
+
+function collectImagePreviewGallery(triggerEl, fallbackItem = null) {
+  const fbUrl = String(fallbackItem?.url || triggerEl?.getAttribute?.("data-preview-img") || triggerEl?.getAttribute?.("data-ev-img") || "").trim();
+  const fbName = String(fallbackItem?.name || triggerEl?.getAttribute?.("data-preview-name") || triggerEl?.getAttribute?.("data-ev-name") || triggerEl?.getAttribute?.("alt") || "图片预览").trim() || "图片预览";
+  const fbQr = Boolean(fallbackItem?.isQr || triggerEl?.getAttribute?.("data-preview-qr") === "1");
+  let scope = null, scopeSel = "";
+  if (triggerEl && typeof triggerEl.closest === "function") {
+    for (const sel of IMAGE_GALLERY_SCOPES) {
+      const hit = triggerEl.closest(sel);
+      if (hit) { scope = hit; scopeSel = sel; break; }
+    }
+  }
+  const items = [], byUrl = new Map();
+  if (scope && typeof scope.querySelectorAll === "function") {
+    for (const el of scope.querySelectorAll("[data-preview-img], [data-ev-img]")) {
+      if (scopeSel !== ".composer-attached-bar" && el.closest?.(".composer-attached-bar")) continue;
+      if (el.closest?.(".hidden")) continue;
+      if (el.dataset?.mdImgFailed || el.dataset?.cimFailed) continue;
+      const childImg = el.tagName === "IMG" ? el : el.querySelector?.("img");
+      if (childImg?.dataset?.mdImgFailed || childImg?.dataset?.cimFailed) continue;
+      const qrCard = el.closest?.(".cim-qr-card, .cim-qr-dock-item");
+      const qrImg = qrCard?.querySelector?.("img");
+      if (qrImg?.dataset?.cimFailed || qrImg?.dataset?.mdImgFailed) continue;
+      const url = String(el.getAttribute?.("data-preview-img") || el.getAttribute?.("data-ev-img") || "").trim();
+      if (!url) continue;
+      const name = String(el.getAttribute?.("data-preview-name") || el.getAttribute?.("data-ev-name") || el.getAttribute?.("alt") || childImg?.getAttribute?.("alt") || "图片预览").trim() || "图片预览";
+      const isQr = el.getAttribute?.("data-preview-qr") === "1";
+      const prev = byUrl.get(url);
+      if (prev) {
+        if (isQr) prev.isQr = true;
+        if (prev.name === "图片预览" && name !== "图片预览") prev.name = name;
+      } else {
+        const entry = { url, name, isQr };
+        byUrl.set(url, entry);
+        items.push(entry);
+      }
+    }
+  }
+  if (fbUrl) {
+    const existing = byUrl.get(fbUrl);
+    if (existing) {
+      if (fbQr) existing.isQr = true;
+      if (existing.name === "图片预览" && fbName !== "图片预览") existing.name = fbName;
+    } else {
+      const entry = { url: fbUrl, name: fbName, isQr: fbQr };
+      byUrl.set(fbUrl, entry);
+      items.push(entry);
+    }
+  }
+  const index = fbUrl ? items.findIndex((it) => it.url === fbUrl) : 0;
+  return { items, index: index >= 0 ? index : 0 };
+}
+
 function openImageLightbox(url, name = "图片预览", opts = null) {
-  if (window.WorkbenchImageLightbox?.open?.(url, name, opts)) return;
+  let nextOpts = opts;
+  if (opts?.triggerEl && !Array.isArray(opts.items)) {
+    const gal = collectImagePreviewGallery(opts.triggerEl, { url, name, isQr: Boolean(opts.isQr) });
+    nextOpts = { ...opts, items: gal.items, index: gal.index };
+  }
+  if (window.WorkbenchImageLightbox?.open?.(url, name, nextOpts)) return;
   let lb = document.getElementById("t3ImageLightbox");
   if (!lb) {
     lb = document.createElement("div");
@@ -13368,7 +13427,7 @@ function bindImagePreviewClicks(root) {
   root.querySelectorAll("[data-preview-img]").forEach((btn) => {
     if (btn.dataset.boundPreview) return;
     btn.dataset.boundPreview = "1";
-    btn.addEventListener("click", (ev) => { if (!btn.dataset.mdImgFailed) { ev.stopPropagation(); openImageLightbox(btn.getAttribute("data-preview-img"), btn.getAttribute("data-preview-name"), { isQr: btn.getAttribute("data-preview-qr") === "1" }); } });
+    btn.addEventListener("click", (ev) => { if (!btn.dataset.mdImgFailed) { ev.stopPropagation(); openImageLightbox(btn.getAttribute("data-preview-img"), btn.getAttribute("data-preview-name"), { isQr: btn.getAttribute("data-preview-qr") === "1", triggerEl: btn }); } });
   });
   (typeof window !== "undefined" ? window.WorkbenchChatInlineMedia : null)?.bindInlineMedia?.(root, { api: typeof api === "function" ? api : null, showToast: typeof showToast === "function" ? showToast : null });
   root.querySelectorAll("img.md-img").forEach((img) => {
@@ -25408,7 +25467,7 @@ function bindEvents() {
     const url = pv.getAttribute("data-preview-img");
     if (!url) return;
     ev.stopPropagation();
-    openImageLightbox(url, pv.getAttribute("data-preview-name") || pv.getAttribute("alt") || "图片预览", { isQr: pv.getAttribute("data-preview-qr") === "1" });
+    openImageLightbox(url, pv.getAttribute("data-preview-name") || pv.getAttribute("alt") || "图片预览", { isQr: pv.getAttribute("data-preview-qr") === "1", triggerEl: pv });
   });
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") {
@@ -26314,6 +26373,7 @@ if (window.AgentWorkbench) {
     getIdleDynamicMembers,
     focusMemberInChat,
     cleanupIdleDynamicMembers,
+    collectImagePreviewGallery,
     openImageLightbox,
     openInviteRoleModal,
     upsertChatInState,
