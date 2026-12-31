@@ -1,0 +1,460 @@
+/* ==========================================================================
+   Agent Workbench — Inline Chat Media, QR Cards & Live Browser QR Dock
+   Calm Monochrome · Light & Dark (html.dark) themes · Pure white QR quiet zone
+   ========================================================================== */
+
+.cim-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+  min-width: 0;
+}
+
+.cim-section-label {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+  line-height: 1.2;
+  letter-spacing: 0.01em;
+}
+
+/* ==================== Normal Inline Image Grid ==================== */
+
+.cim-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(176px, 240px));
+  gap: 8px;
+  max-width: 100%;
+}
+
+.cim-tile {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  overflow: hidden;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.cim-tile:hover {
+  border-color: var(--border-strong);
+}
+
+.cim-tile-media {
+  appearance: none;
+  border: none;
+  padding: 6px;
+  margin: 0;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--surface);
+  cursor: zoom-in;
+  overflow: hidden;
+}
+
+.cim-tile-media img {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border-radius: 4px;
+}
+
+.cim-img-fallback {
+  font-size: 11px;
+  color: var(--text-muted);
+  text-align: center;
+  padding: 6px;
+}
+
+.cim-tile-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 5px 8px;
+  font-size: 11.5px;
+  line-height: 1.3;
+  color: var(--text-secondary);
+}
+
+.cim-tile-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text);
+}
+
+.cim-tile-src {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.cim-tile-open {
+  appearance: none;
+  border: none;
+  padding: 2px;
+  margin: -2px -2px -2px 0;
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0;
+  flex-shrink: 0;
+  transition: opacity 0.12s ease, background-color 0.12s ease, color 0.12s ease;
+}
+
+.cim-tile:hover .cim-tile-open,
+.cim-tile-open:focus-visible {
+  opacity: 1;
+}
+
+.cim-tile-open:hover {
+  background: var(--topbar-hover);
+  color: var(--text);
+}
+
+/* ==================== Scannable QR Code Card ==================== */
+
+.cim-qr-card {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 12px;
+  max-width: 580px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--text);
+}
+
+html.dark .cim-qr-card {
+  background: var(--surface-subtle);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+/* Pure white quiet zone strictly preserved in BOTH light and dark themes */
+.cim-qr-pad,
+html.dark .cim-qr-pad {
+  appearance: none;
+  border: 1px solid rgba(0, 0, 0, 0.06);
+  margin: 0;
+  padding: 12px;
+  border-radius: 10px;
+  background: #ffffff;
+  color: #000000;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: zoom-in;
+}
+
+.cim-qr-pad img {
+  display: block;
+  width: 196px;
+  height: 196px;
+  object-fit: contain;
+  image-rendering: crisp-edges;
+  image-rendering: pixelated;
+}
+
+.cim-qr-pad.is-dock {
+  padding: 8px;
+  border-radius: 8px;
+}
+
+.cim-qr-pad.is-dock img {
+  width: 104px;
+  height: 104px;
+}
+
+.cim-qr-info {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.cim-qr-title {
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.cim-qr-meta {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cim-qr-hint {
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.cim-qr-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin-top: 4px;
+}
+
+.cim-btn {
+  appearance: none;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  height: 26px;
+  padding: 0 9px;
+  background: var(--surface);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
+}
+
+.cim-btn:focus-visible,
+.cim-tile-media:focus-visible,
+.cim-tile-open:focus-visible,
+.cim-qr-pad:focus-visible,
+.cim-qr-dock-close:focus-visible {
+  outline: 1.5px solid var(--border-strong);
+  outline-offset: 2px;
+}
+
+.cim-btn-primary:focus-visible {
+  outline: 1.5px solid var(--text-secondary);
+  outline-offset: 2px;
+}
+
+.cim-btn:hover:not(:disabled) {
+  background: var(--topbar-hover);
+  border-color: var(--border-strong);
+}
+
+.cim-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.cim-btn-primary {
+  border-color: transparent;
+  background: var(--ink);
+  color: var(--ink-inverse);
+}
+
+.cim-btn-primary:hover:not(:disabled) {
+  background: var(--ink);
+  opacity: 0.88;
+}
+
+/* ==================== Live Tail Media Strip ==================== */
+
+.cim-tail-media-host {
+  width: 100%;
+  margin: 6px 0 12px;
+}
+
+.cim-tail-media-host.hidden {
+  display: none !important;
+}
+
+/* ==================== Live Browser QR Dock (above composer) ==================== */
+
+.cim-qr-dock-host {
+  width: 100%;
+  margin-bottom: 8px;
+  position: relative;
+  z-index: 6;
+}
+
+.cim-qr-dock-host.hidden {
+  display: none !important;
+}
+
+.cim-qr-dock {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+}
+
+html.dark .cim-qr-dock {
+  background: var(--surface);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.cim-qr-dock-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.cim-qr-dock-item + .cim-qr-dock-item {
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.cim-qr-dock-body {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.cim-qr-dock-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cim-qr-dock-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cim-qr-dock-domain {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cim-qr-dock-close {
+  appearance: none;
+  border: none;
+  margin-left: auto;
+  padding: 0;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.cim-qr-dock-close:hover:not(:disabled) {
+  background: var(--topbar-hover);
+  color: var(--text);
+}
+
+.cim-qr-dock-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.35;
+}
+
+.cim-qr-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--amber);
+  opacity: 0.85;
+  flex-shrink: 0;
+}
+
+/* ==================== Terminal Block-Char ASCII QR Code ==================== */
+
+.prose pre.md-qr-ascii,
+html.dark .prose pre.md-qr-ascii {
+  display: inline-block;
+  max-width: 100%;
+  max-height: none;
+  padding: 14px 16px;
+  border-radius: 10px;
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  background: #ffffff;
+  color: #000000;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1;
+  letter-spacing: 0;
+  white-space: pre;
+  overflow-x: auto;
+}
+
+.prose pre.md-qr-ascii code,
+html.dark .prose pre.md-qr-ascii code {
+  color: #000000;
+  background: transparent;
+  font-size: inherit;
+  line-height: 1;
+  letter-spacing: 0;
+}
+
+/* ==================== Narrow & Mobile Adaptation ==================== */
+
+@media (max-width: 600px) {
+  .cim-grid {
+    grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  }
+
+  .cim-qr-card {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .cim-qr-pad img {
+    width: 180px;
+    height: 180px;
+  }
+
+  .cim-tile-open {
+    opacity: 1;
+  }
+}

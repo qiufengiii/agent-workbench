@@ -15,7 +15,7 @@ import {
   sanitizeDirectoryRawUrl,
   shouldNormalizePersistedDirectory,
 } from "./resource-directory-helper.mjs";
-import { extractExplicitFileLinkResources, isNoisyExplicitFileLinkResource } from "./resource-file-link-extractor.mjs";
+import { enrichRecordQrMeta, extractExplicitFileLinkResources, isNoisyExplicitFileLinkResource } from "./resource-file-link-extractor.mjs";
 import {
   cleanupChatResourcesDir as gcCleanupChatResourcesDir,
   prepareEvidenceWrite,
@@ -60,7 +60,7 @@ const MAX_SERVER_LOG_LINES = 400;
 const MAX_EVIDENCE_BYTES = 30 * 1024 * 1024;
 
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".ico", ".avif"]);
-const EVIDENCE_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
+const EVIDENCE_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".avif"]);
 const VIDEO_EXTS = new Set([".mp4", ".webm", ".mov", ".m4v", ".ogv"]);
 const DOC_EXTS = new Set([".md", ".mdx", ".markdown", ".rst", ".adoc", ".pdf", ".doc", ".docx"]);
 const BINARY_EXTS = new Set([
@@ -4306,8 +4306,8 @@ export class ResourceManager {
       });
     }
 
-    // 1d. Explicit file:// links in message text (member/owner messages)
-    if (msg.text && msg.kind !== "system" && msg.sender?.role !== "system") {
+    // 1d. Explicit file:// links and local image resources (message text/workLog)
+    if (msg.kind !== "system" && msg.sender?.role !== "system") {
       entries.push(...extractExplicitFileLinkResources({ msg, chatId, memberCwd, primaryCwd, memberId, memberLabel, msgTs, memoCanonical, makeRawFileUrl }));
     }
 
@@ -4703,6 +4703,7 @@ export class ResourceManager {
     }
 
     const nextList = [...byKey.values()];
+    for (const r of nextList) enrichRecordQrMeta(r, chat.id);
     this._sortResourcesInPlace(nextList);
 
     // Mutate chat.resources in-place
@@ -4875,6 +4876,7 @@ export class ResourceManager {
       existing,
     );
 
+    enrichRecordQrMeta(record, chat.id);
     if (existingIdx >= 0) {
       list[existingIdx] = record;
     } else {

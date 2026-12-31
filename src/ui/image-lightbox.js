@@ -192,7 +192,8 @@
       mouseDrag = null;
       pinch = null;
       singleTouch = null;
-      stage?.classList.remove("is-dragging", "is-zoomed");
+      stage?.classList.remove("is-dragging", "is-zoomed", "is-qr-stage");
+      img?.classList.remove("is-qr-preview");
       setAnimating(false);
       state = { scale: 1, tx: 0, ty: 0 };
       syncView({ animate: false });
@@ -440,14 +441,17 @@
       return lb;
     }
 
-    function open(url, name = "图片预览") {
+    function open(url, name = "图片预览", opts = null) {
       if (!url || !ensureDom()) return false;
       const label = name || "图片预览";
+      const isQr = Boolean(opts && opts.isQr);
       if (titleEl) { titleEl.textContent = label; titleEl.title = label; }
       if (img) {
         if (img.getAttribute("src") !== url) img.src = url;
         img.alt = label;
+        img.classList.toggle("is-qr-preview", isQr);
       }
+      stage?.classList.toggle("is-qr-stage", isQr);
       state = { scale: 1, tx: 0, ty: 0 };
       mouseDrag = null;
       pinch = null;
@@ -477,7 +481,7 @@
     calcPinchTransform,
     normalizeWheelFactor,
     createController,
-    open: (url, name) => defaultCtrl.open(url, name),
+    open: (url, name, opts) => defaultCtrl.open(url, name, opts),
     close: () => defaultCtrl.close(),
     isOpen: () => defaultCtrl.isOpen(),
     zoomIn: () => defaultCtrl.zoomStep(1),

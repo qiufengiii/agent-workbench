@@ -203,6 +203,7 @@ export function mergeSummaryIntoHydratedChat(prev, incoming, { timelineStale = f
   if (Array.isArray(prev.resources)) merged.resources = prev.resources;
   if (incoming.questionHistory === undefined && Array.isArray(prev.questionHistory)) merged.questionHistory = prev.questionHistory;
   if (incoming.checkpoints === undefined && Array.isArray(prev.checkpoints)) merged.checkpoints = prev.checkpoints;
+  if (incoming.activeBrowserQrs === undefined && Array.isArray(prev.activeBrowserQrs)) merged.activeBrowserQrs = prev.activeBrowserQrs;
   if (Array.isArray(incoming.members) && Array.isArray(prev.members)) {
     merged.members = typeof mergeMembers === "function" ? mergeMembers(prev.members, incoming.members) : mergeMembersPreservingStreaming(prev.members, incoming.members);
   } else if (incoming.members === undefined && Array.isArray(prev.members)) {
@@ -234,6 +235,7 @@ export function applyChatMetaDelta(chat, patch) {
       chat.resources.length > 0 &&
       (Boolean(patch._summary) || Number((patch.resourceSummary ?? chat.resourceSummary)?.total || 0) > 0)
     ) continue;
+    if (key === "activeBrowserQrs" && !Array.isArray(nextVal)) continue;
     if (key === "members" && Array.isArray(nextVal) && Array.isArray(chat.members)) {
       nextVal = mergeMembersPreservingStreaming(chat.members, nextVal);
     }

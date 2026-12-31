@@ -180,26 +180,30 @@ test("ui-asset-bundler rewrites ESM child imports with ?v=<mtime> and rewrites i
   assert.ok(bundledHtml.includes(`"/bundle/lazy/terminal.js?v=`));
   assert.ok(bundledHtml.includes(`<link rel="manifest" href="/manifest.json" />`));
 
-  // ?unbundled=1 preserves all 28 stylesheets and 37 scripts (36 classic + bootstrap module) with ?v=
+  // ?unbundled=1 preserves all 29 stylesheets and 38 scripts (37 classic + bootstrap module) with ?v=
   const unbundledHtml = rewriteIndexHtmlForBundles(rawHtml, manifest, { unbundled: true });
   const rawCssLinks = [...unbundledHtml.matchAll(/<link[^>]*rel="stylesheet"[^>]*href="([^"]+)"/g)].map((m) => m[1]);
   const rawScripts = [...unbundledHtml.matchAll(/<script[^>]*src="([^"]+)"[^>]*><\/script>/g)].map((m) => m[1]);
-  assert.equal(rawCssLinks.length, 28);
-  assert.equal(rawScripts.length, 37);
+  assert.equal(rawCssLinks.length, 29);
+  assert.equal(rawScripts.length, 38);
   assert.ok(rawCssLinks.every((u) => u.includes("?v=")));
   assert.ok(rawScripts.every((u) => u.includes("?v=")));
   const roleCssIdx = rawCssLinks.findIndex((u) => u.startsWith("/modules/role-chat-view.css?v="));
+  const cimCssIdx = rawCssLinks.findIndex((u) => u.startsWith("/modules/chat-inline-media.css?v="));
   const lightboxCssIdx = rawCssLinks.findIndex((u) => u.startsWith("/image-lightbox.css?v="));
   const mobileCssIdx = rawCssLinks.findIndex((u) => u.startsWith("/mobile.css?v="));
   assert.ok(roleCssIdx >= 0 && roleCssIdx < mobileCssIdx, "unbundled role-chat-view.css must be versioned and precede mobile.css");
+  assert.ok(cimCssIdx >= 0 && cimCssIdx < lightboxCssIdx, "unbundled chat-inline-media.css must be versioned and precede image-lightbox.css");
   assert.ok(lightboxCssIdx >= 0 && lightboxCssIdx < mobileCssIdx, "unbundled image-lightbox.css must be versioned and precede mobile.css");
   const roleJsIdx = rawScripts.findIndex((u) => u.startsWith("/modules/role-chat-view.js?v="));
   const lightboxJsIdx = rawScripts.findIndex((u) => u.startsWith("/image-lightbox.js?v="));
+  const cimJsIdx = rawScripts.findIndex((u) => u.startsWith("/modules/chat-inline-media.js?v="));
   const mentionRoutingJsIdx = rawScripts.findIndex((u) => u.startsWith("/modules/mention-routing-ui.js?v="));
   const appJsIdx = rawScripts.findIndex((u) => u.startsWith("/app.js?v="));
   const wbJsIdx = rawScripts.findIndex((u) => u.startsWith("/workbench.js?v="));
   assert.ok(roleJsIdx >= 0 && roleJsIdx < wbJsIdx, "unbundled role-chat-view.js must be versioned and precede workbench.js");
   assert.ok(lightboxJsIdx >= 0, "unbundled image-lightbox.js must be versioned");
+  assert.ok(cimJsIdx >= 0 && cimJsIdx < appJsIdx, "unbundled chat-inline-media.js must be versioned and precede app.js");
   assert.ok(
     mentionRoutingJsIdx >= 0 && appJsIdx >= 0 && mentionRoutingJsIdx < appJsIdx,
     "unbundled mention-routing-ui.js must be versioned and precede app.js",

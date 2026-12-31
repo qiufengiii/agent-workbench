@@ -150,6 +150,26 @@ body.t3-lb-scroll-lock {
   transition: transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
+.t3-lightbox-img.is-qr-preview,
+html.dark .t3-lightbox-img.is-qr-preview {
+  box-sizing: border-box;
+  padding: 20px;
+  border: none;
+  outline: none;
+  border-radius: 12px;
+  background: #ffffff;
+  background-clip: padding-box;
+  color: #000000;
+  object-fit: contain;
+  min-width: min(260px, 78vw);
+  min-height: min(260px, 78vw);
+  max-width: min(460px, 88vw);
+  max-height: min(460px, 82vh);
+  image-rendering: crisp-edges;
+  image-rendering: pixelated;
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.42);
+}
+
 @media (max-width: 768px) {
   .t3-lightbox-bar {
     gap: 8px;

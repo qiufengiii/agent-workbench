@@ -26,6 +26,8 @@ import {
 import { DEFAULT_PREVIEW_DOMAIN_SUFFIX, ResourceManager } from "./resource-manager.mjs";
 import { BrowserBridge } from "./browser-bridge.mjs";
 import { BrowserWatcherManager } from "./browser-watcher.mjs";
+import { BrowserQrCoordinator } from "./browser-qr-extractor.mjs";
+import { cropQrFromPngBuffer, inspectImageFileForQr, isPngBuffer, MAX_QR_IMAGE_BYTES } from "./qr-detector.mjs";
 import {
   BROWSER_PROXY_PREFIX,
   BROWSER_PROXY_ROOT,
@@ -3316,6 +3318,7 @@ export function createAdminServer(options = {}) {
     });
 
   let browserWatcher = null;
+  let browserQrExtractor = null;
   const browserBridge =
     options.browserBridge ||
     new BrowserBridge({
@@ -3329,10 +3332,12 @@ export function createAdminServer(options = {}) {
           chatsRev++;
           broadcastSse("browser_telemetry", payload);
           browserWatcher?.handleTelemetryEvent?.(payload);
+          browserQrExtractor?.handleTelemetryEvent?.(payload);
         } else if (type === "browser_command") {
           browserWatcher?.notifyAgentBrowserMutation?.(payload.chatId, payload);
         } else if (type === "browser_tab_closed") {
           browserWatcher?.handleTabClosed?.(payload.chatId, payload.tabId, payload.target);
+          browserQrExtractor?.handleTabClosed?.(payload.chatId, payload.tabId, payload.target);
         }
       },
     });
@@ -3465,6 +3470,7 @@ export function createAdminServer(options = {}) {
         if (type === "browser_watch_updated") {
           chatsRev++;
           broadcastSse("browser_watch_updated", payload);
+          browserQrExtractor?.handleWatchUpdated?.(payload);
         }
       },
       onTrigger: async (watch, matchInfo) => {
@@ -3472,6 +3478,23 @@ export function createAdminServer(options = {}) {
       },
       onTimeout: (watch) => {
         collabChats?.handleBrowserWatchTimeout?.(watch);
+      },
+      logger,
+    });
+
+  browserQrExtractor =
+    options.browserQrExtractor ||
+    new BrowserQrCoordinator({
+      browserBridge,
+      resourceManager,
+      getChat: (cid) => collabChats?.getRawChat?.(cid) || null,
+      resolveLogicalUrl: resolveLogicalPreviewUrl,
+      persistChat: (cid) => (typeof collabChats?.persistChatById === "function" ? collabChats.persistChatById(cid) : collabChats?._persistState?.()),
+      onEvent: (type, payload = {}) => {
+        if (type === "browser_qr_updated") {
+          chatsRev++;
+          broadcastSse("browser_qr_updated", payload);
+        }
       },
       logger,
     });
@@ -4015,6 +4038,7 @@ export function createAdminServer(options = {}) {
     resourceManager,
     browserBridge,
     browserWatcher,
+    browserQrExtractor,
     lockedUseManager,
     ensureRemoteBrowserLockedUseLease,
     memoryStore,
@@ -7796,6 +7820,33 @@ export function createAdminServer(options = {}) {
       return sendJson(res, 200, { ok: true, ...result });
     }
 
+    const chatResourceQrImageMatch = pathname.match(/^\/api\/chats\/([^/]+)\/resources\/([^/]+)\/qr-image$/);
+    if (method === "GET" && chatResourceQrImageMatch) {
+      const chatId = decodeURIComponent(chatResourceQrImageMatch[1]);
+      const rid = decodeURIComponent(chatResourceQrImageMatch[2]);
+      const chat = requireChat(chatId);
+      const item = (Array.isArray(chat.resources) ? chat.resources : []).find((r) => r && r.id === rid);
+      if (!item) return sendJson(res, 404, { ok: false, error: "资源不存在" });
+      let filePath = item.path && fs.existsSync(item.path) ? item.path : "";
+      if (!filePath && item.meta?.fileName) filePath = resourceManager.resolveResourceFile(chatId, item.meta.fileName)?.filePath || "";
+      if (!filePath) return sendJson(res, 404, { ok: false, error: "图片文件不存在" });
+      const st = fs.statSync(filePath);
+      if (!st.isFile() || st.size > MAX_QR_IMAGE_BYTES) return sendJson(res, 413, { ok: false, error: "图片过大或非法" });
+      const buf = fs.readFileSync(filePath);
+      if (!isPngBuffer(buf)) {
+        res.writeHead(200, { "Content-Type": item.mimeType || "application/octet-stream", "Cache-Control": "private, no-cache, no-store, must-revalidate" });
+        return res.end(buf);
+      }
+      const det = inspectImageFileForQr(filePath);
+      const out = det.found
+        ? cropQrFromPngBuffer(buf, det.box, { quietZoneModules: 4, targetMinSize: 240, inverted: det.inverted, moduleSize: det.moduleSize })
+        : det.imageWidth > 0 && det.imageHeight > 0
+          ? cropQrFromPngBuffer(buf, { x: 0, y: 0, width: det.imageWidth, height: det.imageHeight }, { quietZoneModules: 4, targetMinSize: 240 })
+          : null;
+      res.writeHead(200, { "Content-Type": "image/png", "Cache-Control": "private, no-cache, no-store, must-revalidate" });
+      return res.end(out || buf);
+    }
+
     const chatResourceSingleMatch = pathname.match(/^\/api\/chats\/([^/]+)\/resources\/([^/]+)$/);
     if (chatResourceSingleMatch) {
       const chatId = decodeURIComponent(chatResourceSingleMatch[1]);
@@ -8298,6 +8349,9 @@ export function createAdminServer(options = {}) {
             resourceId: saved.resource.id,
             pageUrl: String(result.url || ""),
             pageTitle: String(result.title || ""),
+            hasQrCode: Boolean(saved.resource.meta?.hasQrCode),
+            isQrCode: Boolean(saved.resource.meta?.isQrCode),
+            qrCropUrl: String(saved.resource.meta?.qrCropUrl || ""),
           },
         });
       }
@@ -8322,6 +8376,36 @@ export function createAdminServer(options = {}) {
       });
       if (matched) chatsRev++;
       return sendJson(res, 200, { ok: true, matched });
+    }
+
+    const chatBrowserQrsScanMatch = pathname.match(/^\/api\/chats\/([^/]+)\/browser\/qrs\/scan$/);
+    if (method === "POST" && chatBrowserQrsScanMatch) {
+      const chatId = decodeURIComponent(chatBrowserQrsScanMatch[1]);
+      requireChat(chatId);
+      const body = await readJsonBody(req);
+      const sum = browserBridge.getSummary?.(chatId);
+      const target = body.target === "background" || body.target === "foreground"
+        ? body.target
+        : (sum?.activeForegroundTabId ? "foreground" : sum?.activeBackgroundTabId ? "background" : "foreground");
+      const tabId = String(body.tabId || "").trim();
+      const qr = await browserQrExtractor.scanTab(chatId, { target, tabId, force: true, trigger: "manual" });
+      return sendJson(res, 200, { ok: true, qr, qrs: browserQrExtractor.listActiveQrs(chatId) });
+    }
+
+    const chatBrowserQrItemMatch = pathname.match(/^\/api\/chats\/([^/]+)\/browser\/qrs\/([^/]+)$/);
+    if (method === "DELETE" && chatBrowserQrItemMatch) {
+      const chatId = decodeURIComponent(chatBrowserQrItemMatch[1]);
+      const qrKey = decodeURIComponent(chatBrowserQrItemMatch[2]).trim();
+      requireChat(chatId);
+      const dismissed = browserQrExtractor.dismissQr(chatId, qrKey);
+      return sendJson(res, 200, { ok: true, ...dismissed });
+    }
+
+    const chatBrowserQrsMatch = pathname.match(/^\/api\/chats\/([^/]+)\/browser\/qrs$/);
+    if (method === "GET" && chatBrowserQrsMatch) {
+      const chatId = decodeURIComponent(chatBrowserQrsMatch[1]);
+      requireChat(chatId);
+      return sendJson(res, 200, { ok: true, qrs: browserQrExtractor.listActiveQrs(chatId) });
     }
 
     const chatBrowserWatchResumeMatch = pathname.match(/^\/api\/chats\/([^/]+)\/browser\/watches\/([^/]+)\/resume$/);
@@ -9222,6 +9306,8 @@ export function createAdminServer(options = {}) {
     { name: "modules/role-chat-view.js", attr: "src", re: /src="\/modules\/role-chat-view\.js(?:\?[^"]*)?"/ },
     { name: "image-lightbox.css", attr: "href", re: /href="\/image-lightbox\.css(?:\?[^"]*)?"/ },
     { name: "image-lightbox.js", attr: "src", re: /src="\/image-lightbox\.js(?:\?[^"]*)?"/ },
+    { name: "modules/chat-inline-media.css", attr: "href", re: /href="\/modules\/chat-inline-media\.css(?:\?[^"]*)?"/ },
+    { name: "modules/chat-inline-media.js", attr: "src", re: /src="\/modules\/chat-inline-media\.js(?:\?[^"]*)?"/ },
     { name: "modules/mention-routing-ui.js", attr: "src", re: /src="\/modules\/mention-routing-ui\.js(?:\?[^"]*)?"/ },
     { name: "modules/autoreply-helpers.js", attr: "src", re: /src="\/modules\/autoreply-helpers\.js(?:\?[^"]*)?"/ },
   ];
@@ -9967,6 +10053,7 @@ export function createAdminServer(options = {}) {
     try { await localMcpSocket?.close?.(); } catch (err) { logger.warn(`[admin] localMcpSocket close failed: ${err?.message || err}`); }
     memoryDistiller.stop();
     codeReviewGateway?.stop?.();
+    browserQrExtractor?.close?.();
     browserWatcher?.close?.();
     browserBridge.close();
     await collabChats.stop();
@@ -10024,6 +10111,7 @@ export function createAdminServer(options = {}) {
     resourceManager,
     browserBridge,
     browserWatcher,
+    browserQrExtractor,
     collabChats,
     memoryStore,
     memoryDistiller,

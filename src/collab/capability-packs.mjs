@@ -100,6 +100,7 @@ export function renderCapabilityPack(packId, { chat = {}, workspace = null, prev
           '`{"type":"browser_watch_cancel","watchId":"","reason":""}`。',
         "- 取证：验收须以真实 `console`/`network`/`screenshot` 实查结果为准，禁凭空描述页面或报错。",
         "- 人工操作卡点实时监测纪律：遇扫码/登录/验证码/上传/人脸核身/人工确认禁让用户“好了告诉我”或sleep/轮询；立即结束本轮并提交`browser_watch`(`bringToFront:true`+`until`+`resumePrompt`)。",
+        "- 媒体与二维码呈现：对话中引用的本地图片与侧边浏览器检测到的二维码会自动直接展示在对话流中（二维码附纯白静区裁切预览）。",
       ].join("\n");
 
     case CAPABILITY_PACKS.LOCKED_USE:
