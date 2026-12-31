@@ -92,6 +92,7 @@ class MiniEl {
   }
   getAttribute(k) { return this._attrs.has(k) ? this._attrs.get(k) : null; }
   hasAttribute(k) { return this._attrs.has(k); }
+  removeAttribute(k) { this._attrs.delete(k); if (k === "disabled") this.disabled = false; if (k.startsWith("data-")) delete this.dataset[k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase())]; }
   closest(sel) { let c = this; while (c && c.nodeType === 1) { if (matchesSelector(c, sel)) return c; c = c.parentNode; } return null; }
   querySelectorAll(sel) {
     const out = [];
@@ -281,7 +282,7 @@ test("planTimelineInlineMedia attributes 100% of visible image resources by mess
 
 // ==================== 4. QR Card, Normal Grid & XSS Escaping ====================
 
-test("renderInlineMediaHtml renders QR cards with white quiet zone, crop/full/browser actions, normal grid, and XSS escaping", () => {
+test("renderInlineMediaHtml renders QR cards with white quiet zone, crop/full/browser actions, single-image carousel, and XSS escaping", () => {
   const { api } = loadInlineMedia();
   const html = api.renderInlineMediaHtml([
     {
@@ -305,7 +306,12 @@ test("renderInlineMediaHtml renders QR cards with white quiet zone, crop/full/br
   assert.ok(html.includes(">刷新<"));
   assert.ok(html.includes(">查看原页<"));
   assert.ok(html.includes('data-wb-open-url="https://auth.example.com/login"'));
-  assert.ok(html.includes('class="cim-grid"'));
+  assert.ok(html.includes('class="cim-carousel is-single"'));
+  assert.ok(!html.includes('class="cim-grid"'));
+  assert.ok(!html.includes("data-cim-prev"));
+  assert.ok(!html.includes("data-cim-next"));
+  assert.ok(!html.includes("data-cim-counter"));
+  assert.ok(!html.includes("data-cim-dots"));
   assert.ok(html.includes('data-wb-open-file="/tmp/ui.png"'));
   assert.ok(!html.includes("<script>"));
   assert.ok(!html.includes("<img onerror=1>"));
@@ -446,6 +452,180 @@ test("CSS strictly obeys Calm Monochrome redlines, object-fit: contain, and pure
   assert.ok(/html\.dark\s+\.cim-qr-pad[\s\S]*?background\s*:\s*#ffffff/i.test(cimCss), "QR pad must stay white in dark mode");
   assert.ok(/html\.dark\s+\.prose\s+pre\.md-qr-ascii[\s\S]*?background\s*:\s*#ffffff/i.test(cimCss), "ASCII QR must stay white in dark mode");
   assert.ok(/html\.dark\s+\.t3-lightbox-img\.is-qr-preview[\s\S]*?background\s*:\s*#ffffff/i.test(lbCss), "lightbox QR must stay white in dark mode");
+  assert.ok(!/\.cim-grid\b/.test(cimCss), "legacy .cim-grid styles must be removed");
+  assert.match(cimCss, /\.cim-carousel-track\s*\{[\s\S]*?overflow-x:\s*auto[\s\S]*?scroll-snap-type:\s*x mandatory[\s\S]*?overscroll-behavior-x:\s*contain[\s\S]*?scrollbar-width:\s*none/);
+  assert.match(cimCss, /\.cim-tile\s*\{[\s\S]*?flex:\s*0 0 100%[\s\S]*?scroll-snap-align:\s*start/);
+  assert.match(cimCss, /\.cim-carousel\.is-single\s+\.cim-carousel-nav[\s\S]*?display:\s*none/);
+  assert.match(cimCss, /\.cim-carousel-nav\s*\{[\s\S]*?rgba\(16,\s*16,\s*20,\s*0\.64\)[\s\S]*?backdrop-filter:\s*blur\(8px\)/);
+  assert.match(cimCss, /\.cim-carousel-dot\.is-active\s*\{[\s\S]*?background:\s*var\(--text\)/);
+  assert.match(cimCss, /\.cim-carousel-dot\s*\{[\s\S]*?background:\s*var\(--border-strong\)/);
+  assert.match(cimCss, /\.cim-carousel-counter\s*\{[\s\S]*?color:\s*var\(--text-muted\)/);
+});
+
+// ==================== 6b. Horizontal Image Carousel ====================
+
+test("carousel renders single vs multi-image vs >10 images while keeping QR cards independent", () => {
+  const { api } = loadInlineMedia();
+  const mkImg = (i) => ({ id: `i${i}`, dedupeKey: `rid:i${i}`, isQr: false, src: `/api/chats/c1/files/raw?path=%2Fs%2F${i}.png`, name: `shot_${i}.png`, openPath: `/s/${i}.png` });
+
+  // Multi-image + QR card
+  const root = new MiniEl("div");
+  root.innerHTML = api.renderInlineMediaHtml([
+    { id: "qr1", dedupeKey: "rid:qr1", isQr: true, src: "/api/chats/c1/resources/qr1/qr-image", title: "扫码登录" },
+    mkImg(1), mkImg(2), mkImg(3),
+  ], { chatId: "c1" });
+  const qr = root.querySelector(".cim-qr-card");
+  const carousel = root.querySelector(".cim-carousel");
+  assert.ok(qr && !qr.closest(".cim-carousel"), "QR card must stay outside carousel");
+  assert.ok(carousel && !carousel.classList.contains("is-single"));
+  assert.equal(carousel.querySelectorAll(".cim-tile").length, 3);
+  assert.equal(carousel.querySelectorAll("[data-preview-img]").length, 3);
+  assert.equal(carousel.querySelector("[data-cim-prev]").hasAttribute("disabled"), true);
+  assert.equal(carousel.querySelector("[data-cim-next]").hasAttribute("disabled"), false);
+  assert.equal(carousel.querySelector("[data-cim-counter]").textContent, "1 / 3");
+  const dots = carousel.querySelectorAll("[data-cim-dot]");
+  assert.equal(dots.length, 3);
+  assert.equal(dots[0].classList.contains("is-active"), true);
+  assert.equal(dots[0].getAttribute("aria-current"), "true");
+  assert.equal(dots[1].classList.contains("is-active"), false);
+
+  // >10 images omits dots but keeps counter
+  const many = new MiniEl("div");
+  many.innerHTML = api.renderInlineMediaHtml(Array.from({ length: 12 }, (_, i) => mkImg(i + 1)), { chatId: "c1" });
+  assert.equal(many.querySelector("[data-cim-counter]").textContent, "1 / 12");
+  assert.equal(many.querySelector("[data-cim-dots]"), null);
+});
+
+test("carousel handles arrow clicks, dot jumps, scroll sync, event isolation, and idempotent binding", () => {
+  const { api } = loadInlineMedia();
+  const mkImg = (i) => ({ id: `i${i}`, dedupeKey: `rid:i${i}`, src: `/api/chats/c1/files/raw?path=%2Fs%2F${i}.png`, name: `img_${i}.png` });
+  const root = new MiniEl("div");
+  let parentClicks = 0;
+  root.addEventListener("click", () => { parentClicks += 1; });
+  root.innerHTML = api.renderInlineMediaHtml([mkImg(1), mkImg(2), mkImg(3)], { chatId: "c1" });
+
+  const carousel = root.querySelector("[data-cim-carousel]");
+  const track = carousel.querySelector("[data-cim-track]");
+  const prev = carousel.querySelector("[data-cim-prev]");
+  const next = carousel.querySelector("[data-cim-next]");
+  const counter = carousel.querySelector("[data-cim-counter]");
+  const scrollCalls = [];
+  track.clientWidth = 400;
+  track.scrollLeft = 0;
+  track.scrollTo = (arg) => { scrollCalls.push(arg); };
+
+  api.bindInlineMedia(root);
+  api.bindInlineMedia(root); // idempotent
+
+  // Click next (smooth scroll intermediate tick must not flicker back to 0)
+  next.click();
+  assert.equal(scrollCalls.length, 1);
+  assert.equal(scrollCalls[0].left, 400);
+  assert.equal(scrollCalls[0].behavior, "smooth");
+  assert.equal(counter.textContent, "2 / 3");
+  assert.equal(prev.disabled, false);
+  assert.equal(next.disabled, false);
+  assert.equal(parentClicks, 0, "arrow click must stop propagation");
+  let dots = carousel.querySelectorAll("[data-cim-dot]");
+  assert.equal(dots[0].classList.contains("is-active"), false);
+  assert.equal(dots[0].getAttribute("aria-current"), null);
+  assert.equal(dots[1].classList.contains("is-active"), true);
+  assert.equal(dots[1].getAttribute("aria-current"), "true");
+
+  // Intermediate smooth scroll frame stays at 2 / 3
+  track.scrollLeft = 120;
+  track.dispatchEvent({ type: "scroll" });
+  assert.equal(counter.textContent, "2 / 3");
+
+  // Arrival clears pending target
+  track.scrollLeft = 400;
+  track.dispatchEvent({ type: "scroll" });
+  assert.equal(counter.textContent, "2 / 3");
+
+  // Jump via dot to index 2 (last slide)
+  dots[2].click();
+  assert.equal(scrollCalls.length, 2);
+  assert.equal(scrollCalls[1].left, 800);
+  assert.equal(scrollCalls[1].behavior, "smooth");
+  assert.equal(counter.textContent, "3 / 3");
+  assert.equal(next.disabled, true);
+  assert.equal(parentClicks, 0, "dot click must stop propagation");
+
+  // Manual wheel swipe clears pending and syncs scroll position back to index 0
+  track.dispatchEvent({ type: "wheel" });
+  track.scrollLeft = 0;
+  track.dispatchEvent({ type: "scroll" });
+  assert.equal(counter.textContent, "1 / 3");
+  assert.equal(prev.disabled, true);
+  assert.equal(next.disabled, false);
+
+  // scrollend syncs cleanly
+  track.scrollLeft = 800;
+  track.dispatchEvent({ type: "scrollend" });
+  assert.equal(counter.textContent, "3 / 3");
+
+  // Fallback without scrollTo mutates scrollLeft directly
+  const rootNoScrollTo = new MiniEl("div");
+  rootNoScrollTo.innerHTML = api.renderInlineMediaHtml([mkImg(1), mkImg(2)], { chatId: "c1" });
+  const t2 = rootNoScrollTo.querySelector("[data-cim-track]");
+  t2.clientWidth = 300;
+  t2.scrollLeft = 0;
+  api.bindInlineMedia(rootNoScrollTo);
+  rootNoScrollTo.querySelector("[data-cim-next]").click();
+  assert.equal(t2.scrollLeft, 300);
+  assert.equal(rootNoScrollTo.querySelector("[data-cim-counter]").textContent, "2 / 2");
+  rootNoScrollTo.querySelector("[data-cim-prev]").click();
+  assert.equal(t2.scrollLeft, 0);
+  assert.equal(rootNoScrollTo.querySelector("[data-cim-counter]").textContent, "1 / 2");
+});
+
+test("carousel degrades gracefully when silent fallback images fail (3->2->1->0, preserves QR card, 12->10 creates dots)", () => {
+  const { api } = loadInlineMedia();
+  const mkSilent = (i) => ({ id: `s${i}`, dedupeKey: `rid:s${i}`, src: `/api/chats/c1/files/raw?path=%2Fs%2F${i}.png`, name: `s_${i}.png`, silentFallback: true });
+
+  const root = new MiniEl("div");
+  root.innerHTML = api.renderInlineMediaHtml([
+    { id: "qr1", dedupeKey: "rid:qr1", isQr: true, src: "/api/chats/c1/resources/qr1/qr-image", title: "QR" },
+    mkSilent(1), mkSilent(2), mkSilent(3),
+  ], { chatId: "c1" });
+  api.bindInlineMedia(root);
+  const carousel = root.querySelector("[data-cim-carousel]");
+  const track = carousel.querySelector("[data-cim-track]");
+  track.clientWidth = 400;
+  track.scrollLeft = 800; // viewing 3rd slide
+  track.dispatchEvent({ type: "scrollend" });
+  assert.equal(carousel.querySelector("[data-cim-counter]").textContent, "3 / 3");
+
+  // Fail 3rd slide -> 2 / 2, dots shrink to 2
+  carousel.querySelectorAll(".cim-tile img")[2].dispatchEvent({ type: "error" });
+  assert.equal(carousel.querySelectorAll(".cim-tile").length, 2);
+  assert.equal(carousel.querySelector("[data-cim-counter]").textContent, "2 / 2");
+  assert.equal(carousel.querySelectorAll("[data-cim-dot]").length, 2);
+  assert.equal(carousel.querySelector("[data-cim-next]").disabled, true);
+  assert.equal(track.scrollLeft, 400);
+
+  // Fail another slide -> degrades to single card without arrows/bar
+  carousel.querySelectorAll(".cim-tile img")[1].dispatchEvent({ type: "error" });
+  assert.equal(carousel.classList.contains("is-single"), true);
+  assert.equal(carousel.querySelector("[data-cim-prev]"), null);
+  assert.equal(carousel.querySelector("[data-cim-next]"), null);
+  assert.equal(carousel.querySelector("[data-cim-counter]"), null);
+
+  // Fail last slide -> carousel removed, QR card and .cim-group stay intact
+  carousel.querySelector(".cim-tile img").dispatchEvent({ type: "error" });
+  assert.equal(root.querySelector(".cim-carousel"), null);
+  assert.ok(root.querySelector(".cim-group"));
+  assert.ok(root.querySelector(".cim-qr-card"));
+
+  // 12 -> 10 dynamically populates dots
+  const many = new MiniEl("div");
+  many.innerHTML = api.renderInlineMediaHtml(Array.from({ length: 12 }, (_, i) => mkSilent(i + 1)), { chatId: "c1" });
+  api.bindInlineMedia(many);
+  assert.equal(many.querySelector("[data-cim-dots]"), null);
+  many.querySelectorAll(".cim-tile img")[11].dispatchEvent({ type: "error" });
+  many.querySelectorAll(".cim-tile img")[10].dispatchEvent({ type: "error" });
+  assert.equal(many.querySelector("[data-cim-counter]").textContent, "1 / 10");
+  assert.equal(many.querySelectorAll("[data-cim-dot]").length, 10);
 });
 
 // ==================== 7. Integration Regressions (Dock Preview, Scan Target, Browser QR Dedupe) ====================

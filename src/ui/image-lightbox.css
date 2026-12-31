@@ -35,6 +35,10 @@ body.t3-lb-scroll-lock {
   background: linear-gradient(180deg, rgba(12, 12, 14, 0.68), rgba(12, 12, 14, 0));
 }
 
+html.native-mac-titlebar:not(.native-mac-fullscreen) .t3-lightbox-bar {
+  padding-left: max(84px, env(safe-area-inset-left, 0px));
+}
+
 .t3-lightbox-title {
   flex: 1 1 auto;
   min-width: 0;
@@ -44,6 +48,21 @@ body.t3-lb-scroll-lock {
   font-size: 13px;
   font-weight: 500;
   color: rgba(255, 255, 255, 0.88);
+}
+
+.t3-lightbox-counter {
+  flex-shrink: 0;
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: rgba(255, 255, 255, 0.72);
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.t3-lightbox-counter.hidden,
+.t3-lb-nav.hidden {
+  display: none !important;
 }
 
 .t3-lightbox-controls {
@@ -131,6 +150,63 @@ body.t3-lb-scroll-lock {
   cursor: grabbing;
 }
 
+.t3-lb-nav {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 3;
+  appearance: none;
+  margin: 0;
+  padding: 0;
+  width: 40px;
+  height: 40px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(18, 18, 22, 0.62);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  color: rgba(255, 255, 255, 0.94);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.28);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: manipulation;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, opacity 0.14s ease;
+}
+
+.t3-lb-prev {
+  left: max(16px, env(safe-area-inset-left, 0px));
+}
+
+.t3-lb-next {
+  right: max(16px, env(safe-area-inset-right, 0px));
+}
+
+@media (hover: hover) {
+  .t3-lb-nav:hover:not(:disabled) {
+    background: rgba(28, 28, 34, 0.82);
+    border-color: rgba(255, 255, 255, 0.28);
+    color: #fff;
+  }
+}
+
+.t3-lb-nav:active:not(:disabled) {
+  background: rgba(40, 40, 48, 0.9);
+}
+
+.t3-lb-nav:disabled {
+  opacity: 0.28;
+  cursor: default;
+}
+
+.t3-lb-nav:focus-visible {
+  outline: 1.5px solid rgba(255, 255, 255, 0.65);
+  outline-offset: 2px;
+}
+
 .t3-lightbox-img {
   display: block;
   max-width: 100%;
@@ -193,5 +269,18 @@ html.dark .t3-lightbox-img.is-qr-preview {
 
   .t3-lightbox-stage {
     padding: 4px max(8px, env(safe-area-inset-right, 0px)) max(12px, env(safe-area-inset-bottom, 0px)) max(8px, env(safe-area-inset-left, 0px));
+  }
+
+  .t3-lb-nav {
+    width: 38px;
+    height: 38px;
+  }
+
+  .t3-lb-prev {
+    left: max(8px, env(safe-area-inset-left, 0px));
+  }
+
+  .t3-lb-next {
+    right: max(8px, env(safe-area-inset-right, 0px));
   }
 }
