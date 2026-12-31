@@ -2495,6 +2495,7 @@ export class CollabChatManager {
       resourceManager: options.resourceManager || null,
       browserBridge: options.browserBridge || null,
       browserWatcher: options.browserWatcher || null,
+      browserQrExtractor: options.browserQrExtractor || null,
       lockedUseManager: options.lockedUseManager || null,
       ensureRemoteBrowserLockedUseLease:
         typeof options.ensureRemoteBrowserLockedUseLease === "function"
@@ -4771,6 +4772,7 @@ export class CollabChatManager {
     const activeBrowserWatches = this.deps.browserWatcher
       ? this.deps.browserWatcher.listWatches(chat.id)
       : [];
+    const activeBrowserQrs = this.deps.browserQrExtractor ? this.deps.browserQrExtractor.listActiveQrs(chat.id) : [];
     const workspaceId = String(chat.workspaceId || "").trim();
     const workspace = this._resolveChatWorkspace(chat);
     const workspaceFolders = Array.isArray(workspace?.folders) ? [...workspace.folders] : [];
@@ -4932,6 +4934,7 @@ export class CollabChatManager {
         previewUrl,
         browserSummary,
         activeBrowserWatches,
+        activeBrowserQrs,
         members,
         injectedMemories: Array.isArray(chat.injectedMemories) ? chat.injectedMemories : [],
         previewServers,
@@ -4969,6 +4972,7 @@ export class CollabChatManager {
       previewUrl,
       browserSummary,
       activeBrowserWatches,
+      activeBrowserQrs,
       members,
       resources,
       injectedMemories: Array.isArray(chat.injectedMemories) ? chat.injectedMemories : [],

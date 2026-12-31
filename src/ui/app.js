@@ -862,7 +862,10 @@ function isSafeFileUrl(rawUrl) {
 }
 
 const MD_IMG_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp|svg|ico|avif)$/i;
-const MD_API_IMG_RE = /^\/api\/(?:attachments\/[^\s"'<>]+|chats\/[^/\s"'<>]+\/files\/raw\?[^\s"'<>#]+(?:#[^\s"'<>]*)?)$/;
+const MD_API_IMG_RE = /^\/api\/(?:attachments\/[^\s"'<>]+|chats\/[^/\s"'<>]+\/(?:files\/raw\?[^\s"'<>#]+|resources\/[^/\s"'<>]+\/qr-image(?:\?[^\s"'<>#]*)?)(?:#[^\s"'<>]*)?)$/;
+function getChatInlineMediaApi() {
+  return typeof window !== "undefined" ? window.WorkbenchChatInlineMedia : typeof globalThis !== "undefined" ? globalThis.WorkbenchChatInlineMedia : null;
+}
 function joinMarkdownBasePath(baseDir, relPath) {
   const b = String(baseDir ?? "").trim().replace(/\\/g, "/"), r = String(relPath ?? "").trim().replace(/\\/g, "/");
   if (!b) return r;
@@ -880,6 +883,10 @@ function resolveSafeMarkdownImage(rawImgUrl, mdCtx = null) {
   if (/[\u0000-\u001f\u007f<>'"]/.test(raw)) return null;
   if (isSafeHttpUrl(raw)) return { src: raw, kind: "http", openPath: "", name: "" };
   if (raw.startsWith("//")) return null;
+  if (mdCtx?.chat || mdCtx?.mediaIndex) {
+    const resMatch = getChatInlineMediaApi()?.resolveImageResourceForMarkdown?.(raw, mdCtx.chat, mdCtx.mediaIndex);
+    if (resMatch) return resMatch;
+  }
   if (raw.startsWith("/api/")) {
     let p = raw.split("#")[0].split("?")[0]; try { p = decodeURIComponent(p); } catch {}
     return MD_API_IMG_RE.test(raw) && !/[\u0000-\u001f\u007f]/.test(p) && !/(?:^|\/)\.\.(?:\/|$)/.test(p.replace(/\\/g, "/")) ? { src: raw, kind: "api", openPath: "", name: "" } : null;
@@ -1244,10 +1251,10 @@ function renderSafeInlineMarkdown(rawLine, { allowBrTag = false, allowHtmlWhitel
             const linkUrl = unescapeMarkdownUrl(linkDest.rawDest);
             const imgRes = resolveSafeMarkdownImage(imgUrl, mdCtx);
             if (imgRes && !imgRes.blocked) {
-              const imgLabel = alt || imgRes.name || "图片", pathAttr = imgRes.openPath ? ` data-md-img-path="${esc(imgRes.openPath)}"` : "";
-              if (isSafeHttpUrl(linkUrl)) { scanned += stash(`<a class="md-img-link" href="${esc(linkUrl)}" target="_blank" rel="noopener" data-wb-open-url="${esc(linkUrl)}"><img class="md-img" src="${esc(imgRes.src)}" alt="${esc(imgLabel)}" loading="lazy"${pathAttr} /></a>`); i = linkDest.endIdx; continue; }
+              const imgLabel = alt || imgRes.name || "图片", pathAttr = imgRes.openPath ? ` data-md-img-path="${esc(imgRes.openPath)}"` : "", qrAttr = imgRes.isQr ? ' data-preview-qr="1"' : "";
+              if (isSafeHttpUrl(linkUrl)) { scanned += stash(`<a class="md-img-link" href="${esc(linkUrl)}" target="_blank" rel="noopener" data-wb-open-url="${esc(linkUrl)}"><img class="md-img" src="${esc(imgRes.src)}" alt="${esc(imgLabel)}" loading="lazy"${pathAttr}${qrAttr} /></a>`); i = linkDest.endIdx; continue; }
               const linkRes = resolveSafeMarkdownImage(linkUrl, mdCtx);
-              if (linkRes) { scanned += stash(`<img class="md-img" src="${esc(imgRes.src)}" alt="${esc(imgLabel)}" loading="lazy" data-preview-img="${esc(linkRes.blocked ? imgRes.src : linkRes.src)}" data-preview-name="${esc(imgLabel)}"${pathAttr} />`); i = linkDest.endIdx; continue; }
+              if (linkRes) { scanned += stash(`<img class="md-img" src="${esc(imgRes.src)}" alt="${esc(imgLabel)}" loading="lazy" data-preview-img="${esc(linkRes.blocked ? imgRes.src : linkRes.src)}" data-preview-name="${esc(imgLabel)}"${pathAttr}${qrAttr} />`); i = linkDest.endIdx; continue; }
             } else if (imgRes?.blocked) { scanned += stash(esc(alt || "")); i = linkDest.endIdx; continue; }
           }
         }
@@ -1264,7 +1271,7 @@ function renderSafeInlineMarkdown(rawLine, { allowBrTag = false, allowHtmlWhitel
           const imgUrl = unescapeMarkdownUrl(imgDest.rawDest);
           const imgRes = resolveSafeMarkdownImage(imgUrl, mdCtx);
           if (imgRes?.blocked) { scanned += stash(esc(alt || "")); i = imgDest.endIdx; continue; }
-          if (imgRes) { const imgLabel = alt || imgRes.name || "图片", pathAttr = imgRes.openPath ? ` data-md-img-path="${esc(imgRes.openPath)}"` : ""; scanned += stash(`<img class="md-img" src="${esc(imgRes.src)}" alt="${esc(imgLabel)}" loading="lazy" data-preview-img="${esc(imgRes.src)}" data-preview-name="${esc(imgLabel)}"${pathAttr} />`); i = imgDest.endIdx; continue; }
+          if (imgRes) { const imgLabel = alt || imgRes.name || "图片", pathAttr = imgRes.openPath ? ` data-md-img-path="${esc(imgRes.openPath)}"` : "", qrAttr = imgRes.isQr ? ' data-preview-qr="1"' : ""; scanned += stash(`<img class="md-img" src="${esc(imgRes.src)}" alt="${esc(imgLabel)}" loading="lazy" data-preview-img="${esc(imgRes.src)}" data-preview-name="${esc(imgLabel)}"${pathAttr}${qrAttr} />`); i = imgDest.endIdx; continue; }
         }
       }
     }
@@ -1461,9 +1468,13 @@ function renderSafeMarkdownBlocks(lines, depth = 0, mdCtx = null) {
         i++;
       }
       if (i < lines.length) i++;
+      const rawCode = codeLines.join("\n");
+      const cim = getChatInlineMediaApi();
+      const ql = rawCode.split("\n").filter((l) => l.length > 0);
+      const isQrAscii = typeof cim?.isAsciiQrCode === "function" ? cim.isAsciiQrCode(rawCode) : ql.length >= 6 && ql.every((l) => /^[▀▄█▌▐░▒▓\s]+$/.test(l) && (l.match(/[▀▄█▌▐]/g) || []).length >= 4);
       const langAttr = fence.lang ? ` data-lang="${esc(fence.lang)}"` : "";
       const codeCls = fence.lang ? ` class="lang-${esc(fence.lang)}"` : "";
-      out.push(`<pre${langAttr}><code${codeCls}>${esc(codeLines.join("\n"))}</code></pre>`);
+      out.push(`<pre${isQrAscii ? ' class="md-qr-ascii" data-qr-ascii="1"' : ""}${langAttr}><code${codeCls}>${esc(rawCode)}</code></pre>`);
       continue;
     }
 
@@ -1678,9 +1689,12 @@ function renderSafeMarkdown(rawText, opts = null) {
   const bypassCache = Boolean(opts && opts.bypassCache);
   const chatId = opts && opts.chatId ? String(opts.chatId).trim() : "";
   const baseDir = opts && opts.baseDir ? String(opts.baseDir).trim() : "";
-  const mdCtx = chatId || baseDir ? { chatId, baseDir } : null;
+  const chat = opts && opts.chat ? opts.chat : null;
+  const mediaIndex = opts && opts.mediaIndex ? opts.mediaIndex : null;
+  const mediaSig = opts && opts.mediaSig ? String(opts.mediaSig) : mediaIndex?.mediaSig || (chat ? getChatInlineMediaApi()?.buildChatImageIndex?.(chat)?.mediaSig || "" : "");
+  const mdCtx = chatId || baseDir || chat || mediaIndex || mediaSig ? { chatId, baseDir, chat, mediaIndex, mediaSig } : null;
   if (!bypassCache && raw.length <= _MD_CACHE_MAX_ITEM_CHARS) {
-    const cacheKey = mdCtx ? `\u0000${chatId.length}:${chatId}\u0000${baseDir.length}:${baseDir}\u0000${raw}` : raw;
+    const cacheKey = mdCtx ? `\u0000${chatId.length}:${chatId}\u0000${baseDir.length}:${baseDir}${mediaSig ? `\u0000m:${mediaSig}` : ""}\u0000${raw}` : raw;
     const hit = _mdLru.entries[cacheKey];
     if (hit !== undefined) {
       _mdLruTouch(hit);
@@ -9552,7 +9566,7 @@ function patchFlatLiveMemberElement(existingEl, container, chat, m, { isParallel
           if (inner) perf.renderStreamingMarkdown(chat.id, m.id, inner, displayStreamText, { renderMarkdownFn: renderSafeMarkdown, isFinal: false });
           else proseSlot.innerHTML = "";
         } else {
-          proseSlot.innerHTML = displayStreamText ? `<div class="prose">${renderSafeMarkdown(displayStreamText, { bypassCache: true, chatId: chat.id })}</div>` : "";
+          proseSlot.innerHTML = displayStreamText ? `<div class="prose">${renderSafeMarkdown(displayStreamText, { bypassCache: true, chatId: chat.id, baseDir: chat.defaultCwd || "", chat })}</div>` : "";
         }
         if (typeof bindImagePreviewClicks === "function") bindImagePreviewClicks(proseSlot);
         dirty = true;
@@ -10886,6 +10900,9 @@ function renderWorkerCardBodyHtml({
   const rewindBtnHtml = matchedCp
     ? `<button type="button" class="gc-act-btn" data-rewind-cp-id="${esc(matchedCp.id)}" title="回滚代码到此轮快照">${SVG.rewind}<span>回滚到此轮</span></button>`
     : "";
+  const workerProseHtml = renderSafeMarkdown(item.text, { chatId: chat?.id, baseDir: chat?.defaultCwd || "", chat });
+  const cim = getChatInlineMediaApi();
+  const workerMediaHtml = cim ? cim.renderInlineMediaHtml(cim.collectMessageInlineImages(chat, item, null, { renderedProseHtml: workerProseHtml, isOwner: false }), { chatId: chat?.id, esc }) : "";
   return `
           <div class="gc-worker-body-actions">
             ${mentionBtn}
@@ -10896,7 +10913,8 @@ function renderWorkerCardBodyHtml({
           </div>
           ${quoteHtml}
           ${resolvedWorkLogHtml}
-          <div class="prose">${renderSafeMarkdown(item.text, { chatId: chat?.id })}</div>
+          <div class="prose">${workerProseHtml}</div>
+          ${workerMediaHtml}
           ${resolvedActionsHtml}
           <div class="gc-worker-body-footer">
             <button type="button" class="gc-worker-collapse-footer-btn" data-worker-card-trigger="${esc(item.id)}" data-worker-toggle-btn>
@@ -13256,8 +13274,8 @@ function pushInputHistory(draftKey, text) {
   state.inputHistoryCursor.set(draftKey, list.length);
 }
 
-function openImageLightbox(url, name = "图片预览") {
-  if (window.WorkbenchImageLightbox?.open?.(url, name)) return;
+function openImageLightbox(url, name = "图片预览", opts = null) {
+  if (window.WorkbenchImageLightbox?.open?.(url, name, opts)) return;
   let lb = document.getElementById("t3ImageLightbox");
   if (!lb) {
     lb = document.createElement("div");
@@ -13278,6 +13296,7 @@ function openImageLightbox(url, name = "图片预览") {
   const img = lb.querySelector(".t3-lightbox-img");
   img.src = url;
   img.alt = name || "";
+  img.classList?.toggle?.("is-qr-preview", Boolean(opts?.isQr));
   window.AgentWorkbench?.hideNativeBrowserImmediately?.("", { reason: "overlay" });
   lb.classList.remove("hidden");
 }
@@ -13349,8 +13368,9 @@ function bindImagePreviewClicks(root) {
   root.querySelectorAll("[data-preview-img]").forEach((btn) => {
     if (btn.dataset.boundPreview) return;
     btn.dataset.boundPreview = "1";
-    btn.addEventListener("click", (ev) => { if (!btn.dataset.mdImgFailed) { ev.stopPropagation(); openImageLightbox(btn.getAttribute("data-preview-img"), btn.getAttribute("data-preview-name")); } });
+    btn.addEventListener("click", (ev) => { if (!btn.dataset.mdImgFailed) { ev.stopPropagation(); openImageLightbox(btn.getAttribute("data-preview-img"), btn.getAttribute("data-preview-name"), { isQr: btn.getAttribute("data-preview-qr") === "1" }); } });
   });
+  (typeof window !== "undefined" ? window.WorkbenchChatInlineMedia : null)?.bindInlineMedia?.(root, { api: typeof api === "function" ? api : null, showToast: typeof showToast === "function" ? showToast : null });
   root.querySelectorAll("img.md-img").forEach((img) => {
     if (img.dataset.boundMdImgFallback) return;
     img.dataset.boundMdImgFallback = "1";
@@ -14421,6 +14441,7 @@ function renderT3ComposerHtml({
   showAttachedBar = false,
   showQueueTray = false,
   permissionDockHostHtml = "",
+  browserQrDockHostHtml = "",
   askQuestionHostHtml = "",
   replyBarHtml = "",
   targetHintBarHtml = "",
@@ -14480,6 +14501,7 @@ function renderT3ComposerHtml({
         <div class="t3-popover hidden" data-t3-popover></div>
         <div class="gc-queue-popover hidden" data-queue-popover role="dialog" aria-label="排队消息管理"></div>
         ${permissionDockHostHtml}
+        ${browserQrDockHostHtml}
         ${askQuestionHostHtml}
         ${showAttachedBar ? '<div class="composer-attached-bar hidden" data-attached-bar></div>' : ""}
         ${showQueueTray ? '<div class="composer-queue-tray hidden" data-composer-queue-tray></div>' : ""}
@@ -16975,6 +16997,26 @@ function renderCollabTimelineItemsHtml({
   const nextStepsApi = window.WorkbenchNextSteps;
   const nextStepRunningKey = state.chatNextStepRunning.get(chat.id) || "";
   const nextStepExecutedKeys = state.chatNextStepExecuted.get(chat.id) || null;
+  const cim = getChatInlineMediaApi();
+  const mediaIndex = cim?.buildChatImageIndex?.(chat) || null;
+  const mdOpts = { chatId: chat?.id, baseDir: chat?.defaultCwd || "", chat, mediaIndex, mediaSig: mediaIndex?.mediaSig || "" };
+  const renderedProseById = new Map();
+  if (cim) {
+    for (const it of items) {
+      if (it?.kind === "member" && it.text) renderedProseById.set(it.id, renderSafeMarkdown(it.text, mdOpts));
+    }
+  }
+  const mediaPlan = cim && !inRoleDrawer && typeof cim.planTimelineInlineMedia === "function"
+    ? cim.planTimelineInlineMedia(chat, items, mediaIndex, { flatMainStream, renderedProseHtmlById: renderedProseById })
+    : null;
+  const getInlineMediaHtml = (it) => {
+    if (!cim || !it || it.kind === "system") return "";
+    const list = mediaPlan ? mediaPlan.byMessageId.get(it.id) || [] : cim.collectMessageInlineImages(chat, it, mediaIndex, { renderedProseHtml: renderedProseById.get(it.id) || "", isOwner: it.kind === "owner" });
+    if (!mediaPlan && mediaIndex?.items?.length) {
+      for (const res of mediaIndex.items) if (res.messageId && res.messageId === it.id && !list.some((x) => x.dedupeKey === res.dedupeKey)) list.push(res);
+    }
+    return list.length ? cim.renderInlineMediaHtml(list, { chatId: chat?.id, esc }) : "";
+  };
 
   const flushSystemRun = () => {
     if (!pendingSysRun.length) return;
@@ -17047,6 +17089,7 @@ function renderCollabTimelineItemsHtml({
                 clamp: 280,
               })
           : "";
+      const ownerMediaHtml = getInlineMediaHtml(item);
       const ownerCp = typeof findCheckpointForMessage === "function" ? findCheckpointForMessage(chat, item.id) : null;
       if (flatMainStream) {
         parts.push(`
@@ -17057,6 +17100,7 @@ function renderCollabTimelineItemsHtml({
               ${item.mode === "plan" ? '<div class="t3-msg-mode-tag">Plan 模式</div>' : ""}
               ${renderMessageAttachmentsHtml(item.attachments)}
               ${auqCardHtml || ownerTextHtml}
+              ${ownerMediaHtml}
             </div>
             <div class="gc-flat-meta-bar is-owner">
               <div class="gc-hover-actions">
@@ -17087,6 +17131,7 @@ function renderCollabTimelineItemsHtml({
               ${item.mode === "plan" ? '<div class="t3-msg-mode-tag">Plan 模式</div>' : ""}
               ${renderMessageAttachmentsHtml(item.attachments)}
               ${auqCardHtml || ownerTextHtml}
+              ${ownerMediaHtml}
             </div>
           </div>
           ${renderRoleAvatar("owner", { size: "md", label: "我" })}
@@ -17185,15 +17230,17 @@ function renderCollabTimelineItemsHtml({
     const isFilteredFocusMember = Boolean(inRoleDrawer || (activeFilter && sender.memberId === activeFilter));
     const proseDefaultExpanded = (isModerator && item.id === lastModeratorMsgId) || (inRoleDrawer && isLatestMessage);
     const proseThreshold = isModerator && item.id === lastModeratorMsgId ? 760 : isFilteredFocusMember ? 440 : 410;
+    const memberProseRaw = renderedProseById.has(item.id) ? renderedProseById.get(item.id) : renderSafeMarkdown(item.text, mdOpts);
+    const memberMediaHtml = getInlineMediaHtml(item);
     const proseHtml = flatMainStream
-      ? `<div class="prose">${renderSafeMarkdown(item.text, { chatId: chat?.id })}</div>`
+      ? `<div class="prose">${memberProseRaw}</div>${memberMediaHtml}`
       : renderCollapsibleProseHtml({
           msgId: item.id,
-          innerHtml: `<div class="prose">${renderSafeMarkdown(item.text, { chatId: chat?.id })}</div>`,
+          innerHtml: `<div class="prose">${memberProseRaw}</div>`,
           defaultExpanded: proseDefaultExpanded,
           threshold: proseThreshold,
           clamp: 360,
-        });
+        }) + memberMediaHtml;
 
     const rowRoleCls = isModerator ? "gc-row-moderator" : "gc-row-worker";
     const bubbleRoleCls = isModerator ? "gc-bubble-moderator" : "gc-bubble-worker";
@@ -17297,7 +17344,7 @@ function renderCollabTimelineItemsHtml({
   while (busyIdx < activeBusyMembers.length) {
     pushLiveMemberSlot(activeBusyMembers[busyIdx++]);
   }
-  return { html: parts.join(""), lastTs: prevTs, lastSenderId: prevSenderId, lastKind: prevKind };
+  return { html: parts.join(""), lastTs: prevTs, lastSenderId: prevSenderId, lastKind: prevKind, tailImages: mediaPlan ? mediaPlan.tailImages : [], mediaSig: mediaIndex?.mediaSig || "" };
 }
 
 function getChatPrimaryResourceCount(chat) {
@@ -17611,6 +17658,8 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
         }
       }
       syncAttachedBarVisibility(container, chat);
+      syncTailMediaForContainer(container, chat);
+      syncBrowserQrDockForContainer(container, chat);
       if (scroller && wasAtBottom && !shouldSuppressTimelineAutoScroll(container, "chat", chat.id)) {
         if (typeof setTimelineScrollTopProgrammatic === "function") {
           setTimelineScrollTopProgrammatic(scroller, scroller.scrollHeight, { toBottom: true });
@@ -17800,6 +17849,7 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
     showAttachedBar: true,
     showQueueTray: true,
     permissionDockHostHtml: '<div class="perm-dock-host hidden" data-permission-dock-host></div>',
+    browserQrDockHostHtml: '<div class="cim-qr-dock-host hidden" data-browser-qr-dock-host></div>',
     askQuestionHostHtml: '<div class="auq-dock-host hidden" data-ask-user-question-host></div>',
     replyBarHtml,
     targetHintBarHtml,
@@ -17934,6 +17984,7 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
           <div class="chat-scroll" data-timeline-scroll data-timeline-key="${esc(draftKey)}" data-timeline-ready="${!chat._summary && (timeline.length > 0 || activeBusyMembers.length > 0) ? "1" : "0"}" data-timeline-restored="0">
             <div class="chat-column gc-column gc-main-flat">
               ${getPerfBridge()?.renderLoadOlderBarHtml?.(chat, { esc }) || ""}${streamHtml}
+              <div class="cim-tail-media-host${streamTailMeta.tailImages?.length ? "" : " hidden"}" data-chat-tail-media-host>${streamTailMeta.tailImages?.length ? (getChatInlineMediaApi()?.renderInlineMediaHtml?.(streamTailMeta.tailImages, { chatId: chat.id, esc }) || "") : ""}</div>
               <div class="live-stream-area hidden" data-live-stream></div>
             </div>
           </div>
@@ -17970,6 +18021,8 @@ function renderCollabChatPane(container, chat, { slotName = "primary", isSeconda
     skipTimelineScroll: shouldSuppressTimelineAutoScroll(container, "chat", chat.id),
   });
   syncAttachedBarVisibility(container, chat);
+  syncTailMediaForContainer(container, chat);
+  syncBrowserQrDockForContainer(container, chat);
   window.WorkbenchAskUserQuestion?.syncHost?.(container, chat, {
     api,
     showToast,
@@ -20590,6 +20643,52 @@ function cleanupRemovedChatState(chatId) {
   }
   window.WorkbenchAskUserQuestion?.clearChatDrafts?.(chatId);
   window.WorkbenchBrowserWatchUI?.clearChat?.(chatId);
+  getChatInlineMediaApi()?.clearChat?.(chatId);
+}
+
+function syncLocalChatCachedBrowserQrs(chatId, qrs) {
+  const cid = String(chatId || "").trim();
+  if (!cid || !Array.isArray(qrs)) return;
+  const clone = () => qrs.map((q) => (q && typeof q === "object" ? { ...q } : q));
+  for (const item of state.chats || []) if (item?.id === cid) item.activeBrowserQrs = clone();
+  const pending = typeof _uiFlushState !== "undefined" ? _uiFlushState?.workbenchChats?.get?.(cid) : null;
+  if (pending?.id === cid) pending.activeBrowserQrs = clone();
+}
+
+function syncBrowserQrDockForContainer(container, chat) {
+  if (!container || !chat?.id) return;
+  getChatInlineMediaApi()?.syncBrowserQrDock?.(container, chat, {
+    api, showToast, esc,
+    onRendered: (host) => bindImagePreviewClicks(host),
+    onOpenUrl: (cid, u) => window.AgentWorkbench?.openUrl?.(cid, u),
+    onQrsChanged: (cid, nextQrs) => { syncLocalChatCachedBrowserQrs(cid, nextQrs); syncTailMediaForContainer(container, state.chats.find((c) => c.id === cid) || chat); },
+  });
+}
+
+function syncTailMediaForContainer(container, chat) {
+  const cim = getChatInlineMediaApi();
+  const host = container?.querySelector?.("[data-chat-tail-media-host]");
+  if (!cim || !host || !chat?.id) return;
+  const idx = cim.buildChatImageIndex(chat);
+  const normQr = (u) => { const m = String(u || "").match(/^(\/api\/chats\/[^/?#]+\/resources\/[^/?#]+\/qr-image)(?:[?#]|$)/); return m ? `qr:${m[1]}` : ""; };
+  const shown = new Set();
+  container.querySelectorAll(".gc-column .gc-row img, .gc-column .gc-row [data-cim-key], .gc-column .gc-row .t3-msg-att-img-btn[data-preview-img]").forEach((el) => {
+    const key = el.getAttribute?.("data-cim-key") || "";
+    if (key) shown.add(key);
+    for (const attr of ["src", "data-preview-img", "data-md-img-path", "data-cim-path"]) {
+      const v = el.getAttribute?.(attr) || "";
+      if (v) { shown.add(`url:${v}`); shown.add(`path:${v.toLowerCase()}`); const qk = normQr(v); if (qk) shown.add(qk); const qp = v.match(/[?&]path=([^&#]+)/); if (qp) { try { shown.add(`path:${decodeURIComponent(qp[1]).toLowerCase()}`); } catch {} } }
+    }
+  });
+  const tail = idx.items.filter((it) => !it.isAutoBrowserQr && !shown.has(it.dedupeKey) && !shown.has(`url:${it.src}`) && !shown.has(`url:${it.fullSrc}`) && (!normQr(it.src) || !shown.has(normQr(it.src))) && (!normQr(it.qrCropUrl) || !shown.has(normQr(it.qrCropUrl))) && (!it.path || !shown.has(`path:${it.path.toLowerCase()}`)));
+  const sig = tail.map((it) => `${it.dedupeKey}:${it.updatedAt}:${it.qrCropUrl}`).join("|");
+  if (host.dataset?.tailMediaSig === sig) return;
+  if (host.dataset) host.dataset.tailMediaSig = sig;
+  if (!tail.length) { host.innerHTML = ""; host.classList.add("hidden"); return; }
+  host.innerHTML = cim.renderInlineMediaHtml(tail, { chatId: chat.id, esc });
+  host.classList.remove("hidden");
+  bindImagePreviewClicks(host);
+  if (chat.id) bindWorkbenchChatLinks(host, chat.id);
 }
 
 function syncLocalChatCachedWatches(chatId, watches) {
@@ -20660,6 +20759,7 @@ function mergeSummaryChatCompat(prev, incoming, { timelineStale = false } = {}) 
 function upsertChatInState(chat, { defer = false } = {}) {
   if (!chat || !chat.id) return;
   syncBrowserWatchesFromChat(chat, { refreshUi: true });
+  if (Array.isArray(chat.activeBrowserQrs)) getChatInlineMediaApi()?.setBrowserQrs?.(chat.id, chat.activeBrowserQrs);
   if (!chat._summary && typeof _chatHydrateErrors !== "undefined") {
     _chatHydrateErrors.delete(chat.id);
   }
@@ -23512,6 +23612,8 @@ function handleSseMessageAppendedEvent(payload) {
     syncNextStepButtonsInContainer(container, cid);
     syncExpandAllButton(container);
     syncAttachedBarVisibility(container, localChat);
+    syncTailMediaForContainer(container, localChat);
+    syncBrowserQrDockForContainer(container, localChat);
   }
 
   window.AgentWorkbench?.onChatUpdated?.(localChat);
@@ -23618,6 +23720,7 @@ function handleSseMessageUpdatedEvent(payload) {
           existingEl.parentNode.replaceChild(replacement, existingEl);
         }
         if (scroller) scroller.scrollTop = prevScrollTop;
+        syncTailMediaForContainer(container, localChat);
       }
     }
     state.slotKeys[slotName] = computeViewRenderKey({ kind: "chat", id: cid });
@@ -23895,6 +23998,11 @@ function handleSseChatMetaDeltaEvent(payload) {
       typeof syncChatWorkbenchBadgeInDom === "function"
     ) {
       syncChatWorkbenchBadgeInDom(localChat);
+      syncTailMediaForContainer(container, localChat);
+    }
+    if (patch.activeBrowserQrs !== undefined) {
+      getChatInlineMediaApi()?.setBrowserQrs?.(cid, localChat.activeBrowserQrs);
+      syncBrowserQrDockForContainer(container, localChat);
     }
     if (
       (patch.members !== undefined || patch.activeDispatch !== undefined || patch.recovery !== undefined) &&
@@ -24125,11 +24233,15 @@ function connectSse() {
           syncPermissionDockForContainer(document.getElementById("primaryPane"), chat);
           syncContextMeterForContainer(document.getElementById("primaryPane"), chat);
           syncFailedMessageRetryButtons(document.getElementById("primaryPane"), chat);
+          syncTailMediaForContainer(document.getElementById("primaryPane"), chat);
+          syncBrowserQrDockForContainer(document.getElementById("primaryPane"), chat);
         }
         if (state.splitView && state.secondaryView?.kind === "chat" && state.secondaryView.id === chat.id) {
           syncPermissionDockForContainer(document.getElementById("secondaryPane"), chat);
           syncContextMeterForContainer(document.getElementById("secondaryPane"), chat);
           syncFailedMessageRetryButtons(document.getElementById("secondaryPane"), chat);
+          syncTailMediaForContainer(document.getElementById("secondaryPane"), chat);
+          syncBrowserQrDockForContainer(document.getElementById("secondaryPane"), chat);
         }
       }
       window.WorkbenchInboxPanel?.handleEvent?.({ type: "chat_updated", chatId: chat.id, chat });
@@ -24280,7 +24392,10 @@ function connectSse() {
         }
       }
       window.AgentWorkbench?.onResourceUpdatedEvent?.(payload);
-      if (targetChat) syncChatWorkbenchBadgeInDom(targetChat);
+      if (targetChat) {
+        syncChatWorkbenchBadgeInDom(targetChat);
+        for (const { container } of getVisibleChatPanes(targetChat.id)) syncTailMediaForContainer(container, targetChat);
+      }
     } catch (err) {
       console.warn("[sse] resource_updated handler error:", err);
     }
@@ -24336,6 +24451,21 @@ function connectSse() {
       }
     } catch (err) {
       console.warn("[sse] browser_watch_updated handler error:", err);
+    }
+  });
+
+  es.addEventListener("browser_qr_updated", (ev) => {
+    try {
+      const payload = JSON.parse(ev.data);
+      const res = getChatInlineMediaApi()?.applyBrowserQrEvent?.(payload);
+      const cid = String(res?.chatId || payload?.chatId || payload?.qr?.chatId || "").trim();
+      if (cid && Array.isArray(res?.activeQrs)) {
+        syncLocalChatCachedBrowserQrs(cid, res.activeQrs);
+        const targetChat = state.chats.find((c) => c.id === cid) || { id: cid, activeBrowserQrs: res.activeQrs };
+        for (const { container } of getVisibleChatPanes(cid)) { syncBrowserQrDockForContainer(container, targetChat); syncTailMediaForContainer(container, targetChat); }
+      }
+    } catch (err) {
+      console.warn("[sse] browser_qr_updated handler error:", err);
     }
   });
 
@@ -25278,7 +25408,7 @@ function bindEvents() {
     const url = pv.getAttribute("data-preview-img");
     if (!url) return;
     ev.stopPropagation();
-    openImageLightbox(url, pv.getAttribute("data-preview-name") || pv.getAttribute("alt") || "图片预览");
+    openImageLightbox(url, pv.getAttribute("data-preview-name") || pv.getAttribute("alt") || "图片预览", { isQr: pv.getAttribute("data-preview-qr") === "1" });
   });
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") {

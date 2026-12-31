@@ -3,8 +3,9 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveDirectoryResourceTitle } from "./resource-directory-helper.mjs";
+import { EVIDENCE_IMAGE_EXTS, IMAGE_MIME_BY_EXT, enrichRecordQrMeta, extractMessageImageResources, isHardNoisyExplicitFilePath } from "./image-resource-extractor.mjs";
+export { enrichRecordQrMeta, isHardNoisyExplicitFilePath };
 
-const EVIDENCE_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
 const EVIDENCE_VIDEO_EXTS = new Set([".mp4", ".webm", ".mov", ".mkv", ".avi", ".m4v", ".ogv"]);
 const DOC_EXTS = new Set([".md", ".mdx", ".markdown", ".rst", ".adoc", ".pdf", ".doc", ".docx"]);
 const MD_DYNAMIC_TITLE_EXTS = new Set([".md", ".mdx"]);
@@ -32,7 +33,7 @@ const DELIVERABLE_ARTIFACT_EXTS = new Set([
 ]);
 
 const MIME_BY_EXT = {
-  ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif",
+  ...IMAGE_MIME_BY_EXT,
   ".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime", ".mkv": "video/x-matroska",
   ".avi": "video/x-msvideo", ".m4v": "video/mp4", ".ogv": "video/ogg",
   ".md": "text/markdown; charset=utf-8", ".mdx": "text/markdown; charset=utf-8", ".markdown": "text/markdown; charset=utf-8",
@@ -47,13 +48,6 @@ const MIME_BY_EXT = {
   ".glb": "model/gltf-binary", ".gltf": "model/gltf+json", ".usdz": "model/vnd.usdz+zip", ".obj": "model/obj",
   ".wav": "audio/wav", ".mp3": "audio/mpeg", ".ogg": "audio/ogg", ".flac": "audio/flac", ".m4a": "audio/mp4",
 };
-
-const HARD_NOISY_DIR_SEGMENTS = new Set([
-  "node_modules", ".git", ".system_generated", ".cache", "__pycache__", ".pytest_cache", ".dev-runtime",
-]);
-
-const SYSTEM_CONFIG_DIR_SEGMENTS = new Set([".claude", ".codex", ".cursor", ".github", ".vscode", ".agents"]);
-const GEMINI_SYSTEM_DOC_RE = /\/\.gemini\/(?:config|antigravity-cli\/builtin)(?:\/|$)/i;
 
 const NOISY_AUTO_DOC_BASENAMES = new Set([
   "agents.md", "agents.local.md", "claude.md", "claude.local.md", "gemini.md", "codex.md",
@@ -109,32 +103,6 @@ function isInsideDir(targetNorm, rootNorm) {
 
 function guessMime(ext) {
   return MIME_BY_EXT[String(ext || "").toLowerCase()] || "application/octet-stream";
-}
-
-function isNoisyTempBasename(baseName) {
-  const lower = String(baseName || "").toLowerCase();
-  return (
-    !lower ||
-    /\.resolved(?:\.\d+)?$/i.test(lower) ||
-    /\.metadata\.json$/i.test(lower) ||
-    lower.startsWith("._") ||
-    lower.startsWith(".#") ||
-    lower.endsWith("~")
-  );
-}
-
-export function isHardNoisyExplicitFilePath(filePath, { isDir = false } = {}) {
-  const norm = normalizeSlash(filePath);
-  if (!norm) return true;
-  const segments = norm.split("/").filter(Boolean);
-  if (segments.length === 0) return true;
-  const dirLimit = isDir ? segments.length : segments.length - 1;
-  for (let i = 0; i < dirLimit; i++) {
-    const segLower = segments[i].toLowerCase();
-    if (HARD_NOISY_DIR_SEGMENTS.has(segLower) || SYSTEM_CONFIG_DIR_SEGMENTS.has(segLower)) return true;
-  }
-  if (!isDir && isNoisyTempBasename(segments[segments.length - 1])) return true;
-  return GEMINI_SYSTEM_DOC_RE.test(norm);
 }
 
 export function classifyExplicitDeliverableFile(filePath) {
@@ -380,6 +348,7 @@ function resolveMeaningfulLinkText(rawLabel, canonicalPath, rawTarget) {
 
 export function extractExplicitFileLinkResources({
   msg,
+  chatId = "",
   memberCwd = "",
   primaryCwd = "",
   memberId = "",
@@ -388,9 +357,10 @@ export function extractExplicitFileLinkResources({
   memoCanonical = (p) => p,
   makeRawFileUrl = () => "",
 } = {}) {
-  if (!msg || !msg.text || msg.kind === "system" || msg.sender?.role === "system") return [];
-  const links = extractFileLinkCandidates(msg.text);
-  if (links.length === 0) return [];
+  if (!msg || msg.kind === "system" || msg.sender?.role === "system") return [];
+  const imgEntries = extractMessageImageResources({ msg, chatId, memberCwd, primaryCwd, memberId, memberLabel, msgTs, memoCanonical, makeRawFileUrl });
+  const links = extractFileLinkCandidates(msg.text || "");
+  if (links.length === 0) return imgEntries;
 
   const statMemo = new Map();
   const getStat = (targetPath) => {
@@ -408,6 +378,7 @@ export function extractExplicitFileLinkResources({
   const byKey = new Map();
   const authorLabel = memberLabel || "消息";
 
+  const messageId = String(msg.id || "");
   for (let i = 0; i < links.length; i++) {
     const link = links[i];
     const parsed = parseFileUrlTarget(link.rawTarget);
@@ -430,7 +401,7 @@ export function extractExplicitFileLinkResources({
           dedupeKey, kind: "artifact", subtype: "dir", title: resolveDirectoryResourceTitle("", canonical),
           path: canonical, url: "", rawUrl: "", mimeType: "inode/directory",
           summary: `产物目录 (${authorLabel})`, status: "info", source: "auto", tier: "primary",
-          memberId, memberLabel, meta: { explicitFileLink: true, ...(linkText ? { linkText } : {}) },
+          memberId, memberLabel, meta: { explicitFileLink: true, ...(messageId ? { messageId } : {}), ...(linkText ? { linkText } : {}) },
           createdAt: msgTs, updatedAt: msgTs,
         },
       });
@@ -445,6 +416,7 @@ export function extractExplicitFileLinkResources({
     const existing = byKey.get(dedupeKey);
     if (existing) {
       if (!existing.candidate.meta.linkText && linkText) existing.candidate.meta.linkText = linkText;
+      if (!existing.candidate.meta.messageId && messageId) existing.candidate.meta.messageId = messageId;
       continue;
     }
 
@@ -462,10 +434,20 @@ export function extractExplicitFileLinkResources({
         dedupeKey, kind: classified.kind, subtype: classified.subtype, title: path.basename(canonical),
         path: canonical, ...(classified.kind === "evidence" ? { url: rawUrl } : {}), rawUrl,
         mimeType: guessMime(classified.ext), summary, status: "info", source: "auto", tier: "primary",
-        memberId, memberLabel, meta: { explicitFileLink: true, ...(linkText ? { linkText } : {}) },
+        memberId, memberLabel, meta: { explicitFileLink: true, ...(messageId ? { messageId } : {}), ...(linkText ? { linkText } : {}) },
         createdAt: msgTs, updatedAt: msgTs,
       },
     });
+  }
+
+  for (const entry of imgEntries) {
+    const existing = byKey.get(entry.candidate.dedupeKey);
+    if (existing) {
+      if (!existing.candidate.meta.altText && entry.candidate.meta?.altText) existing.candidate.meta.altText = entry.candidate.meta.altText;
+      if (!existing.candidate.meta.messageId && entry.candidate.meta?.messageId) existing.candidate.meta.messageId = entry.candidate.meta.messageId;
+    } else {
+      byKey.set(entry.candidate.dedupeKey, entry);
+    }
   }
 
   return [...byKey.values()];

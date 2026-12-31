@@ -697,3 +697,50 @@ test("Outer fences are never prematurely closed by deeper-indented inner fences 
     '<ul><li>a<pre data-lang="js"><code class="lang-js">const a = 1;</code></pre></li><li>b</li></ul>',
   );
 });
+
+test("Chat inline media integration: bare filename via resource index, qr-image API path, QR preview flag, ASCII QR class, and mediaSig cache isolation", async () => {
+  await import("../src/ui/modules/chat-inline-media.js");
+  const cim = globalThis.WorkbenchChatInlineMedia;
+  const chatV1 = {
+    id: "chat_md_qr",
+    defaultCwd: "/ws",
+    resources: [
+      { id: "r1", kind: "evidence", path: "/ws/growth_ledger_maxh_1440_scrolled.png", rawUrl: "/api/chats/chat_md_qr/files/raw?path=%2Fws%2Fgrowth_ledger_maxh_1440_scrolled.png", mimeType: "image/png" },
+      { id: "r2", kind: "evidence", subtype: "qrcode", path: "/ws/login_qr.png", rawUrl: "/api/chats/chat_md_qr/files/raw?path=%2Fws%2Flogin_qr.png", meta: { isQrCode: true, qrCropUrl: "/api/chats/chat_md_qr/resources/r2/qr-image" } },
+    ],
+  };
+  const src = fs.readFileSync(APP_JS_PATH, "utf8");
+  const escStart = src.indexOf("function esc(");
+  const escEnd = src.indexOf("function fmtTime(", escStart);
+  const mdStart = src.indexOf("// ==================== Safe Markdown Renderer ====================");
+  const mdEnd = src.indexOf("function extractPlainSummaryText(", mdStart);
+  const sandbox = { RegExp, Object, Array, String, Number, Boolean, Math, globalThis: { WorkbenchChatInlineMedia: cim } };
+  vm.runInNewContext(`${src.slice(escStart, escEnd)}\n${src.slice(mdStart, mdEnd)}`, sandbox);
+
+  const bareHtml = sandbox.renderSafeMarkdown("![账本](growth_ledger_maxh_1440_scrolled.png)", { chatId: "chat_md_qr", chat: chatV1 });
+  assert.match(bareHtml, /src="\/api\/chats\/chat_md_qr\/files\/raw\?path=%2Fws%2Fgrowth_ledger_maxh_1440_scrolled\.png"/);
+  assert.match(bareHtml, /data-md-img-path="\/ws\/growth_ledger_maxh_1440_scrolled\.png"/);
+
+  const qrResHtml = sandbox.renderSafeMarkdown("![扫码](login_qr.png)", { chatId: "chat_md_qr", chat: chatV1 });
+  assert.match(qrResHtml, /src="\/api\/chats\/chat_md_qr\/resources\/r2\/qr-image"/);
+  assert.match(qrResHtml, /data-preview-qr="1"/);
+
+  const qrApiHtml = sandbox.renderSafeMarkdown("![直链](/api/chats/chat_md_qr/resources/r2/qr-image?v=1)", { chatId: "chat_md_qr" });
+  assert.match(qrApiHtml, /<img class="md-img" src="\/api\/chats\/chat_md_qr\/resources\/r2\/qr-image\?v=1"/);
+
+  const chatV2 = { ...chatV1, resources: [{ ...chatV1.resources[0], rawUrl: "/api/chats/chat_md_qr/files/raw?path=%2Fws%2Fv2.png", updatedAt: 99 }] };
+  const bareV2 = sandbox.renderSafeMarkdown("![账本](growth_ledger_maxh_1440_scrolled.png)", { chatId: "chat_md_qr", chat: chatV2 });
+  assert.match(bareV2, /v2\.png/, "mediaSig must invalidate LRU cache when resources update");
+
+  const asciiQr = [
+    "```",
+    "█▀▀▀▀▀█ ▄ █▀▀▀▀▀█",
+    "█ ███ █ █ █ ███ █",
+    "█ ▀▀▀ █ ▄ █ ▀▀▀ █",
+    "▀▀▀▀▀▀▀ █ ▀▀▀▀▀▀▀",
+    "█▄▄█▄▀█▀▄ █▄▀▄█▄█",
+    "█▀▀▀▀▀█ ▀▄█ █ ▄ █",
+    "```",
+  ].join("\n");
+  assert.match(sandbox.renderSafeMarkdown(asciiQr), /<pre class="md-qr-ascii" data-qr-ascii="1"><code>/);
+});
