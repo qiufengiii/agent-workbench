@@ -180,12 +180,12 @@ test("ui-asset-bundler rewrites ESM child imports with ?v=<mtime> and rewrites i
   assert.ok(bundledHtml.includes(`"/bundle/lazy/terminal.js?v=`));
   assert.ok(bundledHtml.includes(`<link rel="manifest" href="/manifest.json" />`));
 
-  // ?unbundled=1 preserves all 28 stylesheets and 36 scripts (35 classic + bootstrap module) with ?v=
+  // ?unbundled=1 preserves all 28 stylesheets and 37 scripts (36 classic + bootstrap module) with ?v=
   const unbundledHtml = rewriteIndexHtmlForBundles(rawHtml, manifest, { unbundled: true });
   const rawCssLinks = [...unbundledHtml.matchAll(/<link[^>]*rel="stylesheet"[^>]*href="([^"]+)"/g)].map((m) => m[1]);
   const rawScripts = [...unbundledHtml.matchAll(/<script[^>]*src="([^"]+)"[^>]*><\/script>/g)].map((m) => m[1]);
   assert.equal(rawCssLinks.length, 28);
-  assert.equal(rawScripts.length, 36);
+  assert.equal(rawScripts.length, 37);
   assert.ok(rawCssLinks.every((u) => u.includes("?v=")));
   assert.ok(rawScripts.every((u) => u.includes("?v=")));
   const roleCssIdx = rawCssLinks.findIndex((u) => u.startsWith("/modules/role-chat-view.css?v="));

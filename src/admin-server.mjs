@@ -10,6 +10,11 @@ import { promisify } from "node:util";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { AgentBridge } from "./bridge.mjs";
+import {
+  buildAutoReplyChatsList,
+  createPrimaryTitleSyncController,
+  resolveEnrichedSessionTitle,
+} from "./autoreply-state.mjs";
 import { createPluginHost } from "./plugin-host.mjs";
 import { WorktreeManager } from "./worktree-manager.mjs";
 import {
@@ -3475,7 +3480,7 @@ export function createAdminServer(options = {}) {
     for (const b of Array.isArray(bindings) ? bindings : []) {
       const sid = String(b?.sessionId || (b?.groupId ? `4_${b.groupId}` : "")).trim();
       const title = String(b?.groupName || b?.sessionTitle || b?.title || "").trim();
-      if (sid && title) {
+      if (sid && title && title !== sid) {
         sessionTitleMap.set(sid, title);
       }
     }
@@ -3514,33 +3519,18 @@ export function createAdminServer(options = {}) {
     return null;
   };
 
-  const enrichSessionTitle = (sessionId) => {
-    const cached = sessionTitleMap.get(sessionId) || bridge.getSessionTitle?.(sessionId) || "";
-    if (cached) return cached;
-    const matched = findChannelBindingForSession(sessionId);
-    const title = matched?.binding?.groupName || matched?.binding?.sessionTitle || matched?.binding?.title || "";
-    if (title) {
-      sessionTitleMap.set(sessionId, String(title));
-      return String(title);
-    }
-    return "";
-  };
-
-  const refreshChannelSessions = async (limit = 100) => {
-    try {
-      const primary = bridge.getPrimaryChannel?.() || bridge.client;
-      if (!primary || typeof primary.getSessions !== "function") return [];
-      if (typeof primary.isConnected === "function" && !primary.isConnected()) return [];
-      const list = await primary.getSessions(limit);
-      for (const s of Array.isArray(list) ? list : []) {
-        if (s?.id && s?.title) sessionTitleMap.set(s.id, s.title);
-      }
-      return Array.isArray(list) ? list : [];
-    } catch (err) {
-      logger.warn(`[admin] failed to refresh channel sessions: ${err.message}`);
-      return [];
-    }
-  };
+  const enrichSessionTitle = (sessionId) =>
+    resolveEnrichedSessionTitle({ sessionId, sessionTitleMap, bridge, findChannelBindingForSession });
+  const titleSyncController = createPrimaryTitleSyncController({
+    bridge,
+    sessionTitleMap,
+    logger,
+    onTitlesSynced: (count) => {
+      auditRev++;
+      broadcastSse("autoreply_refresh", { reason: "titles_synced", count });
+    },
+  });
+  const refreshChannelSessions = (limit = 100) => titleSyncController.refreshChannelSessions(limit);
 
   const formatAuditForUi = (entry) => {
     if (!entry) return null;
@@ -3549,14 +3539,6 @@ export function createAdminServer(options = {}) {
       sessionTitle: enrichSessionTitle(entry.sessionId),
     };
   };
-
-  const NOISE_ONLY_REASONS = new Set([
-    "group_not_mentioned",
-    "bot_sender",
-    "bot_llm_reject",
-    "not_in_whitelist",
-    "stale_history",
-  ]);
 
   const filterPluginRedundantAuditEntries = (entries) => {
     if (!Array.isArray(entries) || entries.length === 0) return [];
@@ -3665,108 +3647,23 @@ export function createAdminServer(options = {}) {
       autoReplyCache.auditLimit === auditLimit &&
       now - autoReplyCache.builtAt < 1000
     ) {
+      titleSyncController.maybeSyncTitlesForChats(autoReplyCache.chats);
       return autoReplyCache.chats;
     }
 
     const threads = buildThreadsPayload();
-    const threadMap = new Map(threads.map((t) => [t.sessionId, t]));
-    let auditNewestFirst;
-    if (Array.isArray(preloadedAudit)) {
-      auditNewestFirst = filterPluginRedundantAuditEntries(preloadedAudit);
-    } else {
-      auditNewestFirst = getFilteredAuditEntriesForUi({ limit: auditLimit });
-    }
-
-    const bySession = new Map();
-    const primaryChannelId = bridge.getPrimaryChannel?.()?.id || "local";
-    const ensure = (sid, fallbackChatType = "") => {
-      if (!bySession.has(sid)) {
-        const isGroup = fallbackChatType
-          ? fallbackChatType === "group"
-          : sid.startsWith("4_") || sid.startsWith("2_");
-        const th = threadMap.get(sid) || null;
-        const matchedBinding = findChannelBindingForSession(sid);
-        const bindingTitle =
-          matchedBinding?.binding?.groupName || matchedBinding?.binding?.sessionTitle || matchedBinding?.binding?.title || "";
-        if (bindingTitle && !sessionTitleMap.has(sid)) {
-          sessionTitleMap.set(sid, bindingTitle);
-        }
-        bySession.set(sid, {
-          sessionId: sid,
-          sessionTitle: enrichSessionTitle(sid) || bindingTitle || th?.sessionTitle || "",
-          chatType: isGroup ? "group" : "dm",
-          channel: matchedBinding?.channelId || primaryChannelId,
-          bindingId: matchedBinding?.binding?.bindingId || "",
-          botName: matchedBinding?.binding?.botName || "",
-          lastActivityAt: Math.max(th?.lastAgentReplyAt || 0, th?.lastHumanMessageAt || 0, th?.conversations?.[0]?.lastActiveAt || 0),
-          lastPreview: "",
-          lastSender: "",
-          repliedCount: 0,
-          skippedCount: 0,
-          pausedCount: 0,
-          errorCount: 0,
-          processingCount: 0,
-          humanCooldownActive: Boolean(th?.humanCooldownActive),
-          humanCooldownRemainingMs: th?.humanCooldownRemainingMs || 0,
-          threadInfo: th,
-          entries: [],
-        });
-      }
-      return bySession.get(sid);
-    };
-
-    // Seed from threads so cooldown-only sessions also appear
-    for (const th of threads) {
-      ensure(th.sessionId, th.chatType);
-    }
-
-    // Add audit entries in chronological order
-    for (let i = auditNewestFirst.length - 1; i >= 0; i--) {
-      const entry = auditNewestFirst[i];
-      if (!entry?.sessionId) continue;
-      const chat = ensure(entry.sessionId, entry.chatType);
-      chat.entries.push(entry);
-      if (entry.channel) {
-        chat.channel = String(entry.channel);
-      }
-      const entryBindingId = entry.bindingId || entry.channelMeta?.bindingId || "";
-      const entryBotName = entry.botName || entry.channelMeta?.botName || "";
-      if (entryBindingId) chat.bindingId = String(entryBindingId);
-      if (entryBotName) chat.botName = String(entryBotName);
-      if (!chat.sessionTitle && entry.sessionTitle) chat.sessionTitle = entry.sessionTitle;
-      if (!chat.sessionTitle && chat.chatType === "dm" && entry.senderName && entry.senderType !== "OWNER") {
-        chat.sessionTitle = entry.senderName;
-      }
-      const ts = Math.max(entry.updatedAt || 0, entry.receivedAt || 0);
-      if (ts >= chat.lastActivityAt) {
-        chat.lastActivityAt = ts;
-        chat.lastSender = entry.senderName || "";
-        chat.lastPreview = entry.replyText
-          ? `回复: ${entry.replyText}`
-          : entry.cleanText || entry.text || entry.reason || "";
-      }
-      if (entry.status === "replied" || entry.status === "dry_run" || entry.status === "escalated") chat.repliedCount++;
-      else if (entry.status === "paused") chat.pausedCount++;
-      else if (entry.status === "error") chat.errorCount++;
-      else if (entry.status === "processing") chat.processingCount++;
-      else chat.skippedCount++;
-    }
-
-    const result = [...bySession.values()]
-      .map((chat) => {
-        const hasThreads = Boolean(chat.threadInfo?.conversations?.length);
-        const isNoiseOnly =
-          !hasThreads &&
-          !chat.humanCooldownActive &&
-          chat.repliedCount === 0 &&
-          chat.pausedCount === 0 &&
-          chat.errorCount === 0 &&
-          chat.processingCount === 0 &&
-          chat.entries.length > 0 &&
-          chat.entries.every((e) => NOISE_ONLY_REASONS.has(e.reason));
-        return { ...chat, isNoiseOnly, isPinned: Boolean(bridge.isPinnedGroup?.(chat.sessionId)) };
-      })
-      .sort((a, b) => (b.lastActivityAt || 0) - (a.lastActivityAt || 0));
+    const auditNewestFirst = Array.isArray(preloadedAudit)
+      ? filterPluginRedundantAuditEntries(preloadedAudit)
+      : getFilteredAuditEntriesForUi({ limit: auditLimit });
+    const result = buildAutoReplyChatsList({
+      threads,
+      auditNewestFirst,
+      bridge,
+      sessionTitleMap,
+      findChannelBindingForSession,
+      enrichSessionTitle,
+    });
+    titleSyncController.maybeSyncTitlesForChats(result);
 
     if (!Array.isArray(preloadedAudit)) {
       autoReplyCache = { rev: auditRev, builtAt: now, auditLimit, chats: result };
@@ -3910,6 +3807,7 @@ export function createAdminServer(options = {}) {
     return {
       ...bridgeStatus,
       ...buildPluginChannelStatusAliases(bridgeStatus),
+      primaryChannelId: bridge.getPrimaryChannel?.()?.id || "",
       channelCapabilities,
       channelEndpoints,
       plugins: pluginHost.getPluginList?.() || [],
@@ -4723,6 +4621,23 @@ export function createAdminServer(options = {}) {
     scheduleStatusBroadcast();
   });
 
+  if (typeof bridge.onSessionTitlesUpdated === "function") {
+    bridge.onSessionTitlesUpdated(({ entries = [] } = {}) => {
+      let validCount = 0;
+      for (const item of entries) {
+        const sid = String(item?.sessionId || "").trim();
+        const title = String(item?.title || "").trim();
+        if (!sid || !title || title === sid) continue;
+        sessionTitleMap.set(sid, title);
+        validCount++;
+      }
+      if (validCount > 0) {
+        auditRev++;
+        broadcastSse("autoreply_refresh", { reason: "titles_synced", count: validCount });
+      }
+    });
+  }
+
   let lastCriticalBridgeStatusSig = "";
   bridge.onStatusChange((status) => {
     auditRev++;
@@ -4740,9 +4655,7 @@ export function createAdminServer(options = {}) {
     } else {
       scheduleStatusBroadcast();
     }
-    if (status.connected && sessionTitleMap.size === 0) {
-      refreshChannelSessions().catch(() => {});
-    }
+    titleSyncController.handleStatusChange(status);
   });
 
   const chatsEndpointCache = new Map(); // cacheKey -> { sig, etag, rawBuf, gzBuf, brBuf }
@@ -5414,7 +5327,10 @@ export function createAdminServer(options = {}) {
           rawBuf,
           gzBuf: undefined,
           brBuf: undefined,
+          chats,
         };
+      } else {
+        titleSyncController.maybeSyncTitlesForChats(autoReplyEndpointCache.chats);
       }
       return sendCachedJsonEntry(req, res, 200, autoReplyEndpointCache);
     }
@@ -9307,6 +9223,7 @@ export function createAdminServer(options = {}) {
     { name: "image-lightbox.css", attr: "href", re: /href="\/image-lightbox\.css(?:\?[^"]*)?"/ },
     { name: "image-lightbox.js", attr: "src", re: /src="\/image-lightbox\.js(?:\?[^"]*)?"/ },
     { name: "modules/mention-routing-ui.js", attr: "src", re: /src="\/modules\/mention-routing-ui\.js(?:\?[^"]*)?"/ },
+    { name: "modules/autoreply-helpers.js", attr: "src", re: /src="\/modules\/autoreply-helpers\.js(?:\?[^"]*)?"/ },
   ];
 
   const sendCachedStaticAsset = async (req, res, asset, { cacheControl = "no-cache", extraHeaders = null } = {}) => {
@@ -9933,17 +9850,20 @@ export function createAdminServer(options = {}) {
     if (autoStartBridge) {
       await bridge.start();
       refreshChannelSessions().catch(() => {});
-    } else if (!rawConfig.startPaused) {
-      // Auto-start explicitly enabled autonomous channels (e.g. bot/webhook adapters) when not paused
-      for (const chDef of pluginHost.getChannels?.() || []) {
-        const cfgKey = String(chDef?.configKey || "").trim();
-        if (!cfgKey || rawConfig?.[cfgKey]?.enabled !== true) continue;
-        const adapter = bridge.getChannel?.(chDef.id);
-        if (!adapter || typeof adapter.getSessions === "function") continue;
-        if (typeof adapter.start === "function" && !adapter.getStatus?.()?.running) {
-          adapter.start().catch((err) => {
-            logger.warn(`[admin] auto-start channel "${chDef.id}" failed: ${err?.message || err}`);
-          });
+    } else {
+      titleSyncController.syncIfConnectedAtStartup();
+      if (!rawConfig.startPaused) {
+        // Auto-start explicitly enabled autonomous channels (e.g. bot/webhook adapters) when not paused
+        for (const chDef of pluginHost.getChannels?.() || []) {
+          const cfgKey = String(chDef?.configKey || "").trim();
+          if (!cfgKey || rawConfig?.[cfgKey]?.enabled !== true) continue;
+          const adapter = bridge.getChannel?.(chDef.id);
+          if (!adapter || typeof adapter.getSessions === "function") continue;
+          if (typeof adapter.start === "function" && !adapter.getStatus?.()?.running) {
+            adapter.start().catch((err) => {
+              logger.warn(`[admin] auto-start channel "${chDef.id}" failed: ${err?.message || err}`);
+            });
+          }
         }
       }
     }
