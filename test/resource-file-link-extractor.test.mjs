@@ -157,7 +157,8 @@ test("extractExplicitFileLinkResources captures chat_1798514710460_1007 delivera
 
   try {
     rm.syncChatResources(chat);
-    const byPath = new Map(chat.resources.filter((r) => r.path).map((r) => [r.path, r]));
+    const byPath = new Map();
+    for (const r of chat.resources) { if (r.path) byPath.set(r.path, r); if (r.meta?.originalPath) byPath.set(r.meta.originalPath, r); }
 
     const expectedPaths = [
       [battlePng, "evidence", "image"],
@@ -191,7 +192,7 @@ test("extractExplicitFileLinkResources captures chat_1798514710460_1007 delivera
     // Specific metadata/title/dedupe checks
     const battleRec = byPath.get(fs.realpathSync(battlePng));
     assert.equal(battleRec.meta?.linkText, "桌面战斗截图");
-    assert.equal(chat.resources.filter((r) => r.path === fs.realpathSync(battlePng)).length, 1);
+    assert.equal(chat.resources.filter((r) => (r.meta?.originalPath || r.path) === fs.realpathSync(battlePng)).length, 1);
 
     const manifestRec = byPath.get(fs.realpathSync(manifestJson));
     assert.equal(manifestRec.meta?.linkText, undefined, "basename linkText should be omitted");
@@ -257,7 +258,7 @@ test("extractExplicitFileLinkResources captures chat_1798514710460_1007 delivera
     assert.equal(removed, true);
     rm2.syncChatResources(chat);
     assert.equal(
-      chat.resources.some((r) => r.path === fs.realpathSync(battlePng)),
+      chat.resources.some((r) => (r.meta?.originalPath || r.path) === fs.realpathSync(battlePng)),
       false,
       "Dismissed explicitFileLink resource must not resurrect",
     );

@@ -129,6 +129,7 @@ import { AutoReflowState, buildAutoReflowSummaryPrompt, buildWaitBarrierAbortFal
 import { resolveOwnerRouting, stripMentionsFromOwnerText } from "./collab/mention-routing.mjs";
 import { classifyTaskTier, resolveTieredModelConfig } from "./collab/fast-routing.mjs";
 import { createAgyConversationCleaner } from "./collab/agy-conversation-cleanup.mjs";
+import { collectMemberRemovalDirs } from "./volatile-media-archiver.mjs";
 import { SessionPoolManager, buildProfileKey } from "./runtime/session-pool-manager.mjs";
 import { AsyncCheckpointScheduler } from "./transport/async-checkpoint.mjs";
 import { PerfMetricsCollector } from "./transport/perf-metrics.mjs";
@@ -6783,6 +6784,8 @@ export class CollabChatManager {
     chat.members.splice(idx, 1);
     this._clearCheckpointInFlight(chat, memberId, { clearQueue: true });
     if (s) { this._sessions.delete(key); await this._closeOrReleaseSessionAndWait(s, { conversationId: member.conversationId, reusable: false, immediate: true }); }
+    const rm = this.deps.resourceManager;
+    if (rm?.archiveResourcesForDirs && rm.archiveResourcesForDirs(chat, collectMemberRemovalDirs({ member, agySnap, brainDirs: rm.brainDirs, agyHomeDir: this._agyCleaner?.agyHomeDir }))?.changed) this._persistChat?.(chat, { urgent: true });
     this._agyCleaner.finalizeRemove(agySnap, chat, member);
     try { await this.deps.lockedUseManager?.releaseLeasesByOwner?.({ chatId, memberId, reason: "agent_dismissed" }); } catch {}
 
