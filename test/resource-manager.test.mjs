@@ -2439,7 +2439,8 @@ test("Explicit file-link re-reference by moderator preserves original creator at
 
   try {
     rm.syncChatResources(chat);
-    const byPath = new Map(chat.resources.map((r) => [r.path, r]));
+    const byPath = new Map();
+    for (const r of chat.resources) { if (r.path) byPath.set(r.path, r); if (r.meta?.originalPath) byPath.set(r.meta.originalPath, r); }
 
     for (const p of [sheetPng, manifestJson, assetsDir]) {
       const rec = byPath.get(fs.realpathSync(p));

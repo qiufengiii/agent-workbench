@@ -174,7 +174,7 @@ test("ResourceManager saveEvidenceFile & syncChatResources auto-enrich QR metada
     fs.writeFileSync(hintPath, Buffer.from([0xff, 0xd8, 0xff, 0xe0]));
     chat.timeline.push({ id: "m_hint", ts: Date.now(), sender: { label: "研发" }, text: `请扫码 \`${hintPath}\`` });
     rm.syncChatResources(chat, { fallbackCwd: dir });
-    const hintRes = chat.resources.find((r) => path.basename(r.path || "") === "wxlogin_qr.jpg");
+    const hintRes = chat.resources.find((r) => path.basename(r.meta?.originalPath || r.path || "") === "wxlogin_qr.jpg");
     assert.ok(hintRes);
     assert.equal(hintRes.meta.hasQrCode, true);
     assert.equal(hintRes.meta.isQrCode, true);

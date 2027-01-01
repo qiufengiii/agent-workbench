@@ -5,25 +5,10 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import {
-  applyDirectoryNormalization,
-  buildDirectoryPreviewPayload,
-  isDirectoryResourceHint,
-  resolveDirectoryResourceTitle,
-  safeIsDirectory,
-  safeIsFile,
-  sanitizeDirectoryRawUrl,
-  shouldNormalizePersistedDirectory,
-} from "./resource-directory-helper.mjs";
+import { applyDirectoryNormalization, buildDirectoryPreviewPayload, isDirectoryResourceHint, resolveDirectoryResourceTitle, safeIsDirectory, safeIsFile, sanitizeDirectoryRawUrl, shouldNormalizePersistedDirectory } from "./resource-directory-helper.mjs";
 import { enrichRecordQrMeta, extractExplicitFileLinkResources, isNoisyExplicitFileLinkResource } from "./resource-file-link-extractor.mjs";
-import {
-  cleanupChatResourcesDir as gcCleanupChatResourcesDir,
-  prepareEvidenceWrite,
-  pruneAutoScreenshots,
-  pruneAutoScreenshotsSync,
-  pruneOrphanResourceDirs as gcPruneOrphanResourceDirs,
-  removeResourceFileSafeSync,
-} from "./transport/resource-gc.mjs";
+import { cleanupChatResourcesDir as gcCleanupChatResourcesDir, prepareEvidenceWrite, pruneAutoScreenshots, pruneAutoScreenshotsSync, pruneOrphanResourceDirs as gcPruneOrphanResourceDirs, removeResourceFileSafeSync } from "./transport/resource-gc.mjs";
+import { archiveChatResourcesBeforeDirRemoval, archiveVolatileResourceRecord, resolveArchivedFallbackPath as resolveArchivedMediaFallback } from "./volatile-media-archiver.mjs";
 
 const DEFAULT_BRAIN_DIRS = [
   path.join(os.homedir(), ".gemini", "antigravity-cli", "brain"),
@@ -3790,12 +3775,12 @@ export class ResourceManager {
   }
 
   readFilePreview(chat, { filePath = "", maxBytes = 512 * 1024, showHidden = false, fallbackCwd = "" } = {}) {
-    const resolved = this.assertPathAllowed(chat, filePath, fallbackCwd);
+    let resolved = this.assertPathAllowed(chat, filePath, fallbackCwd);
     let stat;
-    try {
-      stat = fs.statSync(resolved);
-    } catch {
-      throw makeHttpError(`File not found: ${resolved}`, 404);
+    try { stat = fs.statSync(resolved); } catch {
+      const fb = this.resolveArchivedFallbackPath(chat, resolved);
+      if (fb) { resolved = fb; try { stat = fs.statSync(resolved); } catch {} }
+      if (!stat) throw makeHttpError(`File not found: ${resolved}`, 404);
     }
     if (stat.isDirectory()) {
       const hidden = Boolean(showHidden);
@@ -3913,16 +3898,16 @@ export class ResourceManager {
   }
 
   async openInOs(chat, { filePath = "", reveal = false, fallbackCwd = "" } = {}) {
-    const resolved = this.assertPathAllowed(chat, filePath, fallbackCwd);
+    let resolved = this.assertPathAllowed(chat, filePath, fallbackCwd);
     if (!fs.existsSync(resolved)) {
-      throw makeHttpError(`Path does not exist: ${resolved}`, 404);
+      const fb = this.resolveArchivedFallbackPath(chat, resolved);
+      if (fb) resolved = fb;
+      else throw makeHttpError(`Path does not exist: ${resolved}`, 404);
     }
     const bin = process.platform === "darwin" ? "open" : "xdg-open";
     const args = process.platform === "darwin" ? (reveal ? ["-R", resolved] : [resolved]) : [resolved];
     const res = await execProcess(bin, args, { timeoutMs: 10000 });
-    if (res.code !== 0) {
-      throw makeHttpError(`Failed to open path in OS: ${res.stderr || `exit ${res.code}`}`, 500);
-    }
+    if (res.code !== 0) throw makeHttpError(`Failed to open path in OS: ${res.stderr || `exit ${res.code}`}`, 500);
     return { opened: true, path: resolved, reveal: Boolean(reveal) };
   }
 
@@ -4487,9 +4472,12 @@ export class ResourceManager {
         }
         // Respect user-edited manual entries and preserve original creator on subsequent explicit file-link references
         const preserveCreator = Boolean(candidate.meta?.explicitFileLink && (existing.memberLabel || existing.memberId));
+        const keepArch = Boolean(existing.meta?.archivedPath);
+        const archPatch = keepArch ? { path: existing.meta.archivedPath, rawUrl: existing.rawUrl, url: existing.url && (!candidate.url || /^\/api\/chats\/[^/?#]+\/files\/raw(?:[?#]|$)/.test(String(candidate.url).trim())) ? existing.url : candidate.url, meta: { ...(existing.meta || {}), ...(candidate.meta || {}), originalPath: existing.meta.originalPath || candidate.path || existing.path, archivedPath: existing.meta.archivedPath } } : {};
         const merged = this._buildResourceRecord(
           {
             ...candidate,
+            ...archPatch,
             title: existing.manual ? existing.title : candidate.title,
             summary: (preserveCreator || existing.manual) && existing.summary ? existing.summary : candidate.summary,
             memberId: preserveCreator ? existing.memberId : candidate.memberId || existing.memberId,
@@ -4703,12 +4691,18 @@ export class ResourceManager {
     }
 
     const nextList = [...byKey.values()];
-    for (const r of nextList) enrichRecordQrMeta(r, chat.id);
+    const archiveCtx = this._archiveCtx();
+    let archiveChanged = false;
+    for (const r of nextList) {
+      if (archiveVolatileResourceRecord(r, chat, archiveCtx).copied) archiveChanged = true;
+      if (r.meta?.originalPath) watchPath(r.meta.originalPath);
+      enrichRecordQrMeta(r, chat.id);
+    }
     this._sortResourcesInPlace(nextList);
 
     // Mutate chat.resources in-place
     chat.resources.splice(0, chat.resources.length, ...nextList);
-    const changed = !shallowEqualJsonValue(beforeList, nextList);
+    const changed = archiveChanged || !shallowEqualJsonValue(beforeList, nextList);
 
     const watchedPaths = [];
     for (const [p, mtimeMs] of watchedPathMap.entries()) {
@@ -4876,6 +4870,7 @@ export class ResourceManager {
       existing,
     );
 
+    archiveVolatileResourceRecord(record, chat, this._archiveCtx());
     enrichRecordQrMeta(record, chat.id);
     if (existingIdx >= 0) {
       list[existingIdx] = record;
@@ -4892,7 +4887,6 @@ export class ResourceManager {
     if (!chat || !Array.isArray(chat.resources)) return null;
     const res = chat.resources.find((r) => r.id === resourceId);
     if (!res) return null;
-
     if (patch.pinned !== undefined) res.pinned = Boolean(patch.pinned);
     if (patch.hidden !== undefined) res.hidden = Boolean(patch.hidden);
     if (typeof patch.title === "string" && patch.title.trim()) res.title = patch.title.trim();
@@ -4900,9 +4894,7 @@ export class ResourceManager {
     if (typeof patch.status === "string" && patch.status.trim()) res.status = patch.status.trim();
     if (typeof patch.linkedTestId === "string") res.linkedTestId = patch.linkedTestId.trim();
     if (typeof patch.url === "string") res.url = patch.url.trim();
-    if (patch.meta && typeof patch.meta === "object") {
-      res.meta = { ...(res.meta || {}), ...patch.meta };
-    }
+    if (patch.meta && typeof patch.meta === "object") res.meta = { ...(res.meta || {}), ...patch.meta };
     res.tier = classifyResourceTier(res);
     res.updatedAt = Date.now();
     this._sortResourcesInPlace(chat.resources);
@@ -4919,10 +4911,7 @@ export class ResourceManager {
     removeResourceFileSafeSync(this.resourcesBaseDir, sanitizeChatId(chat.id), removed);
     if (removed?.dedupeKey && !removed.manual) {
       let set = this._dismissedKeys.get(chat.id);
-      if (!set) {
-        set = new Set();
-        this._dismissedKeys.set(chat.id, set);
-      }
+      if (!set) { set = new Set(); this._dismissedKeys.set(chat.id, set); }
       set.add(removed.dedupeKey);
     }
     this._bumpChatMutationVer(chat.id);
@@ -6647,6 +6636,9 @@ export class ResourceManager {
     }
   }
 
+  _archiveCtx(extraVolatileRoots = []) { return { brainDirs: this.brainDirs, resourcesBaseDir: this.resourcesBaseDir, attachmentsDir: this.attachmentsDir, worktreesDir: path.join(this.rootDir, "state", "worktrees"), extraVolatileRoots, sanitizeChatId }; }
+  archiveResourcesForDirs(chat, targetDirs = []) { const res = archiveChatResourcesBeforeDirRemoval(chat, targetDirs, this._archiveCtx(targetDirs)); if (res.changed && chat?.id) { this._bumpChatMutationVer(chat.id); this._emit("resource_updated", { chatId: chat.id, resources: chat.resources }); } return res; }
+  resolveArchivedFallbackPath(chat, targetPath) { return resolveArchivedMediaFallback(chat, targetPath, { resourcesBaseDir: this.resourcesBaseDir, sanitizeChatId }); }
   resolveResourceFile(chatId, fileName) {
     const cid = String(chatId || "").trim();
     const fname = String(fileName || "").trim();

@@ -7792,7 +7792,11 @@ export function createAdminServer(options = {}) {
       const chat = requireChat(chatId);
       const filePath = String(urlObj.searchParams.get("path") || "").trim();
       if (!filePath) return sendJson(res, 400, { ok: false, error: "缺少 path 参数" });
-      const resolvedPath = resourceManager.assertPathAllowed(chat, filePath, collabChats.getEffectiveCwd(chat));
+      let resolvedPath = resourceManager.assertPathAllowed(chat, filePath, collabChats.getEffectiveCwd(chat));
+      if (!fs.existsSync(resolvedPath) && typeof resourceManager.resolveArchivedFallbackPath === "function") {
+        const archivedFallback = resourceManager.resolveArchivedFallbackPath(chat, resolvedPath);
+        if (archivedFallback) resolvedPath = archivedFallback;
+      }
       await serveFileWithRange(req, res, resolvedPath, { cacheControl: "private, max-age=60" });
       return;
     }
@@ -7828,6 +7832,7 @@ export function createAdminServer(options = {}) {
       const item = (Array.isArray(chat.resources) ? chat.resources : []).find((r) => r && r.id === rid);
       if (!item) return sendJson(res, 404, { ok: false, error: "资源不存在" });
       let filePath = item.path && fs.existsSync(item.path) ? item.path : "";
+      if (!filePath && typeof resourceManager.resolveArchivedFallbackPath === "function") filePath = resourceManager.resolveArchivedFallbackPath(chat, item.meta?.originalPath || item.path);
       if (!filePath && item.meta?.fileName) filePath = resourceManager.resolveResourceFile(chatId, item.meta.fileName)?.filePath || "";
       if (!filePath) return sendJson(res, 404, { ok: false, error: "图片文件不存在" });
       const st = fs.statSync(filePath);

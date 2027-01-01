@@ -85,7 +85,7 @@
     const title = String(res.title || "").trim(), isQr = isQrLike(res);
     const pageUrl = isSafeHttpUrl(meta.pageUrl) ? String(meta.pageUrl).trim() : "";
     return makeMediaItem({
-      id: String(res.id || ""), resource: res, src: (isQr && qrCropUrl) ? qrCropUrl : (fullSrc || qrCropUrl), fullSrc, qrCropUrl, path: normPath, openPath: pathStr, url: String(res.url || ""), rawUrl: String(res.rawUrl || ""),
+      id: String(res.id || ""), resource: res, src: (isQr && qrCropUrl) ? qrCropUrl : (fullSrc || qrCropUrl), fullSrc, qrCropUrl, path: normPath, originalPath: normalizePathKey(meta.originalPath), openPath: pathStr, url: String(res.url || ""), rawUrl: String(res.rawUrl || ""),
       name: String(title || getBasenameLower(pathStr || fullSrc) || "图片").trim(), basename: getBasenameLower(pathStr || res.rawUrl || res.url || title), title,
       memberId: String(meta.memberId || res.memberId || ""), memberLabel: String(meta.memberLabel || res.memberLabel || ""), messageId: String(meta.messageId || ""),
       createdAt: Number(res.createdAt || meta.detectedAt || res.updatedAt || 0) || 0, updatedAt: Number(res.updatedAt || meta.updatedAt || res.createdAt || 0) || 0,
@@ -104,11 +104,13 @@
       if (!e) continue;
       items.push(e);
       addFirst(byId, e.id, e);
-      if (e.path) { addFirst(byPath, e.path, e); addFirst(byPath, e.path.toLowerCase(), e); }
+      const addP = (p) => { if (!p) return; addFirst(byPath, p, e); addFirst(byPath, p.toLowerCase(), e); if (/^\/private\/(?:tmp|var)\//i.test(p)) { const s = p.slice(8); addFirst(byPath, s, e); addFirst(byPath, s.toLowerCase(), e); } else if (/^\/(?:tmp|var)\//i.test(p)) { const s = `/private${p}`; addFirst(byPath, s, e); addFirst(byPath, s.toLowerCase(), e); } };
+      addP(e.path); addP(e.originalPath);
       for (const u of [e.rawUrl, e.url, e.fullSrc, e.qrCropUrl]) addFirst(byUrl, u, e);
-      if (e.basename) { const list = byBasename.get(e.basename) || []; list.push(e); byBasename.set(e.basename, list); }
+      const addB = (b) => { if (!b) return; const list = byBasename.get(b) || []; if (!list.includes(e)) list.push(e); byBasename.set(b, list); };
+      addB(e.basename); addB(e.originalPath ? getBasenameLower(e.originalPath) : "");
       if (e.title) addFirst(byTitle, e.title.toLowerCase(), e);
-      sigs.push(`${e.id}:${e.updatedAt}:${e.isQr ? 1 : 0}:${hashSig(e.qrCropUrl || "")}:${e.active ? 1 : 0}`);
+      sigs.push(`${e.id}:${e.updatedAt}:${e.isQr ? 1 : 0}:${hashSig(e.qrCropUrl || e.fullSrc || "")}:${e.active ? 1 : 0}`);
     }
     return { chatId, items, byId, byPath, byUrl, byBasename, byTitle, mediaSig: items.length ? `${items.length}_${hashSig(sigs.join("|"))}` : "0" };
   }
@@ -118,12 +120,13 @@
     if (!raw || !index) return null;
     if (index.byId.has(raw)) return index.byId.get(raw);
     if (index.byUrl.has(raw)) return index.byUrl.get(raw);
-    const norm = normalizePathKey(raw);
+    const rawQp = raw.startsWith("/api/") ? raw.match(/[?&]path=([^&#]+)/) : null;
+    const norm = normalizePathKey(rawQp ? safeDecode(rawQp[1]) : raw);
     if (norm) {
       const low = norm.toLowerCase();
       if (index.byPath.has(norm)) return index.byPath.get(norm);
       if (index.byPath.has(low)) return index.byPath.get(low);
-      if (low.includes("/")) { const tail = `/${low.replace(/^\.\//, "")}`, hit = index.items.find((it) => it.path && it.path.toLowerCase().endsWith(tail)); if (hit) return hit; }
+      if (low.includes("/")) { const tail = `/${low.replace(/^\.\//, "")}`, hit = index.items.find((it) => (it.path && it.path.toLowerCase().endsWith(tail)) || (it.originalPath && it.originalPath.toLowerCase().endsWith(tail))); if (hit) return hit; }
     }
     const base = getBasenameLower(raw);
     if (base && IMAGE_EXT_RE.test(base) && index.byBasename.has(base)) { const list = index.byBasename.get(base); return list.find((it) => it.isQr) || list[0] || null; }
@@ -142,15 +145,14 @@
 
   function eachKeyOf(obj, fn) {
     if (!obj) return;
-    if (obj.id) fn(`rid:${obj.id}`);
-    if (obj.resourceId) fn(`rid:${obj.resourceId}`);
+    if (obj.id) fn(`rid:${obj.id}`); if (obj.resourceId) fn(`rid:${obj.resourceId}`);
+    const emitP = (raw) => { const np = normalizePathKey(raw); if (!np) return; const l = np.toLowerCase(); fn(`path:${l}`); if (/^\/private\/(?:tmp|var)\//i.test(l)) fn(`path:${l.slice(8)}`); else if (/^\/(?:tmp|var)\//i.test(l)) fn(`path:/private${l}`); const b = getBasenameLower(np); if (b && IMAGE_EXT_RE.test(b)) fn(`base:${b}`); };
     for (const u of [obj.src, obj.fullSrc, obj.qrCropUrl, obj.url, obj.rawUrl]) {
       if (typeof u !== "string" || !u) continue;
       fn(`url:${u.trim()}`);
-      const qp = u.match(/[?&]path=([^&#]+)/);
-      if (qp) { const np = normalizePathKey(safeDecode(qp[1])); if (np) { fn(`path:${np.toLowerCase()}`); const b = getBasenameLower(np); if (b && IMAGE_EXT_RE.test(b)) fn(`base:${b}`); } }
+      const qp = u.match(/[?&]path=([^&#]+)/); if (qp) emitP(safeDecode(qp[1]));
     }
-    for (const p of [obj.path, obj.openPath]) { const np = normalizePathKey(p); if (np) { fn(`path:${np.toLowerCase()}`); const b = getBasenameLower(np); if (b && IMAGE_EXT_RE.test(b)) fn(`base:${b}`); } }
+    for (const p of [obj.path, obj.openPath, obj.originalPath]) emitP(p);
     if (obj.basename && IMAGE_EXT_RE.test(obj.basename)) fn(`base:${obj.basename}`);
   }
 
@@ -491,7 +493,7 @@
   return {
     IMAGE_EXT_RE, isImageResource, isVideoResource, isQrLike, isAsciiQrCode, isSafeMediaUrl,
     buildChatImageIndex, resolveImageResourceForMarkdown, collectMessageInlineImages, planTimelineInlineMedia,
-    renderInlineMediaHtml, bindInlineMedia, setBrowserQrs, getActiveBrowserQrs, applyBrowserQrEvent,
+    renderInlineMediaHtml, bindInlineMedia, syncCarousel, setBrowserQrs, getActiveBrowserQrs, applyBrowserQrEvent,
     renderBrowserQrDockHtml, syncBrowserQrDock, clearChat,
   };
 });

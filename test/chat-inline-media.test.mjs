@@ -1248,3 +1248,155 @@ test("regression(mobile-overflow & tie-sort): CSS flex containment prevents hori
   const plan = api.planTimelineInlineMedia(chat, [chat.timeline[1]]);
   assert.deepEqual([...plan.beforeMessageId.get("owner2").map((x) => x.id)], ["p1", "p2", "p3", "p4"]);
 });
+
+test("buildChatImageIndex and planTimelineInlineMedia index meta.originalPath (including /private/tmp alias), resolve old raw URLs, and dedupe archived media", () => {
+  const { api } = loadInlineMedia();
+  const archivedPath = "/repo/state/resources/c_arch/archived/a1b2c3d4e5f6_dismiss_shot.png";
+  const archivedUrl = `/api/chats/c_arch/files/raw?path=${encodeURIComponent(archivedPath)}`;
+  const origPrivateTmp = "/private/tmp/wb-brain/cid_1/dismiss_shot.png";
+  const origTmpAlias = "/tmp/wb-brain/cid_1/dismiss_shot.png";
+  const oldRawUrl = `/api/chats/c_arch/files/raw?path=${encodeURIComponent(origTmpAlias)}`;
+
+  const chat = {
+    id: "c_arch",
+    timeline: [
+      {
+        id: "m1",
+        kind: "member",
+        ts: 1000,
+        sender: { role: "dev", label: "研发" },
+        text: `已保存截图 ![原路径](${origTmpAlias})`,
+      },
+    ],
+    resources: [
+      {
+        id: "r_arch",
+        kind: "evidence",
+        subtype: "image",
+        title: "dismiss_shot.png",
+        path: archivedPath,
+        url: archivedUrl,
+        rawUrl: archivedUrl,
+        mimeType: "image/png",
+        meta: { originalPath: origPrivateTmp, archivedPath },
+        createdAt: 1000,
+      },
+    ],
+  };
+
+  const idx = api.buildChatImageIndex(chat);
+  assert.equal(api.resolveImageResourceForMarkdown(origPrivateTmp, chat, idx)?.src, archivedUrl);
+  assert.equal(api.resolveImageResourceForMarkdown(origTmpAlias, chat, idx)?.src, archivedUrl);
+  assert.equal(api.resolveImageResourceForMarkdown(oldRawUrl, chat, idx)?.src, archivedUrl);
+  assert.equal(api.resolveImageResourceForMarkdown("dismiss_shot.png", chat, idx)?.resourceId, "r_arch");
+
+  // Already rendered markdown img referencing original /tmp path deduplicates against archived resource
+  const proseMap = new Map([["m1", `<p><img src="${oldRawUrl}" data-md-img-path="${origTmpAlias}" /></p>`]]);
+  const plan = api.planTimelineInlineMedia(chat, chat.timeline, idx, { renderedProseHtmlById: proseMap });
+  assert.equal(plan.byMessageId.has("m1"), false);
+  assert.equal(plan.tailImages.length, 0);
+
+  // Without rendered prose HTML, message resolves to durable archived src once (no duplicate tail copy)
+  const planNoProse = api.planTimelineInlineMedia(chat, chat.timeline, idx);
+  assert.deepEqual([...planNoProse.byMessageId.get("m1").map((x) => x.src)], [archivedUrl]);
+  assert.equal(planNoProse.tailImages.length, 0);
+
+  // Reverse alias symmetry: resource.meta.originalPath is /tmp/... while rendered prose & ?path= use /private/tmp/...
+  const revChat = {
+    id: "c_arch_rev",
+    timeline: [{ id: "m_rev", kind: "member", ts: 1000, sender: { role: "dev", label: "研发" }, text: `![rev](${origPrivateTmp})` }],
+    resources: [{ id: "r_rev", kind: "evidence", subtype: "image", title: "dismiss_shot.png", path: archivedPath, url: archivedUrl, rawUrl: archivedUrl, mimeType: "image/png", meta: { originalPath: origTmpAlias, archivedPath }, createdAt: 1000 }],
+  };
+  const revOldRawUrl = `/api/chats/c_arch_rev/files/raw?path=${encodeURIComponent(origPrivateTmp)}`;
+  const revPlan = api.planTimelineInlineMedia(revChat, revChat.timeline, api.buildChatImageIndex(revChat), {
+    renderedProseHtmlById: new Map([["m_rev", `<p><img src="${revOldRawUrl}" /></p>`]]),
+  });
+  assert.equal(revPlan.byMessageId.has("m_rev"), false, "reverse /tmp <-> /private/tmp via ?path= must dedupe");
+  assert.equal(revPlan.tailImages.length, 0);
+});
+
+test("regression(QA): syncTailMediaForContainer dedupes archived originalPath aliases and live-prunes removed rid tiles in main carousel", () => {
+  const { api } = loadInlineMedia();
+  const appSrc = readUi("app.js");
+  const syncSrc = extractFnFromApp(appSrc, "function syncTailMediaForContainer(");
+  const esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  const parseIntoRich = (target, html) => {
+    const tmp = makeRichEl("div");
+    parseHtmlInto(tmp, html);
+    const convert = (node) => {
+      if (node.nodeType !== 1) return node;
+      const r = makeRichEl(node.tagName.toLowerCase());
+      for (const [k, v] of node._attrs.entries()) r.setAttribute(k, v);
+      for (const c of [...node.childNodes]) r.appendChild(convert(c));
+      return r;
+    };
+    target.childNodes = [];
+    for (const c of [...tmp.childNodes]) target.appendChild(convert(c));
+  };
+  const doc = { createElement: (t) => { const el = makeRichEl(t); Object.defineProperty(el, "innerHTML", { get() { return this._innerHTML || ""; }, set(v) { this._innerHTML = String(v ?? ""); parseIntoRich(this, this._innerHTML); } }); return el; } };
+  const sandbox = {
+    document: doc, CSS: undefined, getChatInlineMediaApi: () => api, esc,
+    fmtGroupDividerTime: (ts) => new Date(ts).toISOString().slice(11, 16),
+    bindImagePreviewClicks: () => {}, bindWorkbenchChatLinks: () => {},
+    shouldShowInMainTimeline: () => true,
+    Map, Set, Array, Number, Boolean, String,
+  };
+  vm.runInNewContext(syncSrc, sandbox);
+
+  const origTmp = "/tmp/wb-brain/cid_q/shot_0.png";
+  const origPriv = "/private/tmp/wb-brain/cid_q/shot_0.png";
+  const arch0 = "/repo/state/resources/c_live/archived/000000000000_shot_0.png";
+  const mkRes = (id, name, orig) => ({
+    id, kind: "evidence", subtype: "image", title: name,
+    path: `/repo/state/resources/c_live/archived/${id}_${name}`,
+    url: `/api/chats/c_live/files/raw?path=${encodeURIComponent(`/repo/state/resources/c_live/archived/${id}_${name}`)}`,
+    rawUrl: `/api/chats/c_live/files/raw?path=${encodeURIComponent(`/repo/state/resources/c_live/archived/${id}_${name}`)}`,
+    mimeType: "image/png", meta: { originalPath: orig, archivedPath: `/repo/state/resources/c_live/archived/${id}_${name}`, messageId: "m1" }, createdAt: 1000,
+  });
+
+  const resources = [
+    { ...mkRes("r0", "shot_0.png", origPriv), path: arch0, rawUrl: `/api/chats/c_live/files/raw?path=${encodeURIComponent(arch0)}`, url: `/api/chats/c_live/files/raw?path=${encodeURIComponent(arch0)}`, meta: { originalPath: origPriv, archivedPath: arch0, messageId: "m1" } },
+    mkRes("r1", "shot_1.png", "/tmp/shot_1.png"),
+    mkRes("r2", "shot_2.png", "/tmp/shot_2.png"),
+    mkRes("r3", "shot_3.png", "/tmp/shot_3.png"),
+    mkRes("r4", "shot_4.png", "/tmp/shot_4.png"),
+  ];
+  const initialTiles = resources.slice(1).map((r) => ({ id: r.id, src: r.rawUrl, fullSrc: r.rawUrl, name: r.title, dedupeKey: `rid:${r.id}`, openPath: r.path }));
+  const chat = {
+    id: "c_live",
+    timeline: [{ id: "m1", kind: "member", ts: 2000, sender: { role: "moderator" }, text: `![s0](${origTmp})` }],
+    resources,
+  };
+  const container = doc.createElement("div");
+  container.innerHTML = `<div class="gc-column">
+    <article class="gc-row gc-row-member" data-msg-id="m1"><div class="gc-bubble gc-bubble-member">
+      <div class="prose"><img class="md-img" src="/api/chats/c_live/files/raw?path=${encodeURIComponent(origTmp)}" data-md-img-path="${origTmp}" /></div>
+      ${api.renderInlineMediaHtml(initialTiles, { chatId: "c_live", esc })}
+    </div></article>
+    <div class="cim-tail-media-host hidden" data-chat-tail-media-host></div>
+  </div>`;
+
+  // 1. Archiving r0 must NOT mount duplicate [data-cim-late-media] when prose rendered original /tmp path
+  sandbox.syncTailMediaForContainer(container, chat);
+  assert.equal(container.querySelector('[data-cim-late-media="m1"]'), null);
+  assert.equal(container.querySelectorAll(".cim-tile").length, 4);
+
+  // 2. Deleting r4 immediately removes tile & updates carousel counter 1 / 4 -> 1 / 3
+  chat.resources = chat.resources.filter((r) => r.id !== "r4");
+  sandbox.syncTailMediaForContainer(container, chat);
+  assert.equal(container.querySelectorAll(".cim-tile").length, 3);
+  assert.equal(container.querySelector("[data-cim-counter]")?.textContent, "1 / 3");
+  assert.equal(container.querySelectorAll("[data-cim-dot]").length, 3);
+
+  // 3. Deleting down to 1 collapses carousel to is-single; deleting last removes .cim-group
+  chat.resources = chat.resources.filter((r) => r.id !== "r3" && r.id !== "r2");
+  sandbox.syncTailMediaForContainer(container, chat);
+  assert.equal(container.querySelectorAll(".cim-tile").length, 1);
+  assert.equal(container.querySelector("[data-cim-carousel]")?.classList.contains("is-single"), true);
+  assert.equal(container.querySelector("[data-cim-counter]"), null);
+
+  chat.resources = chat.resources.filter((r) => r.id !== "r1");
+  sandbox.syncTailMediaForContainer(container, chat);
+  assert.equal(container.querySelectorAll(".cim-tile").length, 0);
+  assert.equal(container.querySelector(".cim-group"), null);
+});

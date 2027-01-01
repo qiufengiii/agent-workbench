@@ -20745,16 +20745,22 @@ function syncTailMediaForContainer(container, chat) {
   if (!cim || !host || !col || !chat?.id) return;
   const idx = cim.buildChatImageIndex(chat), escId = (id) => (typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(id) : String(id).replace(/["\\]/g, "\\$&"));
   const normQr = (u) => { const m = String(u || "").match(/^(\/api\/chats\/[^/?#]+\/resources\/[^/?#]+\/qr-image)(?:[?#]|$)/); return m ? `qr:${m[1]}` : ""; };
-  const sigOf = (list) => list.map((it) => `${it.dedupeKey}:${it.updatedAt}:${it.qrCropUrl}`).join("|"), bindHost = (el) => { bindImagePreviewClicks(el); bindWorkbenchChatLinks(el, chat.id); };
-  const isShown = (set, it) => Boolean(set.has(it.dedupeKey) || set.has(`url:${it.src}`) || set.has(`url:${it.fullSrc}`) || (normQr(it.src) && set.has(normQr(it.src))) || (normQr(it.qrCropUrl) && set.has(normQr(it.qrCropUrl))) || (it.path && set.has(`path:${it.path.toLowerCase()}`)));
+  const sigOf = (list) => list.map((it) => `${it.dedupeKey}:${it.updatedAt}:${it.qrCropUrl}:${it.src}`).join("|"), bindHost = (el) => { bindImagePreviewClicks(el); bindWorkbenchChatLinks(el, chat.id); };
+  const aliasP = (s, fn) => { const l = String(s || "").trim().replace(/^file:\/\/(?:localhost)?/i, "").toLowerCase(); if (!l) return; fn(`path:${l}`); if (/^\/private\/(?:tmp|var)\//i.test(l)) fn(`path:${l.slice(8)}`); else if (/^\/(?:tmp|var)\//i.test(l)) fn(`path:/private${l}`); };
+  const isShown = (set, it) => { let hit = Boolean(set.has(it.dedupeKey) || set.has(`url:${it.src}`) || set.has(`url:${it.fullSrc}`) || (normQr(it.src) && set.has(normQr(it.src))) || (normQr(it.qrCropUrl) && set.has(normQr(it.qrCropUrl)))); if (!hit && it.path) aliasP(it.path, (k) => { if (set.has(k)) hit = true; }); if (!hit && it.originalPath) aliasP(it.originalPath, (k) => { if (set.has(k)) hit = true; }); return hit; };
   const collectShown = (rootEl, into, exclLate = false) => rootEl.querySelectorAll("img, [data-cim-key], .t3-msg-att-img-btn[data-preview-img]").forEach((el) => {
     if (exclLate && el.closest?.("[data-cim-late-media]")) return;
     const key = el.getAttribute?.("data-cim-key") || ""; if (key) into.add(key);
     for (const attr of ["src", "data-preview-img", "data-md-img-path", "data-cim-path"]) {
       const v = el.getAttribute?.(attr) || "";
-      if (v) { into.add(`url:${v}`); into.add(`path:${v.toLowerCase()}`); const qk = normQr(v); if (qk) into.add(qk); const qp = v.match(/[?&]path=([^&#]+)/); if (qp) { try { into.add(`path:${decodeURIComponent(qp[1]).toLowerCase()}`); } catch {} } }
+      if (v) { into.add(`url:${v}`); aliasP(v, (k) => into.add(k)); const qk = normQr(v); if (qk) into.add(qk); const qp = v.match(/[?&]path=([^&#]+)/); if (qp) { try { aliasP(decodeURIComponent(qp[1]), (k) => into.add(k)); } catch {} } }
     }
   });
+  if (Array.isArray(chat.resources) && !chat._summary) {
+    const liveIds = new Set(idx.items.map((it) => it.id).filter(Boolean)), touched = new Set();
+    col.querySelectorAll(".gc-row:not([data-cim-standalone-before]) [data-cim-key]").forEach((el) => { const k = el.getAttribute?.("data-cim-key") || ""; if (!k.startsWith("rid:") || el.closest?.("[data-cim-late-media]") || liveIds.has(k.slice(4))) return; const car = el.closest?.(".cim-carousel"), grp = el.closest?.(".cim-group"); el.remove?.(); if (car) touched.add(car); else if (grp && !grp.querySelectorAll?.(".cim-qr-card, .cim-carousel").length) grp.remove?.(); });
+    touched.forEach((car) => cim.syncCarousel?.(car));
+  }
   const mainFn = typeof shouldShowInMainTimeline === "function" ? (ev) => shouldShowInMainTimeline(chat, ev) : (ev) => ev?.kind !== "member" || !ev.sender?.role || ev.sender.role === "moderator";
   const visible = (Array.isArray(chat.timeline) ? chat.timeline : []).filter(mainFn);
   const plan = typeof cim.planTimelineInlineMedia === "function" ? cim.planTimelineInlineMedia(chat, visible, idx) : { byMessageId: new Map(), beforeMessageId: new Map(), tailImages: idx.items };

@@ -104,44 +104,62 @@ export async function pruneOrphanResourceDirs(resourcesDir, activeChatIds = [], 
   return { ok: true, dryRun: Boolean(dryRun), scanned, orphaned, removed, skipped, freedBytes };
 }
 
-function extractOwnedResourceFileName(resourcesRoot, chatId, resource) {
-  if (!resource || typeof resource !== "object") return "";
+function extractOwnedResourceTarget(resourcesRoot, chatId, resource) {
+  if (!resource || typeof resource !== "object") return null;
   const metaName = String(resource.meta?.fileName || "").trim();
-  if (isSafeResourceSegment(metaName)) return metaName;
+  if (isSafeResourceSegment(metaName)) return { subdir: "", fileName: metaName, relPath: metaName };
   for (const urlField of [resource.url, resource.rawUrl]) {
     const m = String(urlField || "").trim().match(/^\/api\/resource-files\/([^/?#]+)\/([^/?#]+)$/);
     if (!m) continue;
     try {
       const uc = decodeURIComponent(m[1]), uf = decodeURIComponent(m[2]);
-      if ((uc === chatId || sanitizeSegment(uc) === chatId) && isSafeResourceSegment(uf)) return uf;
+      if ((uc === chatId || sanitizeSegment(uc) === chatId) && isSafeResourceSegment(uf)) {
+        return { subdir: "", fileName: uf, relPath: uf };
+      }
     } catch { /* ignore bad uri */ }
   }
-  const rawPath = String(resource.path || "").trim();
-  if (rawPath) {
-    const chatDir = path.join(resolveRealRootSync(resourcesRoot), chatId);
+  const chatDir = path.join(resolveRealRootSync(resourcesRoot), chatId);
+  const archivedDir = path.join(chatDir, "archived");
+  for (const rawField of [resource.meta?.archivedPath, resource.path]) {
+    const rawPath = String(rawField || "").trim();
+    if (!rawPath) continue;
     const absPath = path.resolve(rawPath);
     const resolved = path.join(resolveRealRootSync(path.dirname(absPath)), path.basename(absPath));
-    if (isInsideRoot(resolved, chatDir) && path.dirname(resolved) === chatDir && isSafeResourceSegment(path.basename(resolved))) {
-      return path.basename(resolved);
+    const base = path.basename(resolved);
+    if (!isSafeResourceSegment(base)) continue;
+    if (isInsideRoot(resolved, chatDir) && path.dirname(resolved) === chatDir) {
+      return { subdir: "", fileName: base, relPath: base };
+    }
+    if (isInsideRoot(resolved, archivedDir) && path.dirname(resolved) === archivedDir) {
+      return { subdir: "archived", fileName: base, relPath: path.join("archived", base) };
     }
   }
-  return "";
+  return null;
 }
 
-/** Synchronously unlink the file owned by `resource` strictly within `<resourcesDir>/<chatId>/`. */
+/** Synchronously unlink the file owned by `resource` strictly within `<resourcesDir>/<chatId>/` or its `archived/` subdir. */
 export function removeResourceFileSafeSync(resourcesDir, chatId, resource) {
   const cid = String(chatId || "").trim();
   if (!resourcesDir || !isSafeResourceSegment(cid) || !resource) return { removed: false, fileName: "", reason: "invalid_args" };
-  const fileName = extractOwnedResourceFileName(resourcesDir, cid, resource);
-  if (!fileName) return { removed: false, fileName: "", reason: "not_owned_file" };
+  const owned = extractOwnedResourceTarget(resourcesDir, cid, resource);
+  if (!owned) return { removed: false, fileName: "", reason: "not_owned_file" };
   const chatDir = path.join(resolveRealRootSync(resourcesDir), cid);
-  const target = path.join(chatDir, fileName);
-  if (!isInsideRoot(target, chatDir)) return { removed: false, fileName, reason: "outside_root" };
+  let targetDir = chatDir;
+  if (owned.subdir) {
+    targetDir = path.join(chatDir, owned.subdir);
+    let dst;
+    try { dst = fs.lstatSync(targetDir); } catch { return { removed: false, fileName: owned.relPath, reason: "not_found" }; }
+    if (!dst.isDirectory() || dst.isSymbolicLink() || !isInsideRoot(targetDir, chatDir)) {
+      return { removed: false, fileName: owned.relPath, reason: "unsafe_dir" };
+    }
+  }
+  const target = path.join(targetDir, owned.fileName);
+  if (!isInsideRoot(target, chatDir)) return { removed: false, fileName: owned.relPath, reason: "outside_root" };
   let st;
-  try { st = fs.lstatSync(target); } catch { return { removed: false, fileName, reason: "not_found" }; }
-  if (!st.isFile() || st.isSymbolicLink()) return { removed: false, fileName, reason: "not_regular_file" };
-  try { fs.unlinkSync(target); return { removed: true, fileName, path: target, freedBytes: Number(st.size || 0) }; } catch (err) {
-    return { removed: false, fileName, reason: err?.message || "unlink_failed" };
+  try { st = fs.lstatSync(target); } catch { return { removed: false, fileName: owned.relPath, reason: "not_found" }; }
+  if (!st.isFile() || st.isSymbolicLink()) return { removed: false, fileName: owned.relPath, reason: "not_regular_file" };
+  try { fs.unlinkSync(target); return { removed: true, fileName: owned.relPath, path: target, freedBytes: Number(st.size || 0) }; } catch (err) {
+    return { removed: false, fileName: owned.relPath, reason: err?.message || "unlink_failed" };
   }
 }
 
@@ -153,6 +171,7 @@ function buildProtectedScreenshotSet(chatResources, protectFileName) {
   if (Array.isArray(chatResources)) {
     for (const r of chatResources) {
       if (!r || typeof r !== "object") continue;
+      if (r.meta?.archivedPath && !r.meta?.fileName) continue;
       const fn = String(r.meta?.fileName || "").trim() || (r.path ? path.basename(String(r.path)) : "");
       if (!fn || !isSafeResourceSegment(fn)) continue;
       if (r.pinned === true || r.manual === true) { pinnedNames.add(fn); protectedNames.add(fn); }
@@ -181,7 +200,7 @@ function stripEvictedResources(chatResources, evictedSet) {
   if (!Array.isArray(chatResources) || evictedSet.size === 0) return;
   for (let i = chatResources.length - 1; i >= 0; i--) {
     const r = chatResources[i];
-    if (!r || r.pinned === true || r.manual === true) continue;
+    if (!r || r.pinned === true || r.manual === true || (r.meta?.archivedPath && !r.meta?.fileName)) continue;
     const fn = String(r.meta?.fileName || "").trim() || (r.path ? path.basename(String(r.path)) : "");
     if (fn && evictedSet.has(fn)) chatResources.splice(i, 1);
   }
